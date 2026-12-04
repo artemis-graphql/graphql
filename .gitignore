@@ -1,0 +1,9 @@
+/target
+Cargo.lock
+**/*.rs.bk
+*.profraw
+*.profdata
+flamegraph.svg
+perf.data
+perf.data.old
+.DS_Store

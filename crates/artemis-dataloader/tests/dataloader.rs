@@ -1,0 +1,694 @@
+//! Integration and concurrency tests for `artemis-dataloader`.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Wake, Waker};
+use std::thread;
+
+use artemis_dataloader::{BatchLoader, DataLoader, Dispatchable, LoaderConfig, LoaderRegistry};
+use tokio::sync::{Barrier, Notify};
+
+/// Minimal `std`-only `block_on` executor proving `artemis-dataloader` is
+/// genuinely runtime-agnostic.
+fn std_block_on<F: Future>(future: F) -> F::Output {
+    struct ThreadWaker(thread::Thread);
+    impl Wake for ThreadWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+
+    let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let mut fut = pin!(future);
+    loop {
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => return out,
+            Poll::Pending => thread::park(),
+        }
+    }
+}
+
+/// Recording batch loader returning `k * 10` for keys where `k % 2 == 0` or all keys
+/// depending on configuration.
+#[derive(Clone, Default)]
+struct RecordingLoader {
+    batches: Arc<Mutex<Vec<Vec<u64>>>>,
+    skip_odd: bool,
+    fail_next: Arc<AtomicBool>,
+    fail_always: Arc<AtomicBool>,
+}
+
+impl RecordingLoader {
+    fn batches(&self) -> Vec<Vec<u64>> {
+        self.batches.lock().unwrap().clone()
+    }
+}
+
+impl BatchLoader<u64> for RecordingLoader {
+    type Value = String;
+    type Error = String;
+
+    async fn load(&self, keys: &[u64]) -> Result<HashMap<u64, Self::Value>, Self::Error> {
+        self.batches.lock().unwrap().push(keys.to_vec());
+
+        if self.fail_always.load(Ordering::SeqCst) || self.fail_next.swap(false, Ordering::SeqCst) {
+            return Err("backend unavailable".to_string());
+        }
+
+        let mut map = HashMap::with_capacity(keys.len());
+        for &k in keys {
+            if self.skip_odd && k % 2 == 1 {
+                continue;
+            }
+            map.insert(k, format!("val-{k}"));
+        }
+        Ok(map)
+    }
+}
+
+#[test]
+fn runtime_agnostic_std_executor_works() {
+    let backend = RecordingLoader::default();
+    let loader = DataLoader::new(backend.clone());
+
+    let f1 = loader.load(1);
+    let f2 = loader.load(2);
+    let f3 = loader.load(1); // deduplicated
+
+    assert_eq!(loader.pending_count(), 2);
+    assert!(loader.has_pending());
+    assert!(backend.batches().is_empty());
+
+    let dispatched = std_block_on(loader.dispatch());
+    assert_eq!(dispatched, 2);
+    assert!(!loader.has_pending());
+
+    assert_eq!(std_block_on(f1).unwrap().as_deref(), Some("val-1"));
+    assert_eq!(std_block_on(f2).unwrap().as_deref(), Some("val-2"));
+    assert_eq!(std_block_on(f3).unwrap().as_deref(), Some("val-1"));
+    assert_eq!(backend.batches(), vec![vec![1, 2]]);
+}
+
+#[tokio::test]
+async fn empty_dispatch_does_not_call_backend() {
+    let backend = RecordingLoader::default();
+    let loader = DataLoader::new(backend.clone());
+
+    assert_eq!(loader.dispatch().await, 0);
+    assert!(backend.batches().is_empty());
+}
+
+#[tokio::test]
+async fn missing_keys_resolve_to_none_and_are_cached() {
+    let backend = RecordingLoader {
+        skip_odd: true,
+        ..Default::default()
+    };
+    let loader = DataLoader::new(backend.clone());
+
+    let f1 = loader.load(1);
+    let f2 = loader.load(2);
+    assert_eq!(loader.dispatch().await, 2);
+    assert_eq!(f1.await.unwrap(), None);
+    assert_eq!(f2.await.unwrap().as_deref(), Some("val-2"));
+
+    // Both missing and found keys should now be served from cache.
+    assert_eq!(loader.load(1).await.unwrap(), None);
+    assert_eq!(loader.load(2).await.unwrap().as_deref(), Some("val-2"));
+    assert!(!loader.has_pending());
+    assert_eq!(backend.batches().len(), 1);
+}
+
+#[tokio::test]
+async fn uncached_with_deduplication_coalesces_within_batch_only() {
+    let backend = RecordingLoader::default();
+    let loader = DataLoader::with_config(
+        backend.clone(),
+        LoaderConfig::new()
+            .with_caching(false)
+            .with_deduplication(true),
+    );
+
+    let a1 = loader.load(10);
+    let a2 = loader.load(10);
+    let b = loader.load(20);
+    assert_eq!(loader.pending_count(), 2);
+
+    assert_eq!(loader.dispatch().await, 2);
+    assert_eq!(a1.await.unwrap().as_deref(), Some("val-10"));
+    assert_eq!(a2.await.unwrap().as_deref(), Some("val-10"));
+    assert_eq!(b.await.unwrap().as_deref(), Some("val-20"));
+    assert_eq!(loader.cache_len(), 0);
+
+    // Second wave must re-fetch key 10 since caching is disabled.
+    let a3 = loader.load(10);
+    assert_eq!(loader.dispatch().await, 1);
+    assert_eq!(a3.await.unwrap().as_deref(), Some("val-10"));
+    assert_eq!(backend.batches(), vec![vec![10, 20], vec![10]]);
+}
+
+#[tokio::test]
+async fn uncached_without_deduplication_resolves_all_duplicate_slots() {
+    let backend = RecordingLoader::default();
+    let loader = DataLoader::with_config(
+        backend.clone(),
+        LoaderConfig::new()
+            .with_caching(false)
+            .with_deduplication(false),
+    );
+
+    let f1 = loader.load(7);
+    let f2 = loader.load(7);
+    let f3 = loader.load(8);
+    assert_eq!(loader.pending_count(), 3);
+
+    assert_eq!(loader.dispatch().await, 3);
+    assert_eq!(f1.await.unwrap().as_deref(), Some("val-7"));
+    assert_eq!(f2.await.unwrap().as_deref(), Some("val-7"));
+    assert_eq!(f3.await.unwrap().as_deref(), Some("val-8"));
+    assert_eq!(backend.batches(), vec![vec![7, 7, 8]]);
+}
+
+#[tokio::test]
+async fn prime_clear_and_overwrite_behaviour() {
+    let backend = RecordingLoader::default();
+    let loader = DataLoader::new(backend.clone());
+
+    assert!(loader.prime(1, "primed-1".to_string()));
+    // Second prime does not overwrite existing entry.
+    assert!(!loader.prime(1, "ignored".to_string()));
+    assert!(loader.prime_none(2));
+    loader.prime_many([
+        (3, "primed-3".to_string()),
+        (1, "still-ignored".to_string()),
+    ]);
+
+    assert_eq!(loader.load(1).await.unwrap().as_deref(), Some("primed-1"));
+    assert_eq!(loader.load(2).await.unwrap(), None);
+    assert_eq!(loader.load(3).await.unwrap().as_deref(), Some("primed-3"));
+    assert!(backend.batches().is_empty());
+
+    // Overwrite updates cache immediately.
+    loader.prime_overwrite(1, "overwritten-1".to_string());
+    assert_eq!(
+        loader.load(1).await.unwrap().as_deref(),
+        Some("overwritten-1")
+    );
+
+    // Clear single key triggers a fresh batch fetch for that key only.
+    loader.clear(&1);
+    let f1 = loader.load(1);
+    let f3 = loader.load(3);
+    assert_eq!(loader.dispatch().await, 1);
+    assert_eq!(f1.await.unwrap().as_deref(), Some("val-1"));
+    assert_eq!(f3.await.unwrap().as_deref(), Some("primed-3"));
+    assert_eq!(backend.batches(), vec![vec![1]]);
+
+    // Clear all invalidates everything.
+    loader.clear_all();
+    assert_eq!(loader.cache_len(), 0);
+    let f3_fresh = loader.load(3);
+    assert_eq!(loader.dispatch().await, 1);
+    assert_eq!(f3_fresh.await.unwrap().as_deref(), Some("val-3"));
+
+    // Priming is a no-op when caching is disabled.
+    let uncached = DataLoader::with_config(backend, LoaderConfig::new().with_caching(false));
+    assert!(!uncached.prime(1, "x".to_string()));
+    assert!(!uncached.prime_none(2));
+    uncached.prime_overwrite(1, "y".to_string());
+    uncached.prime_many([(1, "z".to_string())]);
+    assert_eq!(uncached.cache_len(), 0);
+}
+
+#[tokio::test]
+async fn load_clear_load_before_dispatch_resolves_both_waiters() {
+    let backend = RecordingLoader::default();
+    let loader = DataLoader::new(backend.clone());
+
+    let f1 = loader.load(5);
+    loader.clear(&5);
+    let f2 = loader.load(5);
+
+    assert_eq!(loader.dispatch().await, 2);
+    assert_eq!(f1.await.unwrap().as_deref(), Some("val-5"));
+    assert_eq!(f2.await.unwrap().as_deref(), Some("val-5"));
+}
+
+#[tokio::test]
+async fn in_flight_deduplication_and_stale_write_protection() {
+    struct GatedLoader {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl BatchLoader<u64> for GatedLoader {
+        type Value = String;
+        type Error = String;
+
+        async fn load(&self, keys: &[u64]) -> Result<HashMap<u64, String>, String> {
+            let call_num = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(keys
+                .iter()
+                .map(|&k| (k, format!("call{call_num}-{k}")))
+                .collect())
+        }
+    }
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let loader = DataLoader::new(GatedLoader {
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+        calls: Arc::clone(&calls),
+    });
+
+    let f1 = loader.load(1);
+    let f2 = loader.load(2);
+    let dispatch_handle = {
+        let loader = loader.clone();
+        tokio::spawn(async move { loader.dispatch().await })
+    };
+
+    // Wait until the batch loader is actively in-flight.
+    entered.notified().await;
+
+    // Key 1 loaded while in-flight shares the in-flight slot without queuing a new batch.
+    let f1_inflight = loader.load(1);
+    assert!(!loader.has_pending());
+
+    // Key 2 is overwritten while in-flight: stale result must NOT overwrite primed value.
+    loader.prime_overwrite(2, "fresh-2".to_string());
+
+    release.notify_one();
+    assert_eq!(dispatch_handle.await.unwrap(), 2);
+
+    assert_eq!(f1.await.unwrap().as_deref(), Some("call1-1"));
+    assert_eq!(f1_inflight.await.unwrap().as_deref(), Some("call1-1"));
+    assert_eq!(f2.await.unwrap().as_deref(), Some("call1-2"));
+    assert_eq!(loader.load(2).await.unwrap().as_deref(), Some("fresh-2"));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn max_batch_size_splits_and_executes_chunks_concurrently() {
+    struct BarrierLoader {
+        barrier: Arc<Barrier>,
+        chunk_sizes: Arc<Mutex<Vec<usize>>>,
+    }
+
+    impl BatchLoader<u64> for BarrierLoader {
+        type Value = u64;
+        type Error = ();
+
+        async fn load(&self, keys: &[u64]) -> Result<HashMap<u64, u64>, ()> {
+            self.chunk_sizes.lock().unwrap().push(keys.len());
+            // All 4 chunks MUST be polled concurrently or this barrier will deadlock.
+            self.barrier.wait().await;
+            Ok(keys.iter().map(|&k| (k, k * 2)).collect())
+        }
+    }
+
+    let chunk_sizes = Arc::new(Mutex::new(Vec::new()));
+    let loader = DataLoader::with_config(
+        BarrierLoader {
+            barrier: Arc::new(Barrier::new(4)),
+            chunk_sizes: Arc::clone(&chunk_sizes),
+        },
+        LoaderConfig::new().with_max_batch_size(3),
+    );
+
+    let futs: Vec<_> = (0..10).map(|k| loader.load(k)).collect();
+    assert_eq!(loader.dispatch().await, 10);
+
+    for (k, fut) in futs.into_iter().enumerate() {
+        assert_eq!(fut.await.unwrap(), Some((k as u64) * 2));
+    }
+
+    let mut sizes = chunk_sizes.lock().unwrap().clone();
+    sizes.sort_unstable();
+    assert_eq!(sizes, vec![1, 3, 3, 3]);
+}
+
+#[tokio::test]
+async fn max_batch_size_zero_clamps_to_one() {
+    let backend = RecordingLoader::default();
+    let loader =
+        DataLoader::with_config(backend.clone(), LoaderConfig::new().with_max_batch_size(0));
+
+    let f1 = loader.load(1);
+    let f2 = loader.load(2);
+    assert_eq!(loader.dispatch().await, 2);
+    assert_eq!(f1.await.unwrap().as_deref(), Some("val-1"));
+    assert_eq!(f2.await.unwrap().as_deref(), Some("val-2"));
+    assert_eq!(backend.batches().len(), 2);
+    assert!(backend.batches().iter().all(|b| b.len() == 1));
+}
+
+#[tokio::test]
+async fn load_many_and_load_many_ordered() {
+    let backend = RecordingLoader {
+        skip_odd: true,
+        ..Default::default()
+    };
+    let loader = DataLoader::new(backend.clone());
+    loader.prime(2, "primed-2".to_string());
+
+    let many_fut = loader.load_many([2, 3, 4, 2, 6]);
+    let ordered_fut = loader.load_many_ordered([6, 1, 2, 4, 6]);
+
+    // Pending keys should only be unique uncached keys: 3, 4, 6, 1.
+    assert_eq!(loader.pending_count(), 4);
+    assert_eq!(loader.dispatch().await, 4);
+
+    let map = many_fut.await.unwrap();
+    assert_eq!(map.len(), 3);
+    assert_eq!(map.get(&2).map(String::as_str), Some("primed-2"));
+    assert_eq!(map.get(&4).map(String::as_str), Some("val-4"));
+    assert_eq!(map.get(&6).map(String::as_str), Some("val-6"));
+    assert!(!map.contains_key(&3));
+
+    let ordered = ordered_fut.await.unwrap();
+    assert_eq!(
+        ordered,
+        vec![
+            Some("val-6".to_string()),
+            None,
+            Some("primed-2".to_string()),
+            Some("val-4".to_string()),
+            Some("val-6".to_string()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn errors_not_cached_by_default_and_can_be_retried() {
+    let backend = RecordingLoader::default();
+    backend.fail_next.store(true, Ordering::SeqCst);
+    let loader = DataLoader::new(backend.clone());
+
+    let f1 = loader.load(1);
+    let f2 = loader.load(2);
+    assert_eq!(loader.dispatch().await, 2);
+    assert!(f1.await.is_err());
+    assert!(f2.await.is_err());
+    assert_eq!(loader.cache_len(), 0);
+
+    // Retry succeeds because failed entries were removed from cache.
+    let retry = loader.load(1);
+    assert_eq!(loader.dispatch().await, 1);
+    assert_eq!(retry.await.unwrap().as_deref(), Some("val-1"));
+}
+
+#[tokio::test]
+async fn cache_errors_option_caches_failures_until_cleared() {
+    let backend = RecordingLoader::default();
+    backend.fail_next.store(true, Ordering::SeqCst);
+    let loader =
+        DataLoader::with_config(backend.clone(), LoaderConfig::new().with_cache_errors(true));
+
+    let f1 = loader.load(1);
+    assert_eq!(loader.dispatch().await, 1);
+    assert!(f1.await.is_err());
+
+    // Cached error returns immediately without dispatching.
+    assert!(loader.load(1).await.is_err());
+    assert!(loader.load_many([1, 2]).await.is_err());
+    assert!(loader.load_many_ordered([1, 2]).await.is_err());
+    assert_eq!(backend.batches().len(), 1);
+
+    // Clearing allows a fresh retry to succeed.
+    loader.clear(&1);
+    let fresh = loader.load(1);
+    assert_eq!(loader.dispatch().await, 1);
+    assert_eq!(fresh.await.unwrap().as_deref(), Some("val-1"));
+}
+
+#[tokio::test]
+async fn dropping_one_deduplicated_waiter_still_wakes_others() {
+    let backend = RecordingLoader::default();
+    let loader = DataLoader::new(backend);
+
+    let f1 = loader.load(42);
+    let f2 = loader.load(42);
+    let f3 = loader.load(42);
+
+    let t1 = tokio::spawn(f1);
+    let t2 = tokio::spawn(f2);
+    let t3 = tokio::spawn(f3);
+
+    // Give tasks a chance to register their wakers.
+    tokio::task::yield_now().await;
+    t1.abort();
+    let _ = t1.await;
+
+    assert_eq!(loader.dispatch().await, 1);
+    assert_eq!(t2.await.unwrap().unwrap().as_deref(), Some("val-42"));
+    assert_eq!(t3.await.unwrap().unwrap().as_deref(), Some("val-42"));
+}
+
+#[tokio::test]
+async fn cancelled_dispatch_cleans_cache_and_aborts_waiter() {
+    struct HangingLoader {
+        entered: Arc<Notify>,
+        allow_finish: Arc<AtomicBool>,
+    }
+
+    impl BatchLoader<u64> for HangingLoader {
+        type Value = u64;
+        type Error = ();
+
+        async fn load(&self, keys: &[u64]) -> Result<HashMap<u64, u64>, ()> {
+            self.entered.notify_one();
+            if !self.allow_finish.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            Ok(keys.iter().map(|&k| (k, k)).collect())
+        }
+    }
+
+    let entered = Arc::new(Notify::new());
+    let allow_finish = Arc::new(AtomicBool::new(false));
+    let loader = DataLoader::new(HangingLoader {
+        entered: Arc::clone(&entered),
+        allow_finish: Arc::clone(&allow_finish),
+    });
+
+    let waiter = loader.load(99);
+    let dispatch_task = {
+        let loader = loader.clone();
+        tokio::spawn(async move { loader.dispatch().await })
+    };
+
+    entered.notified().await;
+    dispatch_task.abort();
+    let _ = dispatch_task.await;
+
+    // Waiter should panic cleanly when polled rather than deadlocking.
+    let panic_res = tokio::spawn(waiter).await;
+    assert!(panic_res.is_err());
+
+    // Cache must NOT be poisoned: a subsequent load + dispatch works cleanly.
+    allow_finish.store(true, Ordering::SeqCst);
+    assert_eq!(loader.cache_len(), 0);
+    let fresh = loader.load(99);
+    assert_eq!(loader.dispatch().await, 1);
+    assert_eq!(fresh.await.unwrap(), Some(99));
+}
+
+#[tokio::test]
+async fn registry_type_and_name_lookup_and_concurrent_dispatch_all() {
+    struct BarrierStringLoader {
+        barrier: Arc<Barrier>,
+    }
+
+    impl BatchLoader<String> for BarrierStringLoader {
+        type Value = usize;
+        type Error = ();
+
+        async fn load(&self, keys: &[String]) -> Result<HashMap<String, usize>, ()> {
+            self.barrier.wait().await;
+            Ok(keys.iter().map(|k| (k.clone(), k.len())).collect())
+        }
+    }
+
+    struct BarrierIntLoader {
+        barrier: Arc<Barrier>,
+    }
+
+    impl BatchLoader<u64> for BarrierIntLoader {
+        type Value = u64;
+        type Error = ();
+
+        async fn load(&self, keys: &[u64]) -> Result<HashMap<u64, u64>, ()> {
+            self.barrier.wait().await;
+            Ok(keys.iter().map(|&k| (k, k + 1)).collect())
+        }
+    }
+
+    // Both loaders share a 2-party barrier so `dispatch_all` MUST run them concurrently.
+    let barrier = Arc::new(Barrier::new(2));
+    let registry = LoaderRegistry::new()
+        .with(DataLoader::new(BarrierStringLoader {
+            barrier: Arc::clone(&barrier),
+        }))
+        .with_named(
+            "ints",
+            DataLoader::new(BarrierIntLoader {
+                barrier: Arc::clone(&barrier),
+            }),
+        );
+
+    assert_eq!(registry.len(), 2);
+    assert!(!registry.is_empty());
+    assert!(!registry.has_pending());
+
+    let str_loader = registry.get::<String, BarrierStringLoader>().unwrap();
+    let int_loader = registry.get_named::<u64, BarrierIntLoader>("ints").unwrap();
+    assert!(
+        registry
+            .get_named::<String, BarrierStringLoader>("ints")
+            .is_none()
+    );
+
+    let fs = str_loader.load("artemis".to_string());
+    let fi = int_loader.load(41);
+    assert_eq!(registry.pending_count(), 2);
+
+    assert_eq!(registry.dispatch_all().await, 2);
+    assert_eq!(fs.await.unwrap(), Some(7));
+    assert_eq!(fi.await.unwrap(), Some(42));
+    assert_eq!(registry.dispatch_all().await, 0);
+
+    // Clear all caches via Dispatchable trait object.
+    let disp: &dyn Dispatchable = &registry;
+    disp.clear_all();
+    assert_eq!(str_loader.cache_len(), 0);
+    assert_eq!(int_loader.cache_len(), 0);
+}
+
+#[tokio::test]
+async fn multi_level_executor_driven_dispatch_simulation() {
+    // Models a 3-level GraphQL query:
+    // Level 1: fetch posts -> each post has an author_id
+    // Level 2: fetch authors -> each author has an org_id
+    // Level 3: fetch orgs
+    #[derive(Clone, Default)]
+    struct PostLoader(Arc<AtomicUsize>);
+    impl BatchLoader<u64> for PostLoader {
+        type Value = u64; // author_id
+        type Error = ();
+        async fn load(&self, keys: &[u64]) -> Result<HashMap<u64, u64>, ()> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(keys.iter().map(|&post_id| (post_id, post_id % 5)).collect())
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct AuthorLoader(Arc<AtomicUsize>);
+    impl BatchLoader<u64> for AuthorLoader {
+        type Value = u64; // org_id
+        type Error = ();
+        async fn load(&self, keys: &[u64]) -> Result<HashMap<u64, u64>, ()> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(keys
+                .iter()
+                .map(|&author_id| (author_id, author_id % 2))
+                .collect())
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct OrgLoader(Arc<AtomicUsize>);
+    impl BatchLoader<u64> for OrgLoader {
+        type Value = String;
+        type Error = ();
+        async fn load(&self, keys: &[u64]) -> Result<HashMap<u64, String>, ()> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(keys
+                .iter()
+                .map(|&org_id| (org_id, format!("org-{org_id}")))
+                .collect())
+        }
+    }
+
+    let post_calls = Arc::new(AtomicUsize::new(0));
+    let author_calls = Arc::new(AtomicUsize::new(0));
+    let org_calls = Arc::new(AtomicUsize::new(0));
+
+    let registry = Arc::new(
+        LoaderRegistry::new()
+            .with(DataLoader::new(PostLoader(Arc::clone(&post_calls))))
+            .with(DataLoader::new(AuthorLoader(Arc::clone(&author_calls))))
+            .with(DataLoader::new(OrgLoader(Arc::clone(&org_calls)))),
+    );
+
+    // Spawn 25 concurrent field resolvers that traverse all 3 levels.
+    let mut handles = Vec::new();
+    for post_id in 0..25u64 {
+        let reg = Arc::clone(&registry);
+        handles.push(tokio::spawn(async move {
+            let author_id = reg
+                .get::<u64, PostLoader>()
+                .unwrap()
+                .load(post_id)
+                .await
+                .unwrap()
+                .unwrap();
+            let org_id = reg
+                .get::<u64, AuthorLoader>()
+                .unwrap()
+                .load(author_id)
+                .await
+                .unwrap()
+                .unwrap();
+            reg.get::<u64, OrgLoader>()
+                .unwrap()
+                .load(org_id)
+                .await
+                .unwrap()
+                .unwrap()
+        }));
+    }
+
+    // Executor driver: yield to let all resolvers enqueue the current level, then dispatch_all.
+    let mut waves = 0usize;
+    loop {
+        // Yield several times so all spawned tasks reach their next `.await`.
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        if registry.has_pending() {
+            registry.dispatch_all().await;
+            waves += 1;
+        } else if handles.iter().all(tokio::task::JoinHandle::is_finished) {
+            break;
+        }
+    }
+
+    let mut results = Vec::new();
+    for h in handles {
+        results.push(h.await.unwrap());
+    }
+
+    assert_eq!(results.len(), 25);
+    for (post_id, org_name) in results.iter().enumerate() {
+        let expected_org = ((post_id as u64) % 5) % 2;
+        assert_eq!(org_name, &format!("org-{expected_org}"));
+    }
+    // 25 resolvers across 3 levels should collapse into 1 batch per level (3 waves)!
+    assert_eq!(waves, 3);
+    assert_eq!(post_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(author_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(org_calls.load(Ordering::SeqCst), 1);
+}

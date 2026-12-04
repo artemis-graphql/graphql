@@ -1,0 +1,233 @@
+//! Request-scoped [`LoaderRegistry`] for managing heterogeneous [`DataLoader`]s.
+
+use std::any::{Any, TypeId};
+use std::collections::HashMap;
+use std::future::Future;
+use std::hash::Hash;
+use std::pin::Pin;
+
+use crate::join::JoinAll;
+use crate::loader::{BatchLoader, DataLoader, Dispatchable};
+
+trait RegisteredLoader: Dispatchable + Any + Send + Sync {
+    fn as_any(&self) -> &dyn Any;
+}
+
+impl<K, L> RegisteredLoader for DataLoader<K, L>
+where
+    K: Eq + Hash + Clone + Send + Sync + 'static,
+    L: BatchLoader<K> + 'static,
+{
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// A request-scoped registry of heterogeneous [`DataLoader`] instances.
+///
+/// Loaders are registered once when constructing the request context (either by
+/// their concrete `(K, L)` type or by a string name) and then looked up lock-free
+/// via `&self` during execution. Calling [`LoaderRegistry::dispatch_all`] dispatches
+/// every loader with pending keys concurrently.
+#[derive(Default)]
+pub struct LoaderRegistry {
+    by_type: HashMap<TypeId, usize>,
+    by_name: HashMap<String, usize>,
+    loaders: Vec<Box<dyn RegisteredLoader>>,
+}
+
+impl std::fmt::Debug for LoaderRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoaderRegistry")
+            .field("loader_count", &self.loaders.len())
+            .field("pending_count", &self.pending_count())
+            .finish_non_exhaustive()
+    }
+}
+
+impl LoaderRegistry {
+    /// Create an empty registry.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register a [`DataLoader`] keyed by its concrete `(K, L)` type.
+    ///
+    /// If a loader with the same `(K, L)` was previously registered by type, it is
+    /// replaced.
+    pub fn register<K, L>(&mut self, loader: DataLoader<K, L>) -> &mut Self
+    where
+        K: Eq + Hash + Clone + Send + Sync + 'static,
+        L: BatchLoader<K> + 'static,
+    {
+        let type_id = TypeId::of::<DataLoader<K, L>>();
+        if let Some(&idx) = self.by_type.get(&type_id) {
+            self.loaders[idx] = Box::new(loader);
+        } else {
+            let idx = self.loaders.len();
+            self.loaders.push(Box::new(loader));
+            self.by_type.insert(type_id, idx);
+        }
+        self
+    }
+
+    /// Builder-style variant of [`LoaderRegistry::register`].
+    pub fn with<K, L>(mut self, loader: DataLoader<K, L>) -> Self
+    where
+        K: Eq + Hash + Clone + Send + Sync + 'static,
+        L: BatchLoader<K> + 'static,
+    {
+        self.register(loader);
+        self
+    }
+
+    /// Register a [`DataLoader`] under a string name (useful when registering
+    /// multiple loaders sharing the same `(K, L)` types).
+    ///
+    /// If a loader with the same name was previously registered, it is replaced.
+    pub fn register_named<K, L>(
+        &mut self,
+        name: impl Into<String>,
+        loader: DataLoader<K, L>,
+    ) -> &mut Self
+    where
+        K: Eq + Hash + Clone + Send + Sync + 'static,
+        L: BatchLoader<K> + 'static,
+    {
+        let name = name.into();
+        if let Some(&idx) = self.by_name.get(&name) {
+            self.loaders[idx] = Box::new(loader);
+        } else {
+            let idx = self.loaders.len();
+            self.loaders.push(Box::new(loader));
+            self.by_name.insert(name, idx);
+        }
+        self
+    }
+
+    /// Builder-style variant of [`LoaderRegistry::register_named`].
+    pub fn with_named<K, L>(mut self, name: impl Into<String>, loader: DataLoader<K, L>) -> Self
+    where
+        K: Eq + Hash + Clone + Send + Sync + 'static,
+        L: BatchLoader<K> + 'static,
+    {
+        self.register_named(name, loader);
+        self
+    }
+
+    /// Look up a loader registered by type `(K, L)`.
+    pub fn get<K, L>(&self) -> Option<&DataLoader<K, L>>
+    where
+        K: Eq + Hash + Clone + Send + Sync + 'static,
+        L: BatchLoader<K> + 'static,
+    {
+        let &idx = self.by_type.get(&TypeId::of::<DataLoader<K, L>>())?;
+        self.loaders[idx]
+            .as_any()
+            .downcast_ref::<DataLoader<K, L>>()
+    }
+
+    /// Look up a loader registered by name, downcasting to `DataLoader<K, L>`.
+    ///
+    /// Returns `None` if no loader is registered under `name` or if the types do not match.
+    pub fn get_named<K, L>(&self, name: &str) -> Option<&DataLoader<K, L>>
+    where
+        K: Eq + Hash + Clone + Send + Sync + 'static,
+        L: BatchLoader<K> + 'static,
+    {
+        let &idx = self.by_name.get(name)?;
+        self.loaders[idx]
+            .as_any()
+            .downcast_ref::<DataLoader<K, L>>()
+    }
+
+    /// Number of registered loaders.
+    pub fn len(&self) -> usize {
+        self.loaders.len()
+    }
+
+    /// Returns `true` if no loaders are registered.
+    pub fn is_empty(&self) -> bool {
+        self.loaders.is_empty()
+    }
+
+    /// Returns `true` if any registered loader has keys queued for dispatch.
+    pub fn has_pending(&self) -> bool {
+        self.loaders.iter().any(|loader| loader.has_pending())
+    }
+
+    /// Total number of queued keys across all registered loaders.
+    pub fn pending_count(&self) -> usize {
+        self.loaders
+            .iter()
+            .map(|loader| loader.pending_count())
+            .sum()
+    }
+
+    /// Clear caches on all registered loaders.
+    pub fn clear_all(&self) {
+        for loader in &self.loaders {
+            loader.clear_all();
+        }
+    }
+
+    /// Dispatch a single wave across all registered loaders that currently have pending keys.
+    ///
+    /// Pending loaders are dispatched concurrently. Returns the total number of queued keys
+    /// dispatched across all loaders in this wave (`0` if nothing was pending).
+    pub async fn dispatch_all(&self) -> usize {
+        let mut pending: Vec<&dyn RegisteredLoader> = Vec::new();
+        for loader in &self.loaders {
+            if loader.has_pending() {
+                pending.push(loader.as_ref());
+            }
+        }
+
+        match pending.len() {
+            0 => 0,
+            1 => pending[0].dispatch_boxed().await,
+            _ => {
+                let futs: Vec<Pin<Box<dyn Future<Output = usize> + Send + '_>>> = pending
+                    .into_iter()
+                    .map(Dispatchable::dispatch_boxed)
+                    .collect();
+                JoinAll::new(futs).await.into_iter().sum()
+            }
+        }
+    }
+
+    /// Repeatedly call [`LoaderRegistry::dispatch_all`] until no registered loader
+    /// has any remaining pending keys.
+    ///
+    /// Useful when a batch loader triggers secondary loads against another registered
+    /// loader. Returns the total number of keys dispatched across all waves.
+    pub async fn dispatch_until_empty(&self) -> usize {
+        let mut total = 0;
+        loop {
+            let dispatched = self.dispatch_all().await;
+            if dispatched == 0 {
+                break;
+            }
+            total += dispatched;
+        }
+        total
+    }
+}
+
+impl Dispatchable for LoaderRegistry {
+    fn has_pending(&self) -> bool {
+        LoaderRegistry::has_pending(self)
+    }
+
+    fn pending_count(&self) -> usize {
+        LoaderRegistry::pending_count(self)
+    }
+
+    fn dispatch_boxed(&self) -> Pin<Box<dyn Future<Output = usize> + Send + '_>> {
+        Box::pin(self.dispatch_all())
+    }
+
+    fn clear_all(&self) {
+        LoaderRegistry::clear_all(self);
+    }
+}

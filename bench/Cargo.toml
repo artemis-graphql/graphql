@@ -1,0 +1,13 @@
+[package]
+name = "artemis-bench"
+description = "Internal benchmark corpora, allocation counters, and percentile helpers for Artemis"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hdrhistogram = { workspace = true }

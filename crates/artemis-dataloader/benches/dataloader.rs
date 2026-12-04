@@ -1,0 +1,335 @@
+//! Criterion latency benchmarks for `artemis-dataloader`.
+#![allow(missing_docs)]
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::hint::black_box;
+use std::pin::pin;
+use std::sync::Arc;
+use std::task::{Context, Poll, Wake, Waker};
+use std::thread;
+
+use artemis_bench::corpora::dataloader::{duplicated_keys, unique_keys, zipf_keys};
+use artemis_dataloader::{BatchLoader, DataLoader, LoaderConfig, LoaderRegistry};
+use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+
+/// Zero-overhead `std`-only `block_on` so Criterion measures pure dataloader
+/// overhead without async runtime scheduling noise.
+fn block_on<F: Future>(future: F) -> F::Output {
+    struct ThreadWaker(thread::Thread);
+    impl Wake for ThreadWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+
+    thread_local! {
+        static WAKER: Waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
+    }
+
+    WAKER.with(|waker| {
+        let mut cx = Context::from_waker(waker);
+        let mut fut = pin!(future);
+        loop {
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(out) => return out,
+                Poll::Pending => thread::park(),
+            }
+        }
+    })
+}
+
+#[derive(Clone, Copy, Default)]
+struct IdentityLoader;
+
+impl BatchLoader<u64> for IdentityLoader {
+    type Value = u64;
+    type Error = ();
+
+    async fn load(&self, keys: &[u64]) -> Result<HashMap<u64, u64>, ()> {
+        let mut map = HashMap::with_capacity(keys.len());
+        for &k in keys {
+            map.insert(k, k.wrapping_mul(31));
+        }
+        Ok(map)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct ModLoader(u64);
+
+impl BatchLoader<u64> for ModLoader {
+    type Value = u64;
+    type Error = ();
+
+    async fn load(&self, keys: &[u64]) -> Result<HashMap<u64, u64>, ()> {
+        let mut map = HashMap::with_capacity(keys.len());
+        for &k in keys {
+            map.insert(k, k % self.0);
+        }
+        Ok(map)
+    }
+}
+
+fn bench_enqueue_load_vs_load_many(c: &mut Criterion) {
+    let mut group = c.benchmark_group("enqueue");
+    for &size in &[100usize, 1_000] {
+        let uniq = unique_keys(size);
+        let dups = duplicated_keys(size, (size / 20).max(1), 42);
+        group.throughput(Throughput::Elements(size as u64));
+
+        group.bench_with_input(BenchmarkId::new("load_unique", size), &uniq, |b, keys| {
+            b.iter(|| {
+                let loader = DataLoader::new(IdentityLoader);
+                let mut futs = Vec::with_capacity(keys.len());
+                for &k in keys {
+                    futs.push(loader.load(k));
+                }
+                black_box((loader, futs))
+            });
+        });
+
+        group.bench_with_input(
+            BenchmarkId::new("load_many_unique", size),
+            &uniq,
+            |b, keys| {
+                b.iter(|| {
+                    let loader = DataLoader::new(IdentityLoader);
+                    let fut = loader.load_many(keys.iter().copied());
+                    black_box((loader, fut))
+                });
+            },
+        );
+
+        group.bench_with_input(BenchmarkId::new("load_high_dup", size), &dups, |b, keys| {
+            b.iter(|| {
+                let loader = DataLoader::new(IdentityLoader);
+                let mut futs = Vec::with_capacity(keys.len());
+                for &k in keys {
+                    futs.push(loader.load(k));
+                }
+                black_box((loader, futs))
+            });
+        });
+
+        group.bench_with_input(
+            BenchmarkId::new("load_many_high_dup", size),
+            &dups,
+            |b, keys| {
+                b.iter(|| {
+                    let loader = DataLoader::new(IdentityLoader);
+                    let fut = loader.load_many(keys.iter().copied());
+                    black_box((loader, fut))
+                });
+            },
+        );
+    }
+    group.finish();
+}
+
+fn bench_cache_hit_vs_miss(c: &mut Criterion) {
+    let mut group = c.benchmark_group("cache");
+    let keys = unique_keys(1_000);
+    group.throughput(Throughput::Elements(keys.len() as u64));
+
+    let warm_loader = DataLoader::new(IdentityLoader);
+    warm_loader.prime_many(keys.iter().map(|&k| (k, k * 31)));
+
+    group.bench_function("hit_load_1000", |b| {
+        b.iter(|| {
+            let mut sum = 0u64;
+            for &k in &keys {
+                if let Ok(Some(v)) = block_on(warm_loader.load(k)) {
+                    sum = sum.wrapping_add(v);
+                }
+            }
+            black_box(sum)
+        });
+    });
+
+    group.bench_function("hit_load_many_1000", |b| {
+        b.iter(|| {
+            let map = block_on(warm_loader.load_many(keys.iter().copied())).unwrap();
+            black_box(map.len())
+        });
+    });
+
+    group.bench_function("miss_load_and_dispatch_1000", |b| {
+        b.iter(|| {
+            let loader = DataLoader::new(IdentityLoader);
+            let futs: Vec<_> = keys.iter().map(|&k| loader.load(k)).collect();
+            let dispatched = block_on(loader.dispatch());
+            let mut sum = 0u64;
+            for fut in futs {
+                if let Ok(Some(v)) = block_on(fut) {
+                    sum = sum.wrapping_add(v);
+                }
+            }
+            black_box((dispatched, sum))
+        });
+    });
+
+    group.finish();
+}
+
+fn bench_duplication_and_batch_size(c: &mut Criterion) {
+    let mut group = c.benchmark_group("batching");
+    let count = 1_000usize;
+    let uniq = unique_keys(count);
+    let high_dup = duplicated_keys(count, 50, 7);
+    let zipf = zipf_keys(count, 200, 1.1, 7);
+    group.throughput(Throughput::Elements(count as u64));
+
+    for (label, keys) in [
+        ("unique_1000", &uniq),
+        ("dup_95pct_1000", &high_dup),
+        ("zipf_1000", &zipf),
+    ] {
+        group.bench_with_input(BenchmarkId::new("cached", label), keys, |b, keys| {
+            b.iter(|| {
+                let loader = DataLoader::new(IdentityLoader);
+                let futs: Vec<_> = keys.iter().map(|&k| loader.load(k)).collect();
+                let n = block_on(loader.dispatch());
+                let mut sum = 0u64;
+                for fut in futs {
+                    sum = sum.wrapping_add(block_on(fut).unwrap().unwrap_or(0));
+                }
+                black_box((n, sum))
+            });
+        });
+
+        group.bench_with_input(
+            BenchmarkId::new("uncached_dedup", label),
+            keys,
+            |b, keys| {
+                b.iter(|| {
+                    let loader = DataLoader::with_config(
+                        IdentityLoader,
+                        LoaderConfig::new()
+                            .with_caching(false)
+                            .with_deduplication(true),
+                    );
+                    let futs: Vec<_> = keys.iter().map(|&k| loader.load(k)).collect();
+                    let n = block_on(loader.dispatch());
+                    let mut sum = 0u64;
+                    for fut in futs {
+                        sum = sum.wrapping_add(block_on(fut).unwrap().unwrap_or(0));
+                    }
+                    black_box((n, sum))
+                });
+            },
+        );
+    }
+
+    for &max_batch in &[1_000usize, 250, 100, 32] {
+        group.bench_with_input(
+            BenchmarkId::new("max_batch_size", max_batch),
+            &uniq,
+            |b, keys| {
+                b.iter(|| {
+                    let loader = DataLoader::with_config(
+                        IdentityLoader,
+                        LoaderConfig::new().with_max_batch_size(max_batch),
+                    );
+                    let futs: Vec<_> = keys.iter().map(|&k| loader.load(k)).collect();
+                    let n = block_on(loader.dispatch());
+                    let mut sum = 0u64;
+                    for fut in futs {
+                        sum = sum.wrapping_add(block_on(fut).unwrap().unwrap_or(0));
+                    }
+                    black_box((n, sum))
+                });
+            },
+        );
+    }
+
+    group.finish();
+}
+
+fn bench_dispatch_scaling(c: &mut Criterion) {
+    let mut group = c.benchmark_group("dispatch_scaling");
+    for &size in &[10usize, 100, 1_000, 10_000] {
+        let keys = unique_keys(size);
+        group.throughput(Throughput::Elements(size as u64));
+
+        group.bench_with_input(BenchmarkId::new("single_loader", size), &keys, |b, keys| {
+            b.iter(|| {
+                let loader = DataLoader::new(IdentityLoader);
+                let futs: Vec<_> = keys.iter().map(|&k| loader.load(k)).collect();
+                let n = block_on(loader.dispatch());
+                let mut sum = 0u64;
+                for fut in futs {
+                    sum = sum.wrapping_add(block_on(fut).unwrap().unwrap_or(0));
+                }
+                black_box((n, sum))
+            });
+        });
+    }
+    group.finish();
+}
+
+fn bench_nested_registry_levels(c: &mut Criterion) {
+    let mut group = c.benchmark_group("nested_levels");
+    for &fanout in &[100usize, 1_000] {
+        let keys = unique_keys(fanout);
+        // 3 levels of loads per root key
+        group.throughput(Throughput::Elements((fanout * 3) as u64));
+
+        group.bench_with_input(
+            BenchmarkId::new("registry_3_levels", fanout),
+            &keys,
+            |b, root_keys| {
+                b.iter(|| {
+                    let registry = LoaderRegistry::new()
+                        .with_named("posts", DataLoader::new(ModLoader(128)))
+                        .with_named("authors", DataLoader::new(ModLoader(32)))
+                        .with_named("orgs", DataLoader::new(IdentityLoader));
+
+                    let posts = registry.get_named::<u64, ModLoader>("posts").unwrap();
+                    let authors = registry.get_named::<u64, ModLoader>("authors").unwrap();
+                    let orgs = registry.get_named::<u64, IdentityLoader>("orgs").unwrap();
+
+                    // Level 1: posts -> author_ids
+                    let l1: Vec<_> = root_keys.iter().map(|&k| posts.load(k)).collect();
+                    let d1 = block_on(registry.dispatch_all());
+                    let author_ids: Vec<_> = l1
+                        .into_iter()
+                        .map(|f| block_on(f).unwrap().unwrap())
+                        .collect();
+
+                    // Level 2: authors -> org_ids
+                    let l2: Vec<_> = author_ids.iter().map(|&k| authors.load(k)).collect();
+                    let d2 = block_on(registry.dispatch_all());
+                    let org_ids: Vec<_> = l2
+                        .into_iter()
+                        .map(|f| block_on(f).unwrap().unwrap())
+                        .collect();
+
+                    // Level 3: orgs -> values
+                    let l3: Vec<_> = org_ids.iter().map(|&k| orgs.load(k)).collect();
+                    let d3 = block_on(registry.dispatch_all());
+                    let sum: u64 = l3
+                        .into_iter()
+                        .map(|f| block_on(f).unwrap().unwrap())
+                        .fold(0u64, u64::wrapping_add);
+
+                    black_box((d1 + d2 + d3, sum))
+                });
+            },
+        );
+    }
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    bench_enqueue_load_vs_load_many,
+    bench_cache_hit_vs_miss,
+    bench_duplication_and_batch_size,
+    bench_dispatch_scaling,
+    bench_nested_registry_levels,
+);
+criterion_main!(benches);

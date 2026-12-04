@@ -1,0 +1,44 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/*",
+    "bench",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+# License TBD (see plan.md; MIT OR Apache-2.0 is the Rust default).
+repository = "https://github.com/artemis-graphql/artemis"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+# Pragmatic allows for pedantic lints that add noise in data/benchmark code.
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+return_self_not_must_use = "allow"
+
+[workspace.dependencies]
+artemis-bench = { path = "bench" }
+artemis-dataloader = { path = "crates/artemis-dataloader" }
+criterion = { version = "0.5", features = ["html_reports"] }
+hdrhistogram = "7.5"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
+
+[profile.profiling]
+inherits = "release"
+debug = true
+strip = false

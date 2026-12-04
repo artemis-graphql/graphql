@@ -1,0 +1,29 @@
+[package]
+name = "artemis-dataloader"
+description = "Runtime-agnostic GraphQL DataLoader with batching, deduplication, caching, and explicit dispatch"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# Intentionally dependency-free (std only) and runtime-agnostic.
+
+[dev-dependencies]
+artemis-bench = { workspace = true }
+criterion = { workspace = true }
+tokio = { workspace = true }
+
+[[bench]]
+name = "dataloader"
+harness = false
+
+[[bench]]
+name = "allocs"
+harness = false
+
+[[bench]]
+name = "tail_latency"
+harness = false
