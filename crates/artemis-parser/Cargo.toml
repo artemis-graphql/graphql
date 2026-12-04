@@ -1,0 +1,24 @@
+[package]
+name = "artemis-parser"
+description = "Dependency-free GraphQL lexer, recursive-descent parser, AST, and printer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# Intentionally dependency-free (std only).
+
+[dev-dependencies]
+artemis-bench = { workspace = true }
+criterion = { workspace = true }
+
+[[bench]]
+name = "parser"
+harness = false
+
+[[bench]]
+name = "allocs"
+harness = false
