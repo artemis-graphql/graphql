@@ -21,14 +21,28 @@ use std::task::{Context, Poll, Waker};
 /// altogether.
 pub(crate) struct Batch<V, E> {
     fast_outcome: OnceLock<FastOutcome<V, E>>,
-    chunked: OnceLock<ChunkedOutcome<V, E>>,
+    chunked: OnceLock<Box<ChunkedOutcome<V, E>>>,
     has_waiters: AtomicBool,
     state: Mutex<BatchInner>,
 }
 
 struct ChunkedOutcome<V, E> {
     chunk_size: usize,
+    /// `chunk_size.trailing_zeros()` when `chunk_size` is a power of two, else `u8::MAX`.
+    chunk_shift: u8,
+    chunk_mask: usize,
     chunks: Box<[OnceLock<FastOutcome<V, E>>]>,
+}
+
+impl<V, E> ChunkedOutcome<V, E> {
+    #[inline]
+    fn split_index(&self, idx: usize) -> (usize, usize) {
+        if self.chunk_shift == u8::MAX {
+            (idx / self.chunk_size, idx % self.chunk_size)
+        } else {
+            (idx >> self.chunk_shift, idx & self.chunk_mask)
+        }
+    }
 }
 
 enum FastOutcome<V, E> {
@@ -77,34 +91,54 @@ impl<V, E> Batch<V, E> {
         if let Some(outcome) = self.fast_outcome.get() {
             return Some(read_fast_outcome(outcome, slot_idx));
         }
-        self.try_read_chunked(slot_idx)
+        if let Some(chunked) = self.chunked.get() {
+            return read_chunked_outcome(chunked, slot_idx);
+        }
+        None
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn read_chunked_outcome<V: Clone, E: Clone>(
+    chunked: &ChunkedOutcome<V, E>,
+    slot_idx: u32,
+) -> Option<Result<Option<V>, E>> {
+    let (chunk_idx, offset) = chunked.split_index(slot_idx as usize);
+    let outcome = chunked.chunks[chunk_idx].get()?;
+    Some(read_fast_outcome(
+        outcome,
+        u32::try_from(offset).expect("chunk offset exceeds u32::MAX"),
+    ))
+}
+
+impl<V, E> Batch<V, E> {
+    /// Publish that a waiter is about to re-check outcomes and register under
+    /// `self.state`.
+    ///
+    /// Pairs with [`Self::has_waiters_after_publish`] via full `SeqCst` fences on
+    /// both sides (Dekker pattern): on ARMv8.3+ (`FEAT_LRCPC`), `OnceLock::get`
+    /// compiles to `LDAPR` (`Acquire`), which can reorder ahead of a bare `STLR`
+    /// (`SeqCst` store) without an explicit `fence(Ordering::SeqCst)`.
+    #[inline]
+    fn mark_has_waiters(&self) {
+        self.has_waiters.store(true, Ordering::Relaxed);
+        fence(Ordering::SeqCst);
     }
 
-    #[cold]
-    #[inline(never)]
-    fn try_read_chunked(&self, slot_idx: u32) -> Option<Result<Option<V>, E>>
-    where
-        V: Clone,
-        E: Clone,
-    {
-        let chunked = self.chunked.get()?;
-        let idx = slot_idx as usize;
-        let chunk_idx = idx / chunked.chunk_size;
-        let offset = idx % chunked.chunk_size;
-        let outcome = chunked.chunks[chunk_idx].get()?;
-        Some(read_fast_outcome(
-            outcome,
-            u32::try_from(offset).expect("chunk offset exceeds u32::MAX"),
-        ))
+    /// Check whether any waiter may have registered after publishing an outcome
+    /// via `OnceLock::set` (`Release`).
+    #[inline]
+    fn has_waiters_after_publish(&self) -> bool {
+        fence(Ordering::SeqCst);
+        self.has_waiters.load(Ordering::Relaxed)
     }
 
     fn set_fast_outcome(&self, outcome: FastOutcome<V, E>) {
         if self.fast_outcome.set(outcome).is_err() {
             return;
         }
-        // Pairs with the `SeqCst` store to `has_waiters` in `LoadFuture::poll`.
-        fence(Ordering::SeqCst);
-        if self.has_waiters.load(Ordering::SeqCst) {
+        if self.has_waiters_after_publish() {
             let waiters = {
                 let mut guard = self
                     .state
@@ -123,10 +157,17 @@ impl<V, E> Batch<V, E> {
     pub(crate) fn init_chunks(&self, num_chunks: usize, chunk_size: usize) {
         let mut chunks = Vec::with_capacity(num_chunks);
         chunks.resize_with(num_chunks, OnceLock::new);
-        let _ = self.chunked.set(ChunkedOutcome {
+        let chunk_shift = if chunk_size.is_power_of_two() {
+            u8::try_from(chunk_size.trailing_zeros()).expect("shift fits in u8")
+        } else {
+            u8::MAX
+        };
+        let _ = self.chunked.set(Box::new(ChunkedOutcome {
             chunk_size,
+            chunk_shift,
+            chunk_mask: chunk_size - 1,
             chunks: chunks.into_boxed_slice(),
-        });
+        }));
     }
 
     /// Resolve a contiguous chunk `[start..start + values.len()]` in a multi-chunk batch
@@ -156,9 +197,7 @@ impl<V, E> Batch<V, E> {
         if chunked.chunks[chunk_idx].set(outcome).is_err() {
             return;
         }
-        // Pairs with the `SeqCst` store to `has_waiters` in waiter registration.
-        fence(Ordering::SeqCst);
-        if self.has_waiters.load(Ordering::SeqCst) {
+        if self.has_waiters_after_publish() {
             let to_wake = {
                 let mut guard = self
                     .state
@@ -182,8 +221,7 @@ impl<V, E> Batch<V, E> {
             for slot in &chunked.chunks {
                 let _ = slot.set(FastOutcome::Aborted);
             }
-            fence(Ordering::SeqCst);
-            if self.has_waiters.load(Ordering::SeqCst) {
+            if self.has_waiters_after_publish() {
                 let waiters = {
                     let mut guard = self
                         .state
@@ -318,9 +356,8 @@ where
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-                // Publish that a waiter is entering before re-checking outcomes,
-                // pairing with the `SeqCst` fence + load in `Batch::set_*_outcome`.
-                batch.has_waiters.store(true, Ordering::SeqCst);
+                // Publish that a waiter is entering before re-checking outcomes.
+                batch.mark_has_waiters();
 
                 if let Some(out) = batch.try_read_fast(*slot_idx) {
                     drop(guard);
@@ -600,8 +637,7 @@ where
         if let Some(chunked) = batch.chunked.get() {
             let start = start_slot as usize;
             for offset in 0..keys.len() {
-                let idx = start + offset;
-                let chunk_idx = idx / chunked.chunk_size;
+                let (chunk_idx, _) = chunked.split_index(start + offset);
                 match chunked.chunks[chunk_idx].get() {
                     Some(FastOutcome::Resolved(_)) => {}
                     Some(FastOutcome::Failed(err)) => return Err(err.clone()),
@@ -621,9 +657,7 @@ where
                 results.reserve(keys.len());
             }
             for (offset, key) in keys.drain(..).enumerate() {
-                let idx = start + offset;
-                let chunk_idx = idx / chunked.chunk_size;
-                let in_chunk = idx % chunked.chunk_size;
+                let (chunk_idx, in_chunk) = chunked.split_index(start + offset);
                 if let Some(FastOutcome::Resolved(vals)) = chunked.chunks[chunk_idx].get()
                     && let Some(val) = &vals[in_chunk]
                 {
@@ -647,7 +681,7 @@ where
         .state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    batch.has_waiters.store(true, Ordering::SeqCst);
+    batch.mark_has_waiters();
 
     if let Some(outcome) = batch.fast_outcome.get() {
         let res = resolve_contiguous_fast(outcome, start_slot, keys, results);
@@ -721,7 +755,7 @@ where
         .state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    batch.has_waiters.store(true, Ordering::SeqCst);
+    batch.mark_has_waiters();
 
     if let Some(outcome) = batch.fast_outcome.get() {
         let res = resolve_indexed_fast(outcome, entries, results);
@@ -999,8 +1033,7 @@ fn poll_ordered_contiguous_slow<V: Clone, E: Clone>(
             let start = start_slot as usize;
             let count = len as usize;
             for offset in 0..count {
-                let idx = start + offset;
-                let chunk_idx = idx / chunked.chunk_size;
+                let (chunk_idx, _) = chunked.split_index(start + offset);
                 match chunked.chunks[chunk_idx].get() {
                     Some(FastOutcome::Resolved(_)) => {}
                     Some(FastOutcome::Failed(err)) => return Err(err.clone()),
@@ -1018,9 +1051,7 @@ fn poll_ordered_contiguous_slow<V: Clone, E: Clone>(
             }
             let mut out = Vec::with_capacity(count);
             for offset in 0..count {
-                let idx = start + offset;
-                let chunk_idx = idx / chunked.chunk_size;
-                let in_chunk = idx % chunked.chunk_size;
+                let (chunk_idx, in_chunk) = chunked.split_index(start + offset);
                 if let Some(FastOutcome::Resolved(vals)) = chunked.chunks[chunk_idx].get() {
                     out.push(vals[in_chunk].clone());
                 }
@@ -1042,7 +1073,7 @@ fn poll_ordered_contiguous_slow<V: Clone, E: Clone>(
         .state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    batch.has_waiters.store(true, Ordering::SeqCst);
+    batch.mark_has_waiters();
 
     if let Some(outcome) = batch.fast_outcome.get() {
         let res = resolve_ordered_contiguous_fast(outcome, start_slot, len);
@@ -1108,7 +1139,7 @@ fn poll_ordered_indexed_slow<V: Clone, E: Clone>(
         .state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    batch.has_waiters.store(true, Ordering::SeqCst);
+    batch.mark_has_waiters();
 
     if let Some(outcome) = batch.fast_outcome.get() {
         let res = resolve_ordered_indexed_fast(outcome, entries);

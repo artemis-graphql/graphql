@@ -862,3 +862,165 @@ async fn clear_all_while_batch_in_flight_does_not_collide_batch_ids() {
     assert_eq!(loader.load(1).await.unwrap(), Some(101));
     assert!(!loader.has_pending());
 }
+
+#[tokio::test]
+async fn chunked_dispatch_partial_async_and_partial_error() {
+    // 1. Chunk 0 completes immediately while chunk 1 yields Pending: chunk 0's
+    //    waiters must resolve before chunk 1 is released (`flush_unified_prefix`).
+    struct FirstSyncSecondAsync {
+        second_entered: Arc<Notify>,
+        release_second: Arc<Notify>,
+    }
+
+    impl BatchLoader<u64> for FirstSyncSecondAsync {
+        type Value = u64;
+        type Error = &'static str;
+
+        fn load(
+            &self,
+            keys: &[u64],
+        ) -> impl Future<Output = Result<HashMap<u64, u64>, &'static str>> + Send {
+            let map: HashMap<u64, u64> = keys.iter().map(|&k| (k, k * 10)).collect();
+            let is_second = keys.contains(&2);
+            let entered = Arc::clone(&self.second_entered);
+            let release = Arc::clone(&self.release_second);
+            async move {
+                if is_second {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+                Ok(map)
+            }
+        }
+    }
+
+    // 2. Chunk 0 succeeds while chunk 1 fails on the first poll: partial error
+    //    isolation must keep chunk 0 Ok and fail/evict chunk 1.
+    struct FailSecondChunk {
+        fail_two: Arc<AtomicBool>,
+    }
+
+    impl BatchLoader<u64> for FailSecondChunk {
+        type Value = u64;
+        type Error = &'static str;
+
+        fn load(
+            &self,
+            keys: &[u64],
+        ) -> impl Future<Output = Result<HashMap<u64, u64>, &'static str>> + Send {
+            if self.fail_two.load(Ordering::SeqCst) && keys.contains(&2) {
+                return std::future::ready(Err("chunk 1 failed"));
+            }
+            let map: HashMap<u64, u64> = keys.iter().map(|&k| (k, k * 10)).collect();
+            std::future::ready(Ok(map))
+        }
+    }
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let loader = DataLoader::with_config(
+        FirstSyncSecondAsync {
+            second_entered: Arc::clone(&entered),
+            release_second: Arc::clone(&release),
+        },
+        LoaderConfig::new().with_max_batch_size(2),
+    );
+
+    let f0 = loader.load(0);
+    let f1 = loader.load(1);
+    let f2 = loader.load(2);
+    let f3 = loader.load(3);
+
+    let dispatch_task = {
+        let loader = loader.clone();
+        tokio::spawn(async move { loader.dispatch().await })
+    };
+
+    entered.notified().await;
+    // Chunk 0 must already be resolved while chunk 1 is still blocked.
+    assert_eq!(f0.await.unwrap(), Some(0));
+    assert_eq!(f1.await.unwrap(), Some(10));
+
+    release.notify_one();
+    assert_eq!(dispatch_task.await.unwrap(), 4);
+    assert_eq!(f2.await.unwrap(), Some(20));
+    assert_eq!(f3.await.unwrap(), Some(30));
+
+    let fail_two = Arc::new(AtomicBool::new(true));
+    let loader = DataLoader::with_config(
+        FailSecondChunk {
+            fail_two: Arc::clone(&fail_two),
+        },
+        LoaderConfig::new().with_max_batch_size(2),
+    );
+
+    let f0 = loader.load(0);
+    let f1 = loader.load(1);
+    let f2 = loader.load(2);
+    let f3 = loader.load(3);
+
+    assert_eq!(loader.dispatch().await, 4);
+    assert_eq!(f0.await.unwrap(), Some(0));
+    assert_eq!(f1.await.unwrap(), Some(10));
+    assert_eq!(f2.await, Err("chunk 1 failed"));
+    assert_eq!(f3.await, Err("chunk 1 failed"));
+
+    // Failed chunk keys were evicted and can be retried cleanly.
+    fail_two.store(false, Ordering::SeqCst);
+    let retry = loader.load(2);
+    assert_eq!(loader.dispatch().await, 1);
+    assert_eq!(retry.await.unwrap(), Some(20));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_poll_and_dispatch_no_missed_wakeups() {
+    #[derive(Clone, Copy)]
+    struct FastIdentity;
+
+    impl BatchLoader<u64> for FastIdentity {
+        type Value = u64;
+        type Error = ();
+
+        fn load(&self, keys: &[u64]) -> impl Future<Output = Result<HashMap<u64, u64>, ()>> + Send {
+            let map = keys.iter().map(|&k| (k, k.wrapping_mul(31))).collect();
+            std::future::ready(Ok(map))
+        }
+    }
+
+    let run = async {
+        for round in 0..80 {
+            let config = if round % 2 == 0 {
+                LoaderConfig::new()
+            } else {
+                LoaderConfig::new().with_max_batch_size(16)
+            };
+            let loader = DataLoader::with_config(FastIdentity, config);
+
+            let mut handles = Vec::with_capacity(64);
+            for k in 0..64u64 {
+                let l = loader.clone();
+                handles.push(tokio::spawn(async move {
+                    l.load(k % 32).await.unwrap().unwrap()
+                }));
+            }
+
+            loop {
+                tokio::task::yield_now().await;
+                if loader.has_pending() {
+                    loader.dispatch().await;
+                } else if handles.iter().all(tokio::task::JoinHandle::is_finished) {
+                    break;
+                }
+            }
+
+            for (idx, h) in handles.into_iter().enumerate() {
+                let k = (idx as u64) % 32;
+                assert_eq!(h.await.unwrap(), k.wrapping_mul(31));
+            }
+        }
+    };
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), run)
+        .await
+        .expect("concurrent poll/dispatch deadlocked (missed wakeup)");
+}

@@ -7,9 +7,9 @@ use std::hash::Hash;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 
 use crate::hash::{FastBuildHasher, FastHashMap};
-use crate::join::JoinAllUnit;
 use crate::slot::{
     Batch, LoadFuture, LoadManyFuture, LoadManyOrderedFuture, LoadManyOrderedState,
     LoadManyPending, OrderedEntry, OrderedSlot,
@@ -493,11 +493,17 @@ where
                     CacheEntry::ResolvedSome(val) => LoadFuture::ready(Ok(Some(val.clone()))),
                     CacheEntry::ResolvedNone => LoadFuture::ready(Ok(None)),
                     CacheEntry::Batch { batch_id, slot_idx } => {
-                        let batch = state.batches.get(*batch_id);
-                        if let Some(res) = batch.try_read_fast(*slot_idx) {
-                            LoadFuture::ready(res)
+                        if let Some(pb) = &state.pending_batch
+                            && pb.id == *batch_id
+                        {
+                            LoadFuture::pending(Arc::clone(&pb.batch), *slot_idx)
                         } else {
-                            LoadFuture::pending(Arc::clone(batch), *slot_idx)
+                            let batch = state.batches.get(*batch_id);
+                            if let Some(res) = batch.try_read_fast(*slot_idx) {
+                                LoadFuture::ready(res)
+                            } else {
+                                LoadFuture::pending(Arc::clone(batch), *slot_idx)
+                            }
                         }
                     }
                 },
@@ -512,6 +518,10 @@ where
                     let batch = Arc::clone(batch_ref);
                     state.pending_keys.push(vac.key().clone());
                     vac.insert(CacheEntry::Batch { batch_id, slot_idx });
+                    let len = state.cache.len();
+                    if len >= 28 && len == state.cache.capacity() {
+                        grow_cached_4x(state, len);
+                    }
                     LoadFuture::pending(batch, slot_idx)
                 }
             };
@@ -545,6 +555,10 @@ where
                     ));
                     state.pending_keys.push(vac.key().clone());
                     vac.insert(slot_idx);
+                    let len = state.pending_index.len();
+                    if len >= 28 && len == state.pending_index.capacity() {
+                        grow_uncached_dedup_4x(state, len);
+                    }
                     LoadFuture::pending(batch, slot_idx)
                 }
             };
@@ -749,9 +763,9 @@ where
             let may_have_dups = state.pending_may_have_dups;
             state.pending_may_have_dups = false;
             let pending_index = if state.pending_index.is_empty() {
-                HashMap::with_hasher(FastBuildHasher::new())
+                None
             } else {
-                std::mem::take(&mut state.pending_index)
+                Some(std::mem::take(&mut state.pending_index))
             };
             (
                 keys,
@@ -775,32 +789,19 @@ where
         let max_batch = self.inner.config.effective_max_batch_size();
         match max_batch {
             Some(chunk_size) if keys.len() > chunk_size => {
-                let num_chunks = keys.len().div_ceil(chunk_size);
-                batch.init_chunks(num_chunks, chunk_size);
-                let mut futs: Vec<Pin<Box<dyn Future<Output = ()> + Send + '_>>> =
-                    Vec::with_capacity(num_chunks);
-                for (chunk_idx, chunk_keys) in keys.chunks(chunk_size).enumerate() {
-                    let start = chunk_idx * chunk_size;
-                    let inner = &self.inner;
-                    let batch_ref = &batch;
-                    let pending_index_ref = &pending_index;
-                    futs.push(Box::pin(async move {
-                        let result = inner.loader.load(chunk_keys).await;
-                        resolve_chunk(
-                            inner,
-                            chunk_keys,
-                            batch_id,
-                            batch_epoch,
-                            batch_ref,
-                            pending_index_ref,
-                            chunk_idx,
-                            start,
-                            result,
-                            may_have_dups,
-                        );
-                    }));
-                }
-                JoinAllUnit::new(futs).await;
+                // Box the chunked dispatch future so the non-chunked `dispatch()`
+                // state machine stays compact.
+                Box::pin(dispatch_chunked(
+                    &self.inner,
+                    &keys,
+                    batch_id,
+                    batch_epoch,
+                    &batch,
+                    pending_index.as_ref(),
+                    chunk_size,
+                    may_have_dups,
+                ))
+                .await;
             }
             _ => {
                 let result = self.inner.loader.load(&keys).await;
@@ -810,7 +811,7 @@ where
                     batch_id,
                     batch_epoch,
                     &batch,
-                    &pending_index,
+                    pending_index.as_ref(),
                     result,
                     may_have_dups,
                 );
@@ -833,10 +834,28 @@ fn reserve_initial_cached<K: Eq + Hash, V, E>(state: &mut LoaderState<K, V, E>) 
 
 #[cold]
 #[inline(never)]
+fn grow_cached_4x<K: Eq + Hash, V, E>(state: &mut LoaderState<K, V, E>, len: usize) {
+    if len <= 1_792 {
+        // Jump 4x across medium batch sizes (32 -> 128 -> 512 -> 2048 -> 8192)
+        // to cut rehashing work by ~65% without over-allocating small batches.
+        state.cache.reserve(len * 3);
+    }
+}
+
+#[cold]
+#[inline(never)]
 fn reserve_initial_uncached_dedup<K: Eq + Hash, V, E>(state: &mut LoaderState<K, V, E>) {
     state.pending_index.reserve(14);
     if state.pending_keys.capacity() == 0 {
         state.pending_keys.reserve(16);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn grow_uncached_dedup_4x<K: Eq + Hash, V, E>(state: &mut LoaderState<K, V, E>, len: usize) {
+    if len <= 1_792 {
+        state.pending_index.reserve(len * 3);
     }
 }
 
@@ -855,7 +874,7 @@ where
     let mut keys_vec = Vec::with_capacity(lower.min(64));
     if lower > 0 {
         state.cache.reserve(lower.min(28));
-        state.pending_keys.reserve(lower.min(32));
+        state.pending_keys.reserve(lower.min(28));
     }
     let mut batch: Option<(u32, Arc<Batch<V, E>>)> = None;
     let mut seen = 0usize;
@@ -883,10 +902,11 @@ where
                 slot_idx,
             });
             keys_vec.push(key_for_pending);
-            // Adaptively reserve for large mostly-unique batches without
-            // over-allocating for high-duplication inputs.
-            if seen == 32 && unique >= 28 && lower > 32 {
-                let remaining = lower - 32;
+            // Adaptively reserve right at the initial 28-entry capacity boundary
+            // (before key #29 would trigger a throwaway 32 -> 64 rehash) for large
+            // mostly-unique batches without over-allocating high-duplication inputs.
+            if seen == 28 && unique >= 25 && lower > 28 {
+                let remaining = lower - 28;
                 state.pending_keys.reserve(remaining);
                 state.cache.reserve(remaining);
                 keys_vec.reserve(remaining);
@@ -919,36 +939,43 @@ fn load_many_cached_warm<K, V, E, I>(
     E: Clone,
     I: Iterator<Item = K>,
 {
+    let mut results_reserved = false;
     for key in iter {
-        if immediate_error.is_some() {
-            break;
-        }
         if let Some(entry) = state.cache.get(&key) {
             match entry {
                 CacheEntry::ResolvedSome(val) => {
-                    if results.capacity() == 0 && lower > 0 {
+                    if !results_reserved && lower > 0 {
                         results.reserve(lower);
+                        results_reserved = true;
                     }
                     results.insert(key, val.clone());
                 }
                 CacheEntry::ResolvedNone => {}
                 CacheEntry::Batch { batch_id, slot_idx } => {
-                    let batch = state.batches.get(*batch_id);
-                    if let Some(res) = batch.try_read_fast(*slot_idx) {
-                        match res {
-                            Ok(Some(val)) => {
-                                if results.capacity() == 0 && lower > 0 {
-                                    results.reserve(lower);
-                                }
-                                results.insert(key, val);
-                            }
-                            Ok(None) => {}
-                            Err(err) => {
-                                *immediate_error = Some(err);
-                            }
-                        }
+                    if let Some(pb) = &state.pending_batch
+                        && pb.id == *batch_id
+                    {
+                        pending.push_batch_slot(key, &pb.batch, *slot_idx, lower);
                     } else {
-                        pending.push_batch_slot(key, batch, *slot_idx, lower);
+                        let batch = state.batches.get(*batch_id);
+                        if let Some(res) = batch.try_read_fast(*slot_idx) {
+                            match res {
+                                Ok(Some(val)) => {
+                                    if !results_reserved && lower > 0 {
+                                        results.reserve(lower);
+                                        results_reserved = true;
+                                    }
+                                    results.insert(key, val);
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    *immediate_error = Some(err);
+                                    break;
+                                }
+                            }
+                        } else {
+                            pending.push_batch_slot(key, batch, *slot_idx, lower);
+                        }
                     }
                 }
             }
@@ -1262,14 +1289,20 @@ where
                     acc.push_ready(None, lower);
                 }
                 CacheEntry::Batch { batch_id, slot_idx } => {
-                    let batch = state.batches.get(*batch_id);
-                    if let Some(res) = batch.try_read_fast(*slot_idx) {
-                        match res {
-                            Ok(val) => acc.push_ready(val, lower),
-                            Err(err) => *immediate_error = Some(err),
-                        }
+                    if let Some(pb) = &state.pending_batch
+                        && pb.id == *batch_id
+                    {
+                        acc.push_pending(&pb.batch, *slot_idx, lower);
                     } else {
-                        acc.push_pending(batch, *slot_idx, lower);
+                        let batch = state.batches.get(*batch_id);
+                        if let Some(res) = batch.try_read_fast(*slot_idx) {
+                            match res {
+                                Ok(val) => acc.push_ready(val, lower),
+                                Err(err) => *immediate_error = Some(err),
+                            }
+                        } else {
+                            acc.push_pending(batch, *slot_idx, lower);
+                        }
                     }
                 }
             },
@@ -1379,7 +1412,7 @@ fn extract_batch_values<K, L>(
     batch_id: u32,
     batch_epoch: u64,
     start_idx: usize,
-    pending_index: &FastHashMap<K, u32>,
+    pending_index: Option<&FastHashMap<K, u32>>,
     mut map: HashMap<K, L::Value>,
     may_have_dups: bool,
 ) -> Vec<Option<L::Value>>
@@ -1393,7 +1426,6 @@ where
         return resolved;
     }
 
-    let end_idx = start_idx + keys.len();
     if !may_have_dups {
         if inner.config.caching {
             let state = inner
@@ -1403,29 +1435,52 @@ where
             if state.cache_mutation_epoch == batch_epoch {
                 let mut resolved = Vec::with_capacity(keys.len());
                 resolved.resize_with(keys.len(), || None);
-                for (key, value) in map {
-                    if let Some(CacheEntry::Batch {
-                        batch_id: b,
-                        slot_idx,
-                    }) = state.cache.get(&key)
-                        && *b == batch_id
-                    {
-                        let idx = *slot_idx as usize;
-                        if idx >= start_idx && idx < end_idx {
-                            resolved[idx - start_idx] = Some(value);
+                if start_idx == 0 {
+                    for (key, value) in map {
+                        if let Some(CacheEntry::Batch {
+                            batch_id: b,
+                            slot_idx,
+                        }) = state.cache.get(&key)
+                            && *b == batch_id
+                            && let Some(dst) = resolved.get_mut(*slot_idx as usize)
+                        {
+                            *dst = Some(value);
+                        }
+                    }
+                } else {
+                    for (key, value) in map {
+                        if let Some(CacheEntry::Batch {
+                            batch_id: b,
+                            slot_idx,
+                        }) = state.cache.get(&key)
+                            && *b == batch_id
+                            && let Some(rel) = (*slot_idx as usize).checked_sub(start_idx)
+                            && let Some(dst) = resolved.get_mut(rel)
+                        {
+                            *dst = Some(value);
                         }
                     }
                 }
                 return resolved;
             }
-        } else if !pending_index.is_empty() {
+        } else if let Some(pending_index) = pending_index {
             let mut resolved = Vec::with_capacity(keys.len());
             resolved.resize_with(keys.len(), || None);
-            for (key, value) in map {
-                if let Some(&slot_idx) = pending_index.get(&key) {
-                    let idx = slot_idx as usize;
-                    if idx >= start_idx && idx < end_idx {
-                        resolved[idx - start_idx] = Some(value);
+            if start_idx == 0 {
+                for (key, value) in map {
+                    if let Some(&slot_idx) = pending_index.get(&key)
+                        && let Some(dst) = resolved.get_mut(slot_idx as usize)
+                    {
+                        *dst = Some(value);
+                    }
+                }
+            } else {
+                for (key, value) in map {
+                    if let Some(&slot_idx) = pending_index.get(&key)
+                        && let Some(rel) = (slot_idx as usize).checked_sub(start_idx)
+                        && let Some(dst) = resolved.get_mut(rel)
+                    {
+                        *dst = Some(value);
                     }
                 }
             }
@@ -1443,7 +1498,7 @@ fn resolve_single_batch<K, L>(
     batch_id: u32,
     batch_epoch: u64,
     batch: &Arc<Batch<L::Value, L::Error>>,
-    pending_index: &FastHashMap<K, u32>,
+    pending_index: Option<&FastHashMap<K, u32>>,
     result: Result<HashMap<K, L::Value>, L::Error>,
     may_have_dups: bool,
 ) where
@@ -1473,6 +1528,229 @@ fn resolve_single_batch<K, L>(
     }
 }
 
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn dispatch_chunked<K, L>(
+    inner: &LoaderInner<K, L>,
+    keys: &[K],
+    batch_id: u32,
+    batch_epoch: u64,
+    batch: &Arc<Batch<L::Value, L::Error>>,
+    pending_index: Option<&FastHashMap<K, u32>>,
+    chunk_size: usize,
+    may_have_dups: bool,
+) where
+    K: Eq + Hash + Clone + Send + Sync + 'static,
+    L: BatchLoader<K>,
+{
+    let num_chunks = keys.len().div_ceil(chunk_size);
+    let mut started = false;
+    let mut pending_futs: Vec<(usize, Pin<Box<_>>)> = Vec::new();
+
+    std::future::poll_fn(|cx| {
+        if !started {
+            started = true;
+            let mut chunks_initialized = false;
+            let mut unified: Option<Vec<Option<L::Value>>> = None;
+
+            for (chunk_idx, chunk_keys) in keys.chunks(chunk_size).enumerate() {
+                let start = chunk_idx * chunk_size;
+                let mut fut = Box::pin(inner.loader.load(chunk_keys));
+                match fut.as_mut().poll(cx) {
+                    Poll::Ready(Ok(map)) if !chunks_initialized => {
+                        drop(fut);
+                        let resolved = unified.get_or_insert_with(|| {
+                            let mut v = Vec::with_capacity(keys.len());
+                            v.resize_with(keys.len(), || None);
+                            v
+                        });
+                        scatter_chunk_into(
+                            inner,
+                            chunk_keys,
+                            batch_id,
+                            batch_epoch,
+                            start,
+                            pending_index,
+                            map,
+                            may_have_dups,
+                            resolved,
+                        );
+                    }
+                    Poll::Ready(result) => {
+                        drop(fut);
+                        if !chunks_initialized {
+                            batch.init_chunks(num_chunks, chunk_size);
+                            chunks_initialized = true;
+                            if let Some(resolved) = unified.take() {
+                                flush_unified_prefix(batch, resolved, chunk_size, chunk_idx);
+                            }
+                        }
+                        resolve_chunk(
+                            inner,
+                            chunk_keys,
+                            batch_id,
+                            batch_epoch,
+                            batch,
+                            pending_index,
+                            chunk_idx,
+                            start,
+                            result,
+                            may_have_dups,
+                        );
+                    }
+                    Poll::Pending => {
+                        if !chunks_initialized {
+                            batch.init_chunks(num_chunks, chunk_size);
+                            chunks_initialized = true;
+                            if let Some(resolved) = unified.take() {
+                                flush_unified_prefix(batch, resolved, chunk_size, chunk_idx);
+                            }
+                            pending_futs.reserve(num_chunks - chunk_idx);
+                        }
+                        pending_futs.push((chunk_idx, fut));
+                    }
+                }
+            }
+
+            if !chunks_initialized {
+                let resolved = unified.unwrap_or_else(|| {
+                    let mut v = Vec::with_capacity(keys.len());
+                    v.resize_with(keys.len(), || None);
+                    v
+                });
+                batch.resolve_all_ok(resolved);
+                return Poll::Ready(());
+            }
+
+            return if pending_futs.is_empty() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            };
+        }
+
+        let mut i = 0;
+        while i < pending_futs.len() {
+            if let Poll::Ready(result) = pending_futs[i].1.as_mut().poll(cx) {
+                let (chunk_idx, _) = pending_futs.swap_remove(i);
+                let start = chunk_idx * chunk_size;
+                let end = (start + chunk_size).min(keys.len());
+                resolve_chunk(
+                    inner,
+                    &keys[start..end],
+                    batch_id,
+                    batch_epoch,
+                    batch,
+                    pending_index,
+                    chunk_idx,
+                    start,
+                    result,
+                    may_have_dups,
+                );
+            } else {
+                i += 1;
+            }
+        }
+
+        if pending_futs.is_empty() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+}
+
+/// Flush already-extracted prefix chunks `0..completed_chunks` from `unified` into
+/// per-chunk `OnceLock` slots when a later chunk yields `Poll::Pending` or `Err`.
+#[cold]
+#[inline(never)]
+fn flush_unified_prefix<V, E>(
+    batch: &Arc<Batch<V, E>>,
+    mut unified: Vec<Option<V>>,
+    chunk_size: usize,
+    completed_chunks: usize,
+) {
+    let prefix_len = (completed_chunks * chunk_size).min(unified.len());
+    unified.truncate(prefix_len);
+    let mut iter = unified.into_iter();
+    for chunk_idx in 0..completed_chunks {
+        let start = chunk_idx * chunk_size;
+        let len = chunk_size.min(prefix_len.saturating_sub(start));
+        let chunk_vals: Vec<Option<V>> = iter.by_ref().take(len).collect();
+        batch.resolve_chunk_ok(chunk_idx, start, chunk_vals);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scatter_chunk_into<K, L>(
+    inner: &LoaderInner<K, L>,
+    chunk_keys: &[K],
+    batch_id: u32,
+    batch_epoch: u64,
+    start_idx: usize,
+    pending_index: Option<&FastHashMap<K, u32>>,
+    mut map: HashMap<K, L::Value>,
+    may_have_dups: bool,
+    resolved: &mut [Option<L::Value>],
+) where
+    K: Eq + Hash + Clone + Send + Sync + 'static,
+    L: BatchLoader<K>,
+{
+    if map.is_empty() {
+        return;
+    }
+
+    let end_idx = start_idx + chunk_keys.len();
+    if !may_have_dups {
+        if inner.config.caching {
+            let state = inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.cache_mutation_epoch == batch_epoch {
+                for (key, value) in map {
+                    if let Some(CacheEntry::Batch {
+                        batch_id: b,
+                        slot_idx,
+                    }) = state.cache.get(&key)
+                        && *b == batch_id
+                    {
+                        let idx = *slot_idx as usize;
+                        if idx >= start_idx
+                            && idx < end_idx
+                            && let Some(dst) = resolved.get_mut(idx)
+                        {
+                            *dst = Some(value);
+                        }
+                    }
+                }
+                return;
+            }
+        } else if let Some(pending_index) = pending_index {
+            for (key, value) in map {
+                if let Some(&slot_idx) = pending_index.get(&key) {
+                    let idx = slot_idx as usize;
+                    if idx >= start_idx
+                        && idx < end_idx
+                        && let Some(dst) = resolved.get_mut(idx)
+                    {
+                        *dst = Some(value);
+                    }
+                }
+            }
+            return;
+        }
+    }
+
+    for (dst, key) in resolved[start_idx..end_idx].iter_mut().zip(chunk_keys) {
+        *dst = if may_have_dups {
+            map.get(key).cloned()
+        } else {
+            map.remove(key)
+        };
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_chunk<K, L>(
     inner: &LoaderInner<K, L>,
@@ -1480,7 +1758,7 @@ fn resolve_chunk<K, L>(
     batch_id: u32,
     batch_epoch: u64,
     batch: &Arc<Batch<L::Value, L::Error>>,
-    pending_index: &FastHashMap<K, u32>,
+    pending_index: Option<&FastHashMap<K, u32>>,
     chunk_idx: usize,
     start: usize,
     result: Result<HashMap<K, L::Value>, L::Error>,
