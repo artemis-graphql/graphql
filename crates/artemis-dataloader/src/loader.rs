@@ -1,13 +1,14 @@
 //! Core [`BatchLoader`], [`LoaderConfig`], [`DataLoader`], and [`Dispatchable`] types.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::future::Future;
 use std::hash::Hash;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use crate::join::JoinAll;
-use crate::slot::{LoadFuture, LoadManyFuture, LoadManyOrderedFuture, OrderedEntry, Slot};
+use crate::slot::{Batch, LoadFuture, LoadManyFuture, LoadManyOrderedFuture, OrderedEntry};
 
 /// Trait implemented by backend data sources to load a batch of keys at once.
 ///
@@ -104,17 +105,30 @@ impl LoaderConfig {
     }
 }
 
+#[inline]
+fn next_slot_idx(len: usize) -> u32 {
+    #[cold]
+    #[inline(never)]
+    fn batch_overflow() -> ! {
+        panic!("artemis-dataloader: batch size exceeds u32::MAX")
+    }
+    u32::try_from(len).unwrap_or_else(|_| batch_overflow())
+}
+
 enum CacheEntry<V, E> {
-    Pending(Arc<Slot<V, E>>),
+    Pending {
+        batch: Arc<Batch<V, E>>,
+        slot_idx: u32,
+    },
     Resolved(Result<Option<V>, E>),
 }
 
 struct LoaderState<K, V, E> {
     cache: HashMap<K, CacheEntry<V, E>>,
     pending_keys: Vec<K>,
-    pending_slots: Vec<Arc<Slot<V, E>>>,
+    pending_batch: Option<Arc<Batch<V, E>>>,
     /// Only used when `caching == false && deduplicate == true`.
-    pending_index: HashMap<K, usize>,
+    pending_index: HashMap<K, u32>,
     /// True if `pending_keys` may contain duplicate keys (either deduplication is
     /// disabled or a pending key was cleared from the cache before dispatch).
     pending_may_have_dups: bool,
@@ -125,10 +139,16 @@ impl<K, V, E> LoaderState<K, V, E> {
         Self {
             cache: HashMap::new(),
             pending_keys: Vec::new(),
-            pending_slots: Vec::new(),
+            pending_batch: None,
             pending_index: HashMap::new(),
             pending_may_have_dups: false,
         }
+    }
+
+    #[inline]
+    fn current_batch(&mut self) -> &Arc<Batch<V, E>> {
+        self.pending_batch
+            .get_or_insert_with(|| Arc::new(Batch::new()))
     }
 }
 
@@ -208,6 +228,7 @@ where
     /// Enqueuing happens synchronously before the returned [`LoadFuture`] is polled,
     /// so callers may either collect futures and call [`DataLoader::dispatch`]
     /// directly or await them under an executor that drives dispatch between waves.
+    #[inline]
     pub fn load(&self, key: K) -> LoadFuture<L::Value, L::Error> {
         let mut state = self
             .inner
@@ -229,45 +250,38 @@ where
         let mut pending = Vec::new();
         let mut immediate_error = None;
 
-        let mut state = self
+        let mut state_guard = self
             .inner
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = &mut *state_guard;
 
-        for key in iter {
-            if immediate_error.is_some() {
-                break;
+        if self.inner.config.caching {
+            if state.cache.is_empty() {
+                load_many_cached_cold(state, iter, lower, &mut pending);
+            } else {
+                load_many_cached_warm(
+                    state,
+                    iter,
+                    lower,
+                    &mut results,
+                    &mut pending,
+                    &mut immediate_error,
+                );
             }
-            if self.inner.config.caching
-                && let Some(entry) = state.cache.get(&key)
-            {
-                match entry {
-                    CacheEntry::Resolved(Ok(Some(val))) => {
-                        if results.capacity() == 0 && lower > 0 {
-                            results.reserve(lower);
-                        }
-                        results.insert(key, val.clone());
-                    }
-                    CacheEntry::Resolved(Ok(None)) => {}
-                    CacheEntry::Resolved(Err(err)) => {
-                        immediate_error = Some(err.clone());
-                    }
-                    CacheEntry::Pending(slot) => {
-                        if pending.capacity() == 0 && lower > 0 {
-                            pending.reserve(lower);
-                        }
-                        pending.push((key, LoadFuture::pending(Arc::clone(slot))));
-                    }
+        } else {
+            if lower > 0 {
+                state.pending_keys.reserve(lower);
+                if self.inner.config.deduplicate {
+                    state.pending_index.reserve(lower);
                 }
-                continue;
-            }
-
-            let fut = self.enqueue_locked(&mut state, key.clone());
-            if pending.capacity() == 0 && lower > 0 {
                 pending.reserve(lower);
             }
-            pending.push((key, fut));
+            for key in iter {
+                let fut = self.enqueue_uncached_locked(state, key.clone());
+                pending.push((key, fut));
+            }
         }
 
         LoadManyFuture::new(results, pending, immediate_error)
@@ -284,83 +298,146 @@ where
         let mut entries = Vec::with_capacity(lower);
         let mut remaining = 0;
         let mut immediate_error = None;
+        let mut reserved_miss = false;
 
-        let mut state = self
+        let mut state_guard = self
             .inner
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = &mut *state_guard;
 
-        for key in iter {
-            if immediate_error.is_some() {
-                break;
-            }
-            if self.inner.config.caching
-                && let Some(entry) = state.cache.get(&key)
-            {
-                match entry {
-                    CacheEntry::Resolved(Ok(val)) => {
-                        entries.push(OrderedEntry::Ready(val.clone()));
-                    }
-                    CacheEntry::Resolved(Err(err)) => {
-                        immediate_error = Some(err.clone());
-                    }
-                    CacheEntry::Pending(slot) => {
+        if self.inner.config.caching {
+            for key in iter {
+                if immediate_error.is_some() {
+                    break;
+                }
+                match state.cache.entry(key) {
+                    Entry::Occupied(occ) => match occ.get() {
+                        CacheEntry::Resolved(Ok(val)) => {
+                            entries.push(OrderedEntry::Ready(val.clone()));
+                        }
+                        CacheEntry::Resolved(Err(err)) => {
+                            immediate_error = Some(err.clone());
+                        }
+                        CacheEntry::Pending { batch, slot_idx } => {
+                            remaining += 1;
+                            entries.push(OrderedEntry::Pending(LoadFuture::pending(
+                                Arc::clone(batch),
+                                *slot_idx,
+                            )));
+                        }
+                    },
+                    Entry::Vacant(vac) => {
+                        let slot_idx = next_slot_idx(state.pending_keys.len());
+                        let batch = Arc::clone(
+                            state
+                                .pending_batch
+                                .get_or_insert_with(|| Arc::new(Batch::new())),
+                        );
+                        state.pending_keys.push(vac.key().clone());
+                        vac.insert(CacheEntry::Pending {
+                            batch: Arc::clone(&batch),
+                            slot_idx,
+                        });
+                        if !reserved_miss && lower > 1 {
+                            reserved_miss = true;
+                            let remaining_hint = lower.saturating_sub(1);
+                            state.pending_keys.reserve(remaining_hint);
+                            state.cache.reserve(remaining_hint);
+                        }
                         remaining += 1;
-                        entries.push(OrderedEntry::Pending(LoadFuture::pending(Arc::clone(slot))));
+                        entries.push(OrderedEntry::Pending(LoadFuture::pending(batch, slot_idx)));
                     }
                 }
-                continue;
             }
-
-            let fut = self.enqueue_locked(&mut state, key);
-            remaining += 1;
-            entries.push(OrderedEntry::Pending(fut));
+        } else {
+            if lower > 0 {
+                state.pending_keys.reserve(lower);
+                if self.inner.config.deduplicate {
+                    state.pending_index.reserve(lower);
+                }
+            }
+            for key in iter {
+                let fut = self.enqueue_uncached_locked(state, key);
+                remaining += 1;
+                entries.push(OrderedEntry::Pending(fut));
+            }
         }
 
         LoadManyOrderedFuture::new(entries, remaining, immediate_error)
     }
 
+    #[inline]
     fn enqueue_locked(
         &self,
         state: &mut LoaderState<K, L::Value, L::Error>,
         key: K,
     ) -> LoadFuture<L::Value, L::Error> {
         if self.inner.config.caching {
-            if let Some(entry) = state.cache.get(&key) {
-                return match entry {
+            return match state.cache.entry(key) {
+                Entry::Occupied(occ) => match occ.get() {
                     CacheEntry::Resolved(res) => LoadFuture::ready(res.clone()),
-                    CacheEntry::Pending(slot) => LoadFuture::pending(Arc::clone(slot)),
-                };
-            }
-
-            let slot = Arc::new(Slot::new());
-            state
-                .cache
-                .insert(key.clone(), CacheEntry::Pending(Arc::clone(&slot)));
-            state.pending_keys.push(key);
-            state.pending_slots.push(Arc::clone(&slot));
-            return LoadFuture::pending(slot);
+                    CacheEntry::Pending { batch, slot_idx } => {
+                        LoadFuture::pending(Arc::clone(batch), *slot_idx)
+                    }
+                },
+                Entry::Vacant(vac) => {
+                    let slot_idx = next_slot_idx(state.pending_keys.len());
+                    let batch = Arc::clone(
+                        state
+                            .pending_batch
+                            .get_or_insert_with(|| Arc::new(Batch::new())),
+                    );
+                    state.pending_keys.push(vac.key().clone());
+                    vac.insert(CacheEntry::Pending {
+                        batch: Arc::clone(&batch),
+                        slot_idx,
+                    });
+                    LoadFuture::pending(batch, slot_idx)
+                }
+            };
         }
 
+        self.enqueue_uncached_locked(state, key)
+    }
+
+    #[inline]
+    fn enqueue_uncached_locked(
+        &self,
+        state: &mut LoaderState<K, L::Value, L::Error>,
+        key: K,
+    ) -> LoadFuture<L::Value, L::Error> {
         if self.inner.config.deduplicate {
-            if let Some(&idx) = state.pending_index.get(&key) {
-                return LoadFuture::pending(Arc::clone(&state.pending_slots[idx]));
-            }
-
-            let idx = state.pending_keys.len();
-            let slot = Arc::new(Slot::new());
-            state.pending_index.insert(key.clone(), idx);
-            state.pending_keys.push(key);
-            state.pending_slots.push(Arc::clone(&slot));
-            return LoadFuture::pending(slot);
+            return match state.pending_index.entry(key) {
+                Entry::Occupied(occ) => {
+                    let slot_idx = *occ.get();
+                    let batch = Arc::clone(
+                        state
+                            .pending_batch
+                            .get_or_insert_with(|| Arc::new(Batch::new())),
+                    );
+                    LoadFuture::pending(batch, slot_idx)
+                }
+                Entry::Vacant(vac) => {
+                    let slot_idx = next_slot_idx(state.pending_keys.len());
+                    let batch = Arc::clone(
+                        state
+                            .pending_batch
+                            .get_or_insert_with(|| Arc::new(Batch::new())),
+                    );
+                    state.pending_keys.push(vac.key().clone());
+                    vac.insert(slot_idx);
+                    LoadFuture::pending(batch, slot_idx)
+                }
+            };
         }
 
-        let slot = Arc::new(Slot::new());
+        let slot_idx = next_slot_idx(state.pending_keys.len());
+        let batch = Arc::clone(state.current_batch());
         state.pending_may_have_dups = true;
         state.pending_keys.push(key);
-        state.pending_slots.push(Arc::clone(&slot));
-        LoadFuture::pending(slot)
+        LoadFuture::pending(batch, slot_idx)
     }
 
     /// Prime the cache with `Ok(Some(value))` for `key` if `key` is not already
@@ -431,12 +508,17 @@ where
         if !self.inner.config.caching {
             return;
         }
+        let iter = entries.into_iter();
+        let (lower, _) = iter.size_hint();
         let mut state = self
             .inner
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (key, value) in entries {
+        if lower > 0 {
+            state.cache.reserve(lower);
+        }
+        for (key, value) in iter {
             state
                 .cache
                 .entry(key)
@@ -451,7 +533,7 @@ where
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if matches!(state.cache.remove(key), Some(CacheEntry::Pending(_))) {
+        if matches!(state.cache.remove(key), Some(CacheEntry::Pending { .. })) {
             state.pending_may_have_dups = true;
         }
     }
@@ -506,7 +588,7 @@ where
     /// If [`LoaderConfig::max_batch_size`] is exceeded, the queued keys are split
     /// into chunks of at most `max_batch_size` and executed concurrently.
     pub async fn dispatch(&self) -> usize {
-        let (keys, slots, may_have_dups) = {
+        let (keys, batch, may_have_dups) = {
             let mut state = self
                 .inner
                 .state
@@ -516,42 +598,46 @@ where
                 return 0;
             }
             let keys = std::mem::take(&mut state.pending_keys);
-            let slots = std::mem::take(&mut state.pending_slots);
+            let batch = state
+                .pending_batch
+                .take()
+                .expect("pending_batch must exist when pending_keys is non-empty");
             let may_have_dups = state.pending_may_have_dups;
             state.pending_may_have_dups = false;
             if !state.pending_index.is_empty() {
                 state.pending_index.clear();
             }
-            (keys, slots, may_have_dups)
+            (keys, batch, may_have_dups)
         };
 
         let dispatched = keys.len();
         let mut guard = DispatchGuard {
             inner: &self.inner,
             keys: &keys,
-            slots: &slots,
+            batch: &batch,
             armed: true,
         };
 
         let max_batch = self.inner.config.effective_max_batch_size();
         match max_batch {
             Some(chunk_size) if keys.len() > chunk_size => {
+                batch.init_partial(keys.len());
                 let mut futs: Vec<Pin<Box<dyn Future<Output = ()> + Send + '_>>> =
                     Vec::with_capacity(keys.len().div_ceil(chunk_size));
-                for (chunk_keys, chunk_slots) in
-                    keys.chunks(chunk_size).zip(slots.chunks(chunk_size))
-                {
+                for (chunk_idx, chunk_keys) in keys.chunks(chunk_size).enumerate() {
+                    let start = chunk_idx * chunk_size;
                     let inner = &self.inner;
+                    let batch_ref = &batch;
                     futs.push(Box::pin(async move {
                         let result = inner.loader.load(chunk_keys).await;
-                        resolve_batch(inner, chunk_keys, chunk_slots, result, may_have_dups);
+                        resolve_chunk(inner, chunk_keys, batch_ref, start, result, may_have_dups);
                     }));
                 }
                 JoinAll::new(futs).await;
             }
             _ => {
                 let result = self.inner.loader.load(&keys).await;
-                resolve_batch(&self.inner, &keys, &slots, result, may_have_dups);
+                resolve_single_batch(&self.inner, &keys, &batch, result, may_have_dups);
             }
         }
 
@@ -560,10 +646,134 @@ where
     }
 }
 
-fn resolve_batch<K, L>(
+#[inline]
+fn load_many_cached_cold<K, V, E, I>(
+    state: &mut LoaderState<K, V, E>,
+    iter: I,
+    lower: usize,
+    pending: &mut Vec<(K, LoadFuture<V, E>)>,
+) where
+    K: Eq + Hash + Clone,
+    I: Iterator<Item = K>,
+{
+    if lower > 0 {
+        pending.reserve(lower);
+    }
+    let mut batch: Option<Arc<Batch<V, E>>> = None;
+    let mut seen = 0usize;
+    let mut unique = 0usize;
+    for key in iter {
+        seen += 1;
+        match state.cache.entry(key) {
+            Entry::Occupied(occ) => {
+                if let CacheEntry::Pending {
+                    batch: existing_batch,
+                    slot_idx,
+                } = occ.get()
+                {
+                    pending.push((
+                        occ.key().clone(),
+                        LoadFuture::pending(Arc::clone(existing_batch), *slot_idx),
+                    ));
+                }
+            }
+            Entry::Vacant(vac) => {
+                unique += 1;
+                let slot_idx = next_slot_idx(state.pending_keys.len());
+                let batch_ref = batch.get_or_insert_with(|| {
+                    Arc::clone(
+                        state
+                            .pending_batch
+                            .get_or_insert_with(|| Arc::new(Batch::new())),
+                    )
+                });
+                let key_for_pending = vac.key().clone();
+                state.pending_keys.push(vac.key().clone());
+                vac.insert(CacheEntry::Pending {
+                    batch: Arc::clone(batch_ref),
+                    slot_idx,
+                });
+                pending.push((
+                    key_for_pending,
+                    LoadFuture::pending(Arc::clone(batch_ref), slot_idx),
+                ));
+                // Adaptively reserve for large mostly-unique batches without
+                // over-allocating for high-duplication inputs.
+                if seen == 32 && unique >= 28 && lower > 32 {
+                    let remaining = lower - 32;
+                    state.pending_keys.reserve(remaining);
+                    state.cache.reserve(remaining);
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn load_many_cached_warm<K, V, E, I>(
+    state: &mut LoaderState<K, V, E>,
+    iter: I,
+    lower: usize,
+    results: &mut HashMap<K, V>,
+    pending: &mut Vec<(K, LoadFuture<V, E>)>,
+    immediate_error: &mut Option<E>,
+) where
+    K: Eq + Hash + Clone,
+    V: Clone,
+    E: Clone,
+    I: Iterator<Item = K>,
+{
+    for key in iter {
+        if immediate_error.is_some() {
+            break;
+        }
+        if let Some(entry) = state.cache.get(&key) {
+            match entry {
+                CacheEntry::Resolved(Ok(Some(val))) => {
+                    if results.capacity() == 0 && lower > 0 {
+                        results.reserve(lower);
+                    }
+                    results.insert(key, val.clone());
+                }
+                CacheEntry::Resolved(Ok(None)) => {}
+                CacheEntry::Resolved(Err(err)) => {
+                    *immediate_error = Some(err.clone());
+                }
+                CacheEntry::Pending { batch, slot_idx } => {
+                    if pending.capacity() == 0 && lower > 0 {
+                        pending.reserve(lower);
+                    }
+                    pending.push((key, LoadFuture::pending(Arc::clone(batch), *slot_idx)));
+                }
+            }
+            continue;
+        }
+
+        let slot_idx = next_slot_idx(state.pending_keys.len());
+        let batch = Arc::clone(
+            state
+                .pending_batch
+                .get_or_insert_with(|| Arc::new(Batch::new())),
+        );
+        state.pending_keys.push(key.clone());
+        state.cache.insert(
+            key.clone(),
+            CacheEntry::Pending {
+                batch: Arc::clone(&batch),
+                slot_idx,
+            },
+        );
+        if pending.capacity() == 0 && lower > 0 {
+            pending.reserve(lower);
+        }
+        pending.push((key, LoadFuture::pending(batch, slot_idx)));
+    }
+}
+
+fn resolve_single_batch<K, L>(
     inner: &LoaderInner<K, L>,
     keys: &[K],
-    slots: &[Arc<Slot<L::Value, L::Error>>],
+    batch: &Arc<Batch<L::Value, L::Error>>,
     result: Result<HashMap<K, L::Value>, L::Error>,
     may_have_dups: bool,
 ) where
@@ -572,65 +782,121 @@ fn resolve_batch<K, L>(
 {
     match result {
         Ok(mut map) => {
-            if inner.config.caching {
-                let mut resolved_values = Vec::with_capacity(keys.len());
-                {
-                    let mut state = inner
-                        .state
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    for (key, slot) in keys.iter().zip(slots.iter()) {
-                        let val = if may_have_dups {
-                            map.get(key).cloned()
-                        } else {
-                            map.remove(key)
-                        };
-                        if let Some(entry) = state.cache.get_mut(key)
-                            && matches!(entry, CacheEntry::Pending(s) if Arc::ptr_eq(s, slot))
-                        {
-                            *entry = CacheEntry::Resolved(Ok(val.clone()));
-                        }
-                        resolved_values.push(val);
-                    }
-                }
-                for (slot, val) in slots.iter().zip(resolved_values) {
-                    slot.resolve(Ok(val));
-                }
-            } else {
-                for (key, slot) in keys.iter().zip(slots.iter()) {
-                    let val = if may_have_dups {
-                        map.get(key).cloned()
-                    } else {
-                        map.remove(key)
-                    };
-                    slot.resolve(Ok(val));
-                }
-            }
+            let resolved_values =
+                extract_and_cache_ok(inner, keys, batch, 0, &mut map, may_have_dups);
+            batch.resolve_all_ok(resolved_values);
         }
         Err(err) => {
-            if inner.config.caching {
-                let mut state = inner
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                for (key, slot) in keys.iter().zip(slots.iter()) {
-                    let is_same_pending = matches!(
-                        state.cache.get(key),
-                        Some(CacheEntry::Pending(s)) if Arc::ptr_eq(s, slot)
-                    );
-                    if is_same_pending {
-                        if inner.config.cache_errors {
-                            state
-                                .cache
-                                .insert(key.clone(), CacheEntry::Resolved(Err(err.clone())));
-                        } else {
-                            state.cache.remove(key);
-                        }
-                    }
-                }
+            update_cache_on_err(inner, keys, batch, 0, &err);
+            batch.resolve_all_err(err);
+        }
+    }
+}
+
+fn resolve_chunk<K, L>(
+    inner: &LoaderInner<K, L>,
+    chunk_keys: &[K],
+    batch: &Arc<Batch<L::Value, L::Error>>,
+    start: usize,
+    result: Result<HashMap<K, L::Value>, L::Error>,
+    may_have_dups: bool,
+) where
+    K: Eq + Hash + Clone + Send + Sync + 'static,
+    L: BatchLoader<K>,
+{
+    match result {
+        Ok(mut map) => {
+            let resolved_values =
+                extract_and_cache_ok(inner, chunk_keys, batch, start, &mut map, may_have_dups);
+            batch.resolve_chunk_ok(start, resolved_values);
+        }
+        Err(err) => {
+            update_cache_on_err(inner, chunk_keys, batch, start, &err);
+            batch.resolve_chunk_err(start, chunk_keys.len(), err);
+        }
+    }
+}
+
+fn extract_and_cache_ok<K, L>(
+    inner: &LoaderInner<K, L>,
+    keys: &[K],
+    batch: &Arc<Batch<L::Value, L::Error>>,
+    start_idx: usize,
+    map: &mut HashMap<K, L::Value>,
+    may_have_dups: bool,
+) -> Vec<Option<L::Value>>
+where
+    K: Eq + Hash + Clone + Send + Sync + 'static,
+    L: BatchLoader<K>,
+{
+    let mut resolved_values = Vec::with_capacity(keys.len());
+    if inner.config.caching {
+        let mut state = inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (offset, key) in keys.iter().enumerate() {
+            let slot_idx = u32::try_from(start_idx + offset).expect("batch exceeds u32::MAX");
+            let val = if may_have_dups {
+                map.get(key).cloned()
+            } else {
+                map.remove(key)
+            };
+            if let Some(entry) = state.cache.get_mut(key)
+                && matches!(
+                    entry,
+                    CacheEntry::Pending { batch: b, slot_idx: s }
+                        if Arc::ptr_eq(b, batch) && *s == slot_idx
+                )
+            {
+                *entry = CacheEntry::Resolved(Ok(val.clone()));
             }
-            for slot in slots {
-                slot.resolve(Err(err.clone()));
+            resolved_values.push(val);
+        }
+    } else {
+        for key in keys {
+            let val = if may_have_dups {
+                map.get(key).cloned()
+            } else {
+                map.remove(key)
+            };
+            resolved_values.push(val);
+        }
+    }
+    resolved_values
+}
+
+fn update_cache_on_err<K, L>(
+    inner: &LoaderInner<K, L>,
+    keys: &[K],
+    batch: &Arc<Batch<L::Value, L::Error>>,
+    start_idx: usize,
+    err: &L::Error,
+) where
+    K: Eq + Hash + Clone + Send + Sync + 'static,
+    L: BatchLoader<K>,
+{
+    if !inner.config.caching {
+        return;
+    }
+    let mut state = inner
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (offset, key) in keys.iter().enumerate() {
+        let slot_idx = u32::try_from(start_idx + offset).expect("batch exceeds u32::MAX");
+        let is_same_pending = matches!(
+            state.cache.get(key),
+            Some(CacheEntry::Pending { batch: b, slot_idx: s })
+                if Arc::ptr_eq(b, batch) && *s == slot_idx
+        );
+        if is_same_pending {
+            if inner.config.cache_errors {
+                state
+                    .cache
+                    .insert(key.clone(), CacheEntry::Resolved(Err(err.clone())));
+            } else {
+                state.cache.remove(key);
             }
         }
     }
@@ -646,7 +912,7 @@ where
 {
     inner: &'a LoaderInner<K, L>,
     keys: &'a [K],
-    slots: &'a [Arc<Slot<L::Value, L::Error>>],
+    batch: &'a Arc<Batch<L::Value, L::Error>>,
     armed: bool,
 }
 
@@ -665,19 +931,19 @@ where
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (key, slot) in self.keys.iter().zip(self.slots.iter()) {
+            for (slot_idx, key) in self.keys.iter().enumerate() {
+                let slot_idx = u32::try_from(slot_idx).expect("batch exceeds u32::MAX");
                 let is_same_pending = matches!(
                     state.cache.get(key),
-                    Some(CacheEntry::Pending(s)) if Arc::ptr_eq(s, slot)
+                    Some(CacheEntry::Pending { batch: b, slot_idx: s })
+                        if Arc::ptr_eq(b, self.batch) && *s == slot_idx
                 );
                 if is_same_pending {
                     state.cache.remove(key);
                 }
             }
         }
-        for slot in self.slots {
-            slot.abort();
-        }
+        self.batch.abort_unresolved();
     }
 }
 
