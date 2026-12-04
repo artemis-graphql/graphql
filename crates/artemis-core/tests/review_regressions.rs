@@ -229,7 +229,7 @@ async fn custom_scalar_literal_may_contain_variables() {
         .unwrap();
 
     let doc = parse("query($x: Int) { echo(j: {k: $x, l: [$x, 2]}) }");
-    assert!(validate(&schema, &doc).is_empty());
+    assert_eq!(validate(&schema, &doc), []);
 
     let resp = execute(
         &schema,

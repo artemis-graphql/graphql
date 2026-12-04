@@ -34,13 +34,17 @@ impl BatchLoader<i64> for ProfileBatchLoader {
     type Value = String;
     type Error = String;
 
-    async fn load(&self, keys: &[i64]) -> Result<HashMap<i64, Self::Value>, Self::Error> {
+    fn load(
+        &self,
+        keys: &[i64],
+    ) -> impl std::future::Future<Output = Result<HashMap<i64, Self::Value>, Self::Error>> + Send
+    {
         self.batch_calls.fetch_add(1, Ordering::SeqCst);
         self.total_keys.fetch_add(keys.len(), Ordering::SeqCst);
-        Ok(keys
+        std::future::ready(Ok(keys
             .iter()
             .map(|&id| (id, format!("Bio for user {id}")))
-            .collect())
+            .collect()))
     }
 }
 
@@ -52,9 +56,16 @@ impl BatchLoader<i64> for OrgBatchLoader {
     type Value = String;
     type Error = String;
 
-    async fn load(&self, keys: &[i64]) -> Result<HashMap<i64, Self::Value>, Self::Error> {
+    fn load(
+        &self,
+        keys: &[i64],
+    ) -> impl std::future::Future<Output = Result<HashMap<i64, Self::Value>, Self::Error>> + Send
+    {
         self.batch_calls.fetch_add(1, Ordering::SeqCst);
-        Ok(keys.iter().map(|&id| (id, format!("Org #{id}"))).collect())
+        std::future::ready(Ok(keys
+            .iter()
+            .map(|&id| (id, format!("Org #{id}")))
+            .collect()))
     }
 }
 
