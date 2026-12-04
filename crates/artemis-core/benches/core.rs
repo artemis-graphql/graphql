@@ -1,0 +1,348 @@
+#![allow(missing_docs)]
+
+//! Criterion latency & throughput benchmarks for `artemis-core`.
+//!
+//! Workloads follow `plan.md`:
+//! - Schema build & validation (small, medium, large SDLs)
+//! - Document validation (valid & invalid)
+//! - Query execution (wide/deep fan-out, list-heavy, introspection, null
+//!   propagation/errors, sync vs async resolvers, instrumentation off vs on,
+//!   and DataLoader-batched execution)
+//!
+//! Run with:
+//! `cargo bench -p artemis-core --bench core`
+
+use std::collections::HashMap;
+use std::hint::black_box;
+use std::sync::Arc;
+
+use artemis_bench::corpora::graphql;
+use artemis_core::{
+    BatchDispatcher, BoxFuture, ExecutionRequest, FieldError, FieldTimingInstrumentation,
+    Instrumentation, Schema, SchemaBuilder, Value, collect_fields, execute_document, validate,
+};
+use artemis_dataloader::{BatchLoader, DataLoader, LoaderRegistry};
+use artemis_parser::parse;
+use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+
+struct RegistryDispatcher(Arc<LoaderRegistry>);
+
+impl BatchDispatcher for RegistryDispatcher {
+    fn has_pending(&self) -> bool {
+        self.0.has_pending()
+    }
+
+    fn dispatch(&self) -> BoxFuture<'_, usize> {
+        Box::pin(self.0.dispatch_all())
+    }
+}
+
+struct FastBatchLoader;
+
+impl BatchLoader<i64> for FastBatchLoader {
+    type Value = String;
+    type Error = String;
+
+    async fn load(&self, keys: &[i64]) -> Result<HashMap<i64, Self::Value>, Self::Error> {
+        Ok(keys.iter().map(|&k| (k, format!("item-{k}"))).collect())
+    }
+}
+
+fn build_exec_schema(list_len: usize, async_resolvers: bool) -> Schema {
+    let sdl = r"
+        type Query {
+            items: [Item!]!
+            tree(depth: Int = 5): Node!
+            nullableWithError: Node
+        }
+        type Item {
+            id: Int!
+            title: String!
+            score: Int!
+            active: Boolean!
+            detail: Detail!
+        }
+        type Detail {
+            label: String!
+        }
+        type Node {
+            id: Int!
+            label: String!
+            child: Node
+            mustNotBeNull: String!
+        }
+    ";
+
+    let items_data: Vec<Value> = (0..i64::try_from(list_len).unwrap())
+        .map(|i| {
+            Value::object([
+                ("id", Value::Int(i)),
+                ("title", Value::String(format!("Item {i}"))),
+                ("score", Value::Int(i * 10)),
+                ("active", Value::Boolean(i % 2 == 0)),
+                (
+                    "detail",
+                    Value::object([("label", Value::String(format!("detail-{i}")))]),
+                ),
+            ])
+        })
+        .collect();
+    let items_arc = Arc::new(items_data);
+
+    let mut builder = SchemaBuilder::new()
+        .add_sdl(sdl)
+        .sync_resolver("Query", "items", move |_| {
+            Ok(Value::List((*items_arc).clone()))
+        })
+        .sync_resolver("Query", "tree", |ctx| {
+            let depth = ctx.arg("depth").and_then(Value::as_i64).unwrap_or(5);
+            let mut node = Value::object([
+                ("id", Value::Int(0)),
+                ("label", Value::from("leaf")),
+                ("mustNotBeNull", Value::from("ok")),
+            ]);
+            for d in 1..=depth {
+                node = Value::object([
+                    ("id", Value::Int(d)),
+                    ("label", Value::String(format!("level-{d}"))),
+                    ("child", node),
+                    ("mustNotBeNull", Value::from("ok")),
+                ]);
+            }
+            Ok(node)
+        })
+        .sync_resolver("Query", "nullableWithError", |_| {
+            Ok(Value::object([
+                ("id", Value::Int(1)),
+                ("label", Value::from("failing")),
+            ]))
+        })
+        .sync_resolver("Node", "mustNotBeNull", |_| Err(FieldError::new("boom")));
+
+    if async_resolvers {
+        builder = builder.async_resolver("Item", "detail", |ctx| {
+            let id = ctx
+                .parent
+                .as_object()
+                .and_then(|o| o.get("id"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            async move {
+                Ok(Value::object([(
+                    "label",
+                    Value::String(format!("async-{id}")),
+                )]))
+            }
+        });
+    }
+
+    builder.build().expect("valid exec schema")
+}
+
+fn bench_schema_build(c: &mut Criterion) {
+    let medium_sdl = graphql::medium_sdl();
+    let large_sdl = graphql::large_sdl();
+
+    let mut group = c.benchmark_group("schema_build");
+    for (name, sdl) in [
+        ("small_sdl", graphql::SMALL_SDL),
+        ("medium_sdl", medium_sdl.as_str()),
+        ("large_sdl", large_sdl.as_str()),
+    ] {
+        group.throughput(Throughput::Bytes(sdl.len() as u64));
+        group.bench_with_input(BenchmarkId::from_parameter(name), sdl, |b, src| {
+            b.iter(|| black_box(Schema::from_sdl(black_box(src)).expect("valid schema")));
+        });
+    }
+    group.finish();
+}
+
+fn bench_validation(c: &mut Criterion) {
+    let medium_sdl = graphql::medium_sdl();
+    let schema = Schema::from_sdl(&medium_sdl).expect("valid medium schema");
+
+    let valid_intro = parse(graphql::INTROSPECTION_QUERY).into_result().unwrap();
+    let valid_small = parse("query { __typename __schema { queryType { name } } }")
+        .into_result()
+        .unwrap();
+    let invalid_doc = parse(
+        r"
+        query Bad($unused: Int, $badType: __Schema) {
+            unknownField
+            __schema { queryType { nope } }
+            ...MissingFrag
+        }
+        fragment UnusedFrag on Query { __typename }
+        ",
+    )
+    .into_result()
+    .unwrap();
+
+    let mut group = c.benchmark_group("validate");
+    group.bench_function("valid_small", |b| {
+        b.iter(|| black_box(validate(black_box(&schema), black_box(&valid_small))));
+    });
+    group.bench_function("valid_introspection", |b| {
+        b.iter(|| black_box(validate(black_box(&schema), black_box(&valid_intro))));
+    });
+    group.bench_function("invalid_multi_rule", |b| {
+        b.iter(|| black_box(validate(black_box(&schema), black_box(&invalid_doc))));
+    });
+    group.finish();
+}
+
+#[allow(clippy::too_many_lines)]
+fn bench_execution(c: &mut Criterion) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let sync_schema = build_exec_schema(100, false);
+    let async_schema = build_exec_schema(100, true);
+    let medium_schema = Schema::from_sdl(&graphql::medium_sdl()).unwrap();
+
+    let list_doc = parse("{ items { id title score active detail { label } } }")
+        .into_result()
+        .unwrap();
+    let deep_doc = parse(
+        "{ tree(depth: 8) { id label child { id label child { id label child { id label child { id label } } } } } }",
+    )
+    .into_result()
+    .unwrap();
+    let error_doc = parse("{ nullableWithError { id mustNotBeNull } }")
+        .into_result()
+        .unwrap();
+    let intro_doc = parse(graphql::INTROSPECTION_QUERY).into_result().unwrap();
+
+    let mut group = c.benchmark_group("execute");
+
+    // Pre-validated execution (isolating collect + execute + serialize)
+    let req_no_val = ExecutionRequest::new("").validate(false);
+    group.bench_function("list_100_sync", |b| {
+        b.iter(|| {
+            rt.block_on(async {
+                black_box(execute_document(&sync_schema, &list_doc, &req_no_val).await)
+            })
+        });
+    });
+
+    group.bench_function("list_100_async", |b| {
+        b.iter(|| {
+            rt.block_on(async {
+                black_box(execute_document(&async_schema, &list_doc, &req_no_val).await)
+            })
+        });
+    });
+
+    group.bench_function("deep_tree_sync", |b| {
+        b.iter(|| {
+            rt.block_on(async {
+                black_box(execute_document(&sync_schema, &deep_doc, &req_no_val).await)
+            })
+        });
+    });
+
+    group.bench_function("null_propagation_error", |b| {
+        b.iter(|| {
+            rt.block_on(async {
+                black_box(execute_document(&sync_schema, &error_doc, &req_no_val).await)
+            })
+        });
+    });
+
+    group.bench_function("introspection_medium_schema", |b| {
+        b.iter(|| {
+            rt.block_on(async {
+                black_box(execute_document(&medium_schema, &intro_doc, &req_no_val).await)
+            })
+        });
+    });
+
+    // Instrumentation off vs on
+    group.bench_function("list_100_instrumentation_on", |b| {
+        b.iter(|| {
+            let inst: Arc<dyn Instrumentation> = Arc::new(FieldTimingInstrumentation::new(false));
+            let req = ExecutionRequest::new("")
+                .validate(false)
+                .with_instrumentation(inst);
+            rt.block_on(async { black_box(execute_document(&sync_schema, &list_doc, &req).await) })
+        });
+    });
+
+    // DataLoader-batched execution over 100 list items
+    let dl_schema = SchemaBuilder::new()
+        .add_sdl(
+            r"
+            type Query { items: [Item!]! }
+            type Item { id: Int! label: String! }
+            ",
+        )
+        .sync_resolver("Query", "items", |_| {
+            Ok(Value::List(
+                (0..100_i64)
+                    .map(|i| Value::object([("id", Value::Int(i))]))
+                    .collect(),
+            ))
+        })
+        .async_resolver("Item", "label", |ctx| {
+            let id = ctx
+                .parent
+                .as_object()
+                .and_then(|o| o.get("id"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let reg = ctx.data_arc::<LoaderRegistry>().unwrap();
+            async move {
+                let loader = reg.get::<i64, FastBatchLoader>().unwrap();
+                let v = loader
+                    .load(id)
+                    .await
+                    .map_err(FieldError::new)?
+                    .unwrap_or_default();
+                Ok(Value::String(v))
+            }
+        })
+        .build()
+        .unwrap();
+    let dl_doc = parse("{ items { id label } }").into_result().unwrap();
+
+    group.bench_function("list_100_dataloader_batched", |b| {
+        b.iter(|| {
+            let reg = Arc::new(LoaderRegistry::new().with(DataLoader::new(FastBatchLoader)));
+            let req = ExecutionRequest::new("")
+                .validate(false)
+                .with_data_arc(Arc::clone(&reg))
+                .with_dispatcher(Arc::new(RegistryDispatcher(reg)));
+            rt.block_on(async { black_box(execute_document(&dl_schema, &dl_doc, &req).await) })
+        });
+    });
+
+    // Collect fields micro-benchmark
+    let empty_frags = HashMap::new();
+    let empty_vars = artemis_core::OrderedMap::new();
+    let artemis_parser::Definition::Operation(ref op) = list_doc.definitions[0] else {
+        panic!("expected operation");
+    };
+    group.bench_function("collect_fields_root", |b| {
+        b.iter(|| {
+            black_box(collect_fields(
+                &sync_schema,
+                &empty_frags,
+                &empty_vars,
+                sync_schema.query_type(),
+                &[&op.selection_set],
+            ))
+        });
+    });
+
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    bench_schema_build,
+    bench_validation,
+    bench_execution
+);
+criterion_main!(benches);

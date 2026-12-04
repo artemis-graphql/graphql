@@ -1,0 +1,349 @@
+//! Dynamic resolver interfaces (`FieldResolver`, `TypeResolver`) and request-scoped
+//! context data, mirroring `graphql-java`'s `DataFetcher` architecture.
+
+use std::any::{Any, TypeId};
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use artemis_parser as ast;
+
+use crate::error::FieldError;
+use crate::error::PathSegment;
+use crate::map::OrderedMap;
+use crate::types::{FieldDef, ObjectType, Schema};
+use crate::value::Value;
+
+/// Heap-allocated, `Send` boxed future used for async resolvers and batch dispatch.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Return value of [`FieldResolver::resolve`].
+///
+/// Synchronous resolvers return [`ResolveFuture::Ready`] with zero heap allocation,
+/// while async resolvers return [`ResolveFuture::Pending`].
+pub enum ResolveFuture<'a> {
+    /// Immediately resolved value or error (no boxing or polling overhead).
+    Ready(Result<Value, FieldError>),
+    /// Asynchronous future producing a value or error.
+    Pending(BoxFuture<'a, Result<Value, FieldError>>),
+}
+
+impl<'a> ResolveFuture<'a> {
+    /// Wrap a synchronous result without heap allocation.
+    #[inline]
+    pub const fn ready(result: Result<Value, FieldError>) -> Self {
+        Self::Ready(result)
+    }
+
+    /// Wrap an async future.
+    #[inline]
+    pub fn pending<F>(fut: F) -> Self
+    where
+        F: Future<Output = Result<Value, FieldError>> + Send + 'a,
+    {
+        Self::Pending(Box::pin(fut))
+    }
+}
+
+/// Request-scoped heterogeneous context container (e.g. auth claims, DB pool,
+/// `LoaderRegistry`), indexed by concrete Rust [`TypeId`].
+#[derive(Default, Clone)]
+pub struct RequestData {
+    entries: HashMap<TypeId, Arc<dyn Any + Send + Sync>>,
+}
+
+impl std::fmt::Debug for RequestData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RequestData")
+            .field("entry_count", &self.entries.len())
+            .finish()
+    }
+}
+
+impl RequestData {
+    /// Create an empty `RequestData` map.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Insert a value of type `T`, replacing any existing value of the same type.
+    pub fn insert<T: Send + Sync + 'static>(&mut self, value: T) -> &mut Self {
+        self.entries.insert(TypeId::of::<T>(), Arc::new(value));
+        self
+    }
+
+    /// Insert an already `Arc`-wrapped value of type `T`.
+    pub fn insert_arc<T: Send + Sync + 'static>(&mut self, value: Arc<T>) -> &mut Self {
+        self.entries.insert(TypeId::of::<T>(), value);
+        self
+    }
+
+    /// Builder-style variant of [`RequestData::insert`].
+    pub fn with<T: Send + Sync + 'static>(mut self, value: T) -> Self {
+        self.insert(value);
+        self
+    }
+
+    /// Builder-style variant of [`RequestData::insert_arc`].
+    pub fn with_arc<T: Send + Sync + 'static>(mut self, value: Arc<T>) -> Self {
+        self.insert_arc(value);
+        self
+    }
+
+    /// Retrieve a reference to a stored value of type `T`.
+    pub fn get<T: Send + Sync + 'static>(&self) -> Option<&T> {
+        self.entries
+            .get(&TypeId::of::<T>())
+            .and_then(|arc| arc.downcast_ref::<T>())
+    }
+
+    /// Retrieve a cloned `Arc<T>` for a stored value of type `T`.
+    pub fn get_arc<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        self.entries
+            .get(&TypeId::of::<T>())
+            .and_then(|arc| Arc::clone(arc).downcast::<T>().ok())
+    }
+}
+
+/// Execution context passed to every [`FieldResolver::resolve`] invocation.
+pub struct ResolveContext<'a> {
+    /// The GraphQL schema being executed against.
+    pub schema: &'a Schema,
+    /// The resolved parent value (`Value::Null` or root value at operation root).
+    pub parent: &'a Value,
+    /// The concrete parent object type definition.
+    pub parent_type: &'a ObjectType,
+    /// The schema field definition being resolved.
+    pub field_def: &'a FieldDef,
+    /// The primary AST field node (first in source order).
+    pub field_node: &'a ast::Field,
+    /// All merged AST field nodes contributing to this response field.
+    pub field_nodes: &'a [&'a ast::Field],
+    /// Coerced field arguments (including defaults).
+    pub arguments: &'a OrderedMap<String, Value>,
+    /// Coerced operation variables.
+    pub variables: &'a OrderedMap<String, Value>,
+    /// Current response path to this field.
+    pub path: &'a [PathSegment],
+    /// Request-scoped dependency-injection / context data.
+    pub data: &'a RequestData,
+    /// The operation definition being executed.
+    pub operation: &'a ast::OperationDefinition,
+    /// Named fragment definitions in the document.
+    pub fragments: &'a HashMap<String, &'a ast::FragmentDefinition>,
+}
+
+impl<'a> ResolveContext<'a> {
+    /// Look up a coerced field argument by name.
+    #[inline]
+    pub fn arg(&self, name: &str) -> Option<&'a Value> {
+        self.arguments.get(name)
+    }
+
+    /// Look up a request-scoped context value by type.
+    #[inline]
+    pub fn data<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
+        self.data.get::<T>()
+    }
+
+    /// Look up a cloned `Arc<T>` from request-scoped context data.
+    #[inline]
+    pub fn data_arc<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        self.data.get_arc::<T>()
+    }
+}
+
+/// Dynamic field resolver interface (the `graphql-java` `DataFetcher` analog).
+///
+/// Both `artemis-server` and `artemis-macros` target this trait.
+pub trait FieldResolver: Send + Sync {
+    /// Resolve a field value given the current [`ResolveContext`].
+    fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a>;
+}
+
+/// Adapter wrapping a synchronous closure as a [`FieldResolver`] with zero
+/// per-call heap allocation.
+pub struct SyncResolver<F>(pub F);
+
+impl<F> FieldResolver for SyncResolver<F>
+where
+    F: Fn(ResolveContext<'_>) -> Result<Value, FieldError> + Send + Sync,
+{
+    #[inline]
+    fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+        ResolveFuture::Ready((self.0)(ctx))
+    }
+}
+
+/// Adapter wrapping an async closure as a [`FieldResolver`].
+pub struct AsyncResolver<F>(pub F);
+
+impl<F, Fut> FieldResolver for AsyncResolver<F>
+where
+    F: Fn(ResolveContext<'_>) -> Fut + Send + Sync,
+    Fut: Future<Output = Result<Value, FieldError>> + Send + 'static,
+{
+    #[inline]
+    fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+        ResolveFuture::Pending(Box::pin((self.0)(ctx)))
+    }
+}
+
+/// Default GraphQL property resolver: if `parent` is a [`Value::Object`],
+/// returns the entry matching `field_def.name`, or [`Value::Null`] if absent.
+#[inline]
+pub fn default_field_resolver(parent: &Value, field_name: &str) -> Result<Value, FieldError> {
+    match parent {
+        Value::Object(map) => Ok(map.get(field_name).cloned().unwrap_or(Value::Null)),
+        _ => Ok(Value::Null),
+    }
+}
+
+/// Resolves the concrete object type name for an abstract (interface or union) value.
+pub trait TypeResolver: Send + Sync {
+    /// Return the concrete GraphQL object type name for `value`, or `None` if
+    /// it cannot be determined.
+    fn resolve_type(
+        &self,
+        value: &Value,
+        abstract_type: &str,
+        data: &RequestData,
+    ) -> Option<String>;
+}
+
+/// Adapter wrapping a closure as a [`TypeResolver`].
+pub struct FnTypeResolver<F>(pub F);
+
+impl<F> TypeResolver for FnTypeResolver<F>
+where
+    F: Fn(&Value, &str, &RequestData) -> Option<String> + Send + Sync,
+{
+    fn resolve_type(
+        &self,
+        value: &Value,
+        abstract_type: &str,
+        data: &RequestData,
+    ) -> Option<String> {
+        (self.0)(value, abstract_type, data)
+    }
+}
+
+/// Default abstract type resolver: inspects the `__typename` string field on a
+/// [`Value::Object`].
+#[inline]
+pub fn default_type_resolver(value: &Value) -> Option<&str> {
+    value
+        .as_object()
+        .and_then(|map| map.get("__typename"))
+        .and_then(Value::as_str)
+}
+
+/// Registry mapping `(TypeName, FieldName)` to [`FieldResolver`]s and abstract
+/// type names to [`TypeResolver`]s.
+#[derive(Default, Clone)]
+pub struct ResolverRegistry {
+    fields: HashMap<(String, String), Arc<dyn FieldResolver>>,
+    types: HashMap<String, Arc<dyn TypeResolver>>,
+}
+
+impl std::fmt::Debug for ResolverRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolverRegistry")
+            .field("field_resolvers", &self.fields.len())
+            .field("type_resolvers", &self.types.len())
+            .finish()
+    }
+}
+
+impl ResolverRegistry {
+    /// Create an empty `ResolverRegistry`.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register a [`FieldResolver`] for `type_name.field_name`.
+    pub fn register_field(
+        &mut self,
+        type_name: impl Into<String>,
+        field_name: impl Into<String>,
+        resolver: impl FieldResolver + 'static,
+    ) -> &mut Self {
+        self.fields
+            .insert((type_name.into(), field_name.into()), Arc::new(resolver));
+        self
+    }
+
+    /// Register an `Arc<dyn FieldResolver>` for `type_name.field_name`.
+    pub fn register_field_arc(
+        &mut self,
+        type_name: impl Into<String>,
+        field_name: impl Into<String>,
+        resolver: Arc<dyn FieldResolver>,
+    ) -> &mut Self {
+        self.fields
+            .insert((type_name.into(), field_name.into()), resolver);
+        self
+    }
+
+    /// Convenience helper to register a synchronous resolver closure.
+    pub fn register_sync<F>(
+        &mut self,
+        type_name: impl Into<String>,
+        field_name: impl Into<String>,
+        f: F,
+    ) -> &mut Self
+    where
+        F: Fn(ResolveContext<'_>) -> Result<Value, FieldError> + Send + Sync + 'static,
+    {
+        self.register_field(type_name, field_name, SyncResolver(f))
+    }
+
+    /// Convenience helper to register an async resolver closure.
+    pub fn register_async<F, Fut>(
+        &mut self,
+        type_name: impl Into<String>,
+        field_name: impl Into<String>,
+        f: F,
+    ) -> &mut Self
+    where
+        F: Fn(ResolveContext<'_>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Value, FieldError>> + Send + 'static,
+    {
+        self.register_field(type_name, field_name, AsyncResolver(f))
+    }
+
+    /// Register a [`TypeResolver`] for an abstract type (interface or union).
+    pub fn register_type_resolver(
+        &mut self,
+        abstract_type: impl Into<String>,
+        resolver: impl TypeResolver + 'static,
+    ) -> &mut Self {
+        self.types.insert(abstract_type.into(), Arc::new(resolver));
+        self
+    }
+
+    /// Look up a registered [`FieldResolver`] by `(type_name, field_name)`.
+    pub fn get_field(&self, type_name: &str, field_name: &str) -> Option<&Arc<dyn FieldResolver>> {
+        // Avoid allocating a lookup key unless needed by checking empty fast path.
+        if self.fields.is_empty() {
+            return None;
+        }
+        self.fields
+            .get(&(type_name.to_owned(), field_name.to_owned()))
+    }
+
+    /// Look up a registered [`TypeResolver`] for an abstract type.
+    pub fn get_type_resolver(&self, abstract_type: &str) -> Option<&Arc<dyn TypeResolver>> {
+        if self.types.is_empty() {
+            return None;
+        }
+        self.types.get(abstract_type)
+    }
+
+    /// Return `true` if no field or type resolvers are registered.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.fields.is_empty() && self.types.is_empty()
+    }
+}
