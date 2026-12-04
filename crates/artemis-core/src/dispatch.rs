@@ -127,6 +127,7 @@ impl<F: Future> Future for DispatchDriver<F> {
     type Output = F::Output;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut empty_wave = false;
         loop {
             // If a dispatch wave is currently in flight, drive it to completion first.
             if let Some(dispatch_fut) = self.active_dispatch.as_mut() {
@@ -134,11 +135,7 @@ impl<F: Future> Future for DispatchDriver<F> {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(dispatched) => {
                         self.active_dispatch = None;
-                        if dispatched == 0 {
-                            // Guard against a misbehaving dispatcher reporting has_pending() == true
-                            // while dispatching 0 keys: yield instead of spinning forever.
-                            return Poll::Pending;
-                        }
+                        empty_wave = dispatched == 0;
                     }
                 }
             }
@@ -148,6 +145,13 @@ impl<F: Future> Future for DispatchDriver<F> {
                 Poll::Ready(output) => return Poll::Ready(output),
                 Poll::Pending => {
                     if self.dispatcher.has_pending() {
+                        if empty_wave {
+                            // Guard against a misbehaving dispatcher reporting has_pending() == true
+                            // while dispatching 0 keys: yield to the runtime (re-scheduling this
+                            // task) instead of spinning here or parking with no waker registered.
+                            cx.waker().wake_by_ref();
+                            return Poll::Pending;
+                        }
                         self.active_dispatch = Some(dispatch_owned(Arc::clone(&self.dispatcher)));
                         continue;
                     }

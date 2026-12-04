@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use artemis_parser as ast;
 
+use crate::map::OrderedMap;
 use crate::types::{FieldDef, Schema, TypeDef, TypeRef};
 use crate::validation::ValidationContext;
 
@@ -127,6 +128,9 @@ fn walk_fields(
 // 5.3.2 OverlappingFieldsCanBeMerged (FieldsInSetCanMerge)
 // ---------------------------------------------------------------------------
 
+/// Response-name -> fields map, insertion-ordered so conflicts are reported deterministically.
+type FieldMap<'a> = OrderedMap<&'a str, Vec<FieldEntry<'a>>>;
+
 #[derive(Clone)]
 struct FieldEntry<'a> {
     parent_type: Option<&'a str>,
@@ -221,8 +225,8 @@ impl<'a> MergeValidator<'a> {
         &self,
         parent_type: Option<&'a str>,
         ss: &'a ast::SelectionSet,
-    ) -> (HashMap<&'a str, Vec<FieldEntry<'a>>>, Vec<&'a str>) {
-        let mut fields: HashMap<&'a str, Vec<FieldEntry<'a>>> = HashMap::new();
+    ) -> (FieldMap<'a>, Vec<&'a str>) {
+        let mut fields: FieldMap<'a> = OrderedMap::new();
         let mut frag_names: Vec<&'a str> = Vec::new();
         let mut seen_frags: HashSet<&'a str> = HashSet::new();
         self.collect_fields_rec(
@@ -239,7 +243,7 @@ impl<'a> MergeValidator<'a> {
         &self,
         parent_type: Option<&'a str>,
         ss: &'a ast::SelectionSet,
-        fields: &mut HashMap<&'a str, Vec<FieldEntry<'a>>>,
+        fields: &mut FieldMap<'a>,
         frag_names: &mut Vec<&'a str>,
         seen_frags: &mut HashSet<&'a str>,
     ) {
@@ -253,11 +257,16 @@ impl<'a> MergeValidator<'a> {
                     let field_def = parent_type
                         .and_then(|p| self.schema.get_field_def(p, field.name.as_str()))
                         .map(|fdr| fdr.as_def().clone());
-                    fields.entry(response_name).or_default().push(FieldEntry {
+                    let entry = FieldEntry {
                         parent_type,
                         field,
                         field_def,
-                    });
+                    };
+                    if let Some(list) = fields.get_mut(response_name) {
+                        list.push(entry);
+                    } else {
+                        fields.insert(response_name, vec![entry]);
+                    }
                 }
                 ast::Selection::InlineFragment(inline) => {
                     let next_parent = match &inline.type_condition {
@@ -426,7 +435,7 @@ impl<'a> MergeValidator<'a> {
 
     fn collect_conflicts_within_map(
         &mut self,
-        field_map: &HashMap<&'a str, Vec<FieldEntry<'a>>>,
+        field_map: &FieldMap<'a>,
         conflicts: &mut Vec<Conflict>,
     ) {
         for (response_name, entries) in field_map {
@@ -448,8 +457,8 @@ impl<'a> MergeValidator<'a> {
     fn collect_conflicts_between_maps(
         &mut self,
         parent_fields_are_mutually_exclusive: bool,
-        map_a: &HashMap<&'a str, Vec<FieldEntry<'a>>>,
-        map_b: &HashMap<&'a str, Vec<FieldEntry<'a>>>,
+        map_a: &FieldMap<'a>,
+        map_b: &FieldMap<'a>,
         conflicts: &mut Vec<Conflict>,
     ) {
         for (response_name, entries_a) in map_a {

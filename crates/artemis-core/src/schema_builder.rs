@@ -917,9 +917,41 @@ fn compute_implementations(types: &OrderedMap<String, TypeDef>) -> Implementatio
 }
 
 fn coerce_schema_defaults(schema: &mut Schema, errors: &mut Vec<GraphQLError>) {
+    let empty_vars = OrderedMap::new();
+
+    // Pre-pass: coerce input object field defaults until they stop changing, so an
+    // omitted field filled from another input object's default sees that default in
+    // coerced form (e.g. `Float = 1` as `1.0`) rather than its raw literal form.
+    // Errors are reported by the main pass below.
+    let input_object_count = schema
+        .types
+        .values()
+        .filter(|t| matches!(t, TypeDef::InputObject(_)))
+        .count();
+    for _ in 0..=input_object_count {
+        let snapshot = schema.clone();
+        let mut changed = false;
+        for (_, ty) in schema.types.iter_mut() {
+            let TypeDef::InputObject(io) = ty else {
+                continue;
+            };
+            for (_, field) in io.fields.iter_mut() {
+                if let Some(ast_val) = &field.default_value_ast
+                    && let Ok(val) = coerce_ast_value(&snapshot, ast_val, &field.ty, &empty_vars)
+                    && field.default_value.as_ref() != Some(&val)
+                {
+                    field.default_value = Some(val);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
     // Snapshot immutable view via clone for coercion while updating defaults.
     let snapshot = schema.clone();
-    let empty_vars = OrderedMap::new();
 
     for (tname, ty) in schema.types.iter_mut() {
         if is_introspection_type(tname) || is_builtin_scalar(tname) {

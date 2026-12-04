@@ -115,6 +115,13 @@ impl ExecutionRequest {
     }
 
     /// Enable or disable document validation before execution (default `true`).
+    ///
+    /// Disabling validation also skips the [`Instrumentation::on_validate_start`]
+    /// and [`Instrumentation::on_validate_end`] hooks, so validation-time guards
+    /// such as [`MaxDepthInstrumentation`](crate::MaxDepthInstrumentation) and
+    /// [`MaxComplexityInstrumentation`](crate::MaxComplexityInstrumentation) do
+    /// not run. Only disable it for documents that have already passed
+    /// validation *and* those guards (e.g. from a persisted-query cache).
     pub fn validate(mut self, validate: bool) -> Self {
         self.validate = validate;
         self
@@ -704,14 +711,16 @@ fn execute_selection_set<'a>(
                     field_path,
                 )
                 .await?;
-                result_map.insert(response_name.to_owned(), val);
+                if let Some(val) = val {
+                    result_map.insert(response_name.to_owned(), val);
+                }
             }
             return Ok(Value::Object(result_map));
         }
 
         // Parallel execution for queries and nested selection sets.
         let mut names: Vec<&'a str> = Vec::with_capacity(grouped.len());
-        let mut futs: Vec<BoxFuture<'a, Result<Value, NullBubble>>> =
+        let mut futs: Vec<BoxFuture<'a, Result<Option<Value>, NullBubble>>> =
             Vec::with_capacity(grouped.len());
 
         for (response_name, field_nodes) in grouped {
@@ -733,9 +742,10 @@ fn execute_selection_set<'a>(
         let mut bubbled = false;
         for (name, res) in names.into_iter().zip(results) {
             match res {
-                Ok(val) => {
+                Ok(Some(val)) => {
                     result_map.insert(name.to_owned(), val);
                 }
+                Ok(None) => {}
                 Err(NullBubble) => {
                     bubbled = true;
                 }
@@ -757,13 +767,14 @@ async fn execute_field<'a>(
     response_name: &'a str,
     field_nodes: Vec<&'a ast::Field>,
     path: Vec<PathSegment>,
-) -> Result<Value, NullBubble> {
+) -> Result<Option<Value>, NullBubble> {
     let field_node = field_nodes[0];
     let field_name = field_node.name.as_str();
 
     let Some(field_def_ref) = ctx.schema.get_field_def(&parent_type.name, field_name) else {
-        // Unvalidated query selecting unknown field: skip per spec Section 6.3.3.
-        return Ok(Value::Null);
+        // Unvalidated query selecting unknown field: omit it from the response
+        // (GraphQL spec Section 6.3 `ExecuteSelectionSet`).
+        return Ok(None);
     };
     let field_def = field_def_ref.as_def();
 
@@ -787,7 +798,7 @@ async fn execute_field<'a>(
             return if field_def.ty.is_non_null() {
                 Err(NullBubble)
             } else {
-                Ok(Value::Null)
+                Ok(Some(Value::Null))
             };
         }
     };
@@ -860,7 +871,7 @@ async fn execute_field<'a>(
             if field_def.ty.is_non_null() {
                 Err(NullBubble)
             } else {
-                Ok(Value::Null)
+                Ok(Some(Value::Null))
             }
         }
         Ok(raw_value) => {
@@ -885,6 +896,7 @@ async fn execute_field<'a>(
                 raw_value,
             )
             .await
+            .map(Some)
         }
     }
 }

@@ -5,7 +5,7 @@ use artemis_parser as ast;
 
 use crate::error::{ErrorLocation, FieldError, GraphQLError};
 use crate::map::OrderedMap;
-use crate::types::{InputValueDef, ScalarType, Schema, TypeDef, TypeRef};
+use crate::types::{InputValueDef, ScalarType, Schema, TypeDef, TypeRef, is_builtin_scalar};
 use crate::value::Value;
 
 /// Coerce raw runtime variable values against an operation's variable definitions
@@ -406,6 +406,12 @@ pub fn coerce_ast_value(
             };
             match type_def {
                 TypeDef::Scalar(scalar) => {
+                    if scalar.coercer.is_none() && !is_builtin_scalar(&scalar.name) {
+                        // Untyped custom scalar literals may embed variables (e.g. `{a: $x}`).
+                        return value_from_ast_untyped(node, variables).ok_or_else(|| {
+                            format!("Invalid literal for scalar \"{}\"", scalar.name)
+                        });
+                    }
                     coerce_scalar_literal(scalar, node).map_err(|e| e.message)
                 }
                 TypeDef::Enum(enum_ty) => match &node.kind {
@@ -496,6 +502,45 @@ pub fn coerce_ast_value(
                 _ => Err(format!("Type \"{name}\" is not an input type.")),
             }
         }
+    }
+}
+
+/// Convert an AST value into an untyped [`Value`], substituting variable
+/// references from `variables` (missing variables become `null`).
+fn value_from_ast_untyped(
+    node: &ast::Value,
+    variables: &OrderedMap<String, Value>,
+) -> Option<Value> {
+    match &node.kind {
+        ast::ValueKind::Variable(name) => {
+            Some(variables.get(name.as_str()).cloned().unwrap_or(Value::Null))
+        }
+        ast::ValueKind::List(items) => items
+            .iter()
+            .map(|item| value_from_ast_untyped(item, variables))
+            .collect::<Option<Vec<_>>>()
+            .map(Value::List),
+        ast::ValueKind::Object(fields) => {
+            let mut map = OrderedMap::with_capacity(fields.len());
+            for field in fields {
+                map.insert(
+                    field.name.value.clone(),
+                    value_from_ast_untyped(&field.value, variables)?,
+                );
+            }
+            Some(Value::Object(map))
+        }
+        _ => Value::from_const_ast(node),
+    }
+}
+
+/// Return `true` if `node` contains a variable reference at any depth.
+pub(crate) fn ast_contains_variable(node: &ast::Value) -> bool {
+    match &node.kind {
+        ast::ValueKind::Variable(_) => true,
+        ast::ValueKind::List(items) => items.iter().any(ast_contains_variable),
+        ast::ValueKind::Object(fields) => fields.iter().any(|f| ast_contains_variable(&f.value)),
+        _ => false,
     }
 }
 

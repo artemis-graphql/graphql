@@ -5,9 +5,9 @@ use std::collections::HashSet;
 
 use artemis_parser as ast;
 
-use crate::coerce::coerce_scalar_literal;
+use crate::coerce::{ast_contains_variable, coerce_scalar_literal};
 use crate::map::OrderedMap;
-use crate::types::{InputValueDef, Schema, TypeDef, TypeRef};
+use crate::types::{InputValueDef, Schema, TypeDef, TypeRef, is_builtin_scalar};
 use crate::validation::ValidationContext;
 
 pub(crate) fn check(ctx: &mut ValidationContext<'_>) {
@@ -325,6 +325,13 @@ fn check_value_of_correct_type(
             };
             match type_def {
                 TypeDef::Scalar(scalar) => {
+                    // Untyped custom scalar literals may embed variables (checked at execution).
+                    if scalar.coercer.is_none()
+                        && !is_builtin_scalar(&scalar.name)
+                        && ast_contains_variable(value)
+                    {
+                        return;
+                    }
                     if let Err(err) = coerce_scalar_literal(scalar, value) {
                         errors.push((err.message, value.span));
                     }

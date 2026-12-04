@@ -132,7 +132,14 @@ impl MaxDepthInstrumentation {
         for def in &document.definitions {
             if let ast::Definition::Operation(op) = def {
                 let mut active = HashSet::new();
-                let depth = self.selection_set_depth(&op.selection_set, &fragments, &mut active, 0);
+                let mut memo = HashMap::new();
+                let depth = self.selection_set_depth(
+                    &op.selection_set,
+                    &fragments,
+                    &mut active,
+                    &mut memo,
+                    0,
+                );
                 max_seen = max_seen.max(depth);
             }
         }
@@ -144,6 +151,7 @@ impl MaxDepthInstrumentation {
         ss: &'a ast::SelectionSet,
         fragments: &HashMap<&'a str, &'a ast::FragmentDefinition>,
         active_frags: &mut HashSet<&'a str>,
+        memo: &mut HashMap<&'a str, usize>,
         current_depth: usize,
     ) -> usize {
         let mut max_depth = current_depth;
@@ -155,7 +163,9 @@ impl MaxDepthInstrumentation {
                     }
                     let next = current_depth + 1;
                     let branch = match &field.selection_set {
-                        Some(sub) => self.selection_set_depth(sub, fragments, active_frags, next),
+                        Some(sub) => {
+                            self.selection_set_depth(sub, fragments, active_frags, memo, next)
+                        }
                         None => next,
                     };
                     max_depth = max_depth.max(branch);
@@ -165,21 +175,28 @@ impl MaxDepthInstrumentation {
                         &inline.selection_set,
                         fragments,
                         active_frags,
+                        memo,
                         current_depth,
                     );
                     max_depth = max_depth.max(branch);
                 }
                 ast::Selection::FragmentSpread(spread) => {
                     let fname = spread.fragment_name.as_str();
-                    if active_frags.insert(fname) {
+                    // A fragment's depth relative to its spread site is context-free, so
+                    // memoize it to avoid exponential re-traversal of re-spread fragments.
+                    if let Some(&relative) = memo.get(fname) {
+                        max_depth = max_depth.max(current_depth + relative);
+                    } else if active_frags.insert(fname) {
                         if let Some(&frag) = fragments.get(fname) {
-                            let branch = self.selection_set_depth(
+                            let relative = self.selection_set_depth(
                                 &frag.selection_set,
                                 fragments,
                                 active_frags,
-                                current_depth,
+                                memo,
+                                0,
                             );
-                            max_depth = max_depth.max(branch);
+                            memo.insert(fname, relative);
+                            max_depth = max_depth.max(current_depth + relative);
                         }
                         active_frags.remove(fname);
                     }
@@ -216,11 +233,18 @@ impl Instrumentation for MaxDepthInstrumentation {
 /// By default, each selected field contributes `1` plus the sum of its child
 /// complexity; list fields can optionally multiply their child complexity by a
 /// configurable factor (or by a numeric limit argument such as `first`/`limit`).
+///
+/// Complexity is measured statically, before variables are known. A limit
+/// argument supplied through a variable (`first: $n`) is therefore charged the
+/// conservative [variable list multiplier](Self::with_variable_list_multiplier)
+/// (default `100`) rather than being treated as an unbounded-but-free list, so
+/// clients cannot bypass the limit by moving a large page size into variables.
 #[derive(Debug, Clone, Copy)]
 pub struct MaxComplexityInstrumentation {
     max_complexity: usize,
     default_field_cost: usize,
     default_list_multiplier: usize,
+    variable_list_multiplier: usize,
 }
 
 impl MaxComplexityInstrumentation {
@@ -230,12 +254,23 @@ impl MaxComplexityInstrumentation {
             max_complexity,
             default_field_cost: 1,
             default_list_multiplier: 1,
+            variable_list_multiplier: DEFAULT_VARIABLE_LIST_MULTIPLIER,
         }
     }
 
     /// Configure the default list-field multiplier (default `1`).
     pub const fn with_list_multiplier(mut self, multiplier: usize) -> Self {
         self.default_list_multiplier = multiplier;
+        self
+    }
+
+    /// Configure the multiplier charged when a list limit argument
+    /// (`first`/`last`/`limit`) is supplied through a variable (default `100`).
+    ///
+    /// Set this to the largest page size your resolvers accept so the static
+    /// estimate is an upper bound on the real cost.
+    pub const fn with_variable_list_multiplier(mut self, multiplier: usize) -> Self {
+        self.variable_list_multiplier = multiplier;
         self
     }
 
@@ -247,12 +282,14 @@ impl MaxComplexityInstrumentation {
             if let ast::Definition::Operation(op) = def {
                 let parent = schema.root_type(op.operation_type).map(|o| o.name.as_str());
                 let mut active = HashSet::new();
+                let mut memo = HashMap::new();
                 let cost = self.selection_set_cost(
                     schema,
                     parent,
                     &op.selection_set,
                     &fragments,
                     &mut active,
+                    &mut memo,
                 );
                 max_seen = max_seen.max(cost);
             }
@@ -267,6 +304,7 @@ impl MaxComplexityInstrumentation {
         ss: &'a ast::SelectionSet,
         fragments: &HashMap<&'a str, &'a ast::FragmentDefinition>,
         active_frags: &mut HashSet<&'a str>,
+        memo: &mut HashMap<&'a str, usize>,
     ) -> usize {
         let mut total = 0usize;
         for sel in &ss.selections {
@@ -290,12 +328,19 @@ impl MaxComplexityInstrumentation {
                             sub,
                             fragments,
                             active_frags,
+                            memo,
                         ),
                         None => 0,
                     };
 
                     let multiplier = if is_list {
-                        extract_limit_arg(field).unwrap_or(self.default_list_multiplier)
+                        match extract_limit_arg(field) {
+                            Some(LimitArg::Literal(n)) => n,
+                            Some(LimitArg::Variable) => self
+                                .variable_list_multiplier
+                                .max(self.default_list_multiplier),
+                            None => self.default_list_multiplier,
+                        }
                     } else {
                         1
                     };
@@ -316,12 +361,17 @@ impl MaxComplexityInstrumentation {
                         &inline.selection_set,
                         fragments,
                         active_frags,
+                        memo,
                     );
                     total = total.saturating_add(sub);
                 }
                 ast::Selection::FragmentSpread(spread) => {
                     let fname = spread.fragment_name.as_str();
-                    if active_frags.insert(fname) {
+                    // A fragment's cost depends only on its own type condition, so memoize
+                    // it to avoid exponential re-traversal of re-spread fragments.
+                    if let Some(&cost) = memo.get(fname) {
+                        total = total.saturating_add(cost);
+                    } else if active_frags.insert(fname) {
                         if let Some(&frag) = fragments.get(fname) {
                             let sub = self.selection_set_cost(
                                 schema,
@@ -329,7 +379,9 @@ impl MaxComplexityInstrumentation {
                                 &frag.selection_set,
                                 fragments,
                                 active_frags,
+                                memo,
                             );
+                            memo.insert(fname, sub);
                             total = total.saturating_add(sub);
                         }
                         active_frags.remove(fname);
@@ -341,13 +393,32 @@ impl MaxComplexityInstrumentation {
     }
 }
 
-fn extract_limit_arg(field: &ast::Field) -> Option<usize> {
+/// Default multiplier charged for a list limit argument supplied via a variable.
+const DEFAULT_VARIABLE_LIST_MULTIPLIER: usize = 100;
+
+/// A `first`/`last`/`limit` argument as seen by the static complexity estimate.
+enum LimitArg {
+    /// An integer literal (`first: 10`).
+    Literal(usize),
+    /// A variable (`first: $n`) whose runtime value is not known statically.
+    Variable,
+}
+
+fn extract_limit_arg(field: &ast::Field) -> Option<LimitArg> {
     for arg in &field.arguments {
-        if matches!(arg.name.as_str(), "first" | "last" | "limit")
-            && let ast::ValueKind::Int(s) = &arg.value.kind
-            && let Ok(n) = s.parse::<usize>()
-        {
-            return Some(n);
+        if !matches!(arg.name.as_str(), "first" | "last" | "limit") {
+            continue;
+        }
+        match &arg.value.kind {
+            ast::ValueKind::Int(s) => {
+                // An out-of-range literal saturates rather than falling back to `1`.
+                return Some(LimitArg::Literal(
+                    s.parse::<usize>()
+                        .unwrap_or(if s.starts_with('-') { 0 } else { usize::MAX }),
+                ));
+            }
+            ast::ValueKind::Variable(_) => return Some(LimitArg::Variable),
+            _ => {}
         }
     }
     None
@@ -440,6 +511,15 @@ impl Instrumentation for FieldTimingInstrumentation {
                 path: ctx.path.to_vec(),
                 duration,
             });
+    }
+
+    fn on_execute_start(&self, _info: &ExecutionInfo<'_>) {
+        // Start each execution with a fresh sample set so a reused instance does not
+        // grow without bound or attach a previous request's timings to this response.
+        self.timings
+            .lock()
+            .expect("FieldTimingInstrumentation lock poisoned")
+            .clear();
     }
 
     fn on_execute_end(&self, _info: &ExecutionInfo<'_>, response: &mut ExecutionResponse) {
