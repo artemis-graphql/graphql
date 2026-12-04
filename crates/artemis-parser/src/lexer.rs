@@ -53,6 +53,7 @@ pub enum TokenKind {
 
 impl TokenKind {
     /// Return `true` if this token kind is a GraphQL punctuator.
+    #[inline]
     pub const fn is_punctuator(self) -> bool {
         matches!(
             self,
@@ -121,12 +122,13 @@ impl<'src> Token<'src> {
     /// Decode the semantic string value of a [`TokenKind::String`] or
     /// [`TokenKind::BlockString`] token.
     ///
-    /// For single-line strings without escape sequences, this borrows directly
-    /// from the source text with zero allocations.
+    /// For single-line strings without escape sequences and single-line block
+    /// strings without escaped triple quotes, this borrows directly from the
+    /// source text with zero allocations.
     pub fn decode_string(&self, source: &'src str) -> Result<Cow<'src, str>, ParseError> {
         match self.kind {
             TokenKind::String => decode_single_line_string(self.text, self.span, source),
-            TokenKind::BlockString => Ok(Cow::Owned(decode_block_string(self.text))),
+            TokenKind::BlockString => Ok(decode_block_string_cow(self.text)),
             _ => Err(ParseError::new(
                 ErrorKind::InvalidSyntax,
                 format!("expected string token, found {}", self.kind),
@@ -136,6 +138,150 @@ impl<'src> Token<'src> {
         }
     }
 }
+
+/// Compact internal token representation without a `&str` slice (12 bytes,
+/// fits in two 64-bit registers and gives `Option<RawToken>` a zero-cost niche).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RawToken {
+    pub(crate) kind: TokenKind,
+    pub(crate) span: Span,
+}
+
+impl RawToken {
+    #[inline]
+    pub(crate) const fn eof(offset: u32) -> Self {
+        Self {
+            kind: TokenKind::Eof,
+            span: Span::empty(offset),
+        }
+    }
+}
+
+// =============================================================================
+// Unified Single-Table Byte Classification & Dispatch (256 bytes = 4 cache lines)
+// =============================================================================
+//
+// 0..=12 : single-byte punctuators
+// 13     : ignored whitespace & comma (`' '`, `'\t'`, `'\n'`, `'\r'`, `','`)
+// 14     : NameStart (`A..=Z`, `a..=z`, `_`)
+// 15     : ASCII digit (`0..=9`) — note `(tag & !1) == 14` iff NameContinue!
+// 16     : `-` (negative number)
+// 17     : `"` (string or block string)
+// 18     : `.` (spread `...` or error)
+// 19     : `#` (comment)
+// 20     : `0xEF` (possible UTF-8 BOM)
+// 21     : `'` (single quote error)
+// 22     : invalid/unexpected byte
+
+const D_IGNORED: u8 = 13;
+const D_NAME: u8 = 14;
+const D_DIGIT: u8 = 15;
+const D_MINUS: u8 = 16;
+const D_QUOTE: u8 = 17;
+const D_DOT: u8 = 18;
+const D_HASH: u8 = 19;
+const D_BOM: u8 = 20;
+const D_SQUOTE: u8 = 21;
+const D_INVALID: u8 = 22;
+
+const PUNCT_KIND: [TokenKind; 13] = [
+    TokenKind::Bang,
+    TokenKind::Dollar,
+    TokenKind::Amp,
+    TokenKind::ParenL,
+    TokenKind::ParenR,
+    TokenKind::Colon,
+    TokenKind::Equals,
+    TokenKind::At,
+    TokenKind::BracketL,
+    TokenKind::BracketR,
+    TokenKind::BraceL,
+    TokenKind::Pipe,
+    TokenKind::BraceR,
+];
+
+const PUNCT_TEXT: [&str; 13] = [
+    "!", "$", "&", "(", ")", ":", "=", "@", "[", "]", "{", "|", "}",
+];
+
+const DISPATCH: [u8; 256] = {
+    let mut table = [D_INVALID; 256];
+    table[b'!' as usize] = 0;
+    table[b'$' as usize] = 1;
+    table[b'&' as usize] = 2;
+    table[b'(' as usize] = 3;
+    table[b')' as usize] = 4;
+    table[b':' as usize] = 5;
+    table[b'=' as usize] = 6;
+    table[b'@' as usize] = 7;
+    table[b'[' as usize] = 8;
+    table[b']' as usize] = 9;
+    table[b'{' as usize] = 10;
+    table[b'|' as usize] = 11;
+    table[b'}' as usize] = 12;
+
+    table[b' ' as usize] = D_IGNORED;
+    table[b'\t' as usize] = D_IGNORED;
+    table[b'\n' as usize] = D_IGNORED;
+    table[b'\r' as usize] = D_IGNORED;
+    table[b',' as usize] = D_IGNORED;
+
+    let mut b = b'A';
+    while b <= b'Z' {
+        table[b as usize] = D_NAME;
+        b += 1;
+    }
+    let mut b = b'a';
+    while b <= b'z' {
+        table[b as usize] = D_NAME;
+        b += 1;
+    }
+    table[b'_' as usize] = D_NAME;
+
+    let mut b = b'0';
+    while b <= b'9' {
+        table[b as usize] = D_DIGIT;
+        b += 1;
+    }
+    table[b'-' as usize] = D_MINUS;
+
+    table[b'"' as usize] = D_QUOTE;
+    table[b'.' as usize] = D_DOT;
+    table[b'#' as usize] = D_HASH;
+    table[0xEF] = D_BOM;
+    table[b'\'' as usize] = D_SQUOTE;
+    table
+};
+
+/// Bytes that can be scanned unconditionally inside a single-line string literal.
+const STRING_SAFE: [bool; 256] = {
+    let mut table = [false; 256];
+    table[b'\t' as usize] = true;
+    let mut b = 0x20usize;
+    while b < 256 {
+        table[b] = true;
+        b += 1;
+    }
+    table[b'"' as usize] = false;
+    table[b'\\' as usize] = false;
+    table
+};
+
+/// Bytes that can be scanned unconditionally inside a block string literal.
+const BLOCK_STRING_SAFE: [bool; 256] = {
+    let mut table = [false; 256];
+    table[b'\t' as usize] = true;
+    table[b'\n' as usize] = true;
+    table[b'\r' as usize] = true;
+    let mut b = 0x20usize;
+    while b < 256 {
+        table[b] = true;
+        b += 1;
+    }
+    table[b'"' as usize] = false;
+    table[b'\\' as usize] = false;
+    table
+};
 
 /// Streaming lexer for GraphQL source text.
 ///
@@ -148,7 +294,7 @@ pub struct Lexer<'src> {
     bytes: &'src [u8],
     pos: usize,
     comment_count: usize,
-    max_comments: Option<usize>,
+    max_comments: usize,
 }
 
 impl<'src> Lexer<'src> {
@@ -160,7 +306,7 @@ impl<'src> Lexer<'src> {
             bytes: source.as_bytes(),
             pos: 0,
             comment_count: 0,
-            max_comments: None,
+            max_comments: usize::MAX,
         }
     }
 
@@ -172,7 +318,10 @@ impl<'src> Lexer<'src> {
             bytes: source.as_bytes(),
             pos: 0,
             comment_count: 0,
-            max_comments,
+            max_comments: match max_comments {
+                Some(limit) => limit,
+                None => usize::MAX,
+            },
         }
     }
 
@@ -198,301 +347,523 @@ impl<'src> Lexer<'src> {
     ///
     /// Once the end of input is reached, subsequent calls continue returning
     /// `Ok(Token { kind: TokenKind::Eof, .. })`.
+    #[inline]
     pub fn next_token(&mut self) -> Result<Token<'src>, ParseError> {
-        self.skip_ignored()?;
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let mut pos = self.pos;
 
-        let start = self.pos;
-        if start >= self.bytes.len() {
-            let eof = Span::from_usize(start, start);
-            return Ok(Token {
-                kind: TokenKind::Eof,
-                span: eof,
-                text: "",
-            });
-        }
-
-        let b = self.bytes[start];
-        if let Some(kind) = single_byte_punctuator(b) {
-            self.pos += 1;
-            return Ok(Token {
-                kind,
-                span: Span::from_usize(start, self.pos),
-                text: &self.source[start..self.pos],
-            });
-        }
-
-        match b {
-            b'.' => {
-                if self.bytes.get(start..start + 3) == Some(b"...") {
-                    self.pos += 3;
-                    Ok(Token {
-                        kind: TokenKind::Spread,
-                        span: Span::from_usize(start, self.pos),
-                        text: &self.source[start..self.pos],
-                    })
-                } else if self.bytes.get(start..start + 2) == Some(b"..") {
-                    self.pos += 2;
-                    Err(ParseError::new(
-                        ErrorKind::UnexpectedCharacter,
-                        "unexpected \"..\", did you mean \"...\"?",
-                        Span::from_usize(start, self.pos),
-                        self.source,
-                    ))
-                } else if self.bytes.get(start + 1).is_some_and(u8::is_ascii_digit) {
-                    self.pos += 1;
-                    Err(ParseError::new(
-                        ErrorKind::InvalidNumber,
-                        "invalid number, expected digit before '.'",
-                        Span::from_usize(start, self.pos),
-                        self.source,
-                    ))
-                } else {
-                    self.pos += 1;
-                    Err(ParseError::new(
-                        ErrorKind::UnexpectedCharacter,
-                        "unexpected character '.'",
-                        Span::from_usize(start, self.pos),
-                        self.source,
-                    ))
-                }
+        loop {
+            if pos >= len {
+                self.pos = pos;
+                let eof = Span::from_usize(pos, pos);
+                return Ok(Token {
+                    kind: TokenKind::Eof,
+                    span: eof,
+                    text: "",
+                });
             }
-            b'\'' => {
-                self.pos += 1;
-                Err(ParseError::new(
-                    ErrorKind::UnexpectedCharacter,
-                    "unexpected single quote character ('), did you mean to use a double quote (\")?",
-                    Span::from_usize(start, self.pos),
-                    self.source,
-                ))
-            }
-            b'A'..=b'Z' | b'a'..=b'z' | b'_' => {
-                self.pos += 1;
-                while self.pos < self.bytes.len() && is_name_continue(self.bytes[self.pos]) {
-                    self.pos += 1;
+
+            let mut tag = DISPATCH[bytes[pos] as usize];
+            if tag == D_IGNORED {
+                pos += 1;
+                while pos < len && DISPATCH[bytes[pos] as usize] == D_IGNORED {
+                    pos += 1;
                 }
-                Ok(Token {
+                if pos >= len {
+                    self.pos = pos;
+                    let eof = Span::from_usize(pos, pos);
+                    return Ok(Token {
+                        kind: TokenKind::Eof,
+                        span: eof,
+                        text: "",
+                    });
+                }
+                tag = DISPATCH[bytes[pos] as usize];
+            }
+
+            if tag < 13 {
+                let start = pos;
+                pos += 1;
+                self.pos = pos;
+                return Ok(Token {
+                    kind: PUNCT_KIND[tag as usize],
+                    span: Span::from_usize(start, pos),
+                    text: PUNCT_TEXT[tag as usize],
+                });
+            }
+            if tag == D_NAME {
+                let start = pos;
+                pos += 1;
+                while pos < len && (DISPATCH[bytes[pos] as usize] & !1) == D_NAME {
+                    pos += 1;
+                }
+                self.pos = pos;
+                return Ok(Token {
                     kind: TokenKind::Name,
-                    span: Span::from_usize(start, self.pos),
-                    text: &self.source[start..self.pos],
-                })
+                    span: Span::from_usize(start, pos),
+                    text: &self.source[start..pos],
+                });
             }
-            b'-' | b'0'..=b'9' => self.lex_number(start),
-            b'"' => {
-                if self.bytes.get(start..start + 3) == Some(b"\"\"\"") {
-                    self.lex_block_string(start)
-                } else {
-                    self.lex_string(start)
+            if tag == D_HASH {
+                self.pos = pos;
+                self.skip_comment().map_err(|e| *e)?;
+                pos = self.pos;
+                continue;
+            }
+            if tag == D_BOM && pos + 2 < len && bytes[pos + 1] == 0xBB && bytes[pos + 2] == 0xBF {
+                pos += 3;
+                continue;
+            }
+
+            self.pos = pos;
+            let raw = self.lex_other(pos, tag).map_err(|e| *e)?;
+            let text = if raw.kind == TokenKind::Spread {
+                "..."
+            } else {
+                &self.source[raw.span.as_range()]
+            };
+            return Ok(Token {
+                kind: raw.kind,
+                span: raw.span,
+                text,
+            });
+        }
+    }
+
+    /// Fast internal token scanner used by [`crate::parser::Parser`].
+    ///
+    /// Caller guarantees `source.len() <= u32::MAX as usize`. Returns a 12-byte
+    /// [`RawToken`] in registers, skipping `&str` slice validation, updating
+    /// `token_count`, enforcing `token_limit`, and recording any lexical errors
+    /// directly into `errors`.
+    #[allow(clippy::cast_possible_truncation)]
+    pub(crate) fn next_parser_token(
+        &mut self,
+        errors: &mut Vec<ParseError>,
+        max_errors: usize,
+        token_count: &mut usize,
+        token_limit: usize,
+    ) -> RawToken {
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let mut pos = self.pos;
+
+        loop {
+            if pos >= len {
+                self.pos = pos;
+                return RawToken {
+                    kind: TokenKind::Eof,
+                    span: Span::new(pos as u32, pos as u32),
+                };
+            }
+
+            let mut tag = DISPATCH[bytes[pos] as usize];
+            if tag == D_IGNORED {
+                pos += 1;
+                while pos < len && DISPATCH[bytes[pos] as usize] == D_IGNORED {
+                    pos += 1;
                 }
+                if pos >= len {
+                    self.pos = pos;
+                    return RawToken {
+                        kind: TokenKind::Eof,
+                        span: Span::new(pos as u32, pos as u32),
+                    };
+                }
+                tag = DISPATCH[bytes[pos] as usize];
             }
-            _ => {
-                let ch = self.source[start..].chars().next().unwrap_or('\0');
-                self.pos += ch.len_utf8();
-                Err(ParseError::new(
-                    ErrorKind::UnexpectedCharacter,
-                    format!("unexpected character {}", format_char_for_error(ch)),
-                    Span::from_usize(start, self.pos),
-                    self.source,
-                ))
+
+            if tag < 13 {
+                if *token_count >= token_limit {
+                    let span = Span::new(pos as u32, (pos + 1) as u32);
+                    return self.token_limit_exceeded(errors, max_errors, token_limit, span);
+                }
+                *token_count += 1;
+                let start = pos;
+                pos += 1;
+                self.pos = pos;
+                return RawToken {
+                    kind: PUNCT_KIND[tag as usize],
+                    span: Span::new(start as u32, pos as u32),
+                };
+            }
+            if tag == D_NAME {
+                let start = pos;
+                pos += 1;
+                while pos < len && (DISPATCH[bytes[pos] as usize] & !1) == D_NAME {
+                    pos += 1;
+                }
+                let span = Span::new(start as u32, pos as u32);
+                if *token_count >= token_limit {
+                    return self.token_limit_exceeded(errors, max_errors, token_limit, span);
+                }
+                *token_count += 1;
+                self.pos = pos;
+                return RawToken {
+                    kind: TokenKind::Name,
+                    span,
+                };
+            }
+            if tag == D_BOM && pos + 2 < len && bytes[pos + 1] == 0xBB && bytes[pos + 2] == 0xBF {
+                pos += 3;
+                continue;
+            }
+
+            self.pos = pos;
+            let res = if tag == D_HASH {
+                match self.skip_comment() {
+                    Ok(()) => {
+                        pos = self.pos;
+                        continue;
+                    }
+                    Err(err) => Err(err),
+                }
+            } else {
+                self.lex_other(pos, tag)
+            };
+
+            match res {
+                Ok(tok) => {
+                    if *token_count >= token_limit {
+                        return self.token_limit_exceeded(
+                            errors,
+                            max_errors,
+                            token_limit,
+                            tok.span,
+                        );
+                    }
+                    *token_count += 1;
+                    return tok;
+                }
+                Err(err) => {
+                    if let Some(eof) = record_lex_error(errors, max_errors, *err) {
+                        return eof;
+                    }
+                    pos = self.pos;
+                }
             }
         }
     }
 
-    /// Skip whitespace, line terminators, commas, Unicode BOM (`U+FEFF`), and `#` comments.
-    fn skip_ignored(&mut self) -> Result<(), ParseError> {
-        let bytes = self.bytes;
-        let len = bytes.len();
-
-        while self.pos < len {
-            match bytes[self.pos] {
-                b' ' | b'\t' | b'\n' | b'\r' | b',' => {
-                    self.pos += 1;
-                }
-                b'#' => {
-                    let comment_start = self.pos;
-                    if let Some(limit) = self.max_comments
-                        && self.comment_count >= limit
-                    {
-                        self.pos = len;
-                        return Err(ParseError::new(
-                            ErrorKind::CommentLimitExceeded,
-                            format!(
-                                "document contains more than {limit} comments; parsing aborted"
-                            ),
-                            Span::from_usize(comment_start, comment_start + 1),
-                            self.source,
-                        ));
-                    }
-                    self.comment_count += 1;
-                    self.pos += 1;
-                    while self.pos < len {
-                        let b = bytes[self.pos];
-                        if b == b'\n' || b == b'\r' {
-                            break;
-                        }
-                        if b < 0x20 && b != b'\t' {
-                            let start = self.pos;
-                            self.pos += 1;
-                            return Err(ParseError::new(
-                                ErrorKind::UnexpectedCharacter,
-                                format!("invalid control character U+{b:04X} inside comment"),
-                                Span::from_usize(start, self.pos),
-                                self.source,
-                            ));
-                        }
-                        self.pos += 1;
-                    }
-                }
-                // UTF-8 encoding of Unicode BOM U+FEFF: 0xEF 0xBB 0xBF
-                0xEF if bytes.get(self.pos..self.pos + 3) == Some(&[0xEF, 0xBB, 0xBF]) => {
-                    self.pos += 3;
-                }
-                _ => break,
-            }
-        }
-        Ok(())
-    }
-
-    /// Scan an `IntValue` or `FloatValue` starting at `start`.
-    fn lex_number(&mut self, start: usize) -> Result<Token<'src>, ParseError> {
-        let bytes = self.bytes;
-        let len = bytes.len();
-        let mut is_float = false;
-
-        if self.pos < len && bytes[self.pos] == b'-' {
-            self.pos += 1;
-        }
-
-        if self.pos >= len || !bytes[self.pos].is_ascii_digit() {
-            let err_pos = self.pos;
-            return Err(ParseError::new(
-                ErrorKind::InvalidNumber,
-                "invalid number, expected digit after '-'",
-                Span::from_usize(err_pos, (err_pos + 1).min(len)),
+    #[cold]
+    #[inline(never)]
+    fn token_limit_exceeded(
+        &self,
+        errors: &mut Vec<ParseError>,
+        max_errors: usize,
+        limit: usize,
+        span: Span,
+    ) -> RawToken {
+        if errors.len() < max_errors {
+            errors.push(ParseError::new(
+                ErrorKind::TokenLimitExceeded,
+                format!("document contains more than {limit} tokens; parsing aborted"),
+                span,
                 self.source,
             ));
         }
+        RawToken::eof(span.start)
+    }
 
-        if bytes[self.pos] == b'0' {
-            self.pos += 1;
-            if self.pos < len && bytes[self.pos].is_ascii_digit() {
-                let err_pos = self.pos;
-                while self.pos < len && bytes[self.pos].is_ascii_digit() {
-                    self.pos += 1;
+    #[inline]
+    fn lex_other(&mut self, pos: usize, tag: u8) -> Result<RawToken, Box<ParseError>> {
+        let bytes = self.bytes;
+        let len = bytes.len();
+        match tag {
+            D_DIGIT | D_MINUS => self.lex_number(pos),
+            D_QUOTE => {
+                if pos + 2 < len && bytes[pos + 1] == b'"' && bytes[pos + 2] == b'"' {
+                    self.lex_block_string(pos)
+                } else {
+                    self.lex_string(pos)
                 }
-                return Err(ParseError::new(
+            }
+            D_DOT => {
+                if pos + 2 < len && bytes[pos + 1] == b'.' && bytes[pos + 2] == b'.' {
+                    self.pos = pos + 3;
+                    Ok(RawToken {
+                        kind: TokenKind::Spread,
+                        span: Span::from_usize(pos, self.pos),
+                    })
+                } else {
+                    self.lex_dot_error(pos)
+                }
+            }
+            D_SQUOTE => {
+                self.pos = pos + 1;
+                self.lex_single_quote_error(pos)
+            }
+            _ => self.lex_unexpected_char(pos),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn skip_comment(&mut self) -> Result<(), Box<ParseError>> {
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let comment_start = self.pos;
+        if self.comment_count >= self.max_comments {
+            let limit = self.max_comments;
+            self.pos = len;
+            return Err(Box::new(ParseError::new(
+                ErrorKind::CommentLimitExceeded,
+                format!("document contains more than {limit} comments; parsing aborted"),
+                Span::from_usize(comment_start, comment_start + 1),
+                self.source,
+            )));
+        }
+        self.comment_count += 1;
+        let mut pos = comment_start + 1;
+        while pos < len {
+            let b = bytes[pos];
+            if b == b'\n' || b == b'\r' {
+                break;
+            }
+            if b < 0x20 && b != b'\t' {
+                let start = pos;
+                self.pos = pos + 1;
+                return Err(Box::new(ParseError::new(
+                    ErrorKind::UnexpectedCharacter,
+                    format!("invalid control character U+{b:04X} inside comment"),
+                    Span::from_usize(start, self.pos),
+                    self.source,
+                )));
+            }
+            pos += 1;
+        }
+        self.pos = pos;
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn lex_dot_error(&mut self, start: usize) -> Result<RawToken, Box<ParseError>> {
+        if self.bytes.get(start..start + 2) == Some(b"..") {
+            self.pos = start + 2;
+            Err(Box::new(ParseError::new(
+                ErrorKind::UnexpectedCharacter,
+                "unexpected \"..\", did you mean \"...\"?",
+                Span::from_usize(start, self.pos),
+                self.source,
+            )))
+        } else if self.bytes.get(start + 1).is_some_and(u8::is_ascii_digit) {
+            self.pos = start + 1;
+            Err(Box::new(ParseError::new(
+                ErrorKind::InvalidNumber,
+                "invalid number, expected digit before '.'",
+                Span::from_usize(start, self.pos),
+                self.source,
+            )))
+        } else {
+            self.pos = start + 1;
+            Err(Box::new(ParseError::new(
+                ErrorKind::UnexpectedCharacter,
+                "unexpected character '.'",
+                Span::from_usize(start, self.pos),
+                self.source,
+            )))
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn lex_single_quote_error(&self, start: usize) -> Result<RawToken, Box<ParseError>> {
+        Err(Box::new(ParseError::new(
+            ErrorKind::UnexpectedCharacter,
+            "unexpected single quote character ('), did you mean to use a double quote (\")?",
+            Span::from_usize(start, start + 1),
+            self.source,
+        )))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn lex_unexpected_char(&mut self, start: usize) -> Result<RawToken, Box<ParseError>> {
+        let ch = self.source[start..].chars().next().unwrap_or('\0');
+        self.pos = start + ch.len_utf8();
+        Err(Box::new(ParseError::new(
+            ErrorKind::UnexpectedCharacter,
+            format!("unexpected character {}", format_char_for_error(ch)),
+            Span::from_usize(start, self.pos),
+            self.source,
+        )))
+    }
+
+    /// Scan an `IntValue` or `FloatValue` starting at `start`.
+    fn lex_number(&mut self, start: usize) -> Result<RawToken, Box<ParseError>> {
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let mut pos = start;
+        let mut is_float = false;
+
+        if pos < len && bytes[pos] == b'-' {
+            pos += 1;
+        }
+
+        if pos >= len || !bytes[pos].is_ascii_digit() {
+            self.pos = pos;
+            return Err(Box::new(ParseError::new(
+                ErrorKind::InvalidNumber,
+                "invalid number, expected digit after '-'",
+                Span::from_usize(pos, (pos + 1).min(len)),
+                self.source,
+            )));
+        }
+
+        if bytes[pos] == b'0' {
+            pos += 1;
+            if pos < len && bytes[pos].is_ascii_digit() {
+                let err_pos = pos;
+                while pos < len && bytes[pos].is_ascii_digit() {
+                    pos += 1;
+                }
+                self.pos = pos;
+                return Err(Box::new(ParseError::new(
                     ErrorKind::InvalidNumber,
                     "invalid number, unexpected digit after '0'",
-                    Span::from_usize(err_pos, self.pos),
+                    Span::from_usize(err_pos, pos),
                     self.source,
-                ));
+                )));
             }
         } else {
-            while self.pos < len && bytes[self.pos].is_ascii_digit() {
-                self.pos += 1;
+            pos += 1;
+            while pos < len && bytes[pos].is_ascii_digit() {
+                pos += 1;
             }
         }
 
         // FractionalPart: `.` Digit+
-        if self.pos < len && bytes[self.pos] == b'.' {
+        if pos < len && bytes[pos] == b'.' {
             is_float = true;
-            self.pos += 1;
-            if self.pos >= len || !bytes[self.pos].is_ascii_digit() {
-                let err_pos = self.pos;
-                return Err(ParseError::new(
+            pos += 1;
+            if pos >= len || !bytes[pos].is_ascii_digit() {
+                self.pos = pos;
+                return Err(Box::new(ParseError::new(
                     ErrorKind::InvalidNumber,
                     "invalid number, expected digit after '.'",
-                    Span::from_usize(err_pos, (err_pos + 1).min(len)),
+                    Span::from_usize(pos, (pos + 1).min(len)),
                     self.source,
-                ));
+                )));
             }
-            while self.pos < len && bytes[self.pos].is_ascii_digit() {
-                self.pos += 1;
+            pos += 1;
+            while pos < len && bytes[pos].is_ascii_digit() {
+                pos += 1;
             }
         }
 
         // ExponentPart: (`e` | `E`) (`+` | `-`)? Digit+
-        if self.pos < len && matches!(bytes[self.pos], b'e' | b'E') {
+        if pos < len && matches!(bytes[pos], b'e' | b'E') {
             is_float = true;
-            self.pos += 1;
-            if self.pos < len && matches!(bytes[self.pos], b'+' | b'-') {
-                self.pos += 1;
+            pos += 1;
+            if pos < len && matches!(bytes[pos], b'+' | b'-') {
+                pos += 1;
             }
-            if self.pos >= len || !bytes[self.pos].is_ascii_digit() {
-                let err_pos = self.pos;
-                return Err(ParseError::new(
+            if pos >= len || !bytes[pos].is_ascii_digit() {
+                self.pos = pos;
+                return Err(Box::new(ParseError::new(
                     ErrorKind::InvalidNumber,
                     "invalid number, expected digit in exponent",
-                    Span::from_usize(err_pos, (err_pos + 1).min(len)),
+                    Span::from_usize(pos, (pos + 1).min(len)),
                     self.source,
-                ));
+                )));
             }
-            while self.pos < len && bytes[self.pos].is_ascii_digit() {
-                self.pos += 1;
+            pos += 1;
+            while pos < len && bytes[pos].is_ascii_digit() {
+                pos += 1;
             }
         }
 
         // Spec lookahead restriction: numbers cannot be immediately followed by
         // NameStart or `.`.
-        if self.pos < len && (is_name_start(bytes[self.pos]) || bytes[self.pos] == b'.') {
-            let bad = bytes[self.pos] as char;
-            let err_start = self.pos;
-            self.pos += 1;
-            return Err(ParseError::new(
+        if pos < len && (is_name_start(bytes[pos]) || bytes[pos] == b'.') {
+            let bad = bytes[pos] as char;
+            let err_start = pos;
+            pos += 1;
+            self.pos = pos;
+            return Err(Box::new(ParseError::new(
                 ErrorKind::InvalidNumber,
                 format!(
                     "invalid number, unexpected character '{bad}' immediately following number"
                 ),
-                Span::from_usize(err_start, self.pos),
+                Span::from_usize(err_start, pos),
                 self.source,
-            ));
+            )));
         }
 
+        self.pos = pos;
         let kind = if is_float {
             TokenKind::Float
         } else {
             TokenKind::Int
         };
-        let span = Span::from_usize(start, self.pos);
-        Ok(Token {
+        Ok(RawToken {
             kind,
-            span,
-            text: &self.source[start..self.pos],
+            span: Span::from_usize(start, pos),
         })
     }
 
     /// Scan a single-line string literal `"..."` starting at `start`, validating
     /// escape sequences and control characters.
-    fn lex_string(&mut self, start: usize) -> Result<Token<'src>, ParseError> {
+    #[inline]
+    fn lex_string(&mut self, start: usize) -> Result<RawToken, Box<ParseError>> {
         let bytes = self.bytes;
         let len = bytes.len();
-        self.pos += 1; // opening '"'
+        let mut pos = start + 1; // opening '"'
 
-        let mut first_error: Option<ParseError> = None;
+        while pos < len && STRING_SAFE[bytes[pos] as usize] {
+            pos += 1;
+        }
+        if pos < len && bytes[pos] == b'"' {
+            pos += 1;
+            self.pos = pos;
+            return Ok(RawToken {
+                kind: TokenKind::String,
+                span: Span::from_usize(start, pos),
+            });
+        }
+
+        self.pos = pos;
+        self.lex_string_slow(start)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn lex_string_slow(&mut self, start: usize) -> Result<RawToken, Box<ParseError>> {
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let mut first_error: Option<Box<ParseError>> = None;
 
         while self.pos < len {
             let b = bytes[self.pos];
+            if STRING_SAFE[b as usize] {
+                self.pos += 1;
+                while self.pos < len && STRING_SAFE[bytes[self.pos] as usize] {
+                    self.pos += 1;
+                }
+                continue;
+            }
             match b {
                 b'"' => {
                     self.pos += 1;
                     if let Some(err) = first_error {
                         return Err(err);
                     }
-                    let span = Span::from_usize(start, self.pos);
-                    return Ok(Token {
+                    return Ok(RawToken {
                         kind: TokenKind::String,
-                        span,
-                        text: &self.source[start..self.pos],
+                        span: Span::from_usize(start, self.pos),
                     });
                 }
                 b'\n' | b'\r' => {
                     let span = Span::from_usize(self.pos, self.pos);
                     return Err(first_error.unwrap_or_else(|| {
-                        ParseError::new(
+                        Box::new(ParseError::new(
                             ErrorKind::UnterminatedString,
                             "unterminated string literal",
                             span,
                             self.source,
-                        )
+                        ))
                     }));
                 }
                 b'\\' => match self.validate_string_escape() {
@@ -506,32 +877,29 @@ impl<'src> Lexer<'src> {
                         return Err(first_error.unwrap_or(err));
                     }
                 },
-                b if b < 0x20 && b != b'\t' => {
+                _ => {
                     let bad_start = self.pos;
                     self.pos += 1;
                     if first_error.is_none() {
-                        first_error = Some(ParseError::new(
+                        first_error = Some(Box::new(ParseError::new(
                             ErrorKind::UnexpectedCharacter,
                             format!("invalid character U+{b:04X} within string"),
                             Span::from_usize(bad_start, self.pos),
                             self.source,
-                        ));
+                        )));
                     }
-                }
-                _ => {
-                    self.pos += 1;
                 }
             }
         }
 
         let span = Span::from_usize(self.pos, self.pos);
         Err(first_error.unwrap_or_else(|| {
-            ParseError::new(
+            Box::new(ParseError::new(
                 ErrorKind::UnterminatedString,
                 "unterminated string literal",
                 span,
                 self.source,
-            )
+            ))
         }))
     }
 
@@ -540,12 +908,12 @@ impl<'src> Lexer<'src> {
         let esc_start = self.pos;
         self.pos += 1;
         if self.pos >= self.bytes.len() || matches!(self.bytes[self.pos], b'\n' | b'\r') {
-            return EscapeOutcome::Unterminated(ParseError::new(
+            return EscapeOutcome::Unterminated(Box::new(ParseError::new(
                 ErrorKind::UnterminatedString,
                 "unterminated string literal",
                 Span::from_usize(self.pos, self.pos),
                 self.source,
-            ));
+            )));
         }
 
         match self.bytes[self.pos] {
@@ -563,19 +931,19 @@ impl<'src> Lexer<'src> {
             _ => {
                 let ch = self.source[self.pos..].chars().next().unwrap_or('\0');
                 self.pos += ch.len_utf8();
-                EscapeOutcome::Error(ParseError::new(
+                EscapeOutcome::Error(Box::new(ParseError::new(
                     ErrorKind::InvalidEscape,
                     format!("invalid escape sequence '\\{ch}'"),
                     Span::from_usize(esc_start, self.pos),
                     self.source,
-                ))
+                )))
             }
         }
     }
 
     /// Validate a `\uXXXX` (including surrogate pairs) or `\u{...}` escape
     /// sequence positioned immediately after `\u`.
-    fn validate_unicode_escape(&mut self, esc_start: usize) -> Result<(), ParseError> {
+    fn validate_unicode_escape(&mut self, esc_start: usize) -> Result<(), Box<ParseError>> {
         let bytes = self.bytes;
         let len = bytes.len();
 
@@ -596,18 +964,18 @@ impl<'src> Lexer<'src> {
             }
 
             if self.pos >= len || bytes[self.pos] != b'}' {
-                return Err(ParseError::new(
+                return Err(Box::new(ParseError::new(
                     ErrorKind::InvalidEscape,
                     "invalid Unicode escape sequence, expected '}'",
                     Span::from_usize(esc_start, self.pos),
                     self.source,
-                ));
+                )));
             }
             let digits_end = self.pos;
             self.pos += 1; // consume '}'
 
             if digits_start == digits_end || overflow || char::from_u32(value).is_none() {
-                return Err(ParseError::new(
+                return Err(Box::new(ParseError::new(
                     ErrorKind::InvalidEscape,
                     format!(
                         "invalid Unicode escape sequence '{}'",
@@ -615,19 +983,19 @@ impl<'src> Lexer<'src> {
                     ),
                     Span::from_usize(esc_start, self.pos),
                     self.source,
-                ));
+                )));
             }
             return Ok(());
         }
 
         // Fixed-width \uXXXX
         let Some(code_unit) = self.read_hex4() else {
-            return Err(ParseError::new(
+            return Err(Box::new(ParseError::new(
                 ErrorKind::InvalidEscape,
                 "invalid Unicode escape sequence, expected 4 hex digits",
                 Span::from_usize(esc_start, self.pos),
                 self.source,
-            ));
+            )));
         };
 
         if (0xD800..=0xDBFF).contains(&code_unit) {
@@ -642,21 +1010,21 @@ impl<'src> Lexer<'src> {
                 }
                 self.pos = saved;
             }
-            return Err(ParseError::new(
+            return Err(Box::new(ParseError::new(
                 ErrorKind::InvalidEscape,
                 format!("unpaired high surrogate '\\u{code_unit:04X}'"),
                 Span::from_usize(esc_start, self.pos),
                 self.source,
-            ));
+            )));
         }
 
         if (0xDC00..=0xDFFF).contains(&code_unit) {
-            return Err(ParseError::new(
+            return Err(Box::new(ParseError::new(
                 ErrorKind::InvalidEscape,
                 format!("unpaired low surrogate '\\u{code_unit:04X}'"),
                 Span::from_usize(esc_start, self.pos),
                 self.source,
-            ));
+            )));
         }
 
         Ok(())
@@ -682,56 +1050,99 @@ impl<'src> Lexer<'src> {
     }
 
     /// Scan a block string literal `"""..."""` starting at `start`.
-    fn lex_block_string(&mut self, start: usize) -> Result<Token<'src>, ParseError> {
+    #[inline]
+    fn lex_block_string(&mut self, start: usize) -> Result<RawToken, Box<ParseError>> {
         let bytes = self.bytes;
         let len = bytes.len();
-        self.pos += 3; // opening `"""`
+        let mut pos = start + 3; // opening `"""`
 
-        let mut first_error: Option<ParseError> = None;
+        while pos < len {
+            while pos < len && BLOCK_STRING_SAFE[bytes[pos] as usize] {
+                pos += 1;
+            }
+            if pos >= len {
+                break;
+            }
+            let b = bytes[pos];
+            if b == b'"' {
+                if pos + 2 < len && bytes[pos + 1] == b'"' && bytes[pos + 2] == b'"' {
+                    pos += 3;
+                    self.pos = pos;
+                    return Ok(RawToken {
+                        kind: TokenKind::BlockString,
+                        span: Span::from_usize(start, pos),
+                    });
+                }
+                pos += 1;
+            } else if b == b'\\' {
+                if pos + 3 < len
+                    && bytes[pos + 1] == b'"'
+                    && bytes[pos + 2] == b'"'
+                    && bytes[pos + 3] == b'"'
+                {
+                    pos += 4;
+                } else {
+                    pos += 1;
+                }
+            } else {
+                self.pos = pos;
+                return self.lex_block_string_error();
+            }
+        }
+
+        self.pos = pos;
+        self.unterminated_block_string(pos)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unterminated_block_string(&self, pos: usize) -> Result<RawToken, Box<ParseError>> {
+        let span = Span::from_usize(pos, pos);
+        Err(Box::new(ParseError::new(
+            ErrorKind::UnterminatedString,
+            "unterminated block string literal",
+            span,
+            self.source,
+        )))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn lex_block_string_error(&mut self) -> Result<RawToken, Box<ParseError>> {
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let bad_start = self.pos;
+        let bad_b = bytes[bad_start];
+        self.pos += 1;
+        let first_error = Box::new(ParseError::new(
+            ErrorKind::UnexpectedCharacter,
+            format!("invalid character U+{bad_b:04X} within block string"),
+            Span::from_usize(bad_start, self.pos),
+            self.source,
+        ));
 
         while self.pos < len {
             let b = bytes[self.pos];
-            if b == b'"' && bytes.get(self.pos..self.pos + 3) == Some(b"\"\"\"") {
+            if b == b'"'
+                && self.pos + 2 < len
+                && bytes[self.pos + 1] == b'"'
+                && bytes[self.pos + 2] == b'"'
+            {
                 self.pos += 3;
-                if let Some(err) = first_error {
-                    return Err(err);
-                }
-                let span = Span::from_usize(start, self.pos);
-                return Ok(Token {
-                    kind: TokenKind::BlockString,
-                    span,
-                    text: &self.source[start..self.pos],
-                });
+                return Err(first_error);
             }
-            if b == b'\\' && bytes.get(self.pos..self.pos + 4) == Some(b"\\\"\"\"") {
+            if b == b'\\'
+                && self.pos + 3 < len
+                && bytes[self.pos + 1] == b'"'
+                && bytes[self.pos + 2] == b'"'
+                && bytes[self.pos + 3] == b'"'
+            {
                 self.pos += 4;
-                continue;
-            }
-            if b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r') {
-                let bad_start = self.pos;
-                self.pos += 1;
-                if first_error.is_none() {
-                    first_error = Some(ParseError::new(
-                        ErrorKind::UnexpectedCharacter,
-                        format!("invalid character U+{b:04X} within block string"),
-                        Span::from_usize(bad_start, self.pos),
-                        self.source,
-                    ));
-                }
                 continue;
             }
             self.pos += 1;
         }
-
-        let span = Span::from_usize(self.pos, self.pos);
-        Err(first_error.unwrap_or_else(|| {
-            ParseError::new(
-                ErrorKind::UnterminatedString,
-                "unterminated block string literal",
-                span,
-                self.source,
-            )
-        }))
+        Err(first_error)
     }
 }
 
@@ -899,72 +1310,121 @@ pub fn dedent_block_string_lines<'a>(lines: &[&'a str]) -> Vec<&'a str> {
         return Vec::new();
     }
 
-    let mut out: Vec<&'a str> = lines.to_vec();
-
-    let mut common_indent: Option<usize> = None;
-    for &line in out.iter().skip(1) {
+    let mut common_indent: usize = usize::MAX;
+    for &line in lines.iter().skip(1) {
         let indent = leading_whitespace(line);
-        if indent < line.len() {
-            common_indent = Some(match common_indent {
-                Some(prev) => prev.min(indent),
-                None => indent,
-            });
+        if indent < line.len() && indent < common_indent {
+            common_indent = indent;
         }
     }
+    let common = if common_indent == usize::MAX {
+        0
+    } else {
+        common_indent
+    };
 
-    if let Some(common) = common_indent
-        && common > 0
-    {
-        for line in out.iter_mut().skip(1) {
-            if line.len() >= common {
-                *line = &line[common..];
-            } else {
-                *line = "";
-            }
-        }
-    }
-
-    let first_non_blank = out
+    let first = lines
         .iter()
         .position(|line| leading_whitespace(line) < line.len());
-    let Some(first) = first_non_blank else {
+    let Some(first) = first else {
         return Vec::new();
     };
-    let last = out
+    let last = lines
         .iter()
         .rposition(|line| leading_whitespace(line) < line.len())
         .unwrap_or(first);
 
-    out[first..=last].to_vec()
+    let mut out = Vec::with_capacity(last - first + 1);
+    for (idx, &line) in lines[first..=last].iter().enumerate() {
+        let orig_idx = first + idx;
+        if orig_idx > 0 && common > 0 {
+            if line.len() >= common {
+                out.push(&line[common..]);
+            } else {
+                out.push("");
+            }
+        } else {
+            out.push(line);
+        }
+    }
+    out
 }
 
 /// Decode a GraphQL block string literal (including outer `"""` delimiters)
-/// according to the specification `BlockStringValue` algorithm.
-pub(crate) fn decode_block_string(raw: &str) -> String {
+/// according to the specification `BlockStringValue` algorithm, borrowing when
+/// possible to avoid allocations for single-line block strings.
+pub(crate) fn decode_block_string_cow(raw: &str) -> Cow<'_, str> {
     let inner = raw
         .strip_prefix("\"\"\"")
         .and_then(|s| s.strip_suffix("\"\"\""))
         .unwrap_or(raw);
 
-    let unescaped: Cow<'_, str> = if inner.contains("\\\"\"\"") {
+    let bytes = inner.as_bytes();
+    let mut has_newline = false;
+    let mut has_backslash = false;
+    let mut has_non_ws = false;
+    for &b in bytes {
+        if b == b'\n' || b == b'\r' {
+            has_newline = true;
+            break;
+        }
+        if b == b'\\' {
+            has_backslash = true;
+        }
+        if b != b' ' && b != b'\t' {
+            has_non_ws = true;
+        }
+    }
+
+    if !has_newline {
+        if !has_backslash || !contains_escaped_triple_quote(bytes) {
+            return if has_non_ws {
+                Cow::Borrowed(inner)
+            } else {
+                Cow::Borrowed("")
+            };
+        }
+        return Cow::Owned(inner.replace("\\\"\"\"", "\"\"\""));
+    }
+
+    Cow::Owned(decode_multiline_block_string(inner))
+}
+
+fn decode_multiline_block_string(inner: &str) -> String {
+    const STACK_LINES: usize = 16;
+
+    let unescaped: Cow<'_, str> = if contains_escaped_triple_quote(inner.as_bytes()) {
         Cow::Owned(inner.replace("\\\"\"\"", "\"\"\""))
     } else {
         Cow::Borrowed(inner)
     };
 
-    let mut lines: Vec<&str> = Vec::new();
+    let mut stack_buf: [&str; STACK_LINES] = [""; STACK_LINES];
+    let mut stack_len = 0usize;
+    let mut heap_lines: Vec<&str> = Vec::new();
+
     let bytes = unescaped.as_bytes();
     let mut start = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
         match bytes[i] {
             b'\n' => {
-                lines.push(&unescaped[start..i]);
+                push_line(
+                    &unescaped[start..i],
+                    &mut stack_buf,
+                    &mut stack_len,
+                    &mut heap_lines,
+                );
                 i += 1;
                 start = i;
             }
             b'\r' => {
-                lines.push(&unescaped[start..i]);
+                push_line(
+                    &unescaped[start..i],
+                    &mut stack_buf,
+                    &mut stack_len,
+                    &mut heap_lines,
+                );
                 i += 1;
                 if i < bytes.len() && bytes[i] == b'\n' {
                     i += 1;
@@ -974,62 +1434,148 @@ pub(crate) fn decode_block_string(raw: &str) -> String {
             _ => i += 1,
         }
     }
-    lines.push(&unescaped[start..]);
+    push_line(
+        &unescaped[start..],
+        &mut stack_buf,
+        &mut stack_len,
+        &mut heap_lines,
+    );
 
-    let trimmed = dedent_block_string_lines(&lines);
-    let total_len: usize =
-        trimmed.iter().map(|l| l.len()).sum::<usize>() + trimmed.len().saturating_sub(1);
+    let lines: &[&str] = if heap_lines.is_empty() {
+        &stack_buf[..stack_len]
+    } else {
+        &heap_lines
+    };
+
+    let mut common_indent: usize = usize::MAX;
+    for &line in lines.iter().skip(1) {
+        let indent = leading_whitespace(line);
+        if indent < line.len() && indent < common_indent {
+            common_indent = indent;
+        }
+    }
+    let common = if common_indent == usize::MAX {
+        0
+    } else {
+        common_indent
+    };
+
+    let Some(first) = lines
+        .iter()
+        .position(|line| leading_whitespace(line) < line.len())
+    else {
+        return String::new();
+    };
+    let last = lines
+        .iter()
+        .rposition(|line| leading_whitespace(line) < line.len())
+        .unwrap_or(first);
+
+    let trimmed = &lines[first..=last];
+    let mut total_len = trimmed.len().saturating_sub(1);
+    for (idx, &line) in trimmed.iter().enumerate() {
+        let orig_idx = first + idx;
+        if orig_idx > 0 && common > 0 {
+            total_len += line.len().saturating_sub(common);
+        } else {
+            total_len += line.len();
+        }
+    }
+
     let mut out = String::with_capacity(total_len);
-    for (idx, line) in trimmed.iter().enumerate() {
+    for (idx, &line) in trimmed.iter().enumerate() {
         if idx > 0 {
             out.push('\n');
         }
-        out.push_str(line);
+        let orig_idx = first + idx;
+        if orig_idx > 0 && common > 0 {
+            if line.len() >= common {
+                out.push_str(&line[common..]);
+            }
+        } else {
+            out.push_str(line);
+        }
     }
     out
 }
 
-enum EscapeOutcome {
-    Continue,
-    Error(ParseError),
-    Unterminated(ParseError),
+#[inline]
+fn push_line<'a>(
+    line: &'a str,
+    stack_buf: &mut [&'a str; 16],
+    stack_len: &mut usize,
+    heap_lines: &mut Vec<&'a str>,
+) {
+    if heap_lines.is_empty() {
+        if *stack_len < stack_buf.len() {
+            stack_buf[*stack_len] = line;
+            *stack_len += 1;
+            return;
+        }
+        heap_lines.reserve(stack_buf.len() * 2);
+        heap_lines.extend_from_slice(&stack_buf[..]);
+    }
+    heap_lines.push(line);
 }
 
 #[inline]
-const fn single_byte_punctuator(b: u8) -> Option<TokenKind> {
-    match b {
-        b'!' => Some(TokenKind::Bang),
-        b'$' => Some(TokenKind::Dollar),
-        b'&' => Some(TokenKind::Amp),
-        b'(' => Some(TokenKind::ParenL),
-        b')' => Some(TokenKind::ParenR),
-        b':' => Some(TokenKind::Colon),
-        b'=' => Some(TokenKind::Equals),
-        b'@' => Some(TokenKind::At),
-        b'[' => Some(TokenKind::BracketL),
-        b']' => Some(TokenKind::BracketR),
-        b'{' => Some(TokenKind::BraceL),
-        b'|' => Some(TokenKind::Pipe),
-        b'}' => Some(TokenKind::BraceR),
-        _ => None,
+fn contains_escaped_triple_quote(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 {
+        return false;
     }
+    let mut i = 0;
+    let limit = bytes.len() - 3;
+    while i < limit {
+        if bytes[i] == b'\\' && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' && bytes[i + 3] == b'"'
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[cold]
+#[inline(never)]
+fn record_lex_error(
+    errors: &mut Vec<ParseError>,
+    max_errors: usize,
+    err: ParseError,
+) -> Option<RawToken> {
+    let abort = err.kind == ErrorKind::CommentLimitExceeded;
+    let span = err.span;
+    if errors.len() < max_errors {
+        errors.push(err);
+    }
+    if abort {
+        Some(RawToken {
+            kind: TokenKind::Eof,
+            span,
+        })
+    } else {
+        None
+    }
+}
+
+enum EscapeOutcome {
+    Continue,
+    Error(Box<ParseError>),
+    Unterminated(Box<ParseError>),
 }
 
 #[inline]
 fn leading_whitespace(line: &str) -> usize {
-    line.bytes()
-        .take_while(|&b| b == b' ' || b == b'\t')
-        .count()
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+        i += 1;
+    }
+    i
 }
 
 #[inline]
 const fn is_name_start(b: u8) -> bool {
     b.is_ascii_alphabetic() || b == b'_'
-}
-
-#[inline]
-const fn is_name_continue(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
 }
 
 #[inline]

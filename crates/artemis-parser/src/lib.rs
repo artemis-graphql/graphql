@@ -25,6 +25,7 @@
 //! ```
 
 pub mod ast;
+pub mod compact_str;
 pub mod error;
 pub mod lexer;
 pub mod parser;
@@ -42,6 +43,7 @@ pub use ast::{
     Selection, SelectionSet, StringValue, Type, TypeDefinition, TypeExtension, UnionTypeDefinition,
     UnionTypeExtension, Value, ValueKind, VariableDefinition,
 };
+pub use compact_str::CompactStr;
 pub use error::{ErrorKind, ParseError};
 pub use lexer::{Lexer, Token, TokenKind, dedent_block_string_lines};
 pub use parser::{
