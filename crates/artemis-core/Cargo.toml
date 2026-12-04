@@ -1,0 +1,27 @@
+[package]
+name = "artemis-core"
+description = "GraphQL type system, schema validation, document validation, introspection, and async execution engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+artemis-parser = { workspace = true }
+
+[dev-dependencies]
+artemis-bench = { workspace = true }
+artemis-dataloader = { workspace = true }
+criterion = { workspace = true }
+tokio = { workspace = true }
+
+[[bench]]
+name = "core"
+harness = false
+
+[[bench]]
+name = "allocs"
+harness = false

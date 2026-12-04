@@ -1,0 +1,67 @@
+//! Core GraphQL type system, schema validation, document validation,
+//! introspection, instrumentation, and runtime-agnostic async execution engine.
+//!
+//! `artemis-core` is the `graphql-java` analog in the Artemis stack. It stays
+//! free of HTTP/framework concerns and async runtime lock-in, exposing a
+//! dynamic [`FieldResolver`] interface and an explicit [`BatchDispatcher`] hook
+//! for `artemis-dataloader`.
+//!
+//! # Example
+//!
+//! ```
+//! use artemis_core::{ExecutionRequest, Schema, SchemaBuilder, Value, execute};
+//!
+//! let schema = SchemaBuilder::new()
+//!     .add_sdl("type Query { hello(name: String = \"world\"): String! }")
+//!     .sync_resolver("Query", "hello", |ctx| {
+//!         let name = ctx.arg("name").and_then(Value::as_str).unwrap_or("world");
+//!         Ok(Value::String(format!("Hello, {name}!")))
+//!     })
+//!     .build()
+//!     .expect("valid schema");
+//!
+//! let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+//! let response = rt.block_on(execute(&schema, ExecutionRequest::new("{ hello(name: \"Artemis\") }")));
+//! assert!(response.is_ok());
+//! assert_eq!(
+//!     response.data.as_ref().unwrap().to_json_string(),
+//!     r#"{"hello":"Hello, Artemis!"}"#
+//! );
+//! ```
+
+pub mod coerce;
+pub mod dispatch;
+pub mod error;
+pub mod executor;
+pub mod instrumentation;
+pub mod introspection;
+pub mod map;
+pub mod resolver;
+pub mod schema_builder;
+pub mod types;
+pub mod validation;
+pub mod value;
+
+pub use dispatch::BatchDispatcher;
+pub use error::{ErrorLocation, FieldError, GraphQLError, PathSegment, SchemaError};
+pub use executor::{
+    ExecutionRequest, ExecutionResponse, collect_fields, execute, execute_document,
+};
+pub use instrumentation::{
+    ExecutionInfo, FieldInstrumentationContext, FieldTiming, FieldTimingInstrumentation,
+    Instrumentation, MaxComplexityInstrumentation, MaxDepthInstrumentation,
+};
+pub use map::OrderedMap;
+pub use resolver::{
+    AsyncResolver, BoxFuture, FieldResolver, FnTypeResolver, RequestData, ResolveContext,
+    ResolveFuture, ResolverRegistry, SyncResolver, TypeResolver, default_field_resolver,
+    default_type_resolver,
+};
+pub use schema_builder::{SchemaBuilder, build_schema_from_ast, build_schema_from_sdl};
+pub use types::{
+    AppliedDirective, BUILTIN_SCALARS, Deprecation, DirectiveDef, EnumType, EnumValueDef, FieldDef,
+    FieldDefRef, InputObjectType, InputValueDef, InterfaceType, ObjectType, ScalarCoercer,
+    ScalarType, Schema, TypeDef, TypeRef, UnionType, is_builtin_scalar, is_introspection_type,
+};
+pub use validation::{validate, validate_with_source};
+pub use value::{Value, print_const_value};
