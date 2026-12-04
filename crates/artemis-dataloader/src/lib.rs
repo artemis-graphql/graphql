@@ -24,6 +24,7 @@
 
 mod hash;
 mod join;
+mod lifecycle;
 mod loader;
 mod registry;
 mod slot;
