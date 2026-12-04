@@ -22,6 +22,7 @@
 //! [`LoaderRegistry::dispatch_all`]) executes the queued batch. Cache hits resolve
 //! immediately on the first poll without touching the queue.
 
+mod hash;
 mod join;
 mod loader;
 mod registry;

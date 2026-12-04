@@ -42,9 +42,15 @@ fn record_live_increase(delta: u64) {
 fn record_live_decrease(delta: u64) {
     // Saturating update prevents underflow if a deallocation occurs for memory
     // allocated before counters were observed.
-    let _ = LIVE_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-        Some(cur.saturating_sub(delta))
-    });
+    let mut cur = LIVE_BYTES.load(Ordering::Relaxed);
+    while let Err(next) = LIVE_BYTES.compare_exchange_weak(
+        cur,
+        cur.saturating_sub(delta),
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    ) {
+        cur = next;
+    }
 }
 
 #[allow(unsafe_code)]

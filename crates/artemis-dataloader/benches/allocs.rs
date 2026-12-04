@@ -52,12 +52,12 @@ impl BatchLoader<u64> for IdentityLoader {
     type Value = u64;
     type Error = ();
 
-    async fn load(&self, keys: &[u64]) -> Result<HashMap<u64, u64>, ()> {
+    fn load(&self, keys: &[u64]) -> impl Future<Output = Result<HashMap<u64, u64>, ()>> + Send {
         let mut map = HashMap::with_capacity(keys.len());
         for &k in keys {
             map.insert(k, k.wrapping_mul(31));
         }
-        Ok(map)
+        std::future::ready(Ok(map))
     }
 }
 

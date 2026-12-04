@@ -4,6 +4,7 @@
 //! `cargo bench -p artemis-dataloader --bench tail_latency`
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::hint::black_box;
 use std::sync::Arc;
 use std::time::Instant;
@@ -19,12 +20,12 @@ impl BatchLoader<u64> for IdentityLoader {
     type Value = u64;
     type Error = ();
 
-    async fn load(&self, keys: &[u64]) -> Result<HashMap<u64, u64>, ()> {
+    fn load(&self, keys: &[u64]) -> impl Future<Output = Result<HashMap<u64, u64>, ()>> + Send {
         let mut map = HashMap::with_capacity(keys.len());
         for &k in keys {
             map.insert(k, k.wrapping_mul(31));
         }
-        Ok(map)
+        std::future::ready(Ok(map))
     }
 }
 
@@ -35,12 +36,12 @@ impl BatchLoader<u64> for ModLoader {
     type Value = u64;
     type Error = ();
 
-    async fn load(&self, keys: &[u64]) -> Result<HashMap<u64, u64>, ()> {
+    fn load(&self, keys: &[u64]) -> impl Future<Output = Result<HashMap<u64, u64>, ()>> + Send {
         let mut map = HashMap::with_capacity(keys.len());
         for &k in keys {
             map.insert(k, k % self.0);
         }
-        Ok(map)
+        std::future::ready(Ok(map))
     }
 }
 
