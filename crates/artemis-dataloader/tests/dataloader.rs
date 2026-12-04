@@ -55,11 +55,14 @@ impl BatchLoader<u64> for RecordingLoader {
     type Value = String;
     type Error = String;
 
-    async fn load(&self, keys: &[u64]) -> Result<HashMap<u64, Self::Value>, Self::Error> {
+    fn load(
+        &self,
+        keys: &[u64],
+    ) -> impl Future<Output = Result<HashMap<u64, Self::Value>, Self::Error>> + Send {
         self.batches.lock().unwrap().push(keys.to_vec());
 
         if self.fail_always.load(Ordering::SeqCst) || self.fail_next.swap(false, Ordering::SeqCst) {
-            return Err("backend unavailable".to_string());
+            return std::future::ready(Err("backend unavailable".to_string()));
         }
 
         let mut map = HashMap::with_capacity(keys.len());
@@ -69,7 +72,7 @@ impl BatchLoader<u64> for RecordingLoader {
             }
             map.insert(k, format!("val-{k}"));
         }
-        Ok(map)
+        std::future::ready(Ok(map))
     }
 }
 
@@ -84,7 +87,7 @@ fn runtime_agnostic_std_executor_works() {
 
     assert_eq!(loader.pending_count(), 2);
     assert!(loader.has_pending());
-    assert!(backend.batches().is_empty());
+    assert_eq!(backend.batches(), Vec::<Vec<u64>>::new());
 
     let dispatched = std_block_on(loader.dispatch());
     assert_eq!(dispatched, 2);
@@ -102,7 +105,7 @@ async fn empty_dispatch_does_not_call_backend() {
     let loader = DataLoader::new(backend.clone());
 
     assert_eq!(loader.dispatch().await, 0);
-    assert!(backend.batches().is_empty());
+    assert_eq!(backend.batches(), Vec::<Vec<u64>>::new());
 }
 
 #[tokio::test]
@@ -193,7 +196,7 @@ async fn prime_clear_and_overwrite_behaviour() {
     assert_eq!(loader.load(1).await.unwrap().as_deref(), Some("primed-1"));
     assert_eq!(loader.load(2).await.unwrap(), None);
     assert_eq!(loader.load(3).await.unwrap().as_deref(), Some("primed-3"));
-    assert!(backend.batches().is_empty());
+    assert_eq!(backend.batches(), Vec::<Vec<u64>>::new());
 
     // Overwrite updates cache immediately.
     loader.prime_overwrite(1, "overwritten-1".to_string());
@@ -577,50 +580,54 @@ async fn registry_type_and_name_lookup_and_concurrent_dispatch_all() {
     assert_eq!(int_loader.cache_len(), 0);
 }
 
+#[derive(Clone, Default)]
+struct PostLoader(Arc<AtomicUsize>);
+impl BatchLoader<u64> for PostLoader {
+    type Value = u64; // author_id
+    type Error = ();
+    fn load(&self, keys: &[u64]) -> impl Future<Output = Result<HashMap<u64, u64>, ()>> + Send {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        std::future::ready(Ok(keys
+            .iter()
+            .map(|&post_id| (post_id, post_id % 5))
+            .collect()))
+    }
+}
+
+#[derive(Clone, Default)]
+struct AuthorLoader(Arc<AtomicUsize>);
+impl BatchLoader<u64> for AuthorLoader {
+    type Value = u64; // org_id
+    type Error = ();
+    fn load(&self, keys: &[u64]) -> impl Future<Output = Result<HashMap<u64, u64>, ()>> + Send {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        std::future::ready(Ok(keys
+            .iter()
+            .map(|&author_id| (author_id, author_id % 2))
+            .collect()))
+    }
+}
+
+#[derive(Clone, Default)]
+struct OrgLoader(Arc<AtomicUsize>);
+impl BatchLoader<u64> for OrgLoader {
+    type Value = String;
+    type Error = ();
+    fn load(&self, keys: &[u64]) -> impl Future<Output = Result<HashMap<u64, String>, ()>> + Send {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        std::future::ready(Ok(keys
+            .iter()
+            .map(|&org_id| (org_id, format!("org-{org_id}")))
+            .collect()))
+    }
+}
+
 #[tokio::test]
 async fn multi_level_executor_driven_dispatch_simulation() {
     // Models a 3-level GraphQL query:
     // Level 1: fetch posts -> each post has an author_id
     // Level 2: fetch authors -> each author has an org_id
     // Level 3: fetch orgs
-    #[derive(Clone, Default)]
-    struct PostLoader(Arc<AtomicUsize>);
-    impl BatchLoader<u64> for PostLoader {
-        type Value = u64; // author_id
-        type Error = ();
-        async fn load(&self, keys: &[u64]) -> Result<HashMap<u64, u64>, ()> {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            Ok(keys.iter().map(|&post_id| (post_id, post_id % 5)).collect())
-        }
-    }
-
-    #[derive(Clone, Default)]
-    struct AuthorLoader(Arc<AtomicUsize>);
-    impl BatchLoader<u64> for AuthorLoader {
-        type Value = u64; // org_id
-        type Error = ();
-        async fn load(&self, keys: &[u64]) -> Result<HashMap<u64, u64>, ()> {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            Ok(keys
-                .iter()
-                .map(|&author_id| (author_id, author_id % 2))
-                .collect())
-        }
-    }
-
-    #[derive(Clone, Default)]
-    struct OrgLoader(Arc<AtomicUsize>);
-    impl BatchLoader<u64> for OrgLoader {
-        type Value = String;
-        type Error = ();
-        async fn load(&self, keys: &[u64]) -> Result<HashMap<u64, String>, ()> {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            Ok(keys
-                .iter()
-                .map(|&org_id| (org_id, format!("org-{org_id}")))
-                .collect())
-        }
-    }
 
     let post_calls = Arc::new(AtomicUsize::new(0));
     let author_calls = Arc::new(AtomicUsize::new(0));
