@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::task::Poll;
 
 use crate::hash::{FastBuildHasher, FastHashMap};
+use crate::lifecycle::{Eviction, KeyPhase, transition};
 use crate::slot::{
     Batch, LoadFuture, LoadManyFuture, LoadManyOrderedFuture, LoadManyOrderedState,
     LoadManyPending, OrderedEntry, OrderedSlot,
@@ -203,7 +204,7 @@ struct LoaderState<K, V, E> {
     /// disabled or a pending key was cleared from the cache before dispatch).
     pending_may_have_dups: bool,
     /// Monotonically incremented whenever a `CacheEntry::Batch` entry is removed
-    /// or overwritten (`clear`, `clear_all`, `prime_overwrite`).
+    /// or overwritten. Written only by [`LoaderState::entry_evicted`] and `clear_all`.
     cache_mutation_epoch: u64,
 }
 
@@ -218,6 +219,33 @@ impl<K, V, E> LoaderState<K, V, E> {
             pending_index: HashMap::with_hasher(hasher),
             pending_may_have_dups: false,
             cache_mutation_epoch: 0,
+        }
+    }
+
+    /// Where an entry just taken out of the cache was in the key lifecycle.
+    #[inline]
+    fn phase_of(&self, entry: Option<&CacheEntry<V>>) -> KeyPhase {
+        match entry {
+            None => KeyPhase::Absent,
+            Some(CacheEntry::ResolvedSome(_) | CacheEntry::ResolvedNone) => KeyPhase::Resolved,
+            Some(CacheEntry::Batch { batch_id, .. }) => match &self.pending_batch {
+                Some(pb) if pb.id == *batch_id => KeyPhase::Queued,
+                _ => KeyPhase::Dispatched,
+            },
+        }
+    }
+
+    /// Account for one key's entry leaving the cache. Every per-key eviction
+    /// goes through here, so [`transition`] alone decides what happens to
+    /// `cache_mutation_epoch` and `pending_may_have_dups`.
+    #[inline]
+    fn entry_evicted(&mut self, evicted: Option<&CacheEntry<V>>, eviction: Eviction) {
+        let (_, effects) = transition(self.phase_of(evicted), eviction);
+        if effects.bump_epoch {
+            self.cache_mutation_epoch = self.cache_mutation_epoch.wrapping_add(1);
+        }
+        if effects.mark_dups {
+            self.pending_may_have_dups = true;
         }
     }
 
@@ -624,12 +652,8 @@ where
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if matches!(
-            state.cache.insert(key, CacheEntry::ResolvedSome(value)),
-            Some(CacheEntry::Batch { .. })
-        ) {
-            state.cache_mutation_epoch = state.cache_mutation_epoch.wrapping_add(1);
-        }
+        let evicted = state.cache.insert(key, CacheEntry::ResolvedSome(value));
+        state.entry_evicted(evicted.as_ref(), Eviction::Overwrite);
     }
 
     /// Prime multiple `(key, value)` pairs under a single lock acquisition,
@@ -666,14 +690,8 @@ where
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(CacheEntry::Batch { batch_id, .. }) = state.cache.remove(key) {
-            state.cache_mutation_epoch = state.cache_mutation_epoch.wrapping_add(1);
-            if let Some(pb) = &state.pending_batch
-                && pb.id == batch_id
-            {
-                state.pending_may_have_dups = true;
-            }
-        }
+        let evicted = state.cache.remove(key);
+        state.entry_evicted(evicted.as_ref(), Eviction::Clear);
     }
 
     /// Remove all entries from the cache.

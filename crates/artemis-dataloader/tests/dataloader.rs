@@ -1024,3 +1024,42 @@ async fn concurrent_poll_and_dispatch_no_missed_wakeups() {
         .await
         .expect("concurrent poll/dispatch deadlocked (missed wakeup)");
 }
+
+/// Found by model-checking the key/cache lifecycle (`spec/KeyCache.tla`):
+/// `prime_overwrite` on a still-queued key followed by `clear` and a second
+/// `load` queues the key twice in one batch. Both waiters must get the value.
+#[tokio::test]
+async fn load_prime_overwrite_clear_load_before_dispatch_resolves_both_waiters() {
+    let backend = RecordingLoader::default();
+    let loader = DataLoader::new(backend.clone());
+
+    let f1 = loader.load(5);
+    loader.prime_overwrite(5, "primed-5".to_string());
+    loader.clear(&5);
+    let f2 = loader.load(5);
+
+    assert_eq!(loader.dispatch().await, 2);
+    assert_eq!(f1.await.unwrap().as_deref(), Some("val-5"));
+    assert_eq!(f2.await.unwrap().as_deref(), Some("val-5"));
+    // The cache must not remember a false "missing" for a key the backend returned.
+    assert_eq!(loader.load(5).await.unwrap().as_deref(), Some("val-5"));
+}
+
+/// Same lifecycle through the `max_batch_size` path: the duplicate lands in one chunk.
+#[tokio::test]
+async fn load_prime_overwrite_clear_load_resolves_both_waiters_when_chunked() {
+    let backend = RecordingLoader::default();
+    let loader =
+        DataLoader::with_config(backend.clone(), LoaderConfig::new().with_max_batch_size(2));
+
+    let f1 = loader.load(5);
+    loader.prime_overwrite(5, "primed-5".to_string());
+    loader.clear(&5);
+    let f2 = loader.load(5);
+    let f3 = loader.load(6);
+
+    assert_eq!(loader.dispatch().await, 3);
+    assert_eq!(f1.await.unwrap().as_deref(), Some("val-5"));
+    assert_eq!(f2.await.unwrap().as_deref(), Some("val-5"));
+    assert_eq!(f3.await.unwrap().as_deref(), Some("val-6"));
+}
