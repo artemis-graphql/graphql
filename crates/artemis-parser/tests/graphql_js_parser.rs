@@ -552,13 +552,13 @@ fn graphql_js_parser_empty_selection_sets_and_descriptions() {
     let Selection::Field(f) = &op.selection_set.selections[0] else {
         panic!("expected field");
     };
-    assert!(f.selection_set.as_ref().unwrap().selections.is_empty());
+    assert_eq!(f.selection_set.as_ref().unwrap().selections, Vec::new());
 
     let empty_op = parse("{ }").into_result().expect("empty op ss");
     let Definition::Operation(op) = &empty_op.definitions[0] else {
         panic!("expected op");
     };
-    assert!(op.selection_set.selections.is_empty());
+    assert_eq!(op.selection_set.selections, Vec::new());
 
     let empty_frag = parse("fragment a on t { }")
         .into_result()
@@ -566,7 +566,7 @@ fn graphql_js_parser_empty_selection_sets_and_descriptions() {
     let Definition::Fragment(frag) = &empty_frag.definitions[0] else {
         panic!("expected frag");
     };
-    assert!(frag.selection_set.selections.is_empty());
+    assert_eq!(frag.selection_set.selections, Vec::new());
 
     // Disallowed when `allow_empty_selection_sets: false`.
     let strict = parse_with_options(
