@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use crate::compact_str::CompactStr;
 use crate::span::Span;
 
 /// A parsed GraphQL document containing executable and/or type system definitions.
@@ -64,14 +65,15 @@ impl Definition {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Name {
     /// Identifier text.
-    pub value: String,
+    pub value: CompactStr,
     /// Source span of the identifier.
     pub span: Span,
 }
 
 impl Name {
     /// Create a new [`Name`] with the given text and span.
-    pub fn new(value: impl Into<String>, span: Span) -> Self {
+    #[inline]
+    pub fn new(value: impl Into<CompactStr>, span: Span) -> Self {
         Self {
             value: value.into(),
             span,
@@ -81,13 +83,13 @@ impl Name {
     /// Return the identifier text as `&str`.
     #[inline]
     pub fn as_str(&self) -> &str {
-        &self.value
+        self.value.as_str()
     }
 }
 
 impl fmt::Display for Name {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.value)
+        f.write_str(self.value.as_str())
     }
 }
 
@@ -95,7 +97,7 @@ impl fmt::Display for Name {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct StringValue {
     /// Decoded semantic string content.
-    pub value: String,
+    pub value: CompactStr,
     /// Whether the string was written as a triple-quoted block string (`"""..."""`).
     pub block: bool,
     /// Source span of the string literal including delimiters.
@@ -104,7 +106,8 @@ pub struct StringValue {
 
 impl StringValue {
     /// Create a new [`StringValue`].
-    pub fn new(value: impl Into<String>, block: bool, span: Span) -> Self {
+    #[inline]
+    pub fn new(value: impl Into<CompactStr>, block: bool, span: Span) -> Self {
         Self {
             value: value.into(),
             block,
@@ -325,9 +328,9 @@ pub enum ValueKind {
     /// Variable reference (`$name`).
     Variable(Name),
     /// Integer literal stored as its exact source lexeme.
-    Int(String),
+    Int(CompactStr),
     /// Floating-point literal stored as its exact source lexeme.
-    Float(String),
+    Float(CompactStr),
     /// String or block string literal.
     String(StringValue),
     /// Boolean literal (`true` or `false`).
