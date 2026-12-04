@@ -189,6 +189,16 @@ impl ExecutionResponse {
 /// Internal sentinel indicating a non-null error bubbled up from a child.
 struct NullBubble;
 
+/// Explicit outcome of executing a single response field.
+enum FieldOutcome {
+    /// Field resolved and completed to a response value.
+    Value(Value),
+    /// Unknown field selected on an unvalidated query; omit from response map.
+    Omit,
+    /// Non-null field failed or received null; bubble null up to parent.
+    NullBubble,
+}
+
 /// Shared immutable execution state for a single operation execution.
 struct ExecCtx<'a> {
     schema: &'a Schema,
@@ -439,30 +449,35 @@ fn select_operation<'a>(
 }
 
 /// Evaluate `@skip` and `@include` directives on a selection node (Section 6.3.2).
-fn should_include_node(ctx: &ExecCtx<'_>, directives: &[ast::Directive]) -> bool {
+fn should_include_directives(
+    schema: &Schema,
+    variables: &OrderedMap<String, Value>,
+    source: Option<&str>,
+    directives: &[ast::Directive],
+) -> bool {
     for dir in directives {
         let name = dir.name.as_str();
         if name == "skip"
-            && let Some(skip_def) = ctx.schema.get_directive("skip")
+            && let Some(skip_def) = schema.get_directive("skip")
             && let Ok(args) = coerce_argument_values(
-                ctx.schema,
+                schema,
                 &skip_def.arguments,
                 &dir.arguments,
-                &ctx.variables,
-                ctx.source,
+                variables,
+                source,
             )
             && args.get("if").and_then(Value::as_bool) == Some(true)
         {
             return false;
         }
         if name == "include"
-            && let Some(inc_def) = ctx.schema.get_directive("include")
+            && let Some(inc_def) = schema.get_directive("include")
             && let Ok(args) = coerce_argument_values(
-                ctx.schema,
+                schema,
                 &inc_def.arguments,
                 &dir.arguments,
-                &ctx.variables,
-                ctx.source,
+                variables,
+                source,
             )
             && args.get("if").and_then(Value::as_bool) == Some(false)
         {
@@ -500,6 +515,7 @@ pub fn collect_fields<'a, S: std::hash::BuildHasher>(
             schema,
             fragments,
             variables,
+            None,
             object_type,
             ss,
             &mut visited_frags,
@@ -509,37 +525,12 @@ pub fn collect_fields<'a, S: std::hash::BuildHasher>(
     grouped
 }
 
-fn should_include_standalone(
-    schema: &Schema,
-    variables: &OrderedMap<String, Value>,
-    directives: &[ast::Directive],
-) -> bool {
-    for dir in directives {
-        let name = dir.name.as_str();
-        if name == "skip"
-            && let Some(skip_def) = schema.get_directive("skip")
-            && let Ok(args) =
-                coerce_argument_values(schema, &skip_def.arguments, &dir.arguments, variables, None)
-            && args.get("if").and_then(Value::as_bool) == Some(true)
-        {
-            return false;
-        }
-        if name == "include"
-            && let Some(inc_def) = schema.get_directive("include")
-            && let Ok(args) =
-                coerce_argument_values(schema, &inc_def.arguments, &dir.arguments, variables, None)
-            && args.get("if").and_then(Value::as_bool) == Some(false)
-        {
-            return false;
-        }
-    }
-    true
-}
-
+#[allow(clippy::too_many_arguments)]
 fn collect_fields_inner<'a, S: std::hash::BuildHasher>(
     schema: &Schema,
     fragments: &HashMap<String, &'a ast::FragmentDefinition, S>,
     variables: &OrderedMap<String, Value>,
+    source: Option<&str>,
     object_type: &ObjectType,
     selection_set: &'a ast::SelectionSet,
     visited_frags: &mut HashSet<&'a str>,
@@ -548,7 +539,7 @@ fn collect_fields_inner<'a, S: std::hash::BuildHasher>(
     for sel in &selection_set.selections {
         match sel {
             ast::Selection::Field(field) => {
-                if !should_include_standalone(schema, variables, &field.directives) {
+                if !should_include_directives(schema, variables, source, &field.directives) {
                     continue;
                 }
                 let response_name = field
@@ -562,7 +553,7 @@ fn collect_fields_inner<'a, S: std::hash::BuildHasher>(
                 }
             }
             ast::Selection::InlineFragment(inline) => {
-                if !should_include_standalone(schema, variables, &inline.directives) {
+                if !should_include_directives(schema, variables, source, &inline.directives) {
                     continue;
                 }
                 if let Some(tc) = &inline.type_condition
@@ -574,6 +565,7 @@ fn collect_fields_inner<'a, S: std::hash::BuildHasher>(
                     schema,
                     fragments,
                     variables,
+                    source,
                     object_type,
                     &inline.selection_set,
                     visited_frags,
@@ -581,7 +573,7 @@ fn collect_fields_inner<'a, S: std::hash::BuildHasher>(
                 );
             }
             ast::Selection::FragmentSpread(spread) => {
-                if !should_include_standalone(schema, variables, &spread.directives) {
+                if !should_include_directives(schema, variables, source, &spread.directives) {
                     continue;
                 }
                 let fname = spread.fragment_name.as_str();
@@ -595,6 +587,7 @@ fn collect_fields_inner<'a, S: std::hash::BuildHasher>(
                         schema,
                         fragments,
                         variables,
+                        source,
                         object_type,
                         &frag.selection_set,
                         visited_frags,
@@ -614,77 +607,18 @@ fn collect_fields_ctx<'a>(
     let mut grouped: OrderedMap<&'a str, Vec<&'a ast::Field>> = OrderedMap::new();
     let mut visited_frags: HashSet<&'a str> = HashSet::new();
     for ss in selection_sets {
-        collect_fields_ctx_inner(ctx, object_type, ss, &mut visited_frags, &mut grouped);
+        collect_fields_inner(
+            ctx.schema,
+            &ctx.fragments,
+            &ctx.variables,
+            ctx.source,
+            object_type,
+            ss,
+            &mut visited_frags,
+            &mut grouped,
+        );
     }
     grouped
-}
-
-fn collect_fields_ctx_inner<'a>(
-    ctx: &ExecCtx<'a>,
-    object_type: &ObjectType,
-    selection_set: &'a ast::SelectionSet,
-    visited_frags: &mut HashSet<&'a str>,
-    grouped: &mut OrderedMap<&'a str, Vec<&'a ast::Field>>,
-) {
-    for sel in &selection_set.selections {
-        match sel {
-            ast::Selection::Field(field) => {
-                if !should_include_node(ctx, &field.directives) {
-                    continue;
-                }
-                let response_name = field
-                    .alias
-                    .as_ref()
-                    .map_or_else(|| field.name.as_str(), ast::Name::as_str);
-                if let Some(list) = grouped.get_mut(response_name) {
-                    list.push(field);
-                } else {
-                    grouped.insert(response_name, vec![field]);
-                }
-            }
-            ast::Selection::InlineFragment(inline) => {
-                if !should_include_node(ctx, &inline.directives) {
-                    continue;
-                }
-                if let Some(tc) = &inline.type_condition
-                    && !does_fragment_type_apply(ctx.schema, object_type, tc.as_str())
-                {
-                    continue;
-                }
-                collect_fields_ctx_inner(
-                    ctx,
-                    object_type,
-                    &inline.selection_set,
-                    visited_frags,
-                    grouped,
-                );
-            }
-            ast::Selection::FragmentSpread(spread) => {
-                if !should_include_node(ctx, &spread.directives) {
-                    continue;
-                }
-                let fname = spread.fragment_name.as_str();
-                if !visited_frags.insert(fname) {
-                    continue;
-                }
-                if let Some(&frag) = ctx.fragments.get(fname)
-                    && does_fragment_type_apply(
-                        ctx.schema,
-                        object_type,
-                        frag.type_condition.as_str(),
-                    )
-                {
-                    collect_fields_ctx_inner(
-                        ctx,
-                        object_type,
-                        &frag.selection_set,
-                        visited_frags,
-                        grouped,
-                    );
-                }
-            }
-        }
-    }
 }
 
 fn execute_selection_set<'a>(
@@ -702,7 +636,7 @@ fn execute_selection_set<'a>(
             for (response_name, field_nodes) in grouped {
                 let mut field_path = path.clone();
                 field_path.push(PathSegment::Field(response_name.to_owned()));
-                let val = execute_field(
+                match execute_field(
                     ctx,
                     object_type,
                     parent_value,
@@ -710,9 +644,13 @@ fn execute_selection_set<'a>(
                     field_nodes,
                     field_path,
                 )
-                .await?;
-                if let Some(val) = val {
-                    result_map.insert(response_name.to_owned(), val);
+                .await
+                {
+                    FieldOutcome::Value(val) => {
+                        result_map.insert(response_name.to_owned(), val);
+                    }
+                    FieldOutcome::Omit => {}
+                    FieldOutcome::NullBubble => return Err(NullBubble),
                 }
             }
             return Ok(Value::Object(result_map));
@@ -720,8 +658,7 @@ fn execute_selection_set<'a>(
 
         // Parallel execution for queries and nested selection sets.
         let mut names: Vec<&'a str> = Vec::with_capacity(grouped.len());
-        let mut futs: Vec<BoxFuture<'a, Result<Option<Value>, NullBubble>>> =
-            Vec::with_capacity(grouped.len());
+        let mut futs: Vec<BoxFuture<'a, FieldOutcome>> = Vec::with_capacity(grouped.len());
 
         for (response_name, field_nodes) in grouped {
             names.push(response_name);
@@ -742,11 +679,11 @@ fn execute_selection_set<'a>(
         let mut bubbled = false;
         for (name, res) in names.into_iter().zip(results) {
             match res {
-                Ok(Some(val)) => {
+                FieldOutcome::Value(val) => {
                     result_map.insert(name.to_owned(), val);
                 }
-                Ok(None) => {}
-                Err(NullBubble) => {
+                FieldOutcome::Omit => {}
+                FieldOutcome::NullBubble => {
                     bubbled = true;
                 }
             }
@@ -767,14 +704,14 @@ async fn execute_field<'a>(
     response_name: &'a str,
     field_nodes: Vec<&'a ast::Field>,
     path: Vec<PathSegment>,
-) -> Result<Option<Value>, NullBubble> {
+) -> FieldOutcome {
     let field_node = field_nodes[0];
     let field_name = field_node.name.as_str();
 
     let Some(field_def_ref) = ctx.schema.get_field_def(&parent_type.name, field_name) else {
         // Unvalidated query selecting unknown field: omit it from the response
         // (GraphQL spec Section 6.3 `ExecuteSelectionSet`).
-        return Ok(None);
+        return FieldOutcome::Omit;
     };
     let field_def = field_def_ref.as_def();
 
@@ -796,9 +733,9 @@ async fn execute_field<'a>(
             }
             ctx.push_error(*err);
             return if field_def.ty.is_non_null() {
-                Err(NullBubble)
+                FieldOutcome::NullBubble
             } else {
-                Ok(Some(Value::Null))
+                FieldOutcome::Value(Value::Null)
             };
         }
     };
@@ -869,9 +806,9 @@ async fn execute_field<'a>(
             }
             ctx.push_error(gql_err);
             if field_def.ty.is_non_null() {
-                Err(NullBubble)
+                FieldOutcome::NullBubble
             } else {
-                Ok(Some(Value::Null))
+                FieldOutcome::Value(Value::Null)
             }
         }
         Ok(raw_value) => {
@@ -886,7 +823,7 @@ async fn execute_field<'a>(
                     inst.on_field_end(&inst_ctx, state, Ok(&raw_value));
                 }
             }
-            complete_value(
+            match complete_value(
                 ctx,
                 &field_def.ty,
                 &parent_type.name,
@@ -896,7 +833,10 @@ async fn execute_field<'a>(
                 raw_value,
             )
             .await
-            .map(Some)
+            {
+                Ok(val) => FieldOutcome::Value(val),
+                Err(NullBubble) => FieldOutcome::NullBubble,
+            }
         }
     }
 }

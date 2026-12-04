@@ -377,23 +377,28 @@ fn check_known_spreads(
     }
 }
 
+/// Explicit 3-state DFS visit state (`Unvisited` [absent] -> `Visiting(idx)` -> `Visited`).
+#[derive(Clone, Copy)]
+enum FragmentVisitState {
+    Visiting(usize),
+    Visited,
+}
+
 /// 5.5.2.2 Fragment Spreads Must Not Form Cycles (`NoFragmentCycles`)
 fn no_fragment_cycles(ctx: &mut ValidationContext<'_>) {
-    let mut visited: HashSet<&str> = HashSet::new();
+    let mut state: HashMap<&str, FragmentVisitState> = HashMap::new();
     let mut spread_path: Vec<&ast::FragmentSpread> = Vec::new();
-    let mut spread_path_index: HashMap<&str, usize> = HashMap::new();
     let mut errors = Vec::new();
 
     for def in &ctx.document.definitions {
         if let ast::Definition::Fragment(frag) = def
-            && !visited.contains(frag.name.as_str())
+            && !state.contains_key(frag.name.as_str())
         {
             detect_fragment_cycle(
                 frag,
                 &ctx.fragments,
-                &mut visited,
+                &mut state,
                 &mut spread_path,
-                &mut spread_path_index,
                 &mut errors,
             );
         }
@@ -423,56 +428,52 @@ fn collect_direct_spreads<'a>(ss: &'a ast::SelectionSet, out: &mut Vec<&'a ast::
 fn detect_fragment_cycle<'a>(
     frag: &'a ast::FragmentDefinition,
     fragments: &HashMap<&'a str, &'a ast::FragmentDefinition>,
-    visited: &mut HashSet<&'a str>,
+    state: &mut HashMap<&'a str, FragmentVisitState>,
     spread_path: &mut Vec<&'a ast::FragmentSpread>,
-    spread_path_index: &mut HashMap<&'a str, usize>,
     errors: &mut Vec<(String, ast::Span)>,
 ) {
     let fname = frag.name.as_str();
-    visited.insert(fname);
 
     let mut spreads = Vec::new();
     collect_direct_spreads(&frag.selection_set, &mut spreads);
     if spreads.is_empty() {
+        state.insert(fname, FragmentVisitState::Visited);
         return;
     }
 
-    spread_path_index.insert(fname, spread_path.len());
+    state.insert(fname, FragmentVisitState::Visiting(spread_path.len()));
 
     for spread in spreads {
         let target_name = spread.fragment_name.as_str();
-        if let Some(&cycle_index) = spread_path_index.get(target_name) {
-            let cycle_path = &spread_path[cycle_index..];
-            let via = if cycle_path.is_empty() {
-                String::new()
-            } else {
-                let names: Vec<&str> = cycle_path
-                    .iter()
-                    .map(|s| s.fragment_name.as_str())
-                    .collect();
-                format!(" via {}", names.join(", "))
-            };
-            errors.push((
-                format!("Cannot spread fragment \"{target_name}\" within itself{via}."),
-                spread.span,
-            ));
-        } else if !visited.contains(target_name)
-            && let Some(&target_frag) = fragments.get(target_name)
-        {
-            spread_path.push(spread);
-            detect_fragment_cycle(
-                target_frag,
-                fragments,
-                visited,
-                spread_path,
-                spread_path_index,
-                errors,
-            );
-            spread_path.pop();
+        match state.get(target_name).copied() {
+            Some(FragmentVisitState::Visiting(cycle_index)) => {
+                let cycle_path = &spread_path[cycle_index..];
+                let via = if cycle_path.is_empty() {
+                    String::new()
+                } else {
+                    let names: Vec<&str> = cycle_path
+                        .iter()
+                        .map(|s| s.fragment_name.as_str())
+                        .collect();
+                    format!(" via {}", names.join(", "))
+                };
+                errors.push((
+                    format!("Cannot spread fragment \"{target_name}\" within itself{via}."),
+                    spread.span,
+                ));
+            }
+            Some(FragmentVisitState::Visited) => {}
+            None => {
+                if let Some(&target_frag) = fragments.get(target_name) {
+                    spread_path.push(spread);
+                    detect_fragment_cycle(target_frag, fragments, state, spread_path, errors);
+                    spread_path.pop();
+                }
+            }
         }
     }
 
-    spread_path_index.remove(fname);
+    state.insert(fname, FragmentVisitState::Visited);
 }
 
 /// 5.5.1.4 Fragments Must Be Used (`NoUnusedFragments`)
