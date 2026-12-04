@@ -495,7 +495,7 @@ where
                 TypeDef::Enum(enum_ty) => match &node.kind {
                     ast::ValueKind::Enum(ev) => {
                         if enum_ty.values.contains_key(ev.as_str()) {
-                            Ok(Value::Enum(ev.value.clone()))
+                            Ok(Value::Enum(ev.as_str().to_owned()))
                         } else {
                             Err(format!(
                                 "Value \"{}\" does not exist in \"{}\" enum.",
@@ -615,7 +615,7 @@ fn value_from_ast_untyped(
             let mut map = OrderedMap::with_capacity(fields.len());
             for field in fields {
                 map.insert(
-                    field.name.value.clone(),
+                    field.name.as_str().to_owned(),
                     value_from_ast_untyped(&field.value, variables)?,
                 );
             }
@@ -665,7 +665,7 @@ pub fn coerce_scalar_literal(scalar: &ScalarType, node: &ast::Value) -> Result<V
             _ => Err(FieldError::new("Float cannot represent non-numeric value")),
         },
         "String" => match &node.kind {
-            ast::ValueKind::String(s) => Ok(Value::String(s.value.clone())),
+            ast::ValueKind::String(s) => Ok(Value::String(s.value.as_str().to_owned())),
             _ => Err(FieldError::new(
                 "String cannot represent a non-string value",
             )),
@@ -677,8 +677,8 @@ pub fn coerce_scalar_literal(scalar: &ScalarType, node: &ast::Value) -> Result<V
             )),
         },
         "ID" => match &node.kind {
-            ast::ValueKind::String(s) => Ok(Value::String(s.value.clone())),
-            ast::ValueKind::Int(s) => Ok(Value::String(s.clone())),
+            ast::ValueKind::String(s) => Ok(Value::String(s.value.as_str().to_owned())),
+            ast::ValueKind::Int(s) => Ok(Value::String(s.as_str().to_owned())),
             _ => Err(FieldError::new(
                 "ID cannot represent a non-string and non-integer value",
             )),

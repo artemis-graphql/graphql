@@ -333,7 +333,7 @@ async fn execute_document_with_source(
         match def {
             ast::Definition::Operation(op) => operations.push(op),
             ast::Definition::Fragment(frag) => {
-                fragments.insert(frag.name.value.clone(), frag);
+                fragments.insert(frag.name.as_str().to_owned(), frag);
             }
             _ => {}
         }

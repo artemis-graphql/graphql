@@ -225,7 +225,7 @@ impl SchemaBuilder {
                         }
                         explicit_schema_def = true;
                         if let Some(d) = &sd.description {
-                            description = Some(d.value.clone());
+                            description = Some(d.value.as_str().to_owned());
                         }
                         for dir in &sd.directives {
                             raw_schema_ast_directives.push(dir.clone());
@@ -245,7 +245,7 @@ impl SchemaBuilder {
                         schema_extensions.push(ext.clone());
                     }
                     ast::Definition::Type(td) => {
-                        let name = td.name().value.clone();
+                        let name = td.name().as_str().to_owned();
                         if !user_defined_type_names.insert(name.clone()) {
                             errors.push(GraphQLError::new(format!(
                                 "There can be only one type named \"{name}\"."
@@ -264,7 +264,7 @@ impl SchemaBuilder {
                         type_extensions.push(ext.clone());
                     }
                     ast::Definition::Directive(dd) => {
-                        let name = dd.name.value.clone();
+                        let name = dd.name.as_str().to_owned();
                         if !user_defined_directive_names.insert(name.clone()) {
                             errors.push(GraphQLError::new(format!(
                                 "There can be only one directive named \"@{name}\"."
@@ -437,7 +437,7 @@ fn apply_root_op(
             root.operation_type.as_str()
         )));
     } else {
-        *slot = Some(root.named_type.value.clone());
+        *slot = Some(root.named_type.as_str().to_owned());
     }
 }
 
@@ -445,11 +445,11 @@ fn convert_applied_directive(dir: &ast::Directive) -> AppliedDirective {
     let mut arguments = OrderedMap::with_capacity(dir.arguments.len());
     for arg in &dir.arguments {
         if let Some(val) = Value::from_const_ast(&arg.value) {
-            arguments.insert(arg.name.value.clone(), val);
+            arguments.insert(arg.name.as_str().to_owned(), val);
         }
     }
     AppliedDirective {
-        name: dir.name.value.clone(),
+        name: dir.name.as_str().to_owned(),
         arguments,
     }
 }
@@ -463,7 +463,7 @@ fn extract_deprecation(directives: &[ast::Directive]) -> Option<Deprecation> {
         .iter()
         .find(|a| a.name.as_str() == "reason")
         .and_then(|a| match &a.value.kind {
-            ast::ValueKind::String(s) => Some(s.value.clone()),
+            ast::ValueKind::String(s) => Some(s.value.as_str().to_owned()),
             _ => None,
         })
         .or_else(|| Some("No longer supported".to_owned()));
@@ -479,7 +479,7 @@ fn extract_specified_by_url(directives: &[ast::Directive]) -> Option<String> {
                 .iter()
                 .find(|a| a.name.as_str() == "url")
                 .and_then(|a| match &a.value.kind {
-                    ast::ValueKind::String(s) => Some(s.value.clone()),
+                    ast::ValueKind::String(s) => Some(s.value.as_str().to_owned()),
                     _ => None,
                 })
         })
@@ -487,8 +487,8 @@ fn extract_specified_by_url(directives: &[ast::Directive]) -> Option<String> {
 
 fn convert_input_value(iv: &ast::InputValueDefinition) -> InputValueDef {
     InputValueDef {
-        name: iv.name.value.clone(),
-        description: iv.description.as_ref().map(|d| d.value.clone()),
+        name: iv.name.as_str().to_owned(),
+        description: iv.description.as_ref().map(|d| d.value.as_str().to_owned()),
         ty: TypeRef::from_ast(&iv.ty),
         // Coerced deterministically by `coerce_schema_defaults` once all types exist.
         default_value: None,
@@ -509,7 +509,7 @@ fn convert_field(
 ) -> FieldDef {
     let mut arguments = OrderedMap::with_capacity(f.arguments.len());
     for arg in &f.arguments {
-        let aname = arg.name.value.clone();
+        let aname = arg.name.as_str().to_owned();
         if aname.starts_with("__") {
             errors.push(GraphQLError::new(format!(
                 "Name \"{parent_name}.{}:({aname}:)\" must not begin with \"__\", which is reserved by GraphQL introspection.",
@@ -526,8 +526,8 @@ fn convert_field(
         arguments.insert(aname, convert_input_value(arg));
     }
     FieldDef {
-        name: f.name.value.clone(),
-        description: f.description.as_ref().map(|d| d.value.clone()),
+        name: f.name.as_str().to_owned(),
+        description: f.description.as_ref().map(|d| d.value.as_str().to_owned()),
         arguments,
         ty: TypeRef::from_ast(&f.ty),
         deprecation: extract_deprecation(&f.directives),
@@ -539,8 +539,8 @@ fn convert_field(
 fn convert_type_def(td: &ast::TypeDefinition, errors: &mut Vec<GraphQLError>) -> TypeDef {
     match td {
         ast::TypeDefinition::Scalar(s) => TypeDef::Scalar(ScalarType {
-            name: s.name.value.clone(),
-            description: s.description.as_ref().map(|d| d.value.clone()),
+            name: s.name.as_str().to_owned(),
+            description: s.description.as_ref().map(|d| d.value.as_str().to_owned()),
             specified_by_url: extract_specified_by_url(&s.directives),
             directives: s.directives.iter().map(convert_applied_directive).collect(),
             coercer: None,
@@ -548,7 +548,7 @@ fn convert_type_def(td: &ast::TypeDefinition, errors: &mut Vec<GraphQLError>) ->
         ast::TypeDefinition::Object(o) => {
             let mut fields = OrderedMap::with_capacity(o.fields.len());
             for f in &o.fields {
-                let fname = f.name.value.clone();
+                let fname = f.name.as_str().to_owned();
                 if fname.starts_with("__") {
                     errors.push(GraphQLError::new(format!(
                         "Field \"{}.{fname}\" must not begin with \"__\", which is reserved by GraphQL introspection.",
@@ -575,11 +575,11 @@ fn convert_type_def(td: &ast::TypeDefinition, errors: &mut Vec<GraphQLError>) ->
                     )));
                     continue;
                 }
-                interfaces.push(iface.value.clone());
+                interfaces.push(iface.as_str().to_owned());
             }
             TypeDef::Object(ObjectType {
-                name: o.name.value.clone(),
-                description: o.description.as_ref().map(|d| d.value.clone()),
+                name: o.name.as_str().to_owned(),
+                description: o.description.as_ref().map(|d| d.value.as_str().to_owned()),
                 interfaces,
                 fields,
                 directives: o.directives.iter().map(convert_applied_directive).collect(),
@@ -588,7 +588,7 @@ fn convert_type_def(td: &ast::TypeDefinition, errors: &mut Vec<GraphQLError>) ->
         ast::TypeDefinition::Interface(i) => {
             let mut fields = OrderedMap::with_capacity(i.fields.len());
             for f in &i.fields {
-                let fname = f.name.value.clone();
+                let fname = f.name.as_str().to_owned();
                 if fname.starts_with("__") {
                     errors.push(GraphQLError::new(format!(
                         "Field \"{}.{fname}\" must not begin with \"__\", which is reserved by GraphQL introspection.",
@@ -615,11 +615,11 @@ fn convert_type_def(td: &ast::TypeDefinition, errors: &mut Vec<GraphQLError>) ->
                     )));
                     continue;
                 }
-                interfaces.push(iface.value.clone());
+                interfaces.push(iface.as_str().to_owned());
             }
             TypeDef::Interface(InterfaceType {
-                name: i.name.value.clone(),
-                description: i.description.as_ref().map(|d| d.value.clone()),
+                name: i.name.as_str().to_owned(),
+                description: i.description.as_ref().map(|d| d.value.as_str().to_owned()),
                 interfaces,
                 fields,
                 directives: i.directives.iter().map(convert_applied_directive).collect(),
@@ -637,11 +637,11 @@ fn convert_type_def(td: &ast::TypeDefinition, errors: &mut Vec<GraphQLError>) ->
                     )));
                     continue;
                 }
-                members.push(m.value.clone());
+                members.push(m.as_str().to_owned());
             }
             TypeDef::Union(UnionType {
-                name: u.name.value.clone(),
-                description: u.description.as_ref().map(|d| d.value.clone()),
+                name: u.name.as_str().to_owned(),
+                description: u.description.as_ref().map(|d| d.value.as_str().to_owned()),
                 possible_types: members,
                 directives: u.directives.iter().map(convert_applied_directive).collect(),
             })
@@ -649,7 +649,7 @@ fn convert_type_def(td: &ast::TypeDefinition, errors: &mut Vec<GraphQLError>) ->
         ast::TypeDefinition::Enum(e) => {
             let mut values = OrderedMap::with_capacity(e.values.len());
             for v in &e.values {
-                let vname = v.name.value.clone();
+                let vname = v.name.as_str().to_owned();
                 if vname.starts_with("__") {
                     errors.push(GraphQLError::new(format!(
                         "Enum value \"{}.{vname}\" must not begin with \"__\", which is reserved by GraphQL introspection.",
@@ -667,15 +667,15 @@ fn convert_type_def(td: &ast::TypeDefinition, errors: &mut Vec<GraphQLError>) ->
                     vname.clone(),
                     EnumValueDef {
                         name: vname,
-                        description: v.description.as_ref().map(|d| d.value.clone()),
+                        description: v.description.as_ref().map(|d| d.value.as_str().to_owned()),
                         deprecation: extract_deprecation(&v.directives),
                         directives: v.directives.iter().map(convert_applied_directive).collect(),
                     },
                 );
             }
             TypeDef::Enum(EnumType {
-                name: e.name.value.clone(),
-                description: e.description.as_ref().map(|d| d.value.clone()),
+                name: e.name.as_str().to_owned(),
+                description: e.description.as_ref().map(|d| d.value.as_str().to_owned()),
                 values,
                 directives: e.directives.iter().map(convert_applied_directive).collect(),
             })
@@ -683,7 +683,7 @@ fn convert_type_def(td: &ast::TypeDefinition, errors: &mut Vec<GraphQLError>) ->
         ast::TypeDefinition::InputObject(io) => {
             let mut fields = OrderedMap::with_capacity(io.fields.len());
             for f in &io.fields {
-                let fname = f.name.value.clone();
+                let fname = f.name.as_str().to_owned();
                 if fname.starts_with("__") {
                     errors.push(GraphQLError::new(format!(
                         "Input field \"{}.{fname}\" must not begin with \"__\", which is reserved by GraphQL introspection.",
@@ -701,8 +701,8 @@ fn convert_type_def(td: &ast::TypeDefinition, errors: &mut Vec<GraphQLError>) ->
             }
             let is_one_of = io.directives.iter().any(|d| d.name.as_str() == "oneOf");
             TypeDef::InputObject(InputObjectType {
-                name: io.name.value.clone(),
-                description: io.description.as_ref().map(|d| d.value.clone()),
+                name: io.name.as_str().to_owned(),
+                description: io.description.as_ref().map(|d| d.value.as_str().to_owned()),
                 is_one_of,
                 fields,
                 directives: io
@@ -721,7 +721,7 @@ fn convert_directive_def(
 ) -> DirectiveDef {
     let mut arguments = OrderedMap::with_capacity(dd.arguments.len());
     for arg in &dd.arguments {
-        let aname = arg.name.value.clone();
+        let aname = arg.name.as_str().to_owned();
         if aname.starts_with("__") {
             errors.push(GraphQLError::new(format!(
                 "Argument \"@{}({aname}:)\" must not begin with \"__\", which is reserved by GraphQL introspection.",
@@ -738,8 +738,8 @@ fn convert_directive_def(
         arguments.insert(aname, convert_input_value(arg));
     }
     DirectiveDef {
-        name: dd.name.value.clone(),
-        description: dd.description.as_ref().map(|d| d.value.clone()),
+        name: dd.name.as_str().to_owned(),
+        description: dd.description.as_ref().map(|d| d.value.as_str().to_owned()),
         arguments,
         is_repeatable: dd.repeatable,
         locations: dd.locations.iter().map(|l| l.kind).collect(),
@@ -776,11 +776,11 @@ fn apply_type_extension(
                         iface.as_str()
                     )));
                 } else {
-                    o.interfaces.push(iface.value.clone());
+                    o.interfaces.push(iface.as_str().to_owned());
                 }
             }
             for f in &e.fields {
-                let fname = f.name.value.clone();
+                let fname = f.name.as_str().to_owned();
                 if fname.starts_with("__") {
                     errors.push(GraphQLError::new(format!(
                         "Field \"{name}.{fname}\" must not begin with \"__\", which is reserved by GraphQL introspection."
@@ -808,11 +808,11 @@ fn apply_type_extension(
                         iface.as_str()
                     )));
                 } else {
-                    i.interfaces.push(iface.value.clone());
+                    i.interfaces.push(iface.as_str().to_owned());
                 }
             }
             for f in &e.fields {
-                let fname = f.name.value.clone();
+                let fname = f.name.as_str().to_owned();
                 if fname.starts_with("__") {
                     errors.push(GraphQLError::new(format!(
                         "Field \"{name}.{fname}\" must not begin with \"__\", which is reserved by GraphQL introspection."
@@ -840,7 +840,7 @@ fn apply_type_extension(
                         m.as_str()
                     )));
                 } else {
-                    u.possible_types.push(m.value.clone());
+                    u.possible_types.push(m.as_str().to_owned());
                 }
             }
             u.directives
@@ -848,7 +848,7 @@ fn apply_type_extension(
         }
         (TypeDef::Enum(en), ast::TypeExtension::Enum(e)) => {
             for v in &e.values {
-                let vname = v.name.value.clone();
+                let vname = v.name.as_str().to_owned();
                 if vname.starts_with("__") {
                     errors.push(GraphQLError::new(format!(
                         "Enum value \"{name}.{vname}\" must not begin with \"__\", which is reserved by GraphQL introspection."
@@ -863,7 +863,10 @@ fn apply_type_extension(
                         vname.clone(),
                         EnumValueDef {
                             name: vname,
-                            description: v.description.as_ref().map(|d| d.value.clone()),
+                            description: v
+                                .description
+                                .as_ref()
+                                .map(|d| d.value.as_str().to_owned()),
                             deprecation: extract_deprecation(&v.directives),
                             directives: v
                                 .directives
@@ -882,7 +885,7 @@ fn apply_type_extension(
                 io.is_one_of = true;
             }
             for f in &e.fields {
-                let fname = f.name.value.clone();
+                let fname = f.name.as_str().to_owned();
                 if fname.starts_with("__") {
                     errors.push(GraphQLError::new(format!(
                         "Input field \"{name}.{fname}\" must not begin with \"__\", which is reserved by GraphQL introspection."

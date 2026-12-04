@@ -13,6 +13,10 @@ use crate::ast::{
     Type, TypeDefinition, TypeExtension, UnionTypeDefinition, UnionTypeExtension, Value, ValueKind,
     VariableDefinition,
 };
+use crate::compact_str::CompactStr;
+
+const NEWLINE_SPACES: &str = "\n                                                                ";
+const MAX_FAST_INDENT: usize = (NEWLINE_SPACES.len() - 1) / 2;
 
 /// Options controlling how GraphQL AST nodes are formatted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,26 +54,43 @@ pub fn print_document_compact(doc: &Document) -> String {
 
 /// Format a [`Document`] using explicit [`PrintOptions`].
 pub fn print_document_with_options(doc: &Document, options: PrintOptions) -> String {
-    let mut out = String::with_capacity(256);
-    let mut printer = Printer::new(&mut out, options);
-    printer.print_document(doc);
-    out
+    let estimated_cap = if doc.span.is_empty() {
+        doc.definitions.len().saturating_mul(128).max(256)
+    } else {
+        let base = doc.span.len();
+        if options.compact {
+            base.max(64)
+        } else {
+            base.saturating_add(base / 8).max(64)
+        }
+    };
+
+    let mut buf = Vec::with_capacity(estimated_cap);
+    if options.compact {
+        let mut printer = Printer::<_, true>::new(&mut buf, options.indent);
+        printer.print_document(doc);
+    } else {
+        let mut printer = Printer::<_, false>::new(&mut buf, options.indent);
+        printer.print_document(doc);
+    }
+    // Invariant: every slice written to `buf` is valid UTF-8.
+    String::from_utf8(buf).unwrap_or_default()
 }
 
 /// Format a single [`Value`] into GraphQL syntax.
 pub fn print_value(value: &Value) -> String {
-    let mut out = String::new();
-    let mut printer = Printer::new(&mut out, PrintOptions::default());
+    let mut buf = Vec::with_capacity(32);
+    let mut printer = Printer::<_, false>::new(&mut buf, "  ");
     printer.print_value(value);
-    out
+    String::from_utf8(buf).unwrap_or_default()
 }
 
 /// Format a single [`Type`] into GraphQL syntax.
 pub fn print_type(ty: &Type) -> String {
-    let mut out = String::new();
-    let mut printer = Printer::new(&mut out, PrintOptions::default());
+    let mut buf = Vec::with_capacity(32);
+    let mut printer = Printer::<_, false>::new(&mut buf, "  ");
     printer.print_type(ty);
-    out
+    String::from_utf8(buf).unwrap_or_default()
 }
 
 /// Format a [`SchemaCoordinate`] into GraphQL syntax.
@@ -81,32 +102,44 @@ pub fn print_schema_coordinate(coord: &SchemaCoordinate) -> String {
 /// escaping quotes, backslashes, and ASCII/C1 control characters (`U+0000..=U+001F`,
 /// `U+007F..=U+009F`).
 pub fn print_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    let mut printer = Printer::new(&mut out, PrintOptions::default());
-    printer.write_quoted_string(s);
-    out
+    let mut buf = Vec::with_capacity(s.len() + 2);
+    let mut printer = Printer::<_, false>::new(&mut buf, "  ");
+    printer.write_quoted_bytes(s.as_bytes());
+    String::from_utf8(buf).unwrap_or_default()
 }
 
 /// Return `true` if `s` can be faithfully printed as a GraphQL block string
 /// (`"""..."""`) and decoded back identically by `BlockStringValue`.
 pub fn is_printable_as_block_string(s: &str) -> bool {
-    if s.is_empty() {
+    is_printable_block_bytes(s.as_bytes())
+}
+
+fn is_printable_block_bytes(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
         return true;
     }
 
-    for b in s.bytes() {
-        if b < 0x20 && !matches!(b, b'\t' | b'\n') {
-            return false;
+    let mut has_newline = false;
+    let mut has_non_ws = false;
+    for &b in bytes {
+        if b < 0x20 {
+            if b == b'\n' {
+                has_newline = true;
+            } else if b != b'\t' {
+                return false;
+            }
+        } else if b != b' ' {
+            has_non_ws = true;
         }
     }
 
-    if !s.contains('\n') {
-        return !s.bytes().all(|b| b == b' ' || b == b'\t');
+    if !has_newline {
+        return has_non_ws;
     }
 
-    let mut lines = s.split('\n');
-    let first = lines.next().unwrap_or("");
-    if first.bytes().all(|b| b == b' ' || b == b'\t') {
+    let mut lines = bytes.split(|&b| b == b'\n');
+    let first = lines.next().unwrap_or(b"");
+    if is_all_ws(first) {
         return false;
     }
 
@@ -114,76 +147,226 @@ pub fn is_printable_as_block_string(s: &str) -> bool {
     let mut last = first;
     for line in lines {
         last = line;
-        if !line.bytes().all(|b| b == b' ' || b == b'\t')
-            && !line.starts_with(' ')
-            && !line.starts_with('\t')
-        {
+        if !is_all_ws(line) && !matches!(line.first(), Some(b' ' | b'\t')) {
             has_zero_indent_after_first = true;
         }
     }
 
-    if last.bytes().all(|b| b == b' ' || b == b'\t') {
+    if is_all_ws(last) {
         return false;
     }
 
-    let first_zero_indent = !first.starts_with(' ') && !first.starts_with('\t');
+    let first_zero_indent = !matches!(first.first(), Some(b' ' | b'\t'));
     first_zero_indent || has_zero_indent_after_first
 }
 
-struct Printer<'a, W: fmt::Write> {
-    out: &'a mut W,
-    options: PrintOptions,
+#[inline]
+fn is_all_ws(bytes: &[u8]) -> bool {
+    bytes.iter().all(|&b| b == b' ' || b == b'\t')
+}
+
+#[inline]
+fn contains_triple_quote(bytes: &[u8]) -> bool {
+    if bytes.len() < 3 {
+        return false;
+    }
+    let mut i = 0;
+    let limit = bytes.len() - 2;
+    while i < limit {
+        if bytes[i] == b'"' && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Output sink abstraction allowing `print_document*` to write UTF-8 bytes
+/// directly into a `Vec<u8>` (bypassing per-identifier UTF-8 re-validation on
+/// `CompactStr` and per-char UTF-8 encoding) while `fmt::Display` writes into
+/// any `fmt::Formatter`.
+trait Sink {
+    fn write_str(&mut self, s: &str);
+    fn write_compact(&mut self, s: &CompactStr);
+    fn write_utf8_bytes(&mut self, bytes: &[u8]);
+    fn write_ascii(&mut self, b: u8);
+    fn write_unicode_escape(&mut self, code: u32);
+}
+
+const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+
+impl Sink for Vec<u8> {
+    #[inline]
+    fn write_str(&mut self, s: &str) {
+        self.extend_from_slice(s.as_bytes());
+    }
+
+    #[inline]
+    fn write_compact(&mut self, s: &CompactStr) {
+        self.extend_from_slice(s.as_bytes());
+    }
+
+    #[inline]
+    fn write_utf8_bytes(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
+
+    #[inline]
+    fn write_ascii(&mut self, b: u8) {
+        self.push(b);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_unicode_escape(&mut self, code: u32) {
+        let esc = [
+            b'\\',
+            b'u',
+            HEX_UPPER[((code >> 12) & 0xF) as usize],
+            HEX_UPPER[((code >> 8) & 0xF) as usize],
+            HEX_UPPER[((code >> 4) & 0xF) as usize],
+            HEX_UPPER[(code & 0xF) as usize],
+        ];
+        self.extend_from_slice(&esc);
+    }
+}
+
+impl Sink for fmt::Formatter<'_> {
+    #[inline]
+    fn write_str(&mut self, s: &str) {
+        let _ = fmt::Write::write_str(self, s);
+    }
+
+    #[inline]
+    fn write_compact(&mut self, s: &CompactStr) {
+        let _ = fmt::Write::write_str(self, s.as_str());
+    }
+
+    #[inline]
+    fn write_utf8_bytes(&mut self, bytes: &[u8]) {
+        if let Ok(s) = std::str::from_utf8(bytes) {
+            let _ = fmt::Write::write_str(self, s);
+        }
+    }
+
+    #[inline]
+    fn write_ascii(&mut self, b: u8) {
+        let _ = fmt::Write::write_char(self, char::from(b));
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_unicode_escape(&mut self, code: u32) {
+        let _ = write!(self, "\\u{code:04X}");
+    }
+}
+
+struct Printer<'a, S: Sink, const COMPACT: bool> {
+    out: &'a mut S,
+    indent: &'static str,
+    default_indent: bool,
     indent_level: usize,
 }
 
-impl<'a, W: fmt::Write> Printer<'a, W> {
-    fn new(out: &'a mut W, options: PrintOptions) -> Self {
+impl<'a, S: Sink, const COMPACT: bool> Printer<'a, S, COMPACT> {
+    #[inline]
+    fn new(out: &'a mut S, indent: &'static str) -> Self {
         Self {
             out,
-            options,
+            indent,
+            default_indent: indent == "  ",
             indent_level: 0,
         }
     }
 
     #[inline]
     fn write_str(&mut self, s: &str) {
-        let _ = self.out.write_str(s);
+        self.out.write_str(s);
     }
 
     #[inline]
-    fn write_char(&mut self, c: char) {
-        let _ = self.out.write_char(c);
+    fn write_compact(&mut self, s: &CompactStr) {
+        self.out.write_compact(s);
     }
 
+    #[inline]
+    fn write_ascii(&mut self, b: u8) {
+        self.out.write_ascii(b);
+    }
+
+    #[inline]
     fn write_indent(&mut self) {
-        if !self.options.compact {
-            for _ in 0..self.indent_level {
-                self.write_str(self.options.indent);
+        if !COMPACT {
+            if self.default_indent {
+                match self.indent_level {
+                    0 => {}
+                    1 => self.write_str("  "),
+                    2 => self.write_str("    "),
+                    3 => self.write_str("      "),
+                    4 => self.write_str("        "),
+                    n if n <= MAX_FAST_INDENT => self.write_str(&NEWLINE_SPACES[1..=(n * 2)]),
+                    n => {
+                        for _ in 0..n {
+                            self.write_str("  ");
+                        }
+                    }
+                }
+            } else {
+                for _ in 0..self.indent_level {
+                    self.write_str(self.indent);
+                }
             }
         }
     }
 
-    fn write_newline(&mut self) {
-        if self.options.compact {
-            self.write_char(' ');
+    #[inline]
+    fn write_newline_indent(&mut self) {
+        if COMPACT {
+            self.write_ascii(b' ');
+        } else if self.default_indent && self.indent_level == 1 {
+            self.write_str("\n  ");
+        } else if self.default_indent && self.indent_level == 0 {
+            self.write_ascii(b'\n');
         } else {
-            self.write_char('\n');
+            self.write_newline_indent_slow();
+        }
+    }
+
+    fn write_newline_indent_slow(&mut self) {
+        if self.default_indent {
+            match self.indent_level {
+                2 => self.write_str("\n    "),
+                3 => self.write_str("\n      "),
+                4 => self.write_str("\n        "),
+                n if n <= MAX_FAST_INDENT => self.write_str(&NEWLINE_SPACES[..=(n * 2)]),
+                n => {
+                    self.write_ascii(b'\n');
+                    for _ in 0..n {
+                        self.write_str("  ");
+                    }
+                }
+            }
+        } else {
+            self.write_ascii(b'\n');
+            for _ in 0..self.indent_level {
+                self.write_str(self.indent);
+            }
         }
     }
 
     fn print_document(&mut self, doc: &Document) {
         for (i, def) in doc.definitions.iter().enumerate() {
             if i > 0 {
-                if self.options.compact {
-                    self.write_char(' ');
+                if COMPACT {
+                    self.write_ascii(b' ');
                 } else {
                     self.write_str("\n\n");
                 }
             }
             self.print_definition(def);
         }
-        if !self.options.compact && !doc.definitions.is_empty() {
-            self.write_char('\n');
+        if !COMPACT && !doc.definitions.is_empty() {
+            self.write_ascii(b'\n');
         }
     }
 
@@ -216,12 +399,12 @@ impl<'a, W: fmt::Write> Printer<'a, W> {
             self.print_description(op.description.as_ref());
             self.write_str(op.operation_type.as_str());
             if let Some(name) = &op.name {
-                self.write_char(' ');
-                self.write_str(&name.value);
+                self.write_ascii(b' ');
+                self.write_compact(&name.value);
             }
             self.print_variable_definitions(&op.variable_definitions);
             self.print_directives(&op.directives);
-            self.write_char(' ');
+            self.write_ascii(b' ');
         }
         self.print_selection_set(&op.selection_set);
     }
@@ -230,68 +413,65 @@ impl<'a, W: fmt::Write> Printer<'a, W> {
         if vars.is_empty() {
             return;
         }
-        let multiline = !self.options.compact && vars.iter().any(|v| v.description.is_some());
-        self.write_char('(');
+        let multiline = !COMPACT && vars.iter().any(|v| v.description.is_some());
+        self.write_ascii(b'(');
         if multiline {
             self.indent_level += 1;
             for var in vars {
-                self.write_char('\n');
-                self.write_indent();
+                self.write_newline_indent();
                 self.print_variable_definition(var);
             }
             self.indent_level -= 1;
-            self.write_char('\n');
-            self.write_indent();
+            self.write_newline_indent();
         } else {
             for (i, var) in vars.iter().enumerate() {
                 if i > 0 {
-                    self.write_str(if self.options.compact { "," } else { ", " });
+                    self.write_str(if COMPACT { "," } else { ", " });
                 }
                 self.print_variable_definition(var);
             }
         }
-        self.write_char(')');
+        self.write_ascii(b')');
     }
 
     fn print_variable_definition(&mut self, var: &VariableDefinition) {
         self.print_description(var.description.as_ref());
-        self.write_char('$');
-        self.write_str(&var.variable.value);
-        self.write_str(if self.options.compact { ":" } else { ": " });
+        self.write_ascii(b'$');
+        self.write_compact(&var.variable.value);
+        self.write_str(if COMPACT { ":" } else { ": " });
         self.print_type(&var.ty);
         if let Some(default) = &var.default_value {
-            self.write_str(if self.options.compact { "=" } else { " = " });
+            self.write_str(if COMPACT { "=" } else { " = " });
             self.print_value(default);
         }
         self.print_directives(&var.directives);
     }
 
     fn print_selection_set(&mut self, set: &SelectionSet) {
-        self.write_char('{');
+        self.write_ascii(b'{');
         if set.selections.is_empty() {
-            self.write_char('}');
+            self.write_ascii(b'}');
             return;
         }
         self.indent_level += 1;
         for (i, sel) in set.selections.iter().enumerate() {
-            if self.options.compact {
+            if COMPACT {
                 if i > 0 {
-                    self.write_char(' ');
+                    self.write_ascii(b' ');
                 }
             } else {
-                self.write_char('\n');
-                self.write_indent();
+                self.write_newline_indent();
             }
             self.print_selection(sel);
         }
         self.indent_level -= 1;
-        if !self.options.compact {
-            self.write_char('\n');
-            self.write_indent();
+        if !COMPACT {
+            self.write_newline_indent();
         }
-        self.write_char('}');
+        self.write_ascii(b'}');
     }
 
+    #[inline]
     fn print_selection(&mut self, sel: &Selection) {
         match sel {
             Selection::Field(f) => self.print_field(f),
@@ -302,15 +482,19 @@ impl<'a, W: fmt::Write> Printer<'a, W> {
 
     fn print_field(&mut self, field: &Field) {
         if let Some(alias) = &field.alias {
-            self.write_str(&alias.value);
-            self.write_str(if self.options.compact { ":" } else { ": " });
+            self.write_compact(&alias.value);
+            self.write_str(if COMPACT { ":" } else { ": " });
         }
-        self.write_str(&field.name.value);
-        self.print_arguments(&field.arguments);
-        self.print_directives(&field.directives);
+        self.write_compact(&field.name.value);
+        if !field.arguments.is_empty() {
+            self.print_arguments(&field.arguments);
+        }
+        if !field.directives.is_empty() {
+            self.print_directives(&field.directives);
+        }
         if let Some(ss) = &field.selection_set {
-            if !self.options.compact {
-                self.write_char(' ');
+            if !COMPACT {
+                self.write_ascii(b' ');
             }
             self.print_selection_set(ss);
         }
@@ -320,33 +504,37 @@ impl<'a, W: fmt::Write> Printer<'a, W> {
         if args.is_empty() {
             return;
         }
-        self.write_char('(');
+        self.write_ascii(b'(');
         for (i, arg) in args.iter().enumerate() {
             if i > 0 {
-                self.write_str(if self.options.compact { "," } else { ", " });
+                self.write_str(if COMPACT { "," } else { ", " });
             }
-            self.write_str(&arg.name.value);
-            self.write_str(if self.options.compact { ":" } else { ": " });
+            self.write_compact(&arg.name.value);
+            self.write_str(if COMPACT { ":" } else { ": " });
             self.print_value(&arg.value);
         }
-        self.write_char(')');
+        self.write_ascii(b')');
     }
 
     fn print_fragment_spread(&mut self, spread: &FragmentSpread) {
         self.write_str("...");
-        self.write_str(&spread.fragment_name.value);
-        self.print_directives(&spread.directives);
+        self.write_compact(&spread.fragment_name.value);
+        if !spread.directives.is_empty() {
+            self.print_directives(&spread.directives);
+        }
     }
 
     fn print_inline_fragment(&mut self, frag: &InlineFragment) {
         self.write_str("...");
         if let Some(tc) = &frag.type_condition {
             self.write_str(" on ");
-            self.write_str(&tc.value);
+            self.write_compact(&tc.value);
         }
-        self.print_directives(&frag.directives);
-        if !self.options.compact || frag.type_condition.is_some() || !frag.directives.is_empty() {
-            self.write_char(' ');
+        if !frag.directives.is_empty() {
+            self.print_directives(&frag.directives);
+        }
+        if !COMPACT || frag.type_condition.is_some() || !frag.directives.is_empty() {
+            self.write_ascii(b' ');
         }
         self.print_selection_set(&frag.selection_set);
     }
@@ -354,11 +542,11 @@ impl<'a, W: fmt::Write> Printer<'a, W> {
     fn print_fragment_definition(&mut self, frag: &FragmentDefinition) {
         self.print_description(frag.description.as_ref());
         self.write_str("fragment ");
-        self.write_str(&frag.name.value);
+        self.write_compact(&frag.name.value);
         self.write_str(" on ");
-        self.write_str(&frag.type_condition.value);
+        self.write_compact(&frag.type_condition.value);
         self.print_directives(&frag.directives);
-        self.write_char(' ');
+        self.write_ascii(b' ');
         self.print_selection_set(&frag.selection_set);
     }
 
@@ -369,104 +557,216 @@ impl<'a, W: fmt::Write> Printer<'a, W> {
     fn print_value(&mut self, value: &Value) {
         match &value.kind {
             ValueKind::Variable(name) => {
-                self.write_char('$');
-                self.write_str(&name.value);
+                self.write_ascii(b'$');
+                self.write_compact(&name.value);
             }
-            ValueKind::Int(raw) | ValueKind::Float(raw) => self.write_str(raw),
+            ValueKind::Int(raw) | ValueKind::Float(raw) => self.write_compact(raw),
             ValueKind::String(sv) => self.print_string_value(sv),
             ValueKind::Boolean(b) => self.write_str(if *b { "true" } else { "false" }),
             ValueKind::Null => self.write_str("null"),
-            ValueKind::Enum(name) => self.write_str(&name.value),
+            ValueKind::Enum(name) => self.write_compact(&name.value),
             ValueKind::List(items) => {
-                self.write_char('[');
+                self.write_ascii(b'[');
                 for (i, item) in items.iter().enumerate() {
                     if i > 0 {
-                        self.write_str(if self.options.compact { "," } else { ", " });
+                        self.write_str(if COMPACT { "," } else { ", " });
                     }
                     self.print_value(item);
                 }
-                self.write_char(']');
+                self.write_ascii(b']');
             }
             ValueKind::Object(fields) => {
-                self.write_char('{');
+                self.write_ascii(b'{');
                 for (i, field) in fields.iter().enumerate() {
                     if i > 0 {
-                        self.write_str(if self.options.compact { "," } else { ", " });
-                    } else if !self.options.compact {
-                        self.write_char(' ');
+                        self.write_str(if COMPACT { "," } else { ", " });
+                    } else if !COMPACT {
+                        self.write_ascii(b' ');
                     }
-                    self.write_str(&field.name.value);
-                    self.write_str(if self.options.compact { ":" } else { ": " });
+                    self.write_compact(&field.name.value);
+                    self.write_str(if COMPACT { ":" } else { ": " });
                     self.print_value(&field.value);
                 }
-                if !fields.is_empty() && !self.options.compact {
-                    self.write_char(' ');
+                if !fields.is_empty() && !COMPACT {
+                    self.write_ascii(b' ');
                 }
-                self.write_char('}');
+                self.write_ascii(b'}');
             }
         }
     }
 
+    #[inline]
     fn print_type(&mut self, ty: &Type) {
         match ty {
-            Type::Named(name) => self.write_str(&name.value),
+            Type::Named(name) => self.write_compact(&name.value),
+            Type::NonNull { inner, .. } => match inner.as_ref() {
+                Type::Named(name) => {
+                    self.write_compact(&name.value);
+                    self.write_ascii(b'!');
+                }
+                other => {
+                    self.print_type_recursive(other);
+                    self.write_ascii(b'!');
+                }
+            },
             Type::List { inner, .. } => {
-                self.write_char('[');
-                self.print_type(inner);
-                self.write_char(']');
-            }
-            Type::NonNull { inner, .. } => {
-                self.print_type(inner);
-                self.write_char('!');
+                self.write_ascii(b'[');
+                self.print_type_recursive(inner);
+                self.write_ascii(b']');
             }
         }
     }
 
+    fn print_type_recursive(&mut self, ty: &Type) {
+        match ty {
+            Type::Named(name) => self.write_compact(&name.value),
+            Type::List { inner, .. } => {
+                self.write_ascii(b'[');
+                self.print_type_recursive(inner);
+                self.write_ascii(b']');
+            }
+            Type::NonNull { inner, .. } => {
+                self.print_type_recursive(inner);
+                self.write_ascii(b'!');
+            }
+        }
+    }
+
+    #[inline]
     fn print_directives(&mut self, directives: &[Directive]) {
         for dir in directives {
             self.write_str(" @");
-            self.write_str(&dir.name.value);
-            self.print_arguments(&dir.arguments);
+            self.write_compact(&dir.name.value);
+            if !dir.arguments.is_empty() {
+                self.print_arguments(&dir.arguments);
+            }
         }
     }
 
+    #[inline]
     fn print_description(&mut self, desc: Option<&StringValue>) {
         let Some(sv) = desc else {
             return;
         };
         self.print_string_value(sv);
-        self.write_newline();
-        if !self.options.compact {
-            self.write_indent();
-        }
+        self.write_newline_indent();
     }
 
     fn print_string_value(&mut self, sv: &StringValue) {
-        if sv.block && !self.options.compact && is_printable_as_block_string(&sv.value) {
-            self.write_block_string(&sv.value);
+        let bytes = sv.value.as_bytes();
+        if sv.block && !COMPACT {
+            if bytes.is_empty() {
+                self.write_str("\"\"\"\"\"\"");
+                return;
+            }
+            // Fast single-pass check for common single-line block strings.
+            let mut has_newline = false;
+            let mut has_quote = false;
+            let mut has_non_ws = false;
+            let mut has_invalid_ctrl = false;
+            for &b in bytes {
+                if b < 0x20 {
+                    if b == b'\n' {
+                        has_newline = true;
+                        break;
+                    } else if b != b'\t' {
+                        has_invalid_ctrl = true;
+                        break;
+                    }
+                } else {
+                    if b == b'"' {
+                        has_quote = true;
+                    }
+                    if b != b' ' {
+                        has_non_ws = true;
+                    }
+                }
+            }
+
+            if !has_invalid_ctrl && !has_newline {
+                if !has_non_ws {
+                    self.write_quoted_bytes(bytes);
+                    return;
+                }
+                if !has_quote || !contains_triple_quote(bytes) {
+                    let has_leading_space = matches!(bytes[0], b' ' | b'\t');
+                    if has_leading_space {
+                        let has_trailing = matches!(bytes[bytes.len() - 1], b'"' | b'\\');
+                        self.write_str("\"\"\"");
+                        self.out.write_utf8_bytes(bytes);
+                        if has_trailing {
+                            self.write_newline_indent();
+                        }
+                        self.write_str("\"\"\"");
+                    } else {
+                        self.write_str("\"\"\"");
+                        self.write_newline_indent();
+                        self.out.write_utf8_bytes(bytes);
+                        self.write_newline_indent();
+                        self.write_str("\"\"\"");
+                    }
+                    return;
+                }
+            }
+
+            if !has_invalid_ctrl && is_printable_block_bytes(bytes) {
+                self.write_block_string(sv.value.as_str());
+            } else {
+                self.write_quoted_bytes(bytes);
+            }
         } else {
-            self.write_quoted_string(&sv.value);
+            self.write_quoted_bytes(bytes);
         }
     }
 
-    fn write_quoted_string(&mut self, s: &str) {
-        self.write_char('"');
-        for ch in s.chars() {
-            match ch {
-                '"' => self.write_str("\\\""),
-                '\\' => self.write_str("\\\\"),
-                '\u{0008}' => self.write_str("\\b"),
-                '\u{000C}' => self.write_str("\\f"),
-                '\n' => self.write_str("\\n"),
-                '\r' => self.write_str("\\r"),
-                '\t' => self.write_str("\\t"),
-                c if (c as u32) < 0x20 || (0x7F..=0x9F).contains(&(c as u32)) => {
-                    let _ = write!(self.out, "\\u{:04X}", c as u32);
-                }
-                c => self.write_char(c),
+    fn write_quoted_bytes(&mut self, bytes: &[u8]) {
+        self.write_ascii(b'"');
+        let len = bytes.len();
+        let mut i = 0usize;
+        let mut chunk_start = 0usize;
+
+        while i < len {
+            let b = bytes[i];
+            if (0x20..0x7F).contains(&b) && b != b'"' && b != b'\\' {
+                i += 1;
+                continue;
             }
+            if b >= 0x80 {
+                // Only C1 control characters U+0080..=U+009F (UTF-8: 0xC2 0x80..=0x9F) need escaping.
+                if b != 0xC2 || i + 1 >= len || !(0x80..=0x9F).contains(&bytes[i + 1]) {
+                    i += 1;
+                    continue;
+                }
+                if i > chunk_start {
+                    self.out.write_utf8_bytes(&bytes[chunk_start..i]);
+                }
+                self.out.write_unicode_escape(u32::from(bytes[i + 1]));
+                i += 2;
+                chunk_start = i;
+                continue;
+            }
+
+            if i > chunk_start {
+                self.out.write_utf8_bytes(&bytes[chunk_start..i]);
+            }
+            match b {
+                b'"' => self.write_str("\\\""),
+                b'\\' => self.write_str("\\\\"),
+                0x08 => self.write_str("\\b"),
+                0x0C => self.write_str("\\f"),
+                b'\n' => self.write_str("\\n"),
+                b'\r' => self.write_str("\\r"),
+                b'\t' => self.write_str("\\t"),
+                _ => self.out.write_unicode_escape(u32::from(b)),
+            }
+            i += 1;
+            chunk_start = i;
         }
-        self.write_char('"');
+
+        if chunk_start < len {
+            self.out.write_utf8_bytes(&bytes[chunk_start..]);
+        }
+        self.write_ascii(b'"');
     }
 
     fn write_block_string(&mut self, s: &str) {
@@ -475,13 +775,13 @@ impl<'a, W: fmt::Write> Printer<'a, W> {
             return;
         }
 
-        let escaped = if s.contains("\"\"\"") {
+        let escaped = if contains_triple_quote(s.as_bytes()) {
             std::borrow::Cow::Owned(s.replace("\"\"\"", "\\\"\"\""))
         } else {
             std::borrow::Cow::Borrowed(s)
         };
 
-        let is_single_line = !escaped.contains('\n');
+        let is_single_line = !escaped.as_bytes().contains(&b'\n');
         let has_leading_space = escaped.starts_with(' ') || escaped.starts_with('\t');
         let has_trailing_quote_or_slash = escaped.ends_with('"') || escaped.ends_with('\\');
 
@@ -490,8 +790,7 @@ impl<'a, W: fmt::Write> Printer<'a, W> {
             self.write_str("\"\"\"");
             self.write_str(&escaped);
             if has_trailing_quote_or_slash {
-                self.write_char('\n');
-                self.write_indent();
+                self.write_newline_indent();
             }
             self.write_str("\"\"\"");
             return;
@@ -503,7 +802,7 @@ impl<'a, W: fmt::Write> Printer<'a, W> {
                 self.write_indent();
                 self.write_str(line);
             }
-            self.write_char('\n');
+            self.write_ascii(b'\n');
         }
         self.write_indent();
         self.write_str("\"\"\"");
@@ -517,36 +816,34 @@ impl<'a, W: fmt::Write> Printer<'a, W> {
         self.print_description(schema.description.as_ref());
         self.write_str("schema");
         self.print_directives(&schema.directives);
-        self.write_char(' ');
+        self.write_ascii(b' ');
         self.print_root_operation_types(&schema.root_operation_types);
     }
 
     fn print_root_operation_types(&mut self, ops: &[RootOperationTypeDefinition]) {
-        self.write_char('{');
+        self.write_ascii(b'{');
         if ops.is_empty() {
-            self.write_char('}');
+            self.write_ascii(b'}');
             return;
         }
         self.indent_level += 1;
         for (i, op) in ops.iter().enumerate() {
-            if self.options.compact {
+            if COMPACT {
                 if i > 0 {
-                    self.write_char(' ');
+                    self.write_ascii(b' ');
                 }
             } else {
-                self.write_char('\n');
-                self.write_indent();
+                self.write_newline_indent();
             }
             self.write_str(op.operation_type.as_str());
-            self.write_str(if self.options.compact { ":" } else { ": " });
-            self.write_str(&op.named_type.value);
+            self.write_str(if COMPACT { ":" } else { ": " });
+            self.write_compact(&op.named_type.value);
         }
         self.indent_level -= 1;
-        if !self.options.compact {
-            self.write_char('\n');
-            self.write_indent();
+        if !COMPACT {
+            self.write_newline_indent();
         }
-        self.write_char('}');
+        self.write_ascii(b'}');
     }
 
     fn print_type_definition(&mut self, def: &TypeDefinition) {
@@ -563,26 +860,38 @@ impl<'a, W: fmt::Write> Printer<'a, W> {
     fn print_scalar_definition(&mut self, scalar: &ScalarTypeDefinition) {
         self.print_description(scalar.description.as_ref());
         self.write_str("scalar ");
-        self.write_str(&scalar.name.value);
+        self.write_compact(&scalar.name.value);
         self.print_directives(&scalar.directives);
     }
 
     fn print_object_definition(&mut self, obj: &ObjectTypeDefinition) {
         self.print_description(obj.description.as_ref());
         self.write_str("type ");
-        self.write_str(&obj.name.value);
-        self.print_implements(&obj.implements);
-        self.print_directives(&obj.directives);
-        self.print_fields_definition(&obj.fields);
+        self.write_compact(&obj.name.value);
+        if !obj.implements.is_empty() {
+            self.print_implements(&obj.implements);
+        }
+        if !obj.directives.is_empty() {
+            self.print_directives(&obj.directives);
+        }
+        if !obj.fields.is_empty() {
+            self.print_fields_definition(&obj.fields);
+        }
     }
 
     fn print_interface_definition(&mut self, iface: &InterfaceTypeDefinition) {
         self.print_description(iface.description.as_ref());
         self.write_str("interface ");
-        self.write_str(&iface.name.value);
-        self.print_implements(&iface.implements);
-        self.print_directives(&iface.directives);
-        self.print_fields_definition(&iface.fields);
+        self.write_compact(&iface.name.value);
+        if !iface.implements.is_empty() {
+            self.print_implements(&iface.implements);
+        }
+        if !iface.directives.is_empty() {
+            self.print_directives(&iface.directives);
+        }
+        if !iface.fields.is_empty() {
+            self.print_fields_definition(&iface.fields);
+        }
     }
 
     fn print_implements(&mut self, implements: &[Name]) {
@@ -594,7 +903,7 @@ impl<'a, W: fmt::Write> Printer<'a, W> {
             if i > 0 {
                 self.write_str(" & ");
             }
-            self.write_str(&name.value);
+            self.write_compact(&name.value);
         }
     }
 
@@ -605,31 +914,33 @@ impl<'a, W: fmt::Write> Printer<'a, W> {
         self.write_str(" {");
         self.indent_level += 1;
         for (i, field) in fields.iter().enumerate() {
-            if self.options.compact {
+            if COMPACT {
                 if i > 0 {
-                    self.write_char(' ');
+                    self.write_ascii(b' ');
                 }
             } else {
-                self.write_char('\n');
-                self.write_indent();
+                self.write_newline_indent();
             }
             self.print_field_definition(field);
         }
         self.indent_level -= 1;
-        if !self.options.compact {
-            self.write_char('\n');
-            self.write_indent();
+        if !COMPACT {
+            self.write_newline_indent();
         }
-        self.write_char('}');
+        self.write_ascii(b'}');
     }
 
     fn print_field_definition(&mut self, field: &FieldDefinition) {
         self.print_description(field.description.as_ref());
-        self.write_str(&field.name.value);
-        self.print_arguments_definition(&field.arguments);
-        self.write_str(if self.options.compact { ":" } else { ": " });
+        self.write_compact(&field.name.value);
+        if !field.arguments.is_empty() {
+            self.print_arguments_definition(&field.arguments);
+        }
+        self.write_str(if COMPACT { ":" } else { ": " });
         self.print_type(&field.ty);
-        self.print_directives(&field.directives);
+        if !field.directives.is_empty() {
+            self.print_directives(&field.directives);
+        }
     }
 
     fn print_arguments_definition(&mut self, args: &[InputValueDefinition]) {
@@ -637,46 +948,46 @@ impl<'a, W: fmt::Write> Printer<'a, W> {
             return;
         }
 
-        let multiline = !self.options.compact && args.iter().any(|a| a.description.is_some());
+        let multiline = !COMPACT && args.iter().any(|a| a.description.is_some());
 
-        self.write_char('(');
+        self.write_ascii(b'(');
         if multiline {
             self.indent_level += 1;
             for arg in args {
-                self.write_char('\n');
-                self.write_indent();
+                self.write_newline_indent();
                 self.print_input_value_definition(arg);
             }
             self.indent_level -= 1;
-            self.write_char('\n');
-            self.write_indent();
+            self.write_newline_indent();
         } else {
             for (i, arg) in args.iter().enumerate() {
                 if i > 0 {
-                    self.write_str(if self.options.compact { "," } else { ", " });
+                    self.write_str(if COMPACT { "," } else { ", " });
                 }
                 self.print_input_value_definition(arg);
             }
         }
-        self.write_char(')');
+        self.write_ascii(b')');
     }
 
     fn print_input_value_definition(&mut self, arg: &InputValueDefinition) {
         self.print_description(arg.description.as_ref());
-        self.write_str(&arg.name.value);
-        self.write_str(if self.options.compact { ":" } else { ": " });
+        self.write_compact(&arg.name.value);
+        self.write_str(if COMPACT { ":" } else { ": " });
         self.print_type(&arg.ty);
         if let Some(default) = &arg.default_value {
-            self.write_str(if self.options.compact { "=" } else { " = " });
+            self.write_str(if COMPACT { "=" } else { " = " });
             self.print_value(default);
         }
-        self.print_directives(&arg.directives);
+        if !arg.directives.is_empty() {
+            self.print_directives(&arg.directives);
+        }
     }
 
     fn print_union_definition(&mut self, union_def: &UnionTypeDefinition) {
         self.print_description(union_def.description.as_ref());
         self.write_str("union ");
-        self.write_str(&union_def.name.value);
+        self.write_compact(&union_def.name.value);
         self.print_directives(&union_def.directives);
         self.print_union_members(&union_def.member_types);
     }
@@ -690,14 +1001,14 @@ impl<'a, W: fmt::Write> Printer<'a, W> {
             if i > 0 {
                 self.write_str(" | ");
             }
-            self.write_str(&member.value);
+            self.write_compact(&member.value);
         }
     }
 
     fn print_enum_definition(&mut self, enum_def: &EnumTypeDefinition) {
         self.print_description(enum_def.description.as_ref());
         self.write_str("enum ");
-        self.write_str(&enum_def.name.value);
+        self.write_compact(&enum_def.name.value);
         self.print_directives(&enum_def.directives);
         self.print_enum_values(&enum_def.values);
     }
@@ -709,32 +1020,36 @@ impl<'a, W: fmt::Write> Printer<'a, W> {
         self.write_str(" {");
         self.indent_level += 1;
         for (i, val) in values.iter().enumerate() {
-            if self.options.compact {
+            if COMPACT {
                 if i > 0 {
-                    self.write_char(' ');
+                    self.write_ascii(b' ');
                 }
             } else {
-                self.write_char('\n');
-                self.write_indent();
+                self.write_newline_indent();
             }
             self.print_description(val.description.as_ref());
-            self.write_str(&val.name.value);
-            self.print_directives(&val.directives);
+            self.write_compact(&val.name.value);
+            if !val.directives.is_empty() {
+                self.print_directives(&val.directives);
+            }
         }
         self.indent_level -= 1;
-        if !self.options.compact {
-            self.write_char('\n');
-            self.write_indent();
+        if !COMPACT {
+            self.write_newline_indent();
         }
-        self.write_char('}');
+        self.write_ascii(b'}');
     }
 
     fn print_input_object_definition(&mut self, input: &InputObjectTypeDefinition) {
         self.print_description(input.description.as_ref());
         self.write_str("input ");
-        self.write_str(&input.name.value);
-        self.print_directives(&input.directives);
-        self.print_input_fields(&input.fields);
+        self.write_compact(&input.name.value);
+        if !input.directives.is_empty() {
+            self.print_directives(&input.directives);
+        }
+        if !input.fields.is_empty() {
+            self.print_input_fields(&input.fields);
+        }
     }
 
     fn print_input_fields(&mut self, fields: &[InputValueDefinition]) {
@@ -744,28 +1059,26 @@ impl<'a, W: fmt::Write> Printer<'a, W> {
         self.write_str(" {");
         self.indent_level += 1;
         for (i, field) in fields.iter().enumerate() {
-            if self.options.compact {
+            if COMPACT {
                 if i > 0 {
-                    self.write_char(' ');
+                    self.write_ascii(b' ');
                 }
             } else {
-                self.write_char('\n');
-                self.write_indent();
+                self.write_newline_indent();
             }
             self.print_input_value_definition(field);
         }
         self.indent_level -= 1;
-        if !self.options.compact {
-            self.write_char('\n');
-            self.write_indent();
+        if !COMPACT {
+            self.write_newline_indent();
         }
-        self.write_char('}');
+        self.write_ascii(b'}');
     }
 
     fn print_directive_definition(&mut self, dir: &DirectiveDefinition) {
         self.print_description(dir.description.as_ref());
         self.write_str("directive @");
-        self.write_str(&dir.name.value);
+        self.write_compact(&dir.name.value);
         self.print_arguments_definition(&dir.arguments);
         self.print_directives(&dir.directives);
         if dir.repeatable {
@@ -782,7 +1095,7 @@ impl<'a, W: fmt::Write> Printer<'a, W> {
 
     fn print_directive_extension(&mut self, ext: &DirectiveExtension) {
         self.write_str("extend directive @");
-        self.write_str(&ext.name.value);
+        self.write_compact(&ext.name.value);
         self.print_directives(&ext.directives);
     }
 
@@ -794,7 +1107,7 @@ impl<'a, W: fmt::Write> Printer<'a, W> {
         self.write_str("extend schema");
         self.print_directives(&ext.directives);
         if !ext.root_operation_types.is_empty() {
-            self.write_char(' ');
+            self.write_ascii(b' ');
             self.print_root_operation_types(&ext.root_operation_types);
         }
     }
@@ -812,43 +1125,55 @@ impl<'a, W: fmt::Write> Printer<'a, W> {
 
     fn print_scalar_extension(&mut self, ext: &ScalarTypeExtension) {
         self.write_str("extend scalar ");
-        self.write_str(&ext.name.value);
+        self.write_compact(&ext.name.value);
         self.print_directives(&ext.directives);
     }
 
     fn print_object_extension(&mut self, ext: &ObjectTypeExtension) {
         self.write_str("extend type ");
-        self.write_str(&ext.name.value);
-        self.print_implements(&ext.implements);
-        self.print_directives(&ext.directives);
-        self.print_fields_definition(&ext.fields);
+        self.write_compact(&ext.name.value);
+        if !ext.implements.is_empty() {
+            self.print_implements(&ext.implements);
+        }
+        if !ext.directives.is_empty() {
+            self.print_directives(&ext.directives);
+        }
+        if !ext.fields.is_empty() {
+            self.print_fields_definition(&ext.fields);
+        }
     }
 
     fn print_interface_extension(&mut self, ext: &InterfaceTypeExtension) {
         self.write_str("extend interface ");
-        self.write_str(&ext.name.value);
-        self.print_implements(&ext.implements);
-        self.print_directives(&ext.directives);
-        self.print_fields_definition(&ext.fields);
+        self.write_compact(&ext.name.value);
+        if !ext.implements.is_empty() {
+            self.print_implements(&ext.implements);
+        }
+        if !ext.directives.is_empty() {
+            self.print_directives(&ext.directives);
+        }
+        if !ext.fields.is_empty() {
+            self.print_fields_definition(&ext.fields);
+        }
     }
 
     fn print_union_extension(&mut self, ext: &UnionTypeExtension) {
         self.write_str("extend union ");
-        self.write_str(&ext.name.value);
+        self.write_compact(&ext.name.value);
         self.print_directives(&ext.directives);
         self.print_union_members(&ext.member_types);
     }
 
     fn print_enum_extension(&mut self, ext: &EnumTypeExtension) {
         self.write_str("extend enum ");
-        self.write_str(&ext.name.value);
+        self.write_compact(&ext.name.value);
         self.print_directives(&ext.directives);
         self.print_enum_values(&ext.values);
     }
 
     fn print_input_object_extension(&mut self, ext: &InputObjectTypeExtension) {
         self.write_str("extend input ");
-        self.write_str(&ext.name.value);
+        self.write_compact(&ext.name.value);
         self.print_directives(&ext.directives);
         self.print_input_fields(&ext.fields);
     }
@@ -883,7 +1208,7 @@ impl fmt::Display for SchemaCoordinate {
 
 impl fmt::Display for Document {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut printer = Printer::new(f, PrintOptions::default());
+        let mut printer = Printer::<_, false>::new(f, "  ");
         printer.print_document(self);
         Ok(())
     }
@@ -891,7 +1216,7 @@ impl fmt::Display for Document {
 
 impl fmt::Display for Definition {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut printer = Printer::new(f, PrintOptions::default());
+        let mut printer = Printer::<_, false>::new(f, "  ");
         printer.print_definition(self);
         Ok(())
     }
@@ -899,7 +1224,7 @@ impl fmt::Display for Definition {
 
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut printer = Printer::new(f, PrintOptions::default());
+        let mut printer = Printer::<_, false>::new(f, "  ");
         printer.print_type(self);
         Ok(())
     }
@@ -907,7 +1232,7 @@ impl fmt::Display for Type {
 
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut printer = Printer::new(f, PrintOptions::default());
+        let mut printer = Printer::<_, false>::new(f, "  ");
         printer.print_value(self);
         Ok(())
     }
@@ -915,9 +1240,9 @@ impl fmt::Display for Value {
 
 impl fmt::Display for Directive {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut printer = Printer::new(f, PrintOptions::default());
-        printer.write_char('@');
-        printer.write_str(&self.name.value);
+        let mut printer = Printer::<_, false>::new(f, "  ");
+        printer.write_ascii(b'@');
+        printer.write_compact(&self.name.value);
         printer.print_arguments(&self.arguments);
         Ok(())
     }

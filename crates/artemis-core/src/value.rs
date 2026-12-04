@@ -141,8 +141,8 @@ impl Value {
                 .ok()
                 .filter(|f| f.is_finite())
                 .map(Self::Float),
-            ast::ValueKind::String(s) => Some(Self::String(s.value.clone())),
-            ast::ValueKind::Enum(name) => Some(Self::Enum(name.value.clone())),
+            ast::ValueKind::String(s) => Some(Self::String(s.value.as_str().to_owned())),
+            ast::ValueKind::Enum(name) => Some(Self::Enum(name.as_str().to_owned())),
             ast::ValueKind::List(items) => {
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
@@ -154,7 +154,7 @@ impl Value {
                 let mut map = OrderedMap::with_capacity(fields.len());
                 for field in fields {
                     map.insert(
-                        field.name.value.clone(),
+                        field.name.as_str().to_owned(),
                         Self::from_const_ast(&field.value)?,
                     );
                 }
