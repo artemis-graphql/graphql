@@ -1,12 +1,12 @@
 //! Request-scoped [`LoaderRegistry`] for managing heterogeneous [`DataLoader`]s.
 
 use std::any::{Any, TypeId};
-use std::collections::HashMap;
 use std::future::Future;
 use std::hash::Hash;
 use std::pin::Pin;
 
-use crate::join::JoinAll;
+use crate::hash::FastHashMap;
+use crate::join::JoinAllSum;
 use crate::loader::{BatchLoader, DataLoader, Dispatchable};
 
 trait RegisteredLoader: Dispatchable + Any + Send + Sync {
@@ -31,8 +31,8 @@ where
 /// every loader with pending keys concurrently.
 #[derive(Default)]
 pub struct LoaderRegistry {
-    by_type: HashMap<TypeId, usize>,
-    by_name: HashMap<String, usize>,
+    by_type: FastHashMap<TypeId, usize>,
+    by_name: FastHashMap<String, usize>,
     loaders: Vec<Box<dyn RegisteredLoader>>,
 }
 
@@ -176,23 +176,30 @@ impl LoaderRegistry {
     /// Pending loaders are dispatched concurrently. Returns the total number of queued keys
     /// dispatched across all loaders in this wave (`0` if nothing was pending).
     pub async fn dispatch_all(&self) -> usize {
-        let mut pending: Vec<&dyn RegisteredLoader> = Vec::new();
+        let mut first: Option<&dyn RegisteredLoader> = None;
+        let mut futs: Option<Vec<Pin<Box<dyn Future<Output = usize> + Send + '_>>>> = None;
+
         for loader in &self.loaders {
             if loader.has_pending() {
-                pending.push(loader.as_ref());
+                if let Some(vec) = &mut futs {
+                    vec.push(loader.dispatch_boxed());
+                } else if let Some(prev) = first.take() {
+                    let mut vec = Vec::with_capacity(self.loaders.len());
+                    vec.push(prev.dispatch_boxed());
+                    vec.push(loader.dispatch_boxed());
+                    futs = Some(vec);
+                } else {
+                    first = Some(loader.as_ref());
+                }
             }
         }
 
-        match pending.len() {
-            0 => 0,
-            1 => pending[0].dispatch_boxed().await,
-            _ => {
-                let futs: Vec<Pin<Box<dyn Future<Output = usize> + Send + '_>>> = pending
-                    .into_iter()
-                    .map(Dispatchable::dispatch_boxed)
-                    .collect();
-                JoinAll::new(futs).await.into_iter().sum()
-            }
+        if let Some(futs) = futs {
+            JoinAllSum::new(futs).await
+        } else if let Some(loader) = first {
+            loader.dispatch_boxed().await
+        } else {
+            0
         }
     }
 

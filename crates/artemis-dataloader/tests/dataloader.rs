@@ -692,3 +692,166 @@ async fn multi_level_executor_driven_dispatch_simulation() {
     assert_eq!(author_calls.load(Ordering::SeqCst), 1);
     assert_eq!(org_calls.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn load_many_and_ordered_with_max_batch_size_and_pending_waiters() {
+    let backend = RecordingLoader {
+        skip_odd: true,
+        ..Default::default()
+    };
+    let loader =
+        DataLoader::with_config(backend.clone(), LoaderConfig::new().with_max_batch_size(3));
+
+    // Enqueue single-batch contiguous load_many and mixed ordered load_many while awaiting
+    // concurrently before dispatch fires.
+    let many_fut = loader.load_many([0, 1, 2, 3, 4, 5, 2, 4]);
+    let ordered_fut = loader.load_many_ordered([4, 6, 7, 0, 8, 6]);
+
+    let t_many = tokio::spawn(many_fut);
+    let t_ordered = tokio::spawn(ordered_fut);
+
+    // Let both tasks register their waiters before dispatch.
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+
+    assert_eq!(loader.dispatch().await, 9);
+
+    let map = t_many.await.unwrap().unwrap();
+    assert_eq!(map.len(), 3);
+    assert_eq!(map.get(&0).map(String::as_str), Some("val-0"));
+    assert_eq!(map.get(&2).map(String::as_str), Some("val-2"));
+    assert_eq!(map.get(&4).map(String::as_str), Some("val-4"));
+    assert!(!map.contains_key(&1));
+
+    let ordered = t_ordered.await.unwrap().unwrap();
+    assert_eq!(
+        ordered,
+        vec![
+            Some("val-4".to_string()),
+            Some("val-6".to_string()),
+            None,
+            Some("val-0".to_string()),
+            Some("val-8".to_string()),
+            Some("val-6".to_string()),
+        ]
+    );
+
+    // Subsequent loads hit the resolved lock-free chunk cache without new batches.
+    let before = backend.batches().len();
+    let warm_map = loader.load_many([0, 1, 6, 8]).await.unwrap();
+    assert_eq!(warm_map.len(), 3);
+    assert_eq!(warm_map.get(&6).map(String::as_str), Some("val-6"));
+    let warm_ord = loader.load_many_ordered([7, 8]).await.unwrap();
+    assert_eq!(warm_ord, vec![None, Some("val-8".to_string())]);
+    assert_eq!(backend.batches().len(), before);
+}
+
+#[tokio::test]
+async fn load_many_spanning_multiple_in_flight_batches() {
+    struct GatedLoader {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    impl BatchLoader<u64> for GatedLoader {
+        type Value = u64;
+        type Error = ();
+
+        async fn load(&self, keys: &[u64]) -> Result<HashMap<u64, u64>, ()> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(keys.iter().map(|&k| (k, k * 10)).collect())
+        }
+    }
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let loader = DataLoader::new(GatedLoader {
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    });
+
+    // Wave 1 in flight for key 1.
+    let f1 = loader.load(1);
+    let wave1 = {
+        let loader = loader.clone();
+        tokio::spawn(async move { loader.dispatch().await })
+    };
+    entered.notified().await;
+
+    // While wave 1 is in flight, load_many and load_many_ordered reference key 1 (wave 1)
+    // AND key 2 (new wave 2) -> exercises the Multi fallback path.
+    let many = loader.load_many([1, 2]);
+    let ordered = loader.load_many_ordered([2, 1, 2]);
+
+    let wave2 = {
+        let loader = loader.clone();
+        tokio::spawn(async move { loader.dispatch().await })
+    };
+    entered.notified().await;
+
+    release.notify_waiters();
+    assert_eq!(wave1.await.unwrap(), 1);
+    assert_eq!(wave2.await.unwrap(), 1);
+
+    assert_eq!(f1.await.unwrap(), Some(10));
+    let map = many.await.unwrap();
+    assert_eq!(map.get(&1), Some(&10));
+    assert_eq!(map.get(&2), Some(&20));
+    assert_eq!(ordered.await.unwrap(), vec![Some(20), Some(10), Some(20)]);
+}
+
+#[tokio::test]
+async fn clear_all_while_batch_in_flight_does_not_collide_batch_ids() {
+    struct FailFirstLoader {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl BatchLoader<u64> for FailFirstLoader {
+        type Value = u64;
+        type Error = &'static str;
+
+        async fn load(&self, keys: &[u64]) -> Result<HashMap<u64, u64>, &'static str> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                self.entered.notify_one();
+                self.release.notified().await;
+                return Err("wave1 failed");
+            }
+            Ok(keys.iter().map(|&k| (k, k + 100)).collect())
+        }
+    }
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let loader = DataLoader::new(FailFirstLoader {
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+        calls: Arc::new(AtomicUsize::new(0)),
+    });
+
+    let f_old = loader.load(1);
+    let wave1 = {
+        let loader = loader.clone();
+        tokio::spawn(async move { loader.dispatch().await })
+    };
+    entered.notified().await;
+
+    // Clear all while wave 1 is in flight, then enqueue key 1 again in wave 2.
+    loader.clear_all();
+    let f_new = loader.load(1);
+
+    // Let wave 1 fail: its error cleanup must NOT remove wave 2's cache entry!
+    release.notify_one();
+    assert_eq!(wave1.await.unwrap(), 1);
+    assert!(f_old.await.is_err());
+
+    // Wave 2 resolves cleanly and populates the cache.
+    assert_eq!(loader.dispatch().await, 1);
+    assert_eq!(f_new.await.unwrap(), Some(101));
+    assert_eq!(loader.load(1).await.unwrap(), Some(101));
+    assert!(!loader.has_pending());
+}

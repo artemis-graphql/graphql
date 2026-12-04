@@ -1,55 +1,75 @@
-//! Minimal `std`-only concurrent `join_all` for pinned boxed futures.
+//! Minimal `std`-only concurrent join combinators for pinned boxed futures.
 
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-/// Polls a collection of `Send` futures concurrently to completion and returns
-/// their outputs in input order.
-pub(crate) struct JoinAll<'a, T> {
-    futures: Vec<Option<Pin<Box<dyn Future<Output = T> + Send + 'a>>>>,
-    outputs: Vec<Option<T>>,
-    remaining: usize,
+/// Polls a collection of `Send` unit futures concurrently to completion.
+///
+/// Completed futures are removed via `swap_remove` so subsequent polls only
+/// visit still-pending futures without allocating auxiliary output buffers.
+pub(crate) struct JoinAllUnit<'a> {
+    pending: Vec<Pin<Box<dyn Future<Output = ()> + Send + 'a>>>,
 }
 
-impl<'a, T> JoinAll<'a, T> {
-    pub(crate) fn new(futures: Vec<Pin<Box<dyn Future<Output = T> + Send + 'a>>>) -> Self {
-        let len = futures.len();
-        let mut outputs = Vec::with_capacity(len);
-        outputs.resize_with(len, || None);
-        Self {
-            futures: futures.into_iter().map(Some).collect(),
-            outputs,
-            remaining: len,
+impl<'a> JoinAllUnit<'a> {
+    pub(crate) fn new(pending: Vec<Pin<Box<dyn Future<Output = ()> + Send + 'a>>>) -> Self {
+        Self { pending }
+    }
+}
+
+impl Future for JoinAllUnit<'_> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let mut i = 0;
+        while i < this.pending.len() {
+            if this.pending[i].as_mut().poll(cx).is_ready() {
+                drop(this.pending.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+
+        if this.pending.is_empty() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
         }
     }
 }
 
-impl<T> Future for JoinAll<'_, T>
-where
-    T: Unpin,
-{
-    type Output = Vec<T>;
+/// Polls a collection of `Send` `usize`-returning futures concurrently to
+/// completion and sums their outputs without allocating output vectors.
+pub(crate) struct JoinAllSum<'a> {
+    pending: Vec<Pin<Box<dyn Future<Output = usize> + Send + 'a>>>,
+    total: usize,
+}
+
+impl<'a> JoinAllSum<'a> {
+    pub(crate) fn new(pending: Vec<Pin<Box<dyn Future<Output = usize> + Send + 'a>>>) -> Self {
+        Self { pending, total: 0 }
+    }
+}
+
+impl Future for JoinAllSum<'_> {
+    type Output = usize;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        for i in 0..this.futures.len() {
-            if let Some(fut) = this.futures[i].as_mut()
-                && let Poll::Ready(val) = fut.as_mut().poll(cx)
-            {
-                this.futures[i] = None;
-                this.outputs[i] = Some(val);
-                this.remaining -= 1;
+        let mut i = 0;
+        while i < this.pending.len() {
+            if let Poll::Ready(n) = this.pending[i].as_mut().poll(cx) {
+                this.total += n;
+                drop(this.pending.swap_remove(i));
+            } else {
+                i += 1;
             }
         }
 
-        if this.remaining == 0 {
-            let results = this
-                .outputs
-                .iter_mut()
-                .map(|slot| slot.take().expect("all outputs populated"))
-                .collect();
-            Poll::Ready(results)
+        if this.pending.is_empty() {
+            Poll::Ready(this.total)
         } else {
             Poll::Pending
         }
