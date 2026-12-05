@@ -21,7 +21,16 @@
 \*
 \* Inputs are abstracted as in asis/BuildAsIs.tla: two sources, a federation
 \* marker in the second, the mode, and one registration of each
-\* schema-dependent kind.
+\* schema-dependent kind. The second source also declares the subscription
+\* root `type Subscription { f: Int }`, and `sub` is how its field is
+\* registered (the three subscription diagnostics; builder.rs
+\* `check_field_kind`, `check_subscription_root`, the event-resolver check
+\* and `check_required`, all gated on `index_complete`):
+\*   "ok"             subscription("f")
+\*   "missing"        nothing (root fields are required by default)
+\*   "resolverOnRoot" resolver("Subscription", "f") instead
+\*   "eventOnly"      subscription_event("f") without a subscribe resolver
+\*   "outside"        subscription("f") plus subscription_resolver("Query", "q")
 EXTENDS Naturals, FiniteSets
 
 Loads == {"ok", "unreadable", "broken"}
@@ -29,9 +38,20 @@ Markers == {"none", "link", "renamedLink", "key"}
 Modes == {"Auto", "Enabled", "Disabled"}
 Entities == {"none", "fn", "namedOk", "namedWrongType"}
 Wirings == {"none", "builtin", "declared", "undeclared"}
+AllSubCases == {"ok", "missing", "resolverOnRoot", "eventOnly", "outside"}
+
+\* The inputs a run explores (Build.cfg: every entity and wiring case, the
+\* subscription registered correctly; BuildSubscriptions.cfg: every
+\* subscription case against every stage, with fewer entity and wiring
+\* cases, which no subscription check reads). Two runs instead of one
+\* product keep each to minutes.
+CONSTANTS EntityCases, WiringCases, SubCases
+ASSUME EntityCases \subseteq Entities /\ WiringCases \subseteq Wirings
+       /\ SubCases \subseteq AllSubCases
+SubCodes == {"SubscriptionFieldResolver", "NotASubscriptionField", "MissingSubscribeResolver"}
 Codes == {"SdlRead", "SdlSyntax", "Federation", "UnknownType",
           "FederationDisabled", "MissingLoader", "NotAnEntityType",
-          "MissingEntityResolver", "InvalidSchema", "UnknownDirective"}
+          "MissingEntityResolver", "InvalidSchema", "UnknownDirective"} \cup SubCodes
 Stages == {"Loading", "IncompleteOn", "IncompleteOff", "IncompleteUnknown",
            "Plain", "Subgraph", "Linked", "Unlinked",
            "BuiltPlain", "RejectedPlain", "BuiltSubgraph", "RejectedSubgraph"}
@@ -77,16 +97,16 @@ Terminal == {"IncompleteOn", "IncompleteOff", "IncompleteUnknown", "Unlinked",
              "BuiltPlain", "RejectedPlain", "BuiltSubgraph", "RejectedSubgraph"}
 
 VARIABLES s1, s2, marker, mode, invalid, transformFails, bookResolver,
-          entity, wiring,
+          entity, wiring, sub,
           phase, diags, stage
 
-inputs == <<s1, s2, marker, mode, invalid, transformFails, bookResolver, entity, wiring>>
+inputs == <<s1, s2, marker, mode, invalid, transformFails, bookResolver, entity, wiring, sub>>
 vars == <<inputs, phase, diags, stage>>
 
 TypeOK ==
     /\ s1 \in Loads /\ s2 \in Loads /\ marker \in Markers /\ mode \in Modes
     /\ invalid \in BOOLEAN /\ transformFails \in BOOLEAN /\ bookResolver \in BOOLEAN
-    /\ entity \in Entities /\ wiring \in Wirings
+    /\ entity \in Entities /\ wiring \in Wirings /\ sub \in AllSubCases
     /\ phase \in {"load", "transform", "verify", "build", "wire", "done"}
     /\ diags \subseteq Codes
     /\ stage \in Stages
@@ -98,7 +118,7 @@ BookIsEntity == marker /= "none"
 Init ==
     /\ s1 \in Loads /\ s2 \in Loads /\ marker \in Markers /\ mode \in Modes
     /\ invalid \in BOOLEAN /\ transformFails \in BOOLEAN /\ bookResolver \in BOOLEAN
-    /\ entity \in Entities /\ wiring \in Wirings
+    /\ entity \in EntityCases /\ wiring \in WiringCases /\ sub \in SubCases
     /\ phase = "load" /\ diags = {} /\ stage = "Loading"
 
 \* Every marker is detected under any link-directive name (sdl.rs
@@ -146,6 +166,10 @@ Verify ==
             \cup (IF wrongLoader THEN {"MissingLoader"} ELSE {})
             \cup (IF notEntity THEN {"NotAnEntityType"} ELSE {})
             \cup (IF missingEntity THEN {"MissingEntityResolver"} ELSE {})
+            \cup (IF known /\ sub = "resolverOnRoot" THEN {"SubscriptionFieldResolver"} ELSE {})
+            \cup (IF known /\ sub = "outside" THEN {"NotASubscriptionField"} ELSE {})
+            \cup (IF known /\ sub \in {"missing", "resolverOnRoot", "eventOnly"}
+                   THEN {"MissingSubscribeResolver"} ELSE {})
     /\ phase' = "build"
     /\ UNCHANGED <<inputs, stage>>
 
@@ -205,6 +229,12 @@ SchemaErrorsReported ==
 EntitiesChecked ==
     (Done /\ EntitiesKnown(stage) /\ entity /= "none" /\ ~BookIsEntity) => "NotAnEntityType" \in diags
 
+\* A complete SDL gets the subscription checks; a correct registration
+\* none of them; a server that builds subscribes every root field.
+SubscriptionMisuseReported == (Done /\ AllParsed /\ sub /= "ok") => diags \cap SubCodes /= {}
+SubscriptionOkIsQuiet == sub = "ok" => diags \cap SubCodes = {}
+OkSubscribes == Ok => sub = "ok"
+
 Finishes == <>Done
 
 ProbeBuiltSubgraph == ~(Ok /\ stage = "BuiltSubgraph")
@@ -217,5 +247,7 @@ ProbeIncompleteOn == ~(Done /\ stage = "IncompleteOn")
 ProbeIncompleteOff == ~(Done /\ stage = "IncompleteOff")
 ProbeIncompleteUnknown == ~(Done /\ stage = "IncompleteUnknown")
 ProbeWrongLoaderCaught == ~(Done /\ "MissingLoader" \in diags)
+ProbeSubscriptionCheckedOnRejected == ~(Done /\ stage = "RejectedPlain" /\ "SubscriptionFieldResolver" \in diags)
+ProbeSubscriptionQuietOnIncomplete == ~(Done /\ ~AllParsed /\ sub = "resolverOnRoot")
 ProbeBuiltinWiringOnRejected == ~(Done /\ stage = "RejectedPlain" /\ wiring = "builtin")
 =============================================================================
