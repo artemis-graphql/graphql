@@ -1,0 +1,330 @@
+//! [`SubgraphBuilder`] and [`Subgraph`]: building an executable federated
+//! subgraph schema from SDL, resolvers, and entity resolvers.
+
+use std::future::Future;
+use std::sync::Arc;
+
+use artemis_core::{
+    FieldError, FieldResolver, ResolveContext, ResolverRegistry, ScalarCoercer, Schema,
+    SchemaBuilder, TypeResolver, Value,
+};
+use artemis_parser as ast;
+
+use crate::entity::{
+    AnyCoercer, EntitiesResolver, EntityBatchResult, EntityContext, EntityResolver,
+    EntityResolverRegistry, Representation,
+};
+use crate::error::{Diagnostic, ErrorCode, FederationError};
+use crate::transform::{SubgraphMetadata, parse_sdl, transform};
+use crate::validate::validate_subgraph;
+
+/// Builds a [`Subgraph`].
+///
+/// ```
+/// use artemis_core::{ExecutionRequest, Value, execute};
+/// use artemis_federation::SubgraphBuilder;
+///
+/// let subgraph = SubgraphBuilder::new()
+///     .add_sdl(r#"
+///         extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+///         type Query { me: User }
+///         type User @key(fields: "id") { id: ID! name: String }
+///     "#)
+///     .entity_resolver_fn("User", |_ctx, rep| {
+///         let id = rep.get("id").cloned().unwrap_or(Value::Null);
+///         Ok(Value::object([("id", id), ("name", Value::from("Ada"))]))
+///     })
+///     .build()
+///     .expect("valid subgraph");
+///
+/// let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+/// let response = rt.block_on(execute(
+///     subgraph.schema(),
+///     ExecutionRequest::new(
+///         r#"{ _entities(representations: [{ __typename: "User", id: "1" }]) { ... on User { name } } }"#,
+///     ),
+/// ));
+/// assert_eq!(
+///     response.data.unwrap().to_json_string(),
+///     r#"{"_entities":[{"name":"Ada"}]}"#
+/// );
+/// ```
+#[derive(Default)]
+pub struct SubgraphBuilder {
+    docs: Vec<ast::Document>,
+    diagnostics: Vec<Diagnostic>,
+    schema_builder: SchemaBuilder,
+    entity_resolvers: EntityResolverRegistry,
+    require_entity_resolvers: bool,
+}
+
+impl SubgraphBuilder {
+    /// An empty builder.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Add an SDL document (may be called several times for multi-file schemas).
+    pub fn add_sdl(mut self, sdl: &str) -> Self {
+        match parse_sdl(sdl) {
+            Ok(doc) => self.docs.push(doc),
+            Err(e) => self.diagnostics.extend(e.diagnostics),
+        }
+        self
+    }
+
+    /// Add an already-parsed SDL document.
+    pub fn add_ast(mut self, doc: ast::Document) -> Self {
+        self.docs.push(doc);
+        self
+    }
+
+    /// Replace the base [`SchemaBuilder`] used to build the executable
+    /// schema. Use it to carry resolvers, type resolvers, and scalar
+    /// coercers; SDL must be added to this builder instead, so that the
+    /// federation transform sees it.
+    pub fn schema_builder(mut self, builder: SchemaBuilder) -> Self {
+        self.schema_builder = builder;
+        self
+    }
+
+    /// Apply `f` to the base [`SchemaBuilder`].
+    pub fn map_schema_builder(mut self, f: impl FnOnce(SchemaBuilder) -> SchemaBuilder) -> Self {
+        self.schema_builder = f(std::mem::take(&mut self.schema_builder));
+        self
+    }
+
+    /// Attach a pre-populated [`ResolverRegistry`].
+    pub fn resolvers(self, resolvers: ResolverRegistry) -> Self {
+        self.map_schema_builder(|b| b.resolvers(resolvers))
+    }
+
+    /// Register a [`FieldResolver`] for `type_name.field_name`.
+    pub fn field_resolver(
+        self,
+        type_name: impl Into<String>,
+        field_name: impl Into<String>,
+        resolver: impl FieldResolver + 'static,
+    ) -> Self {
+        self.map_schema_builder(|b| b.field_resolver(type_name, field_name, resolver))
+    }
+
+    /// Register a synchronous field resolver closure.
+    pub fn sync_resolver<F>(
+        self,
+        type_name: impl Into<String>,
+        field_name: impl Into<String>,
+        f: F,
+    ) -> Self
+    where
+        F: Fn(ResolveContext<'_>) -> Result<Value, FieldError> + Send + Sync + 'static,
+    {
+        self.map_schema_builder(|b| b.sync_resolver(type_name, field_name, f))
+    }
+
+    /// Register an async field resolver closure.
+    pub fn async_resolver<F, Fut>(
+        self,
+        type_name: impl Into<String>,
+        field_name: impl Into<String>,
+        f: F,
+    ) -> Self
+    where
+        F: Fn(ResolveContext<'_>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Value, FieldError>> + Send + 'static,
+    {
+        self.map_schema_builder(|b| b.async_resolver(type_name, field_name, f))
+    }
+
+    /// Register a [`TypeResolver`] for an interface or union.
+    pub fn type_resolver(
+        self,
+        abstract_type: impl Into<String>,
+        resolver: impl TypeResolver + 'static,
+    ) -> Self {
+        self.map_schema_builder(|b| b.type_resolver(abstract_type, resolver))
+    }
+
+    /// Register a custom scalar coercer.
+    pub fn scalar_coercer(
+        self,
+        scalar_name: impl Into<String>,
+        coercer: impl ScalarCoercer + 'static,
+    ) -> Self {
+        self.map_schema_builder(|b| b.scalar_coercer(scalar_name, coercer))
+    }
+
+    /// Register an [`EntityResolver`] for entity type `type_name`.
+    pub fn entity_resolver(
+        mut self,
+        type_name: impl Into<String>,
+        resolver: impl EntityResolver + 'static,
+    ) -> Self {
+        self.entity_resolvers.register(type_name, resolver);
+        self
+    }
+
+    /// Register a shared [`EntityResolver`].
+    pub fn entity_resolver_arc(
+        mut self,
+        type_name: impl Into<String>,
+        resolver: Arc<dyn EntityResolver>,
+    ) -> Self {
+        self.entity_resolvers.register_arc(type_name, resolver);
+        self
+    }
+
+    /// Register a synchronous per-representation entity resolver closure.
+    pub fn entity_resolver_fn<F>(mut self, type_name: impl Into<String>, f: F) -> Self
+    where
+        F: Fn(EntityContext<'_>, Representation) -> Result<Value, FieldError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.entity_resolvers.register_fn(type_name, f);
+        self
+    }
+
+    /// Register an async batch entity resolver closure.
+    pub fn entity_batch_resolver_fn<F, Fut>(mut self, type_name: impl Into<String>, f: F) -> Self
+    where
+        F: Fn(EntityContext<'_>, Vec<Representation>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = EntityBatchResult> + Send + 'static,
+    {
+        self.entity_resolvers.register_batch_fn(type_name, f);
+        self
+    }
+
+    /// Replace the entity resolver registry.
+    pub fn entity_resolvers(mut self, registry: EntityResolverRegistry) -> Self {
+        self.entity_resolvers = registry;
+        self
+    }
+
+    /// When `true`, [`SubgraphBuilder::build`] fails if a resolvable entity
+    /// type has no entity resolver. Off by default: such types then fail
+    /// per representation at request time with a clear error.
+    pub fn require_entity_resolvers(mut self, require: bool) -> Self {
+        self.require_entity_resolvers = require;
+        self
+    }
+
+    /// Transform the SDL, build the executable schema, and validate it.
+    pub fn build(self) -> Result<Subgraph, FederationError> {
+        if !self.diagnostics.is_empty() {
+            return Err(FederationError::new(self.diagnostics));
+        }
+        let transformed = transform(self.docs)?;
+        let metadata = Arc::new(transformed.metadata);
+        let sdl: Arc<str> = Arc::from(transformed.sdl);
+
+        let mut diagnostics = Vec::new();
+        for type_name in self.entity_resolvers.type_names() {
+            match metadata.entity(type_name) {
+                Some(e) if e.is_resolvable() => {}
+                Some(_) => diagnostics.push(Diagnostic::new(
+                    ErrorCode::UnknownEntityType,
+                    format!(
+                        "An entity resolver is registered for \"{type_name}\", but all of its \
+                         keys are resolvable: false"
+                    ),
+                )),
+                None => diagnostics.push(Diagnostic::new(
+                    ErrorCode::UnknownEntityType,
+                    format!(
+                        "An entity resolver is registered for \"{type_name}\", which is not an \
+                         entity type (no @key) in this subgraph"
+                    ),
+                )),
+            }
+        }
+        if self.require_entity_resolvers {
+            for e in metadata.entities.values() {
+                if e.is_resolvable() && self.entity_resolvers.get(&e.name).is_none() {
+                    diagnostics.push(Diagnostic::new(
+                        ErrorCode::MissingEntityResolver,
+                        format!("Entity type \"{}\" has no entity resolver", e.name),
+                    ));
+                }
+            }
+        }
+
+        let query = metadata.query_type.clone();
+        let service_sdl = Arc::clone(&sdl);
+        let mut builder = self
+            .schema_builder
+            .add_ast_owned(transformed.document)
+            .scalar_coercer("_Any", AnyCoercer)
+            .sync_resolver(query.clone(), "_service", move |_| {
+                Ok(Value::object([(
+                    "sdl",
+                    Value::String(service_sdl.to_string()),
+                )]))
+            });
+        if metadata.has_entities() {
+            builder = builder.field_resolver(
+                query,
+                "_entities",
+                EntitiesResolver {
+                    registry: Arc::new(self.entity_resolvers),
+                    metadata: Arc::clone(&metadata),
+                },
+            );
+        }
+        let schema = match builder.build() {
+            Ok(schema) => schema,
+            Err(err) => {
+                diagnostics.extend(FederationError::from(err).diagnostics);
+                return Err(FederationError::new(diagnostics));
+            }
+        };
+
+        diagnostics.extend(validate_subgraph(&schema, &metadata));
+        if !diagnostics.is_empty() {
+            return Err(FederationError::new(diagnostics));
+        }
+        Ok(Subgraph {
+            schema,
+            sdl,
+            metadata,
+        })
+    }
+}
+
+/// An executable federated subgraph: the transformed [`Schema`] (execute it
+/// with [`artemis_core::execute`]), its `_service { sdl }`, and federation
+/// metadata.
+#[derive(Debug, Clone)]
+pub struct Subgraph {
+    schema: Schema,
+    sdl: Arc<str>,
+    metadata: Arc<SubgraphMetadata>,
+}
+
+impl Subgraph {
+    /// Start a [`SubgraphBuilder`].
+    pub fn builder() -> SubgraphBuilder {
+        SubgraphBuilder::new()
+    }
+
+    /// The executable schema.
+    pub const fn schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    /// Consume into the executable schema.
+    pub fn into_schema(self) -> Schema {
+        self.schema
+    }
+
+    /// The SDL returned by `_service { sdl }`.
+    pub fn sdl(&self) -> &str {
+        &self.sdl
+    }
+
+    /// Federation metadata (version, links, entities).
+    pub fn metadata(&self) -> &SubgraphMetadata {
+        &self.metadata
+    }
+}

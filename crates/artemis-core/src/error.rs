@@ -1,6 +1,7 @@
 //! GraphQL error types, locations, response paths, and schema build errors.
 
 use std::fmt;
+use std::sync::Mutex;
 
 use artemis_parser::{Location, ParseError, Span};
 
@@ -316,3 +317,68 @@ impl fmt::Display for SchemaError {
 }
 
 impl std::error::Error for SchemaError {}
+
+/// Execution-scoped collector for errors that resolvers raise in addition to
+/// (or instead of) their own field result.
+///
+/// The executor owns one sink per execution and exposes it to resolvers via
+/// [`crate::ResolveContext::errors`]. A resolver that returns a list can use it
+/// to report a per-item failure (for example, one federation entity
+/// representation out of a batch) while still returning `null` for that item
+/// and real values for its siblings.
+#[derive(Debug, Default)]
+pub struct ErrorSink<'s> {
+    source: Option<&'s str>,
+    errors: Mutex<Vec<GraphQLError>>,
+}
+
+impl<'s> ErrorSink<'s> {
+    /// Create an empty sink. `source` (the request document text) is used to
+    /// turn spans into line/column locations.
+    pub const fn new(source: Option<&'s str>) -> Self {
+        Self {
+            source,
+            errors: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Record a fully-formed [`GraphQLError`].
+    pub fn push(&self, error: GraphQLError) {
+        self.errors
+            .lock()
+            .expect("execution error mutex poisoned")
+            .push(error);
+    }
+
+    /// Record a [`FieldError`] at `path`, located at `span` of the request document.
+    pub fn push_field_error(&self, error: FieldError, span: Span, path: Vec<PathSegment>) {
+        let location = self.location(span);
+        self.push(error.into_graphql_error(location, path));
+    }
+
+    /// Translate a request-document span into a line/column location, if the
+    /// source text is known.
+    pub fn location(&self, span: Span) -> Option<ErrorLocation> {
+        self.source.map(|s| ErrorLocation::from_span(s, span))
+    }
+
+    /// Number of errors recorded so far.
+    pub fn len(&self) -> usize {
+        self.errors
+            .lock()
+            .expect("execution error mutex poisoned")
+            .len()
+    }
+
+    /// Return `true` if no errors were recorded.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Consume the sink, returning the recorded errors in insertion order.
+    pub fn into_errors(self) -> Vec<GraphQLError> {
+        self.errors
+            .into_inner()
+            .expect("execution error mutex poisoned")
+    }
+}

@@ -3,6 +3,7 @@
 //! Each milestone extends this module with representative workloads:
 //! - Milestone 1: [`dataloader`] key distributions (unique, duplicated, Zipf, nested levels)
 //! - Milestone 2+: [`graphql`] SDL schemas (small, medium, large) and executable queries
+//! - Milestone 4: [`federation`] subgraph schemas and `_entities` representation batches
 
 /// Minimal deterministic `SplitMix64` PRNG so benchmark corpora are reproducible
 /// without pulling in external RNG crates.
@@ -491,4 +492,152 @@ extend type Query {{
     pub fn large_sdl() -> String {
         generate_sdl(150)
     }
+}
+
+/// Federation subgraph schemas and `_entities` representation batches for
+/// benchmarking `artemis-federation`.
+///
+/// Representation batches are produced as GraphQL constant-value source
+/// (`[{ __typename: "Product", id: "p-0" }, ...]`) so this crate stays free
+/// of `artemis-*` dependencies; benches parse them into runtime values once,
+/// outside the measured loop.
+pub mod federation {
+    use std::fmt::Write as _;
+
+    /// The `products` subgraph schema from Apollo's subgraph compatibility suite.
+    pub const PRODUCTS_SDL: &str = r#"
+extend schema
+  @link(
+    url: "https://specs.apollo.dev/federation/v2.3"
+    import: ["@composeDirective", "@extends", "@external", "@key", "@inaccessible",
+             "@interfaceObject", "@override", "@provides", "@requires", "@shareable", "@tag"]
+  )
+  @link(url: "https://myspecs.dev/myCustomDirective/v1.0", import: ["@custom"])
+  @composeDirective(name: "@custom")
+
+directive @custom on OBJECT
+
+type Product @custom @key(fields: "id") @key(fields: "sku package") @key(fields: "sku variation { id }") {
+  id: ID!
+  sku: String
+  package: String
+  variation: ProductVariation
+  dimensions: ProductDimension
+  createdBy: User @provides(fields: "totalProductsCreated")
+  notes: String @tag(name: "internal")
+  research: [ProductResearch!]!
+}
+
+type DeprecatedProduct @key(fields: "sku package") {
+  sku: String!
+  package: String!
+  reason: String
+  createdBy: User
+}
+
+type ProductVariation { id: ID! }
+
+type ProductResearch @key(fields: "study { caseNumber }") {
+  study: CaseStudy!
+  outcome: String
+}
+
+type CaseStudy { caseNumber: ID! description: String }
+
+type ProductDimension @shareable {
+  size: String
+  weight: Float
+  unit: String @inaccessible
+}
+
+extend type Query {
+  product(id: ID!): Product
+  deprecatedProduct(sku: String!, package: String!): DeprecatedProduct @deprecated(reason: "Use product query instead")
+}
+
+extend type User @key(fields: "email") {
+  averageProductsCreatedPerYear: Int @requires(fields: "totalProductsCreated yearsOfEmployment")
+  email: ID! @external
+  name: String @override(from: "users")
+  totalProductsCreated: Int @external
+  yearsOfEmployment: Int! @external
+}
+
+type Inventory @interfaceObject @key(fields: "id") {
+  id: ID!
+  deprecatedProducts: [DeprecatedProduct!]!
+}
+"#;
+
+    /// `_entities` operation used by routers, selecting a few fields of each
+    /// entity type in [`PRODUCTS_SDL`].
+    pub const ENTITIES_QUERY: &str = r"query($representations: [_Any!]!) {
+  _entities(representations: $representations) {
+    __typename
+    ... on Product { id sku package }
+    ... on User { email averageProductsCreatedPerYear }
+    ... on ProductResearch { study { caseNumber } outcome }
+  }
+}";
+
+    /// Representation batch shapes.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum EntityMix {
+        /// Every representation is a `Product` keyed by `id`.
+        SingleType,
+        /// Round-robin over `Product` (by `id`), `Product` (by `sku package`),
+        /// `ProductResearch` (composite key) and `User`.
+        MixedTypes,
+        /// Every representation is a `User` carrying its `@requires` fields.
+        Requires,
+    }
+
+    impl EntityMix {
+        /// Short label for benchmark ids.
+        pub const fn label(self) -> &'static str {
+            match self {
+                Self::SingleType => "single_type",
+                Self::MixedTypes => "mixed_types",
+                Self::Requires => "requires",
+            }
+        }
+    }
+
+    /// `count` representations of `mix`, as GraphQL constant-value list source.
+    pub fn representations(count: usize, mix: EntityMix) -> String {
+        let mut out = String::with_capacity(count * 96 + 2);
+        out.push('[');
+        for i in 0..count {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let kind = match mix {
+                EntityMix::SingleType => 0,
+                EntityMix::MixedTypes => i % 4,
+                EntityMix::Requires => 3,
+            };
+            let _ = match kind {
+                0 => write!(out, r#"{{ __typename: "Product", id: "p-{i}" }}"#),
+                1 => write!(
+                    out,
+                    r#"{{ __typename: "Product", sku: "sku-{i}", package: "pkg-{i}" }}"#
+                ),
+                2 => write!(
+                    out,
+                    r#"{{ __typename: "ProductResearch", study: {{ caseNumber: "c-{i}" }} }}"#
+                ),
+                _ => write!(
+                    out,
+                    r#"{{ __typename: "User", email: "u{i}@example.com", totalProductsCreated: {}, yearsOfEmployment: {} }}"#,
+                    100 + i,
+                    1 + i % 20
+                ),
+            };
+        }
+        out.push(']');
+        out
+    }
+
+    /// Batch sizes exercised by the `_entities` benches.
+    pub const BATCH_SIZES: [usize; 4] = [1, 10, 100, 1000];
 }

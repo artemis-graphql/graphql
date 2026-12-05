@@ -1,0 +1,27 @@
+[package]
+name = "artemis-federation"
+description = "Apollo Federation v2 subgraph support for Artemis: @link, federation directives, _service and _entities"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+artemis-core = { workspace = true }
+artemis-parser = { workspace = true }
+
+[dev-dependencies]
+artemis-bench = { workspace = true }
+criterion = { workspace = true }
+tokio = { workspace = true }
+
+[[bench]]
+name = "federation"
+harness = false
+
+[[bench]]
+name = "allocs"
+harness = false

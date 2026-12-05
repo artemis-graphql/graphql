@@ -6,7 +6,7 @@
 use std::any::Any;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use artemis_parser as ast;
 
@@ -15,7 +15,7 @@ use crate::coerce::{
     serialize_leaf_value_owned,
 };
 use crate::dispatch::{BatchDispatcher, DispatchDriver, JoinAll};
-use crate::error::{ErrorLocation, GraphQLError, PathSegment};
+use crate::error::{ErrorLocation, ErrorSink, GraphQLError, PathSegment};
 use crate::instrumentation::{
     ExecutionId, ExecutionInfo, FieldInstrumentationContext, Instrumentation,
 };
@@ -796,7 +796,7 @@ struct ExecCtx<'a> {
     request_resolvers: Option<&'a ResolverRegistry>,
     instrumentations: &'a [Arc<dyn Instrumentation>],
     execution_id: ExecutionId,
-    errors: Mutex<Vec<GraphQLError>>,
+    errors: ErrorSink<'a>,
 }
 
 /// Execute-level hook lifecycle of one execution, as a typestate: constructing
@@ -843,10 +843,7 @@ impl Drop for ExecuteHooks<'_, '_> {
 
 impl<'a> ExecCtx<'a> {
     fn push_error(&self, err: GraphQLError) {
-        self.errors
-            .lock()
-            .expect("execution error mutex poisoned")
-            .push(err);
+        self.errors.push(err);
     }
 
     fn location(&self, span: ast::Span) -> Option<ErrorLocation> {
@@ -1025,7 +1022,7 @@ async fn execute_document_with_source(
         request_resolvers: request.resolvers.as_deref(),
         instrumentations: &request.instrumentations,
         execution_id,
-        errors: Mutex::new(Vec::new()),
+        errors: ErrorSink::new(source),
     };
 
     // 4. Execute root selection set (serial for mutations, concurrent for queries).
@@ -1071,10 +1068,7 @@ async fn execute_document_with_source(
         Err(NullBubble) => Some(Value::Null),
     };
 
-    let errors = ctx
-        .errors
-        .into_inner()
-        .expect("execution error mutex poisoned");
+    let errors = ctx.errors.into_errors();
 
     let mut response = ExecutionResponse {
         data,
@@ -2452,6 +2446,7 @@ fn execute_compiled_fields_hybrid_owned<'a>(
                 data: ctx.data,
                 operation: ctx.operation,
                 fragments: &ctx.fragments,
+                errors: &ctx.errors,
             };
 
             if let Some(detached) = resolver.resolve_detached(rctx) {
@@ -2514,6 +2509,7 @@ fn execute_compiled_fields_hybrid_owned<'a>(
                         data: ctx.data,
                         operation: ctx.operation,
                         fragments: &ctx.fragments,
+                        errors: &ctx.errors,
                     };
                     let outcome_res = match resolver.resolve(rctx) {
                         ResolveFuture::Ready(res) => res,
@@ -3039,6 +3035,7 @@ fn execute_field_step<'a>(
             data: ctx.data,
             operation: ctx.operation,
             fragments: &ctx.fragments,
+            errors: &ctx.errors,
         };
 
         if let Some(detached) = resolver.resolve_detached(rctx) {
@@ -3094,6 +3091,7 @@ fn execute_field_step<'a>(
                 data: ctx.data,
                 operation: ctx.operation,
                 fragments: &ctx.fragments,
+                errors: &ctx.errors,
             };
             let resolved = match resolver.resolve(rctx) {
                 ResolveFuture::Ready(res) => res,

@@ -9,8 +9,7 @@ use std::sync::Arc;
 
 use artemis_parser as ast;
 
-use crate::error::FieldError;
-use crate::error::PathSegment;
+use crate::error::{ErrorSink, FieldError, PathSegment};
 use crate::map::OrderedMap;
 use crate::types::{FieldDef, ObjectType, Schema};
 use crate::value::Value;
@@ -132,6 +131,9 @@ pub struct ResolveContext<'a> {
     pub operation: &'a ast::OperationDefinition,
     /// Named fragment definitions in the document.
     pub fragments: &'a HashMap<String, &'a ast::FragmentDefinition>,
+    /// Execution-scoped error collector for errors beyond the resolver's own
+    /// result (see [`ResolveContext::add_error_at`]).
+    pub errors: &'a ErrorSink<'a>,
 }
 
 impl<'a> ResolveContext<'a> {
@@ -151,6 +153,20 @@ impl<'a> ResolveContext<'a> {
     #[inline]
     pub fn data_arc<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
         self.data.get_arc::<T>()
+    }
+
+    /// Report an additional error located at this field, at the response path
+    /// of this field extended by `relative_path`.
+    ///
+    /// This lets a list-returning resolver fail individual items: return
+    /// `Value::Null` for the failed (nullable) item and report its error at
+    /// `[PathSegment::Index(i)]`, e.g. `["_entities", 3]`.
+    pub fn add_error_at(&self, relative_path: &[PathSegment], error: FieldError) {
+        let mut path = Vec::with_capacity(self.path.len() + relative_path.len());
+        path.extend_from_slice(self.path);
+        path.extend_from_slice(relative_path);
+        self.errors
+            .push_field_error(error, self.field_node.span, path);
     }
 }
 
