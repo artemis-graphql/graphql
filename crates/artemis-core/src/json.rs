@@ -339,9 +339,13 @@ impl Parser<'_> {
         char::from_u32(code).ok_or_else(|| JsonError::new("invalid \\u escape", start))
     }
 
-    fn digits(&mut self) -> usize {
+    /// Skip ASCII digits, accumulating them into `acc` (wrapping: callers
+    /// only use it when few enough digits were read). Returns how many.
+    #[inline]
+    fn digits(&mut self, acc: &mut u64) -> usize {
         let start = self.pos;
-        while let Some(b'0'..=b'9') = self.peek() {
+        while let Some(d @ b'0'..=b'9') = self.peek() {
+            *acc = acc.wrapping_mul(10).wrapping_add(u64::from(d - b'0'));
             self.pos += 1;
         }
         self.pos - start
@@ -349,38 +353,82 @@ impl Parser<'_> {
 
     fn number(&mut self) -> Result<Value, JsonError> {
         let start = self.pos;
-        if self.peek() == Some(b'-') {
+        let negative = self.peek() == Some(b'-');
+        if negative {
             self.pos += 1;
         }
-        match self.peek() {
+        // The significant digits as an integer (exact while there are at
+        // most 19 of them) and the decimal exponent applied to it.
+        let mut mantissa = 0u64;
+        let mut digit_count = match self.peek() {
             Some(b'0') => {
                 self.pos += 1;
                 if let Some(b'0'..=b'9') = self.peek() {
                     return Err(self.err("leading zeros are not allowed"));
                 }
+                1
             }
-            Some(b'1'..=b'9') => {
-                self.digits();
-            }
+            Some(b'1'..=b'9') => self.digits(&mut mantissa),
             _ => return Err(self.err("expected a digit")),
-        }
+        };
         let mut integral = true;
+        let mut exponent = 0i64;
         if self.peek() == Some(b'.') {
             integral = false;
             self.pos += 1;
-            if self.digits() == 0 {
+            let fraction = self.digits(&mut mantissa);
+            if fraction == 0 {
                 return Err(self.err("expected a digit after '.'"));
             }
+            digit_count += fraction;
+            exponent -= i64::try_from(fraction).unwrap_or(i64::MAX);
         }
         if let Some(b'e' | b'E') = self.peek() {
             integral = false;
             self.pos += 1;
-            if let Some(b'+' | b'-') = self.peek() {
-                self.pos += 1;
-            }
-            if self.digits() == 0 {
+            let negative_exp = match self.peek() {
+                Some(b'-') => {
+                    self.pos += 1;
+                    true
+                }
+                Some(b'+') => {
+                    self.pos += 1;
+                    false
+                }
+                _ => false,
+            };
+            let mut exp = 0u64;
+            let exp_digits = self.digits(&mut exp);
+            if exp_digits == 0 {
                 return Err(self.err("expected a digit in exponent"));
             }
+            // Only small exponents take the fast path below; anything with
+            // more digits is out of its range either way.
+            let exp = if exp_digits > 6 {
+                1_000_000
+            } else {
+                i64::try_from(exp).unwrap_or(1_000_000)
+            };
+            exponent += if negative_exp { -exp } else { exp };
+        }
+        if integral && digit_count <= 18 {
+            // Below 10^18: no wrapping happened and it fits an i64.
+            let magnitude = i64::try_from(mantissa).unwrap_or(i64::MAX);
+            return Ok(Value::Int(if negative { -magnitude } else { magnitude }));
+        }
+        if !integral
+            && digit_count <= 19
+            && mantissa <= MAX_EXACT_INT
+            && (-22..=22).contains(&exponent)
+        {
+            // Clinger's fast path: the mantissa and the power of ten are
+            // both exact doubles, so one correctly rounded operation gives
+            // the correctly rounded result.
+            #[allow(clippy::cast_precision_loss)] // at most 2^53: exact
+            let m = mantissa as f64;
+            let power = POWERS_OF_TEN[usize::try_from(exponent.unsigned_abs()).unwrap_or(0)];
+            let magnitude = if exponent < 0 { m / power } else { m * power };
+            return Ok(Value::Float(if negative { -magnitude } else { magnitude }));
         }
         let text = &self.src[start..self.pos];
         if integral && let Ok(i) = text.parse::<i64>() {
@@ -392,6 +440,15 @@ impl Parser<'_> {
         }
     }
 }
+
+/// 2^53: the integers up to here are exact doubles.
+const MAX_EXACT_INT: u64 = 1 << 53;
+
+/// 10^0 ..= 10^22, the powers of ten that are exact doubles.
+const POWERS_OF_TEN: [f64; 23] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+    1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+];
 
 /// The bytes a string scan stops at: `"`, `\\` and the control
 /// characters (which must be escaped).
@@ -558,6 +615,102 @@ mod tests {
         assert!(parse_with_max_depth("{}", 0).is_err());
         // Hostile input fails cleanly instead of overflowing the stack.
         assert!(parse(&"[".repeat(1_000_000)).is_err());
+    }
+
+    /// The value `std` gives `text` (the decoder's reference behaviour).
+    fn reference_number(text: &str) -> Value {
+        let integral = !text.contains(['.', 'e', 'E']);
+        if integral && let Ok(i) = text.parse::<i64>() {
+            return Value::Int(i);
+        }
+        Value::Float(text.parse::<f64>().unwrap())
+    }
+
+    fn same_number(text: &str) {
+        let decoded = ok(text);
+        let expected = reference_number(text);
+        match (&decoded, &expected) {
+            (Value::Float(a), Value::Float(b)) => {
+                assert_eq!(a.to_bits(), b.to_bits(), "{text}: {a} vs {b}");
+            }
+            _ => assert_eq!(decoded, expected, "{text}"),
+        }
+    }
+
+    #[test]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    fn numbers_match_std_parsing() {
+        for text in [
+            "0",
+            "-0",
+            "7",
+            "-7",
+            "999999999999999999",
+            "-999999999999999999",
+            "1000000000000000000",
+            "9223372036854775807",
+            "-9223372036854775808",
+            "9223372036854775808",
+            "18446744073709551616",
+            "0.0",
+            "-0.0",
+            "0e0",
+            "-0E-0",
+            "0.1",
+            "0.2",
+            "0.3",
+            "1.5",
+            "-2.5E-1",
+            "1e22",
+            "1e23",
+            "1e-22",
+            "1e-23",
+            "9007199254740992.0",
+            "9007199254740993.0",
+            "9007199254740993",
+            "123456789012345678e-5",
+            "1234567890123456789e-3",
+            "4.9e-324",
+            "2.2250738585072014e-308",
+            "1.7976931348623157e308",
+            "0.000000000000000000000000001",
+            "1e0000001",
+            "3.141592653589793",
+            "2.718281828459045e+0",
+            "100e-2",
+            "12345.6789e3",
+        ] {
+            same_number(text);
+        }
+        // Pseudo-random mantissas and exponents around the fast path's
+        // limits (2^53, 19 digits, |e| <= 22).
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..20_000 {
+            let r = next();
+            let digits = 1 + (r % 20) as usize;
+            let mut mantissa = (next() % 9 + 1).to_string();
+            while mantissa.len() < digits {
+                mantissa.push(char::from(b'0' + (next() % 10) as u8));
+            }
+            let point = (next() % (digits as u64 + 1)) as usize;
+            let exp = (next() % 61) as i64 - 30;
+            let sign = if r & 1 == 0 { "" } else { "-" };
+            let text = match r % 4 {
+                0 => format!("{sign}{mantissa}"),
+                1 if point > 0 && point < digits => {
+                    format!("{sign}{}.{}", &mantissa[..point], &mantissa[point..])
+                }
+                2 => format!("{sign}{mantissa}e{exp}"),
+                _ => format!("{sign}0.{mantissa}E{exp:+}"),
+            };
+            same_number(&text);
+        }
     }
 
     #[test]
