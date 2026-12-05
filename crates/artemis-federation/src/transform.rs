@@ -147,13 +147,18 @@ pub fn parse_sdl(sdl: &str) -> Result<ast::Document, FederationError> {
 pub fn transform(docs: Vec<ast::Document>) -> Result<TransformedSubgraph, FederationError> {
     let mut diagnostics = Vec::new();
 
-    let mut sdl = String::new();
-    for (i, doc) in docs.iter().enumerate() {
-        if i > 0 {
-            sdl.push('\n');
+    let sdl = if docs.len() == 1 {
+        ast::print_document(&docs[0])
+    } else {
+        let mut sdl = String::new();
+        for (i, doc) in docs.iter().enumerate() {
+            if i > 0 {
+                sdl.push('\n');
+            }
+            sdl.push_str(&ast::print_document(doc));
         }
-        sdl.push_str(&ast::print_document(doc));
-    }
+        sdl
+    };
 
     let links = Links::collect(&docs, &mut diagnostics);
     let spec = match FederationSpec::from_links(&links) {
@@ -167,163 +172,191 @@ pub fn transform(docs: Vec<ast::Document>) -> Result<TransformedSubgraph, Federa
         return Err(FederationError::new(diagnostics));
     };
 
-    let total: usize = docs.iter().map(|d| d.definitions.len()).sum();
-    let mut definitions: Vec<ast::Definition> = Vec::with_capacity(total + 32);
-    for doc in docs {
-        definitions.extend(doc.definitions);
-    }
+    let mut definitions = if docs.len() == 1 {
+        let mut defs = docs.into_iter().next().expect("len == 1").definitions;
+        defs.reserve(32);
+        defs
+    } else {
+        let total: usize = docs.iter().map(|d| d.definitions.len()).sum();
+        let mut defs: Vec<ast::Definition> = Vec::with_capacity(total + 32);
+        for doc in docs {
+            defs.extend(doc.definitions);
+        }
+        defs
+    };
 
-    let mut query_type = None;
-    let mut defined: HashSet<String> = HashSet::with_capacity(total + 16);
-    for def in &definitions {
-        match def {
-            ast::Definition::Type(td) => {
-                defined.insert(td.name().as_str().to_owned());
+    let (metadata, extra, promote_indices) = {
+        let mut query_type: Option<&str> = None;
+        let mut defined_types: HashSet<&str> = HashSet::with_capacity(definitions.len() + 16);
+        let mut defined_directives: HashSet<&str> = HashSet::new();
+        for def in &definitions {
+            match def {
+                ast::Definition::Type(td) => {
+                    defined_types.insert(td.name().as_str());
+                }
+                ast::Definition::Directive(dd) => {
+                    defined_directives.insert(dd.name.as_str());
+                }
+                ast::Definition::Schema(ast::SchemaDefinition {
+                    root_operation_types,
+                    ..
+                })
+                | ast::Definition::SchemaExtension(ast::SchemaExtension {
+                    root_operation_types,
+                    ..
+                }) => {
+                    for root in root_operation_types {
+                        if root.operation_type == ast::OperationType::Query {
+                            query_type = Some(root.named_type.as_str());
+                        }
+                    }
+                }
+                _ => {}
             }
-            ast::Definition::Directive(dd) => {
-                defined.insert(format!("@{}", dd.name.as_str()));
+        }
+        let query_type_str = query_type.unwrap_or("Query");
+
+        // Record orphan extensions to promote in place once borrows of `definitions` end.
+        let mut promote_indices = Vec::new();
+        for (idx, def) in definitions.iter().enumerate() {
+            if let ast::Definition::TypeExtension(ext) = def
+                && defined_types.insert(type_extension_name(ext))
+            {
+                promote_indices.push(idx);
             }
-            ast::Definition::Schema(ast::SchemaDefinition {
-                root_operation_types,
-                ..
-            })
-            | ast::Definition::SchemaExtension(ast::SchemaExtension {
-                root_operation_types,
-                ..
-            }) => {
-                for root in root_operation_types {
-                    if root.operation_type == ast::OperationType::Query {
-                        query_type = Some(root.named_type.as_str().to_owned());
+        }
+
+        for reserved in RESERVED_TYPE_NAMES {
+            if defined_types.contains(reserved) {
+                diagnostics.push(Diagnostic::new(
+                    ErrorCode::ReservedName,
+                    format!("Type \"{reserved}\" is reserved by the federation subgraph transform"),
+                ));
+            }
+        }
+
+        let key_name = spec
+            .directive_name(FederationDirective::Key)
+            .unwrap_or("key");
+        let interface_object_name = spec.directive_name(FederationDirective::InterfaceObject);
+        let mut entities: OrderedMap<String, EntityType> = OrderedMap::new();
+        for def in &definitions {
+            let (name, kind, directives, fields) = match def {
+                ast::Definition::Type(ast::TypeDefinition::Object(o)) => {
+                    (&o.name, EntityKind::Object, &o.directives, &o.fields)
+                }
+                ast::Definition::Type(ast::TypeDefinition::Interface(i)) => {
+                    (&i.name, EntityKind::Interface, &i.directives, &i.fields)
+                }
+                ast::Definition::TypeExtension(ast::TypeExtension::Object(o)) => {
+                    (&o.name, EntityKind::Object, &o.directives, &o.fields)
+                }
+                ast::Definition::TypeExtension(ast::TypeExtension::Interface(i)) => {
+                    (&i.name, EntityKind::Interface, &i.directives, &i.fields)
+                }
+                _ => continue,
+            };
+            if name.as_str() == query_type_str {
+                for f in fields {
+                    if matches!(f.name.as_str(), "_service" | "_entities") {
+                        diagnostics.push(Diagnostic::new(
+                            ErrorCode::ReservedName,
+                            format!(
+                                "Field \"{query_type_str}.{}\" is reserved by the federation subgraph transform",
+                                f.name.as_str()
+                            ),
+                        ));
                     }
                 }
             }
-            _ => {}
+            let is_interface_object = interface_object_name
+                .is_some_and(|n| directives.iter().any(|d| d.name.as_str() == n));
+            for dir in directives.iter().filter(|d| d.name.as_str() == key_name) {
+                match parse_key(dir, name.as_str()) {
+                    Ok(key) => {
+                        let entry = if let Some(e) = entities.get_mut(name.as_str()) {
+                            e
+                        } else {
+                            entities.insert(
+                                name.as_str().to_owned(),
+                                EntityType {
+                                    name: name.as_str().to_owned(),
+                                    kind,
+                                    keys: Vec::new(),
+                                    is_interface_object: false,
+                                },
+                            );
+                            entities.get_mut(name.as_str()).expect("just inserted")
+                        };
+                        entry.keys.push(key);
+                    }
+                    Err(d) => diagnostics.push(d),
+                }
+            }
+            if is_interface_object && let Some(e) = entities.get_mut(name.as_str()) {
+                e.is_interface_object = true;
+            }
         }
-    }
-    let query_type = query_type.unwrap_or_else(|| "Query".to_owned());
 
-    // Promote orphan extensions to definitions.
-    let definitions: Vec<ast::Definition> = definitions
-        .into_iter()
-        .map(|def| match def {
-            ast::Definition::TypeExtension(ext) if !defined.contains(type_extension_name(&ext)) => {
-                defined.insert(type_extension_name(&ext).to_owned());
-                ast::Definition::Type(promote_extension(ext))
-            }
-            other => other,
-        })
-        .collect();
-    let mut definitions = definitions;
-
-    for reserved in RESERVED_TYPE_NAMES {
-        if defined.contains(reserved) {
-            diagnostics.push(Diagnostic::new(
-                ErrorCode::ReservedName,
-                format!("Type \"{reserved}\" is reserved by the federation subgraph transform"),
-            ));
+        if !diagnostics.is_empty() {
+            return Err(FederationError::new(diagnostics));
         }
-    }
 
-    let key_name = spec
-        .directive_name(FederationDirective::Key)
-        .unwrap_or("key")
-        .to_owned();
-    let interface_object_name = spec
-        .directive_name(FederationDirective::InterfaceObject)
-        .map(str::to_owned);
-    let mut entities: OrderedMap<String, EntityType> = OrderedMap::new();
-    for def in &definitions {
-        let (name, kind, directives, fields) = match def {
-            ast::Definition::Type(ast::TypeDefinition::Object(o)) => {
-                (&o.name, EntityKind::Object, &o.directives, &o.fields)
-            }
-            ast::Definition::Type(ast::TypeDefinition::Interface(i)) => {
-                (&i.name, EntityKind::Interface, &i.directives, &i.fields)
-            }
-            ast::Definition::TypeExtension(ast::TypeExtension::Object(o)) => {
-                (&o.name, EntityKind::Object, &o.directives, &o.fields)
-            }
-            ast::Definition::TypeExtension(ast::TypeExtension::Interface(i)) => {
-                (&i.name, EntityKind::Interface, &i.directives, &i.fields)
-            }
-            _ => continue,
+        let has_query = defined_types.contains(query_type_str);
+        let query_type = query_type_str.to_owned();
+        let metadata = SubgraphMetadata {
+            spec,
+            links,
+            entities,
+            query_type,
         };
-        if name.as_str() == query_type {
-            for f in fields {
-                if matches!(f.name.as_str(), "_service" | "_entities") {
-                    diagnostics.push(Diagnostic::new(
-                        ErrorCode::ReservedName,
-                        format!(
-                            "Field \"{query_type}.{}\" is reserved by the federation subgraph transform",
-                            f.name.as_str()
-                        ),
-                    ));
-                }
-            }
-        }
-        let is_interface_object = interface_object_name
-            .as_deref()
-            .is_some_and(|n| directives.iter().any(|d| d.name.as_str() == n));
-        for dir in directives.iter().filter(|d| d.name.as_str() == key_name) {
-            match parse_key(dir, name.as_str()) {
-                Ok(key) => {
-                    let entry = if let Some(e) = entities.get_mut(name.as_str()) {
-                        e
-                    } else {
-                        entities.insert(
-                            name.as_str().to_owned(),
-                            EntityType {
-                                name: name.as_str().to_owned(),
-                                kind,
-                                keys: Vec::new(),
-                                is_interface_object: false,
-                            },
-                        );
-                        entities.get_mut(name.as_str()).expect("just inserted")
-                    };
-                    entry.keys.push(key);
-                }
-                Err(d) => diagnostics.push(d),
-            }
-        }
-        if is_interface_object && let Some(e) = entities.get_mut(name.as_str()) {
-            e.is_interface_object = true;
-        }
-    }
 
-    if !diagnostics.is_empty() {
-        return Err(FederationError::new(diagnostics));
-    }
+        let mut extra = String::with_capacity(2048);
+        metadata.spec.write_definitions_sdl(
+            &mut extra,
+            |t| defined_types.contains(t),
+            |d| defined_directives.contains(d),
+        );
+        extra.push_str(
+            "\"\"\"Any entity representation: an object with a `__typename` and the fields of one of its keys.\"\"\"\nscalar _Any\n",
+        );
+        extra.push_str("type _Service {\n  sdl: String\n}\n");
+        let has_entities = metadata.has_entities();
+        extra.push_str(if has_query { "extend type " } else { "type " });
+        extra.push_str(&metadata.query_type);
+        extra.push_str(" {\n");
+        if has_entities {
+            extra.push_str("  _entities(representations: [_Any!]!): [_Entity]!\n");
+        }
+        extra.push_str("  _service: _Service!\n}\n");
+        if has_entities {
+            extra.push_str("union _Entity = ");
+            for (i, member) in metadata.entity_union_members().enumerate() {
+                if i > 0 {
+                    extra.push_str(" | ");
+                }
+                extra.push_str(&member.name);
+            }
+            extra.push('\n');
+        }
 
-    let metadata = SubgraphMetadata {
-        spec,
-        links,
-        entities,
-        query_type,
+        (metadata, extra, promote_indices)
     };
 
-    let mut extra = metadata.spec.definitions_sdl(&defined);
-    extra.push_str(
-        "\"\"\"Any entity representation: an object with a `__typename` and the fields of one of its keys.\"\"\"\nscalar _Any\n",
-    );
-    extra.push_str("type _Service {\n  sdl: String\n}\n");
-    let members: Vec<&str> = metadata
-        .entity_union_members()
-        .map(|e| e.name.as_str())
-        .collect();
-    let has_query = defined.contains(&metadata.query_type);
-    extra.push_str(if has_query { "extend type " } else { "type " });
-    extra.push_str(&metadata.query_type);
-    extra.push_str(" {\n");
-    if !members.is_empty() {
-        extra.push_str("  _entities(representations: [_Any!]!): [_Entity]!\n");
+    // Promote orphan extensions in place without reallocating `definitions`.
+    for idx in promote_indices {
+        let placeholder = ast::Definition::SchemaExtension(ast::SchemaExtension {
+            directives: Vec::new(),
+            root_operation_types: Vec::new(),
+            span: ast::Span::new(0, 0),
+        });
+        let prev = std::mem::replace(&mut definitions[idx], placeholder);
+        let ast::Definition::TypeExtension(ext) = prev else {
+            unreachable!("promote_indices only records TypeExtension indices");
+        };
+        definitions[idx] = ast::Definition::Type(promote_extension(ext));
     }
-    extra.push_str("  _service: _Service!\n}\n");
-    if !members.is_empty() {
-        extra.push_str("union _Entity = ");
-        extra.push_str(&members.join(" | "));
-        extra.push('\n');
-    }
+
     let extra_doc = ast::parse_type_system(&extra)
         .into_result()
         .map_err(|errs| {

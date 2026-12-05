@@ -494,35 +494,61 @@ impl FederationSpec {
     pub fn definitions_sdl(&self, existing: &HashSet<String>) -> String {
         let mut out = String::with_capacity(2048);
         let mut key_buf = String::with_capacity(32);
+        self.write_definitions_sdl(
+            &mut out,
+            |ty| existing.contains(ty),
+            |dir| {
+                key_buf.clear();
+                key_buf.push('@');
+                key_buf.push_str(dir);
+                existing.contains(&key_buf)
+            },
+        );
+        out
+    }
 
+    /// Stream federation definitions into `out`, querying `has_type` (bare type
+    /// name) and `has_directive` (bare directive name without `@`) to skip
+    /// user-defined elements without allocating temporary lookup strings.
+    pub(crate) fn write_definitions_sdl(
+        &self,
+        out: &mut String,
+        mut has_type: impl FnMut(&str) -> bool,
+        mut has_directive: impl FnMut(&str) -> bool,
+    ) {
         if self.is_fed2() {
             let ns = &self.link_directive;
-            key_buf.clear();
-            let _ = write!(key_buf, "{ns}__Import");
-            if !existing.contains(&key_buf) {
-                let _ = writeln!(out, "scalar {ns}__Import");
+            let (import_name, purpose_name) = if ns == "link" {
+                (
+                    Cow::Borrowed("link__Import"),
+                    Cow::Borrowed("link__Purpose"),
+                )
+            } else {
+                (
+                    Cow::Owned(format!("{ns}__Import")),
+                    Cow::Owned(format!("{ns}__Purpose")),
+                )
+            };
+            if !has_type(&import_name) {
+                let _ = writeln!(out, "scalar {import_name}");
             }
-            key_buf.clear();
-            let _ = write!(key_buf, "{ns}__Purpose");
-            if !existing.contains(&key_buf) {
+            if !has_type(&purpose_name) {
                 let _ = writeln!(
                     out,
-                    "enum {ns}__Purpose {{\n  \"\"\"`SECURITY` features provide metadata necessary to securely resolve fields.\"\"\"\n  SECURITY\n  \"\"\"`EXECUTION` features provide metadata necessary for operation execution.\"\"\"\n  EXECUTION\n}}"
+                    "enum {purpose_name} {{\n  \"\"\"`SECURITY` features provide metadata necessary to securely resolve fields.\"\"\"\n  SECURITY\n  \"\"\"`EXECUTION` features provide metadata necessary for operation execution.\"\"\"\n  EXECUTION\n}}"
                 );
             }
-            key_buf.clear();
-            let _ = write!(key_buf, "@{ns}");
-            if !existing.contains(&key_buf) {
+            if !has_directive(ns) {
                 let _ = writeln!(
                     out,
-                    "directive @{ns}(url: String, as: String, for: {ns}__Purpose, import: [{ns}__Import]) repeatable on SCHEMA"
+                    "directive @{ns}(url: String, as: String, for: {purpose_name}, import: [{import_name}]) repeatable on SCHEMA"
                 );
             }
         }
 
         for t in FederationType::ALL {
             if let Some(name) = self.type_name(t)
-                && !existing.contains(name)
+                && !has_type(name)
             {
                 let _ = writeln!(out, "scalar {name}");
             }
@@ -536,17 +562,13 @@ impl FederationSpec {
             let Some(name) = self.directive_name(d) else {
                 continue;
             };
-            key_buf.clear();
-            key_buf.push('@');
-            key_buf.push_str(name);
-            if existing.contains(&key_buf) {
+            if has_directive(name) {
                 continue;
             }
             let _ = write!(out, "directive @{name}");
-            self.write_directive_signature(&mut out, d, field_set, version);
+            self.write_directive_signature(out, d, field_set, version);
             out.push('\n');
         }
-        out
     }
 
     fn write_directive_signature(
