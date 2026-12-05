@@ -35,6 +35,7 @@ pub mod error;
 pub mod executor;
 pub mod instrumentation;
 pub mod introspection;
+pub mod json;
 pub mod map;
 pub mod resolver;
 pub mod schema_builder;
@@ -52,6 +53,7 @@ pub use instrumentation::{
     FieldTimingInstrumentation, Instrumentation, MaxComplexityInstrumentation,
     MaxDepthInstrumentation,
 };
+pub use json::JsonError;
 pub use map::OrderedMap;
 pub use resolver::{
     AsyncResolver, BoxFuture, FieldResolver, FnTypeResolver, RequestData, ResolveContext,

@@ -1,4 +1,4 @@
-//! Runtime GraphQL value representation and JSON serialization/parsing helpers.
+//! Runtime GraphQL value representation and JSON serialization helpers (decoding lives in [`crate::json`]).
 
 use std::fmt;
 
