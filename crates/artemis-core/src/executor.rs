@@ -35,6 +35,9 @@ use crate::value::{JsonSink, Value};
 /// Shared static `Value::Null` for zero-allocation borrowed default field lookups.
 const NULL_VALUE: Value = Value::Null;
 
+/// Shared empty argument map for [`FieldResolver::resolve_taking_args`].
+const EMPTY_ARGS: OrderedMap<String, Value> = OrderedMap::new();
+
 /// Request parameters for executing a GraphQL document against a [`Schema`].
 pub struct ExecutionRequest {
     /// GraphQL document source text (ignored when calling [`execute_document`] directly).
@@ -2584,7 +2587,7 @@ fn execute_compiled_fields_hybrid_owned<'a>(
                         field_def,
                         field_node: owned_nodes.first(),
                         field_nodes: owned_nodes.as_slice(),
-                        arguments: &arguments,
+                        arguments: &EMPTY_ARGS,
                         variables: &ctx.variables,
                         path: &owned_path,
                         data: ctx.data,
@@ -2592,9 +2595,30 @@ fn execute_compiled_fields_hybrid_owned<'a>(
                         fragments: &ctx.fragments,
                         errors: &ctx.errors,
                     };
-                    let outcome_res = match resolver.resolve(rctx) {
-                        ResolveFuture::Ready(res) => res,
-                        ResolveFuture::Pending(fut) => fut.await,
+                    let outcome_res = match resolver.resolve_taking_args(rctx, arguments) {
+                        Ok(ResolveFuture::Ready(res)) => res,
+                        Ok(ResolveFuture::Pending(fut)) => fut.await,
+                        Err(arguments) => {
+                            let rctx = ResolveContext {
+                                schema: ctx.schema,
+                                parent: &owned_parent,
+                                parent_type: object_type,
+                                field_def,
+                                field_node: owned_nodes.first(),
+                                field_nodes: owned_nodes.as_slice(),
+                                arguments: &arguments,
+                                variables: &ctx.variables,
+                                path: &owned_path,
+                                data: ctx.data,
+                                operation: ctx.operation,
+                                fragments: &ctx.fragments,
+                                errors: &ctx.errors,
+                            };
+                            match resolver.resolve(rctx) {
+                                ResolveFuture::Ready(res) => res,
+                                ResolveFuture::Pending(fut) => fut.await,
+                            }
+                        }
                     };
                     finish_resolved_saved_async(
                         ctx,
@@ -3177,7 +3201,7 @@ fn execute_field_step<'a>(
                 field_def,
                 field_node: owned_nodes.first(),
                 field_nodes: owned_nodes.as_slice(),
-                arguments: &arguments,
+                arguments: &EMPTY_ARGS,
                 variables: &ctx.variables,
                 path: &owned_path,
                 data: ctx.data,
@@ -3185,9 +3209,30 @@ fn execute_field_step<'a>(
                 fragments: &ctx.fragments,
                 errors: &ctx.errors,
             };
-            let resolved = match resolver.resolve(rctx) {
-                ResolveFuture::Ready(res) => res,
-                ResolveFuture::Pending(fut) => fut.await,
+            let resolved = match resolver.resolve_taking_args(rctx, arguments) {
+                Ok(ResolveFuture::Ready(res)) => res,
+                Ok(ResolveFuture::Pending(fut)) => fut.await,
+                Err(arguments) => {
+                    let rctx = ResolveContext {
+                        schema: ctx.schema,
+                        parent: &owned_parent,
+                        parent_type,
+                        field_def,
+                        field_node: owned_nodes.first(),
+                        field_nodes: owned_nodes.as_slice(),
+                        arguments: &arguments,
+                        variables: &ctx.variables,
+                        path: &owned_path,
+                        data: ctx.data,
+                        operation: ctx.operation,
+                        fragments: &ctx.fragments,
+                        errors: &ctx.errors,
+                    };
+                    match resolver.resolve(rctx) {
+                        ResolveFuture::Ready(res) => res,
+                        ResolveFuture::Pending(fut) => fut.await,
+                    }
+                }
             };
             finish_resolved_saved_async(
                 ctx,
