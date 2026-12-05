@@ -569,8 +569,24 @@ fn load_cached(manifest_dir: &Path, paths: &[String]) -> Result<Schema, String> 
     static CACHE: OnceLock<SchemaCache> = OnceLock::new();
     let roots: Vec<PathBuf> = paths.iter().map(|p| manifest_dir.join(p)).collect();
     let mut files = Vec::new();
-    for root in &roots {
-        collect_files(root, &mut files)?;
+    // Errors name files the way the user wrote their paths.
+    let mut names = Vec::new();
+    for (given, root) in paths.iter().zip(&roots) {
+        let before = files.len();
+        collect_files(root, &mut files).map_err(|e| {
+            e.replace(
+                &root.display().to_string(),
+                &format!("`{given}` ({})", root.display()),
+            )
+        })?;
+        for f in &files[before..] {
+            names.push(match f.strip_prefix(root) {
+                Ok(rest) if !rest.as_os_str().is_empty() => {
+                    format!("{}/{}", given.trim_end_matches('/'), rest.display())
+                }
+                _ => given.clone(),
+            });
+        }
     }
     if files.is_empty() {
         return Err(format!(
@@ -601,10 +617,10 @@ fn load_cached(manifest_dir: &Path, paths: &[String]) -> Result<Schema, String> 
         return Ok(schema.clone());
     }
     let mut texts = Vec::with_capacity(files.len());
-    for f in &files {
+    for (f, name) in files.iter().zip(names) {
         let text = std::fs::read_to_string(f)
-            .map_err(|e| format!("cannot read schema file {}: {e}", f.display()))?;
-        texts.push((f.display().to_string(), text));
+            .map_err(|e| format!("cannot read schema file {name}: {e}"))?;
+        texts.push((name, text));
     }
     let sources: Vec<(&str, &str)> = texts
         .iter()

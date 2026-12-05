@@ -1,0 +1,55 @@
+extend schema
+  @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+
+scalar DateTime
+
+type Query {
+  book(id: ID!): Book
+  books(first: Int = 10, genre: Genre, filter: BookFilter): [Book!]!
+  count: Int!
+  titles: [String!]!
+  rating(id: ID!): Float
+}
+
+type Mutation {
+  addBook(input: BookInput!): Book!
+}
+
+interface Node {
+  id: ID!
+}
+
+type Book implements Node @key(fields: "id") {
+  id: ID!
+  title: String!
+  genre: Genre!
+  published: DateTime
+  author: Author!
+}
+
+type Author @key(fields: "id") {
+  id: ID!
+  name: String!
+}
+
+type Shelf {
+  label: String!
+}
+
+enum Genre {
+  SCIENCE_FICTION
+  POETRY
+  HISTORY
+}
+
+input BookFilter {
+  titleContains: String
+  limit: Int! = 10
+}
+
+input BookInput {
+  title: String!
+  genre: Genre!
+  published: DateTime
+  pages: Int!
+}

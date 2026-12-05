@@ -470,6 +470,29 @@ fn registration(
     errors: &mut Errors,
     ret_span: Span,
 ) -> TokenStream {
+    let call = registration_call(target, f, cx, callee, errors, ret_span);
+    if f.receiver {
+        // Each closure owns its handle on the shared `self`.
+        quote! {
+            let __artemis_builder = {
+                let __artemis_this = ::std::sync::Arc::clone(&__artemis_this);
+                #call
+                __artemis_builder
+            };
+        }
+    } else {
+        call
+    }
+}
+
+fn registration_call(
+    target: &Target,
+    f: &Func,
+    cx: &Context,
+    callee: TokenStream,
+    errors: &mut Errors,
+    ret_span: Span,
+) -> TokenStream {
     let krate = &cx.krate;
     let type_name = match target {
         Target::Root { .. } => String::new(),
@@ -563,6 +586,15 @@ fn registration(
     }
 }
 
+/// The span of an item's first token (its keyword, visibility or first
+/// attribute), for "wrong kind of item" errors.
+fn first_span(item: &TokenStream) -> Span {
+    item.clone()
+        .into_iter()
+        .next()
+        .map_or_else(Span::call_site, |t| t.span())
+}
+
 fn marker_of(attr: &syn::Attribute) -> Option<Marker> {
     attr.path()
         .segments
@@ -583,7 +615,7 @@ pub(crate) fn resolvers(attr: TokenStream, item: TokenStream) -> TokenStream {
     let mut errors = Errors::default();
     let Ok(mut imp) = syn::parse2::<ItemImpl>(item.clone()) else {
         let e = syn::Error::new(
-            Span::call_site(),
+            first_span(&item),
             "#[resolvers] goes on an inherent `impl` block: `#[resolvers] impl MyResolvers { ... }`",
         );
         let mut out = item;
@@ -732,7 +764,7 @@ pub(crate) fn function(marker: Marker, attr: TokenStream, item: TokenStream) -> 
     let mut errors = Errors::default();
     let Ok(mut item_fn) = syn::parse2::<ItemFn>(item.clone()) else {
         let e = syn::Error::new(
-            Span::call_site(),
+            first_span(&item),
             format!(
                 "{} goes on a function (or on a method inside a #[resolvers] impl block)",
                 marker.attr()
@@ -776,9 +808,14 @@ pub(crate) fn function(marker: Marker, attr: TokenStream, item: TokenStream) -> 
         let ident = &f.ident;
         stmt = registration(&target, &f, &cx, quote!(#ident), &mut errors, ret);
     } else {
-        // Still strip helper attributes so the function itself compiles.
-        let mut scratch = Errors::default();
-        func::parse(&mut item_fn.sig, Site::Resolver, &mut scratch);
+        // Still check (and strip) the parameters, so every problem is
+        // reported at once and the function itself compiles.
+        let site = if marker == Marker::Entity {
+            Site::EntitySingle
+        } else {
+            Site::Resolver
+        };
+        func::parse(&mut item_fn.sig, site, &mut errors);
     }
     let krate = &cx.krate;
     let vis = &item_fn.vis;
