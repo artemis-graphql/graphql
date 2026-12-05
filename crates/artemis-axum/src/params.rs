@@ -5,7 +5,7 @@ use std::borrow::Cow;
 
 use artemis_core::json::{self, TopLevel};
 use artemis_core::{OrderedMap, Value};
-use artemis_parser::{Definition, OperationType};
+use artemis_parser::{Definition, Lexer, OperationType, TokenKind};
 use artemis_server::Request;
 use http::HeaderMap;
 use http::header::CONTENT_TYPE;
@@ -234,8 +234,9 @@ fn percent_decode(input: &str) -> Result<Cow<'_, str>, GraphQLRejection> {
 /// a mutation. Unparsable documents and unknown operations return `false`:
 /// execution reports those errors itself.
 pub(crate) fn selects_mutation(query: &str, operation_name: Option<&str>) -> bool {
-    // Cheap pre-check: a mutation needs the keyword somewhere.
-    if !query.contains("mutation") {
+    // The server parses the document again to execute it, so parse it here
+    // only when it may hold a mutation at all.
+    if !may_define_mutation(query) {
         return false;
     }
     let Ok(document) = artemis_parser::parse(query).into_result() else {
@@ -256,6 +257,36 @@ pub(crate) fn selects_mutation(query: &str, operation_name: Option<&str>) -> boo
         operations.next().map_or(first, |_| None)
     };
     selected.is_some_and(|op| op.operation_type == OperationType::Mutation)
+}
+
+/// `false` when `query` certainly defines no mutation operation: an
+/// operation starts at the top level (outside every `{ }`), so a mutation
+/// needs the `mutation` keyword there as a name token. Tokens come from
+/// the parser's own lexer (strings, block strings and comments skipped
+/// exactly as the parser skips them); a lexical error or an unbalanced `}`
+/// answers `true`, leaving the decision to the parser.
+fn may_define_mutation(query: &str) -> bool {
+    // Cheaper still: the keyword's letters must be there.
+    if !query.contains("mutation") {
+        return false;
+    }
+    let mut lexer = Lexer::new(query);
+    let mut depth = 0usize;
+    loop {
+        let Ok(token) = lexer.next_token() else {
+            return true;
+        };
+        match token.kind {
+            TokenKind::Eof => return false,
+            TokenKind::BraceL => depth += 1,
+            TokenKind::BraceR => match depth.checked_sub(1) {
+                Some(d) => depth = d,
+                None => return true,
+            },
+            TokenKind::Name if depth == 0 && token.text == "mutation" => return true,
+            _ => {}
+        }
+    }
 }
 
 #[cfg(test)]
@@ -400,6 +431,68 @@ mod tests {
             outcome(from_json_body(bad_utf8)),
             outcome(reference_from_json_body(bad_utf8))
         );
+    }
+
+    /// What `selects_mutation` answered before the lexical pre-check: parse
+    /// whenever the word appears.
+    fn reference_selects_mutation(query: &str, operation_name: Option<&str>) -> bool {
+        let Ok(document) = artemis_parser::parse(query).into_result() else {
+            return false;
+        };
+        let mut operations = document.definitions.iter().filter_map(|d| {
+            if let Definition::Operation(op) = d {
+                Some(op)
+            } else {
+                None
+            }
+        });
+        let selected = if let Some(name) = operation_name {
+            operations.find(|op| op.name.as_ref().is_some_and(|n| n.as_str() == name))
+        } else {
+            let first = operations.next();
+            operations.next().map_or(first, |_| None)
+        };
+        selected.is_some_and(|op| op.operation_type == OperationType::Mutation)
+    }
+
+    #[test]
+    fn mutation_pre_check_never_hides_a_mutation() {
+        let documents = [
+            "mutation { a }",
+            "mutation M { a }",
+            "  # c\n mutation{a}",
+            "\u{feff}mutation { a }",
+            "query Q { a } mutation M { b }",
+            "mutation M { b } query Q { a }",
+            "{ mutation }",
+            "{ a { mutation: b } }",
+            "query { a(arg: \"mutation { x }\") }",
+            "query { a(arg: \"\"\"\n mutation { x } \\\"\"\" mutation\"\"\") }",
+            "# mutation { a }\n{ a }",
+            "query Q($m: mutation) { a }",
+            "fragment F on mutation { a } { ...F }",
+            "query mutation { a }",
+            "query Q { a } mutation",
+            "{ a } } mutation { b }",
+            "{ a(x: \"unterminated) } mutation { b }",
+            "mutationX { a }",
+            "{ a } mutations { b }",
+            "subscription { mutation }",
+            "query Q { a } mutation M { b } mutation N { c }",
+        ];
+        for doc in documents {
+            for name in [None, Some("Q"), Some("M"), Some("N"), Some("mutation")] {
+                assert_eq!(
+                    selects_mutation(doc, name),
+                    reference_selects_mutation(doc, name),
+                    "{doc:?} {name:?}"
+                );
+            }
+        }
+        // The pre-check itself: no parse for words below the top level.
+        assert!(!may_define_mutation("{ a { mutation: b } }"));
+        assert!(!may_define_mutation("{ a(arg: \"mutation\") } # mutation"));
+        assert!(may_define_mutation("query Q { a } mutation M { b }"));
     }
 
     #[test]
