@@ -28,6 +28,16 @@ fn main() {
             measure_allocs(|| black_box(json::parse_slice(black_box(text.as_bytes())).unwrap()));
         rows.push((format!("{name} ({} bytes)", text.len()), report));
     }
+    let small = corpus::SMALL_REQUEST.as_bytes();
+    let (_, report) = measure_allocs(|| {
+        let mut kept = Vec::with_capacity(4);
+        json::parse_object_members(black_box(small), |_, v| kept.push(v)).unwrap();
+        black_box(kept)
+    });
+    rows.push((
+        format!("small_request, members ({} bytes)", small.len()),
+        report,
+    ));
     println!("\n=== artemis-core JSON decoder: allocations per document ===");
     let table: Vec<_> = rows.iter().map(|(n, r)| (n.as_str(), 1, *r)).collect();
     print_alloc_table(&table);

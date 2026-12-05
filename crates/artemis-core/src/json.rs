@@ -17,6 +17,9 @@
 //! | array | [`Value::List`] |
 //! | object | [`Value::Object`] (member order kept; a repeated key keeps its first position and its last value) |
 //!
+//! [`parse_object_members`] decodes an object's members one by one without
+//! building the object, for readers that pick out a few known keys.
+//!
 //! The decoder never produces [`Value::Enum`]. It rejects everything
 //! RFC 8259 does not allow (trailing commas, comments, leading zeros, lone
 //! surrogates in `\u` escapes, unescaped control characters, trailing
@@ -36,6 +39,7 @@
 //!
 //! [RFC 8259]: https://www.rfc-editor.org/rfc/rfc8259
 
+use std::borrow::Cow;
 use std::fmt;
 
 use crate::map::OrderedMap;
@@ -94,12 +98,7 @@ pub fn parse_slice(input: &[u8]) -> Result<Value, JsonError> {
 /// Parse a complete JSON text into a [`Value`], allowing at most
 /// `max_depth` nested arrays/objects (`0` accepts only scalars).
 pub fn parse_with_max_depth(input: &str, max_depth: usize) -> Result<Value, JsonError> {
-    let mut parser = Parser {
-        bytes: input.as_bytes(),
-        src: input,
-        pos: 0,
-        depth_left: max_depth,
-    };
+    let mut parser = Parser::new(input, max_depth);
     parser.skip_ws();
     let value = parser.value()?;
     parser.skip_ws();
@@ -107,6 +106,73 @@ pub fn parse_with_max_depth(input: &str, max_depth: usize) -> Result<Value, Json
         return Err(parser.err("unexpected trailing characters"));
     }
     Ok(value)
+}
+
+/// The top level of a JSON text decoded by [`parse_object_members`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum TopLevel {
+    /// An object: its members were passed to the callback.
+    Object,
+    /// Any other value (an array, a string, …), returned whole.
+    Other(Value),
+}
+
+/// Parse UTF-8 bytes whose top level is expected to be an object, passing
+/// each member's key and decoded value to `member` instead of building the
+/// object.
+///
+/// This is for readers that pick a few known members out of a document
+/// (like a GraphQL-over-HTTP body's `query`, `operationName`, `variables`
+/// and `extensions`): the top-level object is never built and keys without
+/// escapes are never copied. Values are decoded as by [`parse_slice`].
+///
+/// Members are passed in document order, each occurrence of a repeated
+/// key included (where [`parse`] keeps the first position and the last
+/// value). The whole input is checked: on a syntax error the result is the
+/// [`JsonError`] [`parse_slice`] would report, and `member` may already
+/// have seen the members before it. When the top level is not an object,
+/// `member` is never called and the value is returned as
+/// [`TopLevel::Other`]. Nesting is limited to [`DEFAULT_MAX_DEPTH`], the
+/// top-level object counting as one level.
+///
+/// ```
+/// use artemis_core::json::{self, TopLevel};
+/// use artemis_core::Value;
+///
+/// let mut query = None;
+/// let top = json::parse_object_members(br#"{"query": "{ a }", "other": [1]}"#, |key, value| {
+///     if key == "query" {
+///         query = Some(value);
+///     }
+/// })
+/// .unwrap();
+/// assert_eq!(top, TopLevel::Object);
+/// assert_eq!(query, Some(Value::from("{ a }")));
+///
+/// let top = json::parse_object_members(b"[1]", |_, _| unreachable!()).unwrap();
+/// assert_eq!(top, TopLevel::Other(Value::List(vec![Value::Int(1)])));
+/// ```
+pub fn parse_object_members(
+    input: &[u8],
+    mut member: impl FnMut(&str, Value),
+) -> Result<TopLevel, JsonError> {
+    let input = match std::str::from_utf8(input) {
+        Ok(s) => s,
+        Err(e) => return Err(JsonError::new("invalid UTF-8", e.valid_up_to())),
+    };
+    let mut parser = Parser::new(input, DEFAULT_MAX_DEPTH);
+    parser.skip_ws();
+    let top = if parser.peek() == Some(b'{') {
+        parser.object_with(Parser::string_cow, |key, value| member(&key, value))?;
+        TopLevel::Object
+    } else {
+        TopLevel::Other(parser.value()?)
+    };
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() {
+        return Err(parser.err("unexpected trailing characters"));
+    }
+    Ok(top)
 }
 
 impl Value {
@@ -123,7 +189,16 @@ struct Parser<'a> {
     depth_left: usize,
 }
 
-impl Parser<'_> {
+impl<'a> Parser<'a> {
+    const fn new(src: &'a str, max_depth: usize) -> Self {
+        Self {
+            bytes: src.as_bytes(),
+            src,
+            pos: 0,
+            depth_left: max_depth,
+        }
+    }
+
     #[inline]
     const fn err(&self, message: &'static str) -> JsonError {
         JsonError::new(message, self.pos)
@@ -201,14 +276,28 @@ impl Parser<'_> {
     }
 
     fn object(&mut self) -> Result<Value, JsonError> {
+        let mut map = OrderedMap::new();
+        self.object_with(Self::string, |key, value| {
+            map.insert(key, value);
+        })?;
+        Ok(Value::Object(map))
+    }
+
+    /// Decode the object at `pos`, passing each member to `member` in
+    /// document order, its key decoded by `key`.
+    #[inline]
+    fn object_with<K>(
+        &mut self,
+        key: impl Fn(&mut Self) -> Result<K, JsonError>,
+        mut member: impl FnMut(K, Value),
+    ) -> Result<(), JsonError> {
         self.enter()?;
         self.pos += 1; // '{'
-        let mut map = OrderedMap::new();
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
             self.depth_left += 1;
-            return Ok(Value::Object(map));
+            return Ok(());
         }
         loop {
             self.skip_ws();
@@ -219,7 +308,7 @@ impl Parser<'_> {
                     self.err("expected a string key")
                 });
             }
-            let key = self.string()?;
+            let key = key(self)?;
             self.skip_ws();
             if self.peek() != Some(b':') {
                 return Err(self.err("expected ':'"));
@@ -227,7 +316,7 @@ impl Parser<'_> {
             self.pos += 1;
             self.skip_ws();
             let value = self.value()?;
-            map.insert(key, value);
+            member(key, value);
             self.skip_ws();
             match self.peek() {
                 Some(b',') => self.pos += 1,
@@ -240,7 +329,7 @@ impl Parser<'_> {
             }
         }
         self.depth_left += 1;
-        Ok(Value::Object(map))
+        Ok(())
     }
 
     fn string(&mut self) -> Result<String, JsonError> {
@@ -295,6 +384,21 @@ impl Parser<'_> {
                 }
             }
         }
+    }
+
+    /// [`Parser::string`], borrowed from the input when there are no
+    /// escapes.
+    #[inline]
+    fn string_cow(&mut self) -> Result<Cow<'a, str>, JsonError> {
+        let open = self.pos;
+        let start = open + 1;
+        let end = scan_string(self.bytes, start);
+        if self.bytes.get(end) == Some(&b'"') {
+            self.pos = end + 1;
+            return Ok(Cow::Borrowed(&self.src[start..end]));
+        }
+        // Escapes (or an error): decode it the usual way.
+        self.string().map(Cow::Owned)
     }
 
     fn hex4(&mut self) -> Result<u32, JsonError> {
@@ -743,6 +847,68 @@ mod tests {
             let stop = b == b'"' || b == b'\\';
             assert_eq!(scan_string(&[b; 9], 0) == 0, stop, "{b:#x}");
         }
+    }
+
+    /// `parse_object_members`, as `(members, top level)`.
+    fn members(input: &str) -> Result<(Vec<(String, Value)>, TopLevel), JsonError> {
+        let mut seen = Vec::new();
+        let top = parse_object_members(input.as_bytes(), |k, v| seen.push((k.to_owned(), v)))?;
+        Ok((seen, top))
+    }
+
+    #[test]
+    fn object_members_in_document_order() {
+        let (seen, top) =
+            members(r#" {"b": [1, {"c": null}], "a\u00e9": {}, "b": "again", "": 1.5} "#).unwrap();
+        assert_eq!(top, TopLevel::Object);
+        assert_eq!(
+            seen,
+            vec![
+                ("b".to_owned(), ok(r#"[1, {"c": null}]"#)),
+                ("aé".to_owned(), ok("{}")),
+                ("b".to_owned(), Value::from("again")),
+                (String::new(), Value::Float(1.5)),
+            ]
+        );
+        assert_eq!(members("{}").unwrap(), (vec![], TopLevel::Object));
+        for other in ["[1, 2]", "\"s\"", "null", "-3"] {
+            assert_eq!(
+                members(other).unwrap(),
+                (vec![], TopLevel::Other(ok(other)))
+            );
+        }
+    }
+
+    #[test]
+    fn object_members_report_what_parse_reports() {
+        // Every rejected input gives the same error as `parse_slice`.
+        for input in [
+            "",
+            "{",
+            "{\"a\":1,}",
+            "{\"a\" 1}",
+            "{\"a\":1",
+            "{a:1}",
+            "{} x",
+            "{\"a\":[1,]}",
+            "[1 2]",
+            "\"\\x\"",
+            "{\"a\":\"\\ud800\"}",
+            "{\"a\":01}",
+            "{\"\u{1}\":1}",
+        ] {
+            let expected = parse_slice(input.as_bytes()).expect_err(input);
+            assert_eq!(members(input).expect_err(input), expected, "{input:?}");
+        }
+        let e = parse_object_members(b"{\"\xff\":1}", |_, _| {}).unwrap_err();
+        assert_eq!((e.message(), e.offset()), ("invalid UTF-8", 2));
+        // The top-level object counts towards the depth limit.
+        let deep = |n: usize| format!("{{\"a\":{}{}}}", "[".repeat(n), "]".repeat(n));
+        assert!(members(&deep(DEFAULT_MAX_DEPTH - 1)).is_ok());
+        assert_eq!(
+            members(&deep(DEFAULT_MAX_DEPTH)).unwrap_err(),
+            parse(&deep(DEFAULT_MAX_DEPTH)).unwrap_err()
+        );
     }
 
     #[test]

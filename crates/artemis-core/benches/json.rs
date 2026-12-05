@@ -36,6 +36,17 @@ fn bench_decode(c: &mut Criterion) {
             b.iter(|| black_box(json::parse_slice(black_box(text.as_bytes())).unwrap()));
         });
     }
+    // The same small body read member by member, as a transport does:
+    // no top-level object, no copies of the keys.
+    let small = corpus::SMALL_REQUEST.as_bytes();
+    group.throughput(Throughput::Bytes(small.len() as u64));
+    group.bench_function("small_request_members", |b| {
+        b.iter(|| {
+            let mut kept = Vec::with_capacity(4);
+            json::parse_object_members(black_box(small), |_, v| kept.push(v)).unwrap();
+            black_box(kept)
+        });
+    });
     group.finish();
 }
 
