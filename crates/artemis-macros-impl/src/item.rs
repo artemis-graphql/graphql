@@ -12,9 +12,13 @@ use syn::{Ident, ImplItem, ItemFn, ItemImpl, LitStr, Type};
 use crate::args::{Args, Positional};
 use crate::check;
 use crate::diag::Errors;
+use crate::forms::{
+    EntityError, EntityKind, EntitySym, EntityType, NameRule, Naming, NamingError, Pos1,
+    decide_entity, decide_naming,
+};
 use crate::func::{self, Func, Gen, Role, Site};
 use crate::names::{did_you_mean, to_camel_case};
-use crate::sdl::{FieldInfo, Kind, Root, Schema, SchemaSource};
+use crate::sdl::{FieldInfo, Kind, Loaded, Root, Schema, SchemaSource};
 use crate::types::{Shape, unwrap_named};
 
 /// Which attribute a function carries.
@@ -38,6 +42,15 @@ impl Marker {
             "resolver" => Some(Self::Resolver),
             "entity" => Some(Self::Entity),
             _ => None,
+        }
+    }
+
+    /// The site parameters are checked for when the target is unknown
+    /// (its arguments are wrong): the most permissive one of the marker.
+    const fn fallback_site(self) -> Site {
+        match self {
+            Self::Entity => Site::EntitySingle,
+            Self::Query | Self::Mutation | Self::Resolver => Site::Resolver,
         }
     }
 
@@ -124,9 +137,10 @@ fn krate(args: &Args) -> TokenStream {
         .map_or_else(|| quote!(::artemis_server), ToTokens::to_token_stream)
 }
 
-fn load_schema(args: &Args, span: Span, errors: &mut Errors) -> Option<Schema> {
-    let source = errors.take(SchemaSource::from_args(args, span))?;
-    errors.take(source.load()).flatten()
+fn load_schema(args: &Args, span: Span, errors: &mut Errors) -> Loaded {
+    errors
+        .take(SchemaSource::from_args(args, span).and_then(|s| s.load()))
+        .unwrap_or_default()
 }
 
 /// Parse a marker's arguments into a target.
@@ -159,20 +173,40 @@ fn target(
         ));
     }
     let default_name = || (to_camel_case(&func_ident.to_string()), func_ident.span());
+    let first = args.positional.first();
+    let key_span = |key: &str| args.get(key).map_or_else(Span::call_site, |n| n.key.span());
     match marker {
         Marker::Query | Marker::Mutation => {
             args.check(what, &allowed(&["name"]), 1)?;
-            let (field, span) = match (args.positional.first(), args.str("name")?.as_ref()) {
-                (Some(Positional::Str(s)), _) | (None, Some(s)) => (s.value(), s.span()),
-                (Some(p), _) => {
+            let name = args.str("name")?;
+            let (field, span) = match decide_naming(
+                NameRule::RootField,
+                Pos1::of(first),
+                name.is_some(),
+            ) {
+                Naming::Positional => match first {
+                    Some(Positional::Str(s)) => (s.value(), s.span()),
+                    _ => unreachable!("decided from a positional string"),
+                },
+                Naming::Key => {
+                    let n = name.expect("decided from `name`");
+                    (n.value(), n.span())
+                }
+                Naming::Default => default_name(),
+                Naming::Error(NamingError::Twice) => {
                     return Err(syn::Error::new(
-                        p.span(),
+                        key_span("name"),
+                        "the field is named twice: keep either the string or `name = \"...\"`",
+                    ));
+                }
+                Naming::Error(_) => {
+                    return Err(syn::Error::new(
+                        first.map_or_else(Span::call_site, Positional::span),
                         format!(
                             "{what} takes the field name as a string: {what}(\"productBySku\") or {what}(name = \"productBySku\")"
                         ),
                     ));
                 }
-                (None, None) => default_name(),
             };
             let root = if marker == Marker::Query {
                 Root::Query
@@ -184,40 +218,48 @@ fn target(
         Marker::Resolver => {
             args.check(what, &allowed(&["name"]), 1)?;
             let name = args.str("name")?;
-            let (ty, field) = match args.positional.first() {
-                Some(Positional::Path(p)) if p.len() == 2 => {
-                    if let Some(n) = &name {
-                        return Err(syn::Error::new(
-                            n.span(),
-                            "the field is already named by `Type.field`",
-                        ));
-                    }
-                    (p[0].clone(), Some((p[1].to_string(), p[1].span())))
+            let rule = NameRule::Resolver {
+                default_type: cx.default_type.is_some(),
+            };
+            let naming = decide_naming(rule, Pos1::of(first), name.is_some());
+            let ty = match (first, &cx.default_type) {
+                (Some(Positional::Path(p)), _) => p[0].clone(),
+                (None, Some(t)) => t.clone(),
+                _ => func_ident.clone(),
+            };
+            let (field, field_span) = match naming {
+                Naming::Positional => match first {
+                    Some(Positional::Path(p)) => (p[1].to_string(), p[1].span()),
+                    _ => unreachable!("decided from `Type.field`"),
+                },
+                Naming::Key => {
+                    let n = name.expect("decided from `name`");
+                    (n.value(), n.span())
                 }
-                Some(Positional::Path(p)) => (p[0].clone(), None),
-                Some(Positional::Str(s)) => {
+                Naming::Default => default_name(),
+                Naming::Error(NamingError::FieldTwice) => {
                     return Err(syn::Error::new(
-                        s.span(),
+                        key_span("name"),
+                        "the field is already named by `Type.field`",
+                    ));
+                }
+                Naming::Error(NamingError::ExpectedType) => {
+                    return Err(syn::Error::new(
+                        first.map_or_else(Span::call_site, Positional::span),
                         "name the type without quotes: #[resolver(Product)] or #[resolver(Product.warehouse)]",
                     ));
                 }
-                None => match &cx.default_type {
-                    Some(t) => (t.clone(), None),
-                    None => {
-                        return Err(syn::Error::new(
-                            func_ident.span(),
-                            if free {
-                                "name the field's type: #[resolver(Product)] or #[resolver(Product.warehouse)]"
-                            } else {
-                                "name the field's type: #[resolver(Product)], or give the impl a default with #[resolvers(Product)]"
-                            },
-                        ));
-                    }
-                },
+                Naming::Error(_) => {
+                    return Err(syn::Error::new(
+                        func_ident.span(),
+                        if free {
+                            "name the field's type: #[resolver(Product)] or #[resolver(Product.warehouse)]"
+                        } else {
+                            "name the field's type: #[resolver(Product)], or give the impl a default with #[resolvers(Product)]"
+                        },
+                    ));
+                }
             };
-            let (field, field_span) = field
-                .or_else(|| name.map(|n| (n.value(), n.span())))
-                .unwrap_or_else(default_name);
             Ok(Target::Field {
                 ty_span: ty.span(),
                 ty: ty.to_string(),
@@ -227,55 +269,70 @@ fn target(
         }
         Marker::Entity => {
             args.check(what, &allowed(&["loader", "loader_name"]), 2)?;
-            let mut ty = None;
-            let mut batch = None;
-            for p in &args.positional {
-                match p {
-                    Positional::Path(path)
-                        if path.len() == 1 && path[0] == "batch" && ty.is_some() =>
-                    {
-                        batch = Some(path[0].span());
-                    }
-                    Positional::Path(path) if path.len() == 1 && ty.is_none() => {
-                        ty = Some(path[0].clone());
-                    }
-                    other => {
-                        return Err(syn::Error::new(
-                            other.span(),
-                            "expected #[entity(Type)], #[entity(Type, batch)] or #[entity(Type, loader = L)]",
-                        ));
-                    }
-                }
-            }
-            let ty = ty.or_else(|| cx.default_type.clone()).ok_or_else(|| {
-                syn::Error::new(
-                    func_ident.span(),
-                    "name the entity type: #[entity(Product)]",
-                )
-            })?;
             let loader = args.ty("loader").cloned().map(Box::new);
             let loader_name = args.str("loader_name")?;
-            let mode = match (batch, loader) {
-                (Some(span), Some(_)) => {
+            let syms: Vec<EntitySym> = args.positional.iter().map(EntitySym::of).collect();
+            let decided = decide_entity(
+                &syms,
+                loader.is_some(),
+                loader_name.is_some(),
+                cx.default_type.is_some(),
+            );
+            let (ty_from, kind) = match decided {
+                Ok(d) => d,
+                Err(EntityError::Form) => {
+                    let bad = args
+                        .positional
+                        .iter()
+                        .enumerate()
+                        .find(|(i, p)| match (i, EntitySym::of(p)) {
+                            (0, EntitySym::Ident) | (1, EntitySym::Batch) => false,
+                            (0, EntitySym::Batch) => syms.len() > 1,
+                            _ => true,
+                        })
+                        .map_or_else(Span::call_site, |(_, p)| p.span());
                     return Err(syn::Error::new(
-                        span,
+                        bad,
+                        "expected #[entity(Type)], #[entity(Type, batch)] or #[entity(Type, loader = L)]",
+                    ));
+                }
+                Err(EntityError::NoType) => {
+                    return Err(syn::Error::new(
+                        func_ident.span(),
+                        if syms.is_empty() {
+                            "name the entity type: #[entity(Product)]"
+                        } else {
+                            "name the entity type: #[entity(Product, batch)] (`batch` is a keyword, not a type)"
+                        },
+                    ));
+                }
+                Err(EntityError::BatchAndLoader) => {
+                    return Err(syn::Error::new(
+                        args.flag("batch").unwrap_or_else(Span::call_site),
                         "`batch` and `loader` are exclusive: a dataloader batches already",
                     ));
                 }
-                (Some(_), None) => EntityMode::Batch,
-                (None, Some(loader)) => EntityMode::Loader {
-                    loader,
+                Err(EntityError::LoaderNameWithoutLoader) => {
+                    return Err(syn::Error::new(
+                        key_span("loader_name"),
+                        "`loader_name` needs `loader = L`",
+                    ));
+                }
+            };
+            let ty = match ty_from {
+                EntityType::Positional => match first.and_then(Positional::as_ident) {
+                    Some(i) => i.clone(),
+                    None => unreachable!("decided from a type name"),
+                },
+                EntityType::Default => cx.default_type.clone().expect("decided from the default"),
+            };
+            let mode = match kind {
+                EntityKind::Single => EntityMode::Single,
+                EntityKind::Batch => EntityMode::Batch,
+                EntityKind::Loader => EntityMode::Loader {
+                    loader: loader.expect("decided from `loader`"),
                     name: loader_name,
                 },
-                (None, None) => {
-                    if let Some(n) = loader_name {
-                        return Err(syn::Error::new(
-                            n.span(),
-                            "`loader_name` needs `loader = L`",
-                        ));
-                    }
-                    EntityMode::Single
-                }
             };
             Ok(Target::Entity {
                 ty_span: ty.span(),
@@ -622,11 +679,13 @@ pub(crate) fn resolvers(attr: TokenStream, item: TokenStream) -> TokenStream {
         out.extend(e.to_compile_error());
         return out;
     };
-    let args = match Args::parse_tokens(attr) {
-        Ok(a) => a,
+    // Unparsable arguments are reported once; nothing is derived from
+    // them (`spec/Expansion.tla`, `NoSpuriousTargetError`).
+    let (args, args_ok) = match Args::parse_tokens(attr) {
+        Ok(a) => (a, true),
         Err(e) => {
             errors.push(e);
-            Args::default()
+            (Args::default(), false)
         }
     };
     errors.take(args.check("#[resolvers]", &["schema", "crate"], 1));
@@ -650,10 +709,11 @@ pub(crate) fn resolvers(attr: TokenStream, item: TokenStream) -> TokenStream {
     if !imp.generics.params.is_empty() {
         errors.spanned(&imp.generics, "#[resolvers] impl blocks cannot be generic");
     }
-    let schema = load_schema(&args, imp.self_ty.span(), &mut errors);
+    let loaded = load_schema(&args, imp.self_ty.span(), &mut errors);
+    let tracking = loaded.tracking();
     let cx = Context {
         krate: krate(&args),
-        schema,
+        schema: loaded.schema,
         default_type,
     };
     let mut stmts = Vec::new();
@@ -683,14 +743,21 @@ pub(crate) fn resolvers(attr: TokenStream, item: TokenStream) -> TokenStream {
         method
             .attrs
             .push(syn::parse_quote!(#[allow(clippy::needless_pass_by_value)]));
-        let Some(margs) = errors.take(match &attr.meta {
+        let margs = errors.take(match &attr.meta {
             syn::Meta::Path(_) => Ok(Args::default()),
             _ => Args::from_attr(&attr),
-        }) else {
-            continue;
+        });
+        let target = match margs {
+            Some(margs) if args_ok => {
+                errors.take(target(marker, &margs, &method.sig.ident, &cx, false))
+            }
+            _ => None,
         };
-        let Some(target) = errors.take(target(marker, &margs, &method.sig.ident, &cx, false))
-        else {
+        let Some(target) = target else {
+            // Still check (and strip) the parameters: every problem is
+            // reported at once, and the method compiles without the
+            // helper attributes (`spec/Expansion.tla`, `HelpersStripped`).
+            func::parse(&mut method.sig, marker.fallback_site(), &mut errors);
             continue;
         };
         let before = errors.is_empty();
@@ -728,7 +795,6 @@ pub(crate) fn resolvers(attr: TokenStream, item: TokenStream) -> TokenStream {
     }
     let self_ty = &imp.self_ty;
     let krate = &cx.krate;
-    let tracking = cx.schema.as_ref().map(Schema::tracking);
     let body = if errors.is_empty() {
         let this = if uses_self {
             quote!(let __artemis_this = ::std::sync::Arc::new(self);)
@@ -774,24 +840,29 @@ pub(crate) fn function(marker: Marker, attr: TokenStream, item: TokenStream) -> 
         out.extend(e.to_compile_error());
         return out;
     };
-    let args = match Args::parse_tokens(attr) {
-        Ok(a) => a,
+    let (args, args_ok) = match Args::parse_tokens(attr) {
+        Ok(a) => (a, true),
         Err(e) => {
             errors.push(e);
-            Args::default()
+            (Args::default(), false)
         }
     };
     // Arguments and data arrive as owned values by design.
     item_fn
         .attrs
         .push(syn::parse_quote!(#[allow(clippy::needless_pass_by_value)]));
-    let schema = load_schema(&args, item_fn.sig.ident.span(), &mut errors);
+    let loaded = load_schema(&args, item_fn.sig.ident.span(), &mut errors);
+    let tracking = loaded.tracking();
     let cx = Context {
         krate: krate(&args),
-        schema,
+        schema: loaded.schema,
         default_type: None,
     };
-    let target = errors.take(target(marker, &args, &item_fn.sig.ident, &cx, true));
+    let target = if args_ok {
+        errors.take(target(marker, &args, &item_fn.sig.ident, &cx, true))
+    } else {
+        None
+    };
     let ret = ret_span(&item_fn.sig);
     let mut stmt = TokenStream::new();
     if let Some(target) = target {
@@ -810,12 +881,7 @@ pub(crate) fn function(marker: Marker, attr: TokenStream, item: TokenStream) -> 
     } else {
         // Still check (and strip) the parameters, so every problem is
         // reported at once and the function itself compiles.
-        let site = if marker == Marker::Entity {
-            Site::EntitySingle
-        } else {
-            Site::Resolver
-        };
-        func::parse(&mut item_fn.sig, site, &mut errors);
+        func::parse(&mut item_fn.sig, marker.fallback_site(), &mut errors);
     }
     let krate = &cx.krate;
     let vis = &item_fn.vis;
@@ -830,7 +896,6 @@ pub(crate) fn function(marker: Marker, attr: TokenStream, item: TokenStream) -> 
     } else {
         TokenStream::new()
     };
-    let tracking = cx.schema.as_ref().map(Schema::tracking);
     let errs = errors.to_compile_errors();
     quote! {
         #item_fn

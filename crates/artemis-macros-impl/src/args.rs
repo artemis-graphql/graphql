@@ -166,8 +166,14 @@ impl Args {
         max_positional: usize,
     ) -> syn::Result<()> {
         let mut errors = crate::diag::Errors::default();
-        for n in &self.named {
+        for (i, n) in self.named.iter().enumerate() {
             let key = n.key.unraw().to_string();
+            // The last one used to win silently (`spec/AttrArgs.tla`,
+            // `NoDuplicateEntityKey` / `NoDuplicateName`).
+            if self.named[..i].iter().any(|m| m.key.unraw() == key) {
+                errors.at(n.key.span(), format!("`{key}` is given twice"));
+                continue;
+            }
             if !allowed.contains(&key.as_str()) {
                 let expected = if allowed.is_empty() {
                     String::from("it takes no `key = value` arguments")
@@ -196,7 +202,7 @@ impl Args {
         errors.finish()
     }
 
-    /// The value of `key`, if given (the last one wins).
+    /// The value of `key`, if given (`check` rejects a key given twice).
     pub(crate) fn get(&self, key: &str) -> Option<&Named> {
         self.named.iter().rev().find(|n| n.key.unraw() == key)
     }
@@ -249,19 +255,26 @@ impl Args {
 
     /// The `name` of a helper attribute: `#[arg("x")]` or `#[arg(name = "x")]`.
     pub(crate) fn name(&self, what: &str) -> syn::Result<Option<LitStr>> {
+        use crate::forms::{NameRule, Naming, NamingError, Pos1, decide_naming};
         self.check(what, &["name"], 1)?;
-        if let Some(p) = self.positional.first() {
-            return match p {
-                Positional::Str(s) => Ok(Some(s.clone())),
-                Positional::Path(_) => Err(syn::Error::new(
-                    p.span(),
-                    format!(
-                        "{what} takes a name as a string literal, e.g. {what}(\"updatedSince\")"
-                    ),
-                )),
-            };
+        let key = self.str("name")?;
+        let first = self.positional.first();
+        match decide_naming(NameRule::Helper, Pos1::of(first), key.is_some()) {
+            Naming::Positional => match first {
+                Some(Positional::Str(s)) => Ok(Some(s.clone())),
+                _ => unreachable!("decided from a positional string"),
+            },
+            Naming::Key => Ok(key),
+            Naming::Default => Ok(None),
+            Naming::Error(NamingError::Twice) => Err(syn::Error::new(
+                key.map_or_else(Span::call_site, |k| k.span()),
+                format!("{what} is named twice: keep either the string or `name = \"...\"`"),
+            )),
+            Naming::Error(_) => Err(syn::Error::new(
+                first.map_or_else(Span::call_site, Positional::span),
+                format!("{what} takes a name as a string literal, e.g. {what}(\"updatedSince\")"),
+            )),
         }
-        self.str("name")
     }
 }
 

@@ -51,6 +51,107 @@ impl Site {
     }
 }
 
+impl Site {
+    /// Whether the generated call passes a parameter of role `role` at
+    /// this site (`Supplied` in `spec/Params.tla`). A dataloader-backed
+    /// entity's key closure only receives the representation's key fields.
+    pub(crate) const fn admits(self, role: &Role) -> bool {
+        match self {
+            Self::EntityLoader => matches!(role, Role::Input { .. }),
+            Self::Resolver | Self::EntitySingle | Self::EntityBatch => true,
+        }
+    }
+}
+
+/// What a parameter does with the closure's context or representation(s)
+/// in the generated call. `Ctx`, `Representation` and
+/// `Vec<Representation>` are not `Copy`: a by-value parameter moves them
+/// (`EntityCtx` is `Copy` and every extraction borrows, so neither counts).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Use {
+    /// Neither.
+    None,
+    /// `ctx: Ctx<'_>`.
+    MoveCtx,
+    /// `ctx: &Ctx<'_>`.
+    BorrowCtx,
+    /// `rep: Representation` / `reps: Vec<Representation>`.
+    MoveRep,
+    /// `rep: &Representation`.
+    BorrowRep,
+}
+
+impl Use {
+    pub(crate) const fn of(role: &Role) -> Self {
+        match role {
+            Role::Ctx { by_ref: false } => Self::MoveCtx,
+            Role::Ctx { by_ref: true } => Self::BorrowCtx,
+            Role::Representation { by_ref: false } | Role::Representations => Self::MoveRep,
+            Role::Representation { by_ref: true } => Self::BorrowRep,
+            _ => Self::None,
+        }
+    }
+}
+
+/// How the parameters so far use one value (the context, or the
+/// representation(s)).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(crate) enum Taken {
+    /// Not used.
+    #[default]
+    Unused,
+    /// Borrowed (any number of times).
+    Borrowed,
+    /// Moved (once).
+    Moved,
+}
+
+impl Taken {
+    /// `Step` in `spec/Params.tla`: a value is moved only if unused, and
+    /// used only if not moved.
+    const fn step(self, moves: bool) -> Option<Self> {
+        match (self, moves) {
+            (Self::Unused, true) => Some(Self::Moved),
+            (Self::Unused | Self::Borrowed, false) => Some(Self::Borrowed),
+            (Self::Borrowed | Self::Moved, true) | (Self::Moved, false) => None,
+        }
+    }
+}
+
+/// The uses made so far by a function's parameters: the state of the
+/// `MovedAtMostOnce` rule of `spec/Params.tla`, one step per parameter.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(crate) struct Uses {
+    ctx: Taken,
+    rep: Taken,
+}
+
+/// A parameter that would use a moved value.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Conflict {
+    /// The context is moved by one parameter and used by another.
+    Ctx,
+    /// The representation is moved by one parameter and used by another.
+    Rep,
+}
+
+impl Uses {
+    /// The next parameter's use.
+    pub(crate) const fn take(self, u: Use) -> Result<Self, Conflict> {
+        match u {
+            Use::None => Ok(self),
+            Use::MoveCtx | Use::BorrowCtx => match self.ctx.step(matches!(u, Use::MoveCtx)) {
+                Some(ctx) => Ok(Self { ctx, ..self }),
+                None => Err(Conflict::Ctx),
+            },
+            Use::MoveRep | Use::BorrowRep => match self.rep.step(matches!(u, Use::MoveRep)) {
+                Some(rep) => Ok(Self { rep, ..self }),
+                None => Err(Conflict::Rep),
+            },
+        }
+    }
+}
+
 /// How injected data is taken.
 #[derive(Clone)]
 pub(crate) enum Data {
@@ -177,6 +278,7 @@ pub(crate) fn parse(sig: &mut Signature, site: Site, errors: &mut Errors) -> Fun
     }
     let mut receiver = false;
     let mut params = Vec::new();
+    let mut uses = Uses::default();
     for input in &mut sig.inputs {
         match input {
             FnArg::Receiver(r) => {
@@ -222,33 +324,27 @@ pub(crate) fn parse(sig: &mut Signature, site: Site, errors: &mut Errors) -> Fun
                         format_ident!("__artemis_unnamed")
                     }
                 };
-                if let Some(role) = role(
+                let Some(role) = role(
                     &ident,
                     &pt.ty,
                     helper,
                     site,
                     sig.asyncness.is_some(),
                     errors,
-                ) {
-                    params.push(Param {
-                        ty: (*pt.ty).clone(),
-                        role,
-                    });
+                ) else {
+                    continue;
+                };
+                if !admit(site, &role, &pt.ty, &mut uses, errors) {
+                    continue;
                 }
+                params.push(Param {
+                    ty: (*pt.ty).clone(),
+                    role,
+                });
             }
         }
     }
-    let output = match &sig.output {
-        ReturnType::Default => Output::Unit,
-        ReturnType::Type(_, ty) => match unwrap_named(ty, "Result") {
-            Some(ok) => Output::Result(ok.clone()),
-            None if is_named(ty, "Result") => match last_segment(ty) {
-                Some((_, args)) if !args.is_empty() => Output::Result(args[0].clone()),
-                _ => Output::Plain((**ty).clone()),
-            },
-            None => Output::Plain((**ty).clone()),
-        },
-    };
+    let output = output_of(&sig.output);
     if let Some(Type::ImplTrait(t)) = output.value_type() {
         errors.spanned(t, "write an `async fn` instead of returning `impl Future`");
     }
@@ -258,6 +354,57 @@ pub(crate) fn parse(sig: &mut Signature, site: Site, errors: &mut Errors) -> Fun
         receiver,
         params,
         output,
+    }
+}
+
+/// The return type: `()`, `T` or `Result<T, E>`.
+fn output_of(output: &ReturnType) -> Output {
+    match output {
+        ReturnType::Default => Output::Unit,
+        ReturnType::Type(_, ty) => match unwrap_named(ty, "Result") {
+            Some(ok) => Output::Result(ok.clone()),
+            None if is_named(ty, "Result") => match last_segment(ty) {
+                Some((_, args)) if !args.is_empty() => Output::Result(args[0].clone()),
+                _ => Output::Plain((**ty).clone()),
+            },
+            None => Output::Plain((**ty).clone()),
+        },
+    }
+}
+
+/// Whether a classified parameter is kept: the site's call passes it
+/// (`Site::admits`) and it does not conflict with the uses of the
+/// parameters before it (`Uses::take`); else an error spanned on `ty`.
+fn admit(site: Site, role: &Role, ty: &Type, uses: &mut Uses, errors: &mut Errors) -> bool {
+    if !site.admits(role) {
+        errors.spanned(
+            ty,
+            "a dataloader-backed #[entity] function only takes key fields (the loader does \
+             the loading): move this parameter to a resolver",
+        );
+        return false;
+    }
+    match uses.take(Use::of(role)) {
+        Ok(next) => {
+            *uses = next;
+            true
+        }
+        Err(Conflict::Ctx) => {
+            errors.spanned(
+                ty,
+                "the context is taken by another parameter: a function takes `Ctx<'_>` by \
+                 value once, or `&Ctx<'_>` any number of times",
+            );
+            false
+        }
+        Err(Conflict::Rep) => {
+            errors.spanned(
+                ty,
+                "the representation is taken by another parameter: a function takes it by \
+                 value once, or by reference any number of times",
+            );
+            false
+        }
     }
 }
 
@@ -1000,6 +1147,265 @@ mod tests {
         assert!(matches!(func.params[1].role, Role::Representations));
         let out = batch_output(&func).unwrap();
         assert!(!out.outer_result && !out.item_result);
+    }
+
+    // -----------------------------------------------------------------
+    // spec/Params.tla, row by row.
+
+    const SITES: [(&str, Site); 4] = [
+        ("resolver", Site::Resolver),
+        ("single", Site::EntitySingle),
+        ("batch", Site::EntityBatch),
+        ("loader", Site::EntityLoader),
+    ];
+    const HELPERS: [&str; 7] = ["none", "arg", "key", "data", "loader", "parent", "ctx"];
+    const TYPES: [&str; 10] = [
+        "CtxV", "CtxR", "ECtx", "RepV", "RepR", "VecRep", "DL", "VecK", "Plain", "RefPlain",
+    ];
+
+    fn param_tokens(i: usize, helper: &str, ty: &str) -> TokenStream {
+        let attr = match helper {
+            "none" => quote!(),
+            h => {
+                let h = format_ident!("{h}");
+                quote!(#[#h])
+            }
+        };
+        let ty = match ty {
+            "CtxV" => quote!(Ctx<'_>),
+            "CtxR" => quote!(&Ctx<'_>),
+            "ECtx" => quote!(EntityCtx<'_>),
+            "RepV" => quote!(Representation),
+            "RepR" => quote!(&Representation),
+            "VecRep" => quote!(Vec<Representation>),
+            "DL" => quote!(DataLoader<String, L>),
+            "VecK" => quote!(Vec<String>),
+            "Plain" => quote!(String),
+            _ => quote!(&String),
+        };
+        let name = format_ident!("p{i}");
+        quote!(#attr #name: #ty)
+    }
+
+    /// The abstract role of `spec/Params.tla`.
+    fn abstract_role(role: &Role) -> &'static str {
+        match role {
+            Role::Input { .. } => "Input",
+            Role::Ctx { by_ref: false } => "CtxV",
+            Role::Ctx { by_ref: true } => "CtxR",
+            Role::EntityCtx { .. } => "ECtx",
+            Role::Representation { by_ref: false } => "RepV",
+            Role::Representation { by_ref: true } => "RepR",
+            Role::Representations => "Reps",
+            Role::Data(_) => "Data",
+            Role::Loader { .. } => "Loader",
+            Role::Parent { .. } => "Parent",
+        }
+    }
+
+    /// `Classify` in `spec/Params.tla`, transcribed.
+    fn model_classify(site: &str, h: &str, t: &str) -> &'static str {
+        let entity = site != "resolver";
+        let refs = ["CtxR", "RepR", "RefPlain"];
+        let context = |t: &str| match t {
+            "CtxV" if !entity => "CtxV",
+            "CtxR" if !entity => "CtxR",
+            "ECtx" if entity => "ECtx",
+            _ => "err",
+        };
+        let input = |t: &str| if refs.contains(&t) { "err" } else { "Input" };
+        let batch_input = |t: &str| {
+            if matches!(t, "VecK" | "VecRep") {
+                "Input"
+            } else {
+                "err"
+            }
+        };
+        if site == "loader" && !matches!(h, "none" | "key") {
+            return "err";
+        }
+        match h {
+            "arg" | "key" => {
+                if (h == "arg" && entity) || (h == "key" && !entity) {
+                    "err"
+                } else if site == "batch" {
+                    batch_input(t)
+                } else {
+                    input(t)
+                }
+            }
+            "data" => "Data",
+            "loader" => {
+                if t == "DL" {
+                    "Loader"
+                } else {
+                    "err"
+                }
+            }
+            "parent" => {
+                if entity {
+                    "err"
+                } else {
+                    "Parent"
+                }
+            }
+            "ctx" => context(t),
+            _ => {
+                if matches!(t, "CtxV" | "CtxR" | "ECtx") {
+                    context(t)
+                } else if t == "DL" {
+                    "Loader"
+                } else if entity && matches!(t, "RepV" | "RepR") {
+                    if site == "batch" {
+                        "err"
+                    } else if t == "RepV" {
+                        "RepV"
+                    } else {
+                        "RepR"
+                    }
+                } else if site == "batch" && t == "VecRep" {
+                    "Reps"
+                } else if site == "batch" {
+                    batch_input(t)
+                } else {
+                    input(t)
+                }
+            }
+        }
+    }
+
+    /// `Admit` + `Take` in `spec/Params.tla`, transcribed: the kept roles.
+    fn model_keep(site: &str, r1: &'static str, r2: &'static str) -> (&'static str, &'static str) {
+        let admit = |r: &'static str| {
+            if r == "err" || (site == "loader" && r != "Input") {
+                "err"
+            } else {
+                r
+            }
+        };
+        let use_of = |r: &str| match r {
+            "CtxV" => Some(("ctx", true)),
+            "CtxR" => Some(("ctx", false)),
+            "RepV" | "Reps" => Some(("rep", true)),
+            "RepR" => Some(("rep", false)),
+            _ => None,
+        };
+        let k1 = admit(r1);
+        let k2 = match (k1, admit(r2)) {
+            (_, "err") => "err",
+            (k1, k2) => match (use_of(k1).filter(|_| k1 != "err"), use_of(k2)) {
+                (Some((v1, m1)), Some((v2, m2))) if v1 == v2 && (m1 || m2) => "err",
+                _ => k2,
+            },
+        };
+        (k1, k2)
+    }
+
+    #[test]
+    fn classification_agrees_with_the_model() {
+        let mut rows = 0;
+        for (site_name, site) in SITES {
+            for h in HELPERS {
+                for t in TYPES {
+                    let p = param_tokens(0, h, t);
+                    let f: syn::ItemFn = parse_quote!(fn f(#p) {});
+                    let FnArg::Typed(pt) = &f.sig.inputs[0] else {
+                        unreachable!()
+                    };
+                    let helper = pt.attrs.first().map(|a| (h.to_owned(), a.clone()));
+                    let mut errors = Errors::default();
+                    let ident = format_ident!("p0");
+                    let got = role(&ident, &pt.ty, helper, site, false, &mut errors)
+                        .as_ref()
+                        .map_or("err", abstract_role);
+                    assert_eq!(got, model_classify(site_name, h, t), "{site_name} {h} {t}");
+                    assert_eq!(got == "err", !errors.is_empty(), "{site_name} {h} {t}");
+                    rows += 1;
+                }
+            }
+        }
+        assert_eq!(rows, 4 * 7 * 10);
+    }
+
+    #[test]
+    fn uses_agree_with_the_model() {
+        use Taken::{Borrowed, Moved, Unused};
+        let uses = [
+            Use::None,
+            Use::MoveCtx,
+            Use::BorrowCtx,
+            Use::MoveRep,
+            Use::BorrowRep,
+        ];
+        // `Step` in the spec, transcribed.
+        let step = |prev: Taken, moves: bool| match (prev, moves) {
+            (Unused, true) => Some(Moved),
+            (Unused | Borrowed, false) => Some(Borrowed),
+            _ => None,
+        };
+        for ctx in [Unused, Borrowed, Moved] {
+            for rep in [Unused, Borrowed, Moved] {
+                let state = Uses { ctx, rep };
+                for u in uses {
+                    let want = match u {
+                        Use::None => Ok(state),
+                        Use::MoveCtx | Use::BorrowCtx => step(ctx, u == Use::MoveCtx)
+                            .map(|ctx| Uses { ctx, rep })
+                            .ok_or(Conflict::Ctx),
+                        Use::MoveRep | Use::BorrowRep => step(rep, u == Use::MoveRep)
+                            .map(|rep| Uses { ctx, rep })
+                            .ok_or(Conflict::Rep),
+                    };
+                    assert_eq!(state.take(u), want, "{state:?} {u:?}");
+                }
+            }
+        }
+    }
+
+    /// Every row of `spec/Params.tla` (4 sites x 70 x 70 parameter pairs):
+    /// `parse` keeps exactly the roles the model keeps, and reports an
+    /// error exactly when it drops one.
+    #[test]
+    fn pairs_agree_with_the_model() {
+        let params: Vec<(&str, &str)> = HELPERS
+            .iter()
+            .flat_map(|h| TYPES.iter().map(move |t| (*h, *t)))
+            .collect();
+        for (site_name, site) in SITES {
+            for &(h1, t1) in &params {
+                for &(h2, t2) in &params {
+                    let a = param_tokens(1, h1, t1);
+                    let b = param_tokens(2, h2, t2);
+                    let mut f: syn::ItemFn = parse_quote!(fn f(#a, #b) {});
+                    let mut errors = Errors::default();
+                    let func = parse(&mut f.sig, site, &mut errors);
+                    let got: Vec<&str> =
+                        func.params.iter().map(|p| abstract_role(&p.role)).collect();
+                    let (k1, k2) = model_keep(
+                        site_name,
+                        model_classify(site_name, h1, t1),
+                        model_classify(site_name, h2, t2),
+                    );
+                    let want: Vec<&str> = [k1, k2].into_iter().filter(|k| *k != "err").collect();
+                    assert_eq!(got, want, "{site_name} ({h1} {t1}) ({h2} {t2})");
+                    assert_eq!(
+                        errors.is_empty(),
+                        want.len() == 2,
+                        "{site_name} ({h1} {t1}) ({h2} {t2})"
+                    );
+                    // The rules, on the real result.
+                    assert!(func.params.iter().all(|p| site.admits(&p.role)));
+                    let moved: Vec<Use> = func.params.iter().map(|p| Use::of(&p.role)).collect();
+                    assert!(
+                        moved
+                            .iter()
+                            .try_fold(Uses::default(), |u, m| u.take(*m))
+                            .is_ok(),
+                        "{site_name} ({h1} {t1}) ({h2} {t2})"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

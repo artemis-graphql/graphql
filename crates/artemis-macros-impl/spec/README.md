@@ -1,0 +1,203 @@
+# Model-checked state machines
+
+TLA+ specifications for the state machines in `artemis-macros-impl`
+(and the runtime half of `#[entity]` on an `async fn` in
+`artemis-server`). A proc macro is mostly a pure transformation; what is
+modelled here is the state it does keep: folds over attribute arguments
+and parameters, the per-process schema caches, the error accumulator
+that decides what an expansion emits, and the join of async entity
+lookups.
+
+- [`AttrArgs.tla`](AttrArgs.tla): attribute-argument parsing, three
+  decision tables over every argument list of a bounded alphabet.
+  `#[entity(..)]` (`decide_entity` in `src/forms.rs`: `T`, `T, batch`,
+  `T, loader = L`, with a default type from `#[resolvers(T)]` also nothing
+  or `batch`); naming (`decide_naming`: `#[query]` / `#[mutation]`,
+  `#[resolver(T)]` / `(T.field)` / `(T, name = ..)` and the helpers
+  `#[arg]` / `#[key]` / `#[loader]` / `#[parent]`); and the derive options
+  (`default` / `default = e` / `skip` / `name` on an input field, two enum
+  variants with one GraphQL name). Keys given twice are rejected by
+  `Args::check` (`src/args.rs`). Rules: `batch` is never a type name,
+  every option given is honoured or the attribute rejected, no key is
+  given twice, no name given two ways, no two variants share a name.
+  Pinned by `forms::tests::entity_agrees_with_the_model` (13 positional
+  lists x 8), `forms::tests::naming_agrees_with_the_model` and the derive
+  tests in `tests/implicit_states.rs`.
+- [`Params.tla`](Params.tla): parameter classification (`role` in
+  `src/func.rs`) and the generated call, one row per site (resolver,
+  single, batch and dataloader-backed entity) x two parameters, each a
+  helper attribute (or none) x a type form. A parameter is kept only if
+  the site's call passes it (`Site::admits`) and it does not use the
+  context or representation another parameter moves (`Uses::take`).
+  Rules: every parameter of an accepted function gets an argument
+  (`EveryParamSupplied`), and a moved `Ctx` / `Representation` is used by
+  no other parameter (`MovedAtMostOnce`). Pinned by
+  `func::tests::classification_agrees_with_the_model` (4 x 7 x 10),
+  `func::tests::uses_agree_with_the_model` (every state x use) and
+  `func::tests::pairs_agree_with_the_model` (all 19,600 rows through the
+  real `parse`).
+- [`SchemaSource.tla`](SchemaSource.tla): where a macro gets its schema
+  and how long it believes it. `decide_source` (`src/sdl.rs`) over the
+  origin (`schema = ..` or `[package.metadata.artemis]`),
+  `CARGO_MANIFEST_DIR` and what Cargo.toml says; the per-process caches
+  of the Cargo.toml config and of parsed SDL (both stamped with mtime and
+  size); and `Loaded::tracking`, the `include_str!`s that are all Cargo
+  learns about the macro's inputs. The environment edits Cargo.toml's
+  metadata and the SDL files and runs `cargo build` (a fresh process, only
+  when Cargo thinks the crate is dirty) and IDE expansions (a long-lived
+  proc-macro server keeping its caches). Rules: an explicit schema is
+  never skipped (`ExplicitNeverIgnored`), right after a build the crate
+  was checked against the files on disk (`CargoUpToDate`), and so was the
+  IDE's expansion (`IdeUpToDate`). Pinned by
+  `sdl::tests::decide_source_agrees_with_the_model` (6 rows, and Cargo.toml
+  read exactly when the model reads it).
+- [`Expansion.tla`](Expansion.tla): what one invocation reports and emits
+  when something is wrong, per kind (free function, `#[resolvers]` method,
+  derive) and set of problems (arguments that do not parse, an unknown
+  key, a wrong target, a wrong parameter or field, a schema that cannot
+  load, a mismatch with the SDL). Rules: every independent problem is
+  reported in the same build, nothing is invented from arguments that did
+  not parse, the emitted item has no helper attributes left, and the
+  `register_*` function / `Registration` impl / (placeholder) `FromValue`
+  and `IntoValue` impls are always emitted, so the macro's errors are the
+  only ones. Pinned by `tests/implicit_states.rs`
+  `outcomes_agree_with_the_model` (each kind x each single problem).
+- [`InputFields.tla`](InputFields.tla): `check::input`, whether a Rust
+  type can receive an argument or input field, against what reaches it at
+  run time (after artemis-core's coercion fills SDL defaults). Unchanged;
+  pinned by `check::tests::input_table_agrees_with_the_model` (16 rows).
+- [`EntityJoin.tla`](EntityJoin.tla): `ServerBuilder::entity_fn_async`
+  (`EntityAsyncFn` + `JoinAll`, `crates/artemis-server/src/entity.rs`):
+  three per-representation futures, each maybe awaiting a dataloader key
+  and maybe failing, polled by the executor, with dispatch waves and a
+  dropped request. Rules: results come back in representation order, each
+  its own (`InOrder`), all keys share one wave (`OneWave`), a complete
+  batch took every slot, and the batch completes (`Completes`, under
+  fairness of polling and dispatch). It found no bug; the code was not
+  changed. `tests/registration.rs`
+  `async_entities_run_concurrently_and_share_one_batch` covers order, a
+  failing lookup and the single wave at run time.
+
+The as-is models in [`asis/`](asis/) are the code before this pass (PR
+#24), kept as evidence:
+
+- `asis/AttrArgsAsIs.tla` violates `BatchIsNeverAType` and
+  `BatchHonoured` (`#[entity(batch)]` in `#[resolvers(Product)]`
+  registered an entity for a type named `batch`), `LoaderNameHonoured`
+  (`loader_name` next to `batch` was dropped), `NoDuplicateEntityKey`,
+  `NoDuplicateName`, `NoDuplicateFieldOption` (a key given twice: the last
+  one won; `default` and `default = e`: the expression won),
+  `NameNotDropped` (`#[query("a", name = "b")]`, `#[arg("x", name = "y")]`:
+  `name` was ignored), `FieldNameHonoured` (`name` on a `skip` field was
+  ignored) and `NoCollidingVariants` (two enum variants with one GraphQL
+  name: the second could never be parsed, and rustc's unreachable-pattern
+  lint is silent in macro output).
+- `asis/ParamsAsIs.tla` violates `EveryParamSupplied` (an `EntityCtx`,
+  `DataLoader` or `Representation` parameter of a dataloader-backed
+  entity was classified but not passed: "this function takes 2 arguments
+  but 1 argument was supplied" on the macro) and `MovedAtMostOnce`
+  (`a: &Ctx<'_>, b: Ctx<'_>` or two uses of a by-value `Representation`:
+  a borrow error on the macro).
+- `asis/SchemaSourceAsIs.tla` violates `ExplicitNeverIgnored` (without
+  `CARGO_MANIFEST_DIR`, `schema = ..` was silently skipped),
+  `CargoUpToDate` (Cargo.toml was never tracked, and Cargo does not
+  rebuild a crate when only its `[package.metadata]` changes: checked
+  with cargo 1.100, the crate stays `Fresh`; so a changed or added
+  `[package.metadata.artemis] schema` was ignored until some `.rs` file
+  changed) and `IdeUpToDate` (the Cargo.toml config was cached for the
+  life of the process, so rust-analyzer kept checking against the old
+  path).
+- `asis/ExpansionAsIs.tla` violates `HelpersStripped` and
+  `ParamErrorsReported` (a `#[resolvers]` method whose attribute
+  arguments or target were wrong kept `#[data]` / `#[arg]`, so rustc added
+  "cannot find attribute", and its parameter errors went unreported),
+  `ImplEmitted` (a derive with an error emitted no impl, so every use of
+  the type was a second error) and `NoSpuriousTargetError` (unparsable
+  arguments became empty ones, from which "name the field's type" was
+  invented).
+
+Every violation is reproduced by a test that fails on PR #24's code:
+`tests/implicit_states.rs` (11 tests), `sdl::tests::
+an_explicit_schema_without_a_manifest_dir_is_an_error`,
+`an_edited_crate_config_is_seen_by_the_same_process` and
+`cargo_toml_is_tracked_when_consulted`, plus the compile-fail case
+`crates/artemis-macros/tests/ui/implicit_states.rs`, which shows each
+problem as exactly one error spanned on the user's code.
+
+## Run them
+
+Needs Node only; the checker (`tla`, a TLC reimplementation) is fetched
+by `npx`.
+
+```bash
+for spec in AttrArgs Params SchemaSource Expansion InputFields EntityJoin; do
+  npx --yes tla@0.0.11 -continue crates/artemis-macros-impl/spec/$spec.tla \
+    | grep -E "is violated|was violated" | sort | uniq -c
+done
+```
+
+Invariants named `Probe*` are reachability probes and are *supposed* to
+be listed: each proves the model reaches that situation (all probes in
+each `.cfg` must appear). Any other name is a bug in the code or in the
+model; drop the `grep` to see its shortest counterexample. A temporal
+violation prints `Temporal property ... was violated`. The as-is models
+(`asis/*AsIs.tla`) are expected to list the rules above. Sizes: AttrArgs
+2,954 rows, Params 19,600, SchemaSource 6,611 states (3 edits), Expansion
+216, InputFields 16, EntityJoin 416; each runs in seconds.
+
+## Rerun when
+
+- `AttrArgs.tla`: `decide_entity` / `decide_naming` (`src/forms.rs`) or
+  `Args::check` / `Args::name` (`src/args.rs`) change; a marker or helper
+  attribute gains an argument; a derive gains a field or variant option.
+- `Params.tla`: `role`, `context`, `loader`, `batch_input`,
+  `Site::admits`, `Use` / `Uses` (`src/func.rs`) change; a site or role
+  is added; a generated closure (`body`, `entity_loader_closure`) changes
+  which roles it passes or how it passes the context or representation;
+  `Ctx` or `Representation` become `Copy` (or `EntityCtx` stops being).
+- `SchemaSource.tla`: `decide_source`, `crate_schema`, `load_cached` or
+  `Loaded::tracking` (`src/sdl.rs`) change; a new schema origin is
+  added; Cargo starts or stops fingerprinting `[package.metadata]`.
+- `Expansion.tla`: `function` / `resolvers` (`src/item.rs`) or `finish` /
+  `fallback` (`src/derive.rs`) change how errors short-circuit.
+- `InputFields.tla`: `check::input` or `input_field` /
+  `input_field_or_else` / `FromValue::absent` change, or artemis-core's
+  input coercion stops filling defaults.
+- `EntityJoin.tla`: `EntityAsyncFn` / `JoinAll` change, or the executor's
+  dispatch condition does (rerun `artemis-core`'s `DispatchDriver.tla`).
+
+## What they do not cover
+
+- Bounds: two parameters per function (a conflict needs two), argument
+  lists of up to three positional items, three edits in `SchemaSource`,
+  three representations in `EntityJoin`.
+- `async` is left out of `Params.tla`: it only adds rejections (borrows
+  of the context or data), covered by `func::tests`. rustc's own errors
+  on a role's extraction (`#[arg] x: Ctx<'_>`: no `FromValue`) are
+  spanned on the parameter's type and not modelled.
+- `SchemaSource.tla` assumes every edit changes a file's (mtime, size)
+  stamp, the assumption Cargo's own fingerprints make; an edit that keeps
+  both is invisible to a long-lived process's cache, as it is to Cargo. A
+  file *added* to a schema directory is not tracked (a directory cannot be
+  `include_str!`ed and `proc_macro::tracked_path` is unstable): the
+  macros see it when something tracked changes, and the server's startup
+  verification sees it at once.
+- An error in the schema itself (unreadable, invalid SDL) is reported by
+  every invocation that uses it, not once per crate. That is deliberate:
+  an expansion must depend only on its input and the files it reads (an
+  IDE re-expands single items, and a "reported already" flag would hide
+  the error there).
+- Accepted, not fixed (`InputFields.tla`, `AcceptedNullGap`): a nullable
+  argument or input field with a default (SDL or `#[graphql(default)]`)
+  may be received as a non-`Option` `T`; an explicit `null` is then a
+  `BAD_USER_INPUT` field error at run time. This is the documented rule
+  ("a non-`Option` for a nullable argument *without a default*" is the
+  compile error).
+- Not state machines, so not modelled: `Registration` composition (a fold
+  over the builder: tuples in order, nested tuples depth first, `Option`
+  applies or not; the same registrations applied twice register
+  everything twice, which `build` reports as `DUPLICATE_*`, pinned by
+  `tests/registration.rs` `a_registration_applied_twice_is_a_duplicate`);
+  the SDL index (a fold over definitions and extensions); type-shape
+  checks (`check::output` / `base`: recursive functions of the SDL and
+  Rust types); and code generation for a given set of roles.
