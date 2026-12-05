@@ -4,6 +4,7 @@
 use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use artemis_parser as ast;
@@ -14,9 +15,29 @@ use crate::map::OrderedMap;
 use crate::types::{FieldDef, ObjectType, Schema, TypeDef};
 use crate::value::Value;
 
-/// High-level execution metadata passed to [`Instrumentation::on_execute_start`]
-/// and [`Instrumentation::on_execute_end`].
+/// Opaque identity of one operation execution.
+///
+/// A single [`Instrumentation`] instance is usually shared (behind an `Arc`) by
+/// many concurrent executions. Every hook of one execution receives the same
+/// `ExecutionId`, and no two executions in the process share one, so stateful
+/// instrumentations can keep per-execution state keyed by it instead of in one
+/// shared buffer that concurrent executions would interleave into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ExecutionId(u64);
+
+impl ExecutionId {
+    /// Allocate a fresh, process-unique execution id.
+    pub fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// High-level execution metadata passed to [`Instrumentation::on_execute_start`],
+/// [`Instrumentation::on_execute_end`], and [`Instrumentation::on_execute_cancelled`].
 pub struct ExecutionInfo<'a> {
+    /// Identity of this execution (shared with its [`FieldInstrumentationContext`]s).
+    pub execution_id: ExecutionId,
     /// The schema being executed against.
     pub schema: &'a Schema,
     /// The parsed GraphQL document.
@@ -30,6 +51,8 @@ pub struct ExecutionInfo<'a> {
 /// Per-field metadata passed to [`Instrumentation::on_field_start`] and
 /// [`Instrumentation::on_field_end`].
 pub struct FieldInstrumentationContext<'a> {
+    /// Identity of the execution resolving this field.
+    pub execution_id: ExecutionId,
     /// Concrete parent object type.
     pub parent_type: &'a ObjectType,
     /// Field definition being resolved.
@@ -75,6 +98,14 @@ pub trait Instrumentation: Send + Sync {
     /// Called after operation execution completes, allowing extensions to be
     /// attached to the [`ExecutionResponse`].
     fn on_execute_end(&self, _info: &ExecutionInfo<'_>, _response: &mut ExecutionResponse) {}
+
+    /// Called instead of [`Instrumentation::on_execute_end`] when an execution
+    /// that reached [`Instrumentation::on_execute_start`] is dropped before it
+    /// completes (client disconnect, timeout, or a panicking resolver).
+    ///
+    /// Exactly one of `on_execute_end` and `on_execute_cancelled` follows every
+    /// `on_execute_start`, so per-execution state can always be released.
+    fn on_execute_cancelled(&self, _info: &ExecutionInfo<'_>) {}
 
     /// Called before resolving a field. Optional opaque state returned here is
     /// handed back to [`Instrumentation::on_field_end`].
@@ -454,12 +485,144 @@ pub struct FieldTiming {
     pub duration: Duration,
 }
 
+/// Lifecycle of one execution's recording session inside a
+/// [`FieldTimingInstrumentation`].
+///
+/// Model-checked in `spec/FieldTiming.tla`; [`timing_transition`] is pinned to
+/// that spec's transition table by a unit test.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TimingPhase {
+    /// No session exists for this execution (not started, or already finished).
+    Absent,
+    /// `on_execute_start` ran: samples of this execution are being recorded.
+    Recording,
+}
+
+/// Hook of one execution observed by a [`FieldTimingInstrumentation`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TimingEvent {
+    ExecuteStart,
+    FieldEnd,
+    ExecuteEnd,
+    ExecuteCancelled,
+}
+
+/// Side effect to apply on the session after a [`timing_transition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TimingAction {
+    /// Create an empty session for this execution.
+    Open,
+    /// Append the field sample to this execution's session.
+    Record,
+    /// Remove the session, attach its samples to the response, and keep them
+    /// as the [`FieldTimingInstrumentation::timings`] snapshot.
+    Publish,
+    /// Remove the session and drop its samples.
+    Discard,
+    /// Nothing to do (the event does not belong to a live session).
+    Ignore,
+}
+
+/// Pure transition function of one execution's timing session.
+///
+/// Every `(phase, event)` pair is decided here; nothing else writes a session.
+pub(crate) const fn timing_transition(
+    phase: TimingPhase,
+    event: TimingEvent,
+) -> (TimingPhase, TimingAction) {
+    use TimingAction as A;
+    use TimingEvent as E;
+    use TimingPhase as P;
+    match (phase, event) {
+        // A start always begins from an empty sample set (a repeated start for
+        // the same id restarts the session rather than mixing two runs).
+        (P::Absent | P::Recording, E::ExecuteStart) => (P::Recording, A::Open),
+        (P::Recording, E::FieldEnd) => (P::Recording, A::Record),
+        // `on_execute_end` publishes the session's samples (an empty set when
+        // this instance never saw the execution start).
+        (P::Recording | P::Absent, E::ExecuteEnd) => (P::Absent, A::Publish),
+        (P::Recording, E::ExecuteCancelled) => (P::Absent, A::Discard),
+        // Hooks of an execution this instance never saw start (or that already
+        // finished) must not touch any other execution's samples.
+        (P::Absent, E::FieldEnd | E::ExecuteCancelled) => (P::Absent, A::Ignore),
+    }
+}
+
+/// Fibonacci hasher for [`ExecutionId`] keys (sequential `u64`s): one multiply
+/// instead of `SipHash` on the per-field `on_field_end` path.
+#[derive(Debug, Default, Clone, Copy)]
+struct BuildExecutionIdHasher;
+
+#[derive(Default)]
+struct ExecutionIdHasher(u64);
+
+impl std::hash::BuildHasher for BuildExecutionIdHasher {
+    type Hasher = ExecutionIdHasher;
+    fn build_hasher(&self) -> ExecutionIdHasher {
+        ExecutionIdHasher(0)
+    }
+}
+
+impl std::hash::Hasher for ExecutionIdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(8) ^ u64::from(b)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0 ^ n).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+/// All sessions of one [`FieldTimingInstrumentation`]: one per in-flight
+/// execution, plus the samples of the most recently finished execution.
+#[derive(Debug, Default)]
+struct TimingSessions {
+    recording: HashMap<ExecutionId, Vec<FieldTiming>, BuildExecutionIdHasher>,
+    last_finished: Vec<FieldTiming>,
+}
+
+impl TimingSessions {
+    /// Apply `event` for execution `id` (the only writer of any session).
+    fn apply(&mut self, id: ExecutionId, event: TimingEvent, sample: Option<FieldTiming>) {
+        let phase = if self.recording.contains_key(&id) {
+            TimingPhase::Recording
+        } else {
+            TimingPhase::Absent
+        };
+        match timing_transition(phase, event).1 {
+            TimingAction::Open => {
+                self.recording.insert(id, Vec::new());
+            }
+            TimingAction::Record => {
+                if let (Some(samples), Some(sample)) = (self.recording.get_mut(&id), sample) {
+                    samples.push(sample);
+                }
+            }
+            TimingAction::Publish => {
+                self.last_finished = self.recording.remove(&id).unwrap_or_default();
+            }
+            TimingAction::Discard => {
+                self.recording.remove(&id);
+            }
+            TimingAction::Ignore => {}
+        }
+    }
+}
+
 /// Records per-field resolution durations and optionally attaches a `tracing`
 /// summary to `response.extensions`.
+///
+/// One instance may be shared by any number of concurrent executions: samples
+/// are recorded per [`ExecutionId`], so each response's `tracing` holds exactly
+/// the fields of that execution.
 #[derive(Debug, Default)]
 pub struct FieldTimingInstrumentation {
     attach_extensions: bool,
-    timings: Mutex<Vec<FieldTiming>>,
+    sessions: Mutex<TimingSessions>,
 }
 
 impl FieldTimingInstrumentation {
@@ -467,16 +630,22 @@ impl FieldTimingInstrumentation {
     pub fn new(attach_extensions: bool) -> Self {
         Self {
             attach_extensions,
-            timings: Mutex::new(Vec::new()),
+            sessions: Mutex::new(TimingSessions::default()),
         }
     }
 
-    /// Return a snapshot of all recorded [`FieldTiming`] entries.
+    /// Return a snapshot of the [`FieldTiming`] entries of the most recently
+    /// finished execution.
     pub fn timings(&self) -> Vec<FieldTiming> {
-        self.timings
+        self.lock().last_finished.clone()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, TimingSessions> {
+        // Poison-tolerant: `on_execute_cancelled` may run while a panicking
+        // resolver unwinds, and every session write is a single complete step.
+        self.sessions
             .lock()
-            .expect("FieldTimingInstrumentation lock poisoned")
-            .clone()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -497,32 +666,35 @@ impl Instrumentation for FieldTimingInstrumentation {
         let Some(started) = state.and_then(|s| s.downcast::<Instant>().ok()) else {
             return;
         };
-        let duration = started.elapsed();
-        self.timings
-            .lock()
-            .expect("FieldTimingInstrumentation lock poisoned")
-            .push(FieldTiming {
-                parent_type: ctx.parent_type.name.clone(),
-                field_name: ctx.field_def.name.clone(),
-                path: ctx.path.to_vec(),
-                duration,
-            });
+        let sample = FieldTiming {
+            parent_type: ctx.parent_type.name.clone(),
+            field_name: ctx.field_def.name.clone(),
+            path: ctx.path.to_vec(),
+            duration: started.elapsed(),
+        };
+        self.lock()
+            .apply(ctx.execution_id, TimingEvent::FieldEnd, Some(sample));
     }
 
-    fn on_execute_start(&self, _info: &ExecutionInfo<'_>) {
-        // Start each execution with a fresh sample set so a reused instance does not
-        // grow without bound or attach a previous request's timings to this response.
-        self.timings
-            .lock()
-            .expect("FieldTimingInstrumentation lock poisoned")
-            .clear();
+    fn on_execute_start(&self, info: &ExecutionInfo<'_>) {
+        self.lock()
+            .apply(info.execution_id, TimingEvent::ExecuteStart, None);
     }
 
-    fn on_execute_end(&self, _info: &ExecutionInfo<'_>, response: &mut ExecutionResponse) {
-        if !self.attach_extensions {
-            return;
-        }
-        let entries = self.timings();
+    fn on_execute_cancelled(&self, info: &ExecutionInfo<'_>) {
+        self.lock()
+            .apply(info.execution_id, TimingEvent::ExecuteCancelled, None);
+    }
+
+    fn on_execute_end(&self, info: &ExecutionInfo<'_>, response: &mut ExecutionResponse) {
+        let entries = {
+            let mut sessions = self.lock();
+            sessions.apply(info.execution_id, TimingEvent::ExecuteEnd, None);
+            if !self.attach_extensions {
+                return;
+            }
+            sessions.last_finished.clone()
+        };
         let resolvers: Vec<Value> = entries
             .into_iter()
             .map(|t| {
@@ -743,4 +915,39 @@ fn solve_fragment_costs(nodes: &[(usize, Vec<(usize, usize)>)]) -> Vec<usize> {
     }
 
     costs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Pins [`timing_transition`] to `Transition(p, ev)` in `spec/FieldTiming.tla`.
+    #[test]
+    fn timing_transition_agrees_with_spec_on_every_pair() {
+        use TimingAction as A;
+        use TimingEvent as E;
+        use TimingPhase as P;
+
+        for phase in [P::Absent, P::Recording] {
+            for event in [
+                E::ExecuteStart,
+                E::FieldEnd,
+                E::ExecuteEnd,
+                E::ExecuteCancelled,
+            ] {
+                let expected = match (phase, event) {
+                    (_, E::ExecuteStart) => (P::Recording, A::Open),
+                    (P::Recording, E::FieldEnd) => (P::Recording, A::Record),
+                    (_, E::ExecuteEnd) => (P::Absent, A::Publish),
+                    (P::Recording, E::ExecuteCancelled) => (P::Absent, A::Discard),
+                    (P::Absent, E::FieldEnd | E::ExecuteCancelled) => (P::Absent, A::Ignore),
+                };
+                assert_eq!(
+                    timing_transition(phase, event),
+                    expected,
+                    "mismatch for ({phase:?}, {event:?})"
+                );
+            }
+        }
+    }
 }

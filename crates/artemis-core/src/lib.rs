@@ -48,8 +48,9 @@ pub use executor::{
     ExecutionRequest, ExecutionResponse, collect_fields, execute, execute_document,
 };
 pub use instrumentation::{
-    ExecutionInfo, FieldInstrumentationContext, FieldTiming, FieldTimingInstrumentation,
-    Instrumentation, MaxComplexityInstrumentation, MaxDepthInstrumentation,
+    ExecutionId, ExecutionInfo, FieldInstrumentationContext, FieldTiming,
+    FieldTimingInstrumentation, Instrumentation, MaxComplexityInstrumentation,
+    MaxDepthInstrumentation,
 };
 pub use map::OrderedMap;
 pub use resolver::{

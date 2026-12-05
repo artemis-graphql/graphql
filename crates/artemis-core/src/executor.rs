@@ -16,7 +16,9 @@ use crate::coerce::{
 };
 use crate::dispatch::{BatchDispatcher, DispatchDriver, JoinAll};
 use crate::error::{ErrorLocation, GraphQLError, PathSegment};
-use crate::instrumentation::{ExecutionInfo, FieldInstrumentationContext, Instrumentation};
+use crate::instrumentation::{
+    ExecutionId, ExecutionInfo, FieldInstrumentationContext, Instrumentation,
+};
 use crate::introspection::{
     IntrospectionResolved, IntrospectionTarget, resolve_introspection_field,
     resolve_introspection_target,
@@ -551,7 +553,50 @@ struct ExecCtx<'a> {
     data: &'a RequestData,
     request_resolvers: Option<&'a ResolverRegistry>,
     instrumentations: &'a [Arc<dyn Instrumentation>],
+    execution_id: ExecutionId,
     errors: Mutex<Vec<GraphQLError>>,
+}
+
+/// Execute-level hook lifecycle of one execution, as a typestate: constructing
+/// it runs `on_execute_start`; [`ExecuteHooks::finish`] consumes it and runs
+/// `on_execute_end`; dropping it unfinished (the execution future was dropped or
+/// a resolver panicked) runs `on_execute_cancelled`. Exactly one of the two
+/// closing hooks follows every start.
+struct ExecuteHooks<'i, 'a> {
+    info: &'i ExecutionInfo<'a>,
+    instrumentations: &'i [Arc<dyn Instrumentation>],
+}
+
+impl<'i, 'a> ExecuteHooks<'i, 'a> {
+    fn start(
+        info: &'i ExecutionInfo<'a>,
+        instrumentations: &'i [Arc<dyn Instrumentation>],
+    ) -> Self {
+        for inst in instrumentations {
+            inst.on_execute_start(info);
+        }
+        Self {
+            info,
+            instrumentations,
+        }
+    }
+
+    fn finish(self, response: &mut ExecutionResponse) {
+        for inst in self.instrumentations {
+            inst.on_execute_end(self.info, response);
+        }
+        // Finished: the cancellation hook must not run. `Self` owns only
+        // borrows, so forgetting it leaks nothing.
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for ExecuteHooks<'_, '_> {
+    fn drop(&mut self) {
+        for inst in self.instrumentations {
+            inst.on_execute_cancelled(self.info);
+        }
+    }
 }
 
 impl<'a> ExecCtx<'a> {
@@ -717,18 +762,16 @@ async fn execute_document_with_source(
         }
     };
 
+    let execution_id = ExecutionId::next();
     let exec_info = ExecutionInfo {
+        execution_id,
         schema,
         document,
         operation_name: request.operation_name.as_deref(),
         operation_type: operation.operation_type,
     };
 
-    if has_inst {
-        for inst in &request.instrumentations {
-            inst.on_execute_start(&exec_info);
-        }
-    }
+    let hooks = has_inst.then(|| ExecuteHooks::start(&exec_info, &request.instrumentations));
 
     let ctx = ExecCtx {
         schema,
@@ -739,6 +782,7 @@ async fn execute_document_with_source(
         data: &request.data,
         request_resolvers: request.resolvers.as_deref(),
         instrumentations: &request.instrumentations,
+        execution_id,
         errors: Mutex::new(Vec::new()),
     };
 
@@ -796,10 +840,8 @@ async fn execute_document_with_source(
         extensions: OrderedMap::new(),
     };
 
-    if has_inst {
-        for inst in &request.instrumentations {
-            inst.on_execute_end(&exec_info, &mut response);
-        }
+    if let Some(hooks) = hooks {
+        hooks.finish(&mut response);
     }
 
     response
@@ -1603,6 +1645,7 @@ fn execute_field_step<'a>(
     let inst_states = if has_inst {
         let p = path.as_cow();
         let inst_ctx = FieldInstrumentationContext {
+            execution_id: ctx.execution_id,
             parent_type,
             field_def,
             response_name,
@@ -1763,6 +1806,7 @@ fn finish_resolved_value_step<'a>(
             let gql_err = field_err.into_graphql_error(ctx.location(field_node.span), err_path);
             if !matches!(inst_states, InstStates::None) {
                 let inst_ctx = FieldInstrumentationContext {
+                    execution_id: ctx.execution_id,
                     parent_type,
                     field_def,
                     response_name: cf.response_name,
@@ -1781,6 +1825,7 @@ fn finish_resolved_value_step<'a>(
             if !matches!(inst_states, InstStates::None) {
                 let p = path.as_cow();
                 let inst_ctx = FieldInstrumentationContext {
+                    execution_id: ctx.execution_id,
                     parent_type,
                     field_def,
                     response_name: cf.response_name,
@@ -1865,6 +1910,7 @@ async fn finish_resolved_async<'a>(
             let gql_err = field_err.into_graphql_error(ctx.location(field_node.span), path);
             if !matches!(inst_states, InstStates::None) {
                 let inst_ctx = FieldInstrumentationContext {
+                    execution_id: ctx.execution_id,
                     parent_type,
                     field_def,
                     response_name,
@@ -1882,6 +1928,7 @@ async fn finish_resolved_async<'a>(
         Ok(raw_value) => {
             if !matches!(inst_states, InstStates::None) {
                 let inst_ctx = FieldInstrumentationContext {
+                    execution_id: ctx.execution_id,
                     parent_type,
                     field_def,
                     response_name,
