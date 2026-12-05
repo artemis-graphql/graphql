@@ -35,6 +35,7 @@ return_self_not_must_use = "allow"
 [workspace.dependencies]
 artemis-axum = { path = "crates/artemis-axum" }
 artemis-bench = { path = "bench" }
+artemis-codegenerator = { path = "crates/artemis-codegenerator" }
 artemis-core = { path = "crates/artemis-core" }
 artemis-dataloader = { path = "crates/artemis-dataloader" }
 artemis-federation = { path = "crates/artemis-federation" }
