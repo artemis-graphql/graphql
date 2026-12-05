@@ -11,6 +11,7 @@ use artemis_parser as ast;
 
 use crate::error::{ErrorSink, FieldError, PathSegment};
 use crate::map::OrderedMap;
+use crate::subscription::{AsyncSubscriber, EventStream, SubscriptionResolver, SyncSubscriber};
 use crate::types::{FieldDef, ObjectType, Schema};
 use crate::value::Value;
 
@@ -307,11 +308,13 @@ pub fn default_type_resolver(value: &Value) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
-/// Registry mapping `(TypeName, FieldName)` to [`FieldResolver`]s and abstract
-/// type names to [`TypeResolver`]s.
+/// Registry mapping `(TypeName, FieldName)` to [`FieldResolver`]s, root
+/// subscription fields to [`SubscriptionResolver`]s, and abstract type names to
+/// [`TypeResolver`]s.
 #[derive(Default, Clone)]
 pub struct ResolverRegistry {
     fields: OrderedMap<String, OrderedMap<String, Arc<dyn FieldResolver>>>,
+    subscriptions: OrderedMap<String, OrderedMap<String, Arc<dyn SubscriptionResolver>>>,
     types: OrderedMap<String, Arc<dyn TypeResolver>>,
 }
 
@@ -320,6 +323,14 @@ impl std::fmt::Debug for ResolverRegistry {
         let field_count: usize = self.fields.values().map(OrderedMap::len).sum();
         f.debug_struct("ResolverRegistry")
             .field("field_resolvers", &field_count)
+            .field(
+                "subscription_resolvers",
+                &self
+                    .subscriptions
+                    .values()
+                    .map(OrderedMap::len)
+                    .sum::<usize>(),
+            )
             .field("type_resolvers", &self.types.len())
             .finish()
     }
@@ -387,6 +398,80 @@ impl ResolverRegistry {
         self.register_field(type_name, field_name, AsyncResolver(f))
     }
 
+    /// Register a [`SubscriptionResolver`] for the root subscription field
+    /// `type_name.field_name`: it creates the field's source event stream
+    /// (spec `ResolveFieldEventStream`). A [`FieldResolver`] registered for
+    /// the same field, if any, maps each event to the field's value;
+    /// without one the event is the value.
+    pub fn register_subscription(
+        &mut self,
+        type_name: impl Into<String>,
+        field_name: impl Into<String>,
+        resolver: impl SubscriptionResolver + 'static,
+    ) -> &mut Self {
+        self.register_subscription_arc(type_name, field_name, Arc::new(resolver))
+    }
+
+    /// Register an `Arc<dyn SubscriptionResolver>` for `type_name.field_name`.
+    pub fn register_subscription_arc(
+        &mut self,
+        type_name: impl Into<String>,
+        field_name: impl Into<String>,
+        resolver: Arc<dyn SubscriptionResolver>,
+    ) -> &mut Self {
+        let type_name = type_name.into();
+        let field_name = field_name.into();
+        if let Some(by_field) = self.subscriptions.get_mut(&type_name) {
+            by_field.insert(field_name, resolver);
+        } else {
+            let mut by_field = OrderedMap::with_capacity(1);
+            by_field.push_unique(field_name, resolver);
+            self.subscriptions.push_unique(type_name, by_field);
+        }
+        self
+    }
+
+    /// Convenience helper to register a synchronous subscribe closure.
+    pub fn register_subscription_sync<F>(
+        &mut self,
+        type_name: impl Into<String>,
+        field_name: impl Into<String>,
+        f: F,
+    ) -> &mut Self
+    where
+        F: Fn(ResolveContext<'_>) -> Result<EventStream, FieldError> + Send + Sync + 'static,
+    {
+        self.register_subscription(type_name, field_name, SyncSubscriber(f))
+    }
+
+    /// Convenience helper to register an async subscribe closure (for a
+    /// setup that awaits, such as connecting to a message broker).
+    pub fn register_subscription_async<F, Fut>(
+        &mut self,
+        type_name: impl Into<String>,
+        field_name: impl Into<String>,
+        f: F,
+    ) -> &mut Self
+    where
+        F: Fn(ResolveContext<'_>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<EventStream, FieldError>> + Send + 'static,
+    {
+        self.register_subscription(type_name, field_name, AsyncSubscriber(f))
+    }
+
+    /// Look up a registered [`SubscriptionResolver`] by `(type_name, field_name)`.
+    #[inline]
+    pub fn get_subscription(
+        &self,
+        type_name: &str,
+        field_name: &str,
+    ) -> Option<&Arc<dyn SubscriptionResolver>> {
+        if self.subscriptions.is_empty() {
+            return None;
+        }
+        self.subscriptions.get(type_name)?.get(field_name)
+    }
+
     /// Register a [`TypeResolver`] for an abstract type (interface or union).
     pub fn register_type_resolver(
         &mut self,
@@ -424,9 +509,9 @@ impl ResolverRegistry {
         self.types.get(abstract_type)
     }
 
-    /// Return `true` if no field or type resolvers are registered.
+    /// Return `true` if no field, subscription or type resolvers are registered.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.fields.is_empty() && self.types.is_empty()
+        self.fields.is_empty() && self.subscriptions.is_empty() && self.types.is_empty()
     }
 }

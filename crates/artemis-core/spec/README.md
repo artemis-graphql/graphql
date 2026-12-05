@@ -27,6 +27,18 @@ This directory holds TLA+ specifications for the explicit state machines in
   and `NoLostSamples` (reproduced by `tests/implicit_states.rs`
   `field_timing_sessions::*`).
 
+Not yet modelled:
+
+- The subscription response stream (`SubscriptionPhase`,
+  `subscription_transition` and `SourceEventMapper` in
+  `src/subscription.rs`): created → streaming ⇄ executing → completed /
+  errored / cancelled. It is written as one explicit state type whose every
+  change goes through the transition table, pinned on all 36
+  `(SubscriptionPhase, SubscriptionEvent)` pairs by
+  `subscription::tests::transition_table_is_exactly_the_lifecycle`; the
+  TLA+ model (source events, consumer polls, closes and drops interleaved
+  with in-flight event executions) is the next model-checking pass.
+
 ## Run them
 
 Needs Node only; the checker (`tla`, a TLC reimplementation) is fetched by `npx`.

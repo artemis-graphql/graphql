@@ -67,8 +67,9 @@ evidence:
 - `asis/ClassificationAsIs.tla` violates `RequiredIsRegistered` (160 rows)
   and `ModeHonoured`: the subscription root was skipped entirely, but the
   server requires its fields' resolvers (it executes a subscription
-  operation like a query, once), so generated code for any schema with a
-  `Subscription` root failed at startup and every option on it was
+  operation like a query, once; since milestone 7 it requires a subscribe
+  resolver instead, which the generated code now registers), so generated
+  code for any schema with a `Subscription` root failed at startup and every option on it was
   ignored; and `@external` counted outside a federation subgraph (a schema
   declaring the directive itself), where the server treats it as any other
   directive, so a field with arguments got neither a resolver nor

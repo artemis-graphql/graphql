@@ -19,7 +19,7 @@ type Mutation {
   rename(id: ID!, name: String!): Person
 }
 
-"artemis-server executes a subscription operation like a query: one result."
+"Subscription root fields are generated as subscribe resolvers returning event streams."
 type Subscription {
   person(id: ID!): Person
 }

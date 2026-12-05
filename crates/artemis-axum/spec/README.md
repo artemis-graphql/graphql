@@ -149,6 +149,15 @@ seconds (`HttpRequest.tla`: 4,808 distinct states, `Negotiation.tla`: 4,096).
   absent.
 - **HEAD executes the query** (it is GET's response without content); a
   mutation is refused as over GET.
+- **A subscription over POST or GET** is not a new state: the server's
+  `execute` answers it with a request error (`SUBSCRIPTION_NEEDS_STREAM`)
+  before any subscribe resolver runs, so it is `Executed { has_data: false }`
+  (`400`, `application/graphql-response+json`) like any other request
+  error. It is not refused as a mutation over GET would be (`405`): POST
+  does not carry it either, and a stream transport (WebSocket, SSE) will be
+  a separate service with its own machine. Pinned by
+  `tests/spec.rs` (`subscription_over_post_is_a_request_error`,
+  `subscription_over_get_is_a_request_error`).
 - **The context hook's own response** is sent as is (status and media type
   are the application's).
 

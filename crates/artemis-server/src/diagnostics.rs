@@ -70,6 +70,16 @@ pub enum DiagnosticCode {
     DuplicateAppData,
     /// Two error mappers are registered for the same error type.
     DuplicateErrorMapper,
+    /// A field resolver (or `default_resolver`) is registered on a root
+    /// subscription field, whose values come from its source stream.
+    SubscriptionFieldResolver,
+    /// A subscribe resolver or event resolver is registered on a field that
+    /// is not a root subscription field.
+    NotASubscriptionField,
+    /// A root subscription field has no subscribe resolver (it is required
+    /// with [`crate::ResolverRequirements::root_fields`], and always when an
+    /// event resolver is registered for it).
+    MissingSubscribeResolver,
 }
 
 impl DiagnosticCode {
@@ -103,6 +113,9 @@ impl DiagnosticCode {
             Self::MissingLoader => "MISSING_LOADER",
             Self::DuplicateAppData => "DUPLICATE_APP_DATA",
             Self::DuplicateErrorMapper => "DUPLICATE_ERROR_MAPPER",
+            Self::SubscriptionFieldResolver => "SUBSCRIPTION_FIELD_RESOLVER",
+            Self::NotASubscriptionField => "NOT_A_SUBSCRIPTION_FIELD",
+            Self::MissingSubscribeResolver => "MISSING_SUBSCRIBE_RESOLVER",
         }
     }
 }

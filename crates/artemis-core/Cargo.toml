@@ -11,6 +11,9 @@ workspace = true
 
 [dependencies]
 artemis-parser = { workspace = true }
+# The `Stream` trait only (no_std, no dependencies, no runtime): the type
+# subscription source streams and response streams implement.
+futures-core = { workspace = true }
 
 [dev-dependencies]
 artemis-bench = { workspace = true }
@@ -24,6 +27,10 @@ harness = false
 
 [[bench]]
 name = "allocs"
+harness = false
+
+[[bench]]
+name = "subscription"
 harness = false
 
 [[bench]]

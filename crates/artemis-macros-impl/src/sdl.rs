@@ -192,6 +192,7 @@ pub struct SchemaIndex {
     by_name: HashMap<Arc<str>, usize>,
     query: Option<String>,
     mutation: Option<String>,
+    subscription: Option<String>,
 }
 
 const BUILTIN_SCALARS: [&str; 5] = ["Int", "Float", "String", "Boolean", "ID"];
@@ -236,6 +237,7 @@ impl SchemaIndex {
             by_name: HashMap::with_capacity(cap),
             query: None,
             mutation: None,
+            subscription: None,
         };
         for name in BUILTIN_SCALARS {
             index.entry(name, Kind::Scalar);
@@ -255,6 +257,9 @@ impl SchemaIndex {
         if index.mutation.is_none() && index.by_name.contains_key("Mutation") {
             index.mutation = Some("Mutation".to_owned());
         }
+        if index.subscription.is_none() && index.by_name.contains_key("Subscription") {
+            index.subscription = Some("Subscription".to_owned());
+        }
         index
     }
 
@@ -264,7 +269,7 @@ impl SchemaIndex {
             match r.operation_type {
                 ast::OperationType::Query => self.query = name,
                 ast::OperationType::Mutation => self.mutation = name,
-                ast::OperationType::Subscription => {}
+                ast::OperationType::Subscription => self.subscription = name,
             }
         }
     }
@@ -376,6 +381,13 @@ impl SchemaIndex {
             Root::Query => self.query.as_deref(),
             Root::Mutation => self.mutation.as_deref(),
         }
+    }
+
+    /// The name of the subscription root type, if the schema has one. Its
+    /// fields need subscribe resolvers (`ServerBuilder::subscription`),
+    /// which the macros do not generate.
+    pub fn subscription_root(&self) -> Option<&str> {
+        self.subscription.as_deref()
     }
 
     /// Whether `name` is a built-in scalar.
