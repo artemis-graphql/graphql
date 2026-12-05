@@ -182,11 +182,26 @@ impl Value {
     }
 }
 
+/// The nesting levels [`Parser`] keeps container size hints for.
+const HINT_LEVELS: usize = 8;
+/// The largest capacity a hint asks for.
+const MAX_HINT: usize = 64;
+/// A `Vec` that grows by pushes first allocates room for four elements:
+/// hints up to that are not worth sizing for.
+const GROWS_AT: usize = 4;
+
 struct Parser<'a> {
     bytes: &'a [u8],
     src: &'a str,
     pos: usize,
     depth_left: usize,
+    max_depth: usize,
+    /// Per nesting level, the length of the last array (`lists`) and
+    /// object (`objects`) closed there: siblings at one level usually
+    /// share a shape (a list of input objects), so the next container
+    /// starts with that capacity instead of growing to it.
+    lists: [u8; HINT_LEVELS],
+    objects: [u8; HINT_LEVELS],
 }
 
 impl<'a> Parser<'a> {
@@ -196,6 +211,9 @@ impl<'a> Parser<'a> {
             src,
             pos: 0,
             depth_left: max_depth,
+            max_depth,
+            lists: [0; HINT_LEVELS],
+            objects: [0; HINT_LEVELS],
         }
     }
 
@@ -247,16 +265,49 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    /// Close the container [`Parser::enter`] opened.
+    #[inline]
+    const fn leave(&mut self) {
+        self.depth_left += 1;
+    }
+
+    /// How many containers are open.
+    #[inline]
+    const fn level(&self) -> usize {
+        self.max_depth - self.depth_left
+    }
+
+    /// The capacity hint for a container at the current level.
+    #[inline]
+    fn hint(hints: [u8; HINT_LEVELS], level: usize) -> usize {
+        hints.get(level).map_or(0, |&h| usize::from(h))
+    }
+
+    /// Record the length of a container closed at `level`.
+    #[inline]
+    fn record(hints: &mut [u8; HINT_LEVELS], level: usize, len: usize) {
+        if let Some(h) = hints.get_mut(level) {
+            *h = u8::try_from(len.min(MAX_HINT)).unwrap_or(0);
+        }
+    }
+
     fn array(&mut self) -> Result<Value, JsonError> {
         self.enter()?;
         self.pos += 1; // '['
-        let mut items = Vec::new();
+        let level = self.level();
         self.skip_ws();
         if self.peek() == Some(b']') {
             self.pos += 1;
-            self.depth_left += 1;
-            return Ok(Value::List(items));
+            self.leave();
+            Self::record(&mut self.lists, level, 0);
+            return Ok(Value::List(Vec::new()));
         }
+        let hint = Self::hint(self.lists, level);
+        let mut items = if hint > GROWS_AT {
+            Vec::with_capacity(hint)
+        } else {
+            Vec::new()
+        };
         loop {
             self.skip_ws();
             items.push(self.value()?);
@@ -271,15 +322,24 @@ impl<'a> Parser<'a> {
                 Some(_) => return Err(self.err("expected ',' or ']'")),
             }
         }
-        self.depth_left += 1;
+        self.leave();
+        Self::record(&mut self.lists, level, items.len());
         Ok(Value::List(items))
     }
 
     fn object(&mut self) -> Result<Value, JsonError> {
-        let mut map = OrderedMap::new();
+        // The level `object_with` opens.
+        let level = self.level() + 1;
+        let hint = Self::hint(self.objects, level);
+        let mut map = if hint > GROWS_AT {
+            OrderedMap::with_capacity(hint)
+        } else {
+            OrderedMap::new()
+        };
         self.object_with(Self::string, |key, value| {
             map.insert(key, value);
         })?;
+        Self::record(&mut self.objects, level, map.len());
         Ok(Value::Object(map))
     }
 
@@ -296,7 +356,7 @@ impl<'a> Parser<'a> {
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
-            self.depth_left += 1;
+            self.leave();
             return Ok(());
         }
         loop {
@@ -328,7 +388,7 @@ impl<'a> Parser<'a> {
                 Some(_) => return Err(self.err("expected ',' or '}'")),
             }
         }
-        self.depth_left += 1;
+        self.leave();
         Ok(())
     }
 
