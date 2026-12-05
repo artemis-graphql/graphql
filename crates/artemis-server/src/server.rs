@@ -1,6 +1,6 @@
 //! [`Server`], [`Request`] and request execution.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use artemis_core::{
     ExecutionRequest, ExecutionResponse, Instrumentation, OrderedMap, RequestData, Schema, Value,
@@ -228,11 +228,11 @@ impl Server {
     /// ```
     #[allow(clippy::result_large_err)] // the request error is the response itself
     pub async fn subscribe(&self, request: Request) -> Result<ResponseStream, Response> {
+        static EVENT_LOADERS: OnceLock<Arc<dyn artemis_core::EventScope>> = OnceLock::new();
         let mut exec = self.execution_request(request);
         if !self.inner.shared.loaders.is_empty() {
-            exec.event_scope = Some(Arc::new(EventLoaders {
-                shared: Arc::clone(&self.inner.shared),
-            }));
+            let scope = EVENT_LOADERS.get_or_init(|| Arc::new(EventLoaders));
+            exec.event_scope = Some(Arc::clone(scope));
         }
         artemis_core::subscribe(ServerSchema(Arc::clone(&self.inner)), exec).await
     }
@@ -254,15 +254,7 @@ impl Server {
         exec.operation_name = operation_name;
         exec.variables = variables;
         if has_loaders || !extensions.is_empty() {
-            let loaders = if has_loaders {
-                shared.new_loader_registry(&data)
-            } else {
-                artemis_dataloader::LoaderRegistry::new()
-            };
-            let scope = Arc::new(RequestScope {
-                loaders,
-                extensions,
-            });
+            let scope = Arc::new(RequestScope::new(extensions));
             data.insert_arc(Arc::clone(&scope));
             if has_loaders {
                 exec.dispatcher = Some(scope);
