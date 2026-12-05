@@ -50,7 +50,8 @@ Heads == [
 ]
 Seen == [
     paramsOk    : {Unset, "yes", "no"},   \* GET: the query string decodes
-    selects     : {Unset, "query", "mutation"},  \* query + operationName
+    selects     : {Unset, "query", "mutation", "subscription"},  \* GET: query + operationName
+    operation   : {Unset, "query", "mutation", "subscription"},  \* what was executed
     contentType : {Unset, "json", "other"},
     declared    : {Unset, "none", "small", "large"},  \* Content-Length vs limit
     actual      : {Unset, "small", "large"},          \* bytes the body yields
@@ -60,7 +61,7 @@ Seen == [
 ]
 NothingSeen == [paramsOk |-> Unset, selects |-> Unset, contentType |-> Unset,
                 declared |-> Unset, actual |-> Unset, bodyOk |-> Unset,
-                hook |-> Unset, hasData |-> Unset]
+                hook |-> Unset, hasData |-> Unset, operation |-> Unset]
 
 VARIABLES
     in,       \* request line and headers (fixed)
@@ -151,7 +152,9 @@ Receive ==
 \* (DecodingQuery(f), QueryDecoded(sel)): extract.rs decode_get + query_event.
 DecodeQuery ==
     /\ stage = "decodingQuery"
-    /\ \E ok \in {"yes", "no"}, sel \in {"query", "mutation"} :
+    \* `selects_mutation` (params.rs) only tells a mutation from the rest: a
+    \* subscription is decoded like a query.
+    /\ \E ok \in {"yes", "no"}, sel \in {"query", "mutation", "subscription"} :
          /\ seen' = [seen EXCEPT !.paramsOk = ok, !.selects = sel]
          /\ IF in.queryKey = "none" \/ ok = "no" THEN Finish("badRequest")
             ELSE IF sel = "mutation" THEN Finish("mutationOverGet")
@@ -185,11 +188,16 @@ Context ==
          /\ IF h = "reject" THEN Finish("hook") ELSE Goto("executing")
     /\ UNCHANGED <<in, fmt, executed>>
 
-\* (Executing(f), Executed(hasData))
+\* (Executing(f), Executed(hasData)). `Server::execute` answers a
+\* subscription operation with a request error before any subscribe resolver
+\* runs (SUBSCRIPTION_NEEDS_STREAM, no `data`); a GET's operation is what its
+\* parameters selected, a POST's is read from its body here.
 Execute ==
     /\ stage = "executing"
-    /\ \E d \in {"yes", "no"} :
-         /\ seen' = [seen EXCEPT !.hasData = d]
+    /\ \E op \in (IF Safe THEN {seen.selects} ELSE {"query", "mutation", "subscription"}),
+         d \in {"yes", "no"} :
+         /\ op = "subscription" => d = "no"
+         /\ seen' = [seen EXCEPT !.hasData = d, !.operation = op]
          /\ Finish(IF d = "yes" THEN "data" ELSE "noData")
     /\ executed' = TRUE
     /\ UNCHANGED <<in, fmt>>
@@ -248,6 +256,10 @@ HeadIsServed == (Done /\ in.method = "HEAD" /\ status = 405) => seen.selects = "
 NoMutationOverSafeMethod == executed => ~(Safe /\ seen.selects = "mutation")
 \* §4.3 Note / RFC 9110 §15.5.6: 405 carries Allow.
 AllowIff405 == Done => ((status = 405) <=> (allow /= "none"))
+\* A subscription over plain HTTP is a request error (400,
+\* application/graphql-response+json), never a 405 and never a 2xx.
+SubscriptionIsRequestError ==
+    (Done /\ seen.operation = "subscription") => (status = 400 /\ ctype = "gql" /\ allow = "none")
 ExecutesOnlyWellFormed == executed => (WellFormed /\ seen.hook /= "reject")
 \* The stage is Done exactly when a reply is decided; Done is final.
 ReplyIffDone == (stage = "done") <=> (reply /= "none")
@@ -266,4 +278,6 @@ ProbeTooLarge == ~(Done /\ status = 413)
 ProbeUnsupportedType == ~(Done /\ status = 415)
 ProbeHookRejects == ~(Done /\ ctype = "custom")
 ProbePage == ~(Done /\ ctype = "html")
+ProbeSubscriptionOverGet == ~(Done /\ executed /\ Safe /\ seen.operation = "subscription")
+ProbeSubscriptionOverPost == ~(Done /\ executed /\ in.method = "POST" /\ seen.operation = "subscription")
 =============================================================================
