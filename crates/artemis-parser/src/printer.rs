@@ -19,6 +19,41 @@ const NEWLINE_SPACES: &str = "\n                                                
 const MAX_FAST_INDENT: usize = (NEWLINE_SPACES.len() - 1) / 2;
 const STAGE_CAP: usize = 1536;
 
+/// Byte classification for single-line block-string fast checks:
+/// 0 = plain printable non-space, 1 = space/tab, 2 = `"`, 3 = `\n`, 4 = invalid control.
+const BLOCK_PRINT_CLASS: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut b = 0usize;
+    while b < 0x20 {
+        table[b] = 4;
+        b += 1;
+    }
+    table[b'\t' as usize] = 1;
+    table[b'\n' as usize] = 3;
+    table[b' ' as usize] = 1;
+    table[b'"' as usize] = 2;
+    table
+};
+
+/// Bytes that can be emitted verbatim inside a quoted GraphQL string literal
+/// (printable ASCII other than `"` and `\`, plus non-`0xC2` UTF-8 bytes).
+const QUOTED_SAFE: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut b = 0x20usize;
+    while b < 0x7F {
+        table[b] = true;
+        b += 1;
+    }
+    table[b'"' as usize] = false;
+    table[b'\\' as usize] = false;
+    let mut b = 0x80usize;
+    while b < 256 {
+        table[b] = b != 0xC2;
+        b += 1;
+    }
+    table
+};
+
 /// Options controlling how GraphQL AST nodes are formatted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrintOptions {
@@ -454,19 +489,24 @@ impl<'a, S: Sink, const COMPACT: bool> Printer<'a, S, COMPACT> {
         }
     }
 
-    #[inline]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     fn write_newline_indent(&mut self) {
         if COMPACT {
             self.write_ascii(b' ');
-        } else if self.default_indent && self.indent_level == 1 {
-            self.write_str("\n  ");
-        } else if self.default_indent && self.indent_level == 0 {
-            self.write_ascii(b'\n');
+        } else if self.default_indent {
+            match self.indent_level {
+                1 => self.write_str("\n  "),
+                0 => self.write_ascii(b'\n'),
+                2 => self.write_str("\n    "),
+                _ => self.write_newline_indent_slow(),
+            }
         } else {
             self.write_newline_indent_slow();
         }
     }
 
+    #[inline(never)]
     fn write_newline_indent_slow(&mut self) {
         if self.default_indent {
             match self.indent_level {
@@ -794,31 +834,26 @@ impl<'a, S: Sink, const COMPACT: bool> Printer<'a, S, COMPACT> {
                 self.write_str("\"\"\"\"\"\"");
                 return;
             }
-            // Fast single-pass check for common single-line block strings.
-            let mut has_newline = false;
-            let mut has_quote = false;
+            // Fast single-pass scan for common single-line block strings using
+            // a byte classification table (0 = plain non-ws, 1 = space/tab,
+            // 2 = quote, 3 = newline, 4 = invalid control).
             let mut has_non_ws = false;
-            let mut has_invalid_ctrl = false;
+            let mut has_quote = false;
+            let mut special = 0u8;
             for &b in bytes {
-                if b < 0x20 {
-                    if b == b'\n' {
-                        has_newline = true;
-                        break;
-                    } else if b != b'\t' {
-                        has_invalid_ctrl = true;
-                        break;
-                    }
-                } else {
-                    if b == b'"' {
-                        has_quote = true;
-                    }
-                    if b != b' ' {
-                        has_non_ws = true;
-                    }
+                let cls = BLOCK_PRINT_CLASS[b as usize];
+                if cls == 0 {
+                    has_non_ws = true;
+                } else if cls == 2 {
+                    has_non_ws = true;
+                    has_quote = true;
+                } else if cls >= 3 {
+                    special = cls;
+                    break;
                 }
             }
 
-            if !has_invalid_ctrl && !has_newline {
+            if special == 0 {
                 if !has_non_ws {
                     self.write_quoted_bytes(bytes);
                     return;
@@ -844,7 +879,7 @@ impl<'a, S: Sink, const COMPACT: bool> Printer<'a, S, COMPACT> {
                 }
             }
 
-            if !has_invalid_ctrl && is_printable_block_bytes(bytes) {
+            if special != 4 && is_printable_block_bytes(bytes) {
                 self.write_block_string(sv.value.as_str());
             } else {
                 self.write_quoted_bytes(bytes);
@@ -858,14 +893,22 @@ impl<'a, S: Sink, const COMPACT: bool> Printer<'a, S, COMPACT> {
         self.write_ascii(b'"');
         let len = bytes.len();
         let mut i = 0usize;
-        let mut chunk_start = 0usize;
+        while i < len && QUOTED_SAFE[bytes[i] as usize] {
+            i += 1;
+        }
+        if i == len {
+            self.out.write_utf8_bytes(bytes);
+            self.write_ascii(b'"');
+            return;
+        }
 
+        let mut chunk_start = 0usize;
         while i < len {
-            let b = bytes[i];
-            if (0x20..0x7F).contains(&b) && b != b'"' && b != b'\\' {
+            if QUOTED_SAFE[bytes[i] as usize] {
                 i += 1;
                 continue;
             }
+            let b = bytes[i];
             if b >= 0x80 {
                 // Only C1 control characters U+0080..=U+009F (UTF-8: 0xC2 0x80..=0x9F) need escaping.
                 if b != 0xC2 || i + 1 >= len || !(0x80..=0x9F).contains(&bytes[i + 1]) {
