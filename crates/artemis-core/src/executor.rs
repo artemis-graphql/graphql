@@ -522,6 +522,11 @@ struct CollectedField<'a> {
     /// Pre-resolved `TypeDef` when `field_def.ty.nullable_type()` is `TypeRef::Named`.
     named_return_type: Option<&'a TypeDef>,
     is_introspection: bool,
+    /// Pre-compiled child fields when `named_return_type` is `TypeDef::Object`
+    /// inside a list selection set (eliminates per-element child collection).
+    child_collected: Option<Box<[CollectedField<'a>]>>,
+    /// Whether `child_collected` satisfies [`can_consume_owned_parent`].
+    child_can_consume: bool,
 }
 
 /// Per-type field resolver map reference.
@@ -795,7 +800,7 @@ async fn execute_document_with_source(
             execute_selection_set_step(
                 &ctx,
                 root_type,
-                &request.root_value,
+                ValueInput::Borrowed(&request.root_value),
                 &[&operation.selection_set],
                 &mut path,
                 serial,
@@ -805,7 +810,7 @@ async fn execute_document_with_source(
             execute_selection_set_step(
                 &ctx,
                 root_type,
-                &request.root_value,
+                ValueInput::Borrowed(&request.root_value),
                 &[&operation.selection_set],
                 &mut path,
                 serial,
@@ -1098,6 +1103,54 @@ fn build_collected_field<'a>(
         resolver,
         named_return_type,
         is_introspection,
+        child_collected: None,
+        child_can_consume: false,
+    }
+}
+
+/// Return `true` when every field in `collected` is a known, argument-free,
+/// non-introspection default-resolved field with pairwise distinct schema
+/// `field_name`s, so an owned `Value::Object` parent can be consumed in place
+/// or drained without cloning keys or values.
+fn can_consume_owned_parent(collected: &[CollectedField<'_>]) -> bool {
+    for (i, cf) in collected.iter().enumerate() {
+        if cf.resolver.is_some()
+            || cf.is_introspection
+            || cf.field_def.is_none_or(|fd| !fd.arguments.is_empty())
+        {
+            return false;
+        }
+        for prev in &collected[..i] {
+            if prev.field_name == cf.field_name {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Pre-compile nested concrete-object selection sets inside a list element's
+/// collected fields (bounded by `max_depth` to guarantee termination even on
+/// unvalidated cyclic fragments).
+fn precompile_object_children<'a>(
+    ctx: &'a ExecCtx<'a>,
+    collected: &mut [CollectedField<'a>],
+    max_depth: usize,
+) {
+    if max_depth == 0 {
+        return;
+    }
+    for cf in collected.iter_mut() {
+        if let Some(TypeDef::Object(child_obj)) = cf.named_return_type
+            && !cf.is_introspection
+        {
+            let mut children = with_sub_selection_sets(cf.nodes.as_slice(), |sub_sets| {
+                collect_compiled_fields(ctx, child_obj, sub_sets)
+            });
+            precompile_object_children(ctx, &mut children, max_depth - 1);
+            cf.child_can_consume = can_consume_owned_parent(&children);
+            cf.child_collected = Some(children.into_boxed_slice());
+        }
     }
 }
 
@@ -1314,7 +1367,7 @@ fn with_sub_selection_sets<'a, R>(
 fn execute_selection_set_step<'a>(
     ctx: &'a ExecCtx<'a>,
     object_type: &'a ObjectType,
-    parent_value: &Value,
+    parent_value: ValueInput<'_>,
     selection_sets: &[&'a ast::SelectionSet],
     path: &mut ExecPath<'_, '_>,
     serial: bool,
@@ -1342,29 +1395,51 @@ fn execute_selection_set_step<'a>(
             response_name,
             field,
         );
+        let can_consume = cf.resolver.is_none()
+            && !cf.is_introspection
+            && cf.field_def.is_some_and(|fd| fd.arguments.is_empty());
         return execute_compiled_fields_step(
             ctx,
             object_type,
             parent_value,
             std::slice::from_ref(&cf),
+            can_consume,
             path,
             serial,
         );
     }
 
     let collected = collect_compiled_fields(ctx, object_type, selection_sets);
-    execute_compiled_fields_step(ctx, object_type, parent_value, &collected, path, serial)
+    let can_consume = can_consume_owned_parent(&collected);
+    execute_compiled_fields_step(
+        ctx,
+        object_type,
+        parent_value,
+        &collected,
+        can_consume,
+        path,
+        serial,
+    )
 }
 
 #[allow(clippy::too_many_lines)]
 fn execute_compiled_fields_step<'a>(
     ctx: &'a ExecCtx<'a>,
     object_type: &'a ObjectType,
-    parent_value: &Value,
+    parent_value: ValueInput<'_>,
     collected: &[CollectedField<'a>],
+    can_consume: bool,
     path: &mut ExecPath<'_, '_>,
     serial: bool,
 ) -> StepResult<'a, Result<Value, NullBubble>> {
+    if !serial
+        && can_consume
+        && let ValueInput::Owned(Value::Object(parent_map)) = parent_value
+    {
+        return execute_compiled_fields_owned(ctx, object_type, parent_map, collected, path);
+    }
+
+    let parent_value = parent_value.as_ref();
     if serial || collected.len() <= 1 {
         let mut result_map = OrderedMap::with_capacity(collected.len());
         for (idx, cf) in collected.iter().enumerate() {
@@ -1555,8 +1630,198 @@ impl<'a> OwnedCollectedField<'a> {
             resolver: self.resolver,
             named_return_type: self.named_return_type,
             is_introspection: self.is_introspection,
+            child_collected: None,
+            child_can_consume: false,
         }
     }
+}
+
+/// Zero-clone execution path when `parent_map` is owned and all collected fields
+/// are unique, argument-free, default-resolved fields.
+///
+/// - When `parent_map`'s keys match `collected` in order and length (common when
+///   resolvers construct objects in schema order), fields are completed IN PLACE
+///   with zero `OrderedMap`, key `String`, or leaf `String` allocations.
+/// - Otherwise, matching `(key, value)` entries are drained out of `parent_map`
+///   without cloning values or unaliased keys.
+#[allow(clippy::too_many_lines)]
+fn execute_compiled_fields_owned<'a>(
+    ctx: &'a ExecCtx<'a>,
+    object_type: &'a ObjectType,
+    mut parent_map: OrderedMap<String, Value>,
+    collected: &[CollectedField<'a>],
+    path: &mut ExecPath<'_, '_>,
+) -> StepResult<'a, Result<Value, NullBubble>> {
+    let has_inst = !ctx.instrumentations.is_empty();
+    let in_place = parent_map.len() == collected.len()
+        && parent_map
+            .as_slice()
+            .iter()
+            .zip(collected.iter())
+            .all(|((k, _), cf)| cf.response_name == cf.field_name && k == cf.field_name);
+
+    let mut bubbled = false;
+    let mut pending_slots: Vec<usize> = Vec::new();
+    let mut pending_futs: Vec<BoxFuture<'a, FieldOutcome>> = Vec::new();
+
+    if in_place {
+        for (idx, cf) in collected.iter().enumerate() {
+            let field_def = cf.field_def.expect("can_consume guarantees field_def");
+            let raw_val = parent_map.replace_value_at(idx, Value::Null);
+            let step = path.with_field(cf.response_name, |field_path| {
+                let inst_states = if has_inst {
+                    let p = field_path.as_cow();
+                    let inst_ctx = FieldInstrumentationContext {
+                        execution_id: ctx.execution_id,
+                        parent_type: object_type,
+                        field_def,
+                        response_name: cf.response_name,
+                        path: p.as_ref(),
+                    };
+                    InstStates::start(ctx.instrumentations, &inst_ctx)
+                } else {
+                    InstStates::None
+                };
+                finish_resolved_value_step(
+                    ctx,
+                    object_type,
+                    field_def,
+                    cf,
+                    field_path,
+                    inst_states,
+                    Ok(ValueInput::Owned(raw_val)),
+                )
+            });
+            match step {
+                StepResult::Ready(FieldOutcome::Value(val)) => {
+                    parent_map.set_value_at(idx, val);
+                }
+                StepResult::Ready(FieldOutcome::Omit) => {}
+                StepResult::Ready(FieldOutcome::NullBubble) => {
+                    bubbled = true;
+                }
+                StepResult::Pending(fut) => {
+                    pending_slots.push(idx);
+                    pending_futs.push(fut);
+                }
+            }
+        }
+        return finalize_object_results(parent_map, bubbled, pending_slots, pending_futs);
+    }
+
+    let mut entries: Vec<(String, Value)> = Vec::with_capacity(collected.len());
+    for (idx, cf) in collected.iter().enumerate() {
+        let field_def = cf.field_def.expect("can_consume guarantees field_def");
+        let (owned_key, raw_val) =
+            match parent_map.take_entry_draining(cf.field_name, idx, Value::Null) {
+                Some((k, v)) if cf.response_name == cf.field_name => (k, v),
+                Some((_, v)) => (cf.response_name.to_owned(), v),
+                None => (cf.response_name.to_owned(), Value::Null),
+            };
+        let step = path.with_field(cf.response_name, |field_path| {
+            let inst_states = if has_inst {
+                let p = field_path.as_cow();
+                let inst_ctx = FieldInstrumentationContext {
+                    execution_id: ctx.execution_id,
+                    parent_type: object_type,
+                    field_def,
+                    response_name: cf.response_name,
+                    path: p.as_ref(),
+                };
+                InstStates::start(ctx.instrumentations, &inst_ctx)
+            } else {
+                InstStates::None
+            };
+            finish_resolved_value_step(
+                ctx,
+                object_type,
+                field_def,
+                cf,
+                field_path,
+                inst_states,
+                Ok(ValueInput::Owned(raw_val)),
+            )
+        });
+        match step {
+            StepResult::Ready(FieldOutcome::Value(val)) => {
+                entries.push((owned_key, val));
+            }
+            StepResult::Ready(FieldOutcome::Omit) => {}
+            StepResult::Ready(FieldOutcome::NullBubble) => {
+                bubbled = true;
+            }
+            StepResult::Pending(fut) => {
+                let slot_idx = entries.len();
+                entries.push((owned_key, Value::Null));
+                pending_slots.push(slot_idx);
+                pending_futs.push(fut);
+            }
+        }
+    }
+
+    let result_map = OrderedMap::from_unique_entries(entries);
+    finalize_object_results(result_map, bubbled, pending_slots, pending_futs)
+}
+
+#[inline]
+fn finalize_object_results(
+    mut result_map: OrderedMap<String, Value>,
+    mut bubbled: bool,
+    pending_slots: Vec<usize>,
+    mut pending_futs: Vec<BoxFuture<'_, FieldOutcome>>,
+) -> StepResult<'_, Result<Value, NullBubble>> {
+    if pending_futs.is_empty() {
+        return StepResult::Ready(if bubbled {
+            Err(NullBubble)
+        } else {
+            Ok(Value::Object(result_map))
+        });
+    }
+
+    if pending_futs.len() == 1 {
+        let slot_idx = pending_slots[0];
+        let fut = pending_futs.pop().expect("len == 1");
+        return StepResult::Pending(Box::pin(async move {
+            match fut.await {
+                FieldOutcome::Value(val) => {
+                    if bubbled {
+                        Err(NullBubble)
+                    } else {
+                        result_map.set_value_at(slot_idx, val);
+                        Ok(Value::Object(result_map))
+                    }
+                }
+                FieldOutcome::Omit => {
+                    if bubbled {
+                        Err(NullBubble)
+                    } else {
+                        Ok(Value::Object(result_map))
+                    }
+                }
+                FieldOutcome::NullBubble => Err(NullBubble),
+            }
+        }));
+    }
+
+    StepResult::Pending(Box::pin(async move {
+        let results = JoinAll::new(pending_futs).await;
+        for (slot_idx, res) in pending_slots.into_iter().zip(results) {
+            match res {
+                FieldOutcome::Value(val) => {
+                    result_map.set_value_at(slot_idx, val);
+                }
+                FieldOutcome::Omit => {}
+                FieldOutcome::NullBubble => {
+                    bubbled = true;
+                }
+            }
+        }
+        if bubbled {
+            Err(NullBubble)
+        } else {
+            Ok(Value::Object(result_map))
+        }
+    }))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1871,6 +2136,10 @@ fn finish_resolved_value_step<'a>(
                 });
             }
 
+            let precompiled_children = cf
+                .child_collected
+                .as_deref()
+                .map(|c| (c, cf.child_can_consume));
             match complete_value_step(
                 ctx,
                 &field_def.ty,
@@ -1878,6 +2147,7 @@ fn finish_resolved_value_step<'a>(
                 cf.field_name,
                 cf.nodes.as_slice(),
                 cf.named_return_type,
+                precompiled_children,
                 path,
                 raw_value,
             ) {
@@ -1953,6 +2223,7 @@ async fn finish_resolved_async<'a>(
                     field_name,
                     field_nodes.as_slice(),
                     named_return_type,
+                    None,
                     &mut exec_path,
                     ValueInput::Owned(raw_value),
                 )
@@ -1996,6 +2267,7 @@ fn complete_value_step<'a>(
     field_name: &'a str,
     field_nodes: &[&'a ast::Field],
     pre_resolved_named: Option<&'a TypeDef>,
+    precompiled_children: Option<(&[CollectedField<'a>], bool)>,
     path: &mut ExecPath<'_, '_>,
     result: ValueInput<'_>,
 ) -> StepResult<'a, Result<Value, NullBubble>> {
@@ -2017,6 +2289,7 @@ fn complete_value_step<'a>(
             field_name,
             field_nodes,
             pre_resolved_named,
+            precompiled_children,
             path,
             result,
         );
@@ -2033,6 +2306,7 @@ fn complete_value_step<'a>(
         field_name,
         field_nodes,
         pre_resolved_named,
+        precompiled_children,
         path,
         result,
     ) {
@@ -2058,6 +2332,7 @@ fn complete_non_null_value_step<'a>(
     field_name: &'a str,
     field_nodes: &[&'a ast::Field],
     pre_resolved_named: Option<&'a TypeDef>,
+    precompiled_children: Option<(&[CollectedField<'a>], bool)>,
     path: &mut ExecPath<'_, '_>,
     result: ValueInput<'_>,
 ) -> StepResult<'a, Result<Value, NullBubble>> {
@@ -2069,6 +2344,7 @@ fn complete_non_null_value_step<'a>(
             field_name,
             field_nodes,
             pre_resolved_named,
+            precompiled_children,
             path,
             result,
         ),
@@ -2107,21 +2383,39 @@ fn complete_non_null_value_step<'a>(
                         }
                     }
                 }
-                TypeDef::Object(obj_ty) => with_sub_selection_sets(field_nodes, |sub_sets| {
-                    execute_selection_set_step(ctx, obj_ty, result.as_ref(), sub_sets, path, false)
-                }),
+                TypeDef::Object(obj_ty) => {
+                    if let Some((children, child_can_consume)) = precompiled_children {
+                        execute_compiled_fields_step(
+                            ctx,
+                            obj_ty,
+                            result,
+                            children,
+                            child_can_consume,
+                            path,
+                            false,
+                        )
+                    } else {
+                        with_sub_selection_sets(field_nodes, |sub_sets| {
+                            execute_selection_set_step(ctx, obj_ty, result, sub_sets, path, false)
+                        })
+                    }
+                }
                 TypeDef::Interface(_) | TypeDef::Union(_) => {
-                    let val_ref = result.as_ref();
-                    let Some(concrete_name) = ctx.resolve_abstract_type(type_name, val_ref) else {
-                        let mut err = GraphQLError::new(format!(
-                            "Abstract type \"{type_name}\" must resolve to an Object type at runtime for field \"{parent_type_name}.{field_name}\"."
-                        ))
-                        .with_path(path.to_vec());
-                        if let Some(loc) = ctx.location(field_nodes[0].span) {
-                            err = err.with_location(loc);
-                        }
-                        ctx.push_error(err);
-                        return StepResult::Ready(Err(NullBubble));
+                    let concrete_name = {
+                        let val_ref = result.as_ref();
+                        let Some(concrete_name) = ctx.resolve_abstract_type(type_name, val_ref)
+                        else {
+                            let mut err = GraphQLError::new(format!(
+                                "Abstract type \"{type_name}\" must resolve to an Object type at runtime for field \"{parent_type_name}.{field_name}\"."
+                            ))
+                            .with_path(path.to_vec());
+                            if let Some(loc) = ctx.location(field_nodes[0].span) {
+                                err = err.with_location(loc);
+                            }
+                            ctx.push_error(err);
+                            return StepResult::Ready(Err(NullBubble));
+                        };
+                        concrete_name
                     };
 
                     if !ctx.schema.is_possible_type(type_name, &concrete_name) {
@@ -2145,14 +2439,7 @@ fn complete_non_null_value_step<'a>(
                     };
 
                     with_sub_selection_sets(field_nodes, |sub_sets| {
-                        execute_selection_set_step(
-                            ctx,
-                            concrete_obj,
-                            val_ref,
-                            sub_sets,
-                            path,
-                            false,
-                        )
+                        execute_selection_set_step(ctx, concrete_obj, result, sub_sets, path, false)
                     })
                 }
                 TypeDef::InputObject(_) => StepResult::Ready(Ok(Value::Null)),
@@ -2195,73 +2482,147 @@ fn complete_list_step<'a>(
     }
 
     // Fast path: list of concrete Object items (`[Item]` or `[Item!]`) —
-    // collect & pre-resolve the item's fields ONCE for all `len` elements!
+    // collect & pre-resolve the item's fields (and nested Object children) ONCE
+    // for all `len` elements!
     let item_non_null = inner.is_non_null();
     let item_nullable_type = inner.nullable_type();
     if let TypeRef::Named(item_type_name) = item_nullable_type
         && let Some(TypeDef::Object(item_obj)) = ctx.schema.get_type(item_type_name)
     {
-        let collected = with_sub_selection_sets(field_nodes, |sub_sets| {
+        let mut collected = with_sub_selection_sets(field_nodes, |sub_sets| {
             collect_compiled_fields(ctx, item_obj, sub_sets)
         });
-        let items_slice = match result.as_ref() {
-            Value::List(items) => items.as_slice(),
-            _ => unreachable!(),
-        };
+        precompile_object_children(ctx, &mut collected, 8);
+        let can_consume = can_consume_owned_parent(&collected);
 
-        let mut out = Vec::with_capacity(len);
         let mut bubbled = false;
         let mut pending_slots: Vec<usize> = Vec::new();
         let mut pending_futs: Vec<BoxFuture<'a, Result<Value, NullBubble>>> = Vec::new();
 
-        for (idx, item) in items_slice.iter().enumerate() {
-            let item_step = path.with_index(idx, |item_path| {
-                if item.is_null() {
-                    if item_non_null {
-                        push_non_null_error(
-                            ctx,
-                            parent_type_name,
-                            field_name,
-                            field_nodes[0].span,
-                            item_path.to_vec(),
-                        );
-                        return StepResult::Ready(Err(NullBubble));
-                    }
-                    return StepResult::Ready(Ok(Value::Null));
-                }
-                let step =
-                    execute_compiled_fields_step(ctx, item_obj, item, &collected, item_path, false);
-                if item_non_null {
-                    step
-                } else {
-                    match step {
-                        StepResult::Ready(Ok(v)) => StepResult::Ready(Ok(v)),
-                        StepResult::Ready(Err(NullBubble)) => StepResult::Ready(Ok(Value::Null)),
-                        StepResult::Pending(fut) => StepResult::Pending(Box::pin(async move {
-                            match fut.await {
-                                Ok(v) => Ok(v),
-                                Err(NullBubble) => Ok(Value::Null),
+        match result {
+            ValueInput::Owned(Value::List(mut items)) => {
+                // Reuse the owned `Vec<Value>` in place (zero list buffer allocation).
+                for (idx, slot) in items.iter_mut().enumerate() {
+                    let item = std::mem::replace(slot, Value::Null);
+                    let item_step = path.with_index(idx, |item_path| {
+                        if item.is_null() {
+                            if item_non_null {
+                                push_non_null_error(
+                                    ctx,
+                                    parent_type_name,
+                                    field_name,
+                                    field_nodes[0].span,
+                                    item_path.to_vec(),
+                                );
+                                return StepResult::Ready(Err(NullBubble));
                             }
-                        })),
+                            return StepResult::Ready(Ok(Value::Null));
+                        }
+                        let step = execute_compiled_fields_step(
+                            ctx,
+                            item_obj,
+                            ValueInput::Owned(item),
+                            &collected,
+                            can_consume,
+                            item_path,
+                            false,
+                        );
+                        if item_non_null {
+                            step
+                        } else {
+                            match step {
+                                StepResult::Ready(Ok(v)) => StepResult::Ready(Ok(v)),
+                                StepResult::Ready(Err(NullBubble)) => {
+                                    StepResult::Ready(Ok(Value::Null))
+                                }
+                                StepResult::Pending(fut) => {
+                                    StepResult::Pending(Box::pin(async move {
+                                        match fut.await {
+                                            Ok(v) => Ok(v),
+                                            Err(NullBubble) => Ok(Value::Null),
+                                        }
+                                    }))
+                                }
+                            }
+                        }
+                    });
+
+                    match item_step {
+                        StepResult::Ready(Ok(val)) => *slot = val,
+                        StepResult::Ready(Err(NullBubble)) => {
+                            bubbled = true;
+                        }
+                        StepResult::Pending(fut) => {
+                            pending_slots.push(idx);
+                            pending_futs.push(fut);
+                        }
                     }
                 }
-            });
-
-            match item_step {
-                StepResult::Ready(Ok(val)) => out.push(val),
-                StepResult::Ready(Err(NullBubble)) => {
-                    bubbled = true;
-                    out.push(Value::Null);
-                }
-                StepResult::Pending(fut) => {
-                    pending_slots.push(out.len());
-                    out.push(Value::Null);
-                    pending_futs.push(fut);
-                }
+                return finalize_list_results(items, bubbled, pending_slots, pending_futs);
             }
-        }
+            ValueInput::Borrowed(Value::List(items_slice)) => {
+                let mut out = Vec::with_capacity(len);
+                for (idx, item) in items_slice.iter().enumerate() {
+                    let item_step = path.with_index(idx, |item_path| {
+                        if item.is_null() {
+                            if item_non_null {
+                                push_non_null_error(
+                                    ctx,
+                                    parent_type_name,
+                                    field_name,
+                                    field_nodes[0].span,
+                                    item_path.to_vec(),
+                                );
+                                return StepResult::Ready(Err(NullBubble));
+                            }
+                            return StepResult::Ready(Ok(Value::Null));
+                        }
+                        let step = execute_compiled_fields_step(
+                            ctx,
+                            item_obj,
+                            ValueInput::Borrowed(item),
+                            &collected,
+                            can_consume,
+                            item_path,
+                            false,
+                        );
+                        if item_non_null {
+                            step
+                        } else {
+                            match step {
+                                StepResult::Ready(Ok(v)) => StepResult::Ready(Ok(v)),
+                                StepResult::Ready(Err(NullBubble)) => {
+                                    StepResult::Ready(Ok(Value::Null))
+                                }
+                                StepResult::Pending(fut) => {
+                                    StepResult::Pending(Box::pin(async move {
+                                        match fut.await {
+                                            Ok(v) => Ok(v),
+                                            Err(NullBubble) => Ok(Value::Null),
+                                        }
+                                    }))
+                                }
+                            }
+                        }
+                    });
 
-        return finalize_list_results(out, bubbled, pending_slots, pending_futs);
+                    match item_step {
+                        StepResult::Ready(Ok(val)) => out.push(val),
+                        StepResult::Ready(Err(NullBubble)) => {
+                            bubbled = true;
+                            out.push(Value::Null);
+                        }
+                        StepResult::Pending(fut) => {
+                            pending_slots.push(out.len());
+                            out.push(Value::Null);
+                            pending_futs.push(fut);
+                        }
+                    }
+                }
+                return finalize_list_results(out, bubbled, pending_slots, pending_futs);
+            }
+            _ => unreachable!(),
+        }
     }
 
     // General list completion (scalars, enums, nested lists, interfaces, unions).
@@ -2285,6 +2646,7 @@ fn complete_list_step<'a>(
                         field_name,
                         field_nodes,
                         pre_resolved_item,
+                        None,
                         item_path,
                         ValueInput::Owned(item),
                     )
@@ -2313,6 +2675,7 @@ fn complete_list_step<'a>(
                         field_name,
                         field_nodes,
                         pre_resolved_item,
+                        None,
                         item_path,
                         ValueInput::Borrowed(item),
                     )

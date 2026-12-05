@@ -197,6 +197,13 @@ impl<K, V> OrderedMap<K, V> {
         self.entries[idx].1 = value;
     }
 
+    /// Take the value at a known entry index, leaving `replacement` in its place
+    /// without altering keys or index state.
+    #[inline]
+    pub(crate) fn replace_value_at(&mut self, idx: usize, replacement: V) -> V {
+        std::mem::replace(&mut self.entries[idx].1, replacement)
+    }
+
     /// Remove all entries from the map.
     pub fn clear(&mut self) {
         self.entries.clear();
@@ -310,6 +317,33 @@ impl<K: Eq + Hash, V> OrderedMap<K, V> {
         Q: Hash + Eq + ?Sized,
     {
         self.find_index(key).map(|i| (i, &self.entries[i].1))
+    }
+
+    /// Take `(key, value)` out of an owned map that is being consumed and
+    /// immediately dropped (never looked up for the same key twice).
+    ///
+    /// Checks `hint_idx` first so fields matching insertion order resolve in O(1)
+    /// without scanning or hashing. Leaves `(K::default(), replacement)` in the
+    /// slot; callers must only query non-empty keys and must drop the map once
+    /// draining finishes.
+    #[inline]
+    pub(crate) fn take_entry_draining(
+        &mut self,
+        key: &str,
+        hint_idx: usize,
+        replacement: V,
+    ) -> Option<(K, V)>
+    where
+        K: Borrow<str> + Default,
+    {
+        let pos = if hint_idx < self.entries.len() && self.entries[hint_idx].0.borrow() == key {
+            hint_idx
+        } else {
+            self.find_index(key)?
+        };
+        let owned_key = std::mem::take(&mut self.entries[pos].0);
+        let owned_val = std::mem::replace(&mut self.entries[pos].1, replacement);
+        Some((owned_key, owned_val))
     }
 
     /// Look up a mutable reference to a value by key.
