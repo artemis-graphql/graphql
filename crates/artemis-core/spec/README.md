@@ -27,17 +27,55 @@ This directory holds TLA+ specifications for the explicit state machines in
   and `NoLostSamples` (reproduced by `tests/implicit_states.rs`
   `field_timing_sessions::*`).
 
-Not yet modelled:
+- [`SubscriptionStream.tla`](SubscriptionStream.tla) models a subscription's
+  response stream (`SourceEventMapper` wrapped in `ResponseStream`,
+  `src/subscription.rs`) driven by an async runtime and a hostile
+  environment: the producer queues up to `N` events then completes or fails;
+  each event's execution finishes at once or later, and may panic; the source
+  may await a load on the subscription's own dataloader before each event;
+  the consumer polls when woken (or spuriously), abandons a pending `next()`
+  (a lost `select!`), catches a panic and polls again, drops or closes the
+  stream at any time. `Transition(p, e)` is `subscription_transition`, pinned
+  on all 36 `(SubscriptionPhase, SubscriptionEvent)` pairs by
+  `subscription::tests::transition_table_agrees_with_the_model`; every phase
+  change of the model goes through it. It checks one response per source
+  event in order (`InOrderExactlyOnce`), nothing lost at completion or error
+  and the error response last and once (`NoneLost`), at most one event held
+  by the stream (`AtMostOneEventHeld`: the source is not polled while an
+  event executes), that a finished or dropped stream owns no source,
+  execution, queued key or waker (`TerminalOwnsNothing`,
+  `DroppedOwnsNothing`), that each event's execute hooks run once
+  (`HooksBalanced`), fused polls (`FusedAfterTerminal`), that a poll that
+  unwound leaves the stream finished (`UnwoundOwnsNothing`,
+  `PollAfterPanicIsNone`), no response after the end
+  (`NothingAfterTerminal`), and no lost wake-up: a pending `next()` is
+  always answered (`NextResolves`). 3,000 distinct states with `N = 2`
+  (also checked with `N = 3`: 5,232).
+  [`asis/SubscriptionStreamAsIs.tla`](asis/SubscriptionStreamAsIs.tla) is
+  the model of the code before this pass (PR #32), kept as evidence. It
+  violates (TLC reports the first violated invariant of each state, so a
+  probe listed after them can show as unreached):
+  - `NextResolves` (S-1): a source stream that awaits a load through a
+    loader taken from the subscribe resolver's context (the subscription's
+    own scope, `ExecutionRequest::dispatcher`) waited forever: that
+    dispatcher was only driven during the subscribe step. Reproduced by
+    `artemis-server`'s
+    `tests/subscription_states.rs::a_source_awaiting_the_subscriptions_loader_is_dispatched`.
+    Fixed by pulling from the source through a `DispatchDriver` with the
+    request's dispatcher (`NextEvent`).
+  - `UnwoundOwnsNothing` and `PollAfterPanicIsNone` (S-2): a panicking
+    resolver (or source) left the stream `Executing` with a poisoned
+    execution and its source alive; polling again panicked again.
+    Reproduced by `tests/subscription_states.rs`
+    (`a_panicking_event_leaves_the_stream_finished`,
+    `a_panicking_source_leaves_the_stream_finished`). Fixed in
+    `ResponseStream::poll_next`, which moves the inner stream out for the
+    poll and only puts it back if the poll returned.
 
-- The subscription response stream (`SubscriptionPhase`,
-  `subscription_transition` and `SourceEventMapper` in
-  `src/subscription.rs`): created → streaming ⇄ executing → completed /
-  errored / cancelled. It is written as one explicit state type whose every
-  change goes through the transition table, pinned on all 36
-  `(SubscriptionPhase, SubscriptionEvent)` pairs by
-  `subscription::tests::transition_table_is_exactly_the_lifecycle`; the
-  TLA+ model (source events, consumer polls, closes and drops interleaved
-  with in-flight event executions) is the next model-checking pass.
+  With the source not loading through the subscription's loaders, the
+  as-is model passes `NextResolves` and every other property but the two
+  panic ones: the rest of the lifecycle (order, buffering, fusing,
+  cancellation in every phase, wake-ups) was already right.
 
 ## Run them
 
@@ -52,12 +90,21 @@ npx --yes tla@0.0.11 -continue crates/artemis-core/spec/DefaultCoercion.tla \
 
 npx --yes tla@0.0.11 -continue crates/artemis-core/spec/FieldTiming.tla \
   | grep "is violated" | sort | uniq -c
+
+npx --yes tla@0.0.11 -continue crates/artemis-core/spec/SubscriptionStream.tla \
+  | grep "violated" | sort | uniq -c
+
+npx --yes tla@0.0.11 -continue crates/artemis-core/spec/asis/SubscriptionStreamAsIs.tla \
+  | grep "violated" | sort | uniq -c
 ```
 
 Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that situation (all 5 probes in
-`DispatchDriver.cfg`, all 4 probes in `DefaultCoercion.cfg`, and all 4 probes
-in `FieldTiming.cfg` must appear).
+`DispatchDriver.cfg`, all 4 probes in `DefaultCoercion.cfg`, all 4 probes
+in `FieldTiming.cfg` and all 11 probes in `SubscriptionStream.cfg` must
+appear). `asis/SubscriptionStreamAsIs.tla` is expected to list
+`UnwoundOwnsNothing`, `PollAfterPanicIsNone` and the temporal
+`NextResolves`.
 Any other name in the list is a bug in the code or in the model; drop the
 `grep` to see its shortest counterexample trace.
 
@@ -70,7 +117,12 @@ Any other name in the list is a bug in the code or in the model; drop the
 - `timing_transition`, `TimingSessions`, or the `FieldTimingInstrumentation`
   hooks in `src/instrumentation.rs` change, or `ExecuteHooks` /
   `ExecutionId` handling in `src/executor.rs` changes (e.g. a new place that
-  runs execute hooks).
+  runs execute hooks);
+- `subscription_transition`, `SubscriptionState`, `SourceEventMapper`,
+  `NextEvent`, `PullEvent` or `ResponseStream::poll_next` in
+  `src/subscription.rs` change, a phase or event is added, the source starts
+  being polled while an event executes, or `DispatchDriver` changes (rerun
+  `DispatchDriver.tla` too).
 
 ## What they do not cover
 
@@ -87,3 +139,12 @@ Any other name in the list is a bug in the code or in the model; drop the
   It assumes `ExecutionId`s are unique per execution (a process-wide atomic
   counter) and that hooks for one execution are serialized by the shared
   `Mutex`; it does not model `timings()` readers racing a publish.
+- `SubscriptionStream.tla` abstracts an event's execution to "finishes now,
+  later, or panics" (its own dataloader waves are `DispatchDriver.tla`'s, its
+  scope `artemis-server`'s `SubscriptionScope.tla`) and the source's loads
+  to one load before each event; the dispatch wave around the source is
+  abstracted to "finishes in the same poll or later" (the driver's empty
+  waves are `DispatchDriver.tla`'s). It models one subscription: separate
+  subscriptions share nothing in `artemis-core` (each has its own
+  `Subscription` and state). It assumes the consumer's executor polls a
+  woken task eventually (fairness), not that it ever polls an idle one.

@@ -40,7 +40,9 @@
 //!
 //! The lifecycle of a response stream is one explicit state
 //! (`SubscriptionPhase`, transition table `subscription_transition`):
-//! created → streaming ⇄ executing → completed / errored / cancelled.
+//! created → streaming ⇄ executing → completed / errored / cancelled,
+//! model-checked by `spec/SubscriptionStream.tla` (see [`ResponseStream`]
+//! for the contract it gives transports).
 //!
 //! # Example
 //!
@@ -968,10 +970,11 @@ mod tests {
         SubscriptionEvent::Cancel,
     ];
 
-    /// The transition table, written out row by row (the reference the
-    /// model-checking pass will transcribe): all 36 pairs.
+    /// `Transition(p, e)` of `spec/SubscriptionStream.tla`, written out row
+    /// by row: the real table agrees with the model on all 36 pairs (every
+    /// pair not listed is undefined, `"none"` in the model).
     #[test]
-    fn transition_table_is_exactly_the_lifecycle() {
+    fn transition_table_agrees_with_the_model() {
         use SubscriptionEvent as E;
         use SubscriptionPhase as P;
         #[rustfmt::skip]
