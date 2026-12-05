@@ -1458,6 +1458,52 @@ mod tests {
         assert_ne!(c[4], c[0]);
     }
 
+    /// The recursion marking (`index` / `low` / `on_stack`) never misses a
+    /// cycle or merges two: on every directed graph of up to 4 nodes
+    /// (self-loops included, 66,066 graphs), two nodes share a component
+    /// exactly when each reaches the other, so a containment edge is boxed
+    /// exactly when it closes a cycle.
+    #[test]
+    fn components_are_exactly_the_mutually_reachable_nodes() {
+        for n in 1..=4usize {
+            for bits in 0u32..(1 << (n * n)) {
+                let edges: Vec<Vec<(usize, Option<String>)>> = (0..n)
+                    .map(|i| {
+                        (0..n)
+                            .filter(|j| bits & (1 << (i * n + j)) != 0)
+                            .map(|j| (j, None))
+                            .collect()
+                    })
+                    .collect();
+                // Reachability in one or more steps (Floyd–Warshall).
+                let mut reach = vec![vec![false; n]; n];
+                for (i, out) in edges.iter().enumerate() {
+                    for (j, _) in out {
+                        reach[i][*j] = true;
+                    }
+                }
+                for k in 0..n {
+                    for i in 0..n {
+                        for j in 0..n {
+                            reach[i][j] |= reach[i][k] && reach[k][j];
+                        }
+                    }
+                }
+                let c = tarjan(&edges);
+                for i in 0..n {
+                    for j in 0..n {
+                        let mutual = i == j || (reach[i][j] && reach[j][i]);
+                        assert_eq!(
+                            c[i] == c[j],
+                            mutual,
+                            "graph {bits:#b} on {n} nodes: {i}, {j}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn suggestions() {
         let names = ["Product", "Warehouse", "Query"];

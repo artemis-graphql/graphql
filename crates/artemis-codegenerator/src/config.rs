@@ -357,7 +357,7 @@ impl Config {
     ///     .schema_str("s.graphql", r#"type Query { a: Int } type User @key(fields: "id") { id: ID! }"#)
     ///     .config(Config::new().entity_async("User"))
     ///     .render()?;
-    /// assert!(code.contains("key: UserKey) -> ResolverFuture<Option<User>>;"));
+    /// assert!(code.contains("key: UserKey,\n        ) -> ResolverFuture<Option<User>>;"));
     /// # Ok::<(), artemis_codegenerator::CodegenError>(())
     /// ```
     pub fn entity_async(mut self, type_name: impl Into<String>) -> Self {

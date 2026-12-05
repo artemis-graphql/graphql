@@ -40,12 +40,21 @@ pub(crate) struct Frame {
 }
 
 pub(crate) fn emit(plan: &Plan, frame: &Frame) -> String {
+    // The body is written at the depth it ends up at, and copied verbatim:
+    // re-indenting it line by line would also indent the lines inside its
+    // multi-line string literals (the embedded SDL), changing their text.
     let mut body = Code::with_capacity(16 * 1024);
     let e = Emitter {
         plan,
         p: &plan.paths,
     };
+    if frame.module.is_some() {
+        body.indent();
+    }
     e.body(&mut body);
+    if frame.module.is_some() {
+        body.dedent();
+    }
     let body = body.finish();
 
     let mut out = Code::with_capacity(body.len() + 2048);
@@ -89,9 +98,7 @@ pub(crate) fn emit(plan: &Plan, frame: &Frame) -> String {
         use_line(&mut out, &u);
     }
     out.line("");
-    for line in body.lines() {
-        out.line(line);
-    }
+    out.verbatim(&body);
     if frame.module.is_some() {
         out.close("}");
     }

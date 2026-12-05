@@ -226,9 +226,17 @@ fn check(row: &Row) -> Option<String> {
     } else {
         format!("-> Result<{ty}, Error>;")
     };
-    let has_method = code
-        .lines()
-        .any(|l| l.trim_start().starts_with("fn f(") && l.ends_with(&returns));
+    // The trait method's signature (wrapped or not), up to its `;`.
+    let has_method = code.match_indices("    fn f(").any(|(i, _)| {
+        let signature = &code[i..i + code[i..].find(';').map_or(0, |e| e + 1)];
+        signature
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .replace("( ", "(")
+            .replace(", )", ")")
+            .ends_with(&returns)
+    });
     let has_field = code.contains(&format!("    pub f: {ty},\n"));
     if method != has_method || method == has_field {
         return Some(format!(
