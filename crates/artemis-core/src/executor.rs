@@ -2533,7 +2533,7 @@ fn execute_compiled_fields_hybrid_owned<'a>(
                 errors: &ctx.errors,
             };
 
-            if let Some(detached) = resolver.resolve_detached(rctx) {
+            if let Some(detached) = resolver.resolve_detached_borrowed(rctx) {
                 match detached {
                     ResolveFuture::Ready(res) => match finish_resolved_value_step(
                         ctx,
@@ -3154,7 +3154,7 @@ fn execute_field_step<'a>(
             errors: &ctx.errors,
         };
 
-        if let Some(detached) = resolver.resolve_detached(rctx) {
+        if let Some(detached) = resolver.resolve_detached_borrowed(rctx) {
             match detached {
                 ResolveFuture::Ready(res) => {
                     return match finish_resolved_value_step(
