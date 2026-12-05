@@ -4,10 +4,11 @@
 
 use std::collections::HashMap;
 
-use proc_macro2::{Span, TokenStream};
-use quote::{ToTokens, format_ident, quote};
+use proc_macro2::{Delimiter, Group, Span, TokenStream, TokenTree};
+use quote::{ToTokens, TokenStreamExt, format_ident, quote};
+use syn::parse::{Parse, ParseStream};
 use syn::spanned::Spanned;
-use syn::{Ident, ImplItem, ItemFn, ItemImpl, LitStr, Type};
+use syn::{Attribute, Generics, Ident, ImplItem, LitStr, Path, Signature, Token, Type, Visibility};
 
 use crate::args::{Args, Positional};
 use crate::check;
@@ -666,11 +667,239 @@ fn ret_span(sig: &syn::Signature) -> Span {
     }
 }
 
+/// Grab a `{ ... }` block as an unparsed `proc_macro2::Group` so the macro
+/// never parses or re-tokenizes function bodies it only emits verbatim.
+fn parse_braced_group(input: ParseStream<'_>) -> syn::Result<Group> {
+    if !input.peek(syn::token::Brace) {
+        return Err(input.error("expected `{`"));
+    }
+    input.step(|cursor| match cursor.token_tree() {
+        Some((TokenTree::Group(g), rest)) if g.delimiter() == Delimiter::Brace => Ok((g, rest)),
+        _ => Err(cursor.error("expected `{`")),
+    })
+}
+
+/// Lightweight `ItemFn` that keeps the function body as a raw `{ ... }` group.
+struct RawItemFn {
+    attrs: Vec<Attribute>,
+    vis: Visibility,
+    sig: Signature,
+    body: Group,
+    add_allow_lint: bool,
+}
+
+impl Parse for RawItemFn {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        let attrs = input.call(Attribute::parse_outer)?;
+        let vis: Visibility = input.parse()?;
+        let sig: Signature = input.parse()?;
+        let body = parse_braced_group(input)?;
+        Ok(Self {
+            attrs,
+            vis,
+            sig,
+            body,
+            add_allow_lint: false,
+        })
+    }
+}
+
+impl ToTokens for RawItemFn {
+    fn to_tokens(&self, tokens: &mut TokenStream) {
+        for attr in &self.attrs {
+            attr.to_tokens(tokens);
+        }
+        if self.add_allow_lint {
+            tokens.extend(quote!(#[allow(clippy::needless_pass_by_value)]));
+        }
+        self.vis.to_tokens(tokens);
+        self.sig.to_tokens(tokens);
+        tokens.append(TokenTree::Group(self.body.clone()));
+    }
+}
+
+/// A method inside a `#[resolvers]` impl block whose body is kept unparsed.
+struct RawImplFn {
+    attrs: Vec<Attribute>,
+    vis: Visibility,
+    defaultness: Option<Token![default]>,
+    sig: Signature,
+    body: Group,
+    add_allow_lint: bool,
+}
+
+impl ToTokens for RawImplFn {
+    fn to_tokens(&self, tokens: &mut TokenStream) {
+        for attr in &self.attrs {
+            attr.to_tokens(tokens);
+        }
+        if self.add_allow_lint {
+            tokens.extend(quote!(#[allow(clippy::needless_pass_by_value)]));
+        }
+        self.vis.to_tokens(tokens);
+        self.defaultness.to_tokens(tokens);
+        self.sig.to_tokens(tokens);
+        tokens.append(TokenTree::Group(self.body.clone()));
+    }
+}
+
+// Nearly every item in a `#[resolvers]` block is a method; keeping `Fn` inline
+// avoids a Box allocation per method while still boxing the rare `Other` case.
+#[allow(clippy::large_enum_variant)]
+enum RawImplItem {
+    Fn(RawImplFn),
+    Other(Box<ImplItem>),
+}
+
+impl ToTokens for RawImplItem {
+    fn to_tokens(&self, tokens: &mut TokenStream) {
+        match self {
+            Self::Fn(f) => f.to_tokens(tokens),
+            Self::Other(item) => item.to_tokens(tokens),
+        }
+    }
+}
+
+/// Peek without allocating whether the next item in an `impl` block is a
+/// method (`[attrs] [vis] [default] [const] [async] [unsafe] [extern ...] fn`).
+fn peek_impl_fn(input: ParseStream<'_>) -> bool {
+    let fork = input.fork();
+    while fork.peek(Token![#]) {
+        if fork.parse::<Token![#]>().is_err() || fork.parse::<TokenTree>().is_err() {
+            return false;
+        }
+    }
+    if fork.peek(Token![pub]) {
+        let _ = fork.parse::<Token![pub]>();
+        if fork.peek(syn::token::Paren) {
+            let _ = fork.parse::<TokenTree>();
+        }
+    }
+    let _ = fork.parse::<Option<Token![default]>>();
+    let _ = fork.parse::<Option<Token![const]>>();
+    let _ = fork.parse::<Option<Token![async]>>();
+    let _ = fork.parse::<Option<Token![unsafe]>>();
+    if fork.peek(Token![extern]) {
+        let _ = fork.parse::<Token![extern]>();
+        let _ = fork.parse::<Option<LitStr>>();
+    }
+    fork.peek(Token![fn])
+}
+
+/// Lightweight `ItemImpl` that keeps every method body as a raw `{ ... }` group.
+struct RawItemImpl {
+    attrs: Vec<Attribute>,
+    defaultness: Option<Token![default]>,
+    unsafety: Option<Token![unsafe]>,
+    impl_token: Token![impl],
+    generics: Generics,
+    trait_: Option<(Option<Token![!]>, Path, Token![for])>,
+    self_ty: Box<Type>,
+    brace_token: syn::token::Brace,
+    inner_attrs: Vec<Attribute>,
+    items: Vec<RawImplItem>,
+}
+
+impl Parse for RawItemImpl {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        let attrs = input.call(Attribute::parse_outer)?;
+        let defaultness: Option<Token![default]> = input.parse()?;
+        let unsafety: Option<Token![unsafe]> = input.parse()?;
+        let impl_token: Token![impl] = input.parse()?;
+        let mut generics: Generics = input.parse()?;
+        let polarity = if input.peek(Token![!]) && !input.peek2(syn::token::Brace) {
+            Some(input.parse::<Token![!]>()?)
+        } else {
+            None
+        };
+        let mut first_ty: Type = input.parse()?;
+        let trait_ = if input.peek(Token![for]) {
+            let for_token: Token![for] = input.parse()?;
+            let Type::Path(tp) = first_ty else {
+                return Err(syn::Error::new_spanned(first_ty, "expected trait path"));
+            };
+            if tp.qself.is_some() {
+                return Err(syn::Error::new_spanned(tp, "expected trait path"));
+            }
+            first_ty = input.parse()?;
+            Some((polarity, tp.path, for_token))
+        } else {
+            if let Some(bang) = polarity {
+                return Err(syn::Error::new_spanned(bang, "expected `for` after `!`"));
+            }
+            None
+        };
+        generics.where_clause = input.parse()?;
+        let content;
+        let brace_token = syn::braced!(content in input);
+        let inner_attrs = content.call(Attribute::parse_inner)?;
+        let mut items = Vec::new();
+        while !content.is_empty() {
+            if peek_impl_fn(&content) {
+                let fn_attrs = content.call(Attribute::parse_outer)?;
+                let vis: Visibility = content.parse()?;
+                let fn_default: Option<Token![default]> = content.parse()?;
+                let sig: Signature = content.parse()?;
+                let body = parse_braced_group(&content)?;
+                items.push(RawImplItem::Fn(RawImplFn {
+                    attrs: fn_attrs,
+                    vis,
+                    defaultness: fn_default,
+                    sig,
+                    body,
+                    add_allow_lint: false,
+                }));
+            } else {
+                items.push(RawImplItem::Other(Box::new(content.parse()?)));
+            }
+        }
+        Ok(Self {
+            attrs,
+            defaultness,
+            unsafety,
+            impl_token,
+            generics,
+            trait_,
+            self_ty: Box::new(first_ty),
+            brace_token,
+            inner_attrs,
+            items,
+        })
+    }
+}
+
+impl ToTokens for RawItemImpl {
+    fn to_tokens(&self, tokens: &mut TokenStream) {
+        for attr in &self.attrs {
+            attr.to_tokens(tokens);
+        }
+        self.defaultness.to_tokens(tokens);
+        self.unsafety.to_tokens(tokens);
+        self.impl_token.to_tokens(tokens);
+        self.generics.to_tokens(tokens);
+        if let Some((polarity, path, for_token)) = &self.trait_ {
+            polarity.to_tokens(tokens);
+            path.to_tokens(tokens);
+            for_token.to_tokens(tokens);
+        }
+        self.self_ty.to_tokens(tokens);
+        self.generics.where_clause.to_tokens(tokens);
+        self.brace_token.surround(tokens, |tokens| {
+            for attr in &self.inner_attrs {
+                attr.to_tokens(tokens);
+            }
+            for item in &self.items {
+                item.to_tokens(tokens);
+            }
+        });
+    }
+}
+
 /// `#[resolvers]` on an inherent impl block.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn resolvers(attr: TokenStream, item: TokenStream) -> TokenStream {
     let mut errors = Errors::default();
-    let Ok(mut imp) = syn::parse2::<ItemImpl>(item.clone()) else {
+    let Ok(mut imp) = syn::parse2::<RawItemImpl>(item.clone()) else {
         let e = syn::Error::new(
             first_span(&item),
             "#[resolvers] goes on an inherent `impl` block: `#[resolvers] impl MyResolvers { ... }`",
@@ -720,7 +949,9 @@ pub(crate) fn resolvers(attr: TokenStream, item: TokenStream) -> TokenStream {
     let mut uses_self = false;
     let mut seen: HashMap<String, Ident> = HashMap::new();
     for item in &mut imp.items {
-        let ImplItem::Fn(method) = item else { continue };
+        let RawImplItem::Fn(method) = item else {
+            continue;
+        };
         let mut found = None;
         let mut keep = Vec::with_capacity(method.attrs.len());
         for attr in method.attrs.drain(..) {
@@ -740,9 +971,7 @@ pub(crate) fn resolvers(attr: TokenStream, item: TokenStream) -> TokenStream {
             continue;
         };
         // Arguments and data arrive as owned values by design.
-        method
-            .attrs
-            .push(syn::parse_quote!(#[allow(clippy::needless_pass_by_value)]));
+        method.add_allow_lint = true;
         let margs = errors.take(match &attr.meta {
             syn::Meta::Path(_) => Ok(Args::default()),
             _ => Args::from_attr(&attr),
@@ -828,7 +1057,7 @@ pub(crate) fn resolvers(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// function: the function plus `register_<name>(builder) -> builder`.
 pub(crate) fn function(marker: Marker, attr: TokenStream, item: TokenStream) -> TokenStream {
     let mut errors = Errors::default();
-    let Ok(mut item_fn) = syn::parse2::<ItemFn>(item.clone()) else {
+    let Ok(mut item_fn) = syn::parse2::<RawItemFn>(item.clone()) else {
         let e = syn::Error::new(
             first_span(&item),
             format!(
@@ -848,9 +1077,7 @@ pub(crate) fn function(marker: Marker, attr: TokenStream, item: TokenStream) -> 
         }
     };
     // Arguments and data arrive as owned values by design.
-    item_fn
-        .attrs
-        .push(syn::parse_quote!(#[allow(clippy::needless_pass_by_value)]));
+    item_fn.add_allow_lint = true;
     let loaded = load_schema(&args, item_fn.sig.ident.span(), &mut errors);
     let tracking = loaded.tracking();
     let cx = Context {
