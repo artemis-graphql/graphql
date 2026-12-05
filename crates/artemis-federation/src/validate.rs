@@ -1,0 +1,261 @@
+//! Federation rules checked against the built schema: `@key`, `@requires`
+//! and `@provides` field sets, unknown directives (fed v2), and
+//! `@composeDirective`.
+
+use artemis_core::{AppliedDirective, FieldDef, Schema, TypeDef, Value, is_introspection_type};
+
+use crate::error::{Diagnostic, ErrorCode};
+use crate::field_set::{FieldSet, FieldSetUsage};
+use crate::link::LINK_SPEC_IDENTITY;
+use crate::spec::{FEDERATION_SPEC_IDENTITY, FederationDirective};
+use crate::transform::SubgraphMetadata;
+
+const BUILTIN_DIRECTIVES: [&str; 5] = ["include", "skip", "deprecated", "specifiedBy", "oneOf"];
+
+/// Run every schema-level federation check.
+pub(crate) fn validate_subgraph(schema: &Schema, metadata: &SubgraphMetadata) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    let spec = &metadata.spec;
+    let fed2 = spec.is_fed2();
+    let name_of = |d: FederationDirective| spec.directive_name(d).unwrap_or("");
+    let external = name_of(FederationDirective::External).to_owned();
+    let requires = name_of(FederationDirective::Requires).to_owned();
+    let provides = name_of(FederationDirective::Provides).to_owned();
+
+    let has = |dirs: &[AppliedDirective], name: &str| {
+        !name.is_empty() && dirs.iter().any(|d| d.name == name)
+    };
+    let is_external = |parent: &TypeDef, field: &FieldDef| {
+        has(&field.directives, &external)
+            || parent
+                .as_object()
+                .is_some_and(|o| has(&o.directives, &external))
+    };
+
+    for entity in metadata.entities.values() {
+        for key in &entity.keys {
+            out.extend(key.fields.validate(
+                schema,
+                &entity.name,
+                FieldSetUsage::Key,
+                false,
+                &is_external,
+                &format!("On type \"{}\"", entity.name),
+            ));
+        }
+    }
+
+    for (type_name, ty) in schema.types() {
+        if is_introspection_type(type_name) {
+            continue;
+        }
+        let Some(fields) = ty.fields() else {
+            continue;
+        };
+        for (field_name, field) in fields {
+            for dir in &field.directives {
+                let usage = if dir.name == requires {
+                    FieldSetUsage::Requires
+                } else if dir.name == provides {
+                    FieldSetUsage::Provides
+                } else {
+                    continue;
+                };
+                let coordinate = format!("On field \"{type_name}.{field_name}\"");
+                let fs = match field_set_argument(dir) {
+                    Ok(src) => match FieldSet::parse(src) {
+                        Ok(fs) => fs,
+                        Err(msg) => {
+                            out.push(Diagnostic::new(
+                                invalid_code(usage),
+                                format!("{coordinate}, for @{}: {msg}", dir.name),
+                            ));
+                            continue;
+                        }
+                    },
+                    Err(msg) => {
+                        out.push(Diagnostic::new(
+                            ErrorCode::InvalidDirectiveArgument,
+                            format!("{coordinate}: {msg}"),
+                        ));
+                        continue;
+                    }
+                };
+                let target = if usage == FieldSetUsage::Provides {
+                    let ret = field.ty.named_type();
+                    if !schema.get_type(ret).is_some_and(TypeDef::is_composite_type) {
+                        out.push(Diagnostic::new(
+                            ErrorCode::ProvidesOnNonObjectField,
+                            format!(
+                                "{coordinate}: @{} cannot be used on a field of non-composite type \"{}\"",
+                                dir.name, field.ty
+                            ),
+                        ));
+                        continue;
+                    }
+                    ret
+                } else {
+                    type_name.as_str()
+                };
+                out.extend(fs.validate(schema, target, usage, fed2, &is_external, &coordinate));
+            }
+        }
+    }
+
+    if fed2 {
+        check_unknown_directives(schema, metadata, &mut out);
+        check_compose_directives(schema, metadata, &mut out);
+    }
+    out
+}
+
+const fn invalid_code(usage: FieldSetUsage) -> ErrorCode {
+    match usage {
+        FieldSetUsage::Key => ErrorCode::KeyInvalidFields,
+        FieldSetUsage::Requires => ErrorCode::RequiresInvalidFields,
+        FieldSetUsage::Provides => ErrorCode::ProvidesInvalidFields,
+    }
+}
+
+fn field_set_argument(dir: &AppliedDirective) -> Result<&str, String> {
+    match dir.arguments.get("fields") {
+        Some(Value::String(s)) => Ok(s),
+        Some(_) => Err(format!("@{}(fields:) must be a string", dir.name)),
+        None => Err(format!(
+            "@{} is missing its required \"fields\" argument",
+            dir.name
+        )),
+    }
+}
+
+fn check_unknown_directives(
+    schema: &Schema,
+    metadata: &SubgraphMetadata,
+    out: &mut Vec<Diagnostic>,
+) {
+    let mut report = |dir: &AppliedDirective, location: &str| {
+        if schema.get_directive(&dir.name).is_some()
+            || BUILTIN_DIRECTIVES.contains(&dir.name.as_str())
+        {
+            return;
+        }
+        let hint = metadata
+            .spec
+            .unimported_spec_directive(&dir.name)
+            .and_then(|d| metadata.spec.directive_name(d))
+            .map(|local| {
+                format!(
+                    " If you meant the federation directive, add \"@{}\" to the federation \
+                     @link(import:) or use \"@{local}\".",
+                    dir.name
+                )
+            })
+            .unwrap_or_default();
+        out.push(Diagnostic::new(
+            ErrorCode::UnknownDirective,
+            format!("Unknown directive \"@{}\" on {location}.{hint}", dir.name),
+        ));
+    };
+    for dir in schema.schema_directives() {
+        report(dir, "the schema");
+    }
+    for (type_name, ty) in schema.types() {
+        if is_introspection_type(type_name) {
+            continue;
+        }
+        let (directives, loc) = match ty {
+            TypeDef::Scalar(t) => (&t.directives, "scalar"),
+            TypeDef::Object(t) => (&t.directives, "type"),
+            TypeDef::Interface(t) => (&t.directives, "interface"),
+            TypeDef::Union(t) => (&t.directives, "union"),
+            TypeDef::Enum(t) => (&t.directives, "enum"),
+            TypeDef::InputObject(t) => (&t.directives, "input"),
+        };
+        for d in directives {
+            report(d, &format!("{loc} \"{type_name}\""));
+        }
+        if let Some(fields) = ty.fields() {
+            for (fname, f) in fields {
+                for d in &f.directives {
+                    report(d, &format!("field \"{type_name}.{fname}\""));
+                }
+                for (aname, a) in &f.arguments {
+                    for d in &a.directives {
+                        report(d, &format!("argument \"{type_name}.{fname}({aname}:)\""));
+                    }
+                }
+            }
+        }
+        if let TypeDef::Enum(e) = ty {
+            for (vname, v) in &e.values {
+                for d in &v.directives {
+                    report(d, &format!("enum value \"{type_name}.{vname}\""));
+                }
+            }
+        }
+        if let TypeDef::InputObject(io) = ty {
+            for (fname, f) in &io.fields {
+                for d in &f.directives {
+                    report(d, &format!("input field \"{type_name}.{fname}\""));
+                }
+            }
+        }
+    }
+}
+
+fn check_compose_directives(
+    schema: &Schema,
+    metadata: &SubgraphMetadata,
+    out: &mut Vec<Diagnostic>,
+) {
+    let Some(compose) = metadata
+        .spec
+        .directive_name(FederationDirective::ComposeDirective)
+    else {
+        return;
+    };
+    for dir in schema
+        .schema_directives()
+        .iter()
+        .filter(|d| d.name == compose)
+    {
+        let err = |msg: String| Diagnostic::new(ErrorCode::DirectiveCompositionError, msg);
+        let Some(Value::String(name)) = dir.arguments.get("name") else {
+            out.push(err(format!(
+                "@{compose} requires a string \"name\" argument"
+            )));
+            continue;
+        };
+        let Some(bare) = name.strip_prefix('@') else {
+            out.push(err(format!(
+                "Argument to @{compose} \"{name}\" must have a leading \"@\""
+            )));
+            continue;
+        };
+        if schema.get_directive(bare).is_none() || BUILTIN_DIRECTIVES.contains(&bare) {
+            out.push(err(format!(
+                "Could not find matching directive definition for argument to @{compose} \"{name}\""
+            )));
+            continue;
+        }
+        if metadata.spec.directive_for_local_name(bare).is_some() {
+            out.push(err(format!(
+                "Directive \"{name}\" in @{compose} is a federation directive and cannot be composed"
+            )));
+            continue;
+        }
+        let imported = metadata.links.links.iter().any(|link| {
+            link.url.identity != FEDERATION_SPEC_IDENTITY
+                && link.url.identity != LINK_SPEC_IDENTITY
+                && link
+                    .imports
+                    .iter()
+                    .any(|imp| imp.is_directive() && imp.local_name() == name)
+        });
+        if !imported {
+            out.push(err(format!(
+                "Directive \"{name}\" in @{compose} must be imported through a @link to its own spec"
+            )));
+        }
+    }
+}
