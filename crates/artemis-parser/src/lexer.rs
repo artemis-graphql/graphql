@@ -512,17 +512,13 @@ impl<'src> Lexer<'src> {
             }
 
             self.pos = pos;
-            let raw = self.lex_other(pos, tag).map_err(reported)?;
-            let text = if raw.kind == TokenKind::Spread {
+            let (kind, span) = self.lex_other(pos, tag).map_err(reported)?;
+            let text = if kind == TokenKind::Spread {
                 "..."
             } else {
-                &self.source[raw.span().as_range()]
+                &self.source[span.as_range()]
             };
-            return Ok(Token {
-                kind: raw.kind,
-                span: raw.span(),
-                text,
-            });
+            return Ok(Token { kind, span, text });
         }
     }
 
@@ -664,12 +660,12 @@ impl<'src> Lexer<'src> {
                 };
 
                 match res {
-                    Ok(tok) => {
+                    Ok((kind, span)) => {
                         if *token_count >= token_limit {
-                            return self.token_limit_exceeded(diag, token_limit, tok.span());
+                            return self.token_limit_exceeded(diag, token_limit, span);
                         }
                         *token_count += 1;
-                        return tok;
+                        return RawToken::new(kind, span);
                     }
                     Err(err) => {
                         diag.record(err);
@@ -727,7 +723,7 @@ impl<'src> Lexer<'src> {
     }
 
     #[inline]
-    fn lex_other(&mut self, pos: usize, tag: u8) -> Result<RawToken, LexError> {
+    fn lex_other(&mut self, pos: usize, tag: u8) -> Result<(TokenKind, Span), LexError> {
         let bytes = self.bytes;
         let len = bytes.len();
         match tag {
@@ -742,10 +738,7 @@ impl<'src> Lexer<'src> {
             D_DOT => {
                 if pos + 2 < len && bytes[pos + 1] == b'.' && bytes[pos + 2] == b'.' {
                     self.pos = pos + 3;
-                    Ok(RawToken::new(
-                        TokenKind::Spread,
-                        Span::from_usize(pos, self.pos),
-                    ))
+                    Ok((TokenKind::Spread, Span::from_usize(pos, self.pos)))
                 } else {
                     self.lex_dot_error(pos)
                 }
@@ -798,7 +791,7 @@ impl<'src> Lexer<'src> {
 
     #[cold]
     #[inline(never)]
-    fn lex_dot_error(&mut self, start: usize) -> Result<RawToken, LexError> {
+    fn lex_dot_error(&mut self, start: usize) -> Result<(TokenKind, Span), LexError> {
         if self.bytes.get(start..start + 2) == Some(b"..") {
             self.pos = start + 2;
             Err(self.error(
@@ -828,7 +821,7 @@ impl<'src> Lexer<'src> {
 
     #[cold]
     #[inline(never)]
-    fn lex_single_quote_error(&self, start: usize) -> Result<RawToken, LexError> {
+    fn lex_single_quote_error(&self, start: usize) -> Result<(TokenKind, Span), LexError> {
         Err(self.error(
             self.report,
             ErrorKind::UnexpectedCharacter,
@@ -839,7 +832,7 @@ impl<'src> Lexer<'src> {
 
     #[cold]
     #[inline(never)]
-    fn lex_unexpected_char(&mut self, start: usize) -> Result<RawToken, LexError> {
+    fn lex_unexpected_char(&mut self, start: usize) -> Result<(TokenKind, Span), LexError> {
         let ch = self.source[start..].chars().next().unwrap_or('\0');
         self.pos = start + ch.len_utf8();
         Err(self.error(
@@ -851,7 +844,7 @@ impl<'src> Lexer<'src> {
     }
 
     /// Scan an `IntValue` or `FloatValue` starting at `start`.
-    fn lex_number(&mut self, start: usize) -> Result<RawToken, LexError> {
+    fn lex_number(&mut self, start: usize) -> Result<(TokenKind, Span), LexError> {
         let bytes = self.bytes;
         let len = bytes.len();
         let mut pos = start;
@@ -959,13 +952,13 @@ impl<'src> Lexer<'src> {
         } else {
             TokenKind::Int
         };
-        Ok(RawToken::new(kind, Span::from_usize(start, pos)))
+        Ok((kind, Span::from_usize(start, pos)))
     }
 
     /// Scan a single-line string literal `"..."` starting at `start`, validating
     /// escape sequences and control characters.
     #[inline]
-    fn lex_string(&mut self, start: usize) -> Result<RawToken, LexError> {
+    fn lex_string(&mut self, start: usize) -> Result<(TokenKind, Span), LexError> {
         let bytes = self.bytes;
         let len = bytes.len();
         let mut pos = start + 1; // opening '"'
@@ -976,10 +969,7 @@ impl<'src> Lexer<'src> {
         if pos < len && bytes[pos] == b'"' {
             pos += 1;
             self.pos = pos;
-            return Ok(RawToken::new(
-                TokenKind::String,
-                Span::from_usize(start, pos),
-            ));
+            return Ok((TokenKind::String, Span::from_usize(start, pos)));
         }
 
         self.pos = pos;
@@ -995,7 +985,7 @@ impl<'src> Lexer<'src> {
     /// the literal reports its first error and later ones are not built.
     #[cold]
     #[inline(never)]
-    fn lex_string_slow(&mut self, start: usize) -> Result<RawToken, LexError> {
+    fn lex_string_slow(&mut self, start: usize) -> Result<(TokenKind, Span), LexError> {
         let bytes = self.bytes;
         let len = bytes.len();
         let mut literal = StringScan::Clean;
@@ -1063,10 +1053,7 @@ impl<'src> Lexer<'src> {
                     }
                 }
                 ScanStep::Accept => {
-                    return Ok(RawToken::new(
-                        TokenKind::String,
-                        Span::from_usize(start, self.pos),
-                    ));
+                    return Ok((TokenKind::String, Span::from_usize(start, self.pos)));
                 }
                 ScanStep::Reject => {
                     return Err(match literal {
@@ -1228,7 +1215,7 @@ impl<'src> Lexer<'src> {
 
     /// Scan a block string literal `"""..."""` starting at `start`.
     #[inline]
-    fn lex_block_string(&mut self, start: usize) -> Result<RawToken, LexError> {
+    fn lex_block_string(&mut self, start: usize) -> Result<(TokenKind, Span), LexError> {
         let bytes = self.bytes;
         let len = bytes.len();
         let mut pos = start + 3; // opening `"""`
@@ -1245,10 +1232,7 @@ impl<'src> Lexer<'src> {
                 if pos + 2 < len && bytes[pos + 1] == b'"' && bytes[pos + 2] == b'"' {
                     pos += 3;
                     self.pos = pos;
-                    return Ok(RawToken::new(
-                        TokenKind::BlockString,
-                        Span::from_usize(start, pos),
-                    ));
+                    return Ok((TokenKind::BlockString, Span::from_usize(start, pos)));
                 }
                 pos += 1;
             } else if b == b'\\' {
@@ -1273,7 +1257,7 @@ impl<'src> Lexer<'src> {
 
     #[cold]
     #[inline(never)]
-    fn unterminated_block_string(&self, pos: usize) -> Result<RawToken, LexError> {
+    fn unterminated_block_string(&self, pos: usize) -> Result<(TokenKind, Span), LexError> {
         let span = Span::from_usize(pos, pos);
         Err(self.error(
             self.report,
@@ -1285,7 +1269,7 @@ impl<'src> Lexer<'src> {
 
     #[cold]
     #[inline(never)]
-    fn lex_block_string_error(&mut self) -> Result<RawToken, LexError> {
+    fn lex_block_string_error(&mut self) -> Result<(TokenKind, Span), LexError> {
         let bytes = self.bytes;
         let len = bytes.len();
         let bad_start = self.pos;
