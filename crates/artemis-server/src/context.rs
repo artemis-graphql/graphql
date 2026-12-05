@@ -216,6 +216,12 @@ impl<'a> Ctx<'a> {
     /// This request's dataloader for `L` (a cheap handle that can move into
     /// an async block). Loads it queues are dispatched by the executor once
     /// the current level of resolvers has yielded.
+    ///
+    /// Only the loaders of the request's own registry are dispatched: a
+    /// `DataLoader` reached any other way (injected as application or
+    /// request data, kept from another request, or used by a spawned task
+    /// after this request finished) is not, and its loads wait until
+    /// something calls its `dispatch()` (see `spec/RequestScope.tla`).
     pub fn loader<K, L>(&self) -> Result<DataLoader<K, L>, Error>
     where
         K: Eq + Hash + Clone + Send + Sync + 'static,

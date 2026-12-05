@@ -144,15 +144,20 @@ fn field_list(fields: &[ast::FieldDefinition]) -> impl Iterator<Item = IndexedFi
     })
 }
 
+/// A schema-level application linking the federation spec, under any name:
+/// the link spec may be renamed (`@link(url: ".../link/v1.0", as: "lk")`
+/// makes the federation link `@lk(url: ".../federation/v2.3")`), and an
+/// application of the federation spec under a name that is not the link
+/// directive is an error `artemis-federation` reports, so it must reach the
+/// federation transform rather than build a plain schema.
 fn is_federation_link(directive: &ast::Directive) -> bool {
-    directive.name.value.as_str() == "link"
-        && directive.arguments.iter().any(|a| {
-            a.name.value.as_str() == "url"
-                && Value::from_const_ast(&a.value)
-                    .as_ref()
-                    .and_then(Value::as_str)
-                    .is_some_and(|u| u.contains("specs.apollo.dev/federation/"))
-        })
+    directive.arguments.iter().any(|a| {
+        a.name.value.as_str() == "url"
+            && Value::from_const_ast(&a.value)
+                .as_ref()
+                .and_then(Value::as_str)
+                .is_some_and(|u| u.contains("specs.apollo.dev/federation/"))
+    })
 }
 
 fn has_key(directives: &[ast::Directive]) -> bool {
