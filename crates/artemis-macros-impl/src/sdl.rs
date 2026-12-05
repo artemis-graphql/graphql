@@ -383,13 +383,108 @@ pub(crate) struct Schema {
     pub(crate) files: Arc<Vec<PathBuf>>,
 }
 
-impl Schema {
-    /// `const _: &str = include_str!("...");` for every schema file, so a
-    /// schema change re-runs the macros (proc macros have no other way to
-    /// declare file dependencies on stable Rust).
+/// What one expansion checks against, and the files it read to decide:
+/// the schema (if any) plus the Cargo.toml its location came from.
+#[derive(Default)]
+pub(crate) struct Loaded {
+    /// The schema, when one is configured.
+    pub(crate) schema: Option<Schema>,
+    /// The crate's Cargo.toml, when the expansion consulted its
+    /// `[package.metadata.artemis]` (found or not).
+    manifest: Option<PathBuf>,
+}
+
+impl Loaded {
+    /// `const _: &str = include_str!("...");` for every file the expansion
+    /// depends on, so that changing one re-runs the macros (proc macros
+    /// have no other way to declare file dependencies on stable Rust, and
+    /// Cargo does not rebuild a crate when only its `[package.metadata]`
+    /// changes).
     pub(crate) fn tracking(&self) -> TokenStream {
-        let files = self.files.iter().filter_map(|f| f.to_str());
+        let files = self
+            .manifest
+            .iter()
+            .chain(self.schema.iter().flat_map(|s| s.files.iter()))
+            .filter_map(|f| f.to_str());
         quote! { #( const _: &str = ::core::include_str!(#files); )* }
+    }
+}
+
+/// Where the schema comes from (`spec/SchemaSource.tla`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Origin {
+    /// `schema = ...` on the macro.
+    Explicit,
+    /// The crate's `[package.metadata.artemis] schema`.
+    Crate,
+}
+
+/// What the crate's Cargo.toml says about the schema.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Config {
+    /// No `[package.metadata.artemis] schema`.
+    Absent,
+    /// A schema path list.
+    Present,
+    /// Unreadable, or a `schema` that is not a path or list of paths.
+    Invalid,
+}
+
+/// How an expansion gets its schema: `Decide` in `spec/SchemaSource.tla`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Resolution {
+    /// No SDL checks.
+    Unchecked {
+        /// Track Cargo.toml (adding a schema there must re-run the macro).
+        track_manifest: bool,
+    },
+    /// Load the paths of `origin`.
+    Load {
+        /// Where the paths come from.
+        origin: Origin,
+        /// Track Cargo.toml (changing the paths there must re-run it).
+        track_manifest: bool,
+    },
+    /// A compile error: the configuration of `Origin`.
+    Error(ResolveError),
+}
+
+/// Why the schema cannot be located.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ResolveError {
+    /// `schema = ...` without `CARGO_MANIFEST_DIR` to resolve it against.
+    NoManifestDir,
+    /// Cargo.toml's `[package.metadata.artemis]` is invalid.
+    Config,
+}
+
+/// `Decide` in `spec/SchemaSource.tla`: `config` is read only when the
+/// crate's configuration is consulted.
+pub(crate) fn decide_source(
+    origin: Origin,
+    manifest_dir: bool,
+    config: impl FnOnce() -> Config,
+) -> Resolution {
+    match (origin, manifest_dir) {
+        // An explicit schema is never silently skipped.
+        (Origin::Explicit, false) => Resolution::Error(ResolveError::NoManifestDir),
+        (Origin::Explicit, true) => Resolution::Load {
+            origin,
+            track_manifest: false,
+        },
+        (Origin::Crate, false) => Resolution::Unchecked {
+            track_manifest: false,
+        },
+        (Origin::Crate, true) => match config() {
+            Config::Absent => Resolution::Unchecked {
+                track_manifest: true,
+            },
+            Config::Present => Resolution::Load {
+                origin,
+                track_manifest: true,
+            },
+            Config::Invalid => Resolution::Error(ResolveError::Config),
+        },
     }
 }
 
@@ -423,42 +518,103 @@ impl SchemaSource {
         }
     }
 
-    /// Load the schema: `Ok(None)` when no schema is configured.
-    pub(crate) fn load(&self) -> syn::Result<Option<Schema>> {
-        let Ok(manifest_dir) = std::env::var("CARGO_MANIFEST_DIR") else {
-            return Ok(None);
+    /// Load the schema (`schema: None` when no schema is configured).
+    pub(crate) fn load(&self) -> syn::Result<Loaded> {
+        let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from);
+        self.load_from(manifest_dir.as_deref())
+    }
+
+    /// [`load`](Self::load) with the crate directory given.
+    pub(crate) fn load_from(&self, manifest_dir: Option<&Path>) -> syn::Result<Loaded> {
+        let (origin, span) = match self {
+            Self::Explicit(_, span) => (Origin::Explicit, *span),
+            Self::Crate(span) => (Origin::Crate, *span),
         };
-        let manifest_dir = PathBuf::from(manifest_dir);
-        let (paths, span, origin) = match self {
-            Self::Explicit(paths, span) => (paths.clone(), *span, "`schema`"),
-            Self::Crate(span) => match crate_schema(&manifest_dir) {
-                Ok(Some(paths)) => (paths, *span, "[package.metadata.artemis] schema"),
-                Ok(None) => return Ok(None),
-                Err(e) => return Err(syn::Error::new(*span, e)),
-            },
+        let mut config = Ok(None);
+        let resolution = decide_source(origin, manifest_dir.is_some(), || {
+            config = crate_schema(manifest_dir.expect("consulted with a directory"));
+            match &config {
+                Ok(None) => Config::Absent,
+                Ok(Some(_)) => Config::Present,
+                Err(_) => Config::Invalid,
+            }
+        });
+        let manifest = |track: bool| manifest_dir.filter(|_| track).map(|d| d.join("Cargo.toml"));
+        let (origin, track_manifest) = match resolution {
+            Resolution::Unchecked { track_manifest } => {
+                return Ok(Loaded {
+                    schema: None,
+                    manifest: manifest(track_manifest),
+                });
+            }
+            Resolution::Error(ResolveError::NoManifestDir) => {
+                return Err(syn::Error::new(
+                    span,
+                    "`schema`: CARGO_MANIFEST_DIR is not set, so the path cannot be resolved \
+                     (paths are relative to the crate's Cargo.toml; build with Cargo)",
+                ));
+            }
+            Resolution::Error(ResolveError::Config) => {
+                let e = config.err().unwrap_or_default();
+                return Err(syn::Error::new(span, e));
+            }
+            Resolution::Load {
+                origin,
+                track_manifest,
+            } => (origin, track_manifest),
         };
-        load_cached(&manifest_dir, &paths)
-            .map(Some)
-            .map_err(|e| syn::Error::new(span, format!("{origin}: {e}")))
+        let manifest_dir = manifest_dir.expect("decided with a directory");
+        let (paths, what) = match (origin, self) {
+            (Origin::Explicit, Self::Explicit(paths, _)) => (paths.clone(), "`schema`"),
+            _ => (
+                config.ok().flatten().unwrap_or_default(),
+                "[package.metadata.artemis] schema",
+            ),
+        };
+        let schema = load_cached(manifest_dir, &paths)
+            .map_err(|e| syn::Error::new(span, format!("{what}: {e}")))?;
+        Ok(Loaded {
+            schema: Some(schema),
+            manifest: manifest(track_manifest),
+        })
     }
 }
 
+/// A file's (mtime, size): the same staleness test as Cargo's own
+/// fingerprints.
+type FileStamp = (Option<SystemTime>, u64);
+
+fn file_stamp(path: &Path) -> FileStamp {
+    let meta = std::fs::metadata(path).ok();
+    (
+        meta.as_ref().and_then(|m| m.modified().ok()),
+        meta.map_or(0, |m| m.len()),
+    )
+}
+
+type ConfigCache = Mutex<HashMap<PathBuf, (FileStamp, Option<Vec<String>>)>>;
+
 /// `schema` from `[package.metadata.artemis]` in `<dir>/Cargo.toml`: a
-/// string or a single-line array of strings.
+/// string or a single-line array of strings. Cached per process while
+/// Cargo.toml's stamp is unchanged (a long-lived proc-macro server, such
+/// as rust-analyzer's, sees edits).
 fn crate_schema(manifest_dir: &Path) -> Result<Option<Vec<String>>, String> {
-    static CONFIG: OnceLock<Mutex<HashMap<PathBuf, Option<Vec<String>>>>> = OnceLock::new();
+    static CONFIG: OnceLock<ConfigCache> = OnceLock::new();
     let cache = CONFIG.get_or_init(Mutex::default);
-    if let Some(found) = cache.lock().map_err(|e| e.to_string())?.get(manifest_dir) {
+    let path = manifest_dir.join("Cargo.toml");
+    let stamp = file_stamp(&path);
+    if let Ok(cache) = cache.lock()
+        && let Some((cached, found)) = cache.get(manifest_dir)
+        && *cached == stamp
+    {
         return Ok(found.clone());
     }
-    let path = manifest_dir.join("Cargo.toml");
     let text = std::fs::read_to_string(&path)
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let found = parse_crate_config(&text)?;
-    cache
-        .lock()
-        .map_err(|e| e.to_string())?
-        .insert(manifest_dir.to_owned(), found.clone());
+    if let Ok(mut cache) = cache.lock() {
+        cache.insert(manifest_dir.to_owned(), (stamp, found.clone()));
+    }
     Ok(found)
 }
 
@@ -560,7 +716,7 @@ fn collect_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     }
 }
 
-type Stamp = Vec<(PathBuf, Option<SystemTime>, u64)>;
+type Stamp = Vec<(PathBuf, FileStamp)>;
 type SchemaCache = Mutex<HashMap<Vec<PathBuf>, (Stamp, Schema)>>;
 
 /// Load and index `paths` (relative to `manifest_dir`), reusing the index
@@ -598,17 +754,7 @@ fn load_cached(manifest_dir: &Path, paths: &[String]) -> Result<Schema, String> 
                 .join(", ")
         ));
     }
-    let stamp: Stamp = files
-        .iter()
-        .map(|f| {
-            let meta = std::fs::metadata(f).ok();
-            (
-                f.clone(),
-                meta.as_ref().and_then(|m| m.modified().ok()),
-                meta.map_or(0, |m| m.len()),
-            )
-        })
-        .collect();
+    let stamp: Stamp = files.iter().map(|f| (f.clone(), file_stamp(f))).collect();
     let cache = CACHE.get_or_init(Mutex::default);
     if let Ok(cache) = cache.lock()
         && let Some((cached_stamp, schema)) = cache.get(&roots)
@@ -707,6 +853,168 @@ mod tests {
         assert!(parse_crate_config("[package.metadata.artemis]\nschema = [\"a\"").is_err());
     }
 
+    /// `Decide` in `spec/SchemaSource.tla`, every row: origin x
+    /// `CARGO_MANIFEST_DIR` x what Cargo.toml says (read only when consulted).
+    #[test]
+    fn decide_source_agrees_with_the_model() {
+        use Resolution::{Error, Load, Unchecked};
+        let rows = [
+            (
+                Origin::Explicit,
+                false,
+                None,
+                Error(ResolveError::NoManifestDir),
+            ),
+            (
+                Origin::Explicit,
+                true,
+                None,
+                Load {
+                    origin: Origin::Explicit,
+                    track_manifest: false,
+                },
+            ),
+            (
+                Origin::Crate,
+                false,
+                None,
+                Unchecked {
+                    track_manifest: false,
+                },
+            ),
+            (
+                Origin::Crate,
+                true,
+                Some(Config::Absent),
+                Unchecked {
+                    track_manifest: true,
+                },
+            ),
+            (
+                Origin::Crate,
+                true,
+                Some(Config::Present),
+                Load {
+                    origin: Origin::Crate,
+                    track_manifest: true,
+                },
+            ),
+            (
+                Origin::Crate,
+                true,
+                Some(Config::Invalid),
+                Error(ResolveError::Config),
+            ),
+        ];
+        for (origin, dir, config, want) in rows {
+            let mut read = false;
+            let got = decide_source(origin, dir, || {
+                read = true;
+                config.expect("consulted only when the model reads Cargo.toml")
+            });
+            assert_eq!(got, want, "{origin:?} {dir} {config:?}");
+            assert_eq!(read, config.is_some(), "{origin:?} {dir}");
+        }
+    }
+
+    fn temp_crate(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("artemis-macros-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.graphql"), "type Query { a: Int }").unwrap();
+        std::fs::write(dir.join("b.graphql"), "type Query { b: Int }").unwrap();
+        dir
+    }
+
+    /// `ExplicitNeverIgnored` (spec/asis/SchemaSourceAsIs.tla): without
+    /// `CARGO_MANIFEST_DIR` an explicit `schema = ...` was silently skipped
+    /// (`load` returned `Ok(None)`: no SDL checks at all).
+    #[test]
+    fn an_explicit_schema_without_a_manifest_dir_is_an_error() {
+        let source = SchemaSource::Explicit(vec!["a.graphql".to_owned()], Span::call_site());
+        let err = source.load_from(None).err().expect("an error");
+        assert!(err.to_string().contains("CARGO_MANIFEST_DIR"), "{err}");
+        // Without an explicit schema there is nothing to resolve.
+        let loaded = SchemaSource::Crate(Span::call_site())
+            .load_from(None)
+            .unwrap();
+        assert!(loaded.schema.is_none());
+        assert!(loaded.tracking().is_empty());
+    }
+
+    /// `IdeUpToDate` (spec/asis/SchemaSourceAsIs.tla): the Cargo.toml
+    /// config was cached for the life of the process, so a long-lived
+    /// proc-macro server (rust-analyzer) kept checking against the old
+    /// `[package.metadata.artemis] schema` after an edit.
+    #[test]
+    fn an_edited_crate_config_is_seen_by_the_same_process() {
+        let dir = temp_crate("config");
+        let toml = |schema: &str| {
+            format!(
+                "[package]\nname = \"x\"\n\n[package.metadata.artemis]\nschema = \"{schema}\"\n"
+            )
+        };
+        std::fs::write(dir.join("Cargo.toml"), toml("a.graphql")).unwrap();
+        let source = SchemaSource::Crate(Span::call_site());
+        let first = source.load_from(Some(&dir)).unwrap();
+        assert!(
+            first
+                .schema
+                .unwrap()
+                .index
+                .get("Query")
+                .unwrap()
+                .field("a")
+                .is_some()
+        );
+        // A different size, so the stamp changes whatever the mtime
+        // granularity of the file system.
+        std::fs::write(dir.join("Cargo.toml"), toml("b.graphql") + "# edited\n").unwrap();
+        let second = source.load_from(Some(&dir)).unwrap();
+        let schema = second.schema.unwrap();
+        assert!(schema.index.get("Query").unwrap().field("b").is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `CargoUpToDate` (spec/asis/SchemaSourceAsIs.tla): Cargo does not
+    /// rebuild a crate when only its `[package.metadata]` changes, so the
+    /// expansion must track Cargo.toml whenever it consulted it, found or
+    /// not, and only then.
+    #[test]
+    fn cargo_toml_is_tracked_when_consulted() {
+        let dir = temp_crate("tracking");
+        let manifest = dir.join("Cargo.toml");
+        let manifest = manifest.to_str().unwrap();
+        std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        let none = SchemaSource::Crate(Span::call_site())
+            .load_from(Some(&dir))
+            .unwrap();
+        assert!(none.schema.is_none());
+        assert!(none.tracking().to_string().contains(manifest));
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"x\"\n[package.metadata.artemis]\nschema = \"a.graphql\"\n",
+        )
+        .unwrap();
+        let some = SchemaSource::Crate(Span::call_site())
+            .load_from(Some(&dir))
+            .unwrap();
+        let tracking = some.tracking().to_string();
+        assert!(
+            tracking.contains(manifest) && tracking.contains("a.graphql"),
+            "{tracking}"
+        );
+        let explicit = SchemaSource::Explicit(vec!["b.graphql".to_owned()], Span::call_site())
+            .load_from(Some(&dir))
+            .unwrap();
+        let tracking = explicit.tracking().to_string();
+        assert!(
+            !tracking.contains(manifest) && tracking.contains("b.graphql"),
+            "{tracking}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn loads_files_and_directories_with_caching() {
         let dir = std::env::temp_dir().join(format!("artemis-macros-sdl-{}", std::process::id()));
@@ -719,7 +1027,6 @@ mod tests {
         assert_eq!(schema.index.get("Query").unwrap().fields.len(), 2);
         let again = load_cached(&dir, &[".".to_owned()]).unwrap();
         assert!(Arc::ptr_eq(&schema.index, &again.index));
-        assert!(schema.tracking().to_string().contains("include_str"));
         let err = load_cached(&dir, &["missing.graphql".to_owned()])
             .err()
             .unwrap();

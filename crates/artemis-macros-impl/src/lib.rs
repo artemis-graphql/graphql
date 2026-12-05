@@ -30,6 +30,7 @@ mod args;
 mod check;
 mod derive;
 mod diag;
+mod forms;
 mod func;
 mod item;
 pub mod names;

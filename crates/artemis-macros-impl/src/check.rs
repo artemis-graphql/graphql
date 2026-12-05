@@ -121,6 +121,34 @@ mod tests {
     use super::*;
     use syn::parse_quote;
 
+    /// `Accept` in `spec/InputFields.tla`, every row: SDL non-null x SDL
+    /// default x Rust `Option` x Rust default.
+    #[test]
+    fn input_table_agrees_with_the_model() {
+        let index = SchemaIndex::parse(&[("s", "type Query { a: Int }")]).unwrap();
+        for bits in 0..16u8 {
+            let [non_null, sdl_default, option, rust_default] =
+                [1u8, 2, 4, 8].map(|b| bits & b != 0);
+            let int = TypeRef::Named("Int".to_owned());
+            let ty = if non_null {
+                TypeRef::NonNull(Box::new(int))
+            } else {
+                int
+            };
+            let rust: syn::Type = if option {
+                parse_quote!(Option<i32>)
+            } else {
+                parse_quote!(i32)
+            };
+            let got = input(&index, &ty, &Shape::of(&rust), sdl_default || rust_default).is_ok();
+            let want = non_null || option || sdl_default || rust_default;
+            assert_eq!(
+                got, want,
+                "non_null={non_null} sdl_default={sdl_default} option={option} rust_default={rust_default}"
+            );
+        }
+    }
+
     fn index() -> SchemaIndex {
         SchemaIndex::parse(&[(
             "s",
