@@ -117,6 +117,10 @@ mod params;
 mod rejection;
 mod response;
 mod service;
+#[cfg(feature = "sse")]
+mod sse;
+#[cfg(feature = "ws")]
+pub mod ws;
 
 pub use extract::GraphQLRequest;
 pub use format::{APPLICATION_JSON, GRAPHQL_RESPONSE_JSON, ResponseFormat};

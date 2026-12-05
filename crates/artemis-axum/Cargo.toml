@@ -1,6 +1,6 @@
 [package]
 name = "artemis-axum"
-description = "GraphQL-over-HTTP transport for Artemis on axum: POST and GET, application/graphql-response+json content negotiation, request context hooks and an optional GraphiQL page"
+description = "GraphQL transports for Artemis on axum: GraphQL-over-HTTP (POST and GET, application/graphql-response+json), subscriptions over Server-Sent Events and WebSocket (graphql-transport-ws), request context hooks and an optional GraphiQL page"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,10 +10,19 @@ repository.workspace = true
 workspace = true
 
 [features]
-default = []
+default = ["sse"]
 # Serve a GraphiQL IDE page (loaded from a CDN) to browsers that GET the
 # endpoint, and expose `artemis_axum::graphiql`.
 graphiql = []
+# Server-Sent Events (GraphQL over SSE, distinct connections mode) on the
+# `GraphQL` service, negotiated with `Accept: text/event-stream`. On by
+# default: it only adds tokio's timer (keep-alive comments), which every
+# axum server already links.
+sse = ["dep:tokio"]
+# WebSocket subscriptions (`graphql-transport-ws`): `artemis_axum::ws`.
+# Off by default, like axum's own `ws` feature: it adds axum's WebSocket
+# stack (tokio-tungstenite, sha1, base64, hyper's upgrades).
+ws = ["axum/ws", "dep:tokio", "dep:futures-core", "dep:futures-sink"]
 
 [dependencies]
 artemis-core = { workspace = true }
@@ -21,9 +30,12 @@ artemis-parser = { workspace = true }
 artemis-server = { workspace = true }
 axum = { workspace = true }
 bytes = { workspace = true }
+futures-core = { workspace = true, optional = true }
+futures-sink = { workspace = true, optional = true }
 http = { workspace = true }
 http-body = { workspace = true }
 http-body-util = { workspace = true }
+tokio = { workspace = true, optional = true }
 tower = { workspace = true }
 
 [dev-dependencies]
@@ -31,9 +43,11 @@ artemis-bench = { workspace = true }
 artemis-dataloader = { workspace = true }
 axum = { workspace = true, features = ["http1", "tokio"] }
 criterion = { workspace = true }
+futures-util = { workspace = true }
 hyper = { workspace = true, features = ["client", "http1"] }
 hyper-util = { workspace = true, features = ["client-legacy", "http1", "tokio"] }
-tokio = { workspace = true, features = ["net"] }
+tokio = { workspace = true, features = ["net", "test-util"] }
+tokio-tungstenite = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 
 [[bench]]
@@ -47,3 +61,8 @@ harness = false
 [[bench]]
 name = "tail_latency"
 harness = false
+
+[[bench]]
+name = "streaming"
+harness = false
+required-features = ["ws", "sse"]

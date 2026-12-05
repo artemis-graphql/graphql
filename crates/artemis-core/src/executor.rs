@@ -218,6 +218,14 @@ impl ExecutionResponse {
 
     /// Render this response as compact JSON text without cloning the response tree.
     pub fn to_json_string(&self) -> String {
+        let mut out = String::with_capacity(self.json_size_hint());
+        self.write_json(&mut out);
+        out
+    }
+
+    /// An estimate of the length of [`to_json_string`](Self::to_json_string),
+    /// to size a buffer [`write_json`](Self::write_json) appends to.
+    pub fn json_size_hint(&self) -> usize {
         let mut est = 2usize;
         if !self.errors.is_empty() {
             est += 12 + self.errors.len() * 64;
@@ -231,13 +239,23 @@ impl ExecutionResponse {
                 est += k.len() + 4 + v.estimate_json_size();
             }
         }
-        let mut out = String::with_capacity(est);
-        self.write_json(&mut out);
-        out
+        est
     }
 
-    /// Append this response as compact JSON directly into `out`.
-    pub(crate) fn write_json(&self, out: &mut String) {
+    /// Append this response as compact JSON directly into `out` (what
+    /// [`to_json_string`](Self::to_json_string) returns), for transports
+    /// that frame it inside a larger message without a second buffer.
+    ///
+    /// ```
+    /// use artemis_core::{ExecutionResponse, GraphQLError};
+    ///
+    /// let response = ExecutionResponse::from_errors(vec![GraphQLError::new("nope")]);
+    /// let mut frame = String::from(r#"{"payload":"#);
+    /// response.write_json(&mut frame);
+    /// frame.push('}');
+    /// assert_eq!(frame, r#"{"payload":{"errors":[{"message":"nope"}]}}"#);
+    /// ```
+    pub fn write_json(&self, out: &mut String) {
         let mut sink = JsonSink::new(out);
         sink.push_ascii(b'{');
         let mut first = true;
