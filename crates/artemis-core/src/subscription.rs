@@ -1114,23 +1114,38 @@ async fn create_source_event_stream<'d>(
         }
     };
 
-    let compiled_plan =
-        if event_is_value && request.instrumentations.is_empty() && single_root_field {
-            CompiledSubPlan::try_compile(
-                schema,
-                request.resolvers.as_deref(),
-                locator.as_mut(),
-                fragments,
-                variables,
-                root_type,
-                response_name,
-                field_def,
-                field_nodes,
-                location,
-            )
-        } else {
-            None
-        };
+    // Compiled plan or general executor, decided once per subscription (the
+    // variables are fixed for its life, so `@skip`/`@include` are evaluated
+    // here): no root field resolver mapping the event, no instrumentation
+    // (field timing and depth/complexity limits included), and
+    // `try_compile` finds no field resolver, child field arguments,
+    // abstract type, nested list, unknown field or nesting beyond its depth
+    // limit. Checked against the executor by
+    // `tests/subscription_plan_equivalence.rs`.
+    let probe = request.data.get::<__private::SubscriptionPlanProbe>();
+    let compiled_plan = if event_is_value
+        && request.instrumentations.is_empty()
+        && single_root_field
+        && !probe.is_some_and(|p| p.force_dynamic)
+    {
+        CompiledSubPlan::try_compile(
+            schema,
+            request.resolvers.as_deref(),
+            locator.as_mut(),
+            fragments,
+            variables,
+            root_type,
+            response_name,
+            field_def,
+            field_nodes,
+            location,
+        )
+    } else {
+        None
+    };
+    if let Some(probe) = probe {
+        probe.record(compiled_plan.is_some());
+    }
 
     let (root_field, root_response_name) = if compiled_plan.is_some() {
         (String::new(), String::new())
@@ -1148,6 +1163,60 @@ async fn create_source_event_stream<'d>(
             compiled_plan,
         },
     ))
+}
+
+/// Test support for checking the compiled subscription plan against the
+/// general executor. Not part of the public API: no stability guarantees.
+#[doc(hidden)]
+pub mod __private {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    /// Inserted into [`ExecutionRequest::data`](crate::ExecutionRequest)
+    /// (with `RequestData::insert_arc`, keeping a handle), it records which
+    /// per-event execution path [`subscribe`](super::subscribe) chose and can
+    /// force the general executor for a selection the compiled plan would
+    /// otherwise run, so both paths can be compared on the same request.
+    #[derive(Debug, Default)]
+    pub struct SubscriptionPlanProbe {
+        /// Run every event through the general executor.
+        pub force_dynamic: bool,
+        /// 0 = not subscribed yet, 1 = dynamic, 2 = compiled.
+        chosen: AtomicU8,
+    }
+
+    impl SubscriptionPlanProbe {
+        /// A probe that leaves the path choice to `subscribe`.
+        pub const fn observe() -> Self {
+            Self {
+                force_dynamic: false,
+                chosen: AtomicU8::new(0),
+            }
+        }
+
+        /// A probe that forces the general executor.
+        pub const fn force_dynamic() -> Self {
+            Self {
+                force_dynamic: true,
+                chosen: AtomicU8::new(0),
+            }
+        }
+
+        pub(crate) fn record(&self, compiled: bool) {
+            self.chosen
+                .store(if compiled { 2 } else { 1 }, Ordering::SeqCst);
+        }
+
+        /// `Some(true)` when the compiled plan runs each event, `Some(false)`
+        /// for the general executor, `None` before `CreateSourceEventStream`
+        /// finished.
+        pub fn compiled(&self) -> Option<bool> {
+            match self.chosen.load(Ordering::SeqCst) {
+                1 => Some(false),
+                2 => Some(true),
+                _ => None,
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -202,6 +202,16 @@ distinct states) and `SubscriptionScope.tla` explores 106,572.
   execution (not in the source) is still `RequestScope.tla`'s accepted
   `ProbeForeignLoaderStuck`: the event's driver dispatches only the event's
   registry.
+  Since PR #34 registries are created lazily (on the first `Ctx::loader`),
+  an event run on artemis-core's compiled plan (a resolver-free selection)
+  gets no event scope at all (`EventScope::resolver_only`), and the
+  subscription's scope is dropped as the stream's dispatcher when no loader
+  was taken from it (`BatchDispatcher::is_active`). The model still creates
+  a registry per event and per subscription: that over-approximates (a
+  registry nobody loads from changes no property), and the source can only
+  load through a loader taken during the subscribe step, which activates
+  the scope (`tests/subscription_plan_equivalence.rs`
+  `source_loads_are_dispatched_on_both_paths`).
 - Not modelled because they hold no state: the error-mapping pipeline
   (`ErrorPolicy::map` is a pure fold over the cause chain: `FieldError` /
   `GraphQLError`, then mappers in registration order, per error from the

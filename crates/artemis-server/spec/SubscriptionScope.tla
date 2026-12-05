@@ -24,6 +24,10 @@
 \*     set and the event runs with the subscription's data (there is no
 \*     loader to load from).
 \*
+\* Since PR #34 the code creates registries lazily and skips the event scope
+\* for events artemis-core completes on its compiled plan (no resolver runs);
+\* creating them eagerly here over-approximates (see spec/README.md).
+\*
 \* Registries are numbered in creation order; a cache entry records the
 \* registry it lives in and who wrote it ("sub": the subscribe resolver,
 \* "src": the source, or the event number). Two
