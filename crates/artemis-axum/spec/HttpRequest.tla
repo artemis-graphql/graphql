@@ -5,8 +5,10 @@
 \* that found the bugs is asis/HttpRequestAsIs.tla; the properties are the
 \* same.
 \*
-\* The request is one `Stage` value, moved only by `transition(stage, event)`:
-\*   Received(method) --Negotiated(page | 406 | format)-->
+\* The request is one `Stage` value, moved only by `transition(stage, event)`;
+\* `f` is the Delivery: one response in a GraphQL JSON type, or an event
+\* stream (GraphQL over SSE):
+\*   Received(method) --Negotiated(page | 406 | format | event stream)-->
 \*     Done(Page) | Done(Rejected(NotAcceptable)) |
 \*     DecodingQuery(f) (GET, HEAD) | CheckingContentType(f) (POST) |
 \*     Done(Rejected(MethodNotAllowed)) (other methods)
@@ -16,11 +18,12 @@
 \*     Done(Rejected(UnsupportedMediaType))
 \*   ReadingBody(f) --BodyDecoded(ok | failure)--> Decoded(f) | Done(Rejected(failure))
 \*   Decoded(f) --Context(ok)--> Executing(f) | Done(Hook)
-\*   Executing(f) --Executed(hasData)--> Done(Executed(f, hasData))
+\*   Executing(Single(f)) --Executed(hasData)--> Done(Executed(f, hasData))
+\*   Executing(EventStream) --Streamed--> Done(EventStream)
 \* and what is sent is decided by one table on the final `Reply`
 \* (`Reply::status`, `Reply::format`, `Reply::allow`; Respond below).
 \* Pinned by lifecycle::tests::transition_agrees_with_the_model_on_every_pair
-\* (all 25 x 25 (Stage, Event) pairs) and
+\* (all 31 x 27 (Stage, Event) pairs) and
 \* lifecycle::tests::reply_table_agrees_with_the_model (every Reply). The
 \* `Accept` decision is abstracted to qualities here; its full table (ranges,
 \* wildcards, specificity, ties) is Negotiation.tla.
@@ -32,7 +35,7 @@ EXTENDS Naturals
 
 Q == 0..2
 Methods == {"GET", "HEAD", "POST", "PUT"}
-Formats == {"gql", "json"}
+Formats == {"gql", "json", "sse"}
 Unset == "?"
 
 \* The request line and headers are fixed in Init. What the later stages
@@ -45,7 +48,9 @@ Heads == [
     qGql       : Q,               \* application/graphql-response+json
     qJson      : Q,               \* application/json
     qHtml      : Q,               \* text/html, listed explicitly
+    qSse       : Q,               \* text/event-stream, listed explicitly
     graphiql   : BOOLEAN,         \* feature on and GraphQL::graphiql(true)
+    sseOn      : BOOLEAN,         \* feature on and GraphQL::sse(true)
     queryKey   : {"none", "plain", "encoded"}  \* GET: no key, `query`, `%71uery`
 ]
 Seen == [
@@ -79,7 +84,8 @@ vars == <<in, seen, stage, fmt, reply, status, ctype, allow, executed>>
 Stages == {"received", "decodingQuery", "checkingContentType", "readingBody",
            "decoded", "executing", "done"}
 Replies == {"page", "hook", "notAcceptable", "methodNotAllowed", "mutationOverGet",
-            "unsupportedMediaType", "payloadTooLarge", "badRequest", "data", "noData"}
+            "unsupportedMediaType", "payloadTooLarge", "badRequest", "data", "noData",
+            "eventStream"}
 
 TypeOK ==
     /\ in \in Heads
@@ -88,13 +94,13 @@ TypeOK ==
     /\ fmt \in Formats \cup {"none"}
     /\ reply \in Replies \cup {"none"}
     /\ status \in {0, 200, 400, 401, 405, 406, 413, 415}
-    /\ ctype \in {"gql", "json", "html", "custom", "none"}
+    /\ ctype \in {"gql", "json", "html", "sse", "custom", "none"}
     /\ allow \in {"none", "POST", "GET, HEAD, POST"}
     /\ executed \in BOOLEAN
 
 Init ==
     /\ in \in Heads
-    /\ in.acceptSent = FALSE => (in.qGql = 0 /\ in.qJson = 0 /\ in.qHtml = 0)
+    /\ in.acceptSent = FALSE => (in.qGql = 0 /\ in.qJson = 0 /\ in.qHtml = 0 /\ in.qSse = 0)
     /\ in.method \notin {"GET", "HEAD"} => in.queryKey = "none"
     /\ seen = NothingSeen
     /\ stage = "received" /\ fmt = "none" /\ reply = "none"
@@ -115,6 +121,7 @@ Respond(r, f) ==
       [] r = "badRequest"           -> <<400, "gql", "none">>
       [] r = "data"                 -> <<200, f, "none">>
       [] r = "noData"               -> <<400, "gql", "none">>
+      [] r = "eventStream"          -> <<200, "sse", "none">>
 
 Finish(r) ==
     LET out == Respond(r, fmt) IN
@@ -132,10 +139,15 @@ NegotiateFormat ==
 \* service.rs page_candidate: the page is on, GET or HEAD, and no `query`
 \* key once keys are decoded (params::has_query_key).
 PageCandidate == in.graphiql /\ Safe /\ in.queryKey = "none"
+\* The stream's quality: an explicit text/event-stream, streams on.
+SseQ == IF in.sseOn THEN in.qSse ELSE 0
 \* lifecycle.rs decide
 Negotiated ==
     IF PageCandidate /\ in.qHtml > 0 /\ in.qHtml >= in.qGql /\ in.qHtml >= in.qJson
-    THEN "page" ELSE NegotiateFormat
+       /\ in.qHtml >= SseQ
+    THEN "page"
+    ELSE IF SseQ > 0 /\ SseQ >= in.qGql /\ SseQ >= in.qJson THEN "sse"
+    ELSE NegotiateFormat
 
 \* (Received(m), Negotiated(n))
 Receive ==
@@ -188,12 +200,13 @@ Context ==
          /\ IF h = "reject" THEN Finish("hook") ELSE Goto("executing")
     /\ UNCHANGED <<in, fmt, executed>>
 
-\* (Executing(f), Executed(hasData)). `Server::execute` answers a
+\* (Executing(Single(f)), Executed(hasData)). `Server::execute` answers a
 \* subscription operation with a request error before any subscribe resolver
 \* runs (SUBSCRIPTION_NEEDS_STREAM, no `data`); a GET's operation is what its
 \* parameters selected, a POST's is read from its body here.
 Execute ==
     /\ stage = "executing"
+    /\ fmt /= "sse"
     /\ \E op \in (IF Safe THEN {seen.selects} ELSE {"query", "mutation", "subscription"}),
          d \in {"yes", "no"} :
          /\ op = "subscription" => d = "no"
@@ -202,7 +215,21 @@ Execute ==
     /\ executed' = TRUE
     /\ UNCHANGED <<in, fmt>>
 
-Steps == Receive \/ DecodeQuery \/ CheckContentType \/ ReadBody \/ Context \/ Execute
+\* (Executing(EventStream), Streamed): `Server::subscribe` runs any
+\* operation; a request error (no `data`) is the stream's one `next` event
+\* (GraphQL over SSE: validation errors "MUST be reported through an
+\* accepted SSE connection"), so every outcome is a 200 event stream.
+Stream ==
+    /\ stage = "executing"
+    /\ fmt = "sse"
+    /\ \E op \in (IF Safe THEN {seen.selects} ELSE {"query", "mutation", "subscription"}),
+         d \in {"yes", "no"} :
+         /\ seen' = [seen EXCEPT !.hasData = d, !.operation = op]
+         /\ Finish("eventStream")
+    /\ executed' = TRUE
+    /\ UNCHANGED <<in, fmt>>
+
+Steps == Receive \/ DecodeQuery \/ CheckContentType \/ ReadBody \/ Context \/ Execute \/ Stream
 Terminated == stage = "done" /\ UNCHANGED vars
 
 Next == Steps \/ Terminated
@@ -240,14 +267,15 @@ SuccessIsNegotiated == (Done /\ GraphQLBody /\ status < 300) => ctype = fmt
 \* §5.1: "the server MUST respect the given Accept header and attempt to
 \* encode the response in the highest priority media type listed that is
 \* supported". With the page on, text/html is one of those types.
-PageRespectsAccept == (Done /\ ctype = "html") => in.qHtml >= MaxQ
+PageRespectsAccept == (Done /\ ctype = "html") => (in.qHtml >= MaxQ /\ in.qHtml >= SseQ)
 NegotiatedIsPreferred ==
     (Done /\ GraphQLBody /\ status < 300 /\ in.acceptSent) => QOf(ctype) = MaxQ /\ MaxQ > 0
 \* A request that carries a query is a GraphQL request, never the page.
 PageOnlyWithoutQuery == (Done /\ ctype = "html") => in.queryKey = "none"
 \* §5.1: 406 "and stop processing the request" only when nothing is acceptable.
 NotAcceptableIffNothingAcceptable ==
-    Done => ((status = 406) <=> (in.acceptSent /\ in.qGql = 0 /\ in.qJson = 0 /\ ctype /= "html"))
+    Done => ((status = 406) <=>
+               (in.acceptSent /\ in.qGql = 0 /\ in.qJson = 0 /\ SseQ = 0 /\ ctype /= "html"))
 
 \* RFC 9110 §9.1 "All general-purpose servers MUST support the methods GET
 \* and HEAD", which the draft defers to (§5 Note): HEAD is answered like GET.
@@ -259,7 +287,17 @@ AllowIff405 == Done => ((status = 405) <=> (allow /= "none"))
 \* A subscription over plain HTTP is a request error (400,
 \* application/graphql-response+json), never a 405 and never a 2xx.
 SubscriptionIsRequestError ==
-    (Done /\ seen.operation = "subscription") => (status = 400 /\ ctype = "gql" /\ allow = "none")
+    (Done /\ seen.operation = "subscription" /\ fmt /= "sse")
+        => (status = 400 /\ ctype = "gql" /\ allow = "none")
+\* GraphQL over SSE: a request that negotiated the stream and is
+\* well-formed is always a 200 text/event-stream (subscriptions, other
+\* operations and request errors alike), unless the hook answers itself.
+StreamIs200 == (Done /\ executed /\ fmt = "sse") => (status = 200 /\ ctype = "sse")
+\* A stream is sent only to a client that listed text/event-stream at least
+\* as high as the GraphQL JSON types, with streams on.
+StreamRespectsAccept == (Done /\ ctype = "sse") => (SseQ > 0 /\ SseQ >= MaxQ)
+\* Malformed requests are rejected before any stream, with their status.
+MalformedIsNotStreamed == (Done /\ ~executed) => ctype /= "sse"
 ExecutesOnlyWellFormed == executed => (WellFormed /\ seen.hook /= "reject")
 \* The stage is Done exactly when a reply is decided; Done is final.
 ReplyIffDone == (stage = "done") <=> (reply /= "none")
@@ -278,6 +316,9 @@ ProbeTooLarge == ~(Done /\ status = 413)
 ProbeUnsupportedType == ~(Done /\ status = 415)
 ProbeHookRejects == ~(Done /\ ctype = "custom")
 ProbePage == ~(Done /\ ctype = "html")
-ProbeSubscriptionOverGet == ~(Done /\ executed /\ Safe /\ seen.operation = "subscription")
-ProbeSubscriptionOverPost == ~(Done /\ executed /\ in.method = "POST" /\ seen.operation = "subscription")
+ProbeSubscriptionOverPost == ~(Done /\ executed /\ in.method = "POST" /\ seen.operation = "subscription" /\ fmt /= "sse")
+ProbeSubscriptionStreams == ~(Done /\ ctype = "sse" /\ seen.operation = "subscription")
+ProbeStreamedRequestError == ~(Done /\ ctype = "sse" /\ seen.hasData = "no")
+ProbeStreamRejected == ~(Done /\ fmt = "sse" /\ ~executed /\ status = 400)
+ProbeSubscriptionOverGet == ~(Done /\ executed /\ Safe /\ seen.operation = "subscription" /\ fmt /= "sse")
 =============================================================================

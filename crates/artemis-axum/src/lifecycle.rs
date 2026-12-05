@@ -10,7 +10,11 @@
 //! The tables here are model-checked by `spec/HttpRequest.tla` and
 //! `spec/Negotiation.tla` and pinned to them row by row by the tests at the
 //! bottom of this file; change both together. "§" below is the
-//! GraphQL-over-HTTP draft (<https://graphql.github.io/graphql-over-http/draft/>).
+//! GraphQL-over-HTTP draft (<https://graphql.github.io/graphql-over-http/draft/>);
+//! "GraphQL over SSE" is the `graphql-sse` protocol
+//! (<https://github.com/enisdenjo/graphql-sse/blob/master/PROTOCOL.md>),
+//! whose distinct connections mode is a GraphQL-over-HTTP request answered
+//! with `text/event-stream`.
 
 use http::header::ACCEPT;
 use http::{HeaderMap, StatusCode};
@@ -48,8 +52,21 @@ pub(crate) enum Negotiation {
     Page,
     /// Answer as a GraphQL response in this media type.
     Format(ResponseFormat),
+    /// Answer as an event stream (GraphQL over SSE, feature `sse`).
+    EventStream,
     /// Nothing supported is acceptable: `406`.
     NotAcceptable,
+}
+
+/// How an executed request is delivered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Delivery {
+    /// One GraphQL response in this media type (`Server::execute`).
+    Single(ResponseFormat),
+    /// A `text/event-stream` of responses (`Server::subscribe`): any
+    /// operation, its request errors included (GraphQL over SSE, distinct
+    /// connections mode).
+    EventStream,
 }
 
 /// Why a request was rejected before execution. Each kind has one status
@@ -136,6 +153,11 @@ pub(crate) enum Reply {
         format: ResponseFormat,
         has_data: bool,
     },
+    /// An event stream, `200 text/event-stream`: the operation's responses
+    /// as `next` events, then `complete` — a request error too, as one
+    /// `next` carrying it (GraphQL over SSE: validation errors "MUST be
+    /// reported through an accepted SSE connection").
+    EventStream,
 }
 
 impl Reply {
@@ -145,7 +167,9 @@ impl Reply {
     /// `None` for [`Reply::Hook`] (the hook's own).
     pub(crate) const fn status(self) -> Option<StatusCode> {
         match self {
-            Self::Page | Self::Executed { has_data: true, .. } => Some(StatusCode::OK),
+            Self::Page | Self::EventStream | Self::Executed { has_data: true, .. } => {
+                Some(StatusCode::OK)
+            }
             Self::Executed {
                 has_data: false, ..
             } => Some(StatusCode::BAD_REQUEST),
@@ -156,7 +180,8 @@ impl Reply {
 
     /// The GraphQL media type of the body: the negotiated one for a 2xx,
     /// `application/graphql-response+json` otherwise (§5.1, see
-    /// [`Failure::format`]). `None` for the page and the hook's response.
+    /// [`Failure::format`]). `None` for the page, the event stream and the
+    /// hook's response.
     pub(crate) const fn format(self) -> Option<ResponseFormat> {
         match self {
             Self::Executed {
@@ -167,7 +192,7 @@ impl Reply {
                 has_data: false, ..
             } => Some(ResponseFormat::GraphQLResponseJson),
             Self::Rejected(failure) => Some(failure.format()),
-            Self::Page | Self::Hook => None,
+            Self::Page | Self::EventStream | Self::Hook => None,
         }
     }
 
@@ -187,16 +212,16 @@ pub(crate) enum Stage {
     Received(MethodKind),
     /// A GET or HEAD whose response type is decided; its query string is
     /// decoded next.
-    DecodingQuery(ResponseFormat),
+    DecodingQuery(Delivery),
     /// A POST whose response type is decided; its `Content-Type` is checked
     /// next.
-    CheckingContentType(ResponseFormat),
+    CheckingContentType(Delivery),
     /// A POST with an `application/json` body, being read and decoded.
-    ReadingBody(ResponseFormat),
+    ReadingBody(Delivery),
     /// A well-formed GraphQL request; the context hook runs next.
-    Decoded(ResponseFormat),
-    /// The hook accepted it; it is executed next.
-    Executing(ResponseFormat),
+    Decoded(Delivery),
+    /// The hook accepted it; it is executed (or subscribed) next.
+    Executing(Delivery),
     /// Finished. Terminal.
     Done(Reply),
 }
@@ -215,8 +240,12 @@ pub(crate) enum Event {
     BodyDecoded(Result<(), Failure>),
     /// From `Decoded`: whether the context hook (if any) accepted it.
     Context(bool),
-    /// From `Executing`: whether the response has `data`.
+    /// From `Executing` a single response: whether it has `data`.
     Executed { has_data: bool },
+    /// From `Executing` an event stream: the response stream (or the
+    /// request error in its place) is ready to send.
+    #[cfg_attr(not(feature = "sse"), allow(dead_code))]
+    Streamed,
 }
 
 /// The request's transition table. `None` for pairs that cannot happen (the
@@ -235,11 +264,12 @@ pub(crate) const fn transition(stage: Stage, event: Event) -> Option<Stage> {
         (S::Received(_), E::Negotiated(Negotiation::NotAcceptable)) => {
             S::Done(Reply::Rejected(Failure::NotAcceptable))
         }
-        (S::Received(method), E::Negotiated(Negotiation::Format(f))) => match method {
-            MethodKind::Safe => S::DecodingQuery(f),
-            MethodKind::Post => S::CheckingContentType(f),
-            MethodKind::Other => S::Done(Reply::Rejected(Failure::MethodNotAllowed)),
-        },
+        (S::Received(method), E::Negotiated(Negotiation::Format(f))) => {
+            accepted(method, Delivery::Single(f))
+        }
+        (S::Received(method), E::Negotiated(Negotiation::EventStream)) => {
+            accepted(method, Delivery::EventStream)
+        }
         (S::DecodingQuery(f), E::QueryDecoded(Selection::Query))
         | (S::ReadingBody(f), E::BodyDecoded(Ok(()))) => S::Decoded(f),
         (S::DecodingQuery(_), E::QueryDecoded(Selection::Mutation)) => {
@@ -253,11 +283,22 @@ pub(crate) const fn transition(stage: Stage, event: Event) -> Option<Stage> {
         }
         (S::Decoded(f), E::Context(true)) => S::Executing(f),
         (S::Decoded(_), E::Context(false)) => S::Done(Reply::Hook),
-        (S::Executing(format), E::Executed { has_data }) => {
+        (S::Executing(Delivery::Single(format)), E::Executed { has_data }) => {
             S::Done(Reply::Executed { format, has_data })
         }
+        (S::Executing(Delivery::EventStream), E::Streamed) => S::Done(Reply::EventStream),
         _ => return None,
     })
+}
+
+/// After a negotiation that found an acceptable response: the method
+/// decides where the parameters are read from.
+const fn accepted(method: MethodKind, delivery: Delivery) -> Stage {
+    match method {
+        MethodKind::Safe => Stage::DecodingQuery(delivery),
+        MethodKind::Post => Stage::CheckingContentType(delivery),
+        MethodKind::Other => Stage::Done(Reply::Rejected(Failure::MethodNotAllowed)),
+    }
 }
 
 impl Stage {
@@ -307,7 +348,7 @@ impl Match {
     }
 }
 
-/// The three matches of an `Accept` header, from one scan.
+/// The four matches of an `Accept` header, from one scan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AcceptMatches {
     /// At least one non-empty range was listed.
@@ -315,6 +356,8 @@ pub(crate) struct AcceptMatches {
     pub(crate) gql: Match,
     pub(crate) json: Match,
     pub(crate) html: Match,
+    /// `text/event-stream`.
+    pub(crate) sse: Match,
 }
 
 impl AcceptMatches {
@@ -323,6 +366,7 @@ impl AcceptMatches {
         gql: Match::NONE,
         json: Match::NONE,
         html: Match::NONE,
+        sse: Match::NONE,
     };
 }
 
@@ -333,10 +377,10 @@ const fn at(q: u16, specificity: u8) -> Match {
 
 /// `Accept` values clients commonly send verbatim (GraphQL clients, the
 /// GraphQL-over-HTTP draft's recommendation, `fetch` and HTTP library
-/// defaults), with the matches [`scan_ranges`] finds in them (pinned by
+/// defaults, `EventSource`), with the matches [`scan_ranges`] finds in them (pinned by
 /// the `common_accept_values_scan_as_listed` test): one comparison
 /// replaces splitting and parsing them on every request.
-const COMMON_ACCEPT: [(&str, AcceptMatches); 6] = [
+const COMMON_ACCEPT: [(&str, AcceptMatches); 7] = [
     (
         "application/graphql-response+json",
         AcceptMatches {
@@ -344,6 +388,7 @@ const COMMON_ACCEPT: [(&str, AcceptMatches); 6] = [
             gql: at(1000, EXACT),
             json: Match::NONE,
             html: Match::NONE,
+            sse: Match::NONE,
         },
     ),
     (
@@ -353,6 +398,7 @@ const COMMON_ACCEPT: [(&str, AcceptMatches); 6] = [
             gql: Match::NONE,
             json: at(1000, EXACT),
             html: Match::NONE,
+            sse: Match::NONE,
         },
     ),
     (
@@ -362,6 +408,7 @@ const COMMON_ACCEPT: [(&str, AcceptMatches); 6] = [
             gql: at(1000, EXACT),
             json: at(1000, EXACT),
             html: Match::NONE,
+            sse: Match::NONE,
         },
     ),
     (
@@ -371,6 +418,7 @@ const COMMON_ACCEPT: [(&str, AcceptMatches); 6] = [
             gql: at(1000, EXACT),
             json: at(900, EXACT),
             html: Match::NONE,
+            sse: Match::NONE,
         },
     ),
     (
@@ -380,6 +428,7 @@ const COMMON_ACCEPT: [(&str, AcceptMatches); 6] = [
             gql: at(1000, 1),
             json: at(1000, 1),
             html: at(1000, 1),
+            sse: at(1000, 1),
         },
     ),
     (
@@ -389,6 +438,17 @@ const COMMON_ACCEPT: [(&str, AcceptMatches); 6] = [
             gql: at(1000, 1),
             json: at(1000, EXACT),
             html: at(1000, 1),
+            sse: at(1000, 1),
+        },
+    ),
+    (
+        "text/event-stream",
+        AcceptMatches {
+            seen_any: true,
+            gql: Match::NONE,
+            json: Match::NONE,
+            html: Match::NONE,
+            sse: at(1000, EXACT),
         },
     ),
 ];
@@ -426,6 +486,7 @@ pub(crate) fn scan_ranges(headers: &HeaderMap) -> AcceptMatches {
                 .more_specific(parsed.matches("application", "graphql-response+json"));
             m.json = m.json.more_specific(parsed.matches("application", "json"));
             m.html = m.html.more_specific(parsed.matches("text", "html"));
+            m.sse = m.sse.more_specific(parsed.matches("text", "event-stream"));
         }
     }
     m
@@ -458,17 +519,35 @@ pub(crate) const fn decide_format(m: AcceptMatches) -> Option<ResponseFormat> {
 /// Decide the response: the page when it may be served (`page_candidate`:
 /// the page is on, the method is GET or HEAD and the query string has no
 /// `query`) and an explicit `text/html` is at least as acceptable as both
-/// GraphQL types (§5.1 "the highest priority media type listed that is
-/// supported"; ties go to the page, browsers list `text/html` first);
-/// otherwise [`decide_format`].
-pub(crate) const fn decide(m: AcceptMatches, page_candidate: bool) -> Negotiation {
+/// GraphQL types and the event stream (§5.1 "the highest priority media
+/// type listed that is supported"; ties go to the page, browsers list
+/// `text/html` first); then the event stream when it is on
+/// (`event_stream`) and an explicit `text/event-stream` is at least as
+/// acceptable as both GraphQL types (ties go to the stream: a client that
+/// lists it can read it, and it is the only way to receive a
+/// subscription; a wildcard never selects it, so `*/*` clients keep their
+/// JSON); otherwise [`decide_format`].
+pub(crate) const fn decide(
+    m: AcceptMatches,
+    page_candidate: bool,
+    event_stream: bool,
+) -> Negotiation {
+    let sse_q = if event_stream && m.sse.specificity == EXACT {
+        m.sse.q
+    } else {
+        0
+    };
     let page = page_candidate
         && m.html.specificity == EXACT
         && m.html.q > 0
         && m.html.q >= m.gql.q
-        && m.html.q >= m.json.q;
+        && m.html.q >= m.json.q
+        && m.html.q >= sse_q;
     if page {
         return Negotiation::Page;
+    }
+    if sse_q > 0 && sse_q >= m.gql.q && sse_q >= m.json.q {
+        return Negotiation::EventStream;
     }
     match decide_format(m) {
         Some(f) => Negotiation::Format(f),
@@ -477,8 +556,12 @@ pub(crate) const fn decide(m: AcceptMatches, page_candidate: bool) -> Negotiatio
 }
 
 /// Negotiate the response for a request's headers.
-pub(crate) fn negotiate(headers: &HeaderMap, page_candidate: bool) -> Negotiation {
-    decide(scan_accept(headers), page_candidate)
+pub(crate) fn negotiate(
+    headers: &HeaderMap,
+    page_candidate: bool,
+    event_stream: bool,
+) -> Negotiation {
+    decide(scan_accept(headers), page_candidate, event_stream)
 }
 
 struct MediaRange<'a> {
@@ -580,8 +663,16 @@ mod tests {
         ]
     }
 
+    fn deliveries() -> [Delivery; 3] {
+        [
+            Delivery::Single(Gql),
+            Delivery::Single(Json),
+            Delivery::EventStream,
+        ]
+    }
+
     fn replies() -> Vec<Reply> {
-        let mut r = vec![Reply::Page, Reply::Hook];
+        let mut r = vec![Reply::Page, Reply::Hook, Reply::EventStream];
         r.extend(failures().map(Reply::Rejected));
         for format in formats() {
             for has_data in [false, true] {
@@ -593,13 +684,13 @@ mod tests {
 
     fn stages() -> Vec<Stage> {
         let mut s: Vec<Stage> = methods().map(Stage::Received).to_vec();
-        for f in formats() {
+        for d in deliveries() {
             s.extend([
-                Stage::DecodingQuery(f),
-                Stage::CheckingContentType(f),
-                Stage::ReadingBody(f),
-                Stage::Decoded(f),
-                Stage::Executing(f),
+                Stage::DecodingQuery(d),
+                Stage::CheckingContentType(d),
+                Stage::ReadingBody(d),
+                Stage::Decoded(d),
+                Stage::Executing(d),
             ]);
         }
         s.extend(replies().into_iter().map(Stage::Done));
@@ -619,6 +710,8 @@ mod tests {
             Event::Context(false),
             Event::Executed { has_data: true },
             Event::Executed { has_data: false },
+            Event::Negotiated(Negotiation::EventStream),
+            Event::Streamed,
         ];
         e.extend(formats().map(|f| Event::Negotiated(Negotiation::Format(f))));
         e.extend(failures().map(|f| Event::QueryDecoded(Selection::Failed(f))));
@@ -627,8 +720,8 @@ mod tests {
     }
 
     /// The actions of `spec/HttpRequest.tla` (`Receive`, `DecodeQuery`,
-    /// `CheckContentType`, `ReadBody`, `Context`, `Execute`), restated as a
-    /// table, for every `(Stage, Event)` pair.
+    /// `CheckContentType`, `ReadBody`, `Context`, `Execute`, `Stream`),
+    /// restated as a table, for every `(Stage, Event)` pair.
     #[test]
     fn transition_agrees_with_the_model_on_every_pair() {
         use Event as E;
@@ -638,16 +731,20 @@ mod tests {
             let reject = |f| done(Reply::Rejected(f));
             match (s, e) {
                 // Receive
-                (S::Received(m), E::Negotiated(n)) => match (n, m) {
-                    (Negotiation::Page, MethodKind::Safe) => done(Reply::Page),
-                    (Negotiation::Page, _) => None,
-                    (Negotiation::NotAcceptable, _) => reject(Failure::NotAcceptable),
-                    (Negotiation::Format(f), MethodKind::Safe) => Some(S::DecodingQuery(f)),
-                    (Negotiation::Format(f), MethodKind::Post) => Some(S::CheckingContentType(f)),
-                    (Negotiation::Format(_), MethodKind::Other) => {
-                        reject(Failure::MethodNotAllowed)
+                (S::Received(m), E::Negotiated(n)) => {
+                    let delivery = match n {
+                        Negotiation::Page if m == MethodKind::Safe => return done(Reply::Page),
+                        Negotiation::Page => return None,
+                        Negotiation::NotAcceptable => return reject(Failure::NotAcceptable),
+                        Negotiation::Format(f) => Delivery::Single(f),
+                        Negotiation::EventStream => Delivery::EventStream,
+                    };
+                    match m {
+                        MethodKind::Safe => Some(S::DecodingQuery(delivery)),
+                        MethodKind::Post => Some(S::CheckingContentType(delivery)),
+                        MethodKind::Other => reject(Failure::MethodNotAllowed),
                     }
-                },
+                }
                 // DecodeQuery
                 (S::DecodingQuery(f), E::QueryDecoded(sel)) => match sel {
                     Selection::Query => Some(S::Decoded(f)),
@@ -676,9 +773,11 @@ mod tests {
                     }
                 }
                 // Execute
-                (S::Executing(format), E::Executed { has_data }) => {
+                (S::Executing(Delivery::Single(format)), E::Executed { has_data }) => {
                     done(Reply::Executed { format, has_data })
                 }
+                // Stream
+                (S::Executing(Delivery::EventStream), E::Streamed) => done(Reply::EventStream),
                 _ => None,
             }
         };
@@ -689,9 +788,12 @@ mod tests {
                 defined += usize::from(spec(s, e).is_some());
             }
         }
-        assert_eq!(stages().len(), 25);
-        assert_eq!(events().len(), 25);
-        assert_eq!(defined, 3 * 3 + 1 + 2 * (8 + 2 + 7 + 2 + 2));
+        assert_eq!(stages().len(), 31);
+        assert_eq!(events().len(), 27);
+        assert_eq!(
+            defined,
+            4 * 3 + 1 + 2 * (8 + 2 + 7 + 2 + 2) + (8 + 2 + 7 + 2 + 1)
+        );
     }
 
     /// `Respond` in `spec/HttpRequest.tla`: status, media type and `Allow`
@@ -706,8 +808,9 @@ mod tests {
             Option<&'static str>,
         );
         #[rustfmt::skip]
-        let rows: [Row; 14] = [
+        let rows: [Row; 15] = [
             (Reply::Page,                                    Some(C::OK),                     None,      None),
+            (Reply::EventStream,                             Some(C::OK),                     None,      None),
             (Reply::Hook,                                    None,                            None,      None),
             (Reply::Rejected(Failure::NotAcceptable),        Some(C::NOT_ACCEPTABLE),         Some(Json), None),
             (Reply::Rejected(Failure::MethodNotAllowed),     Some(C::METHOD_NOT_ALLOWED),     Some(Gql), Some("GET, HEAD, POST")),
@@ -729,20 +832,21 @@ mod tests {
             assert_eq!(reply.format(), format, "{reply:?}");
             assert_eq!(reply.allow(), allow, "{reply:?}");
         }
-        assert_eq!(replies().len(), 12);
+        assert_eq!(replies().len(), 13);
     }
 
-    /// `Decide` in `spec/Negotiation.tla` for every row: each of the five
+    /// `Decide` in `spec/Negotiation.tla` for every row: each of the six
     /// ranges unlisted or listed with one of three qualities, an unrelated
-    /// range or not, page candidate or not. The header is built for real,
-    /// in two orders, and run through `negotiate`.
+    /// range or not, page candidate or not, event streams on or not. The
+    /// header is built for real, in two orders, and run through
+    /// `negotiate`.
     #[test]
     fn negotiation_agrees_with_the_model() {
         const Q: [i8; 4] = [-1, 0, 1, 2];
         // The model's qualities 0 < 1 < 2 as real q-values.
         let qv = |q: i8| ["0", "0.5", "1"][usize::try_from(q).unwrap()];
-        let spec = |r: [i8; 5], other: bool, candidate: bool| -> Negotiation {
-            let [gql_r, json_r, app_r, any_r, html_r] = r;
+        let spec = |r: [i8; 6], other: bool, candidate: bool, sse_on: bool| -> Negotiation {
+            let [gql_r, json_r, app_r, any_r, html_r, sse_r] = r;
             let m = |exact: i8, top: i8| -> (i8, u8) {
                 if exact >= 0 {
                     (exact, 3)
@@ -756,7 +860,11 @@ mod tests {
             };
             let (gql, json) = (m(gql_r, app_r), m(json_r, app_r));
             let seen_any = r.iter().any(|&q| q >= 0) || other;
-            let page = candidate && html_r > 0 && html_r >= gql.0 && html_r >= json.0;
+            // Only an exact `text/event-stream` range selects the stream.
+            let sse = if sse_on { sse_r.max(0) } else { 0 };
+            let page =
+                candidate && html_r > 0 && html_r >= gql.0 && html_r >= json.0 && html_r >= sse;
+            let stream = sse > 0 && sse >= gql.0 && sse >= json.0;
             let format = if !seen_any {
                 Some(Json)
             } else if gql.0 == 0 && json.0 == 0 {
@@ -770,10 +878,11 @@ mod tests {
             } else {
                 Some(Json)
             };
-            match (page, format) {
-                (true, _) => Negotiation::Page,
-                (false, Some(f)) => Negotiation::Format(f),
-                (false, None) => Negotiation::NotAcceptable,
+            match (page, stream, format) {
+                (true, _, _) => Negotiation::Page,
+                (false, true, _) => Negotiation::EventStream,
+                (false, false, Some(f)) => Negotiation::Format(f),
+                (false, false, None) => Negotiation::NotAcceptable,
             }
         };
         let names = [
@@ -782,6 +891,7 @@ mod tests {
             "application/*",
             "*/*",
             "text/html",
+            "text/event-stream",
         ];
         let mut rows = 0;
         for a in Q {
@@ -789,8 +899,8 @@ mod tests {
                 for c in Q {
                     for d in Q {
                         for e in Q {
-                            for other in [false, true] {
-                                let r = [a, b, c, d, e];
+                            for (f, other) in Q.into_iter().flat_map(|f| [(f, false), (f, true)]) {
+                                let r = [a, b, c, d, e, f];
                                 let mut ranges: Vec<String> = names
                                     .iter()
                                     .zip(r)
@@ -800,8 +910,10 @@ mod tests {
                                 if other {
                                     ranges.push("application/xml".to_owned());
                                 }
-                                for candidate in [false, true] {
-                                    let expected = spec(r, other, candidate);
+                                for (candidate, sse_on) in
+                                    [(false, false), (false, true), (true, false), (true, true)]
+                                {
+                                    let expected = spec(r, other, candidate, sse_on);
                                     for order in [false, true] {
                                         if order {
                                             ranges.reverse();
@@ -812,9 +924,9 @@ mod tests {
                                                 .insert(ACCEPT, ranges.join(", ").parse().unwrap());
                                         }
                                         assert_eq!(
-                                            negotiate(&headers, candidate),
+                                            negotiate(&headers, candidate, sse_on),
                                             expected,
-                                            "{ranges:?} candidate={candidate}"
+                                            "{ranges:?} candidate={candidate} sse={sse_on}"
                                         );
                                     }
                                     rows += 1;
@@ -825,7 +937,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(rows, 2 * 4usize.pow(5) * 2);
+        assert_eq!(rows, 2 * 4usize.pow(6) * 4);
     }
 
     fn negotiate_strs(accept: &[&str], candidate: bool) -> Negotiation {
@@ -833,14 +945,14 @@ mod tests {
         for a in accept {
             headers.append(ACCEPT, a.parse().unwrap());
         }
-        negotiate(&headers, candidate)
+        negotiate(&headers, candidate, true)
     }
 
     /// Header syntax the model abstracts away: several headers, parameters,
     /// case, charsets, malformed ranges and q-values.
     #[test]
     fn negotiation_parses_headers() {
-        use Negotiation::{Format as F, NotAcceptable as No, Page};
+        use Negotiation::{EventStream as Sse, Format as F, NotAcceptable as No, Page};
         for (accept, expected) in [
             (&[][..], F(Json)),
             (&[""], F(Json)),
@@ -868,10 +980,21 @@ mod tests {
                 &["text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"],
                 Page,
             ),
+            (&["text/event-stream"], Sse),
+            (&["Text/Event-Stream; charset=utf-8"], Sse),
+            (&["text/event-stream; charset=latin1"], No),
+            (&["text/event-stream", "application/json"], Sse),
+            (&["text/event-stream;q=0.5, application/json"], F(Json)),
+            (&["text/event-stream;q=0, */*"], F(Json)),
+            (&["text/*"], No),
+            (&["text/event-stream, text/html"], Page),
         ] {
             assert_eq!(negotiate_strs(accept, true), expected, "{accept:?}");
         }
         assert_eq!(negotiate_strs(&["text/html"], false), No);
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT, "text/event-stream".parse().unwrap());
+        assert_eq!(negotiate(&headers, false, false), No);
     }
 
     #[test]

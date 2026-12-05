@@ -16,13 +16,19 @@ use http::{HeaderValue, Method};
 use http_body_util::{BodyExt, LengthLimitError, Limited};
 
 use crate::extract::{body_event, decode_get, early_rejection, finish_decoding, query_event};
-use crate::lifecycle::{Event, Failure, MethodKind, Reply, Stage, negotiate};
+use crate::lifecycle::{Delivery, Event, Failure, MethodKind, Reply, Stage, negotiate};
 use crate::params;
 use crate::rejection::GraphQLRejection;
 use crate::response::GraphQLResponse;
 
 /// The default request body limit: 2 MiB (axum's default as well).
 pub const DEFAULT_BODY_LIMIT: usize = 2 * 1024 * 1024;
+
+/// The default interval of the keep-alive comments of an event stream
+/// ([`GraphQL::sse_keep_alive`]): 12 seconds, the `graphql-sse` reference
+/// server's.
+#[cfg(feature = "sse")]
+pub const DEFAULT_SSE_KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(12);
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
@@ -92,6 +98,57 @@ enum ContextHook {
 /// `application/json`); a HEAD request gets GET's status and headers
 /// without content.
 ///
+/// # Server-Sent Events
+///
+/// With the `sse` feature (on by default), a request whose `Accept` lists
+/// `text/event-stream` exactly, at least as high as the GraphQL JSON types,
+/// is answered with an event stream (GraphQL over SSE, distinct connections
+/// mode): any operation — a subscription streams one `next` event per
+/// event, a query or mutation one — then a `complete` event. The request is
+/// decoded, checked and hooked exactly as above (a malformed request is
+/// still a `4xx` with a JSON error body, a mutation over GET still `405`);
+/// a GraphQL request error (unparsable or invalid document, unknown
+/// operation, variables, a refused subscription) is a `200` event stream
+/// with one `next` carrying it, as the protocol requires. Disconnecting
+/// cancels the operation (its response stream is dropped with the
+/// response body). [`GraphQL::sse`] turns it off; `*/*` and other
+/// wildcards never select it, so other clients are unaffected.
+///
+/// ```
+/// # #[cfg(feature = "sse")] {
+/// use artemis_axum::GraphQL;
+/// use artemis_server::{Server, stream};
+/// use http_body_util::BodyExt;
+/// use tower::ServiceExt;
+///
+/// let server = Server::builder()
+///     .sdl("type Query { a: Int } type Subscription { ticks: Int! }")
+///     .query("a", |_| Ok(1))
+///     .subscription("ticks", |_| Ok(stream::iter(0..2)))
+///     .build()
+///     .unwrap();
+///
+/// let request = axum::http::Request::post("/graphql")
+///     .header("content-type", "application/json")
+///     .header("accept", "text/event-stream")
+///     .body(axum::body::Body::from(r#"{"query":"subscription { ticks }"}"#))
+///     .unwrap();
+/// let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+/// let body = rt.block_on(async {
+///     let response = GraphQL::new(server).oneshot(request).await.unwrap();
+///     assert_eq!(response.headers()["content-type"], "text/event-stream; charset=utf-8");
+///     response.into_body().collect().await.unwrap().to_bytes()
+/// });
+/// assert_eq!(
+///     body,
+///     ":\n\n\
+///      event: next\ndata: {\"data\":{\"ticks\":0}}\n\n\
+///      event: next\ndata: {\"data\":{\"ticks\":1}}\n\n\
+///      event: complete\ndata:\n\n"
+/// );
+/// # }
+/// ```
+///
 /// Cloning is cheap (reference-counted).
 #[derive(Clone)]
 pub struct GraphQL {
@@ -100,6 +157,10 @@ pub struct GraphQL {
     context: Option<ContextHook>,
     #[cfg(feature = "graphiql")]
     graphiql: bool,
+    #[cfg(feature = "sse")]
+    sse: bool,
+    #[cfg(feature = "sse")]
+    sse_keep_alive: Option<std::time::Duration>,
 }
 
 impl fmt::Debug for GraphQL {
@@ -110,6 +171,9 @@ impl fmt::Debug for GraphQL {
             .field("context", &self.context.is_some());
         #[cfg(feature = "graphiql")]
         s.field("graphiql", &self.graphiql);
+        #[cfg(feature = "sse")]
+        s.field("sse", &self.sse)
+            .field("sse_keep_alive", &self.sse_keep_alive);
         s.finish()
     }
 }
@@ -124,6 +188,10 @@ impl GraphQL {
             context: None,
             #[cfg(feature = "graphiql")]
             graphiql: true,
+            #[cfg(feature = "sse")]
+            sse: true,
+            #[cfg(feature = "sse")]
+            sse_keep_alive: Some(DEFAULT_SSE_KEEP_ALIVE),
         }
     }
 
@@ -208,6 +276,40 @@ impl GraphQL {
         self
     }
 
+    /// Answer requests that accept `text/event-stream` with an event stream
+    /// (GraphQL over SSE; on by default, see [above](GraphQL#server-sent-events)).
+    /// Off, such a request is negotiated as if `text/event-stream` were not
+    /// listed (`406` if nothing else is acceptable).
+    #[cfg(feature = "sse")]
+    #[must_use]
+    pub const fn sse(mut self, enabled: bool) -> Self {
+        self.sse = enabled;
+        self
+    }
+
+    /// Send a keep-alive comment (`:`) on an idle event stream every
+    /// `interval` (`None`: never; default [`DEFAULT_SSE_KEEP_ALIVE`]), so
+    /// proxies do not time it out.
+    #[cfg(feature = "sse")]
+    #[must_use]
+    pub fn sse_keep_alive(mut self, interval: Option<std::time::Duration>) -> Self {
+        self.sse_keep_alive = interval.filter(|d| !d.is_zero());
+        self
+    }
+
+    /// Whether event streams may be negotiated.
+    #[allow(clippy::unused_self)]
+    const fn event_streams(&self) -> bool {
+        #[cfg(feature = "sse")]
+        {
+            self.sse
+        }
+        #[cfg(not(feature = "sse"))]
+        {
+            false
+        }
+    }
+
     /// Handle one HTTP request.
     ///
     /// The request goes through the explicit lifecycle in
@@ -255,6 +357,7 @@ impl GraphQL {
         let negotiation = negotiate(
             &parts.headers,
             self.page_candidate(method, parts.uri.query()),
+            self.event_streams(),
         );
         let stage = Stage::Received(method).on(Event::Negotiated(negotiation));
         let (stage, decoded) = match stage {
@@ -280,11 +383,11 @@ impl GraphQL {
             Stage::Done(reply) => return early_rejection(reply, &parts.method).into_response(),
             stage => unreachable!("after negotiation: {stage:?}"),
         };
-        let (format, params) = match finish_decoding(stage, decoded) {
+        let (delivery, params) = match finish_decoding(stage, decoded) {
             Ok(decoded) => decoded,
             Err(rejection) => return rejection.into_response(),
         };
-        let stage = Stage::Decoded(format);
+        let stage = Stage::Decoded(delivery);
         let mut request = params.into_request();
         let hooked = match &self.context {
             None => Ok(request),
@@ -296,13 +399,33 @@ impl GraphQL {
             Ok(r) => request = r,
             Err(response) => return response,
         }
-        let response = self.server.execute(request).await;
-        let has_data = response.data.is_some();
-        match stage.on(Event::Executed { has_data }) {
-            Stage::Done(Reply::Executed { format, .. }) => {
-                GraphQLResponse::new(response, format).into_response()
+        match stage {
+            Stage::Executing(Delivery::Single(_)) => {
+                let response = self.server.execute(request).await;
+                let has_data = response.data.is_some();
+                match stage.on(Event::Executed { has_data }) {
+                    Stage::Done(Reply::Executed { format, .. }) => {
+                        GraphQLResponse::new(response, format).into_response()
+                    }
+                    stage => unreachable!("after execution: {stage:?}"),
+                }
             }
-            stage => unreachable!("after execution: {stage:?}"),
+            #[cfg(feature = "sse")]
+            Stage::Executing(Delivery::EventStream) => {
+                // Any operation streams; a request error is the stream's
+                // only response (GraphQL over SSE, distinct connections).
+                let stream = match self.server.subscribe(request).await {
+                    Ok(stream) => stream,
+                    Err(response) => artemis_server::ResponseStream::once(response),
+                };
+                match stage.on(Event::Streamed) {
+                    Stage::Done(Reply::EventStream) => {
+                        crate::sse::response(stream, self.sse_keep_alive)
+                    }
+                    stage => unreachable!("after subscribing: {stage:?}"),
+                }
+            }
+            stage => unreachable!("after the context hook: {stage:?}"),
         }
     }
 

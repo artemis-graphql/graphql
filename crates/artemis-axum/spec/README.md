@@ -1,6 +1,7 @@
 # Model-checked state machines
 
-TLA+ specifications for the request lifecycle of `artemis-axum`. "§" is the
+TLA+ specifications for the request lifecycle of `artemis-axum` and its
+streaming transports. "§" is the
 [GraphQL-over-HTTP draft](https://graphql.github.io/graphql-over-http/draft/)
 (the working draft as fetched on 2026-12-05; quotes are from that text).
 
@@ -47,26 +48,42 @@ TLA+ specifications for the request lifecycle of `artemis-axum`. "§" is the
     with the server's request error: `400`,
     `application/graphql-response+json`, no `Allow`; never a `2xx` or a
     `405` (probes `ProbeSubscriptionOverGet`, `ProbeSubscriptionOverPost`).
+    This now holds for requests that did not negotiate an event stream.
+  - `StreamIs200`, `StreamRespectsAccept`, `MalformedIsNotStreamed` (feature
+    `sse`, modelled by `sseOn`): a request whose `Accept` lists
+    `text/event-stream` exactly, ranked at least as high as the GraphQL
+    types, is answered `200 text/event-stream` (`Reply::EventStream`) once
+    it decoded and passed the hook, whatever operation it carries;
+    graphql-sse PROTOCOL.md "Validation" requires request (GraphQL) errors
+    to be reported "through an accepted SSE connection" as a `next` event,
+    so a request error is streamed too, while a malformed request (bad
+    method, `Content-Type`, size, JSON, parameters) keeps its `4xx`. Probes
+    `ProbeSubscriptionStreams`, `ProbeStreamedRequestError`,
+    `ProbeStreamRejected`.
 
   Pinned by `lifecycle::tests::transition_agrees_with_the_model_on_every_pair`
-  (all 25 × 25 `(Stage, Event)` pairs, 52 defined) and
+  (all 31 × 27 `(Stage, Event)` pairs, 75 defined) and
   `lifecycle::tests::reply_table_agrees_with_the_model` (every `Reply`).
 - [`Negotiation.tla`](Negotiation.tla) is the decision table for the
   response media type (`lifecycle::negotiate`, also behind
   `ResponseFormat::negotiate`): one scan of every `Accept` header gives each
   type the quality of its most specific matching range (RFC 9110 §12.5.1),
   then `decide` picks the page, `application/graphql-response+json`,
-  `application/json` or `406`. Rows: each of `application/graphql-response+json`,
+  `application/json`, an event stream (feature `sse`) or `406`. Rows: each of `application/graphql-response+json`,
   `application/json`, `application/*`, `*/*` and `text/html` unlisted or
-  listed with one of three qualities, an unrelated range or not, and whether
-  the page may be served. It checks that the choice is acceptable and the
+  listed with one of three qualities, `text/event-stream` likewise, an
+  unrelated range or not, whether the page may be served and whether event
+  streams are on. It checks that the choice is acceptable and the
   highest priority, that the page is only served when `text/html` ranks at
   least as high as both GraphQL types, that `406` is sent exactly when
   nothing supported is acceptable, that no `Accept` means `application/json`,
   and that an exact range overrides a wildcard (`*/*, application/json;q=0`
-  does not accept JSON). Pinned by
+  does not accept JSON). An event stream is only chosen from an exact
+  `text/event-stream` range (`StreamOnlyWhenListed`: `*/*` never opens a
+  stream, so clients that do not ask for one are unaffected), and wins a
+  tie with the GraphQL types. Pinned by
   `lifecycle::tests::negotiation_agrees_with_the_model`, which builds a real
-  header for each of the 4,096 rows (in two orders) and runs it through
+  header for each of the 32,768 rows (in two orders) and runs it through
   `negotiate`; header syntax the model abstracts (several headers, case,
   parameters, charsets, malformed ranges and q-values) is
   `lifecycle::tests::negotiation_parses_headers`.
@@ -96,6 +113,36 @@ TLA+ specifications for the request lifecycle of `artemis-axum`. "§" is the
   the `graphiql` feature). `asis/NegotiationAsIs.tla` also reports
   `ProbeHtmlLoses` unreachable: before the fix the page never lost to a
   preferred GraphQL type.
+- [`SseResponse.tla`](SseResponse.tla) models one event stream body
+  (`src/sse.rs`) after `Reply::EventStream`: `SseStage` `Opening` →
+  `Streaming` → `Done`, or `Aborted` when the client disconnects and the
+  body is dropped, moved only by `sse_transition`. Each poll writes one of
+  the opening comment, a `next`, a keep-alive comment or `complete`. It
+  checks `CompleteIsLast` (at most one `complete`, nothing after it),
+  `NextNeedsOpen`, `DoneIsComplete`, `AbortDropsSource` (the response
+  stream, and the source, are gone once aborted), `PullsBounded` (the
+  source is pulled only as the body is polled: no buffering) and
+  `NeverBoth`. Pinned by `sse::tests::transition_agrees_with_the_model_on_every_pair`
+  (4 × 5 pairs, 7 defined); `tests/sse.rs` checks the bytes.
+- [`WsConnection.tla`](WsConnection.tla) models one `graphql-transport-ws`
+  connection (`src/ws/connection.rs`) and its operations, driven by
+  `ws::lifecycle::transition` (`Phase` × `Event`) and `op_transition`
+  (`OpStage` × `OpEvent`). The connection is one task; each operation is a
+  task that queues one frame at a time and waits until the connection
+  accepted it. The client may send anything at any time, tasks interleave
+  freely, timers fire and the peer may vanish. It checks
+  `NoFrameAfterCancel` (graphql-ws PROTOCOL.md "Complete": no frame of an
+  operation the client completed is written, even one already queued),
+  `NoFrameAfterLast`, `OneFrameQueuedPerOp` (the backpressure policy),
+  `OpsOnlyWhenReady` (4401), `ClosingReleasesAll`, `NextOnlyAfterAck`,
+  `CancelledStaysDead` and `CloseCodeMatches`; 12 probes reach every close
+  code, a dropped queued frame and an id reused after complete. Replacing
+  the write-time liveness check (same id, same serial, stage may send)
+  with `TRUE` makes `NoFrameAfterCancel` fail on a 7-state trace (subscribe,
+  next queued, client complete, write). Pinned by
+  `ws::lifecycle::tests` (14 × 18 connection pairs, 171 defined; 4 × 5
+  operation pairs, 10 defined); `tests/ws.rs` and `tests/ws_loopback.rs`
+  run the protocol.
 
 ## Run them
 
@@ -106,20 +153,25 @@ Needs Node only; the checker (`tla`, a TLC reimplementation) is fetched by
 cd crates/artemis-axum/spec
 npx --yes tla@0.0.11 -continue HttpRequest.tla | grep "is violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue Negotiation.tla | grep "is violated" | sort | uniq -c
+npx --yes tla@0.0.11 -continue SseResponse.tla | grep "is violated" | sort | uniq -c
+npx --yes tla@0.0.11 -continue WsConnection.tla | grep "is violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue asis/HttpRequestAsIs.tla | grep "is violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue asis/NegotiationAsIs.tla | grep "is violated" | sort | uniq -c
 ```
 
 Invariants named `Probe*` are reachability probes and are *supposed* to be
-listed: each proves the model reaches that outcome (all 13 in
-`HttpRequest.cfg`, all 6 in `Negotiation.cfg`). Any other name is a bug in
+listed: each proves the model reaches that outcome (all 16 in
+`HttpRequest.cfg`, all 8 in `Negotiation.cfg`, all 3 in `SseResponse.cfg`,
+all 12 in `WsConnection.cfg`). Any other name is a bug in
 the code or in the model; drop the `grep` to see its shortest
 counterexample. A temporal violation prints `Temporal property ... was
 violated`. The as-is models are expected to list `RequestErrorIsNot2xx`,
 `Non2xxIsGraphQLResponseJson`, `PageRespectsAccept`,
 `PageOnlyWithoutQuery`, `HeadIsServed` (`HttpRequestAsIs`) and
-`ChoiceIsHighest`, `PageRespectsAccept` (`NegotiationAsIs`). Each takes a few
-seconds (`HttpRequest.tla`: 6,964 distinct states, `Negotiation.tla`: 4,096).
+`ChoiceIsHighest`, `PageRespectsAccept` (`NegotiationAsIs`). Distinct
+states: `HttpRequest.tla` 43,088, `Negotiation.tla` 32,768,
+`SseResponse.tla` 254, `WsConnection.tla` 110,309 (about a minute; the
+others take seconds).
 
 ## Rerun when
 
@@ -132,6 +184,11 @@ seconds (`HttpRequest.tla`: 6,964 distinct states, `Negotiation.tla`: 4,096).
   `decode_get`, `check_content_type`, `read_body` change what they accept.
 - `Negotiation.tla`: `scan_accept`, `decide_format`, `decide`, `MediaRange`
   or `parse_q` change, or a media type is added.
+- `SseResponse.tla`: `sse_transition` or `EventStreamBody::poll_frame`
+  change.
+- `WsConnection.tla`: `ws::lifecycle` tables, the order of work in
+  `connection.rs`'s poll loop, how frames are accepted (`accept_frame`) or
+  how operation tasks wait for acceptance change.
 
 ## Decisions recorded here
 
@@ -163,14 +220,42 @@ seconds (`HttpRequest.tla`: 6,964 distinct states, `Negotiation.tla`: 4,096).
   (`400`, `application/graphql-response+json`) like any other request
   error. It is not refused as a mutation over GET would be (`405`): POST
   does not carry it either, and a stream transport (WebSocket, SSE) will be
-  a separate service with its own machine. Pinned by
+  a separate service with its own machine. (Event streams came later as
+  an opt-in reply on the same service: see below.) Pinned by
   `tests/spec.rs` (`subscription_over_post_is_a_request_error`,
   `subscription_over_get_is_a_request_error`).
 - **The context hook's own response** is sent as is (status and media type
   are the application's).
+- **SSE on by default.** It only changes what a request whose `Accept`
+  lists `text/event-stream` exactly gets; before, such a request was `406`
+  unless it also accepted JSON. `GraphQL::sse(false)` restores that.
+- **Only distinct connections mode** of graphql-sse; single connection
+  mode (reservations, `PUT`, `X-GraphQL-Event-Stream-Token`) is not
+  implemented.
+- **WebSocket subprotocol.** Only `graphql-transport-ws` is spoken. An
+  upgrade that does not offer it is accepted without a subprotocol and
+  closed with `4406` (graphql-ws's `CloseCode.SubprotocolNotAcceptable`,
+  defined in its `common.ts`, not in PROTOCOL.md); a client offering only
+  the legacy `graphql-ws` (subscriptions-transport-ws) gets the same, and
+  most clients fail such a handshake themselves.
+- **Binary frames** are read as UTF-8 text messages; invalid UTF-8 is
+  `4400`.
+- **Operation limit.** A subscribe over `max_operations` gets an `error`
+  for that id; the connection stays open (the protocol has no close code
+  for it).
+- **Panics.** A panic in an operation's source becomes an `error`
+  ("Internal server error") for that operation, a panic in the init hook
+  closes with `4500`, a panic in an SSE stream ends it with a `next`
+  carrying the error, then `complete`.
 
 ## What they do not cover
 
+- The SSE request side is `HttpRequest.tla`'s; the body's write order
+  within one poll and hyper's framing are not modelled (the bytes are
+  tested).
+- `WsConnection.tla` abstracts message contents (parsing is unit-tested),
+  timers to "may fire", and the socket to "takes a frame or not"; the
+  slow-consumer and size limits are tested in `tests/ws.rs`.
 - One request at a time: the service holds no mutable state shared between
   requests (`poll_ready` is always ready; `call` clones an `Arc`'d
   configuration), so there is no cross-request machine to model.

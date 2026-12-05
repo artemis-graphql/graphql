@@ -6,7 +6,7 @@ use bytes::Bytes;
 use http::{Method, StatusCode};
 
 use crate::format::ResponseFormat;
-use crate::lifecycle::{Event, Failure, MethodKind, Reply, Selection, Stage, negotiate};
+use crate::lifecycle::{Delivery, Event, Failure, MethodKind, Reply, Selection, Stage, negotiate};
 use crate::params::{self, Params};
 use crate::rejection::GraphQLRejection;
 use crate::response::GraphQLResponse;
@@ -59,9 +59,9 @@ pub(crate) fn early_rejection(reply: Reply, method: &Method) -> GraphQLRejection
 pub(crate) fn finish_decoding(
     stage: Stage,
     decoded: Result<Params, GraphQLRejection>,
-) -> Result<(ResponseFormat, Params), GraphQLRejection> {
+) -> Result<(Delivery, Params), GraphQLRejection> {
     match (stage, decoded) {
-        (Stage::Decoded(format), Ok(params)) => Ok((format, params)),
+        (Stage::Decoded(delivery), Ok(params)) => Ok((delivery, params)),
         (Stage::Done(Reply::Rejected(failure)), Err(rejection)) => {
             debug_assert_eq!(failure, rejection.failure());
             Err(rejection)
@@ -151,13 +151,15 @@ impl<S: Send + Sync> FromRequest<S> for GraphQLRequest {
     type Rejection = GraphQLRejection;
 
     /// Drives the same request lifecycle as [`crate::GraphQL`]
-    /// (`src/lifecycle.rs`), without the page and the context hook.
+    /// (`src/lifecycle.rs`), without the page, event streams and the
+    /// context hook: it yields one response.
     async fn from_request(
         req: axum::extract::Request,
         app_state: &S,
     ) -> Result<Self, Self::Rejection> {
         let method = MethodKind::of(req.method());
-        let stage = Stage::Received(method).on(Event::Negotiated(negotiate(req.headers(), false)));
+        let stage =
+            Stage::Received(method).on(Event::Negotiated(negotiate(req.headers(), false, false)));
         let (stage, decoded) = match stage {
             Stage::DecodingQuery(_) => {
                 let decoded = decode_get(req.uri().query());
@@ -185,7 +187,10 @@ impl<S: Send + Sync> FromRequest<S> for GraphQLRequest {
             Stage::Done(reply) => return Err(early_rejection(reply, req.method())),
             stage => unreachable!("after negotiation: {stage:?}"),
         };
-        let (format, params) = finish_decoding(stage, decoded)?;
+        let (delivery, params) = finish_decoding(stage, decoded)?;
+        let Delivery::Single(format) = delivery else {
+            unreachable!("event streams are not negotiated here")
+        };
         Ok(Self {
             request: params.into_request(),
             format,
