@@ -1,0 +1,81 @@
+//! The expansion logic of [`artemis-macros`], over `proc_macro2` token
+//! streams.
+//!
+//! A proc-macro crate can only export macros, so the code lives here,
+//! where unit tests and the expansion benchmarks
+//! (`crates/artemis-macros/benches/expand.rs`) can call it directly. This
+//! crate is an implementation detail: use the macros through
+//! `artemis-macros` (or `artemis-server` with its `macros` feature).
+//!
+//! Every entry point takes the attribute arguments and/or the annotated
+//! item and returns the expanded tokens; problems are reported as
+//! `compile_error!` invocations spanned on the offending tokens, next to
+//! the item itself so that the user sees only the macro's diagnostics.
+//!
+//! ```
+//! use quote::quote;
+//!
+//! let expanded = artemis_macros_impl::query(
+//!     quote!(),
+//!     quote! { fn hello(name: String) -> String { format!("Hello, {name}!") } },
+//! );
+//! let code = expanded.to_string();
+//! assert!(code.contains("fn register_hello"));
+//! assert!(code.contains(". query (\"hello\""));
+//! ```
+//!
+//! [`artemis-macros`]: https://docs.rs/artemis-macros
+
+mod args;
+mod check;
+mod derive;
+mod diag;
+mod func;
+mod item;
+pub mod names;
+pub mod sdl;
+mod types;
+
+use proc_macro2::TokenStream;
+
+pub use item::Marker;
+
+/// `#[resolvers]` on an inherent `impl` block.
+pub fn resolvers(attr: TokenStream, item: TokenStream) -> TokenStream {
+    item::resolvers(attr, item)
+}
+
+/// `#[query]` on a function.
+pub fn query(attr: TokenStream, item: TokenStream) -> TokenStream {
+    item::function(Marker::Query, attr, item)
+}
+
+/// `#[mutation]` on a function.
+pub fn mutation(attr: TokenStream, item: TokenStream) -> TokenStream {
+    item::function(Marker::Mutation, attr, item)
+}
+
+/// `#[resolver]` on a function.
+pub fn resolver(attr: TokenStream, item: TokenStream) -> TokenStream {
+    item::function(Marker::Resolver, attr, item)
+}
+
+/// `#[entity]` on a function.
+pub fn entity(attr: TokenStream, item: TokenStream) -> TokenStream {
+    item::function(Marker::Entity, attr, item)
+}
+
+/// `#[derive(InputObject)]`.
+pub fn derive_input_object(item: TokenStream) -> TokenStream {
+    derive::input_object(item)
+}
+
+/// `#[derive(Enum)]`.
+pub fn derive_enum(item: TokenStream) -> TokenStream {
+    derive::enumeration(item)
+}
+
+/// `#[derive(Scalar)]`.
+pub fn derive_scalar(item: TokenStream) -> TokenStream {
+    derive::scalar(item)
+}

@@ -9,12 +9,20 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+# Re-export the `artemis-macros` proc macros (`#[resolvers]`, `#[query]`,
+# `#[mutation]`, `#[resolver]`, `#[entity]` and the `InputObject`, `Enum`
+# and `Scalar` derives). Off by default: the runtime API needs no macros.
+macros = ["dep:artemis-macros"]
+
 [dependencies]
 # Runtime-agnostic: no async runtime and no HTTP types. The transport crate
 # (`artemis-axum`) brings tokio.
 artemis-core = { workspace = true }
 artemis-dataloader = { workspace = true }
 artemis-federation = { workspace = true }
+artemis-macros = { workspace = true, optional = true }
 artemis-parser = { workspace = true }
 
 [dev-dependencies]

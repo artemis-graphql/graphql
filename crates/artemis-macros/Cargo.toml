@@ -1,0 +1,27 @@
+[package]
+name = "artemis-macros"
+description = "Proc macros for artemis-server: #[resolvers] / #[resolver] / #[query] / #[mutation] / #[entity] registration with typed argument and context extraction, derives for input objects, enums and scalars, and compile-time checks against the SDL"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+proc-macro = true
+
+[lints]
+workspace = true
+
+[dependencies]
+artemis-macros-impl = { workspace = true }
+
+[dev-dependencies]
+artemis-bench = { workspace = true }
+artemis-core = { workspace = true }
+artemis-dataloader = { workspace = true }
+artemis-server = { workspace = true }
+criterion = { workspace = true }
+proc-macro2 = { workspace = true }
+tokio = { workspace = true }
+trybuild = { workspace = true }
+
