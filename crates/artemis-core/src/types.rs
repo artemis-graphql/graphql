@@ -1,6 +1,5 @@
 //! GraphQL type system definitions, schema representation, and scalar coercion hooks.
 
-use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -453,11 +452,11 @@ pub struct Schema {
     /// Directives applied directly to the `schema` definition.
     pub(crate) applied_directives: Vec<AppliedDirective>,
     /// Precomputed map from abstract type (Interface or Union) -> concrete Object type names.
-    pub(crate) implementations_objects: HashMap<String, Vec<String>>,
+    pub(crate) implementations_objects: OrderedMap<String, Vec<String>>,
     /// Precomputed map from interface -> implementing interface names.
-    pub(crate) implementations_interfaces: HashMap<String, Vec<String>>,
-    /// Precomputed fast membership set for `(abstract_type, concrete_object_type)`.
-    pub(crate) possible_type_sets: HashMap<String, HashSet<String>>,
+    pub(crate) implementations_interfaces: OrderedMap<String, Vec<String>>,
+    /// Precomputed fast membership set for abstract types with > 12 possible types.
+    pub(crate) possible_type_sets: OrderedMap<String, OrderedMap<String, ()>>,
     /// Attached field & type resolvers.
     pub(crate) resolvers: ResolverRegistry,
 }
@@ -603,9 +602,12 @@ impl Schema {
 
     /// Return `true` if `concrete_type` is a possible concrete object type of `abstract_type`.
     pub fn is_possible_type(&self, abstract_type: &str, concrete_type: &str) -> bool {
-        self.possible_type_sets
-            .get(abstract_type)
-            .is_some_and(|set| set.contains(concrete_type))
+        if let Some(set) = self.possible_type_sets.get(abstract_type) {
+            return set.contains_key(concrete_type);
+        }
+        self.possible_types(abstract_type)
+            .iter()
+            .any(|t| t == concrete_type)
     }
 
     /// Return `true` if `maybe_subtype` is equal to or a GraphQL subtype of `super_type`
@@ -884,8 +886,8 @@ pub(crate) fn builtin_scalar_defs() -> Vec<ScalarType> {
 pub(crate) fn builtin_directive_defs() -> Vec<DirectiveDef> {
     use ast::DirectiveLocationKind as Loc;
 
-    let mut include_args = OrderedMap::new();
-    include_args.insert(
+    let mut include_args = OrderedMap::with_capacity(1);
+    include_args.push_unique(
         "if".to_owned(),
         InputValueDef {
             name: "if".to_owned(),
@@ -898,8 +900,8 @@ pub(crate) fn builtin_directive_defs() -> Vec<DirectiveDef> {
         },
     );
 
-    let mut skip_args = OrderedMap::new();
-    skip_args.insert(
+    let mut skip_args = OrderedMap::with_capacity(1);
+    skip_args.push_unique(
         "if".to_owned(),
         InputValueDef {
             name: "if".to_owned(),
@@ -912,8 +914,8 @@ pub(crate) fn builtin_directive_defs() -> Vec<DirectiveDef> {
         },
     );
 
-    let mut deprecated_args = OrderedMap::new();
-    deprecated_args.insert(
+    let mut deprecated_args = OrderedMap::with_capacity(1);
+    deprecated_args.push_unique(
         "reason".to_owned(),
         InputValueDef {
             name: "reason".to_owned(),
@@ -935,8 +937,8 @@ pub(crate) fn builtin_directive_defs() -> Vec<DirectiveDef> {
         },
     );
 
-    let mut specified_by_args = OrderedMap::new();
-    specified_by_args.insert(
+    let mut specified_by_args = OrderedMap::with_capacity(1);
+    specified_by_args.push_unique(
         "url".to_owned(),
         InputValueDef {
             name: "url".to_owned(),

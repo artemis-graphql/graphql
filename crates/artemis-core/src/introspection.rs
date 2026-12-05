@@ -81,8 +81,8 @@ fn simple_field(name: &str, ty: TypeRef) -> (String, FieldDef) {
 }
 
 fn include_deprecated_arg() -> OrderedMap<String, InputValueDef> {
-    let mut args = OrderedMap::new();
-    args.insert(
+    let mut args = OrderedMap::with_capacity(1);
+    args.push_unique(
         "includeDeprecated".to_owned(),
         InputValueDef {
             name: "includeDeprecated".to_owned(),
@@ -121,7 +121,7 @@ pub(crate) fn introspection_types() -> Vec<TypeDef> {
             "A GraphQL Schema defines the capabilities of a GraphQL server. It exposes all available types and directives on the server, as well as the entry points for query, mutation, and subscription operations.".to_owned(),
         ),
         interfaces: Vec::new(),
-        fields: [
+        fields: OrderedMap::from_unique_entries(vec![
             simple_field("description", TypeRef::named("String")),
             simple_field(
                 "types",
@@ -136,75 +136,59 @@ pub(crate) fn introspection_types() -> Vec<TypeDef> {
                     "__Directive",
                 )))),
             ),
-        ]
-        .into_iter()
-        .collect(),
+        ]),
         directives: Vec::new(),
     };
 
-    let mut type_fields: OrderedMap<String, FieldDef> = [
+    let type_fields = OrderedMap::from_unique_entries(vec![
         simple_field("kind", TypeRef::non_null(TypeRef::named("__TypeKind"))),
         simple_field("name", TypeRef::named("String")),
         simple_field("description", TypeRef::named("String")),
         simple_field("specifiedByURL", TypeRef::named("String")),
         simple_field("isOneOf", TypeRef::named("Boolean")),
-    ]
-    .into_iter()
-    .collect();
-
-    type_fields.insert(
-        "fields".to_owned(),
-        FieldDef {
-            name: "fields".to_owned(),
-            description: None,
-            arguments: include_deprecated_arg(),
-            ty: TypeRef::list(TypeRef::non_null(TypeRef::named("__Field"))),
-            deprecation: None,
-            directives: Vec::new(),
-        },
-    );
-    type_fields.insert(
-        "interfaces".to_owned(),
+        (
+            "fields".to_owned(),
+            FieldDef {
+                name: "fields".to_owned(),
+                description: None,
+                arguments: include_deprecated_arg(),
+                ty: TypeRef::list(TypeRef::non_null(TypeRef::named("__Field"))),
+                deprecation: None,
+                directives: Vec::new(),
+            },
+        ),
         simple_field(
             "interfaces",
             TypeRef::list(TypeRef::non_null(TypeRef::named("__Type"))),
-        )
-        .1,
-    );
-    type_fields.insert(
-        "possibleTypes".to_owned(),
+        ),
         simple_field(
             "possibleTypes",
             TypeRef::list(TypeRef::non_null(TypeRef::named("__Type"))),
-        )
-        .1,
-    );
-    type_fields.insert(
-        "enumValues".to_owned(),
-        FieldDef {
-            name: "enumValues".to_owned(),
-            description: None,
-            arguments: include_deprecated_arg(),
-            ty: TypeRef::list(TypeRef::non_null(TypeRef::named("__EnumValue"))),
-            deprecation: None,
-            directives: Vec::new(),
-        },
-    );
-    type_fields.insert(
-        "inputFields".to_owned(),
-        FieldDef {
-            name: "inputFields".to_owned(),
-            description: None,
-            arguments: include_deprecated_arg(),
-            ty: TypeRef::list(TypeRef::non_null(TypeRef::named("__InputValue"))),
-            deprecation: None,
-            directives: Vec::new(),
-        },
-    );
-    type_fields.insert(
-        "ofType".to_owned(),
-        simple_field("ofType", TypeRef::named("__Type")).1,
-    );
+        ),
+        (
+            "enumValues".to_owned(),
+            FieldDef {
+                name: "enumValues".to_owned(),
+                description: None,
+                arguments: include_deprecated_arg(),
+                ty: TypeRef::list(TypeRef::non_null(TypeRef::named("__EnumValue"))),
+                deprecation: None,
+                directives: Vec::new(),
+            },
+        ),
+        (
+            "inputFields".to_owned(),
+            FieldDef {
+                name: "inputFields".to_owned(),
+                description: None,
+                arguments: include_deprecated_arg(),
+                ty: TypeRef::list(TypeRef::non_null(TypeRef::named("__InputValue"))),
+                deprecation: None,
+                directives: Vec::new(),
+            },
+        ),
+        simple_field("ofType", TypeRef::named("__Type")),
+    ]);
 
     let type_obj = ObjectType {
         name: "__Type".to_owned(),
@@ -216,37 +200,26 @@ pub(crate) fn introspection_types() -> Vec<TypeDef> {
         directives: Vec::new(),
     };
 
-    let mut field_fields: OrderedMap<String, FieldDef> = [
+    let field_fields = OrderedMap::from_unique_entries(vec![
         simple_field("name", TypeRef::non_null(TypeRef::named("String"))),
         simple_field("description", TypeRef::named("String")),
-    ]
-    .into_iter()
-    .collect();
-    field_fields.insert(
-        "args".to_owned(),
-        FieldDef {
-            name: "args".to_owned(),
-            description: None,
-            arguments: include_deprecated_arg(),
-            ty: TypeRef::non_null(TypeRef::list(TypeRef::non_null(TypeRef::named(
-                "__InputValue",
-            )))),
-            deprecation: None,
-            directives: Vec::new(),
-        },
-    );
-    field_fields.insert(
-        "type".to_owned(),
-        simple_field("type", TypeRef::non_null(TypeRef::named("__Type"))).1,
-    );
-    field_fields.insert(
-        "isDeprecated".to_owned(),
-        simple_field("isDeprecated", TypeRef::non_null(TypeRef::named("Boolean"))).1,
-    );
-    field_fields.insert(
-        "deprecationReason".to_owned(),
-        simple_field("deprecationReason", TypeRef::named("String")).1,
-    );
+        (
+            "args".to_owned(),
+            FieldDef {
+                name: "args".to_owned(),
+                description: None,
+                arguments: include_deprecated_arg(),
+                ty: TypeRef::non_null(TypeRef::list(TypeRef::non_null(TypeRef::named(
+                    "__InputValue",
+                )))),
+                deprecation: None,
+                directives: Vec::new(),
+            },
+        ),
+        simple_field("type", TypeRef::non_null(TypeRef::named("__Type"))),
+        simple_field("isDeprecated", TypeRef::non_null(TypeRef::named("Boolean"))),
+        simple_field("deprecationReason", TypeRef::named("String")),
+    ]);
 
     let field_obj = ObjectType {
         name: "__Field".to_owned(),
@@ -264,16 +237,14 @@ pub(crate) fn introspection_types() -> Vec<TypeDef> {
             "Arguments provided to Fields or Directives and the input fields of an InputObject are represented as Input Values which describe their type and optionally a default value.".to_owned(),
         ),
         interfaces: Vec::new(),
-        fields: [
+        fields: OrderedMap::from_unique_entries(vec![
             simple_field("name", TypeRef::non_null(TypeRef::named("String"))),
             simple_field("description", TypeRef::named("String")),
             simple_field("type", TypeRef::non_null(TypeRef::named("__Type"))),
             simple_field("defaultValue", TypeRef::named("String")),
             simple_field("isDeprecated", TypeRef::non_null(TypeRef::named("Boolean"))),
             simple_field("deprecationReason", TypeRef::named("String")),
-        ]
-        .into_iter()
-        .collect(),
+        ]),
         directives: Vec::new(),
     };
 
@@ -283,18 +254,16 @@ pub(crate) fn introspection_types() -> Vec<TypeDef> {
             "One possible value for a given Enum. Enum values are unique values, not a placeholder for a string or numeric value. However an Enum value is returned in a JSON response as a string.".to_owned(),
         ),
         interfaces: Vec::new(),
-        fields: [
+        fields: OrderedMap::from_unique_entries(vec![
             simple_field("name", TypeRef::non_null(TypeRef::named("String"))),
             simple_field("description", TypeRef::named("String")),
             simple_field("isDeprecated", TypeRef::non_null(TypeRef::named("Boolean"))),
             simple_field("deprecationReason", TypeRef::named("String")),
-        ]
-        .into_iter()
-        .collect(),
+        ]),
         directives: Vec::new(),
     };
 
-    let mut directive_fields: OrderedMap<String, FieldDef> = [
+    let directive_fields = OrderedMap::from_unique_entries(vec![
         simple_field("name", TypeRef::non_null(TypeRef::named("String"))),
         simple_field("description", TypeRef::named("String")),
         simple_field("isRepeatable", TypeRef::non_null(TypeRef::named("Boolean"))),
@@ -304,22 +273,20 @@ pub(crate) fn introspection_types() -> Vec<TypeDef> {
                 "__DirectiveLocation",
             )))),
         ),
-    ]
-    .into_iter()
-    .collect();
-    directive_fields.insert(
-        "args".to_owned(),
-        FieldDef {
-            name: "args".to_owned(),
-            description: None,
-            arguments: include_deprecated_arg(),
-            ty: TypeRef::non_null(TypeRef::list(TypeRef::non_null(TypeRef::named(
-                "__InputValue",
-            )))),
-            deprecation: None,
-            directives: Vec::new(),
-        },
-    );
+        (
+            "args".to_owned(),
+            FieldDef {
+                name: "args".to_owned(),
+                description: None,
+                arguments: include_deprecated_arg(),
+                ty: TypeRef::non_null(TypeRef::list(TypeRef::non_null(TypeRef::named(
+                    "__InputValue",
+                )))),
+                deprecation: None,
+                directives: Vec::new(),
+            },
+        ),
+    ]);
 
     let directive_obj = ObjectType {
         name: "__Directive".to_owned(),
@@ -334,7 +301,7 @@ pub(crate) fn introspection_types() -> Vec<TypeDef> {
     let type_kind_enum = EnumType {
         name: "__TypeKind".to_owned(),
         description: Some("An enum describing what kind of type a given `__Type` is.".to_owned()),
-        values: [
+        values: OrderedMap::from_unique_entries(vec![
             enum_val("SCALAR"),
             enum_val("OBJECT"),
             enum_val("INTERFACE"),
@@ -343,9 +310,7 @@ pub(crate) fn introspection_types() -> Vec<TypeDef> {
             enum_val("INPUT_OBJECT"),
             enum_val("LIST"),
             enum_val("NON_NULL"),
-        ]
-        .into_iter()
-        .collect(),
+        ]),
         directives: Vec::new(),
     };
 
@@ -354,7 +319,7 @@ pub(crate) fn introspection_types() -> Vec<TypeDef> {
         description: Some(
             "A Directive can be adjacent to many parts of the GraphQL language, a __DirectiveLocation describes one such possible adjacencies.".to_owned(),
         ),
-        values: [
+        values: OrderedMap::from_unique_entries(vec![
             enum_val("QUERY"),
             enum_val("MUTATION"),
             enum_val("SUBSCRIPTION"),
@@ -375,9 +340,7 @@ pub(crate) fn introspection_types() -> Vec<TypeDef> {
             enum_val("INPUT_OBJECT"),
             enum_val("INPUT_FIELD_DEFINITION"),
             enum_val("DIRECTIVE_DEFINITION"),
-        ]
-        .into_iter()
-        .collect(),
+        ]),
         directives: Vec::new(),
     };
 

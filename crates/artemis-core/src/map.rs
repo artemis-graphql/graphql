@@ -228,7 +228,7 @@ impl<K: Eq + Hash, V> OrderedMap<K, V> {
     }
 
     fn rebuild_index(&mut self) {
-        let mut table = HashIndex::with_capacity(self.entries.len());
+        let mut table = HashIndex::with_capacity(self.entries.capacity().max(self.entries.len()));
         for (i, (k, _)) in self.entries.iter().enumerate() {
             table.insert_slot(hash_key(k), i);
         }
