@@ -70,6 +70,12 @@ impl FieldSetUsage {
 impl FieldSet {
     /// Parse a field set (a selection set without the outer braces).
     pub fn parse(source: &str) -> Result<Self, String> {
+        if let Some(selections) = try_parse_flat_field_set(source) {
+            return Ok(Self {
+                source: source.to_owned(),
+                selections,
+            });
+        }
         let wrapped = format!("{{{source}}}");
         let doc = ast::parse_executable(&wrapped)
             .into_result()
@@ -126,12 +132,35 @@ impl FieldSet {
         context: &str,
     ) -> Vec<Diagnostic> {
         let mut out = Vec::new();
+        self.validate_into(
+            schema,
+            parent_type,
+            usage,
+            require_external,
+            is_external,
+            &context,
+            &mut out,
+        );
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn validate_into(
+        &self,
+        schema: &Schema,
+        parent_type: &str,
+        usage: FieldSetUsage,
+        require_external: bool,
+        is_external: &dyn Fn(&TypeDef, &FieldDef) -> bool,
+        context: &dyn fmt::Display,
+        out: &mut Vec<Diagnostic>,
+    ) {
         let Some(parent) = schema.get_type(parent_type) else {
             out.push(Diagnostic::new(
                 usage.invalid_code(),
                 format!("{context}: unknown type \"{parent_type}\""),
             ));
-            return out;
+            return;
         };
         let v = Validator {
             schema,
@@ -141,8 +170,7 @@ impl FieldSet {
             context,
             source: &self.source,
         };
-        v.selections(parent, &self.selections, 0, &mut out);
-        out
+        v.selections(parent, &self.selections, 0, out);
     }
 
     /// Project `value` (typically an entity representation) onto this field
@@ -166,6 +194,60 @@ impl fmt::Display for FieldSet {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.source)
     }
+}
+
+/// Fast path for flat whitespace-separated GraphQL field names (e.g. `"id"`,
+/// `"sku package"`), avoiding allocating a `{source}` wrapper string and
+/// invoking the full executable document parser. Any punctuation, comments,
+/// sub-selections, fragments, directives, or syntax errors return `None` to
+/// fall back to `ast::parse_executable`.
+fn try_parse_flat_field_set(source: &str) -> Option<Vec<FieldSetSelection>> {
+    let bytes = source.as_bytes();
+    let mut i = 0;
+    let mut count = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r') {
+            i += 1;
+        }
+        if i == bytes.len() {
+            break;
+        }
+        if !matches!(bytes[i], b'_' | b'a'..=b'z' | b'A'..=b'Z') {
+            return None;
+        }
+        i += 1;
+        while i < bytes.len() && (bytes[i] == b'_' || bytes[i].is_ascii_alphanumeric()) {
+            i += 1;
+        }
+        if i < bytes.len() && !matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r') {
+            return None;
+        }
+        count += 1;
+    }
+    if count == 0 {
+        return None;
+    }
+    let mut selections = Vec::with_capacity(count);
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r') {
+            i += 1;
+        }
+        if i == bytes.len() {
+            break;
+        }
+        let start = i;
+        i += 1;
+        while i < bytes.len() && (bytes[i] == b'_' || bytes[i].is_ascii_alphanumeric()) {
+            i += 1;
+        }
+        selections.push(FieldSetSelection::Field {
+            name: source[start..i].to_owned(),
+            has_arguments: false,
+            selections: Vec::new(),
+        });
+    }
+    Some(selections)
 }
 
 fn convert_selections(
@@ -273,7 +355,7 @@ struct Validator<'a> {
     usage: FieldSetUsage,
     require_external: bool,
     is_external: &'a dyn Fn(&TypeDef, &FieldDef) -> bool,
-    context: &'a str,
+    context: &'a dyn fmt::Display,
     source: &'a str,
 }
 

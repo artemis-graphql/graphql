@@ -187,6 +187,23 @@ pub trait FieldResolver: Send + Sync {
     fn resolve_detached(&self, _ctx: ResolveContext<'_>) -> Option<ResolveFuture<'static>> {
         None
     }
+
+    /// Optional fast-path hook for resolvers that consume coerced field
+    /// `arguments` by value (avoiding deep clones of large input lists/objects
+    /// such as federation `_entities(representations:)`).
+    ///
+    /// When invoked, `ctx.arguments` is empty and the coerced arguments are
+    /// passed owned in `arguments`. Returning `Ok(fut)` consumes them;
+    /// returning `Err(arguments)` hands them back to fall through to
+    /// [`FieldResolver::resolve`].
+    #[inline]
+    fn resolve_taking_args<'a>(
+        &'a self,
+        _ctx: ResolveContext<'a>,
+        arguments: OrderedMap<String, Value>,
+    ) -> Result<ResolveFuture<'a>, OrderedMap<String, Value>> {
+        Err(arguments)
+    }
 }
 
 /// Adapter wrapping a synchronous closure as a [`FieldResolver`] with zero
