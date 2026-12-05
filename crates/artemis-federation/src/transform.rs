@@ -185,7 +185,7 @@ pub fn transform(docs: Vec<ast::Document>) -> Result<TransformedSubgraph, Federa
         defs
     };
 
-    let (metadata, extra, promote_indices) = {
+    let (metadata, extra_defs, promote_indices) = {
         let mut query_type: Option<&str> = None;
         let mut defined_types: HashSet<&str> = HashSet::with_capacity(definitions.len() + 16);
         let mut defined_directives: HashSet<&str> = HashSet::new();
@@ -311,36 +311,15 @@ pub fn transform(docs: Vec<ast::Document>) -> Result<TransformedSubgraph, Federa
             query_type,
         };
 
-        let mut extra = String::with_capacity(2048);
-        metadata.spec.write_definitions_sdl(
-            &mut extra,
+        let mut extra_defs: Vec<ast::Definition> = Vec::with_capacity(24);
+        metadata.spec.push_definitions_ast(
+            &mut extra_defs,
             |t| defined_types.contains(t),
             |d| defined_directives.contains(d),
         );
-        extra.push_str(
-            "\"\"\"Any entity representation: an object with a `__typename` and the fields of one of its keys.\"\"\"\nscalar _Any\n",
-        );
-        extra.push_str("type _Service {\n  sdl: String\n}\n");
-        let has_entities = metadata.has_entities();
-        extra.push_str(if has_query { "extend type " } else { "type " });
-        extra.push_str(&metadata.query_type);
-        extra.push_str(" {\n");
-        if has_entities {
-            extra.push_str("  _entities(representations: [_Any!]!): [_Entity]!\n");
-        }
-        extra.push_str("  _service: _Service!\n}\n");
-        if has_entities {
-            extra.push_str("union _Entity = ");
-            for (i, member) in metadata.entity_union_members().enumerate() {
-                if i > 0 {
-                    extra.push_str(" | ");
-                }
-                extra.push_str(&member.name);
-            }
-            extra.push('\n');
-        }
+        push_subgraph_definitions_ast(&mut extra_defs, &metadata, has_query);
 
-        (metadata, extra, promote_indices)
+        (metadata, extra_defs, promote_indices)
     };
 
     // Promote orphan extensions in place without reallocating `definitions`.
@@ -357,24 +336,7 @@ pub fn transform(docs: Vec<ast::Document>) -> Result<TransformedSubgraph, Federa
         definitions[idx] = ast::Definition::Type(promote_extension(ext));
     }
 
-    let extra_doc = ast::parse_type_system(&extra)
-        .into_result()
-        .map_err(|errs| {
-            FederationError::new(
-                errs.into_iter()
-                    .map(|e| {
-                        Diagnostic::new(
-                            ErrorCode::InvalidGraphQL,
-                            format!(
-                                "internal error: generated federation SDL is invalid: {}",
-                                e.message
-                            ),
-                        )
-                    })
-                    .collect(),
-            )
-        })?;
-    definitions.extend(extra_doc.definitions);
+    definitions.extend(extra_defs);
 
     Ok(TransformedSubgraph {
         document: ast::Document {
@@ -384,6 +346,125 @@ pub fn transform(docs: Vec<ast::Document>) -> Result<TransformedSubgraph, Federa
         sdl,
         metadata,
     })
+}
+
+#[allow(clippy::too_many_lines)]
+fn push_subgraph_definitions_ast(
+    out: &mut Vec<ast::Definition>,
+    metadata: &SubgraphMetadata,
+    has_query: bool,
+) {
+    const SPAN: ast::Span = ast::Span::new(0, 0);
+    let name = |s: &str| ast::Name::new(s, SPAN);
+    let named = |s: &str| ast::Type::Named(ast::Name::new(s, SPAN));
+    let non_null = |inner: ast::Type| ast::Type::NonNull {
+        inner: Box::new(inner),
+        span: SPAN,
+    };
+    let list = |inner: ast::Type| ast::Type::List {
+        inner: Box::new(inner),
+        span: SPAN,
+    };
+
+    // scalar _Any
+    out.push(ast::Definition::Type(ast::TypeDefinition::Scalar(
+        ast::ScalarTypeDefinition {
+            description: Some(ast::StringValue::new(
+                "Any entity representation: an object with a `__typename` and the fields of one of its keys.",
+                true,
+                SPAN,
+            )),
+            name: name("_Any"),
+            directives: Vec::new(),
+            span: SPAN,
+        },
+    )));
+
+    // type _Service { sdl: String }
+    out.push(ast::Definition::Type(ast::TypeDefinition::Object(
+        ast::ObjectTypeDefinition {
+            description: None,
+            name: name("_Service"),
+            implements: Vec::new(),
+            directives: Vec::new(),
+            fields: vec![ast::FieldDefinition {
+                description: None,
+                name: name("sdl"),
+                arguments: Vec::new(),
+                ty: named("String"),
+                directives: Vec::new(),
+                span: SPAN,
+            }],
+            span: SPAN,
+        },
+    )));
+
+    let has_entities = metadata.has_entities();
+    let mut query_fields = Vec::with_capacity(if has_entities { 2 } else { 1 });
+    if has_entities {
+        query_fields.push(ast::FieldDefinition {
+            description: None,
+            name: name("_entities"),
+            arguments: vec![ast::InputValueDefinition {
+                description: None,
+                name: name("representations"),
+                ty: non_null(list(non_null(named("_Any")))),
+                default_value: None,
+                directives: Vec::new(),
+                span: SPAN,
+            }],
+            ty: non_null(list(named("_Entity"))),
+            directives: Vec::new(),
+            span: SPAN,
+        });
+    }
+    query_fields.push(ast::FieldDefinition {
+        description: None,
+        name: name("_service"),
+        arguments: Vec::new(),
+        ty: non_null(named("_Service")),
+        directives: Vec::new(),
+        span: SPAN,
+    });
+
+    if has_query {
+        out.push(ast::Definition::TypeExtension(ast::TypeExtension::Object(
+            ast::ObjectTypeExtension {
+                name: name(&metadata.query_type),
+                implements: Vec::new(),
+                directives: Vec::new(),
+                fields: query_fields,
+                span: SPAN,
+            },
+        )));
+    } else {
+        out.push(ast::Definition::Type(ast::TypeDefinition::Object(
+            ast::ObjectTypeDefinition {
+                description: None,
+                name: name(&metadata.query_type),
+                implements: Vec::new(),
+                directives: Vec::new(),
+                fields: query_fields,
+                span: SPAN,
+            },
+        )));
+    }
+
+    if has_entities {
+        let member_types = metadata
+            .entity_union_members()
+            .map(|e| name(&e.name))
+            .collect();
+        out.push(ast::Definition::Type(ast::TypeDefinition::Union(
+            ast::UnionTypeDefinition {
+                description: None,
+                name: name("_Entity"),
+                directives: Vec::new(),
+                member_types,
+                span: SPAN,
+            },
+        )));
+    }
 }
 
 fn parse_key(dir: &ast::Directive, type_name: &str) -> Result<EntityKey, Diagnostic> {

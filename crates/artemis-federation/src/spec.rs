@@ -6,6 +6,8 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
+use artemis_parser as ast;
+
 use crate::error::{Diagnostic, ErrorCode};
 use crate::link::{Link, Links, Version};
 
@@ -661,6 +663,341 @@ impl FederationSpec {
             ),
         }
     }
+
+    /// Append AST definitions for the link spec (fed v2 only) and every
+    /// federation directive and type of this version directly into `out`,
+    /// skipping any user-defined elements.
+    ///
+    /// Equivalent to parsing [`Self::definitions_sdl`], without formatting or
+    /// re-parsing SDL text (pinned by `definitions_ast_matches_definitions_sdl`).
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn push_definitions_ast(
+        &self,
+        out: &mut Vec<ast::Definition>,
+        mut has_type: impl FnMut(&str) -> bool,
+        mut has_directive: impl FnMut(&str) -> bool,
+    ) {
+        use ast::DirectiveLocationKind as Loc;
+
+        const SPAN: ast::Span = ast::Span::new(0, 0);
+        const TAG_LOCS: &[Loc] = &[
+            Loc::FieldDefinition,
+            Loc::Object,
+            Loc::Interface,
+            Loc::Union,
+            Loc::ArgumentDefinition,
+            Loc::Scalar,
+            Loc::Enum,
+            Loc::EnumValue,
+            Loc::InputObject,
+            Loc::InputFieldDefinition,
+        ];
+        const TAG_LOCS_26: &[Loc] = &[
+            Loc::FieldDefinition,
+            Loc::Object,
+            Loc::Interface,
+            Loc::Union,
+            Loc::ArgumentDefinition,
+            Loc::Scalar,
+            Loc::Enum,
+            Loc::EnumValue,
+            Loc::InputObject,
+            Loc::InputFieldDefinition,
+            Loc::Schema,
+        ];
+        const AUTH_LOCS: &[Loc] = &[
+            Loc::FieldDefinition,
+            Loc::Object,
+            Loc::Interface,
+            Loc::Scalar,
+            Loc::Enum,
+        ];
+        const COST_LOCS: &[Loc] = &[
+            Loc::ArgumentDefinition,
+            Loc::Enum,
+            Loc::FieldDefinition,
+            Loc::InputFieldDefinition,
+            Loc::Object,
+            Loc::Scalar,
+        ];
+
+        let name = |s: &str| ast::Name::new(s, SPAN);
+        let named = |s: &str| ast::Type::Named(ast::Name::new(s, SPAN));
+        let non_null = |inner: ast::Type| ast::Type::NonNull {
+            inner: Box::new(inner),
+            span: SPAN,
+        };
+        let list = |inner: ast::Type| ast::Type::List {
+            inner: Box::new(inner),
+            span: SPAN,
+        };
+        let arg =
+            |n: &str, ty: ast::Type, default_value: Option<ast::Value>| ast::InputValueDefinition {
+                description: None,
+                name: name(n),
+                ty,
+                default_value,
+                directives: Vec::new(),
+                span: SPAN,
+            };
+        let bool_true = || {
+            Some(ast::Value {
+                kind: ast::ValueKind::Boolean(true),
+                span: SPAN,
+            })
+        };
+        let locs = |ks: &[Loc]| -> Vec<ast::DirectiveLocation> {
+            ks.iter()
+                .map(|&kind| ast::DirectiveLocation { kind, span: SPAN })
+                .collect()
+        };
+        let scalar = |n: &str| {
+            ast::Definition::Type(ast::TypeDefinition::Scalar(ast::ScalarTypeDefinition {
+                description: None,
+                name: name(n),
+                directives: Vec::new(),
+                span: SPAN,
+            }))
+        };
+        let directive = |n: &str,
+                         arguments: Vec<ast::InputValueDefinition>,
+                         repeatable: bool,
+                         locations: &[Loc]| {
+            ast::Definition::Directive(ast::DirectiveDefinition {
+                description: None,
+                name: name(n),
+                arguments,
+                directives: Vec::new(),
+                repeatable,
+                locations: locs(locations),
+                span: SPAN,
+            })
+        };
+
+        if self.is_fed2() {
+            let ns = &self.link_directive;
+            let (import_name, purpose_name) = if ns == "link" {
+                (
+                    Cow::Borrowed("link__Import"),
+                    Cow::Borrowed("link__Purpose"),
+                )
+            } else {
+                (
+                    Cow::Owned(format!("{ns}__Import")),
+                    Cow::Owned(format!("{ns}__Purpose")),
+                )
+            };
+            if !has_type(&import_name) {
+                out.push(scalar(&import_name));
+            }
+            if !has_type(&purpose_name) {
+                out.push(ast::Definition::Type(ast::TypeDefinition::Enum(
+                    ast::EnumTypeDefinition {
+                        description: None,
+                        name: name(&purpose_name),
+                        directives: Vec::new(),
+                        values: vec![
+                            ast::EnumValueDefinition {
+                                description: Some(ast::StringValue::new(
+                                    "`SECURITY` features provide metadata necessary to securely resolve fields.",
+                                    true,
+                                    SPAN,
+                                )),
+                                name: name("SECURITY"),
+                                directives: Vec::new(),
+                                span: SPAN,
+                            },
+                            ast::EnumValueDefinition {
+                                description: Some(ast::StringValue::new(
+                                    "`EXECUTION` features provide metadata necessary for operation execution.",
+                                    true,
+                                    SPAN,
+                                )),
+                                name: name("EXECUTION"),
+                                directives: Vec::new(),
+                                span: SPAN,
+                            },
+                        ],
+                        span: SPAN,
+                    },
+                )));
+            }
+            if !has_directive(ns) {
+                out.push(directive(
+                    ns,
+                    vec![
+                        arg("url", named("String"), None),
+                        arg("as", named("String"), None),
+                        arg("for", named(&purpose_name), None),
+                        arg("import", list(named(&import_name)), None),
+                    ],
+                    true,
+                    &[Loc::Schema],
+                ));
+            }
+        }
+
+        for t in FederationType::ALL {
+            if let Some(n) = self.type_name(t)
+                && !has_type(n)
+            {
+                out.push(scalar(n));
+            }
+        }
+
+        let field_set = self
+            .type_name(FederationType::FieldSet)
+            .unwrap_or("FieldSet");
+        let version = self.version().unwrap_or(Version::new(1, 0));
+        let fed2 = self.is_fed2();
+        let ty = |t: FederationType| self.type_name(t).unwrap_or(t.spec_name());
+
+        for d in FederationDirective::ALL {
+            let Some(n) = self.directive_name(d) else {
+                continue;
+            };
+            if has_directive(n) {
+                continue;
+            }
+            let def = match d {
+                FederationDirective::Key if fed2 => directive(
+                    n,
+                    vec![
+                        arg("fields", non_null(named(field_set)), None),
+                        arg("resolvable", named("Boolean"), bool_true()),
+                    ],
+                    true,
+                    &[Loc::Object, Loc::Interface],
+                ),
+                FederationDirective::Key => directive(
+                    n,
+                    vec![arg("fields", non_null(named(field_set)), None)],
+                    true,
+                    &[Loc::Object, Loc::Interface],
+                ),
+                FederationDirective::Requires | FederationDirective::Provides => directive(
+                    n,
+                    vec![arg("fields", non_null(named(field_set)), None)],
+                    false,
+                    &[Loc::FieldDefinition],
+                ),
+                FederationDirective::External if fed2 => directive(
+                    n,
+                    vec![arg("reason", named("String"), None)],
+                    false,
+                    &[Loc::Object, Loc::FieldDefinition],
+                ),
+                FederationDirective::External => {
+                    directive(n, Vec::new(), false, &[Loc::FieldDefinition])
+                }
+                FederationDirective::Tag if fed2 && version >= Version::new(2, 6) => directive(
+                    n,
+                    vec![arg("name", non_null(named("String")), None)],
+                    true,
+                    TAG_LOCS_26,
+                ),
+                FederationDirective::Tag => directive(
+                    n,
+                    vec![arg("name", non_null(named("String")), None)],
+                    true,
+                    TAG_LOCS,
+                ),
+                FederationDirective::Extends => {
+                    directive(n, Vec::new(), false, &[Loc::Object, Loc::Interface])
+                }
+                FederationDirective::Shareable => directive(
+                    n,
+                    Vec::new(),
+                    version >= Version::new(2, 2),
+                    &[Loc::Object, Loc::FieldDefinition],
+                ),
+                FederationDirective::Inaccessible => directive(n, Vec::new(), false, TAG_LOCS),
+                FederationDirective::Override if version >= Version::new(2, 7) => directive(
+                    n,
+                    vec![
+                        arg("from", non_null(named("String")), None),
+                        arg("label", named("String"), None),
+                    ],
+                    false,
+                    &[Loc::FieldDefinition],
+                ),
+                FederationDirective::Override => directive(
+                    n,
+                    vec![arg("from", non_null(named("String")), None)],
+                    false,
+                    &[Loc::FieldDefinition],
+                ),
+                FederationDirective::ComposeDirective => directive(
+                    n,
+                    vec![arg("name", non_null(named("String")), None)],
+                    true,
+                    &[Loc::Schema],
+                ),
+                FederationDirective::InterfaceObject => {
+                    directive(n, Vec::new(), false, &[Loc::Object])
+                }
+                FederationDirective::Authenticated => directive(n, Vec::new(), false, AUTH_LOCS),
+                FederationDirective::RequiresScopes => directive(
+                    n,
+                    vec![arg(
+                        "scopes",
+                        non_null(list(non_null(list(non_null(named(ty(
+                            FederationType::Scope,
+                        ))))))),
+                        None,
+                    )],
+                    false,
+                    AUTH_LOCS,
+                ),
+                FederationDirective::Policy => directive(
+                    n,
+                    vec![arg(
+                        "policies",
+                        non_null(list(non_null(list(non_null(named(ty(
+                            FederationType::Policy,
+                        ))))))),
+                        None,
+                    )],
+                    false,
+                    AUTH_LOCS,
+                ),
+                FederationDirective::Context => directive(
+                    n,
+                    vec![arg("name", non_null(named("String")), None)],
+                    true,
+                    &[Loc::Interface, Loc::Object, Loc::Union],
+                ),
+                FederationDirective::FromContext => directive(
+                    n,
+                    vec![arg(
+                        "field",
+                        named(ty(FederationType::ContextFieldValue)),
+                        None,
+                    )],
+                    false,
+                    &[Loc::ArgumentDefinition],
+                ),
+                FederationDirective::Cost => directive(
+                    n,
+                    vec![arg("weight", non_null(named("Int")), None)],
+                    false,
+                    COST_LOCS,
+                ),
+                FederationDirective::ListSize => directive(
+                    n,
+                    vec![
+                        arg("assumedSize", named("Int"), None),
+                        arg("slicingArguments", list(non_null(named("String"))), None),
+                        arg("sizedFields", list(non_null(named("String"))), None),
+                        arg("requireOneSlicingArgument", named("Boolean"), bool_true()),
+                    ],
+                    false,
+                    &[Loc::FieldDefinition],
+                ),
+            };
+            out.push(def);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -796,5 +1133,50 @@ mod tests {
         assert!(!defs.contains("directive @key("));
         assert!(!defs.contains("scalar FieldSet"));
         assert!(defs.contains("directive @federation__requires("));
+    }
+
+    #[test]
+    fn definitions_ast_matches_definitions_sdl() {
+        let mut cases = vec![spec("type Query { a: Int }").unwrap()];
+        for minor in 0..=MAX_FEDERATION_VERSION.minor {
+            cases.push(
+                spec(&format!(
+                    r#"extend schema @link(url: "https://specs.apollo.dev/federation/v2.{minor}", as: "fed")"#
+                ))
+                .unwrap(),
+            );
+            cases.push(
+                spec(&format!(
+                    r#"extend schema @link(url: "https://specs.apollo.dev/federation/v2.{minor}", import: ["@key", "FieldSet"])"#
+                ))
+                .unwrap(),
+            );
+        }
+        cases.push(
+            spec(
+                r#"extend schema
+                     @lk(url: "https://specs.apollo.dev/link/v1.0", as: "lk")
+                     @lk(url: "https://specs.apollo.dev/federation/v2.9", import: [{ name: "@key", as: "@k" }])"#,
+            )
+            .unwrap(),
+        );
+        let empty = HashSet::new();
+        for s in cases {
+            let parsed = ast::parse_type_system(&s.definitions_sdl(&empty))
+                .into_result()
+                .unwrap();
+            let mut direct = Vec::new();
+            s.push_definitions_ast(&mut direct, |_| false, |_| false);
+            let direct_doc = ast::Document {
+                definitions: direct,
+                span: ast::Span::new(0, 0),
+            };
+            assert_eq!(
+                ast::print_document(&direct_doc),
+                ast::print_document(&parsed),
+                "AST mismatch for {:?}",
+                s.version()
+            );
+        }
     }
 }
