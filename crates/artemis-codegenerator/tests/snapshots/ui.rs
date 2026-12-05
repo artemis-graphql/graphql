@@ -125,9 +125,7 @@ where
     R: BookResolvers + Send + Sync + 'static,
 {
     builder.resolver("Book", "title", move |ctx| {
-        let parent = Book::from_value(ctx.parent())?;
-        let args = BookTitleArgs::from_ctx(&ctx)?;
-        resolvers.title(&ctx, parent, args)
+        resolvers.title(&ctx, Book::from_value(ctx.parent())?, BookTitleArgs::from_ctx(&ctx)?)
     })
 }
 
@@ -136,14 +134,12 @@ pub fn register_query<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBui
 where
     R: QueryResolvers + Send + Sync + 'static,
 {
-    let builder = builder.resolver("Query", "book", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryBookArgs::from_ctx(&ctx)?;
-            resolvers.book(&ctx, args)
-        }
-    });
-    builder.resolver("Query", "books", move |ctx| resolvers.books(&ctx))
+    builder
+        .resolver("Query", "book", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.book(&ctx, QueryBookArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "books", move |ctx| resolvers.books(&ctx))
 }
 
 /// Everything as one [`Registration`]: the schema ([`register_schema`]) and every resolver of `resolvers`.

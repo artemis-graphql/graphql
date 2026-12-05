@@ -10328,8 +10328,7 @@ where
     R: Domain0EntityEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Domain0Entity", move |ctx, representation| {
-        let key = Domain0EntityKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, Domain0EntityKey::from_representation(&representation)?)
     })
 }
 
@@ -10354,8 +10353,7 @@ where
     R: Domain10EntityEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Domain10Entity", move |ctx, representation| {
-        let key = Domain10EntityKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, Domain10EntityKey::from_representation(&representation)?)
     })
 }
 
@@ -10380,8 +10378,7 @@ where
     R: Domain11EntityEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Domain11Entity", move |ctx, representation| {
-        let key = Domain11EntityKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, Domain11EntityKey::from_representation(&representation)?)
     })
 }
 
@@ -10406,8 +10403,7 @@ where
     R: Domain12EntityEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Domain12Entity", move |ctx, representation| {
-        let key = Domain12EntityKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, Domain12EntityKey::from_representation(&representation)?)
     })
 }
 
@@ -10432,8 +10428,7 @@ where
     R: Domain13EntityEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Domain13Entity", move |ctx, representation| {
-        let key = Domain13EntityKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, Domain13EntityKey::from_representation(&representation)?)
     })
 }
 
@@ -10458,8 +10453,7 @@ where
     R: Domain14EntityEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Domain14Entity", move |ctx, representation| {
-        let key = Domain14EntityKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, Domain14EntityKey::from_representation(&representation)?)
     })
 }
 
@@ -10484,8 +10478,7 @@ where
     R: Domain15EntityEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Domain15Entity", move |ctx, representation| {
-        let key = Domain15EntityKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, Domain15EntityKey::from_representation(&representation)?)
     })
 }
 
@@ -10510,8 +10503,7 @@ where
     R: Domain16EntityEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Domain16Entity", move |ctx, representation| {
-        let key = Domain16EntityKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, Domain16EntityKey::from_representation(&representation)?)
     })
 }
 
@@ -10536,8 +10528,7 @@ where
     R: Domain17EntityEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Domain17Entity", move |ctx, representation| {
-        let key = Domain17EntityKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, Domain17EntityKey::from_representation(&representation)?)
     })
 }
 
@@ -10562,8 +10553,7 @@ where
     R: Domain18EntityEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Domain18Entity", move |ctx, representation| {
-        let key = Domain18EntityKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, Domain18EntityKey::from_representation(&representation)?)
     })
 }
 
@@ -10588,8 +10578,7 @@ where
     R: Domain19EntityEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Domain19Entity", move |ctx, representation| {
-        let key = Domain19EntityKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, Domain19EntityKey::from_representation(&representation)?)
     })
 }
 
@@ -10611,8 +10600,7 @@ where
     R: Domain1EntityEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Domain1Entity", move |ctx, representation| {
-        let key = Domain1EntityKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, Domain1EntityKey::from_representation(&representation)?)
     })
 }
 
@@ -10637,8 +10625,7 @@ where
     R: Domain20EntityEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Domain20Entity", move |ctx, representation| {
-        let key = Domain20EntityKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, Domain20EntityKey::from_representation(&representation)?)
     })
 }
 
@@ -10663,8 +10650,7 @@ where
     R: Domain21EntityEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Domain21Entity", move |ctx, representation| {
-        let key = Domain21EntityKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, Domain21EntityKey::from_representation(&representation)?)
     })
 }
 
@@ -10689,8 +10675,7 @@ where
     R: Domain22EntityEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Domain22Entity", move |ctx, representation| {
-        let key = Domain22EntityKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, Domain22EntityKey::from_representation(&representation)?)
     })
 }
 
@@ -10715,8 +10700,7 @@ where
     R: Domain23EntityEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Domain23Entity", move |ctx, representation| {
-        let key = Domain23EntityKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, Domain23EntityKey::from_representation(&representation)?)
     })
 }
 
@@ -10741,8 +10725,7 @@ where
     R: Domain24EntityEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Domain24Entity", move |ctx, representation| {
-        let key = Domain24EntityKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, Domain24EntityKey::from_representation(&representation)?)
     })
 }
 
@@ -10764,8 +10747,7 @@ where
     R: Domain2EntityEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Domain2Entity", move |ctx, representation| {
-        let key = Domain2EntityKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, Domain2EntityKey::from_representation(&representation)?)
     })
 }
 
@@ -10787,8 +10769,7 @@ where
     R: Domain3EntityEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Domain3Entity", move |ctx, representation| {
-        let key = Domain3EntityKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, Domain3EntityKey::from_representation(&representation)?)
     })
 }
 
@@ -10810,8 +10791,7 @@ where
     R: Domain4EntityEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Domain4Entity", move |ctx, representation| {
-        let key = Domain4EntityKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, Domain4EntityKey::from_representation(&representation)?)
     })
 }
 
@@ -10833,8 +10813,7 @@ where
     R: Domain5EntityEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Domain5Entity", move |ctx, representation| {
-        let key = Domain5EntityKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, Domain5EntityKey::from_representation(&representation)?)
     })
 }
 
@@ -10856,8 +10835,7 @@ where
     R: Domain6EntityEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Domain6Entity", move |ctx, representation| {
-        let key = Domain6EntityKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, Domain6EntityKey::from_representation(&representation)?)
     })
 }
 
@@ -10879,8 +10857,7 @@ where
     R: Domain7EntityEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Domain7Entity", move |ctx, representation| {
-        let key = Domain7EntityKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, Domain7EntityKey::from_representation(&representation)?)
     })
 }
 
@@ -10902,8 +10879,7 @@ where
     R: Domain8EntityEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Domain8Entity", move |ctx, representation| {
-        let key = Domain8EntityKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, Domain8EntityKey::from_representation(&representation)?)
     })
 }
 
@@ -10925,8 +10901,7 @@ where
     R: Domain9EntityEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Domain9Entity", move |ctx, representation| {
-        let key = Domain9EntityKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, Domain9EntityKey::from_representation(&representation)?)
     })
 }
 
@@ -10935,357 +10910,208 @@ pub fn register_query<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBui
 where
     R: QueryResolvers + Send + Sync + 'static,
 {
-    let builder = builder.resolver("Query", "domain0", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain0Args::from_ctx(&ctx)?;
-            resolvers.domain0(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain0List", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain0ListArgs::from_ctx(&ctx)?;
-            resolvers.domain0_list(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain1", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain1Args::from_ctx(&ctx)?;
-            resolvers.domain1(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain1List", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain1ListArgs::from_ctx(&ctx)?;
-            resolvers.domain1_list(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain2", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain2Args::from_ctx(&ctx)?;
-            resolvers.domain2(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain2List", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain2ListArgs::from_ctx(&ctx)?;
-            resolvers.domain2_list(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain3", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain3Args::from_ctx(&ctx)?;
-            resolvers.domain3(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain3List", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain3ListArgs::from_ctx(&ctx)?;
-            resolvers.domain3_list(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain4", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain4Args::from_ctx(&ctx)?;
-            resolvers.domain4(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain4List", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain4ListArgs::from_ctx(&ctx)?;
-            resolvers.domain4_list(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain5", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain5Args::from_ctx(&ctx)?;
-            resolvers.domain5(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain5List", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain5ListArgs::from_ctx(&ctx)?;
-            resolvers.domain5_list(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain6", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain6Args::from_ctx(&ctx)?;
-            resolvers.domain6(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain6List", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain6ListArgs::from_ctx(&ctx)?;
-            resolvers.domain6_list(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain7", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain7Args::from_ctx(&ctx)?;
-            resolvers.domain7(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain7List", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain7ListArgs::from_ctx(&ctx)?;
-            resolvers.domain7_list(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain8", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain8Args::from_ctx(&ctx)?;
-            resolvers.domain8(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain8List", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain8ListArgs::from_ctx(&ctx)?;
-            resolvers.domain8_list(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain9", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain9Args::from_ctx(&ctx)?;
-            resolvers.domain9(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain9List", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain9ListArgs::from_ctx(&ctx)?;
-            resolvers.domain9_list(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain10", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain10Args::from_ctx(&ctx)?;
-            resolvers.domain10(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain10List", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain10ListArgs::from_ctx(&ctx)?;
-            resolvers.domain10_list(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain11", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain11Args::from_ctx(&ctx)?;
-            resolvers.domain11(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain11List", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain11ListArgs::from_ctx(&ctx)?;
-            resolvers.domain11_list(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain12", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain12Args::from_ctx(&ctx)?;
-            resolvers.domain12(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain12List", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain12ListArgs::from_ctx(&ctx)?;
-            resolvers.domain12_list(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain13", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain13Args::from_ctx(&ctx)?;
-            resolvers.domain13(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain13List", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain13ListArgs::from_ctx(&ctx)?;
-            resolvers.domain13_list(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain14", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain14Args::from_ctx(&ctx)?;
-            resolvers.domain14(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain14List", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain14ListArgs::from_ctx(&ctx)?;
-            resolvers.domain14_list(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain15", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain15Args::from_ctx(&ctx)?;
-            resolvers.domain15(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain15List", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain15ListArgs::from_ctx(&ctx)?;
-            resolvers.domain15_list(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain16", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain16Args::from_ctx(&ctx)?;
-            resolvers.domain16(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain16List", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain16ListArgs::from_ctx(&ctx)?;
-            resolvers.domain16_list(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain17", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain17Args::from_ctx(&ctx)?;
-            resolvers.domain17(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain17List", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain17ListArgs::from_ctx(&ctx)?;
-            resolvers.domain17_list(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain18", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain18Args::from_ctx(&ctx)?;
-            resolvers.domain18(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain18List", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain18ListArgs::from_ctx(&ctx)?;
-            resolvers.domain18_list(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain19", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain19Args::from_ctx(&ctx)?;
-            resolvers.domain19(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain19List", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain19ListArgs::from_ctx(&ctx)?;
-            resolvers.domain19_list(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain20", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain20Args::from_ctx(&ctx)?;
-            resolvers.domain20(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain20List", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain20ListArgs::from_ctx(&ctx)?;
-            resolvers.domain20_list(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain21", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain21Args::from_ctx(&ctx)?;
-            resolvers.domain21(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain21List", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain21ListArgs::from_ctx(&ctx)?;
-            resolvers.domain21_list(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain22", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain22Args::from_ctx(&ctx)?;
-            resolvers.domain22(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain22List", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain22ListArgs::from_ctx(&ctx)?;
-            resolvers.domain22_list(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain23", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain23Args::from_ctx(&ctx)?;
-            resolvers.domain23(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain23List", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain23ListArgs::from_ctx(&ctx)?;
-            resolvers.domain23_list(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain24", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain24Args::from_ctx(&ctx)?;
-            resolvers.domain24(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain24List", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain24ListArgs::from_ctx(&ctx)?;
-            resolvers.domain24_list(&ctx, args)
-        }
-    });
-    builder.resolver("Query", "health", move |ctx| resolvers.health(&ctx))
+    builder
+        .resolver("Query", "domain0", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain0(&ctx, QueryDomain0Args::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain0List", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain0_list(&ctx, QueryDomain0ListArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain1", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain1(&ctx, QueryDomain1Args::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain1List", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain1_list(&ctx, QueryDomain1ListArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain2", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain2(&ctx, QueryDomain2Args::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain2List", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain2_list(&ctx, QueryDomain2ListArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain3", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain3(&ctx, QueryDomain3Args::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain3List", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain3_list(&ctx, QueryDomain3ListArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain4", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain4(&ctx, QueryDomain4Args::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain4List", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain4_list(&ctx, QueryDomain4ListArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain5", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain5(&ctx, QueryDomain5Args::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain5List", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain5_list(&ctx, QueryDomain5ListArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain6", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain6(&ctx, QueryDomain6Args::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain6List", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain6_list(&ctx, QueryDomain6ListArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain7", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain7(&ctx, QueryDomain7Args::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain7List", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain7_list(&ctx, QueryDomain7ListArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain8", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain8(&ctx, QueryDomain8Args::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain8List", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain8_list(&ctx, QueryDomain8ListArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain9", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain9(&ctx, QueryDomain9Args::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain9List", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain9_list(&ctx, QueryDomain9ListArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain10", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain10(&ctx, QueryDomain10Args::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain10List", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain10_list(&ctx, QueryDomain10ListArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain11", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain11(&ctx, QueryDomain11Args::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain11List", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain11_list(&ctx, QueryDomain11ListArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain12", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain12(&ctx, QueryDomain12Args::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain12List", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain12_list(&ctx, QueryDomain12ListArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain13", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain13(&ctx, QueryDomain13Args::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain13List", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain13_list(&ctx, QueryDomain13ListArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain14", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain14(&ctx, QueryDomain14Args::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain14List", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain14_list(&ctx, QueryDomain14ListArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain15", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain15(&ctx, QueryDomain15Args::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain15List", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain15_list(&ctx, QueryDomain15ListArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain16", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain16(&ctx, QueryDomain16Args::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain16List", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain16_list(&ctx, QueryDomain16ListArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain17", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain17(&ctx, QueryDomain17Args::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain17List", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain17_list(&ctx, QueryDomain17ListArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain18", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain18(&ctx, QueryDomain18Args::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain18List", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain18_list(&ctx, QueryDomain18ListArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain19", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain19(&ctx, QueryDomain19Args::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain19List", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain19_list(&ctx, QueryDomain19ListArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain20", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain20(&ctx, QueryDomain20Args::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain20List", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain20_list(&ctx, QueryDomain20ListArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain21", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain21(&ctx, QueryDomain21Args::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain21List", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain21_list(&ctx, QueryDomain21ListArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain22", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain22(&ctx, QueryDomain22Args::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain22List", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain22_list(&ctx, QueryDomain22ListArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain23", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain23(&ctx, QueryDomain23Args::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain23List", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain23_list(&ctx, QueryDomain23ListArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain24", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain24(&ctx, QueryDomain24Args::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain24List", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain24_list(&ctx, QueryDomain24ListArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "health", move |ctx| resolvers.health(&ctx))
 }
 
 /// Everything as one [`Registration`]: the schema ([`register_schema`]) and every resolver of `resolvers`.

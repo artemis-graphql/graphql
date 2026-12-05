@@ -674,8 +674,7 @@ where
     R: InventoryEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Inventory", move |ctx, representation| {
-        let key = InventoryKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, InventoryKey::from_representation(&representation)?)
     })
 }
 
@@ -685,8 +684,7 @@ where
     R: ProductEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Product", move |ctx, representation| {
-        let key = ProductKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, ProductKey::from_representation(&representation)?)
     })
 }
 
@@ -699,8 +697,7 @@ where
     R: ProductResearchEntity + Send + Sync + 'static,
 {
     builder.entity_fn("ProductResearch", move |ctx, representation| {
-        let key = ProductResearchKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, ProductResearchKey::from_representation(&representation)?)
     })
 }
 
@@ -710,17 +707,14 @@ pub fn register_query<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBui
 where
     R: QueryResolvers + Send + Sync + 'static,
 {
-    let builder = builder.resolver("Query", "product", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryProductArgs::from_ctx(&ctx)?;
-            resolvers.product(&ctx, args)
-        }
-    });
-    builder.resolver("Query", "deprecatedProduct", move |ctx| {
-        let args = QueryDeprecatedProductArgs::from_ctx(&ctx)?;
-        resolvers.deprecated_product(&ctx, args)
-    })
+    builder
+        .resolver("Query", "product", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.product(&ctx, QueryProductArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "deprecatedProduct", move |ctx| {
+            resolvers.deprecated_product(&ctx, QueryDeprecatedProductArgs::from_ctx(&ctx)?)
+        })
 }
 
 /// Register the resolvers of [`UserEntity`] with `builder`.

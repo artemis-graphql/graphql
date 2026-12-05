@@ -42,6 +42,7 @@ fn serve(sdl: &str, code: &str) -> Result<(), String> {
     for a in calls(code, "resolver")
         .into_iter()
         .chain(calls(code, "resolver_async"))
+        .chain(calls(code, "try_resolver_async"))
     {
         b = b.resolver(a[0].clone(), a[1].clone(), |_| Ok(Value::Null));
     }
@@ -51,6 +52,7 @@ fn serve(sdl: &str, code: &str) -> Result<(), String> {
     for a in calls(code, "entity_fn")
         .into_iter()
         .chain(calls(code, "entity_fn_async"))
+        .chain(calls(code, "try_entity_fn_async"))
     {
         b = b.entity_fn(a[0].clone(), |_, _| Ok(Value::Null));
     }

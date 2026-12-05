@@ -1016,9 +1016,16 @@ impl Emitter<'_> {
         c.open("{");
         match &t.kind {
             TraitKind::Fields { parent, methods } => {
-                for (i, m) in methods.iter().enumerate() {
-                    let last = i + 1 == methods.len();
-                    self.register_method(c, &t.type_name, parent.as_ref(), m, last);
+                if methods.len() == 1 {
+                    self.register_method(c, &t.type_name, parent.as_ref(), &methods[0], true, true);
+                } else {
+                    c.line("builder");
+                    c.indent();
+                    for (i, m) in methods.iter().enumerate() {
+                        let last = i + 1 == methods.len();
+                        self.register_method(c, &t.type_name, parent.as_ref(), m, false, last);
+                    }
+                    c.dedent();
                 }
             }
             TraitKind::Entity {
@@ -1028,32 +1035,38 @@ impl Emitter<'_> {
                 ..
             } => {
                 let call = if *is_async {
-                    "entity_fn_async"
+                    "try_entity_fn_async"
                 } else {
                     "entity_fn"
-                };
-                let args = if *representation {
-                    "&ctx, key, representation"
-                } else {
-                    "&ctx, key"
                 };
                 c.open(&format!(
                     "builder.{call}({}, move |ctx, representation| {{",
                     lit(&t.type_name)
                 ));
-                if *is_async {
-                    c.line(&format!(
-                        "let call = {key}::from_representation(&representation)"
-                    ));
-                    c.indent();
-                    c.line(&format!(".map(|key| resolvers.resolve_reference({args}));"));
-                    c.dedent();
-                    c.line("async move { call?.await }");
+                let key_expr = format!("{key}::from_representation(&representation)?");
+                if *representation {
+                    c.line(&format!("let key = {key_expr};"));
+                    if *is_async {
+                        c.line("Ok(resolvers.resolve_reference(&ctx, key, representation))");
+                    } else {
+                        c.line("resolvers.resolve_reference(&ctx, key, representation)");
+                    }
                 } else {
-                    c.line(&format!(
-                        "let key = {key}::from_representation(&representation)?;"
-                    ));
-                    c.line(&format!("resolvers.resolve_reference({args})"));
+                    let invoke = if *is_async {
+                        format!("Ok(resolvers.resolve_reference(&ctx, {key_expr}))")
+                    } else {
+                        format!("resolvers.resolve_reference(&ctx, {key_expr})")
+                    };
+                    if c.fits(&invoke) {
+                        c.line(&invoke);
+                    } else {
+                        c.line(&format!("let key = {key_expr};"));
+                        if *is_async {
+                            c.line("Ok(resolvers.resolve_reference(&ctx, key))");
+                        } else {
+                            c.line("resolvers.resolve_reference(&ctx, key)");
+                        }
+                    }
                 }
                 c.close("})");
             }
@@ -1067,92 +1080,76 @@ impl Emitter<'_> {
         type_name: &str,
         parent: Option<&String>,
         m: &Method,
+        sole: bool,
         last: bool,
     ) {
-        let call = if m.is_async {
-            "resolver_async"
-        } else {
-            "resolver"
-        };
-        let head = format!("builder.{call}({}, {}, ", lit(type_name), lit(&m.field));
-        let mut inputs: Vec<(String, String)> = Vec::new();
+        let mut inputs: Vec<(&'static str, String)> = Vec::new();
         if let Some(parent) = parent {
-            inputs.push((
-                "parent".into(),
-                format!("{parent}::from_value(ctx.parent())"),
-            ));
+            inputs.push(("parent", format!("{parent}::from_value(ctx.parent())?")));
         }
         if let Some(args) = &m.args {
-            inputs.push(("args".into(), format!("{args}::from_ctx(&ctx)")));
+            inputs.push(("args", format!("{args}::from_ctx(&ctx)?")));
         }
-        let names: Vec<&str> = inputs.iter().map(|(n, _)| n.as_str()).collect();
-        let invoke = {
-            let mut params = vec!["&ctx".to_owned()];
-            params.extend(names.iter().map(|n| (*n).to_owned()));
-            format!("resolvers.{}({})", m.rust, params.join(", "))
-        };
-        let prefix = if last {
-            String::new()
+        let call = if !m.is_async {
+            "resolver"
+        } else if inputs.is_empty() {
+            "resolver_async"
         } else {
-            "let builder = ".to_owned()
+            "try_resolver_async"
         };
-        let suffix = if last { ")" } else { ");" };
-        let closure_body = |c: &mut Code| {
-            if inputs.is_empty() {
-                c.line(&invoke);
-            } else if !m.is_async {
-                for (n, e) in &inputs {
-                    c.line(&format!("let {n} = {e}?;"));
-                }
-                c.line(&invoke);
-            } else if inputs.len() == 1 {
-                let (n, e) = &inputs[0];
-                let one = format!("let call = {e}.map(|{n}| {invoke});");
-                if c.fits(&one) {
-                    c.line(&one);
-                } else {
-                    c.line(&format!("let call = {e}"));
-                    c.indent();
-                    c.line(&format!(".map(|{n}| {invoke});"));
-                    c.dedent();
-                }
-                c.line("async move { call?.await }");
+        let receiver = if sole { "builder." } else { "." };
+        let head = format!("{receiver}{call}({}, {}, ", lit(type_name), lit(&m.field));
+        let inline_expr = {
+            let mut params = vec!["&ctx".to_owned()];
+            params.extend(inputs.iter().map(|(_, e)| e.clone()));
+            let raw = format!("resolvers.{}({})", m.rust, params.join(", "));
+            if m.is_async && !inputs.is_empty() {
+                format!("Ok({raw})")
             } else {
-                c.open(&format!(
-                    "let call = match ({}, {}) {{",
-                    inputs[0].1, inputs[1].1
-                ));
-                c.line(&format!(
-                    "(Ok({}), Ok({})) => Ok({invoke}),",
-                    names[0], names[1]
-                ));
-                c.line("(Err(error), _) | (_, Err(error)) => Err(error),");
-                c.close("};");
-                c.line("async move { call?.await }");
+                raw
+            }
+        };
+        let emit_body = |c: &mut Code| {
+            if c.fits(&inline_expr) {
+                c.line(&inline_expr);
+            } else {
+                let mut params = vec!["&ctx".to_owned()];
+                for (name, expr) in &inputs {
+                    c.line(&format!("let {name} = {expr};"));
+                    params.push((*name).to_owned());
+                }
+                let raw = format!("resolvers.{}({})", m.rust, params.join(", "));
+                if m.is_async && !inputs.is_empty() {
+                    c.line(&format!("Ok({raw})"));
+                } else {
+                    c.line(&raw);
+                }
             }
         };
         if last {
-            if inputs.is_empty() {
-                c.line(&format!("{prefix}{head}move |ctx| {invoke}{suffix}"));
+            let one = format!("{head}move |ctx| {inline_expr})");
+            if c.fits(&one) {
+                c.line(&one);
             } else {
-                c.open(&format!("{prefix}{head}move |ctx| {{"));
-                closure_body(c);
-                c.close(&format!("}}{suffix}"));
+                c.open(&format!("{head}move |ctx| {{"));
+                emit_body(c);
+                c.close("})");
             }
         } else {
-            c.open(&format!("{prefix}{head}{{"));
+            c.open(&format!("{head}{{"));
             c.line(&format!(
                 "let resolvers = {}::clone(&resolvers);",
                 self.rt(Rt::Arc)
             ));
-            if inputs.is_empty() {
-                c.line(&format!("move |ctx| {invoke}"));
+            let one = format!("move |ctx| {inline_expr}");
+            if c.fits(&one) {
+                c.line(&one);
             } else {
                 c.open("move |ctx| {");
-                closure_body(c);
+                emit_body(c);
                 c.close("}");
             }
-            c.close(&format!("}}{suffix}"));
+            c.close("})");
         }
     }
 

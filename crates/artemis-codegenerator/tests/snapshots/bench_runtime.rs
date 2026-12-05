@@ -483,24 +483,18 @@ pub fn register_listing<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerB
 where
     R: ListingResolvers + Send + Sync + 'static,
 {
-    let builder = builder.resolver("Listing", "summary", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let parent = Listing::from_value(ctx.parent())?;
-            resolvers.summary(&ctx, parent)
-        }
-    });
-    let builder = builder.resolver("Listing", "badge", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let parent = Listing::from_value(ctx.parent())?;
-            resolvers.badge(&ctx, parent)
-        }
-    });
-    builder.resolver_async("Listing", "author", move |ctx| {
-        let call = Listing::from_value(ctx.parent()).map(|parent| resolvers.author(&ctx, parent));
-        async move { call?.await }
-    })
+    builder
+        .resolver("Listing", "summary", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.summary(&ctx, Listing::from_value(ctx.parent())?)
+        })
+        .resolver("Listing", "badge", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.badge(&ctx, Listing::from_value(ctx.parent())?)
+        })
+        .try_resolver_async("Listing", "author", move |ctx| {
+            Ok(resolvers.author(&ctx, Listing::from_value(ctx.parent())?))
+        })
 }
 
 /// Register the resolvers of [`ProductResolvers`] with `builder`.
@@ -508,17 +502,14 @@ pub fn register_product<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerB
 where
     R: ProductResolvers + Send + Sync + 'static,
 {
-    let builder = builder.resolver("Product", "label", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let parent = Product::from_value(ctx.parent())?;
-            resolvers.label(&ctx, parent)
-        }
-    });
-    builder.resolver_async("Product", "author", move |ctx| {
-        let call = Product::from_value(ctx.parent()).map(|parent| resolvers.author(&ctx, parent));
-        async move { call?.await }
-    })
+    builder
+        .resolver("Product", "label", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.label(&ctx, Product::from_value(ctx.parent())?)
+        })
+        .try_resolver_async("Product", "author", move |ctx| {
+            Ok(resolvers.author(&ctx, Product::from_value(ctx.parent())?))
+        })
 }
 
 /// Register the resolvers of [`ProductEntity`] with `builder`.
@@ -526,10 +517,8 @@ pub fn register_product_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> 
 where
     R: ProductEntity + Send + Sync + 'static,
 {
-    builder.entity_fn_async("Product", move |ctx, representation| {
-        let call = ProductKey::from_representation(&representation)
-            .map(|key| resolvers.resolve_reference(&ctx, key));
-        async move { call?.await }
+    builder.try_entity_fn_async("Product", move |ctx, representation| {
+        Ok(resolvers.resolve_reference(&ctx, ProductKey::from_representation(&representation)?))
     })
 }
 
@@ -538,28 +527,20 @@ pub fn register_query<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBui
 where
     R: QueryResolvers + Send + Sync + 'static,
 {
-    let builder = builder.resolver_async("Query", "product", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let call = QueryProductArgs::from_ctx(&ctx).map(|args| resolvers.product(&ctx, args));
-            async move { call?.await }
-        }
-    });
-    let builder = builder.resolver("Query", "products", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryProductsArgs::from_ctx(&ctx)?;
-            resolvers.products(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "listings", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryListingsArgs::from_ctx(&ctx)?;
-            resolvers.listings(&ctx, args)
-        }
-    });
-    builder.resolver("Query", "viewer", move |ctx| resolvers.viewer(&ctx))
+    builder
+        .try_resolver_async("Query", "product", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| Ok(resolvers.product(&ctx, QueryProductArgs::from_ctx(&ctx)?))
+        })
+        .resolver("Query", "products", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.products(&ctx, QueryProductsArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "listings", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.listings(&ctx, QueryListingsArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "viewer", move |ctx| resolvers.viewer(&ctx))
 }
 
 /// Everything as one [`Registration`]: the schema ([`register_schema`]) and every resolver of `resolvers`.

@@ -512,9 +512,7 @@ where
     R: AccountResolvers + Send + Sync + 'static,
 {
     builder.resolver("Account", "score", move |ctx| {
-        let parent = Account::from_value(ctx.parent())?;
-        let args = AccountScoreArgs::from_ctx(&ctx)?;
-        resolvers.score(&ctx, parent, args)
+        resolvers.score(&ctx, Account::from_value(ctx.parent())?, AccountScoreArgs::from_ctx(&ctx)?)
     })
 }
 
@@ -534,10 +532,8 @@ pub fn register_book_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> Ser
 where
     R: BookEntity + Send + Sync + 'static,
 {
-    builder.entity_fn_async("Book", move |ctx, representation| {
-        let call = BookKey::from_representation(&representation)
-            .map(|key| resolvers.resolve_reference(&ctx, key));
-        async move { call?.await }
+    builder.try_entity_fn_async("Book", move |ctx, representation| {
+        Ok(resolvers.resolve_reference(&ctx, BookKey::from_representation(&representation)?))
     })
 }
 
@@ -547,8 +543,7 @@ where
     R: MediaEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Media", move |ctx, representation| {
-        let key = MediaKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, MediaKey::from_representation(&representation)?)
     })
 }
 
@@ -557,14 +552,14 @@ pub fn register_query<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBui
 where
     R: QueryResolvers + Send + Sync + 'static,
 {
-    let builder = builder.resolver("Query", "me", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| resolvers.me(&ctx)
-    });
-    builder.resolver("Query", "media", move |ctx| {
-        let args = QueryMediaArgs::from_ctx(&ctx)?;
-        resolvers.media(&ctx, args)
-    })
+    builder
+        .resolver("Query", "me", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.me(&ctx)
+        })
+        .resolver("Query", "media", move |ctx| {
+            resolvers.media(&ctx, QueryMediaArgs::from_ctx(&ctx)?)
+        })
 }
 
 /// Register the resolvers of [`UserEntity`] with `builder`.
@@ -573,8 +568,7 @@ where
     R: UserEntity + Send + Sync + 'static,
 {
     builder.entity_fn("User", move |ctx, representation| {
-        let key = UserKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, UserKey::from_representation(&representation)?)
     })
 }
 

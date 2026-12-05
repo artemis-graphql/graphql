@@ -115,8 +115,7 @@ where
     R: TEntity + Send + Sync + 'static,
 {
     builder.entity_fn("T", move |ctx, representation| {
-        let key = TKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, TKey::from_representation(&representation)?)
     })
 }
 

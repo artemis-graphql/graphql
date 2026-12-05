@@ -1285,8 +1285,7 @@ where
     R: MutationResolvers + Send + Sync + 'static,
 {
     builder.resolver("Mutation", "mutate", move |ctx| {
-        let args = MutationMutateArgs::from_ctx(&ctx)?;
-        resolvers.mutate(&ctx, args)
+        resolvers.mutate(&ctx, MutationMutateArgs::from_ctx(&ctx)?)
     })
 }
 
@@ -1296,8 +1295,7 @@ where
     R: PersonResolvers + Send + Sync + 'static,
 {
     builder.resolver("Person", "friends", move |ctx| {
-        let parent = Person::from_value(ctx.parent())?;
-        resolvers.friends(&ctx, parent)
+        resolvers.friends(&ctx, Person::from_value(ctx.parent())?)
     })
 }
 
@@ -1307,96 +1305,76 @@ pub fn register_query<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBui
 where
     R: QueryResolvers + Send + Sync + 'static,
 {
-    let builder = builder.resolver("Query", "type", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| resolvers.r#type(&ctx)
-    });
-    let builder = builder.resolver("Query", "self", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QuerySelfArgs::from_ctx(&ctx)?;
-            resolvers.self_(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "search", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QuerySearchArgs::from_ctx(&ctx)?;
-            resolvers.search(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "node", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryNodeArgs::from_ctx(&ctx)?;
-            resolvers.node(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "named", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| resolvers.named(&ctx)
-    });
-    let builder = builder.resolver("Query", "matrix", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| resolvers.matrix(&ctx)
-    });
-    let builder = builder.resolver("Query", "deep", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDeepArgs::from_ctx(&ctx)?;
-            resolvers.deep(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "defaults", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDefaultsArgs::from_ctx(&ctx)?;
-            resolvers.defaults(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "pick", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryPickArgs::from_ctx(&ctx)?;
-            resolvers.pick(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "legacy", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| resolvers.legacy(&ctx)
-    });
-    let builder = builder.resolver("Query", "modern", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| resolvers.modern(&ctx)
-    });
-    let builder = builder.resolver("Query", "Value", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| resolvers.value(&ctx)
-    });
-    let builder = builder.resolver("Query", "options", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| resolvers.options(&ctx)
-    });
-    let builder = builder.resolver("Query", "errors", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| resolvers.errors(&ctx)
-    });
-    let builder = builder.resolver("Query", "profiles", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| resolvers.profiles(&ctx)
-    });
-    let builder = builder.resolver("Query", "otherProfiles", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| resolvers.other_profiles(&ctx)
-    });
-    let builder = builder.resolver("Query", "selfType", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| resolvers.self_type(&ctx)
-    });
-    builder.resolver("Query", "kind", move |ctx| {
-        let args = QueryKindArgs::from_ctx(&ctx)?;
-        resolvers.kind(&ctx, args)
-    })
+    builder
+        .resolver("Query", "type", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.r#type(&ctx)
+        })
+        .resolver("Query", "self", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.self_(&ctx, QuerySelfArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "search", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.search(&ctx, QuerySearchArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "node", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.node(&ctx, QueryNodeArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "named", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.named(&ctx)
+        })
+        .resolver("Query", "matrix", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.matrix(&ctx)
+        })
+        .resolver("Query", "deep", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.deep(&ctx, QueryDeepArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "defaults", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.defaults(&ctx, QueryDefaultsArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "pick", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.pick(&ctx, QueryPickArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "legacy", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.legacy(&ctx)
+        })
+        .resolver("Query", "modern", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.modern(&ctx)
+        })
+        .resolver("Query", "Value", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.value(&ctx)
+        })
+        .resolver("Query", "options", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.options(&ctx)
+        })
+        .resolver("Query", "errors", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.errors(&ctx)
+        })
+        .resolver("Query", "profiles", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.profiles(&ctx)
+        })
+        .resolver("Query", "otherProfiles", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.other_profiles(&ctx)
+        })
+        .resolver("Query", "selfType", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.self_type(&ctx)
+        })
+        .resolver("Query", "kind", move |ctx| resolvers.kind(&ctx, QueryKindArgs::from_ctx(&ctx)?))
 }
 
 /// Register the resolvers of [`TreeResolvers`] with `builder`.
@@ -1404,9 +1382,8 @@ pub fn register_tree<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuil
 where
     R: TreeResolvers + Send + Sync + 'static,
 {
-    builder.resolver_async("Tree", "children", move |ctx| {
-        let call = Tree::from_value(ctx.parent()).map(|parent| resolvers.children(&ctx, parent));
-        async move { call?.await }
+    builder.try_resolver_async("Tree", "children", move |ctx| {
+        Ok(resolvers.children(&ctx, Tree::from_value(ctx.parent())?))
     })
 }
 

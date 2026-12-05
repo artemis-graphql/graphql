@@ -437,9 +437,7 @@ where
     R: ProductResolvers + Send + Sync + 'static,
 {
     builder.resolver("Product", "price", move |ctx| {
-        let parent = Product::from_value(ctx.parent())?;
-        let args = ProductPriceArgs::from_ctx(&ctx)?;
-        resolvers.price(&ctx, parent, args)
+        resolvers.price(&ctx, Product::from_value(ctx.parent())?, ProductPriceArgs::from_ctx(&ctx)?)
     })
 }
 
@@ -449,8 +447,7 @@ where
     R: ProductEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Product", move |ctx, representation| {
-        let key = ProductKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, ProductKey::from_representation(&representation)?)
     })
 }
 
@@ -459,17 +456,14 @@ pub fn register_query<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBui
 where
     R: QueryResolvers + Send + Sync + 'static,
 {
-    let builder = builder.resolver("Query", "product", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryProductArgs::from_ctx(&ctx)?;
-            resolvers.product(&ctx, args)
-        }
-    });
-    builder.resolver("Query", "products", move |ctx| {
-        let args = QueryProductsArgs::from_ctx(&ctx)?;
-        resolvers.products(&ctx, args)
-    })
+    builder
+        .resolver("Query", "product", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.product(&ctx, QueryProductArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "products", move |ctx| {
+            resolvers.products(&ctx, QueryProductsArgs::from_ctx(&ctx)?)
+        })
 }
 
 /// Everything as one [`Registration`]: the schema ([`register_schema`]) and every resolver of `resolvers`.

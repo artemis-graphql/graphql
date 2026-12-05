@@ -22,8 +22,8 @@
 //!
 //! The generated code uses only the public API of `artemis-server`: it
 //! makes the builder calls (`sdl_named`, `resolver`, `resolver_async`,
-//! `entity_fn`, `entity_fn_async`, `scalar_fn`, `default_resolver`) a
-//! hand-written server would.
+//! `try_resolver_async`, `entity_fn`, `try_entity_fn_async`, `scalar_fn`,
+//! `default_resolver`) a hand-written server would.
 //!
 //! # Use
 //!
