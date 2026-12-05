@@ -416,12 +416,17 @@ impl<'src> Parser<'src> {
         }
     }
 
-    /// Number of tokens consumed by `advance()`, used to guarantee forward progress
-    /// during error recovery without maintaining a separate counter on every token.
+    /// Position of `current` in the token stream (tokens counted up to and
+    /// including `current`), used to guarantee forward progress during error
+    /// recovery without maintaining a separate counter on every token.
+    ///
+    /// Only `advance()` moves it; `peek()` never does. A peeked real token was
+    /// counted in `token_count` and is discounted here; a peeked EOF was never
+    /// counted, so it must not be discounted (see `spec/TokenStream.tla`).
     #[inline]
     fn token_index(&self) -> usize {
-        self.token_count
-            .saturating_sub(usize::from(self.peeked.is_some()))
+        let lookahead_counted = matches!(self.peeked, Some(tok) if tok.kind != TokenKind::Eof);
+        self.token_count - usize::from(lookahead_counted)
     }
 
     #[inline]
@@ -452,10 +457,15 @@ impl<'src> Parser<'src> {
         )
     }
 
+    /// Token after `current`. EOF is absorbing: once `current` is EOF the
+    /// lookahead is that same EOF and the lexer is not pulled again.
     #[inline]
     fn peek(&mut self) -> RawToken {
         if let Some(tok) = self.peeked {
             return tok;
+        }
+        if self.current.kind == TokenKind::Eof {
+            return self.current;
         }
         let tok = self.lexer.next_parser_token(
             &mut self.errors,
@@ -2495,4 +2505,162 @@ fn is_describable_keyword(s: &str) -> bool {
             | "subscription"
             | "fragment"
     )
+}
+
+#[cfg(test)]
+mod token_stream_tests {
+    use super::*;
+
+    fn opts(max_tokens: Option<usize>) -> ParseOptions {
+        ParseOptions {
+            max_tokens,
+            ..ParseOptions::default()
+        }
+    }
+
+    /// Finding TS-1: a token-limit abort must be absorbing. Pulling again after
+    /// the abort EOF must keep returning EOF and must not record another error.
+    #[test]
+    fn token_limit_abort_is_absorbing() {
+        let mut lexer = Lexer::new("a b c");
+        let mut errors = Vec::new();
+        let mut count = 0usize;
+        let first = lexer.next_parser_token(&mut errors, 100, &mut count, 1);
+        assert_eq!(first.kind, TokenKind::Name);
+        let abort = lexer.next_parser_token(&mut errors, 100, &mut count, 1);
+        assert_eq!(abort.kind, TokenKind::Eof);
+        assert_eq!(errors.len(), 1);
+        let again = lexer.next_parser_token(&mut errors, 100, &mut count, 1);
+        assert_eq!(again.kind, TokenKind::Eof);
+        assert_eq!(
+            errors.len(),
+            1,
+            "abort re-lexed and recorded a duplicate error"
+        );
+    }
+
+    /// Finding TS-1 via the parser: peeking after the abort EOF became current.
+    #[test]
+    fn peek_after_token_limit_abort_records_no_duplicate_error() {
+        let mut p = Parser::new("a b c", opts(Some(1)));
+        p.advance();
+        assert!(p.at(TokenKind::Eof));
+        assert_eq!(p.errors.len(), 1);
+        assert_eq!(p.peek().kind, TokenKind::Eof);
+        assert_eq!(
+            p.errors.len(),
+            1,
+            "peek past abort recorded a duplicate error"
+        );
+    }
+
+    /// Finding TS-2: `token_index()` must equal the number of tokens consumed.
+    /// A peeked EOF is never counted in `token_count`, so subtracting one for it
+    /// makes the index go backwards without anything being un-consumed.
+    #[test]
+    fn token_index_unchanged_by_peeking_eof() {
+        for (src, max_tokens) in [("a", None), ("a b", Some(1))] {
+            let mut p = Parser::new(src, opts(max_tokens));
+            let before = p.token_index();
+            assert_eq!(p.peek().kind, TokenKind::Eof);
+            assert_eq!(
+                p.token_index(),
+                before,
+                "src={src:?}: peeking EOF moved token_index"
+            );
+        }
+    }
+
+    /// Peeking a real token must not change the index either (control).
+    #[test]
+    fn token_index_unchanged_by_peeking_token() {
+        let mut p = Parser::new("a b", ParseOptions::default());
+        let before = p.token_index();
+        assert_eq!(p.peek().kind, TokenKind::Name);
+        assert_eq!(p.token_index(), before);
+        p.advance();
+        assert_eq!(p.token_index(), before + 1);
+    }
+
+    /// Conformance with `spec/TokenStream.tla`: drive the real `Parser` through
+    /// every abstract source of up to 3 lexemes (`tok`, `lit`, `cmt`, `err`),
+    /// every `max_tokens` in 0..=2 and `max_comments` in 0..=1, and every
+    /// sequence of up to 6 `advance`/`peek` calls (unrestricted, as the spec's
+    /// `CallerDiscipline = FALSE`), checking the spec's properties at each step.
+    #[test]
+    fn token_stream_conforms_to_spec() {
+        const LEXEMES: [&str; 4] = ["a ", "1 ", "#c\n", "' "]; // tok, lit, cmt, err
+        fn limit_errors(p: &Parser<'_>) -> usize {
+            p.errors
+                .iter()
+                .filter(|e| {
+                    matches!(
+                        e.kind,
+                        ErrorKind::TokenLimitExceeded | ErrorKind::CommentLimitExceeded
+                    )
+                })
+                .count()
+        }
+        fn explore(p: &Parser<'_>, consumed: usize, ended: bool, depth: usize, limit: usize) {
+            // AtMostOneLimitError, TokenCountWithinLimit, TokenIndexIsPosition
+            assert!(limit_errors(p) <= 1, "{:?}", p.errors);
+            assert!(p.token_count <= limit);
+            let at_tok = usize::from(p.current.kind != TokenKind::Eof);
+            assert_eq!(p.token_index(), consumed + at_tok, "{:?}", p.source);
+            if depth == 0 {
+                return;
+            }
+            for op in 0..2 {
+                let mut q = Parser {
+                    lexer: p.lexer.clone(),
+                    errors: p.errors.clone(),
+                    ..*p
+                };
+                let was_eof = q.current.kind == TokenKind::Eof;
+                let (errs, count) = (limit_errors(&q), q.token_count);
+                let consumed = if op == 0 {
+                    q.advance();
+                    consumed + usize::from(!was_eof)
+                } else {
+                    q.peek();
+                    consumed
+                };
+                let now_ended = ended
+                    || q.current.kind == TokenKind::Eof
+                    || q.peeked.is_some_and(|t| t.kind == TokenKind::Eof);
+                if ended {
+                    // EofAbsorbing
+                    assert_eq!(limit_errors(&q), errs, "{:?}", q.source);
+                    assert_eq!(q.token_count, count, "{:?}", q.source);
+                }
+                explore(&q, consumed, now_ended, depth - 1, limit);
+            }
+        }
+        let mut sources = vec![String::new()];
+        for len in 1..=3u32 {
+            for n in 0..4usize.pow(len) {
+                let mut src = String::new();
+                let mut k = n;
+                for _ in 0..len {
+                    src.push_str(LEXEMES[k % 4]);
+                    k /= 4;
+                }
+                sources.push(src);
+            }
+        }
+        for src in &sources {
+            for max_tokens in 0..=2 {
+                for max_comments in 0..=1 {
+                    let options = ParseOptions {
+                        max_tokens: Some(max_tokens),
+                        max_comments: Some(max_comments),
+                        ..ParseOptions::default()
+                    };
+                    let p = Parser::new(src, options);
+                    let ended = p.current.kind == TokenKind::Eof;
+                    explore(&p, 0, ended, 6, max_tokens);
+                }
+            }
+        }
+    }
 }
