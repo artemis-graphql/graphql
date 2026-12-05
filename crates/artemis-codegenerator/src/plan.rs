@@ -14,7 +14,10 @@ use crate::classify::{FieldFacts, FieldRole, classify};
 use crate::config::{Config, FieldMode, Layout};
 use crate::error::Diagnostic;
 use crate::model::{self, Kind, Model, Pos, TypeDef, TypeRef};
-use crate::naming::{Namer, pascal_case, rust_field_ident, rust_type_ident, snake_case};
+use crate::naming::{
+    Namer, RenameConflict, TypeName, decide_type_names, pascal_case, rust_field_ident,
+    rust_type_ident, snake_case,
+};
 use crate::paths::{Paths, Rt};
 use crate::source::Source;
 
@@ -251,6 +254,9 @@ pub(crate) fn plan(
         return Err(p.diags);
     }
     p.name_types();
+    if !p.diags.is_empty() {
+        return Err(p.diags);
+    }
     p.find_boxes();
     // Aux names: argument structs, keys and traits, claimed after every
     // schema type so schema names never get suffixes because of them.
@@ -522,30 +528,54 @@ impl<'a> Planner<'a> {
         ] {
             self.fns.reserve(name);
         }
-        let types: Vec<(String, String)> = self
-            .sorted_types()
-            .into_iter()
-            .map(|t| {
-                let base = self
-                    .config
-                    .renames
-                    .get(&t.name)
-                    .cloned()
-                    .unwrap_or_else(|| rust_type_ident(&pascal_case(&t.name)));
-                (t.name.clone(), base)
+        let sorted = self.sorted_types();
+        let generated: Vec<String> = sorted
+            .iter()
+            .map(|t| rust_type_ident(&pascal_case(&t.name)))
+            .collect();
+        let types: Vec<TypeName<'_>> = sorted
+            .iter()
+            .zip(&generated)
+            .map(|(t, generated)| TypeName {
+                generated,
+                rename: self.config.renames.get(&t.name).map(String::as_str),
             })
             .collect();
-        for (name, base) in types {
-            let rust = self.types.claim(&base);
-            if rust != base && self.config.renames.contains_key(&name) {
-                self.diags.push(
-                    Diagnostic::config(format!(
-                        "rename_type(\"{name}\", \"{base}\"): `{base}` is already the name of another generated item"
-                    ))
-                    .help("choose another name, or rename the other type too"),
-                );
+        match decide_type_names(&mut self.types, &types) {
+            Ok(names) => {
+                for (t, rust) in sorted.iter().zip(names) {
+                    self.names.insert(t.name.clone(), rust);
+                }
             }
-            self.names.insert(name, rust);
+            Err(conflicts) => {
+                for (i, conflict) in conflicts {
+                    let name = &sorted[i].name;
+                    let rename = types[i].rename.unwrap_or_default();
+                    let option = format!("rename_type(\"{name}\", \"{rename}\")");
+                    let d = match conflict {
+                        RenameConflict::Keyword => {
+                            Diagnostic::config(format!("{option}: `{rename}` is a Rust keyword"))
+                        }
+                        RenameConflict::Reserved => Diagnostic::config(format!(
+                            "{option}: `{rename}` is the name of an item the generator emits"
+                        ))
+                        .help("choose another name"),
+                        RenameConflict::Rename(j) => Diagnostic::config(format!(
+                            "{option}: `rename_type(\"{}\", \"{rename}\")` gives another type the same name",
+                            sorted[j].name
+                        )),
+                        RenameConflict::Generated(j) => Diagnostic::config(format!(
+                            "{option}: `{rename}` is the generated name of type `{}`",
+                            sorted[j].name
+                        ))
+                        .help(format!(
+                            "choose another name, or rename `{}` too",
+                            sorted[j].name
+                        )),
+                    };
+                    self.diags.push(d);
+                }
+            }
         }
     }
 
