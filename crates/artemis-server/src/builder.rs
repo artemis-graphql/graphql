@@ -17,7 +17,8 @@ use artemis_core::{
 use artemis_dataloader::{BatchLoader, DataLoader, LoaderConfig};
 use artemis_federation::{
     EntityResolver, FederationDirective, FederationError, Representation,
-    RepresentationEntityResolver, SubgraphBuilder, SubgraphMetadata, transform,
+    RepresentationEntityResolver, SubgraphBuilder, SubgraphMetadata, TransformedSubgraph,
+    transform,
 };
 use artemis_parser::{self as ast, OperationType};
 
@@ -926,11 +927,13 @@ impl ServerBuilder {
         );
 
         // 2. Federation transform.
-        let metadata: Option<SubgraphMetadata> = if stage == Stage::Subgraph {
-            match transform(docs.clone()) {
+        // The transform consumes the documents: a subgraph that transforms
+        // is built from its result, and one that does not builds nothing.
+        let transformed: Option<TransformedSubgraph> = if stage == Stage::Subgraph {
+            match transform(std::mem::take(&mut docs)) {
                 Ok(t) => {
                     stage = advance(stage, BuildEvent::TransformSucceeded);
-                    Some(t.metadata)
+                    Some(t)
                 }
                 Err(e) => {
                     stage = advance(stage, BuildEvent::TransformFailed);
@@ -949,21 +952,29 @@ impl ServerBuilder {
             index: &index,
             known: schema_known,
             federated,
-            metadata: metadata.as_ref().filter(|_| stage.entities_known()),
+            metadata: transformed
+                .as_ref()
+                .map(|t| &t.metadata)
+                .filter(|_| stage.entities_known()),
             diags: &mut diags,
         };
 
-        let mut resolved_fields = Vec::with_capacity(self.fields.len());
-        let mut seen: HashMap<(String, String), usize> = HashMap::new();
-        for reg in self.fields {
+        // Registrations are checked by reference against borrowed names, so
+        // verifying them allocates nothing unless a diagnostic is reported;
+        // the ones that pass are moved out below.
+        let mut keep = Vec::with_capacity(self.fields.len());
+        let mut seen: HashMap<(&str, &str), usize> = HashMap::with_capacity(self.fields.len());
+        for reg in &self.fields {
             let Some(type_name) = v.resolve_target(&reg.target, &reg.field) else {
+                keep.push(false);
                 continue;
             };
-            let count = seen
-                .entry((type_name.clone(), reg.field.clone()))
-                .or_insert(0);
-            *count += 1;
-            if *count == 2 {
+            let count = {
+                let count = seen.entry((type_name, reg.field.as_str())).or_insert(0);
+                *count += 1;
+                *count
+            };
+            if count == 2 {
                 v.diags.push(
                     Diagnostic::new(
                         DiagnosticCode::DuplicateResolver,
@@ -972,18 +983,15 @@ impl ServerBuilder {
                     .at(format!("{type_name}.{}", reg.field)),
                 );
             }
-            if *count > 1 || !v.check_field(&type_name, &reg.field) {
-                continue;
-            }
-            resolved_fields.push((type_name, reg.field, reg.make));
+            keep.push(count == 1 && v.check_field(type_name, &reg.field));
         }
 
-        let mut defaulted: HashSet<(String, String)> = HashSet::new();
+        let mut defaulted: HashSet<(&str, &str)> = HashSet::new();
         for (target, field) in &self.defaults {
             let Some(type_name) = v.resolve_target(target, field) else {
                 continue;
             };
-            if seen.contains_key(&(type_name.clone(), field.clone())) {
+            if seen.contains_key(&(type_name, field.as_str())) {
                 v.diags.push(
                     Diagnostic::new(
                         DiagnosticCode::DuplicateResolver,
@@ -994,14 +1002,32 @@ impl ServerBuilder {
                 );
                 continue;
             }
-            if v.check_field(&type_name, field) {
-                defaulted.insert((type_name, field.clone()));
+            if v.check_field(type_name, field) {
+                defaulted.insert((type_name, field.as_str()));
             }
         }
-        let has_resolver = |t: &str, f: &str| seen.contains_key(&(t.to_owned(), f.to_owned()));
         if schema_known {
+            let has_resolver = |t: &str, f: &str| seen.contains_key(&(t, f));
             v.check_required(self.requirements, &has_resolver, &defaulted);
         }
+        drop(defaulted);
+        drop(seen);
+        let resolved_fields: Vec<_> = self
+            .fields
+            .into_iter()
+            .zip(keep)
+            .filter(|(_, keep)| *keep)
+            .map(|(reg, _)| {
+                let type_name = match reg.target {
+                    Target::Type(t) => t,
+                    Target::Root(op) => index
+                        .root(op)
+                        .expect("a kept registration's root type exists")
+                        .to_owned(),
+                };
+                (type_name, reg.field, reg.make)
+            })
+            .collect();
 
         let mut seen_type_resolvers = HashSet::new();
         let mut type_resolvers = Vec::new();
@@ -1167,10 +1193,8 @@ impl ServerBuilder {
         let mut built: Option<(Schema, Option<FederationInfo>)> = None;
         if stage.builds_schema() {
             if stage == Stage::Linked {
-                let mut sb = SubgraphBuilder::new();
-                for doc in docs {
-                    sb = sb.add_ast(doc);
-                }
+                let mut sb = SubgraphBuilder::new()
+                    .add_transformed(transformed.expect("a linked subgraph has its transform"));
                 let scalar_shared = Arc::clone(&shared);
                 sb = sb.resolvers(registry).map_schema_builder(move |mut b| {
                     for install in scalars {
@@ -1369,13 +1393,16 @@ struct Verifier<'a> {
     diags: &'a mut Vec<Diagnostic>,
 }
 
-impl Verifier<'_> {
-    fn resolve_target(&mut self, target: &Target, field: &str) -> Option<String> {
+impl<'a> Verifier<'a> {
+    fn resolve_target<'t>(&mut self, target: &'t Target, field: &str) -> Option<&'t str>
+    where
+        'a: 't,
+    {
         match target {
-            Target::Type(t) => Some(t.clone()),
+            Target::Type(t) => Some(t),
             Target::Root(op) => {
                 if let Some(t) = self.index.root(*op) {
-                    Some(t.to_owned())
+                    Some(t)
                 } else {
                     if self.known {
                         self.diags.push(
@@ -1397,7 +1424,7 @@ impl Verifier<'_> {
         if !self.known {
             return true;
         }
-        let coordinate = format!("{type_name}.{field}");
+        let coordinate = || format!("{type_name}.{field}");
         let is_query = self.index.root(OperationType::Query) == Some(type_name);
         if self.federated && is_query && matches!(field, "_service" | "_entities") {
             self.diags.push(
@@ -1406,7 +1433,7 @@ impl Verifier<'_> {
                     "this field is provided by the federation support; register entity \
                      resolvers with ServerBuilder::entity* instead",
                 )
-                .at(coordinate),
+                .at(coordinate()),
             );
             return false;
         }
@@ -1419,7 +1446,7 @@ impl Verifier<'_> {
                         hint(type_name, self.index.type_names())
                     ),
                 )
-                .at(coordinate),
+                .at(coordinate()),
             );
             return false;
         };
@@ -1439,7 +1466,7 @@ impl Verifier<'_> {
                 }
             }
             self.diags
-                .push(Diagnostic::new(DiagnosticCode::NotAnObjectType, message).at(coordinate));
+                .push(Diagnostic::new(DiagnosticCode::NotAnObjectType, message).at(coordinate()));
             return false;
         }
         if t.field(field).is_none() {
@@ -1451,7 +1478,7 @@ impl Verifier<'_> {
                         hint(field, t.fields.iter().map(|f| f.name.as_str()))
                     ),
                 )
-                .at(coordinate),
+                .at(coordinate()),
             );
             return false;
         }
@@ -1472,7 +1499,7 @@ impl Verifier<'_> {
         &mut self,
         req: ResolverRequirements,
         has_resolver: &dyn Fn(&str, &str) -> bool,
-        defaulted: &HashSet<(String, String)>,
+        defaulted: &HashSet<(&str, &str)>,
     ) {
         for (type_name, t) in self.index.types() {
             if t.kind != Kind::Object {
@@ -1480,12 +1507,8 @@ impl Verifier<'_> {
             }
             let is_root = self.index.is_root(type_name);
             for f in &t.fields {
-                if has_resolver(type_name, &f.name)
-                    || defaulted.contains(&(type_name.to_owned(), f.name.clone()))
-                    || self.is_external(&f.directives)
-                {
-                    continue;
-                }
+                // Most fields can never be required: decide that before
+                // looking the field up.
                 let reason = if is_root && req.root_fields {
                     "root fields have no parent object for the default property resolver to read"
                 } else if f.has_arguments && req.fields_with_arguments {
@@ -1493,6 +1516,12 @@ impl Verifier<'_> {
                 } else {
                     continue;
                 };
+                if has_resolver(type_name, &f.name)
+                    || defaulted.contains(&(type_name, f.name.as_str()))
+                    || self.is_external(&f.directives)
+                {
+                    continue;
+                }
                 self.diags.push(
                     Diagnostic::new(
                         DiagnosticCode::MissingResolver,

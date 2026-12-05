@@ -15,7 +15,7 @@ use crate::entity::{
     EntityResolverRegistry, Representation,
 };
 use crate::error::{Diagnostic, ErrorCode, FederationError};
-use crate::transform::{SubgraphMetadata, parse_sdl, transform};
+use crate::transform::{SubgraphMetadata, TransformedSubgraph, parse_sdl, transform};
 use crate::validate::validate_subgraph;
 
 /// Builds a [`Subgraph`].
@@ -56,6 +56,7 @@ pub struct SubgraphBuilder {
     schema_builder: SchemaBuilder,
     entity_resolvers: EntityResolverRegistry,
     require_entity_resolvers: bool,
+    transformed: Option<TransformedSubgraph>,
 }
 
 impl SubgraphBuilder {
@@ -76,6 +77,37 @@ impl SubgraphBuilder {
     /// Add an already-parsed SDL document.
     pub fn add_ast(mut self, doc: ast::Document) -> Self {
         self.docs.push(doc);
+        self
+    }
+
+    /// Build from the result of [`transform`](crate::transform) instead of
+    /// transforming SDL at build time, for callers that need the
+    /// [`SubgraphMetadata`] before building (for example to check their
+    /// own registrations against the entities) and would otherwise run the
+    /// transform twice.
+    ///
+    /// The builder then takes its SDL from `transformed` only: also adding
+    /// SDL with [`add_sdl`](Self::add_sdl) or [`add_ast`](Self::add_ast)
+    /// fails the build.
+    ///
+    /// ```
+    /// use artemis_federation::{SubgraphBuilder, transform_sdl};
+    ///
+    /// let transformed = transform_sdl(r#"
+    ///     extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+    ///     type Query { me: User }
+    ///     type User @key(fields: "id") { id: ID! }
+    /// "#).expect("valid subgraph SDL");
+    /// assert!(transformed.metadata.entity("User").is_some());
+    /// let subgraph = SubgraphBuilder::new()
+    ///     .add_transformed(transformed)
+    ///     .entity_resolver_fn("User", |_ctx, rep| Ok(rep.into_value()))
+    ///     .build()
+    ///     .expect("valid subgraph");
+    /// assert!(subgraph.sdl().contains("type User"));
+    /// ```
+    pub fn add_transformed(mut self, transformed: TransformedSubgraph) -> Self {
+        self.transformed = Some(transformed);
         self
     }
 
@@ -215,7 +247,17 @@ impl SubgraphBuilder {
         if !self.diagnostics.is_empty() {
             return Err(FederationError::new(self.diagnostics));
         }
-        let transformed = transform(self.docs)?;
+        let transformed = match self.transformed {
+            None => transform(self.docs)?,
+            Some(transformed) if self.docs.is_empty() => transformed,
+            Some(_) => {
+                return Err(FederationError::single(
+                    ErrorCode::InvalidGraphQL,
+                    "SDL was added to a SubgraphBuilder that builds from an already \
+                     transformed subgraph (add_transformed); add all SDL before transforming",
+                ));
+            }
+        };
         let metadata = Arc::new(transformed.metadata);
         let sdl: Arc<str> = Arc::from(transformed.sdl);
 
