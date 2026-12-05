@@ -1,0 +1,5 @@
+"A book in the library."
+type Book {
+  id: ID!
+  title: String!
+}
