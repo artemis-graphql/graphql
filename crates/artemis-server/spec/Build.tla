@@ -1,0 +1,221 @@
+-------------------------------- MODULE Build --------------------------------
+\* Model of ServerBuilder::build (src/builder.rs) after its state was made
+\* explicit (the as-is model that found the bugs is asis/BuildAsIs.tla).
+\*
+\* The build's state is one `Stage` (src/lifecycle.rs), advanced only by
+\* `transition(stage, event)` (= Transition below):
+\*   Loading --SourcesParsed{federated}--> Plain | Subgraph
+\*   Loading --SourcesIncomplete(f)-----> Incomplete(f)          (terminal)
+\*   Subgraph --TransformSucceeded/Failed--> Linked | Unlinked   (Unlinked terminal)
+\*   Plain | Linked --SchemaBuilt/Rejected--> Built{fed} | Rejected{fed}
+\* Federation is decided by `decide_federation(mode, detection)` (= Decide),
+\* where detection is Detected (a marker in what parsed), NotDetected (all
+\* parsed, no marker) or Unknown (something did not parse, no marker). Every
+\* check asks the stage what it knows (`federation`, `index_complete`,
+\* `entities_known`, `builds_schema`, `directives` = FederationOf,
+\* IndexComplete, EntitiesKnown, BuildsSchema, DirectivesOf).
+\*
+\* Pinned to the code by lifecycle::tests::decide_federation_agrees_with_the_model
+\* (9 rows), transition_agrees_with_the_model_on_every_pair (12 x 9 pairs) and
+\* stage_queries_agree_with_the_model (12 stages).
+\*
+\* Inputs are abstracted as in asis/BuildAsIs.tla: two sources, a federation
+\* marker in the second, the mode, and one registration of each
+\* schema-dependent kind.
+EXTENDS Naturals, FiniteSets
+
+Loads == {"ok", "unreadable", "broken"}
+Markers == {"none", "link", "renamedLink", "key"}
+Modes == {"Auto", "Enabled", "Disabled"}
+Entities == {"none", "fn", "namedOk", "namedWrongType"}
+Wirings == {"none", "builtin", "declared", "undeclared"}
+Codes == {"SdlRead", "SdlSyntax", "Federation", "UnknownType",
+          "FederationDisabled", "MissingLoader", "NotAnEntityType",
+          "MissingEntityResolver", "InvalidSchema", "UnknownDirective"}
+Stages == {"Loading", "IncompleteOn", "IncompleteOff", "IncompleteUnknown",
+           "Plain", "Subgraph", "Linked", "Unlinked",
+           "BuiltPlain", "RejectedPlain", "BuiltSubgraph", "RejectedSubgraph"}
+Events == {"ParsedPlain", "ParsedSubgraph", "IncompleteOn", "IncompleteOff",
+           "IncompleteUnknown", "TransformSucceeded", "TransformFailed",
+           "SchemaBuilt", "SchemaRejected"}
+
+\* decide_federation(mode, detection)
+Decide(m, d) ==
+    CASE m = "Enabled"                     -> "On"
+      [] m = "Disabled"                    -> "Off"
+      [] m = "Auto" /\ d = "Detected"      -> "On"
+      [] m = "Auto" /\ d = "NotDetected"   -> "Off"
+      [] m = "Auto" /\ d = "Unknown"       -> "Unknown"
+
+\* transition(stage, event); "None" for pairs the build never sends.
+Transition(s, e) ==
+    CASE s = "Loading" /\ e = "ParsedPlain"            -> "Plain"
+      [] s = "Loading" /\ e = "ParsedSubgraph"         -> "Subgraph"
+      [] s = "Loading" /\ e = "IncompleteOn"           -> "IncompleteOn"
+      [] s = "Loading" /\ e = "IncompleteOff"          -> "IncompleteOff"
+      [] s = "Loading" /\ e = "IncompleteUnknown"      -> "IncompleteUnknown"
+      [] s = "Subgraph" /\ e = "TransformSucceeded"    -> "Linked"
+      [] s = "Subgraph" /\ e = "TransformFailed"       -> "Unlinked"
+      [] s = "Plain" /\ e = "SchemaBuilt"              -> "BuiltPlain"
+      [] s = "Plain" /\ e = "SchemaRejected"           -> "RejectedPlain"
+      [] s = "Linked" /\ e = "SchemaBuilt"             -> "BuiltSubgraph"
+      [] s = "Linked" /\ e = "SchemaRejected"          -> "RejectedSubgraph"
+      [] OTHER                                         -> "None"
+
+FederationOf(s) ==
+    CASE s \in {"Loading", "IncompleteUnknown"}                     -> "Unknown"
+      [] s \in {"IncompleteOff", "Plain", "BuiltPlain", "RejectedPlain"} -> "Off"
+      [] OTHER                                                       -> "On"
+IndexComplete(s) == s \notin {"Loading", "IncompleteOn", "IncompleteOff", "IncompleteUnknown"}
+EntitiesKnown(s) == s \in {"Linked", "BuiltSubgraph", "RejectedSubgraph"}
+BuildsSchema(s) == s \in {"Plain", "Linked"}
+DirectivesOf(s) ==
+    CASE s \in {"BuiltPlain", "BuiltSubgraph"} -> "Schema"
+      [] s \in {"Plain", "RejectedPlain"}      -> "Declared"
+      [] OTHER                                 -> "Unknown"
+Terminal == {"IncompleteOn", "IncompleteOff", "IncompleteUnknown", "Unlinked",
+             "BuiltPlain", "RejectedPlain", "BuiltSubgraph", "RejectedSubgraph"}
+
+VARIABLES s1, s2, marker, mode, invalid, transformFails, bookResolver,
+          entity, wiring,
+          phase, diags, stage
+
+inputs == <<s1, s2, marker, mode, invalid, transformFails, bookResolver, entity, wiring>>
+vars == <<inputs, phase, diags, stage>>
+
+TypeOK ==
+    /\ s1 \in Loads /\ s2 \in Loads /\ marker \in Markers /\ mode \in Modes
+    /\ invalid \in BOOLEAN /\ transformFails \in BOOLEAN /\ bookResolver \in BOOLEAN
+    /\ entity \in Entities /\ wiring \in Wirings
+    /\ phase \in {"load", "transform", "verify", "build", "wire", "done"}
+    /\ diags \subseteq Codes
+    /\ stage \in Stages
+
+AllParsed == s1 = "ok" /\ s2 = "ok"
+TrulyFederated == mode = "Enabled" \/ (mode = "Auto" /\ marker /= "none")
+BookIsEntity == marker /= "none"
+
+Init ==
+    /\ s1 \in Loads /\ s2 \in Loads /\ marker \in Markers /\ mode \in Modes
+    /\ invalid \in BOOLEAN /\ transformFails \in BOOLEAN /\ bookResolver \in BOOLEAN
+    /\ entity \in Entities /\ wiring \in Wirings
+    /\ phase = "load" /\ diags = {} /\ stage = "Loading"
+
+\* Every marker is detected under any link-directive name (sdl.rs
+\* is_federation_link); only what parsed is seen.
+Detection ==
+    IF s2 = "ok" /\ marker /= "none" THEN "Detected"
+    ELSE IF AllParsed THEN "NotDetected" ELSE "Unknown"
+
+Load ==
+    /\ phase = "load"
+    /\ diags' = (IF s1 = "unreadable" \/ s2 = "unreadable" THEN {"SdlRead"} ELSE {})
+                \cup (IF s1 = "broken" \/ s2 = "broken" THEN {"SdlSyntax"} ELSE {})
+    /\ LET f == Decide(mode, Detection)
+           e == IF AllParsed
+                  THEN (IF f = "On" THEN "ParsedSubgraph" ELSE "ParsedPlain")
+                  ELSE CASE f = "On" -> "IncompleteOn"
+                         [] f = "Off" -> "IncompleteOff"
+                         [] OTHER -> "IncompleteUnknown"
+       IN stage' = Transition(stage, e)
+    /\ phase' = "transform"
+    /\ UNCHANGED inputs
+
+Transform ==
+    /\ phase = "transform"
+    /\ IF stage = "Subgraph"
+         THEN /\ stage' = Transition(stage, IF transformFails THEN "TransformFailed"
+                                                       ELSE "TransformSucceeded")
+              /\ diags' = diags \cup (IF transformFails THEN {"Federation"} ELSE {})
+         ELSE UNCHANGED <<stage, diags>>
+    /\ phase' = "verify"
+    /\ UNCHANGED inputs
+
+Verify ==
+    /\ phase = "verify"
+    /\ LET known == IndexComplete(stage)
+           off == FederationOf(stage) = "Off"
+           unknownBook == known /\ bookResolver /\ s2 /= "ok"
+           fedOff == off /\ entity /= "none"
+           wrongLoader == ~off /\ entity = "namedWrongType"
+           notEntity == EntitiesKnown(stage) /\ entity /= "none" /\ ~BookIsEntity
+           missingEntity == EntitiesKnown(stage) /\ entity = "none" /\ BookIsEntity
+       IN diags' = diags
+            \cup (IF unknownBook THEN {"UnknownType"} ELSE {})
+            \cup (IF fedOff THEN {"FederationDisabled"} ELSE {})
+            \cup (IF wrongLoader THEN {"MissingLoader"} ELSE {})
+            \cup (IF notEntity THEN {"NotAnEntityType"} ELSE {})
+            \cup (IF missingEntity THEN {"MissingEntityResolver"} ELSE {})
+    /\ phase' = "build"
+    /\ UNCHANGED <<inputs, stage>>
+
+SchemaInvalid == invalid \/ s2 /= "ok"
+Build ==
+    /\ phase = "build"
+    /\ IF BuildsSchema(stage)
+         THEN /\ stage' = Transition(stage, IF SchemaInvalid THEN "SchemaRejected" ELSE "SchemaBuilt")
+              /\ diags' = diags \cup (IF SchemaInvalid THEN {"InvalidSchema"} ELSE {})
+         ELSE UNCHANGED <<stage, diags>>
+    /\ phase' = "wire"
+    /\ UNCHANGED inputs
+
+Wire ==
+    /\ phase = "wire"
+    /\ LET k == DirectivesOf(stage)
+           declared == (wiring = "declared" /\ s2 = "ok")
+                       \/ (wiring = "builtin" /\ k \in {"Schema", "Declared"})
+       IN diags' = diags \cup (IF k /= "Unknown" /\ wiring /= "none" /\ ~declared
+                                 THEN {"UnknownDirective"} ELSE {})
+    /\ phase' = "done"
+    /\ UNCHANGED <<inputs, stage>>
+
+Done == phase = "done"
+Ok == Done /\ diags = {}
+Terminated == Done /\ UNCHANGED vars
+
+Next == Load \/ Transform \/ Verify \/ Build \/ Wire \/ Terminated
+
+Spec == Init /\ [][Next]_vars /\ WF_vars(Load \/ Transform \/ Verify \/ Build \/ Wire)
+
+-----------------------------------------------------------------------------
+SchemaIndependent ==
+    {"SdlRead", "SdlSyntax", "MissingLoader"}
+    \cup (IF mode = "Disabled" THEN {"FederationDisabled"} ELSE {})
+
+\* Every step is a defined transition (the code's `advance` would panic).
+NoUndefinedTransition == stage /= "None"
+\* A finished build is in a terminal stage; a successful one is built.
+DoneIsTerminal == Done => stage \in Terminal
+OkMeansBuilt == Ok => stage \in {"BuiltPlain", "BuiltSubgraph"}
+NoNoiseOnIncompleteSdl == (Done /\ ~AllParsed) => diags \subseteq SchemaIndependent
+FederationDisabledIsTrue == "FederationDisabled" \in diags => ~TrulyFederated
+UnknownDirectiveIsTrue == "UnknownDirective" \in diags => wiring = "undeclared"
+ServesWhatTheSdlIs == Ok => ((stage = "BuiltSubgraph") <=> TrulyFederated)
+EntityLoaderVerified == Ok => entity /= "namedWrongType"
+\* A complete SDL still gets every check. An undeclared wiring is only left
+\* unreported when a subgraph failed to build (its linked directives are
+\* unknown; the build fails anyway).
+UndeclaredWiringReported ==
+    (Done /\ AllParsed /\ wiring = "undeclared" /\ stage /= "RejectedSubgraph" /\ stage /= "Unlinked")
+        => "UnknownDirective" \in diags
+SchemaErrorsReported ==
+    (Done /\ AllParsed /\ invalid /\ stage /= "Unlinked") => "InvalidSchema" \in diags
+\* Entity registrations are checked against the entities when the
+\* federation metadata is known.
+EntitiesChecked ==
+    (Done /\ EntitiesKnown(stage) /\ entity /= "none" /\ ~BookIsEntity) => "NotAnEntityType" \in diags
+
+Finishes == <>Done
+
+ProbeBuiltSubgraph == ~(Ok /\ stage = "BuiltSubgraph")
+ProbeBuiltRenamedLink == ~(Ok /\ stage = "BuiltSubgraph" /\ marker = "renamedLink" /\ mode = "Auto")
+ProbeBuiltPlain == ~(Ok /\ stage = "BuiltPlain")
+ProbeRejectedPlain == ~(Done /\ stage = "RejectedPlain")
+ProbeRejectedSubgraph == ~(Done /\ stage = "RejectedSubgraph")
+ProbeUnlinked == ~(Done /\ stage = "Unlinked")
+ProbeIncompleteOn == ~(Done /\ stage = "IncompleteOn")
+ProbeIncompleteOff == ~(Done /\ stage = "IncompleteOff")
+ProbeIncompleteUnknown == ~(Done /\ stage = "IncompleteUnknown")
+ProbeWrongLoaderCaught == ~(Done /\ "MissingLoader" \in diags)
+ProbeBuiltinWiringOnRejected == ~(Done /\ stage = "RejectedPlain" /\ wiring = "builtin")
+=============================================================================

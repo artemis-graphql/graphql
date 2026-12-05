@@ -26,7 +26,11 @@ use crate::diagnostics::{BuildError, Diagnostic, DiagnosticCode, hint};
 use crate::directive::{DirectiveLocation, DirectiveSite, DirectiveWiring};
 use crate::entity::{EntityBatchFn, EntityFn, LoaderEntity};
 use crate::error::{Error, ErrorPolicy, InternalErrorHook, MapperFn, ToFieldError, mapper_for};
-use crate::loaders::{LoaderFactory, LoaderKey};
+use crate::lifecycle::{
+    BUILTIN_DIRECTIVES, BuildEvent, Detection, DirectiveKnowledge, Federation, Stage,
+    decide_federation, transition,
+};
+use crate::loaders::{LoaderFactory, LoaderKey, LoaderLookup, LoaderType};
 use crate::resolver::{AsyncFn, PropertyResolver, SyncFn};
 use crate::scalar::FnScalar;
 use crate::sdl::{Kind, SchemaIndex, SdlSource, read_path};
@@ -37,8 +41,11 @@ use crate::value::IntoValue;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FederationMode {
     /// A subgraph if the SDL links the federation spec
-    /// (`@link(url: "https://specs.apollo.dev/federation/v2.x")`) or uses
-    /// `@key` / `@extends` (federation v1); a plain GraphQL schema otherwise.
+    /// (`@link(url: "https://specs.apollo.dev/federation/v2.x")`, under
+    /// whatever name the link directive has) or uses `@key` / `@extends`
+    /// (federation v1); a plain GraphQL schema otherwise. While a source
+    /// fails to load or parse this is undecided, and checks that depend on
+    /// it are skipped.
     #[default]
     Auto,
     /// Always a federation subgraph (a schema without a federation `@link`
@@ -126,7 +133,6 @@ impl Target {
 }
 
 type MakeResolver = Box<dyn FnOnce(&Arc<ErrorPolicy>) -> Arc<dyn FieldResolver>>;
-type MakeEntity = Box<dyn FnOnce(&Arc<ErrorPolicy>) -> Arc<dyn EntityResolver>>;
 type InstallScalar = Box<dyn FnOnce(&Arc<ErrorPolicy>, SchemaBuilder) -> SchemaBuilder>;
 type InstallTypeResolver = Box<dyn FnOnce(&mut ResolverRegistry)>;
 
@@ -138,8 +144,67 @@ struct FieldRegistration {
 
 struct EntityRegistration {
     type_name: String,
-    needs_loader: Option<LoaderKey>,
-    make: MakeEntity,
+    make: Box<dyn EntityFactory>,
+}
+
+/// Creates an entity resolver once the error policy is known, and says
+/// which dataloader it uses (a trait object, so the loader check costs no
+/// field on registrations that use none).
+trait EntityFactory {
+    /// The dataloader the resolver looks up, and its type.
+    fn loader(&self) -> Option<(LoaderLookup<'_>, LoaderType)>;
+    fn make(self: Box<Self>, policy: &Arc<ErrorPolicy>) -> Arc<dyn EntityResolver>;
+}
+
+/// An entity resolver that uses no dataloader.
+struct PlainEntity<F>(F);
+
+impl<F> EntityFactory for PlainEntity<F>
+where
+    F: FnOnce(&Arc<ErrorPolicy>) -> Arc<dyn EntityResolver>,
+{
+    fn loader(&self) -> Option<(LoaderLookup<'_>, LoaderType)> {
+        None
+    }
+
+    fn make(self: Box<Self>, policy: &Arc<ErrorPolicy>) -> Arc<dyn EntityResolver> {
+        (self.0)(policy)
+    }
+}
+
+/// A dataloader-backed entity resolver ([`LoaderEntity`]).
+struct LoaderEntityFactory<K, L, KF> {
+    key: KF,
+    name: Option<String>,
+    _types: PhantomData<fn() -> (K, L)>,
+}
+
+impl<K, L, KF> EntityFactory for LoaderEntityFactory<K, L, KF>
+where
+    K: Eq + Hash + Clone + Send + Sync + 'static,
+    L: BatchLoader<K> + 'static,
+    L::Value: IntoValue,
+    L::Error: Into<Error>,
+    KF: Fn(&Representation) -> Option<K> + Send + Sync + 'static,
+{
+    fn loader(&self) -> Option<(LoaderLookup<'_>, LoaderType)> {
+        let loader_type = LoaderType::of::<K, L>();
+        let lookup = match &self.name {
+            None => LoaderLookup::Type(loader_type),
+            Some(name) => LoaderLookup::Named(name),
+        };
+        Some((lookup, loader_type))
+    }
+
+    fn make(self: Box<Self>, policy: &Arc<ErrorPolicy>) -> Arc<dyn EntityResolver> {
+        let Self { key, name, .. } = *self;
+        Arc::new(LoaderEntity::<K, L, _> {
+            key,
+            name,
+            policy: Arc::clone(policy),
+            _types: PhantomData,
+        })
+    }
 }
 
 /// Builds a [`Server`]: load SDL, register resolvers and everything else
@@ -494,18 +559,20 @@ impl ServerBuilder {
     // Federation entities
     // ------------------------------------------------------------------
 
-    fn push_entity(
-        mut self,
-        type_name: impl Into<String>,
-        needs_loader: Option<LoaderKey>,
-        make: MakeEntity,
-    ) -> Self {
+    fn push_entity(mut self, type_name: impl Into<String>, make: Box<dyn EntityFactory>) -> Self {
         self.entities.push(EntityRegistration {
             type_name: type_name.into(),
-            needs_loader,
             make,
         });
         self
+    }
+
+    fn push_plain_entity(
+        self,
+        type_name: impl Into<String>,
+        make: impl FnOnce(&Arc<ErrorPolicy>) -> Arc<dyn EntityResolver> + 'static,
+    ) -> Self {
+        self.push_entity(type_name, Box::new(PlainEntity(make)))
     }
 
     /// Register any `artemis-federation` [`EntityResolver`] for entity
@@ -517,7 +584,7 @@ impl ServerBuilder {
         resolver: impl EntityResolver + 'static,
     ) -> Self {
         let resolver: Arc<dyn EntityResolver> = Arc::new(resolver);
-        self.push_entity(type_name, None, Box::new(move |_| resolver))
+        self.push_plain_entity(type_name, move |_| resolver)
     }
 
     /// Register a synchronous per-representation entity resolver. Return
@@ -527,16 +594,12 @@ impl ServerBuilder {
         F: Fn(EntityCtx<'_>, Representation) -> Result<T, Error> + Send + Sync + 'static,
         T: IntoValue + 'static,
     {
-        self.push_entity(
-            type_name,
-            None,
-            Box::new(move |policy| {
-                Arc::new(EntityFn {
-                    f,
-                    policy: Arc::clone(policy),
-                })
-            }),
-        )
+        self.push_plain_entity(type_name, move |policy| {
+            Arc::new(EntityFn {
+                f,
+                policy: Arc::clone(policy),
+            })
+        })
     }
 
     /// Register an async batch entity resolver: one call per request with
@@ -548,16 +611,12 @@ impl ServerBuilder {
         Fut: Future<Output = Result<Vec<Result<T, Error>>, Error>> + Send + 'static,
         T: IntoValue + 'static,
     {
-        self.push_entity(
-            type_name,
-            None,
-            Box::new(move |policy| {
-                Arc::new(EntityBatchFn {
-                    f,
-                    policy: Arc::clone(policy),
-                })
-            }),
-        )
+        self.push_plain_entity(type_name, move |policy| {
+            Arc::new(EntityBatchFn {
+                f,
+                policy: Arc::clone(policy),
+            })
+        })
     }
 
     /// Back entity type `type_name` with this request's `DataLoader<K, L>`
@@ -585,14 +644,10 @@ impl ServerBuilder {
     {
         self.push_entity(
             type_name,
-            Some(LoaderKey::of::<K, L>()),
-            Box::new(move |policy| {
-                Arc::new(LoaderEntity::<K, L, _> {
-                    key,
-                    name: None,
-                    policy: Arc::clone(policy),
-                    _types: PhantomData,
-                })
+            Box::new(LoaderEntityFactory::<K, L, _> {
+                key,
+                name: None,
+                _types: PhantomData,
             }),
         )
     }
@@ -611,17 +666,12 @@ impl ServerBuilder {
         L::Value: IntoValue,
         L::Error: Into<Error>,
     {
-        let loader_name = loader_name.into();
         self.push_entity(
             type_name,
-            Some(LoaderKey::Named(loader_name.clone())),
-            Box::new(move |policy| {
-                Arc::new(LoaderEntity::<K, L, _> {
-                    key,
-                    name: Some(loader_name),
-                    policy: Arc::clone(policy),
-                    _types: PhantomData,
-                })
+            Box::new(LoaderEntityFactory::<K, L, _> {
+                key,
+                name: Some(loader_name.into()),
+                _types: PhantomData,
             }),
         )
     }
@@ -761,6 +811,7 @@ impl ServerBuilder {
     /// the [`Server`] — or a [`BuildError`] listing every problem found.
     #[allow(clippy::too_many_lines)]
     pub fn build(self) -> Result<Server, BuildError> {
+        let every_source_read = self.read_errors.is_empty();
         let mut diags = self.read_errors;
         if self.sources.is_empty() && diags.is_empty() {
             diags.push(Diagnostic::new(
@@ -792,23 +843,38 @@ impl ServerBuilder {
                 }
             }
         }
-        // Checking registrations against a partially parsed schema would
-        // only produce noise; they are checked once the SDL parses.
-        let schema_known = syntax_ok && !docs.is_empty();
+        // The build's state is one `Stage` (see `lifecycle.rs` and
+        // `spec/Build.tla`): it decides which checks can run. A source that
+        // did not load or parse leaves the schema `Incomplete`, and checking
+        // registrations against the rest would only produce noise.
+        let complete = every_source_read && syntax_ok && !docs.is_empty();
         let index = SchemaIndex::new(&docs);
-
-        // 2. Federation.
-        let federated = match self.federation {
-            FederationMode::Auto => index.federation_detected,
-            FederationMode::Enabled => true,
-            FederationMode::Disabled => false,
+        let detection = match (index.federation_detected, complete) {
+            (true, _) => Detection::Detected,
+            (false, true) => Detection::NotDetected,
+            (false, false) => Detection::Unknown,
         };
-        let mut transform_ok = true;
-        let metadata: Option<SubgraphMetadata> = if federated && schema_known {
+        let federation = decide_federation(self.federation, detection);
+        let mut stage = advance(
+            Stage::Loading,
+            if complete {
+                BuildEvent::SourcesParsed {
+                    federated: federation == Federation::On,
+                }
+            } else {
+                BuildEvent::SourcesIncomplete(federation)
+            },
+        );
+
+        // 2. Federation transform.
+        let metadata: Option<SubgraphMetadata> = if stage == Stage::Subgraph {
             match transform(docs.clone()) {
-                Ok(t) => Some(t.metadata),
+                Ok(t) => {
+                    stage = advance(stage, BuildEvent::TransformSucceeded);
+                    Some(t.metadata)
+                }
                 Err(e) => {
-                    transform_ok = false;
+                    stage = advance(stage, BuildEvent::TransformFailed);
                     push_federation_diags(&mut diags, e);
                     None
                 }
@@ -816,13 +882,15 @@ impl ServerBuilder {
         } else {
             None
         };
+        let federated = stage.federation() == Federation::On;
+        let schema_known = stage.index_complete();
 
         // 3. Verify registrations.
         let mut v = Verifier {
             index: &index,
             known: schema_known,
             federated,
-            metadata: metadata.as_ref(),
+            metadata: metadata.as_ref().filter(|_| stage.entities_known()),
             diags: &mut diags,
         };
 
@@ -915,9 +983,9 @@ impl ServerBuilder {
             v.check_scalars_implemented(&seen_scalars);
         }
 
-        let mut seen_loaders = HashSet::new();
+        let mut seen_loaders: HashSet<&LoaderKey> = HashSet::new();
         for factory in &self.loaders {
-            if !seen_loaders.insert(factory.key.clone()) {
+            if !seen_loaders.insert(&factory.key) {
                 v.diags.push(Diagnostic::new(
                     DiagnosticCode::DuplicateLoader,
                     format!("dataloader {} is registered more than once", factory.key),
@@ -927,7 +995,10 @@ impl ServerBuilder {
 
         let mut entities = Vec::new();
         let mut seen_entities = HashSet::new();
-        if !federated && !self.entities.is_empty() {
+        // Entity registrations without federation fail whatever the schema
+        // contains; with `Federation::Unknown` (an incomplete schema in
+        // `Auto` mode) only their schema-independent checks run.
+        if stage.federation() == Federation::Off && !self.entities.is_empty() {
             let names: Vec<_> = self.entities.iter().map(|e| e.type_name.as_str()).collect();
             v.diags.push(Diagnostic::new(
                 DiagnosticCode::FederationDisabled,
@@ -949,19 +1020,28 @@ impl ServerBuilder {
                     );
                     continue;
                 }
-                if let Some(key) = &reg.needs_loader
-                    && !seen_loaders.contains(key)
-                {
-                    v.diags.push(
-                        Diagnostic::new(
-                            DiagnosticCode::MissingLoader,
-                            format!(
-                                "the entity resolver uses dataloader {key}, which is not \
-                                 registered (register it with ServerBuilder::loader)"
-                            ),
-                        )
-                        .at(reg.type_name.clone()),
-                    );
+                if let Some((lookup, needed)) = reg.make.loader() {
+                    let registered = self.loaders.iter().find(|f| lookup.matches(&f.key));
+                    let problem = match registered.map(LoaderFactory::loader_type) {
+                        None => Some(format!(
+                            "the entity resolver uses dataloader {lookup}, which is not \
+                             registered (register it with ServerBuilder::loader)"
+                        )),
+                        // Only a named loader can have other types: a typed
+                        // key is its type.
+                        Some(registered) if registered != needed => Some(format!(
+                            "the entity resolver uses dataloader {lookup} of type `{}`, but \
+                             the loader registered under that name has type `{}`",
+                            needed.name, registered.name
+                        )),
+                        Some(_) => None,
+                    };
+                    if let Some(message) = problem {
+                        v.diags.push(
+                            Diagnostic::new(DiagnosticCode::MissingLoader, message)
+                                .at(reg.type_name.clone()),
+                        );
+                    }
                 }
                 if v.check_entity(&reg.type_name) {
                     entities.push((reg.type_name, reg.make));
@@ -1026,8 +1106,8 @@ impl ServerBuilder {
         }
 
         let mut built: Option<(Schema, Option<FederationInfo>)> = None;
-        if schema_known && transform_ok {
-            if federated {
+        if stage.builds_schema() {
+            if stage == Stage::Linked {
                 let mut sb = SubgraphBuilder::new();
                 for doc in docs {
                     sb = sb.add_ast(doc);
@@ -1040,7 +1120,7 @@ impl ServerBuilder {
                     b
                 });
                 for (t, make) in entities {
-                    sb = sb.entity_resolver_arc(t, make(&policy));
+                    sb = sb.entity_resolver_arc(t, make.make(&policy));
                 }
                 match sb.build() {
                     Ok(subgraph) => {
@@ -1069,20 +1149,33 @@ impl ServerBuilder {
                     ),
                 }
             }
+            let event = if built.is_some() {
+                BuildEvent::SchemaBuilt
+            } else {
+                BuildEvent::SchemaRejected
+            };
+            stage = advance(stage, event);
         }
 
-        // 5. Directive wiring.
+        // 5. Directive wiring: a name is only reported unknown when the
+        // stage knows every directive the schema declares.
+        let knowledge = stage.directives();
         let mut known_directives: HashSet<&str> = index
             .directive_definitions
             .iter()
             .map(String::as_str)
             .collect();
-        if let Some((schema, _)) = &built {
-            known_directives.extend(schema.directives().keys().map(String::as_str));
+        match (knowledge, &built) {
+            (DirectiveKnowledge::Schema, Some((schema, _))) => {
+                known_directives.extend(schema.directives().keys().map(String::as_str));
+            }
+            (DirectiveKnowledge::Declared, _) => known_directives.extend(BUILTIN_DIRECTIVES),
+            _ => {}
         }
         let mut valid_wirings = Vec::new();
         for (name, wiring) in wirings {
-            if schema_known && !known_directives.contains(name.as_str()) {
+            if knowledge != DirectiveKnowledge::Unknown && !known_directives.contains(name.as_str())
+            {
                 diags.push(
                     Diagnostic::new(
                         DiagnosticCode::UnknownDirective,
@@ -1118,6 +1211,13 @@ impl ServerBuilder {
             instrumentations: self.instrumentations,
         }))
     }
+}
+
+/// Take one step of the build's lifecycle (`lifecycle::transition`); the
+/// build only sends events its stage accepts.
+fn advance(stage: Stage, event: BuildEvent) -> Stage {
+    transition(stage, event)
+        .unwrap_or_else(|| unreachable!("build event {event:?} in stage {stage:?}"))
 }
 
 fn push_federation_diags(diags: &mut Vec<Diagnostic>, e: FederationError) {
