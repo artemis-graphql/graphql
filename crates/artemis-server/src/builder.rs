@@ -25,7 +25,9 @@ use crate::context::{Ctx, EntityCtx, Shared};
 use crate::diagnostics::{BuildError, Diagnostic, DiagnosticCode, hint};
 use crate::directive::{DirectiveLocation, DirectiveSite, DirectiveWiring};
 use crate::entity::{EntityBatchFn, EntityFn, LoaderEntity};
-use crate::error::{Error, ErrorPolicy, InternalErrorHook, MapperFn, ToFieldError, mapper_for};
+use crate::error::{
+    Error, ErrorPolicy, InternalErrorHook, RegisteredMapper, ToFieldError, mapper_for,
+};
 use crate::lifecycle::{
     BUILTIN_DIRECTIVES, BuildEvent, Detection, DirectiveKnowledge, Federation, Stage,
     decide_federation, transition,
@@ -231,7 +233,7 @@ pub struct ServerBuilder {
     loaders: Vec<LoaderFactory>,
     app: RequestData,
     app_types: Vec<(TypeId, &'static str)>,
-    mappers: Vec<(TypeId, &'static str, Arc<MapperFn>)>,
+    mappers: Vec<(&'static str, RegisteredMapper)>,
     expose_internal: bool,
     internal_hook: Option<Arc<InternalErrorHook>>,
     instrumentations: Vec<Arc<dyn Instrumentation>>,
@@ -776,8 +778,7 @@ impl ServerBuilder {
         E: StdError + 'static,
         F: Fn(&E) -> artemis_core::FieldError + Send + Sync + 'static,
     {
-        self.mappers
-            .push((TypeId::of::<E>(), type_name::<E>(), mapper_for(f)));
+        self.mappers.push((type_name::<E>(), mapper_for(f)));
         self
     }
 
@@ -1079,8 +1080,8 @@ impl ServerBuilder {
         }
         let mut seen_mappers = HashSet::new();
         let mut mappers = Vec::with_capacity(self.mappers.len());
-        for (id, name, mapper) in self.mappers {
-            if seen_mappers.insert(id) {
+        for (name, mapper) in self.mappers {
+            if seen_mappers.insert(mapper.type_id) {
                 mappers.push(mapper);
             } else {
                 v.diags.push(Diagnostic::new(
