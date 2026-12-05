@@ -5,8 +5,8 @@ use artemis_core::Value;
 use crate::config::Layout;
 use crate::paths::{Paths, Rt};
 use crate::plan::{
-    AbstractItem, ArgsItem, EnumItem, FieldItem, KeyItem, KeyShape, Method, ParentParam, Plan,
-    ScalarItem, SdlEmbed, StructItem, TraitItem, TraitKind,
+    AbstractItem, ArgsItem, DefaultExpr, EnumItem, FieldItem, KeyItem, KeyShape, Method,
+    ParentParam, Plan, ScalarItem, SdlEmbed, StructItem, TraitItem, TraitKind,
 };
 use crate::writer::{Code, lit};
 
@@ -375,17 +375,14 @@ impl Emitter<'_> {
         ));
         c.open(&format!("fn into_value(self) -> {value} {{"));
         if s.fields.is_empty() {
-            c.line(&format!(
-                "{value}::Object({}::new())",
-                self.rt(Rt::OrderedMap)
-            ));
+            c.line(&format!("{value}::empty_object()"));
         } else {
             let entries: Vec<String> = s
                 .fields
                 .iter()
                 .map(|f| format!("({}, self.{}.into_value())", lit(&f.key), f.rust))
                 .collect();
-            c.list(&format!("{value}::object(["), &entries, "])");
+            c.list(&format!("{value}::object_unique(["), &entries, "])");
         }
         c.close("}");
         c.close("}");
@@ -442,7 +439,13 @@ impl Emitter<'_> {
             c.open("Ok(Self {");
             for f in &s.fields {
                 let read = match (&f.default, input) {
-                    (Some(default), true) => format!(
+                    (Some(DefaultExpr::Typed(expr)), true) => format!(
+                        "{}(object, {}, {}, || {expr})?",
+                        self.rt(Rt::InputFieldOrElse),
+                        lit(&s.name),
+                        lit(&f.key),
+                    ),
+                    (Some(DefaultExpr::Value(default)), true) => format!(
                         "input_field_or_default(object, {}, {}, || {})?",
                         lit(&s.name),
                         lit(&f.key),
@@ -583,7 +586,7 @@ impl Emitter<'_> {
             c.open("match self {");
             for f in &s.fields {
                 c.line(&format!(
-                    "Self::{}(v) => {value}::object([({}, v.into_value())]),",
+                    "Self::{}(v) => {value}::object_unique([({}, v.into_value())]),",
                     f.rust,
                     lit(&f.key)
                 ));
@@ -1345,13 +1348,14 @@ impl Emitter<'_> {
                 self.rt(Rt::Value)
             )
         };
-        let any_default = self
-            .plan
-            .inputs
-            .iter()
-            .any(|s| !s.one_of && s.fields.iter().any(|f| f.default.is_some()));
-        if any_default {
-            let (value, object) = (self.rt(Rt::Value), object());
+        let any_value_default = self.plan.inputs.iter().any(|s| {
+            !s.one_of
+                && s.fields
+                    .iter()
+                    .any(|f| matches!(f.default, Some(DefaultExpr::Value(_))))
+        });
+        if any_value_default {
+            let (value, error, object) = (self.rt(Rt::Value), self.rt(Rt::Error), object());
             c.blank();
             c.doc(&["Input field `field`, or `default` when it is absent."]);
             c.list(
@@ -1364,14 +1368,14 @@ impl Emitter<'_> {
                 ],
                 &format!(") -> {} {{", self.result("T")),
             );
-            c.open("if object.contains_key(field) {");
+            c.open("match object.get(field) {");
+            c.open("Some(v) => T::from_value(v).map_err(|e| {");
             c.line(&format!(
-                "{}(object, type_name, field)",
-                self.rt(Rt::InputField)
+                "{error}::new(format!(\"{{type_name}}.{{field}}: {{e}}\")).with_code({}::BAD_USER_INPUT)",
+                self.rt(Rt::Codes)
             ));
-            c.close("} else {");
-            c.indent();
-            c.line("T::from_value(&default())");
+            c.close("}),");
+            c.line("None => T::from_value(&default()),");
             c.close("}");
             c.close("}");
         }
@@ -1428,14 +1432,14 @@ impl Emitter<'_> {
             ],
             &format!(") -> {} {{", self.result("T")),
         );
-        c.open("if object.contains_key(field) {");
+        c.open("match object.get(field) {");
+        c.open("Some(v) => T::from_value(v).map_err(|e| {");
         c.line(&format!(
-            "{}(object, type_name, field)",
-            self.rt(Rt::InputField)
+            "{error}::new(format!(\"{{type_name}}.{{field}}: {{e}}\")).with_code({}::BAD_USER_INPUT)",
+            self.rt(Rt::Codes)
         ));
-        c.close("} else {");
-        c.indent();
-        c.line("Err(missing_key(type_name))");
+        c.close("}),");
+        c.line("None => Err(missing_key(type_name)),");
         c.close("}");
         c.close("}");
         c.blank();

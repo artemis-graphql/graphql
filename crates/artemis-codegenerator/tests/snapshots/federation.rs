@@ -41,7 +41,10 @@ pub struct Account {
 
 impl IntoValue for Account {
     fn into_value(self) -> Value {
-        Value::object([("uid", self.uid.into_value()), ("balance", self.balance.into_value())])
+        Value::object_unique([
+            ("uid", self.uid.into_value()),
+            ("balance", self.balance.into_value()),
+        ])
     }
 }
 
@@ -111,7 +114,7 @@ pub struct Book {
 
 impl IntoValue for Book {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("title", self.title.into_value()),
             ("pages", self.pages.into_value()),
@@ -141,7 +144,7 @@ pub struct Org {
 
 impl IntoValue for Org {
     fn into_value(self) -> Value {
-        Value::object([("id", self.id.into_value()), ("name", self.name.into_value())])
+        Value::object_unique([("id", self.id.into_value()), ("name", self.name.into_value())])
     }
 }
 
@@ -168,7 +171,7 @@ pub struct Review {
 
 impl IntoValue for Review {
     fn into_value(self) -> Value {
-        Value::object([("id", self.id.into_value()), ("body", self.body.into_value())])
+        Value::object_unique([("id", self.id.into_value()), ("body", self.body.into_value())])
     }
 }
 
@@ -197,7 +200,7 @@ pub struct User {
 
 impl IntoValue for User {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("email", self.email.into_value()),
             ("org", self.org.into_value()),
@@ -652,10 +655,11 @@ fn key_field<T: FromValue>(
     type_name: &str,
     field: &str,
 ) -> Result<T, Error> {
-    if object.contains_key(field) {
-        input_field(object, type_name, field)
-    } else {
-        Err(missing_key(type_name))
+    match object.get(field) {
+        Some(v) => T::from_value(v).map_err(|e| {
+            Error::new(format!("{type_name}.{field}: {e}")).with_code(codes::BAD_USER_INPUT)
+        }),
+        None => Err(missing_key(type_name)),
     }
 }
 

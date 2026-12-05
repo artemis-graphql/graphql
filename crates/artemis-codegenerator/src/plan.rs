@@ -21,6 +21,17 @@ use crate::naming::{
 use crate::paths::{Paths, Rt};
 use crate::source::Source;
 
+/// How an input field's default value is emitted in `FromValue`.
+#[derive(Debug, Clone)]
+pub(crate) enum DefaultExpr {
+    /// Direct Rust expression of the field's type, passed to
+    /// `artemis_server::input_field_or_else` with zero `Value` round-trip.
+    Typed(String),
+    /// Fallback GraphQL `Value` decoded through `FromValue` (for custom
+    /// scalars or mapped types whose Rust constructor is unknown).
+    Value(Value),
+}
+
 /// A struct field (or a `oneOf` variant): its GraphQL name, Rust name and
 /// type, docs and default.
 #[derive(Debug, Clone)]
@@ -34,7 +45,7 @@ pub(crate) struct FieldItem {
     pub(crate) ref_ty: Option<String>,
     pub(crate) docs: Vec<String>,
     pub(crate) deprecated: Option<String>,
-    pub(crate) default: Option<Value>,
+    pub(crate) default: Option<DefaultExpr>,
 }
 
 #[derive(Debug)]
@@ -896,6 +907,129 @@ impl<'a> Planner<'a> {
         docs
     }
 
+    /// Build a direct Rust expression for `value` of GraphQL type `ty` (for
+    /// `input_field_or_else`), avoiding a temporary `Value` + `FromValue`
+    /// round-trip. Returns `None` for custom scalars, mapped types, `@oneOf`
+    /// inputs, or deprecated enum variants / fields (which fall back to
+    /// `input_field_or_default`).
+    #[allow(clippy::too_many_lines)]
+    fn typed_default(&self, ty: &TypeRef, boxed: bool, value: &Value) -> Option<String> {
+        let (non_null, inner) = match ty {
+            TypeRef::NonNull(inner) => (true, inner.as_ref()),
+            other => (false, other),
+        };
+        if matches!(value, Value::Null) {
+            return (!non_null).then(|| "None".to_owned());
+        }
+        let expr = match inner {
+            TypeRef::NonNull(_) => unreachable!("nested NonNull"),
+            TypeRef::List(elem) => {
+                let items: &[Value] = match value {
+                    Value::List(items) => items.as_slice(),
+                    other => std::slice::from_ref(other),
+                };
+                if items.is_empty() {
+                    format!("{}::new()", self.paths().get(Rt::Vec))
+                } else {
+                    let rendered: Option<Vec<String>> = items
+                        .iter()
+                        .map(|item| self.typed_default(elem, false, item))
+                        .collect();
+                    format!("vec![{}]", rendered?.join(", "))
+                }
+            }
+            TypeRef::Named(name) => {
+                let raw = match name.as_str() {
+                    "Int" if !self.config.scalars.contains_key(name) => {
+                        let i = i32::try_from(value.as_i64()?).ok()?;
+                        i.to_string()
+                    }
+                    "Float" if !self.config.scalars.contains_key(name) => {
+                        let f = value.as_f64()?;
+                        format!("{f:?}")
+                    }
+                    "Boolean" if !self.config.scalars.contains_key(name) => {
+                        value.as_bool()?.to_string()
+                    }
+                    "String" | "ID" if !self.config.scalars.contains_key(name) => {
+                        let Value::String(s) = value else {
+                            return None;
+                        };
+                        format!("{s:?}.to_owned()")
+                    }
+                    _ => {
+                        if self.mapped(name) {
+                            return None;
+                        }
+                        let def = self.model.get(name)?;
+                        match def.kind {
+                            Kind::Enum => {
+                                let Value::Enum(vname) = value else {
+                                    return None;
+                                };
+                                let mut namer = Namer::pascal();
+                                let mut variant = None;
+                                for v in &def.values {
+                                    let rust = namer.claim(&rust_type_ident(&pascal_case(&v.name)));
+                                    if v.name == *vname {
+                                        if v.deprecated.is_some() {
+                                            return None;
+                                        }
+                                        variant = Some(rust);
+                                        break;
+                                    }
+                                }
+                                format!("{}::{}", self.names[name], variant?)
+                            }
+                            Kind::InputObject if !def.one_of => {
+                                let Value::Object(map) = value else {
+                                    return None;
+                                };
+                                let mut namer = Namer::snake();
+                                let mut fields = Vec::with_capacity(def.input_fields.len());
+                                for f in &def.input_fields {
+                                    if f.deprecated.is_some() {
+                                        return None;
+                                    }
+                                    let rust = namer.claim(&rust_field_ident(&snake_case(&f.name)));
+                                    let f_boxed = self
+                                        .boxed_edges
+                                        .contains(&(def.name.clone(), f.name.clone()));
+                                    let f_expr = if let Some(v) = map.get(&f.name) {
+                                        self.typed_default(&f.ty, f_boxed, v)?
+                                    } else if let Some((def_val, _)) = &f.default {
+                                        self.typed_default(&f.ty, f_boxed, def_val)?
+                                    } else if !matches!(f.ty, TypeRef::NonNull(_)) {
+                                        "None".to_owned()
+                                    } else {
+                                        return None;
+                                    };
+                                    fields.push(format!("{rust}: {f_expr}"));
+                                }
+                                if fields.is_empty() {
+                                    format!("{} {{}}", self.names[name])
+                                } else {
+                                    format!("{} {{ {} }}", self.names[name], fields.join(", "))
+                                }
+                            }
+                            _ => return None,
+                        }
+                    }
+                };
+                if boxed {
+                    format!("{}::new({raw})", self.paths().get(Rt::Box))
+                } else {
+                    raw
+                }
+            }
+        };
+        Some(if non_null {
+            expr
+        } else {
+            format!("Some({expr})")
+        })
+    }
+
     /// The fields of an input object, or (`what` = `"argument"`) the
     /// arguments of a field.
     fn input_fields(
@@ -933,6 +1067,14 @@ impl<'a> Planner<'a> {
                     }
                     docs.push(format!("Default: `{text}`."));
                 }
+                let default = v.default.as_ref().map(|(value, _)| {
+                    if what == "field" && !one_of {
+                        self.typed_default(&ty, boxed, value)
+                            .map_or_else(|| DefaultExpr::Value(value.clone()), DefaultExpr::Typed)
+                    } else {
+                        DefaultExpr::Value(value.clone())
+                    }
+                });
                 FieldItem {
                     key: v.name.clone(),
                     rust,
@@ -940,7 +1082,7 @@ impl<'a> Planner<'a> {
                     ref_ty: None,
                     docs,
                     deprecated: v.deprecated.clone(),
-                    default: v.default.as_ref().map(|(value, _)| value.clone()),
+                    default,
                 }
             })
             .collect()

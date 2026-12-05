@@ -21,8 +21,8 @@
 use std::sync::Arc;
 use artemis_server::{
     Ctx, EntityCtx, Error, FromValue, FromValueRef, IntoValue, OrderedMap, Registration,
-    Representation, ServerBuilder, Value, codes, enum_value, input_field, input_field_ref,
-    input_object, unknown_enum_value,
+    Representation, ServerBuilder, Value, codes, enum_value, input_field, input_field_or_else,
+    input_field_ref, input_object, unknown_enum_value,
 };
 
 // ----------------------------------------------------------------------
@@ -1093,7 +1093,7 @@ pub struct Domain0Filter {
 
 impl IntoValue for Domain0Filter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("statuses", self.statuses.into_value()),
             ("search", self.search.into_value()),
             ("minScore", self.min_score.into_value()),
@@ -1107,11 +1107,11 @@ impl FromValue for Domain0Filter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain0Filter")?;
         Ok(Self {
-            statuses: input_field_or_default(object, "Domain0Filter", "statuses", || Value::List(vec![Value::Enum("ACTIVE".to_owned())]))?,
+            statuses: input_field_or_else(object, "Domain0Filter", "statuses", || Some(vec![Domain0Status::Active]))?,
             search: input_field(object, "Domain0Filter", "search")?,
-            min_score: input_field_or_default(object, "Domain0Filter", "minScore", || Value::Float(0.0))?,
-            limit: input_field_or_default(object, "Domain0Filter", "limit", || Value::Int(25))?,
-            include_archived: input_field_or_default(object, "Domain0Filter", "includeArchived", || Value::Boolean(false))?,
+            min_score: input_field_or_else(object, "Domain0Filter", "minScore", || Some(0.0))?,
+            limit: input_field_or_else(object, "Domain0Filter", "limit", || Some(25))?,
+            include_archived: input_field_or_else(object, "Domain0Filter", "includeArchived", || Some(false))?,
         })
     }
 }
@@ -1128,8 +1128,8 @@ pub enum Domain0Lookup {
 impl IntoValue for Domain0Lookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Slug(v) => Value::object([("slug", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Slug(v) => Value::object_unique([("slug", v.into_value())]),
         }
     }
 }
@@ -1171,7 +1171,7 @@ pub struct Domain10Filter {
 
 impl IntoValue for Domain10Filter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("statuses", self.statuses.into_value()),
             ("search", self.search.into_value()),
             ("minScore", self.min_score.into_value()),
@@ -1185,11 +1185,11 @@ impl FromValue for Domain10Filter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain10Filter")?;
         Ok(Self {
-            statuses: input_field_or_default(object, "Domain10Filter", "statuses", || Value::List(vec![Value::Enum("ACTIVE".to_owned())]))?,
+            statuses: input_field_or_else(object, "Domain10Filter", "statuses", || Some(vec![Domain10Status::Active]))?,
             search: input_field(object, "Domain10Filter", "search")?,
-            min_score: input_field_or_default(object, "Domain10Filter", "minScore", || Value::Float(0.0))?,
-            limit: input_field_or_default(object, "Domain10Filter", "limit", || Value::Int(25))?,
-            include_archived: input_field_or_default(object, "Domain10Filter", "includeArchived", || Value::Boolean(false))?,
+            min_score: input_field_or_else(object, "Domain10Filter", "minScore", || Some(0.0))?,
+            limit: input_field_or_else(object, "Domain10Filter", "limit", || Some(25))?,
+            include_archived: input_field_or_else(object, "Domain10Filter", "includeArchived", || Some(false))?,
         })
     }
 }
@@ -1206,8 +1206,8 @@ pub enum Domain10Lookup {
 impl IntoValue for Domain10Lookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Slug(v) => Value::object([("slug", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Slug(v) => Value::object_unique([("slug", v.into_value())]),
         }
     }
 }
@@ -1249,7 +1249,7 @@ pub struct Domain11Filter {
 
 impl IntoValue for Domain11Filter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("statuses", self.statuses.into_value()),
             ("search", self.search.into_value()),
             ("minScore", self.min_score.into_value()),
@@ -1263,11 +1263,11 @@ impl FromValue for Domain11Filter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain11Filter")?;
         Ok(Self {
-            statuses: input_field_or_default(object, "Domain11Filter", "statuses", || Value::List(vec![Value::Enum("ACTIVE".to_owned())]))?,
+            statuses: input_field_or_else(object, "Domain11Filter", "statuses", || Some(vec![Domain11Status::Active]))?,
             search: input_field(object, "Domain11Filter", "search")?,
-            min_score: input_field_or_default(object, "Domain11Filter", "minScore", || Value::Float(0.0))?,
-            limit: input_field_or_default(object, "Domain11Filter", "limit", || Value::Int(25))?,
-            include_archived: input_field_or_default(object, "Domain11Filter", "includeArchived", || Value::Boolean(false))?,
+            min_score: input_field_or_else(object, "Domain11Filter", "minScore", || Some(0.0))?,
+            limit: input_field_or_else(object, "Domain11Filter", "limit", || Some(25))?,
+            include_archived: input_field_or_else(object, "Domain11Filter", "includeArchived", || Some(false))?,
         })
     }
 }
@@ -1284,8 +1284,8 @@ pub enum Domain11Lookup {
 impl IntoValue for Domain11Lookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Slug(v) => Value::object([("slug", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Slug(v) => Value::object_unique([("slug", v.into_value())]),
         }
     }
 }
@@ -1327,7 +1327,7 @@ pub struct Domain12Filter {
 
 impl IntoValue for Domain12Filter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("statuses", self.statuses.into_value()),
             ("search", self.search.into_value()),
             ("minScore", self.min_score.into_value()),
@@ -1341,11 +1341,11 @@ impl FromValue for Domain12Filter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain12Filter")?;
         Ok(Self {
-            statuses: input_field_or_default(object, "Domain12Filter", "statuses", || Value::List(vec![Value::Enum("ACTIVE".to_owned())]))?,
+            statuses: input_field_or_else(object, "Domain12Filter", "statuses", || Some(vec![Domain12Status::Active]))?,
             search: input_field(object, "Domain12Filter", "search")?,
-            min_score: input_field_or_default(object, "Domain12Filter", "minScore", || Value::Float(0.0))?,
-            limit: input_field_or_default(object, "Domain12Filter", "limit", || Value::Int(25))?,
-            include_archived: input_field_or_default(object, "Domain12Filter", "includeArchived", || Value::Boolean(false))?,
+            min_score: input_field_or_else(object, "Domain12Filter", "minScore", || Some(0.0))?,
+            limit: input_field_or_else(object, "Domain12Filter", "limit", || Some(25))?,
+            include_archived: input_field_or_else(object, "Domain12Filter", "includeArchived", || Some(false))?,
         })
     }
 }
@@ -1362,8 +1362,8 @@ pub enum Domain12Lookup {
 impl IntoValue for Domain12Lookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Slug(v) => Value::object([("slug", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Slug(v) => Value::object_unique([("slug", v.into_value())]),
         }
     }
 }
@@ -1405,7 +1405,7 @@ pub struct Domain13Filter {
 
 impl IntoValue for Domain13Filter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("statuses", self.statuses.into_value()),
             ("search", self.search.into_value()),
             ("minScore", self.min_score.into_value()),
@@ -1419,11 +1419,11 @@ impl FromValue for Domain13Filter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain13Filter")?;
         Ok(Self {
-            statuses: input_field_or_default(object, "Domain13Filter", "statuses", || Value::List(vec![Value::Enum("ACTIVE".to_owned())]))?,
+            statuses: input_field_or_else(object, "Domain13Filter", "statuses", || Some(vec![Domain13Status::Active]))?,
             search: input_field(object, "Domain13Filter", "search")?,
-            min_score: input_field_or_default(object, "Domain13Filter", "minScore", || Value::Float(0.0))?,
-            limit: input_field_or_default(object, "Domain13Filter", "limit", || Value::Int(25))?,
-            include_archived: input_field_or_default(object, "Domain13Filter", "includeArchived", || Value::Boolean(false))?,
+            min_score: input_field_or_else(object, "Domain13Filter", "minScore", || Some(0.0))?,
+            limit: input_field_or_else(object, "Domain13Filter", "limit", || Some(25))?,
+            include_archived: input_field_or_else(object, "Domain13Filter", "includeArchived", || Some(false))?,
         })
     }
 }
@@ -1440,8 +1440,8 @@ pub enum Domain13Lookup {
 impl IntoValue for Domain13Lookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Slug(v) => Value::object([("slug", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Slug(v) => Value::object_unique([("slug", v.into_value())]),
         }
     }
 }
@@ -1483,7 +1483,7 @@ pub struct Domain14Filter {
 
 impl IntoValue for Domain14Filter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("statuses", self.statuses.into_value()),
             ("search", self.search.into_value()),
             ("minScore", self.min_score.into_value()),
@@ -1497,11 +1497,11 @@ impl FromValue for Domain14Filter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain14Filter")?;
         Ok(Self {
-            statuses: input_field_or_default(object, "Domain14Filter", "statuses", || Value::List(vec![Value::Enum("ACTIVE".to_owned())]))?,
+            statuses: input_field_or_else(object, "Domain14Filter", "statuses", || Some(vec![Domain14Status::Active]))?,
             search: input_field(object, "Domain14Filter", "search")?,
-            min_score: input_field_or_default(object, "Domain14Filter", "minScore", || Value::Float(0.0))?,
-            limit: input_field_or_default(object, "Domain14Filter", "limit", || Value::Int(25))?,
-            include_archived: input_field_or_default(object, "Domain14Filter", "includeArchived", || Value::Boolean(false))?,
+            min_score: input_field_or_else(object, "Domain14Filter", "minScore", || Some(0.0))?,
+            limit: input_field_or_else(object, "Domain14Filter", "limit", || Some(25))?,
+            include_archived: input_field_or_else(object, "Domain14Filter", "includeArchived", || Some(false))?,
         })
     }
 }
@@ -1518,8 +1518,8 @@ pub enum Domain14Lookup {
 impl IntoValue for Domain14Lookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Slug(v) => Value::object([("slug", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Slug(v) => Value::object_unique([("slug", v.into_value())]),
         }
     }
 }
@@ -1561,7 +1561,7 @@ pub struct Domain15Filter {
 
 impl IntoValue for Domain15Filter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("statuses", self.statuses.into_value()),
             ("search", self.search.into_value()),
             ("minScore", self.min_score.into_value()),
@@ -1575,11 +1575,11 @@ impl FromValue for Domain15Filter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain15Filter")?;
         Ok(Self {
-            statuses: input_field_or_default(object, "Domain15Filter", "statuses", || Value::List(vec![Value::Enum("ACTIVE".to_owned())]))?,
+            statuses: input_field_or_else(object, "Domain15Filter", "statuses", || Some(vec![Domain15Status::Active]))?,
             search: input_field(object, "Domain15Filter", "search")?,
-            min_score: input_field_or_default(object, "Domain15Filter", "minScore", || Value::Float(0.0))?,
-            limit: input_field_or_default(object, "Domain15Filter", "limit", || Value::Int(25))?,
-            include_archived: input_field_or_default(object, "Domain15Filter", "includeArchived", || Value::Boolean(false))?,
+            min_score: input_field_or_else(object, "Domain15Filter", "minScore", || Some(0.0))?,
+            limit: input_field_or_else(object, "Domain15Filter", "limit", || Some(25))?,
+            include_archived: input_field_or_else(object, "Domain15Filter", "includeArchived", || Some(false))?,
         })
     }
 }
@@ -1596,8 +1596,8 @@ pub enum Domain15Lookup {
 impl IntoValue for Domain15Lookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Slug(v) => Value::object([("slug", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Slug(v) => Value::object_unique([("slug", v.into_value())]),
         }
     }
 }
@@ -1639,7 +1639,7 @@ pub struct Domain16Filter {
 
 impl IntoValue for Domain16Filter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("statuses", self.statuses.into_value()),
             ("search", self.search.into_value()),
             ("minScore", self.min_score.into_value()),
@@ -1653,11 +1653,11 @@ impl FromValue for Domain16Filter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain16Filter")?;
         Ok(Self {
-            statuses: input_field_or_default(object, "Domain16Filter", "statuses", || Value::List(vec![Value::Enum("ACTIVE".to_owned())]))?,
+            statuses: input_field_or_else(object, "Domain16Filter", "statuses", || Some(vec![Domain16Status::Active]))?,
             search: input_field(object, "Domain16Filter", "search")?,
-            min_score: input_field_or_default(object, "Domain16Filter", "minScore", || Value::Float(0.0))?,
-            limit: input_field_or_default(object, "Domain16Filter", "limit", || Value::Int(25))?,
-            include_archived: input_field_or_default(object, "Domain16Filter", "includeArchived", || Value::Boolean(false))?,
+            min_score: input_field_or_else(object, "Domain16Filter", "minScore", || Some(0.0))?,
+            limit: input_field_or_else(object, "Domain16Filter", "limit", || Some(25))?,
+            include_archived: input_field_or_else(object, "Domain16Filter", "includeArchived", || Some(false))?,
         })
     }
 }
@@ -1674,8 +1674,8 @@ pub enum Domain16Lookup {
 impl IntoValue for Domain16Lookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Slug(v) => Value::object([("slug", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Slug(v) => Value::object_unique([("slug", v.into_value())]),
         }
     }
 }
@@ -1717,7 +1717,7 @@ pub struct Domain17Filter {
 
 impl IntoValue for Domain17Filter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("statuses", self.statuses.into_value()),
             ("search", self.search.into_value()),
             ("minScore", self.min_score.into_value()),
@@ -1731,11 +1731,11 @@ impl FromValue for Domain17Filter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain17Filter")?;
         Ok(Self {
-            statuses: input_field_or_default(object, "Domain17Filter", "statuses", || Value::List(vec![Value::Enum("ACTIVE".to_owned())]))?,
+            statuses: input_field_or_else(object, "Domain17Filter", "statuses", || Some(vec![Domain17Status::Active]))?,
             search: input_field(object, "Domain17Filter", "search")?,
-            min_score: input_field_or_default(object, "Domain17Filter", "minScore", || Value::Float(0.0))?,
-            limit: input_field_or_default(object, "Domain17Filter", "limit", || Value::Int(25))?,
-            include_archived: input_field_or_default(object, "Domain17Filter", "includeArchived", || Value::Boolean(false))?,
+            min_score: input_field_or_else(object, "Domain17Filter", "minScore", || Some(0.0))?,
+            limit: input_field_or_else(object, "Domain17Filter", "limit", || Some(25))?,
+            include_archived: input_field_or_else(object, "Domain17Filter", "includeArchived", || Some(false))?,
         })
     }
 }
@@ -1752,8 +1752,8 @@ pub enum Domain17Lookup {
 impl IntoValue for Domain17Lookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Slug(v) => Value::object([("slug", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Slug(v) => Value::object_unique([("slug", v.into_value())]),
         }
     }
 }
@@ -1795,7 +1795,7 @@ pub struct Domain18Filter {
 
 impl IntoValue for Domain18Filter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("statuses", self.statuses.into_value()),
             ("search", self.search.into_value()),
             ("minScore", self.min_score.into_value()),
@@ -1809,11 +1809,11 @@ impl FromValue for Domain18Filter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain18Filter")?;
         Ok(Self {
-            statuses: input_field_or_default(object, "Domain18Filter", "statuses", || Value::List(vec![Value::Enum("ACTIVE".to_owned())]))?,
+            statuses: input_field_or_else(object, "Domain18Filter", "statuses", || Some(vec![Domain18Status::Active]))?,
             search: input_field(object, "Domain18Filter", "search")?,
-            min_score: input_field_or_default(object, "Domain18Filter", "minScore", || Value::Float(0.0))?,
-            limit: input_field_or_default(object, "Domain18Filter", "limit", || Value::Int(25))?,
-            include_archived: input_field_or_default(object, "Domain18Filter", "includeArchived", || Value::Boolean(false))?,
+            min_score: input_field_or_else(object, "Domain18Filter", "minScore", || Some(0.0))?,
+            limit: input_field_or_else(object, "Domain18Filter", "limit", || Some(25))?,
+            include_archived: input_field_or_else(object, "Domain18Filter", "includeArchived", || Some(false))?,
         })
     }
 }
@@ -1830,8 +1830,8 @@ pub enum Domain18Lookup {
 impl IntoValue for Domain18Lookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Slug(v) => Value::object([("slug", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Slug(v) => Value::object_unique([("slug", v.into_value())]),
         }
     }
 }
@@ -1873,7 +1873,7 @@ pub struct Domain19Filter {
 
 impl IntoValue for Domain19Filter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("statuses", self.statuses.into_value()),
             ("search", self.search.into_value()),
             ("minScore", self.min_score.into_value()),
@@ -1887,11 +1887,11 @@ impl FromValue for Domain19Filter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain19Filter")?;
         Ok(Self {
-            statuses: input_field_or_default(object, "Domain19Filter", "statuses", || Value::List(vec![Value::Enum("ACTIVE".to_owned())]))?,
+            statuses: input_field_or_else(object, "Domain19Filter", "statuses", || Some(vec![Domain19Status::Active]))?,
             search: input_field(object, "Domain19Filter", "search")?,
-            min_score: input_field_or_default(object, "Domain19Filter", "minScore", || Value::Float(0.0))?,
-            limit: input_field_or_default(object, "Domain19Filter", "limit", || Value::Int(25))?,
-            include_archived: input_field_or_default(object, "Domain19Filter", "includeArchived", || Value::Boolean(false))?,
+            min_score: input_field_or_else(object, "Domain19Filter", "minScore", || Some(0.0))?,
+            limit: input_field_or_else(object, "Domain19Filter", "limit", || Some(25))?,
+            include_archived: input_field_or_else(object, "Domain19Filter", "includeArchived", || Some(false))?,
         })
     }
 }
@@ -1908,8 +1908,8 @@ pub enum Domain19Lookup {
 impl IntoValue for Domain19Lookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Slug(v) => Value::object([("slug", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Slug(v) => Value::object_unique([("slug", v.into_value())]),
         }
     }
 }
@@ -1951,7 +1951,7 @@ pub struct Domain1Filter {
 
 impl IntoValue for Domain1Filter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("statuses", self.statuses.into_value()),
             ("search", self.search.into_value()),
             ("minScore", self.min_score.into_value()),
@@ -1965,11 +1965,11 @@ impl FromValue for Domain1Filter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain1Filter")?;
         Ok(Self {
-            statuses: input_field_or_default(object, "Domain1Filter", "statuses", || Value::List(vec![Value::Enum("ACTIVE".to_owned())]))?,
+            statuses: input_field_or_else(object, "Domain1Filter", "statuses", || Some(vec![Domain1Status::Active]))?,
             search: input_field(object, "Domain1Filter", "search")?,
-            min_score: input_field_or_default(object, "Domain1Filter", "minScore", || Value::Float(0.0))?,
-            limit: input_field_or_default(object, "Domain1Filter", "limit", || Value::Int(25))?,
-            include_archived: input_field_or_default(object, "Domain1Filter", "includeArchived", || Value::Boolean(false))?,
+            min_score: input_field_or_else(object, "Domain1Filter", "minScore", || Some(0.0))?,
+            limit: input_field_or_else(object, "Domain1Filter", "limit", || Some(25))?,
+            include_archived: input_field_or_else(object, "Domain1Filter", "includeArchived", || Some(false))?,
         })
     }
 }
@@ -1986,8 +1986,8 @@ pub enum Domain1Lookup {
 impl IntoValue for Domain1Lookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Slug(v) => Value::object([("slug", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Slug(v) => Value::object_unique([("slug", v.into_value())]),
         }
     }
 }
@@ -2029,7 +2029,7 @@ pub struct Domain20Filter {
 
 impl IntoValue for Domain20Filter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("statuses", self.statuses.into_value()),
             ("search", self.search.into_value()),
             ("minScore", self.min_score.into_value()),
@@ -2043,11 +2043,11 @@ impl FromValue for Domain20Filter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain20Filter")?;
         Ok(Self {
-            statuses: input_field_or_default(object, "Domain20Filter", "statuses", || Value::List(vec![Value::Enum("ACTIVE".to_owned())]))?,
+            statuses: input_field_or_else(object, "Domain20Filter", "statuses", || Some(vec![Domain20Status::Active]))?,
             search: input_field(object, "Domain20Filter", "search")?,
-            min_score: input_field_or_default(object, "Domain20Filter", "minScore", || Value::Float(0.0))?,
-            limit: input_field_or_default(object, "Domain20Filter", "limit", || Value::Int(25))?,
-            include_archived: input_field_or_default(object, "Domain20Filter", "includeArchived", || Value::Boolean(false))?,
+            min_score: input_field_or_else(object, "Domain20Filter", "minScore", || Some(0.0))?,
+            limit: input_field_or_else(object, "Domain20Filter", "limit", || Some(25))?,
+            include_archived: input_field_or_else(object, "Domain20Filter", "includeArchived", || Some(false))?,
         })
     }
 }
@@ -2064,8 +2064,8 @@ pub enum Domain20Lookup {
 impl IntoValue for Domain20Lookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Slug(v) => Value::object([("slug", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Slug(v) => Value::object_unique([("slug", v.into_value())]),
         }
     }
 }
@@ -2107,7 +2107,7 @@ pub struct Domain21Filter {
 
 impl IntoValue for Domain21Filter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("statuses", self.statuses.into_value()),
             ("search", self.search.into_value()),
             ("minScore", self.min_score.into_value()),
@@ -2121,11 +2121,11 @@ impl FromValue for Domain21Filter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain21Filter")?;
         Ok(Self {
-            statuses: input_field_or_default(object, "Domain21Filter", "statuses", || Value::List(vec![Value::Enum("ACTIVE".to_owned())]))?,
+            statuses: input_field_or_else(object, "Domain21Filter", "statuses", || Some(vec![Domain21Status::Active]))?,
             search: input_field(object, "Domain21Filter", "search")?,
-            min_score: input_field_or_default(object, "Domain21Filter", "minScore", || Value::Float(0.0))?,
-            limit: input_field_or_default(object, "Domain21Filter", "limit", || Value::Int(25))?,
-            include_archived: input_field_or_default(object, "Domain21Filter", "includeArchived", || Value::Boolean(false))?,
+            min_score: input_field_or_else(object, "Domain21Filter", "minScore", || Some(0.0))?,
+            limit: input_field_or_else(object, "Domain21Filter", "limit", || Some(25))?,
+            include_archived: input_field_or_else(object, "Domain21Filter", "includeArchived", || Some(false))?,
         })
     }
 }
@@ -2142,8 +2142,8 @@ pub enum Domain21Lookup {
 impl IntoValue for Domain21Lookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Slug(v) => Value::object([("slug", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Slug(v) => Value::object_unique([("slug", v.into_value())]),
         }
     }
 }
@@ -2185,7 +2185,7 @@ pub struct Domain22Filter {
 
 impl IntoValue for Domain22Filter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("statuses", self.statuses.into_value()),
             ("search", self.search.into_value()),
             ("minScore", self.min_score.into_value()),
@@ -2199,11 +2199,11 @@ impl FromValue for Domain22Filter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain22Filter")?;
         Ok(Self {
-            statuses: input_field_or_default(object, "Domain22Filter", "statuses", || Value::List(vec![Value::Enum("ACTIVE".to_owned())]))?,
+            statuses: input_field_or_else(object, "Domain22Filter", "statuses", || Some(vec![Domain22Status::Active]))?,
             search: input_field(object, "Domain22Filter", "search")?,
-            min_score: input_field_or_default(object, "Domain22Filter", "minScore", || Value::Float(0.0))?,
-            limit: input_field_or_default(object, "Domain22Filter", "limit", || Value::Int(25))?,
-            include_archived: input_field_or_default(object, "Domain22Filter", "includeArchived", || Value::Boolean(false))?,
+            min_score: input_field_or_else(object, "Domain22Filter", "minScore", || Some(0.0))?,
+            limit: input_field_or_else(object, "Domain22Filter", "limit", || Some(25))?,
+            include_archived: input_field_or_else(object, "Domain22Filter", "includeArchived", || Some(false))?,
         })
     }
 }
@@ -2220,8 +2220,8 @@ pub enum Domain22Lookup {
 impl IntoValue for Domain22Lookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Slug(v) => Value::object([("slug", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Slug(v) => Value::object_unique([("slug", v.into_value())]),
         }
     }
 }
@@ -2263,7 +2263,7 @@ pub struct Domain23Filter {
 
 impl IntoValue for Domain23Filter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("statuses", self.statuses.into_value()),
             ("search", self.search.into_value()),
             ("minScore", self.min_score.into_value()),
@@ -2277,11 +2277,11 @@ impl FromValue for Domain23Filter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain23Filter")?;
         Ok(Self {
-            statuses: input_field_or_default(object, "Domain23Filter", "statuses", || Value::List(vec![Value::Enum("ACTIVE".to_owned())]))?,
+            statuses: input_field_or_else(object, "Domain23Filter", "statuses", || Some(vec![Domain23Status::Active]))?,
             search: input_field(object, "Domain23Filter", "search")?,
-            min_score: input_field_or_default(object, "Domain23Filter", "minScore", || Value::Float(0.0))?,
-            limit: input_field_or_default(object, "Domain23Filter", "limit", || Value::Int(25))?,
-            include_archived: input_field_or_default(object, "Domain23Filter", "includeArchived", || Value::Boolean(false))?,
+            min_score: input_field_or_else(object, "Domain23Filter", "minScore", || Some(0.0))?,
+            limit: input_field_or_else(object, "Domain23Filter", "limit", || Some(25))?,
+            include_archived: input_field_or_else(object, "Domain23Filter", "includeArchived", || Some(false))?,
         })
     }
 }
@@ -2298,8 +2298,8 @@ pub enum Domain23Lookup {
 impl IntoValue for Domain23Lookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Slug(v) => Value::object([("slug", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Slug(v) => Value::object_unique([("slug", v.into_value())]),
         }
     }
 }
@@ -2341,7 +2341,7 @@ pub struct Domain24Filter {
 
 impl IntoValue for Domain24Filter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("statuses", self.statuses.into_value()),
             ("search", self.search.into_value()),
             ("minScore", self.min_score.into_value()),
@@ -2355,11 +2355,11 @@ impl FromValue for Domain24Filter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain24Filter")?;
         Ok(Self {
-            statuses: input_field_or_default(object, "Domain24Filter", "statuses", || Value::List(vec![Value::Enum("ACTIVE".to_owned())]))?,
+            statuses: input_field_or_else(object, "Domain24Filter", "statuses", || Some(vec![Domain24Status::Active]))?,
             search: input_field(object, "Domain24Filter", "search")?,
-            min_score: input_field_or_default(object, "Domain24Filter", "minScore", || Value::Float(0.0))?,
-            limit: input_field_or_default(object, "Domain24Filter", "limit", || Value::Int(25))?,
-            include_archived: input_field_or_default(object, "Domain24Filter", "includeArchived", || Value::Boolean(false))?,
+            min_score: input_field_or_else(object, "Domain24Filter", "minScore", || Some(0.0))?,
+            limit: input_field_or_else(object, "Domain24Filter", "limit", || Some(25))?,
+            include_archived: input_field_or_else(object, "Domain24Filter", "includeArchived", || Some(false))?,
         })
     }
 }
@@ -2376,8 +2376,8 @@ pub enum Domain24Lookup {
 impl IntoValue for Domain24Lookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Slug(v) => Value::object([("slug", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Slug(v) => Value::object_unique([("slug", v.into_value())]),
         }
     }
 }
@@ -2419,7 +2419,7 @@ pub struct Domain2Filter {
 
 impl IntoValue for Domain2Filter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("statuses", self.statuses.into_value()),
             ("search", self.search.into_value()),
             ("minScore", self.min_score.into_value()),
@@ -2433,11 +2433,11 @@ impl FromValue for Domain2Filter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain2Filter")?;
         Ok(Self {
-            statuses: input_field_or_default(object, "Domain2Filter", "statuses", || Value::List(vec![Value::Enum("ACTIVE".to_owned())]))?,
+            statuses: input_field_or_else(object, "Domain2Filter", "statuses", || Some(vec![Domain2Status::Active]))?,
             search: input_field(object, "Domain2Filter", "search")?,
-            min_score: input_field_or_default(object, "Domain2Filter", "minScore", || Value::Float(0.0))?,
-            limit: input_field_or_default(object, "Domain2Filter", "limit", || Value::Int(25))?,
-            include_archived: input_field_or_default(object, "Domain2Filter", "includeArchived", || Value::Boolean(false))?,
+            min_score: input_field_or_else(object, "Domain2Filter", "minScore", || Some(0.0))?,
+            limit: input_field_or_else(object, "Domain2Filter", "limit", || Some(25))?,
+            include_archived: input_field_or_else(object, "Domain2Filter", "includeArchived", || Some(false))?,
         })
     }
 }
@@ -2454,8 +2454,8 @@ pub enum Domain2Lookup {
 impl IntoValue for Domain2Lookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Slug(v) => Value::object([("slug", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Slug(v) => Value::object_unique([("slug", v.into_value())]),
         }
     }
 }
@@ -2497,7 +2497,7 @@ pub struct Domain3Filter {
 
 impl IntoValue for Domain3Filter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("statuses", self.statuses.into_value()),
             ("search", self.search.into_value()),
             ("minScore", self.min_score.into_value()),
@@ -2511,11 +2511,11 @@ impl FromValue for Domain3Filter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain3Filter")?;
         Ok(Self {
-            statuses: input_field_or_default(object, "Domain3Filter", "statuses", || Value::List(vec![Value::Enum("ACTIVE".to_owned())]))?,
+            statuses: input_field_or_else(object, "Domain3Filter", "statuses", || Some(vec![Domain3Status::Active]))?,
             search: input_field(object, "Domain3Filter", "search")?,
-            min_score: input_field_or_default(object, "Domain3Filter", "minScore", || Value::Float(0.0))?,
-            limit: input_field_or_default(object, "Domain3Filter", "limit", || Value::Int(25))?,
-            include_archived: input_field_or_default(object, "Domain3Filter", "includeArchived", || Value::Boolean(false))?,
+            min_score: input_field_or_else(object, "Domain3Filter", "minScore", || Some(0.0))?,
+            limit: input_field_or_else(object, "Domain3Filter", "limit", || Some(25))?,
+            include_archived: input_field_or_else(object, "Domain3Filter", "includeArchived", || Some(false))?,
         })
     }
 }
@@ -2532,8 +2532,8 @@ pub enum Domain3Lookup {
 impl IntoValue for Domain3Lookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Slug(v) => Value::object([("slug", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Slug(v) => Value::object_unique([("slug", v.into_value())]),
         }
     }
 }
@@ -2575,7 +2575,7 @@ pub struct Domain4Filter {
 
 impl IntoValue for Domain4Filter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("statuses", self.statuses.into_value()),
             ("search", self.search.into_value()),
             ("minScore", self.min_score.into_value()),
@@ -2589,11 +2589,11 @@ impl FromValue for Domain4Filter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain4Filter")?;
         Ok(Self {
-            statuses: input_field_or_default(object, "Domain4Filter", "statuses", || Value::List(vec![Value::Enum("ACTIVE".to_owned())]))?,
+            statuses: input_field_or_else(object, "Domain4Filter", "statuses", || Some(vec![Domain4Status::Active]))?,
             search: input_field(object, "Domain4Filter", "search")?,
-            min_score: input_field_or_default(object, "Domain4Filter", "minScore", || Value::Float(0.0))?,
-            limit: input_field_or_default(object, "Domain4Filter", "limit", || Value::Int(25))?,
-            include_archived: input_field_or_default(object, "Domain4Filter", "includeArchived", || Value::Boolean(false))?,
+            min_score: input_field_or_else(object, "Domain4Filter", "minScore", || Some(0.0))?,
+            limit: input_field_or_else(object, "Domain4Filter", "limit", || Some(25))?,
+            include_archived: input_field_or_else(object, "Domain4Filter", "includeArchived", || Some(false))?,
         })
     }
 }
@@ -2610,8 +2610,8 @@ pub enum Domain4Lookup {
 impl IntoValue for Domain4Lookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Slug(v) => Value::object([("slug", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Slug(v) => Value::object_unique([("slug", v.into_value())]),
         }
     }
 }
@@ -2653,7 +2653,7 @@ pub struct Domain5Filter {
 
 impl IntoValue for Domain5Filter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("statuses", self.statuses.into_value()),
             ("search", self.search.into_value()),
             ("minScore", self.min_score.into_value()),
@@ -2667,11 +2667,11 @@ impl FromValue for Domain5Filter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain5Filter")?;
         Ok(Self {
-            statuses: input_field_or_default(object, "Domain5Filter", "statuses", || Value::List(vec![Value::Enum("ACTIVE".to_owned())]))?,
+            statuses: input_field_or_else(object, "Domain5Filter", "statuses", || Some(vec![Domain5Status::Active]))?,
             search: input_field(object, "Domain5Filter", "search")?,
-            min_score: input_field_or_default(object, "Domain5Filter", "minScore", || Value::Float(0.0))?,
-            limit: input_field_or_default(object, "Domain5Filter", "limit", || Value::Int(25))?,
-            include_archived: input_field_or_default(object, "Domain5Filter", "includeArchived", || Value::Boolean(false))?,
+            min_score: input_field_or_else(object, "Domain5Filter", "minScore", || Some(0.0))?,
+            limit: input_field_or_else(object, "Domain5Filter", "limit", || Some(25))?,
+            include_archived: input_field_or_else(object, "Domain5Filter", "includeArchived", || Some(false))?,
         })
     }
 }
@@ -2688,8 +2688,8 @@ pub enum Domain5Lookup {
 impl IntoValue for Domain5Lookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Slug(v) => Value::object([("slug", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Slug(v) => Value::object_unique([("slug", v.into_value())]),
         }
     }
 }
@@ -2731,7 +2731,7 @@ pub struct Domain6Filter {
 
 impl IntoValue for Domain6Filter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("statuses", self.statuses.into_value()),
             ("search", self.search.into_value()),
             ("minScore", self.min_score.into_value()),
@@ -2745,11 +2745,11 @@ impl FromValue for Domain6Filter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain6Filter")?;
         Ok(Self {
-            statuses: input_field_or_default(object, "Domain6Filter", "statuses", || Value::List(vec![Value::Enum("ACTIVE".to_owned())]))?,
+            statuses: input_field_or_else(object, "Domain6Filter", "statuses", || Some(vec![Domain6Status::Active]))?,
             search: input_field(object, "Domain6Filter", "search")?,
-            min_score: input_field_or_default(object, "Domain6Filter", "minScore", || Value::Float(0.0))?,
-            limit: input_field_or_default(object, "Domain6Filter", "limit", || Value::Int(25))?,
-            include_archived: input_field_or_default(object, "Domain6Filter", "includeArchived", || Value::Boolean(false))?,
+            min_score: input_field_or_else(object, "Domain6Filter", "minScore", || Some(0.0))?,
+            limit: input_field_or_else(object, "Domain6Filter", "limit", || Some(25))?,
+            include_archived: input_field_or_else(object, "Domain6Filter", "includeArchived", || Some(false))?,
         })
     }
 }
@@ -2766,8 +2766,8 @@ pub enum Domain6Lookup {
 impl IntoValue for Domain6Lookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Slug(v) => Value::object([("slug", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Slug(v) => Value::object_unique([("slug", v.into_value())]),
         }
     }
 }
@@ -2809,7 +2809,7 @@ pub struct Domain7Filter {
 
 impl IntoValue for Domain7Filter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("statuses", self.statuses.into_value()),
             ("search", self.search.into_value()),
             ("minScore", self.min_score.into_value()),
@@ -2823,11 +2823,11 @@ impl FromValue for Domain7Filter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain7Filter")?;
         Ok(Self {
-            statuses: input_field_or_default(object, "Domain7Filter", "statuses", || Value::List(vec![Value::Enum("ACTIVE".to_owned())]))?,
+            statuses: input_field_or_else(object, "Domain7Filter", "statuses", || Some(vec![Domain7Status::Active]))?,
             search: input_field(object, "Domain7Filter", "search")?,
-            min_score: input_field_or_default(object, "Domain7Filter", "minScore", || Value::Float(0.0))?,
-            limit: input_field_or_default(object, "Domain7Filter", "limit", || Value::Int(25))?,
-            include_archived: input_field_or_default(object, "Domain7Filter", "includeArchived", || Value::Boolean(false))?,
+            min_score: input_field_or_else(object, "Domain7Filter", "minScore", || Some(0.0))?,
+            limit: input_field_or_else(object, "Domain7Filter", "limit", || Some(25))?,
+            include_archived: input_field_or_else(object, "Domain7Filter", "includeArchived", || Some(false))?,
         })
     }
 }
@@ -2844,8 +2844,8 @@ pub enum Domain7Lookup {
 impl IntoValue for Domain7Lookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Slug(v) => Value::object([("slug", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Slug(v) => Value::object_unique([("slug", v.into_value())]),
         }
     }
 }
@@ -2887,7 +2887,7 @@ pub struct Domain8Filter {
 
 impl IntoValue for Domain8Filter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("statuses", self.statuses.into_value()),
             ("search", self.search.into_value()),
             ("minScore", self.min_score.into_value()),
@@ -2901,11 +2901,11 @@ impl FromValue for Domain8Filter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain8Filter")?;
         Ok(Self {
-            statuses: input_field_or_default(object, "Domain8Filter", "statuses", || Value::List(vec![Value::Enum("ACTIVE".to_owned())]))?,
+            statuses: input_field_or_else(object, "Domain8Filter", "statuses", || Some(vec![Domain8Status::Active]))?,
             search: input_field(object, "Domain8Filter", "search")?,
-            min_score: input_field_or_default(object, "Domain8Filter", "minScore", || Value::Float(0.0))?,
-            limit: input_field_or_default(object, "Domain8Filter", "limit", || Value::Int(25))?,
-            include_archived: input_field_or_default(object, "Domain8Filter", "includeArchived", || Value::Boolean(false))?,
+            min_score: input_field_or_else(object, "Domain8Filter", "minScore", || Some(0.0))?,
+            limit: input_field_or_else(object, "Domain8Filter", "limit", || Some(25))?,
+            include_archived: input_field_or_else(object, "Domain8Filter", "includeArchived", || Some(false))?,
         })
     }
 }
@@ -2922,8 +2922,8 @@ pub enum Domain8Lookup {
 impl IntoValue for Domain8Lookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Slug(v) => Value::object([("slug", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Slug(v) => Value::object_unique([("slug", v.into_value())]),
         }
     }
 }
@@ -2965,7 +2965,7 @@ pub struct Domain9Filter {
 
 impl IntoValue for Domain9Filter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("statuses", self.statuses.into_value()),
             ("search", self.search.into_value()),
             ("minScore", self.min_score.into_value()),
@@ -2979,11 +2979,11 @@ impl FromValue for Domain9Filter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain9Filter")?;
         Ok(Self {
-            statuses: input_field_or_default(object, "Domain9Filter", "statuses", || Value::List(vec![Value::Enum("ACTIVE".to_owned())]))?,
+            statuses: input_field_or_else(object, "Domain9Filter", "statuses", || Some(vec![Domain9Status::Active]))?,
             search: input_field(object, "Domain9Filter", "search")?,
-            min_score: input_field_or_default(object, "Domain9Filter", "minScore", || Value::Float(0.0))?,
-            limit: input_field_or_default(object, "Domain9Filter", "limit", || Value::Int(25))?,
-            include_archived: input_field_or_default(object, "Domain9Filter", "includeArchived", || Value::Boolean(false))?,
+            min_score: input_field_or_else(object, "Domain9Filter", "minScore", || Some(0.0))?,
+            limit: input_field_or_else(object, "Domain9Filter", "limit", || Some(25))?,
+            include_archived: input_field_or_else(object, "Domain9Filter", "includeArchived", || Some(false))?,
         })
     }
 }
@@ -3000,8 +3000,8 @@ pub enum Domain9Lookup {
 impl IntoValue for Domain9Lookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Slug(v) => Value::object([("slug", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Slug(v) => Value::object_unique([("slug", v.into_value())]),
         }
     }
 }
@@ -3035,7 +3035,7 @@ pub struct Domain0Connection {
 
 impl IntoValue for Domain0Connection {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("totalCount", self.total_count.into_value()),
             ("pageInfo", self.page_info.into_value()),
             ("edges", self.edges.into_value()),
@@ -3065,7 +3065,10 @@ pub struct Domain0Edge {
 
 impl IntoValue for Domain0Edge {
     fn into_value(self) -> Value {
-        Value::object([("cursor", self.cursor.into_value()), ("node", self.node.into_value())])
+        Value::object_unique([
+            ("cursor", self.cursor.into_value()),
+            ("node", self.node.into_value()),
+        ])
     }
 }
 
@@ -3106,7 +3109,7 @@ pub struct Domain0Entity {
 
 impl IntoValue for Domain0Entity {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("slug", self.slug.into_value()),
             ("title", self.title.into_value()),
@@ -3228,7 +3231,7 @@ pub struct Domain10Connection {
 
 impl IntoValue for Domain10Connection {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("totalCount", self.total_count.into_value()),
             ("pageInfo", self.page_info.into_value()),
             ("edges", self.edges.into_value()),
@@ -3258,7 +3261,10 @@ pub struct Domain10Edge {
 
 impl IntoValue for Domain10Edge {
     fn into_value(self) -> Value {
-        Value::object([("cursor", self.cursor.into_value()), ("node", self.node.into_value())])
+        Value::object_unique([
+            ("cursor", self.cursor.into_value()),
+            ("node", self.node.into_value()),
+        ])
     }
 }
 
@@ -3299,7 +3305,7 @@ pub struct Domain10Entity {
 
 impl IntoValue for Domain10Entity {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("slug", self.slug.into_value()),
             ("title", self.title.into_value()),
@@ -3421,7 +3427,7 @@ pub struct Domain11Connection {
 
 impl IntoValue for Domain11Connection {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("totalCount", self.total_count.into_value()),
             ("pageInfo", self.page_info.into_value()),
             ("edges", self.edges.into_value()),
@@ -3451,7 +3457,10 @@ pub struct Domain11Edge {
 
 impl IntoValue for Domain11Edge {
     fn into_value(self) -> Value {
-        Value::object([("cursor", self.cursor.into_value()), ("node", self.node.into_value())])
+        Value::object_unique([
+            ("cursor", self.cursor.into_value()),
+            ("node", self.node.into_value()),
+        ])
     }
 }
 
@@ -3492,7 +3501,7 @@ pub struct Domain11Entity {
 
 impl IntoValue for Domain11Entity {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("slug", self.slug.into_value()),
             ("title", self.title.into_value()),
@@ -3614,7 +3623,7 @@ pub struct Domain12Connection {
 
 impl IntoValue for Domain12Connection {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("totalCount", self.total_count.into_value()),
             ("pageInfo", self.page_info.into_value()),
             ("edges", self.edges.into_value()),
@@ -3644,7 +3653,10 @@ pub struct Domain12Edge {
 
 impl IntoValue for Domain12Edge {
     fn into_value(self) -> Value {
-        Value::object([("cursor", self.cursor.into_value()), ("node", self.node.into_value())])
+        Value::object_unique([
+            ("cursor", self.cursor.into_value()),
+            ("node", self.node.into_value()),
+        ])
     }
 }
 
@@ -3685,7 +3697,7 @@ pub struct Domain12Entity {
 
 impl IntoValue for Domain12Entity {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("slug", self.slug.into_value()),
             ("title", self.title.into_value()),
@@ -3807,7 +3819,7 @@ pub struct Domain13Connection {
 
 impl IntoValue for Domain13Connection {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("totalCount", self.total_count.into_value()),
             ("pageInfo", self.page_info.into_value()),
             ("edges", self.edges.into_value()),
@@ -3837,7 +3849,10 @@ pub struct Domain13Edge {
 
 impl IntoValue for Domain13Edge {
     fn into_value(self) -> Value {
-        Value::object([("cursor", self.cursor.into_value()), ("node", self.node.into_value())])
+        Value::object_unique([
+            ("cursor", self.cursor.into_value()),
+            ("node", self.node.into_value()),
+        ])
     }
 }
 
@@ -3878,7 +3893,7 @@ pub struct Domain13Entity {
 
 impl IntoValue for Domain13Entity {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("slug", self.slug.into_value()),
             ("title", self.title.into_value()),
@@ -4000,7 +4015,7 @@ pub struct Domain14Connection {
 
 impl IntoValue for Domain14Connection {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("totalCount", self.total_count.into_value()),
             ("pageInfo", self.page_info.into_value()),
             ("edges", self.edges.into_value()),
@@ -4030,7 +4045,10 @@ pub struct Domain14Edge {
 
 impl IntoValue for Domain14Edge {
     fn into_value(self) -> Value {
-        Value::object([("cursor", self.cursor.into_value()), ("node", self.node.into_value())])
+        Value::object_unique([
+            ("cursor", self.cursor.into_value()),
+            ("node", self.node.into_value()),
+        ])
     }
 }
 
@@ -4071,7 +4089,7 @@ pub struct Domain14Entity {
 
 impl IntoValue for Domain14Entity {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("slug", self.slug.into_value()),
             ("title", self.title.into_value()),
@@ -4193,7 +4211,7 @@ pub struct Domain15Connection {
 
 impl IntoValue for Domain15Connection {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("totalCount", self.total_count.into_value()),
             ("pageInfo", self.page_info.into_value()),
             ("edges", self.edges.into_value()),
@@ -4223,7 +4241,10 @@ pub struct Domain15Edge {
 
 impl IntoValue for Domain15Edge {
     fn into_value(self) -> Value {
-        Value::object([("cursor", self.cursor.into_value()), ("node", self.node.into_value())])
+        Value::object_unique([
+            ("cursor", self.cursor.into_value()),
+            ("node", self.node.into_value()),
+        ])
     }
 }
 
@@ -4264,7 +4285,7 @@ pub struct Domain15Entity {
 
 impl IntoValue for Domain15Entity {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("slug", self.slug.into_value()),
             ("title", self.title.into_value()),
@@ -4386,7 +4407,7 @@ pub struct Domain16Connection {
 
 impl IntoValue for Domain16Connection {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("totalCount", self.total_count.into_value()),
             ("pageInfo", self.page_info.into_value()),
             ("edges", self.edges.into_value()),
@@ -4416,7 +4437,10 @@ pub struct Domain16Edge {
 
 impl IntoValue for Domain16Edge {
     fn into_value(self) -> Value {
-        Value::object([("cursor", self.cursor.into_value()), ("node", self.node.into_value())])
+        Value::object_unique([
+            ("cursor", self.cursor.into_value()),
+            ("node", self.node.into_value()),
+        ])
     }
 }
 
@@ -4457,7 +4481,7 @@ pub struct Domain16Entity {
 
 impl IntoValue for Domain16Entity {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("slug", self.slug.into_value()),
             ("title", self.title.into_value()),
@@ -4579,7 +4603,7 @@ pub struct Domain17Connection {
 
 impl IntoValue for Domain17Connection {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("totalCount", self.total_count.into_value()),
             ("pageInfo", self.page_info.into_value()),
             ("edges", self.edges.into_value()),
@@ -4609,7 +4633,10 @@ pub struct Domain17Edge {
 
 impl IntoValue for Domain17Edge {
     fn into_value(self) -> Value {
-        Value::object([("cursor", self.cursor.into_value()), ("node", self.node.into_value())])
+        Value::object_unique([
+            ("cursor", self.cursor.into_value()),
+            ("node", self.node.into_value()),
+        ])
     }
 }
 
@@ -4650,7 +4677,7 @@ pub struct Domain17Entity {
 
 impl IntoValue for Domain17Entity {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("slug", self.slug.into_value()),
             ("title", self.title.into_value()),
@@ -4772,7 +4799,7 @@ pub struct Domain18Connection {
 
 impl IntoValue for Domain18Connection {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("totalCount", self.total_count.into_value()),
             ("pageInfo", self.page_info.into_value()),
             ("edges", self.edges.into_value()),
@@ -4802,7 +4829,10 @@ pub struct Domain18Edge {
 
 impl IntoValue for Domain18Edge {
     fn into_value(self) -> Value {
-        Value::object([("cursor", self.cursor.into_value()), ("node", self.node.into_value())])
+        Value::object_unique([
+            ("cursor", self.cursor.into_value()),
+            ("node", self.node.into_value()),
+        ])
     }
 }
 
@@ -4843,7 +4873,7 @@ pub struct Domain18Entity {
 
 impl IntoValue for Domain18Entity {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("slug", self.slug.into_value()),
             ("title", self.title.into_value()),
@@ -4965,7 +4995,7 @@ pub struct Domain19Connection {
 
 impl IntoValue for Domain19Connection {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("totalCount", self.total_count.into_value()),
             ("pageInfo", self.page_info.into_value()),
             ("edges", self.edges.into_value()),
@@ -4995,7 +5025,10 @@ pub struct Domain19Edge {
 
 impl IntoValue for Domain19Edge {
     fn into_value(self) -> Value {
-        Value::object([("cursor", self.cursor.into_value()), ("node", self.node.into_value())])
+        Value::object_unique([
+            ("cursor", self.cursor.into_value()),
+            ("node", self.node.into_value()),
+        ])
     }
 }
 
@@ -5036,7 +5069,7 @@ pub struct Domain19Entity {
 
 impl IntoValue for Domain19Entity {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("slug", self.slug.into_value()),
             ("title", self.title.into_value()),
@@ -5158,7 +5191,7 @@ pub struct Domain1Connection {
 
 impl IntoValue for Domain1Connection {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("totalCount", self.total_count.into_value()),
             ("pageInfo", self.page_info.into_value()),
             ("edges", self.edges.into_value()),
@@ -5188,7 +5221,10 @@ pub struct Domain1Edge {
 
 impl IntoValue for Domain1Edge {
     fn into_value(self) -> Value {
-        Value::object([("cursor", self.cursor.into_value()), ("node", self.node.into_value())])
+        Value::object_unique([
+            ("cursor", self.cursor.into_value()),
+            ("node", self.node.into_value()),
+        ])
     }
 }
 
@@ -5229,7 +5265,7 @@ pub struct Domain1Entity {
 
 impl IntoValue for Domain1Entity {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("slug", self.slug.into_value()),
             ("title", self.title.into_value()),
@@ -5351,7 +5387,7 @@ pub struct Domain20Connection {
 
 impl IntoValue for Domain20Connection {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("totalCount", self.total_count.into_value()),
             ("pageInfo", self.page_info.into_value()),
             ("edges", self.edges.into_value()),
@@ -5381,7 +5417,10 @@ pub struct Domain20Edge {
 
 impl IntoValue for Domain20Edge {
     fn into_value(self) -> Value {
-        Value::object([("cursor", self.cursor.into_value()), ("node", self.node.into_value())])
+        Value::object_unique([
+            ("cursor", self.cursor.into_value()),
+            ("node", self.node.into_value()),
+        ])
     }
 }
 
@@ -5422,7 +5461,7 @@ pub struct Domain20Entity {
 
 impl IntoValue for Domain20Entity {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("slug", self.slug.into_value()),
             ("title", self.title.into_value()),
@@ -5544,7 +5583,7 @@ pub struct Domain21Connection {
 
 impl IntoValue for Domain21Connection {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("totalCount", self.total_count.into_value()),
             ("pageInfo", self.page_info.into_value()),
             ("edges", self.edges.into_value()),
@@ -5574,7 +5613,10 @@ pub struct Domain21Edge {
 
 impl IntoValue for Domain21Edge {
     fn into_value(self) -> Value {
-        Value::object([("cursor", self.cursor.into_value()), ("node", self.node.into_value())])
+        Value::object_unique([
+            ("cursor", self.cursor.into_value()),
+            ("node", self.node.into_value()),
+        ])
     }
 }
 
@@ -5615,7 +5657,7 @@ pub struct Domain21Entity {
 
 impl IntoValue for Domain21Entity {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("slug", self.slug.into_value()),
             ("title", self.title.into_value()),
@@ -5737,7 +5779,7 @@ pub struct Domain22Connection {
 
 impl IntoValue for Domain22Connection {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("totalCount", self.total_count.into_value()),
             ("pageInfo", self.page_info.into_value()),
             ("edges", self.edges.into_value()),
@@ -5767,7 +5809,10 @@ pub struct Domain22Edge {
 
 impl IntoValue for Domain22Edge {
     fn into_value(self) -> Value {
-        Value::object([("cursor", self.cursor.into_value()), ("node", self.node.into_value())])
+        Value::object_unique([
+            ("cursor", self.cursor.into_value()),
+            ("node", self.node.into_value()),
+        ])
     }
 }
 
@@ -5808,7 +5853,7 @@ pub struct Domain22Entity {
 
 impl IntoValue for Domain22Entity {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("slug", self.slug.into_value()),
             ("title", self.title.into_value()),
@@ -5930,7 +5975,7 @@ pub struct Domain23Connection {
 
 impl IntoValue for Domain23Connection {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("totalCount", self.total_count.into_value()),
             ("pageInfo", self.page_info.into_value()),
             ("edges", self.edges.into_value()),
@@ -5960,7 +6005,10 @@ pub struct Domain23Edge {
 
 impl IntoValue for Domain23Edge {
     fn into_value(self) -> Value {
-        Value::object([("cursor", self.cursor.into_value()), ("node", self.node.into_value())])
+        Value::object_unique([
+            ("cursor", self.cursor.into_value()),
+            ("node", self.node.into_value()),
+        ])
     }
 }
 
@@ -6001,7 +6049,7 @@ pub struct Domain23Entity {
 
 impl IntoValue for Domain23Entity {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("slug", self.slug.into_value()),
             ("title", self.title.into_value()),
@@ -6123,7 +6171,7 @@ pub struct Domain24Connection {
 
 impl IntoValue for Domain24Connection {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("totalCount", self.total_count.into_value()),
             ("pageInfo", self.page_info.into_value()),
             ("edges", self.edges.into_value()),
@@ -6153,7 +6201,10 @@ pub struct Domain24Edge {
 
 impl IntoValue for Domain24Edge {
     fn into_value(self) -> Value {
-        Value::object([("cursor", self.cursor.into_value()), ("node", self.node.into_value())])
+        Value::object_unique([
+            ("cursor", self.cursor.into_value()),
+            ("node", self.node.into_value()),
+        ])
     }
 }
 
@@ -6194,7 +6245,7 @@ pub struct Domain24Entity {
 
 impl IntoValue for Domain24Entity {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("slug", self.slug.into_value()),
             ("title", self.title.into_value()),
@@ -6316,7 +6367,7 @@ pub struct Domain2Connection {
 
 impl IntoValue for Domain2Connection {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("totalCount", self.total_count.into_value()),
             ("pageInfo", self.page_info.into_value()),
             ("edges", self.edges.into_value()),
@@ -6346,7 +6397,10 @@ pub struct Domain2Edge {
 
 impl IntoValue for Domain2Edge {
     fn into_value(self) -> Value {
-        Value::object([("cursor", self.cursor.into_value()), ("node", self.node.into_value())])
+        Value::object_unique([
+            ("cursor", self.cursor.into_value()),
+            ("node", self.node.into_value()),
+        ])
     }
 }
 
@@ -6387,7 +6441,7 @@ pub struct Domain2Entity {
 
 impl IntoValue for Domain2Entity {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("slug", self.slug.into_value()),
             ("title", self.title.into_value()),
@@ -6509,7 +6563,7 @@ pub struct Domain3Connection {
 
 impl IntoValue for Domain3Connection {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("totalCount", self.total_count.into_value()),
             ("pageInfo", self.page_info.into_value()),
             ("edges", self.edges.into_value()),
@@ -6539,7 +6593,10 @@ pub struct Domain3Edge {
 
 impl IntoValue for Domain3Edge {
     fn into_value(self) -> Value {
-        Value::object([("cursor", self.cursor.into_value()), ("node", self.node.into_value())])
+        Value::object_unique([
+            ("cursor", self.cursor.into_value()),
+            ("node", self.node.into_value()),
+        ])
     }
 }
 
@@ -6580,7 +6637,7 @@ pub struct Domain3Entity {
 
 impl IntoValue for Domain3Entity {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("slug", self.slug.into_value()),
             ("title", self.title.into_value()),
@@ -6702,7 +6759,7 @@ pub struct Domain4Connection {
 
 impl IntoValue for Domain4Connection {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("totalCount", self.total_count.into_value()),
             ("pageInfo", self.page_info.into_value()),
             ("edges", self.edges.into_value()),
@@ -6732,7 +6789,10 @@ pub struct Domain4Edge {
 
 impl IntoValue for Domain4Edge {
     fn into_value(self) -> Value {
-        Value::object([("cursor", self.cursor.into_value()), ("node", self.node.into_value())])
+        Value::object_unique([
+            ("cursor", self.cursor.into_value()),
+            ("node", self.node.into_value()),
+        ])
     }
 }
 
@@ -6773,7 +6833,7 @@ pub struct Domain4Entity {
 
 impl IntoValue for Domain4Entity {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("slug", self.slug.into_value()),
             ("title", self.title.into_value()),
@@ -6895,7 +6955,7 @@ pub struct Domain5Connection {
 
 impl IntoValue for Domain5Connection {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("totalCount", self.total_count.into_value()),
             ("pageInfo", self.page_info.into_value()),
             ("edges", self.edges.into_value()),
@@ -6925,7 +6985,10 @@ pub struct Domain5Edge {
 
 impl IntoValue for Domain5Edge {
     fn into_value(self) -> Value {
-        Value::object([("cursor", self.cursor.into_value()), ("node", self.node.into_value())])
+        Value::object_unique([
+            ("cursor", self.cursor.into_value()),
+            ("node", self.node.into_value()),
+        ])
     }
 }
 
@@ -6966,7 +7029,7 @@ pub struct Domain5Entity {
 
 impl IntoValue for Domain5Entity {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("slug", self.slug.into_value()),
             ("title", self.title.into_value()),
@@ -7088,7 +7151,7 @@ pub struct Domain6Connection {
 
 impl IntoValue for Domain6Connection {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("totalCount", self.total_count.into_value()),
             ("pageInfo", self.page_info.into_value()),
             ("edges", self.edges.into_value()),
@@ -7118,7 +7181,10 @@ pub struct Domain6Edge {
 
 impl IntoValue for Domain6Edge {
     fn into_value(self) -> Value {
-        Value::object([("cursor", self.cursor.into_value()), ("node", self.node.into_value())])
+        Value::object_unique([
+            ("cursor", self.cursor.into_value()),
+            ("node", self.node.into_value()),
+        ])
     }
 }
 
@@ -7159,7 +7225,7 @@ pub struct Domain6Entity {
 
 impl IntoValue for Domain6Entity {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("slug", self.slug.into_value()),
             ("title", self.title.into_value()),
@@ -7281,7 +7347,7 @@ pub struct Domain7Connection {
 
 impl IntoValue for Domain7Connection {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("totalCount", self.total_count.into_value()),
             ("pageInfo", self.page_info.into_value()),
             ("edges", self.edges.into_value()),
@@ -7311,7 +7377,10 @@ pub struct Domain7Edge {
 
 impl IntoValue for Domain7Edge {
     fn into_value(self) -> Value {
-        Value::object([("cursor", self.cursor.into_value()), ("node", self.node.into_value())])
+        Value::object_unique([
+            ("cursor", self.cursor.into_value()),
+            ("node", self.node.into_value()),
+        ])
     }
 }
 
@@ -7352,7 +7421,7 @@ pub struct Domain7Entity {
 
 impl IntoValue for Domain7Entity {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("slug", self.slug.into_value()),
             ("title", self.title.into_value()),
@@ -7474,7 +7543,7 @@ pub struct Domain8Connection {
 
 impl IntoValue for Domain8Connection {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("totalCount", self.total_count.into_value()),
             ("pageInfo", self.page_info.into_value()),
             ("edges", self.edges.into_value()),
@@ -7504,7 +7573,10 @@ pub struct Domain8Edge {
 
 impl IntoValue for Domain8Edge {
     fn into_value(self) -> Value {
-        Value::object([("cursor", self.cursor.into_value()), ("node", self.node.into_value())])
+        Value::object_unique([
+            ("cursor", self.cursor.into_value()),
+            ("node", self.node.into_value()),
+        ])
     }
 }
 
@@ -7545,7 +7617,7 @@ pub struct Domain8Entity {
 
 impl IntoValue for Domain8Entity {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("slug", self.slug.into_value()),
             ("title", self.title.into_value()),
@@ -7667,7 +7739,7 @@ pub struct Domain9Connection {
 
 impl IntoValue for Domain9Connection {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("totalCount", self.total_count.into_value()),
             ("pageInfo", self.page_info.into_value()),
             ("edges", self.edges.into_value()),
@@ -7697,7 +7769,10 @@ pub struct Domain9Edge {
 
 impl IntoValue for Domain9Edge {
     fn into_value(self) -> Value {
-        Value::object([("cursor", self.cursor.into_value()), ("node", self.node.into_value())])
+        Value::object_unique([
+            ("cursor", self.cursor.into_value()),
+            ("node", self.node.into_value()),
+        ])
     }
 }
 
@@ -7738,7 +7813,7 @@ pub struct Domain9Entity {
 
 impl IntoValue for Domain9Entity {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("slug", self.slug.into_value()),
             ("title", self.title.into_value()),
@@ -7862,7 +7937,7 @@ pub struct PageInfo {
 
 impl IntoValue for PageInfo {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("hasNextPage", self.has_next_page.into_value()),
             ("hasPreviousPage", self.has_previous_page.into_value()),
             ("startCursor", self.start_cursor.into_value()),
@@ -13128,20 +13203,6 @@ pub fn register<R: Resolvers>(resolvers: R) -> impl Registration {
     }
 }
 
-/// Input field `field`, or `default` when it is absent.
-fn input_field_or_default<T: FromValue>(
-    object: &OrderedMap<String, Value>,
-    type_name: &str,
-    field: &str,
-    default: fn() -> Value,
-) -> Result<T, Error> {
-    if object.contains_key(field) {
-        input_field(object, type_name, field)
-    } else {
-        T::from_value(&default())
-    }
-}
-
 /// An object value with `__typename` set (how the executor resolves an interface or union to its concrete type).
 fn with_typename(value: Value, typename: &str) -> Value {
     match value {
@@ -13159,10 +13220,11 @@ fn key_field<T: FromValue>(
     type_name: &str,
     field: &str,
 ) -> Result<T, Error> {
-    if object.contains_key(field) {
-        input_field(object, type_name, field)
-    } else {
-        Err(missing_key(type_name))
+    match object.get(field) {
+        Some(v) => T::from_value(v).map_err(|e| {
+            Error::new(format!("{type_name}.{field}: {e}")).with_code(codes::BAD_USER_INPUT)
+        }),
+        None => Err(missing_key(type_name)),
     }
 }
 

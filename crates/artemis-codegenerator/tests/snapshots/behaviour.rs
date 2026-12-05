@@ -23,7 +23,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 use artemis_server::{
     Ctx, Error, FromValue, FromValueRef, IntoValue, OrderedMap, Registration, ServerBuilder, Value,
-    codes, enum_value, input_field, input_field_ref, input_object, unknown_enum_value,
+    codes, enum_value, input_field, input_field_or_else, input_field_ref, input_object,
+    unknown_enum_value,
 };
 
 // ----------------------------------------------------------------------
@@ -94,9 +95,9 @@ pub enum Choice {
 impl IntoValue for Choice {
     fn into_value(self) -> Value {
         match self {
-            Self::Text(v) => Value::object([("text", v.into_value())]),
-            Self::Number(v) => Value::object([("number", v.into_value())]),
-            Self::Nested(v) => Value::object([("nested", v.into_value())]),
+            Self::Text(v) => Value::object_unique([("text", v.into_value())]),
+            Self::Number(v) => Value::object_unique([("number", v.into_value())]),
+            Self::Nested(v) => Value::object_unique([("nested", v.into_value())]),
         }
     }
 }
@@ -149,7 +150,7 @@ pub struct EchoInput {
 
 impl IntoValue for EchoInput {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("count", self.count.into_value()),
             ("ratio", self.ratio.into_value()),
             ("tags", self.tags.into_value()),
@@ -163,10 +164,10 @@ impl FromValue for EchoInput {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "EchoInput")?;
         Ok(Self {
-            count: input_field_or_default(object, "EchoInput", "count", || Value::Int(3))?,
-            ratio: input_field_or_default(object, "EchoInput", "ratio", || Value::Float(0.5))?,
+            count: input_field_or_else(object, "EchoInput", "count", || Some(3))?,
+            ratio: input_field_or_else(object, "EchoInput", "ratio", || Some(0.5))?,
             tags: input_field(object, "EchoInput", "tags")?,
-            kind: input_field_or_default(object, "EchoInput", "kind", || Value::Enum("BETA".to_owned()))?,
+            kind: input_field_or_else(object, "EchoInput", "kind", || Some(Kind::Beta))?,
             child: input_field(object, "EchoInput", "child")?,
         })
     }
@@ -205,7 +206,7 @@ pub struct EchoOutput {
 
 impl IntoValue for EchoOutput {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("count", self.count.into_value()),
             ("ratio", self.ratio.into_value()),
             ("tags", self.tags.into_value()),
@@ -253,7 +254,7 @@ pub struct Person {
 
 impl IntoValue for Person {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("name", self.name.into_value()),
             ("greeting", self.greeting.into_value()),
@@ -331,7 +332,7 @@ pub struct Robot {
 
 impl IntoValue for Robot {
     fn into_value(self) -> Value {
-        Value::object([("id", self.id.into_value()), ("model", self.model.into_value())])
+        Value::object_unique([("id", self.id.into_value()), ("model", self.model.into_value())])
     }
 }
 
@@ -358,7 +359,7 @@ pub struct Tree {
 
 impl IntoValue for Tree {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("depth", self.depth.into_value()),
             ("children", self.children.into_value()),
             ("parent", self.parent.into_value()),
@@ -974,20 +975,6 @@ pub fn register<R: Resolvers>(resolvers: R) -> impl Registration {
         let builder = register_person(Arc::clone(&resolvers), builder);
         let builder = register_query(Arc::clone(&resolvers), builder);
         register_subscription(resolvers, builder)
-    }
-}
-
-/// Input field `field`, or `default` when it is absent.
-fn input_field_or_default<T: FromValue>(
-    object: &OrderedMap<String, Value>,
-    type_name: &str,
-    field: &str,
-    default: fn() -> Value,
-) -> Result<T, Error> {
-    if object.contains_key(field) {
-        input_field(object, type_name, field)
-    } else {
-        T::from_value(&default())
     }
 }
 

@@ -37,7 +37,7 @@ pub struct Book {
 
 impl IntoValue for Book {
     fn into_value(self) -> Value {
-        Value::object([("id", self.id.into_value())])
+        Value::object_unique([("id", self.id.into_value())])
     }
 }
 

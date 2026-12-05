@@ -23,8 +23,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 use artemis_server::{
     Ctx, EntityCtx, Error, FromValue, FromValueRef, IntoValue, OrderedMap, Registration,
-    Representation, ServerBuilder, Value, codes, enum_value, input_field, input_field_ref,
-    input_object, unknown_enum_value,
+    Representation, ServerBuilder, Value, codes, enum_value, input_field, input_field_or_else,
+    input_field_ref, input_object, unknown_enum_value,
 };
 
 // ----------------------------------------------------------------------
@@ -95,7 +95,7 @@ pub struct ListingFilter {
 
 impl IntoValue for ListingFilter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("status", self.status.into_value()),
             ("minPrice", self.min_price.into_value()),
             ("limit", self.limit.into_value()),
@@ -108,9 +108,9 @@ impl FromValue for ListingFilter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "ListingFilter")?;
         Ok(Self {
-            status: input_field_or_default(object, "ListingFilter", "status", || Value::Enum("ACTIVE".to_owned()))?,
-            min_price: input_field_or_default(object, "ListingFilter", "minPrice", || Value::Int(0))?,
-            limit: input_field_or_default(object, "ListingFilter", "limit", || Value::Int(50))?,
+            status: input_field_or_else(object, "ListingFilter", "status", || Some(ListingStatus::Active))?,
+            min_price: input_field_or_else(object, "ListingFilter", "minPrice", || Some(0))?,
+            limit: input_field_or_else(object, "ListingFilter", "limit", || Some(50))?,
             search: input_field(object, "ListingFilter", "search")?,
         })
     }
@@ -127,7 +127,7 @@ pub struct ProductFilter {
 
 impl IntoValue for ProductFilter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("minPrice", self.min_price.into_value()),
             ("nameContains", self.name_contains.into_value()),
         ])
@@ -159,7 +159,7 @@ pub struct Author {
 
 impl IntoValue for Author {
     fn into_value(self) -> Value {
-        Value::object([("id", self.id.into_value()), ("name", self.name.into_value())])
+        Value::object_unique([("id", self.id.into_value()), ("name", self.name.into_value())])
     }
 }
 
@@ -198,7 +198,7 @@ pub struct Listing {
 
 impl IntoValue for Listing {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("sku", self.sku.into_value()),
             ("title", self.title.into_value()),
@@ -322,7 +322,7 @@ pub struct Product {
 
 impl IntoValue for Product {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("name", self.name.into_value()),
             ("price", self.price.into_value()),
@@ -691,30 +691,17 @@ pub fn register<R: Resolvers>(resolvers: R) -> impl Registration {
     }
 }
 
-/// Input field `field`, or `default` when it is absent.
-fn input_field_or_default<T: FromValue>(
-    object: &OrderedMap<String, Value>,
-    type_name: &str,
-    field: &str,
-    default: fn() -> Value,
-) -> Result<T, Error> {
-    if object.contains_key(field) {
-        input_field(object, type_name, field)
-    } else {
-        T::from_value(&default())
-    }
-}
-
 /// Key field `field`: present (even when nullable) and of the right type.
 fn key_field<T: FromValue>(
     object: &OrderedMap<String, Value>,
     type_name: &str,
     field: &str,
 ) -> Result<T, Error> {
-    if object.contains_key(field) {
-        input_field(object, type_name, field)
-    } else {
-        Err(missing_key(type_name))
+    match object.get(field) {
+        Some(v) => T::from_value(v).map_err(|e| {
+            Error::new(format!("{type_name}.{field}: {e}")).with_code(codes::BAD_USER_INPUT)
+        }),
+        None => Err(missing_key(type_name)),
     }
 }
 

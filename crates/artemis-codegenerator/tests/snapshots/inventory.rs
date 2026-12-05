@@ -58,7 +58,7 @@ pub struct Product {
 
 impl IntoValue for Product {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("sku", self.sku.into_value()),
             ("name", self.name.into_value()),
             ("stock", self.stock.into_value()),
@@ -148,7 +148,7 @@ pub struct Viewer {
 
 impl IntoValue for Viewer {
     fn into_value(self) -> Value {
-        Value::object([("id", self.id.into_value())])
+        Value::object_unique([("id", self.id.into_value())])
     }
 }
 
@@ -172,7 +172,7 @@ pub struct Warehouse {
 
 impl IntoValue for Warehouse {
     fn into_value(self) -> Value {
-        Value::object([("code", self.code.into_value()), ("city", self.city.into_value())])
+        Value::object_unique([("code", self.code.into_value()), ("city", self.city.into_value())])
     }
 }
 
@@ -459,10 +459,11 @@ fn key_field<T: FromValue>(
     type_name: &str,
     field: &str,
 ) -> Result<T, Error> {
-    if object.contains_key(field) {
-        input_field(object, type_name, field)
-    } else {
-        Err(missing_key(type_name))
+    match object.get(field) {
+        Some(v) => T::from_value(v).map_err(|e| {
+            Error::new(format!("{type_name}.{field}: {e}")).with_code(codes::BAD_USER_INPUT)
+        }),
+        None => Err(missing_key(type_name)),
     }
 }
 

@@ -97,8 +97,8 @@ pub enum ProductLookup {
 impl IntoValue for ProductLookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Sku(v) => Value::object([("sku", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Sku(v) => Value::object_unique([("sku", v.into_value())]),
         }
     }
 }
@@ -132,7 +132,7 @@ pub struct Money {
 
 impl IntoValue for Money {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("amount", self.amount.into_value()),
             ("currency", self.currency.into_value()),
             ("formatted", self.formatted.into_value()),
@@ -172,7 +172,7 @@ pub struct Product {
 
 impl IntoValue for Product {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("sku", self.sku.into_value()),
             ("title", self.title.into_value()),
@@ -569,10 +569,11 @@ fn key_field<T: FromValue>(
     type_name: &str,
     field: &str,
 ) -> Result<T, Error> {
-    if object.contains_key(field) {
-        input_field(object, type_name, field)
-    } else {
-        Err(missing_key(type_name))
+    match object.get(field) {
+        Some(v) => T::from_value(v).map_err(|e| {
+            Error::new(format!("{type_name}.{field}: {e}")).with_code(codes::BAD_USER_INPUT)
+        }),
+        None => Err(missing_key(type_name)),
     }
 }
 

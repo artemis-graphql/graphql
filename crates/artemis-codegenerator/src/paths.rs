@@ -35,6 +35,7 @@ pub(crate) enum Rt {
     OrderedMap,
     Codes,
     InputField,
+    InputFieldOrElse,
     InputFieldRef,
     InputObject,
     EnumValue,
@@ -42,7 +43,7 @@ pub(crate) enum Rt {
 }
 
 impl Rt {
-    const ALL: [Self; 27] = [
+    const ALL: [Self; 28] = [
         Self::Option,
         Self::Vec,
         Self::String,
@@ -66,6 +67,7 @@ impl Rt {
         Self::OrderedMap,
         Self::Codes,
         Self::InputField,
+        Self::InputFieldOrElse,
         Self::InputFieldRef,
         Self::InputObject,
         Self::EnumValue,
@@ -99,6 +101,11 @@ impl Rt {
             Self::OrderedMap => ("OrderedMap", "::artemis_server::OrderedMap", true),
             Self::Codes => ("codes", "::artemis_server::codes", true),
             Self::InputField => ("input_field", "::artemis_server::input_field", true),
+            Self::InputFieldOrElse => (
+                "input_field_or_else",
+                "::artemis_server::input_field_or_else",
+                true,
+            ),
             Self::InputFieldRef => ("input_field_ref", "::artemis_server::input_field_ref", true),
             Self::InputObject => ("input_object", "::artemis_server::input_object", true),
             Self::EnumValue => ("enum_value", "::artemis_server::enum_value", true),
