@@ -49,8 +49,17 @@ This directory holds TLA+ specifications for the explicit state machines in
   unwound leaves the stream finished (`UnwoundOwnsNothing`,
   `PollAfterPanicIsNone`), no response after the end
   (`NothingAfterTerminal`), and no lost wake-up: a pending `next()` is
-  always answered (`NextResolves`). 3,000 distinct states with `N = 2`
-  (also checked with `N = 3`: 5,232).
+  always answered (`NextResolves`). Since PR #34 a subscription whose
+  selection is resolver-free and uninstrumented runs each event on a
+  `CompiledSubPlan` inline in the poll that received it (`Inline` in the
+  model: EventReceived and ResponseReady in one step, never pending, but
+  able to panic); `InlineNeverExecuting` checks that `executing` is then
+  never observable between polls, and every property above holds for both
+  paths. The stream keeps the request's dispatcher only if
+  `BatchDispatcher::is_active()` after the subscribe step, which the
+  model's `srcLoads => hasDispatcher` still assumes (see the module
+  comment). 4,632 distinct states with `N = 2` (also checked with `N = 3`:
+  7,872).
   [`asis/SubscriptionStreamAsIs.tla`](asis/SubscriptionStreamAsIs.tla) is
   the model of the code before this pass (PR #32), kept as evidence. It
   violates (TLC reports the first violated invariant of each state, so a
@@ -101,7 +110,7 @@ npx --yes tla@0.0.11 -continue crates/artemis-core/spec/asis/SubscriptionStreamA
 Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that situation (all 5 probes in
 `DispatchDriver.cfg`, all 4 probes in `DefaultCoercion.cfg`, all 4 probes
-in `FieldTiming.cfg` and all 11 probes in `SubscriptionStream.cfg` must
+in `FieldTiming.cfg` and all 14 probes in `SubscriptionStream.cfg` must
 appear). `asis/SubscriptionStreamAsIs.tla` is expected to list
 `UnwoundOwnsNothing`, `PollAfterPanicIsNone` and the temporal
 `NextResolves`.
@@ -119,10 +128,11 @@ Any other name in the list is a bug in the code or in the model; drop the
   `ExecutionId` handling in `src/executor.rs` changes (e.g. a new place that
   runs execute hooks);
 - `subscription_transition`, `SubscriptionState`, `SourceEventMapper`,
-  `NextEvent`, `PullEvent` or `ResponseStream::poll_next` in
-  `src/subscription.rs` change, a phase or event is added, the source starts
-  being polled while an event executes, or `DispatchDriver` changes (rerun
-  `DispatchDriver.tla` too).
+  `SubscriptionRunner`, `NextEvent`, `PullEvent` or
+  `ResponseStream::poll_next` in `src/subscription.rs` change, a phase or
+  event is added, the source starts being polled while an event executes,
+  the compiled plan stops completing an event within one poll, or
+  `DispatchDriver` changes (rerun `DispatchDriver.tla` too).
 
 ## What they do not cover
 
