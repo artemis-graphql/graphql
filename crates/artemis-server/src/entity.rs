@@ -4,7 +4,9 @@
 use std::future::Future;
 use std::hash::Hash;
 use std::marker::PhantomData;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use artemis_core::{BoxFuture, FieldError, Value};
 use artemis_dataloader::BatchLoader;
@@ -39,6 +41,87 @@ where
             })
             .collect();
         Box::pin(std::future::ready(Ok(out)))
+    }
+}
+
+/// One representation at a time, asynchronously: the futures of a batch
+/// run concurrently (so their dataloader loads share one dispatch).
+pub(crate) struct EntityAsyncFn<F> {
+    pub(crate) f: F,
+    pub(crate) shared: Arc<Shared>,
+}
+
+impl<F, Fut, T> EntityResolver for EntityAsyncFn<F>
+where
+    F: Fn(EntityCtx<'_>, Representation) -> Fut + Send + Sync,
+    Fut: Future<Output = Result<T, Error>> + Send + 'static,
+    T: IntoValue + Send,
+{
+    fn resolve_entities<'a>(
+        &'a self,
+        ctx: EntityContext<'a>,
+        representations: Vec<Representation>,
+    ) -> BoxFuture<'a, EntityBatchResult> {
+        let ctx = EntityCtx::new(ctx, &self.shared);
+        let futures: Vec<_> = representations
+            .into_iter()
+            .map(|r| Slot::Pending(Box::pin((self.f)(ctx, r))))
+            .collect();
+        let policy = &self.shared.policy;
+        Box::pin(async move {
+            let results = JoinAll { slots: futures }.await;
+            Ok(results
+                .into_iter()
+                .map(|r| match r {
+                    Ok(v) => Ok(v.into_value()),
+                    Err(e) => Err(policy.map(e)),
+                })
+                .collect())
+        })
+    }
+}
+
+enum Slot<Fut: Future> {
+    Pending(Pin<Box<Fut>>),
+    Ready(Fut::Output),
+    Taken,
+}
+
+/// Polls every future of a batch until all are ready (no allocation
+/// beyond the slots themselves).
+struct JoinAll<Fut: Future> {
+    slots: Vec<Slot<Fut>>,
+}
+
+impl<Fut: Future> Unpin for JoinAll<Fut> {}
+
+impl<Fut: Future> Future for JoinAll<Fut> {
+    type Output = Vec<Fut::Output>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut pending = false;
+        for slot in &mut self.slots {
+            if let Slot::Pending(fut) = slot {
+                match fut.as_mut().poll(cx) {
+                    Poll::Ready(v) => *slot = Slot::Ready(v),
+                    Poll::Pending => pending = true,
+                }
+            }
+        }
+        if pending {
+            return Poll::Pending;
+        }
+        Poll::Ready(
+            self.slots
+                .iter_mut()
+                .map(|slot| match std::mem::replace(slot, Slot::Taken) {
+                    Slot::Ready(v) => v,
+                    Slot::Pending(_) | Slot::Taken => {
+                        unreachable!("JoinAll polled after completion")
+                    }
+                })
+                .collect(),
+        )
     }
 }
 

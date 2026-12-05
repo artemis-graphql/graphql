@@ -92,6 +92,7 @@ mod entity;
 mod error;
 mod lifecycle;
 mod loaders;
+mod registration;
 mod resolver;
 mod scalar;
 mod sdl;
@@ -107,6 +108,10 @@ pub use directive::{DirectiveLocation, DirectiveSite, DirectiveWiring};
 pub use error::{
     Error, ErrorPolicy, INTERNAL_ERROR_MESSAGE, InternalErrorHook, Result, ToFieldError, codes,
 };
+pub use registration::Registration;
 pub use resolver::{MapResult, PropertyResolver};
 pub use server::{Request, Response, Server};
-pub use value::{FromValue, IntoValue};
+pub use value::{
+    FromValue, IntoValue, enum_value, input_field, input_field_or_else, input_object,
+    unknown_enum_value,
+};
