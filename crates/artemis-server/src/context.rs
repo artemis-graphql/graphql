@@ -36,7 +36,7 @@ use crate::value::FromValue;
 /// State shared by all requests of a server.
 pub(crate) struct Shared {
     pub(crate) app: RequestData,
-    pub(crate) policy: Arc<ErrorPolicy>,
+    pub(crate) policy: ErrorPolicy,
     pub(crate) loaders: Vec<LoaderFactory>,
 }
 
@@ -51,17 +51,18 @@ impl Shared {
     }
 }
 
-/// Per-request state the server injects into [`RequestData`]: the shared
-/// state, this request's dataloaders, and the request's `extensions`.
+/// Per-request state the server injects into [`RequestData`] when the server
+/// has dataloaders or the request carries `extensions`.
 ///
 /// It is also the request's [`BatchDispatcher`]: `artemis-core`'s executor
 /// calls it whenever the frontier of resolvers has yielded with loads
 /// queued, so each level of the query becomes one batch per loader.
 pub(crate) struct RequestScope {
-    pub(crate) shared: Arc<Shared>,
     pub(crate) loaders: LoaderRegistry,
     pub(crate) extensions: OrderedMap<String, Value>,
 }
+
+static EMPTY_EXTENSIONS: OrderedMap<String, Value> = OrderedMap::new();
 
 impl BatchDispatcher for RequestScope {
     fn has_pending(&self) -> bool {
@@ -79,15 +80,16 @@ fn scope(data: &RequestData) -> Option<&RequestScope> {
 }
 
 #[inline]
-fn lookup<T: Send + Sync + 'static>(data: &RequestData) -> Option<&T> {
-    data.get::<T>()
-        .or_else(|| scope(data).and_then(|s| s.shared.app.get::<T>()))
+fn lookup<'a, T: Send + Sync + 'static>(
+    data: &'a RequestData,
+    app: &'a RequestData,
+) -> Option<&'a T> {
+    data.get::<T>().or_else(|| app.get::<T>())
 }
 
 #[inline]
-fn lookup_arc<T: Send + Sync + 'static>(data: &RequestData) -> Option<Arc<T>> {
-    data.get_arc::<T>()
-        .or_else(|| scope(data).and_then(|s| s.shared.app.get_arc::<T>()))
+fn lookup_arc<T: Send + Sync + 'static>(data: &RequestData, app: &RequestData) -> Option<Arc<T>> {
+    data.get_arc::<T>().or_else(|| app.get_arc::<T>())
 }
 
 #[cold]
@@ -170,12 +172,12 @@ where
 /// injection, and per-request dataloaders.
 pub struct Ctx<'a> {
     inner: ResolveContext<'a>,
-    policy: &'a ErrorPolicy,
+    shared: &'a Shared,
 }
 
 impl<'a> Ctx<'a> {
-    pub(crate) const fn new(inner: ResolveContext<'a>, policy: &'a ErrorPolicy) -> Self {
-        Self { inner, policy }
+    pub(crate) const fn new(inner: ResolveContext<'a>, shared: &'a Shared) -> Self {
+        Self { inner, shared }
     }
 
     /// The parent object's value (`Value::Null` for root fields).
@@ -231,7 +233,7 @@ impl<'a> Ctx<'a> {
     /// data.
     #[inline]
     pub fn data<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
-        lookup::<T>(self.inner.data)
+        lookup::<T>(self.inner.data, &self.shared.app)
     }
 
     /// Like [`Ctx::data`], failing with an internal error when absent.
@@ -244,7 +246,7 @@ impl<'a> Ctx<'a> {
     /// block).
     #[inline]
     pub fn data_arc<T: Send + Sync + 'static>(&self) -> Result<Arc<T>, Error> {
-        lookup_arc::<T>(self.inner.data).ok_or_else(missing_data::<T>)
+        lookup_arc::<T>(self.inner.data, &self.shared.app).ok_or_else(missing_data::<T>)
     }
 
     /// This request's dataloader for `L` (a cheap handle that can move into
@@ -278,7 +280,7 @@ impl<'a> Ctx<'a> {
     /// The request's `extensions` map (from the GraphQL-over-HTTP body).
     #[inline]
     pub fn request_extensions(&self) -> Option<&'a OrderedMap<String, Value>> {
-        scope(self.inner.data).map(|s| &s.extensions)
+        Some(scope(self.inner.data).map_or(&EMPTY_EXTENSIONS, |s| &s.extensions))
     }
 
     /// The field being resolved.
@@ -309,7 +311,7 @@ impl<'a> Ctx<'a> {
     /// list, `&[PathSegment::Index(i)]`), mapped like a returned error.
     pub fn report_error_at(&self, relative_path: &[PathSegment], error: Error) {
         self.inner
-            .add_error_at(relative_path, self.policy.map(error));
+            .add_error_at(relative_path, self.shared.policy.map(error));
     }
 
     /// The underlying `artemis-core` context.
@@ -325,11 +327,12 @@ impl<'a> Ctx<'a> {
 #[derive(Clone, Copy)]
 pub struct EntityCtx<'a> {
     inner: EntityContext<'a>,
+    shared: &'a Shared,
 }
 
 impl<'a> EntityCtx<'a> {
-    pub(crate) const fn new(inner: EntityContext<'a>) -> Self {
-        Self { inner }
+    pub(crate) const fn new(inner: EntityContext<'a>, shared: &'a Shared) -> Self {
+        Self { inner, shared }
     }
 
     /// The entity type being resolved.
@@ -341,7 +344,7 @@ impl<'a> EntityCtx<'a> {
     /// An injected value of type `T` (request data, then application data).
     #[inline]
     pub fn data<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
-        lookup::<T>(self.inner.data)
+        lookup::<T>(self.inner.data, &self.shared.app)
     }
 
     /// Like [`EntityCtx::data`], failing with an internal error when absent.
@@ -353,7 +356,7 @@ impl<'a> EntityCtx<'a> {
     /// An injected value as a shared `Arc<T>`.
     #[inline]
     pub fn data_arc<T: Send + Sync + 'static>(&self) -> Result<Arc<T>, Error> {
-        lookup_arc::<T>(self.inner.data).ok_or_else(missing_data::<T>)
+        lookup_arc::<T>(self.inner.data, &self.shared.app).ok_or_else(missing_data::<T>)
     }
 
     /// This request's dataloader for `L`.
