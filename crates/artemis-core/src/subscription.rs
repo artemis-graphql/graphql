@@ -646,9 +646,10 @@ enum SubscriptionRunner<S> {
     Compiled {
         schema: S,
         plan: CompiledSubPlan,
-        data: RequestData,
         dispatcher: Option<Arc<dyn BatchDispatcher>>,
-        event_scope: Option<Arc<dyn EventScope>>,
+        /// Boxed out-of-line so the common case (no custom `EventScope`) pays
+        /// 8 bytes instead of 56 bytes per idle subscriber.
+        event_scope: Option<Box<(Arc<dyn EventScope>, RequestData)>>,
     },
     Dynamic(Arc<Subscription<S>>),
 }
@@ -748,7 +749,6 @@ where
                         SubscriptionRunner::Compiled {
                             schema,
                             plan,
-                            data,
                             dispatcher,
                             event_scope,
                         } => {
@@ -761,8 +761,7 @@ where
                                 ),
                                 Some(SubscriptionPhase::Executing),
                             );
-                            let response =
-                                plan.execute(schema, event, event_scope.as_deref(), data);
+                            let response = plan.execute(schema, event, event_scope.as_deref());
                             debug_assert_eq!(
                                 subscription_transition(
                                     SubscriptionPhase::Executing,
@@ -930,16 +929,12 @@ where
         // The compiled plan carries all schema indices and error locations and
         // invokes no resolvers or instrumentation: skip resolver-only event
         // scopes and drop `data` when no custom event scope needs it.
-        let event_scope = event_scope.filter(|scope| !scope.resolver_only());
-        let data = if event_scope.is_some() {
-            data
-        } else {
-            RequestData::new()
-        };
+        let event_scope = event_scope
+            .filter(|scope| !scope.resolver_only())
+            .map(|scope| Box::new((scope, data)));
         SubscriptionRunner::Compiled {
             schema,
             plan,
-            data,
             dispatcher,
             event_scope,
         }

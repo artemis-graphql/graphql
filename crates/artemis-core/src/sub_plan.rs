@@ -213,12 +213,47 @@ struct SubPlanObject {
     has_typename: bool,
 }
 
+/// Compact 8-byte source location (`line == 0` encodes `None`), keeping
+/// [`SubPlanField`] within a single 64-byte cache line.
+#[derive(Clone, Copy)]
+struct CompactLocation {
+    line: u32,
+    column: u32,
+}
+
+impl CompactLocation {
+    const NONE: Self = Self { line: 0, column: 0 };
+
+    #[inline]
+    fn from_option(loc: Option<ErrorLocation>) -> Self {
+        match loc {
+            Some(loc) => match (u32::try_from(loc.line), u32::try_from(loc.column)) {
+                (Ok(line), Ok(column)) if line > 0 => Self { line, column },
+                _ => Self::NONE,
+            },
+            None => Self::NONE,
+        }
+    }
+
+    #[inline]
+    const fn to_option(self) -> Option<ErrorLocation> {
+        if self.line == 0 {
+            None
+        } else {
+            Some(ErrorLocation {
+                line: self.line as usize,
+                column: self.column as usize,
+            })
+        }
+    }
+}
+
 struct SubPlanField {
     /// `Some(alias)` only when aliased; `None` borrows the schema field name.
     alias: Option<Box<str>>,
     /// Index into parent `ObjectType.fields.as_slice()` (unused for `Typename`).
     field_idx: u32,
-    location: Option<ErrorLocation>,
+    location: CompactLocation,
     non_null: bool,
     kind: SubPlanKind,
 }
@@ -323,7 +358,7 @@ pub(crate) struct CompiledSubPlan {
     type_idx: u32,
     field_idx: u32,
     alias: Option<Box<str>>,
-    location: Option<ErrorLocation>,
+    location: CompactLocation,
     non_null: bool,
     kind: SubPlanKind,
 }
@@ -370,7 +405,7 @@ impl CompiledSubPlan {
             type_idx: root_type_idx,
             field_idx: root_field_idx,
             alias: root_alias,
-            location: root_location,
+            location: CompactLocation::from_option(root_location),
             non_null: root_non_null,
             kind: root_kind,
         })
@@ -388,7 +423,7 @@ impl CompiledSubPlan {
 
     #[inline]
     pub(crate) const fn root_location(&self) -> Option<ErrorLocation> {
-        self.location
+        self.location.to_option()
     }
 
     /// Execute one source event synchronously against this precompiled plan.
@@ -396,12 +431,11 @@ impl CompiledSubPlan {
         &self,
         schema: &Schema,
         event: Value,
-        event_scope: Option<&dyn EventScope>,
-        subscription_data: &RequestData,
+        event_scope: Option<&(std::sync::Arc<dyn EventScope>, RequestData)>,
     ) -> ExecutionResponse {
         // Keep any user-provided EventScope's EventContext alive for the
         // duration of this event's execution, then drop it on return.
-        let _scoped = event_scope.map(|scope| scope.event_context(subscription_data));
+        let _scoped = event_scope.map(|(scope, data)| scope.event_context(data));
 
         let root_obj = schema.object_at(self.type_idx);
         let root_field_name = root_obj.fields.as_slice()[self.field_idx as usize]
@@ -417,7 +451,7 @@ impl CompiledSubPlan {
             self.non_null,
             &root_obj.name,
             root_field_name,
-            self.location,
+            self.location.to_option(),
             &root_path,
             event,
             &mut errors,
@@ -544,10 +578,10 @@ fn compile_field_entry<'d>(
     let field_name = first.name.as_str();
     let location = locator.as_ref().map(|_| first.span);
     let mut locator = locator;
-    let location = match (locator.as_deref_mut(), location) {
+    let location = CompactLocation::from_option(match (locator.as_deref_mut(), location) {
         (Some(loc), Some(span)) => Some(loc.locate(span)),
         _ => None,
-    };
+    });
 
     if field_name == "__typename" {
         *has_typename = true;
@@ -989,7 +1023,7 @@ fn complete_object_owned(
                         f.non_null,
                         &obj.name,
                         field_name,
-                        f.location,
+                        f.location.to_option(),
                         &field_path,
                         raw_val,
                         errors,
@@ -1014,7 +1048,7 @@ fn complete_object_owned(
                         f.non_null,
                         &obj.name,
                         field_name,
-                        f.location,
+                        f.location.to_option(),
                         &field_path,
                         raw_val,
                         errors,
@@ -1065,7 +1099,7 @@ fn complete_object_owned(
             f.non_null,
             &obj.name,
             field_name,
-            f.location,
+            f.location.to_option(),
             &field_path,
             raw_val,
             errors,
@@ -1111,7 +1145,7 @@ fn complete_object_borrowed(
             f.non_null,
             &obj.name,
             field_name,
-            f.location,
+            f.location.to_option(),
             &field_path,
             raw_val,
             errors,
