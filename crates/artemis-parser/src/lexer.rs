@@ -157,21 +157,56 @@ impl<'src> Token<'src> {
     }
 }
 
-/// Compact internal token representation without a `&str` slice (12 bytes,
-/// fits in two 64-bit registers and gives `Option<RawToken>` a zero-cost niche).
+/// Compact internal token representation without a `&str` slice.
+///
+/// Storing the `Span` packed into a single `u64` makes `RawToken` a 2-scalar
+/// struct (`(TokenKind, u64)`), so rustc passes and returns it in two 64-bit
+/// registers (`ScalarPair`) instead of spilling through an `sret` stack slot,
+/// while preserving `Option<RawToken>`'s zero-cost niche on `TokenKind`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RawToken {
     pub(crate) kind: TokenKind,
-    pub(crate) span: Span,
+    span_packed: u64,
 }
 
 impl RawToken {
     #[inline]
-    pub(crate) const fn eof(offset: u32) -> Self {
+    pub(crate) const fn new(kind: TokenKind, span: Span) -> Self {
         Self {
-            kind: TokenKind::Eof,
-            span: Span::empty(offset),
+            kind,
+            span_packed: (span.start as u64) | ((span.end as u64) << 32),
         }
+    }
+
+    #[inline]
+    #[allow(clippy::cast_possible_truncation)]
+    pub(crate) const fn from_usize(kind: TokenKind, start: usize, end: usize) -> Self {
+        Self {
+            kind,
+            span_packed: (start as u32 as u64) | ((end as u32 as u64) << 32),
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn eof(offset: u32) -> Self {
+        Self::new(TokenKind::Eof, Span::empty(offset))
+    }
+
+    #[inline]
+    #[allow(clippy::cast_possible_truncation)]
+    pub(crate) const fn span(self) -> Span {
+        Span::new(self.span_packed as u32, (self.span_packed >> 32) as u32)
+    }
+
+    #[inline]
+    #[allow(clippy::cast_possible_truncation)]
+    pub(crate) const fn start_usize(self) -> usize {
+        (self.span_packed as u32) as usize
+    }
+
+    #[inline]
+    pub(crate) const fn end_usize(self) -> usize {
+        (self.span_packed >> 32) as usize
     }
 }
 
@@ -481,11 +516,11 @@ impl<'src> Lexer<'src> {
             let text = if raw.kind == TokenKind::Spread {
                 "..."
             } else {
-                &self.source[raw.span.as_range()]
+                &self.source[raw.span().as_range()]
             };
             return Ok(Token {
                 kind: raw.kind,
-                span: raw.span,
+                span: raw.span(),
                 text,
             });
         }
@@ -493,10 +528,15 @@ impl<'src> Lexer<'src> {
 
     /// Fast internal token scanner used by [`crate::parser::Parser`].
     ///
-    /// Caller guarantees `source.len() <= u32::MAX as usize`. Returns a 12-byte
+    /// Caller guarantees `source.len() <= u32::MAX as usize`. Returns a 2-scalar
     /// [`RawToken`] in registers, skipping `&str` slice validation, updating
     /// `token_count`, enforcing `token_limit`, and raising any lexical errors
     /// in `diag` (built only if `diag` will keep them).
+    ///
+    /// The hot path handles ignored whitespace/commas, single-byte punctuators,
+    /// `Name`s, and natural EOF as a leaf routine with no stack frame or
+    /// callee-saved register spills, tail-calling [`Self::next_parser_token_slow`]
+    /// for literals, comments, BOM, errors, and token-limit aborts.
     ///
     /// Stream lifecycle (model-checked in `spec/TokenStream.tla`): the stream is
     /// *live* while `pos < len` and *ended* once `pos >= len`. Every EOF this
@@ -514,16 +554,136 @@ impl<'src> Lexer<'src> {
         let len = bytes.len();
         let mut pos = self.pos;
 
-        loop {
+        if pos >= len {
+            return RawToken::from_usize(TokenKind::Eof, pos, pos);
+        }
+
+        let mut tag = DISPATCH[bytes[pos] as usize];
+        if tag == D_IGNORED {
+            pos += 1;
+            while pos < len && DISPATCH[bytes[pos] as usize] == D_IGNORED {
+                pos += 1;
+            }
             if pos >= len {
                 self.pos = pos;
-                return RawToken {
-                    kind: TokenKind::Eof,
-                    span: Span::new(pos as u32, pos as u32),
+                return RawToken::from_usize(TokenKind::Eof, pos, pos);
+            }
+            tag = DISPATCH[bytes[pos] as usize];
+        }
+
+        if tag < 13 {
+            let count = *token_count;
+            if count >= token_limit {
+                return self.token_limit_exceeded(
+                    diag,
+                    token_limit,
+                    Span::new(pos as u32, (pos + 1) as u32),
+                );
+            }
+            *token_count = count + 1;
+            let start = pos;
+            pos += 1;
+            self.pos = pos;
+            return RawToken::from_usize(PUNCT_KIND[tag as usize], start, pos);
+        }
+        if tag == D_NAME {
+            let start = pos;
+            pos += 1;
+            while pos < len && (DISPATCH[bytes[pos] as usize] & !1) == D_NAME {
+                pos += 1;
+            }
+            let count = *token_count;
+            if count >= token_limit {
+                return self.token_limit_exceeded(
+                    diag,
+                    token_limit,
+                    Span::new(start as u32, pos as u32),
+                );
+            }
+            *token_count = count + 1;
+            self.pos = pos;
+            return RawToken::from_usize(TokenKind::Name, start, pos);
+        }
+
+        self.next_parser_token_slow(diag, token_count, token_limit, pos, tag)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::cast_possible_truncation)]
+    fn next_parser_token_slow(
+        &mut self,
+        diag: &mut Diagnostics,
+        token_count: &mut usize,
+        token_limit: usize,
+        mut pos: usize,
+        mut tag: u8,
+    ) -> RawToken {
+        let bytes = self.bytes;
+        let len = bytes.len();
+
+        loop {
+            if tag == D_BOM && pos + 2 < len && bytes[pos + 1] == 0xBB && bytes[pos + 2] == 0xBF {
+                pos += 3;
+            } else {
+                self.pos = pos;
+                debug_assert_eq!(self.report, diag.wants(), "report out of step with diag");
+                let res = if tag == D_HASH {
+                    match self.skip_comment() {
+                        Ok(()) => {
+                            pos = self.pos;
+                            if pos >= len {
+                                return RawToken::from_usize(TokenKind::Eof, pos, pos);
+                            }
+                            tag = DISPATCH[bytes[pos] as usize];
+                            if tag == D_IGNORED {
+                                pos += 1;
+                                while pos < len && DISPATCH[bytes[pos] as usize] == D_IGNORED {
+                                    pos += 1;
+                                }
+                                if pos >= len {
+                                    self.pos = pos;
+                                    return RawToken::from_usize(TokenKind::Eof, pos, pos);
+                                }
+                                tag = DISPATCH[bytes[pos] as usize];
+                            }
+                            if tag < 13 || tag == D_NAME {
+                                self.pos = pos;
+                                return self.next_parser_token(diag, token_count, token_limit);
+                            }
+                            continue;
+                        }
+                        Err(CommentError::Invalid(err)) => Err(err),
+                        Err(CommentError::Limit(err, span)) => {
+                            diag.record(err);
+                            self.sync_report(diag);
+                            return RawToken::new(TokenKind::Eof, span);
+                        }
+                    }
+                } else {
+                    self.lex_other(pos, tag)
                 };
+
+                match res {
+                    Ok(tok) => {
+                        if *token_count >= token_limit {
+                            return self.token_limit_exceeded(diag, token_limit, tok.span());
+                        }
+                        *token_count += 1;
+                        return tok;
+                    }
+                    Err(err) => {
+                        diag.record(err);
+                        self.sync_report(diag);
+                        pos = self.pos;
+                    }
+                }
             }
 
-            let mut tag = DISPATCH[bytes[pos] as usize];
+            if pos >= len {
+                self.pos = pos;
+                return RawToken::from_usize(TokenKind::Eof, pos, pos);
+            }
+            tag = DISPATCH[bytes[pos] as usize];
             if tag == D_IGNORED {
                 pos += 1;
                 while pos < len && DISPATCH[bytes[pos] as usize] == D_IGNORED {
@@ -531,85 +691,13 @@ impl<'src> Lexer<'src> {
                 }
                 if pos >= len {
                     self.pos = pos;
-                    return RawToken {
-                        kind: TokenKind::Eof,
-                        span: Span::new(pos as u32, pos as u32),
-                    };
+                    return RawToken::from_usize(TokenKind::Eof, pos, pos);
                 }
                 tag = DISPATCH[bytes[pos] as usize];
             }
-
-            if tag < 13 {
-                if *token_count >= token_limit {
-                    let span = Span::new(pos as u32, (pos + 1) as u32);
-                    return self.token_limit_exceeded(diag, token_limit, span);
-                }
-                *token_count += 1;
-                let start = pos;
-                pos += 1;
+            if tag < 13 || tag == D_NAME {
                 self.pos = pos;
-                return RawToken {
-                    kind: PUNCT_KIND[tag as usize],
-                    span: Span::new(start as u32, pos as u32),
-                };
-            }
-            if tag == D_NAME {
-                let start = pos;
-                pos += 1;
-                while pos < len && (DISPATCH[bytes[pos] as usize] & !1) == D_NAME {
-                    pos += 1;
-                }
-                let span = Span::new(start as u32, pos as u32);
-                if *token_count >= token_limit {
-                    return self.token_limit_exceeded(diag, token_limit, span);
-                }
-                *token_count += 1;
-                self.pos = pos;
-                return RawToken {
-                    kind: TokenKind::Name,
-                    span,
-                };
-            }
-            if tag == D_BOM && pos + 2 < len && bytes[pos + 1] == 0xBB && bytes[pos + 2] == 0xBF {
-                pos += 3;
-                continue;
-            }
-
-            self.pos = pos;
-            debug_assert_eq!(self.report, diag.wants(), "report out of step with diag");
-            let res = if tag == D_HASH {
-                match self.skip_comment() {
-                    Ok(()) => {
-                        pos = self.pos;
-                        continue;
-                    }
-                    Err(CommentError::Invalid(err)) => Err(err),
-                    Err(CommentError::Limit(err, span)) => {
-                        diag.record(err);
-                        self.sync_report(diag);
-                        return RawToken {
-                            kind: TokenKind::Eof,
-                            span,
-                        };
-                    }
-                }
-            } else {
-                self.lex_other(pos, tag)
-            };
-
-            match res {
-                Ok(tok) => {
-                    if *token_count >= token_limit {
-                        return self.token_limit_exceeded(diag, token_limit, tok.span);
-                    }
-                    *token_count += 1;
-                    return tok;
-                }
-                Err(err) => {
-                    diag.record(err);
-                    self.sync_report(diag);
-                    pos = self.pos;
-                }
+                return self.next_parser_token(diag, token_count, token_limit);
             }
         }
     }
@@ -654,10 +742,10 @@ impl<'src> Lexer<'src> {
             D_DOT => {
                 if pos + 2 < len && bytes[pos + 1] == b'.' && bytes[pos + 2] == b'.' {
                     self.pos = pos + 3;
-                    Ok(RawToken {
-                        kind: TokenKind::Spread,
-                        span: Span::from_usize(pos, self.pos),
-                    })
+                    Ok(RawToken::new(
+                        TokenKind::Spread,
+                        Span::from_usize(pos, self.pos),
+                    ))
                 } else {
                     self.lex_dot_error(pos)
                 }
@@ -871,10 +959,7 @@ impl<'src> Lexer<'src> {
         } else {
             TokenKind::Int
         };
-        Ok(RawToken {
-            kind,
-            span: Span::from_usize(start, pos),
-        })
+        Ok(RawToken::new(kind, Span::from_usize(start, pos)))
     }
 
     /// Scan a single-line string literal `"..."` starting at `start`, validating
@@ -891,10 +976,10 @@ impl<'src> Lexer<'src> {
         if pos < len && bytes[pos] == b'"' {
             pos += 1;
             self.pos = pos;
-            return Ok(RawToken {
-                kind: TokenKind::String,
-                span: Span::from_usize(start, pos),
-            });
+            return Ok(RawToken::new(
+                TokenKind::String,
+                Span::from_usize(start, pos),
+            ));
         }
 
         self.pos = pos;
@@ -978,10 +1063,10 @@ impl<'src> Lexer<'src> {
                     }
                 }
                 ScanStep::Accept => {
-                    return Ok(RawToken {
-                        kind: TokenKind::String,
-                        span: Span::from_usize(start, self.pos),
-                    });
+                    return Ok(RawToken::new(
+                        TokenKind::String,
+                        Span::from_usize(start, self.pos),
+                    ));
                 }
                 ScanStep::Reject => {
                     return Err(match literal {
@@ -1160,10 +1245,10 @@ impl<'src> Lexer<'src> {
                 if pos + 2 < len && bytes[pos + 1] == b'"' && bytes[pos + 2] == b'"' {
                     pos += 3;
                     self.pos = pos;
-                    return Ok(RawToken {
-                        kind: TokenKind::BlockString,
-                        span: Span::from_usize(start, pos),
-                    });
+                    return Ok(RawToken::new(
+                        TokenKind::BlockString,
+                        Span::from_usize(start, pos),
+                    ));
                 }
                 pos += 1;
             } else if b == b'\\' {

@@ -434,12 +434,12 @@ impl<'src> Parser<'src> {
 
     #[inline]
     fn text(&self, tok: RawToken) -> &'src str {
-        &self.source[tok.span.as_range()]
+        &self.source[tok.start_usize()..tok.end_usize()]
     }
 
     #[inline]
     fn current_text(&self) -> &'src str {
-        &self.source[self.current.span.as_range()]
+        &self.source[self.current.start_usize()..self.current.end_usize()]
     }
 
     #[inline]
@@ -498,12 +498,8 @@ impl<'src> Parser<'src> {
     #[inline]
     fn name_from_tok(&self, tok: RawToken) -> Name {
         Name {
-            value: CompactStr::from_ascii_source(
-                self.source,
-                tok.span.start_usize(),
-                tok.span.end_usize(),
-            ),
-            span: tok.span,
+            value: CompactStr::from_ascii_source(self.source, tok.start_usize(), tok.end_usize()),
+            span: tok.span(),
         }
     }
 
@@ -590,7 +586,7 @@ impl<'src> Parser<'src> {
         self.push_error(
             kind,
             format!("expected {expected}, found {found}"),
-            tok.span,
+            tok.span(),
         );
     }
 
@@ -621,7 +617,7 @@ impl<'src> Parser<'src> {
     #[cold]
     #[inline(never)]
     fn refuse_nested(&mut self, open: RawToken, close: TokenKind) {
-        self.recursion_limit_error(open.span);
+        self.recursion_limit_error(open.span());
         self.skip_balanced(open.kind, close);
     }
     #[cold]
@@ -653,7 +649,7 @@ impl<'src> Parser<'src> {
                 self.push_error(
                     ErrorKind::UnexpectedEof,
                     "expected a definition, found <EOF>",
-                    self.current.span,
+                    self.current.span(),
                 );
             }
             return Document {
@@ -735,7 +731,7 @@ impl<'src> Parser<'src> {
                     description.span,
                 );
                 let kw = self.advance();
-                return self.parse_extension(kw.span);
+                return self.parse_extension(kw.span());
             }
             return self.parse_keyword_definition(Some(description));
         }
@@ -757,71 +753,75 @@ impl<'src> Parser<'src> {
         match self.current_text() {
             "query" => {
                 let kw = self.advance();
-                self.parse_named_operation_definition(description, OperationType::Query, kw.span)
+                self.parse_named_operation_definition(description, OperationType::Query, kw.span())
                     .map(Definition::Operation)
             }
             "mutation" => {
                 let kw = self.advance();
-                self.parse_named_operation_definition(description, OperationType::Mutation, kw.span)
-                    .map(Definition::Operation)
+                self.parse_named_operation_definition(
+                    description,
+                    OperationType::Mutation,
+                    kw.span(),
+                )
+                .map(Definition::Operation)
             }
             "subscription" => {
                 let kw = self.advance();
                 self.parse_named_operation_definition(
                     description,
                     OperationType::Subscription,
-                    kw.span,
+                    kw.span(),
                 )
                 .map(Definition::Operation)
             }
             "fragment" => {
                 let kw = self.advance();
-                self.parse_fragment_definition(description, kw.span)
+                self.parse_fragment_definition(description, kw.span())
                     .map(Definition::Fragment)
             }
             "schema" => {
                 let kw = self.advance();
-                self.parse_schema_definition(description, kw.span)
+                self.parse_schema_definition(description, kw.span())
                     .map(Definition::Schema)
             }
             "scalar" => {
                 let kw = self.advance();
-                self.parse_scalar_type_definition(description, kw.span)
+                self.parse_scalar_type_definition(description, kw.span())
                     .map(|t| Definition::Type(TypeDefinition::Scalar(t)))
             }
             "type" => {
                 let kw = self.advance();
-                self.parse_object_type_definition(description, kw.span)
+                self.parse_object_type_definition(description, kw.span())
                     .map(|t| Definition::Type(TypeDefinition::Object(t)))
             }
             "interface" => {
                 let kw = self.advance();
-                self.parse_interface_type_definition(description, kw.span)
+                self.parse_interface_type_definition(description, kw.span())
                     .map(|t| Definition::Type(TypeDefinition::Interface(t)))
             }
             "union" => {
                 let kw = self.advance();
-                self.parse_union_type_definition(description, kw.span)
+                self.parse_union_type_definition(description, kw.span())
                     .map(|t| Definition::Type(TypeDefinition::Union(t)))
             }
             "enum" => {
                 let kw = self.advance();
-                self.parse_enum_type_definition(description, kw.span)
+                self.parse_enum_type_definition(description, kw.span())
                     .map(|t| Definition::Type(TypeDefinition::Enum(t)))
             }
             "input" => {
                 let kw = self.advance();
-                self.parse_input_object_type_definition(description, kw.span)
+                self.parse_input_object_type_definition(description, kw.span())
                     .map(|t| Definition::Type(TypeDefinition::InputObject(t)))
             }
             "directive" => {
                 let kw = self.advance();
-                self.parse_directive_definition(description, kw.span)
+                self.parse_directive_definition(description, kw.span())
                     .map(Definition::Directive)
             }
             "extend" if description.is_none() => {
                 let kw = self.advance();
-                self.parse_extension(kw.span)
+                self.parse_extension(kw.span())
             }
             _ => {
                 let tok = self.current;
@@ -923,7 +923,7 @@ impl<'src> Parser<'src> {
             };
             if let Some(op_ty) = op {
                 let tok = self.advance();
-                return Some((op_ty, tok.span));
+                return Some((op_ty, tok.span()));
             }
         }
         let tok = self.current;
@@ -942,7 +942,7 @@ impl<'src> Parser<'src> {
             self.push_error(
                 ErrorKind::InvalidSyntax,
                 "variable definitions cannot be empty",
-                open.span.merge(close.span),
+                open.span().merge(close.span()),
             );
             return vars;
         }
@@ -969,7 +969,7 @@ impl<'src> Parser<'src> {
             None
         };
         let dollar = self.expect(TokenKind::Dollar)?;
-        let start_span = description.as_ref().map_or(dollar.span, |d| d.span);
+        let start_span = description.as_ref().map_or(dollar.span(), |d| d.span);
         let variable = self.parse_name()?;
         self.expect(TokenKind::Colon)?;
         let ty = self.parse_type()?;
@@ -1010,13 +1010,13 @@ impl<'src> Parser<'src> {
                 self.push_error(
                     ErrorKind::InvalidSyntax,
                     "selection set cannot be empty",
-                    close.span,
+                    close.span(),
                 );
             }
             self.leave_nested();
             return Some(SelectionSet {
                 selections: Vec::new(),
-                span: open.span.merge(close.span),
+                span: open.span().merge(close.span()),
             });
         }
 
@@ -1038,12 +1038,12 @@ impl<'src> Parser<'src> {
 
         let close_span = self
             .expect(TokenKind::BraceR)
-            .map_or(self.current.span, |t| t.span);
+            .map_or(self.current.span(), RawToken::span);
         self.leave_nested();
 
         Some(SelectionSet {
             selections,
-            span: open.span.merge(close_span),
+            span: open.span().merge(close_span),
         })
     }
 
@@ -1127,9 +1127,9 @@ impl<'src> Parser<'src> {
             self.push_error(
                 ErrorKind::InvalidSyntax,
                 "argument list cannot be empty",
-                open.span.merge(close.span),
+                open.span().merge(close.span()),
             );
-            return (Vec::new(), Some(close.span));
+            return (Vec::new(), Some(close.span()));
         }
 
         let mut args = Vec::new();
@@ -1148,7 +1148,7 @@ impl<'src> Parser<'src> {
             }
         }
 
-        let close_span = self.expect(TokenKind::ParenR).map(|t| t.span);
+        let close_span = self.expect(TokenKind::ParenR).map(RawToken::span);
         (args, close_span)
     }
 
@@ -1174,7 +1174,7 @@ impl<'src> Parser<'src> {
             return Some(Selection::FragmentSpread(FragmentSpread {
                 fragment_name,
                 directives,
-                span: spread.span.merge(end_span),
+                span: spread.span().merge(end_span),
             }));
         }
 
@@ -1186,7 +1186,7 @@ impl<'src> Parser<'src> {
 
         let directives = self.parse_directives(false);
         let selection_set = self.parse_selection_set()?;
-        let span = spread.span.merge(selection_set.span);
+        let span = spread.span().merge(selection_set.span);
 
         Some(Selection::InlineFragment(InlineFragment {
             type_condition,
@@ -1225,7 +1225,7 @@ impl<'src> Parser<'src> {
             self.push_error(
                 ErrorKind::InvalidSyntax,
                 "fragment name cannot be 'on'",
-                tok.span,
+                tok.span(),
             );
             return None;
         }
@@ -1246,7 +1246,7 @@ impl<'src> Parser<'src> {
                     return None;
                 }
                 let name = self.parse_name()?;
-                let span = dollar.span.merge(name.span);
+                let span = dollar.span().merge(name.span);
                 if const_only {
                     self.push_error(
                         ErrorKind::InvalidSyntax,
@@ -1261,10 +1261,10 @@ impl<'src> Parser<'src> {
                 Some(Value::new(
                     ValueKind::Int(CompactStr::from_ascii_source(
                         self.source,
-                        tok.span.start_usize(),
-                        tok.span.end_usize(),
+                        tok.start_usize(),
+                        tok.end_usize(),
                     )),
-                    tok.span,
+                    tok.span(),
                 ))
             }
             TokenKind::Float => {
@@ -1272,10 +1272,10 @@ impl<'src> Parser<'src> {
                 Some(Value::new(
                     ValueKind::Float(CompactStr::from_ascii_source(
                         self.source,
-                        tok.span.start_usize(),
-                        tok.span.end_usize(),
+                        tok.start_usize(),
+                        tok.end_usize(),
                     )),
-                    tok.span,
+                    tok.span(),
                 ))
             }
             TokenKind::String | TokenKind::BlockString => {
@@ -1291,7 +1291,7 @@ impl<'src> Parser<'src> {
                     "null" => ValueKind::Null,
                     _ => ValueKind::Enum(self.name_from_tok(tok)),
                 };
-                Some(Value::new(kind, tok.span))
+                Some(Value::new(kind, tok.span()))
             }
             TokenKind::BracketL => self.parse_list_value(const_only),
             TokenKind::BraceL => self.parse_object_value(const_only),
@@ -1324,12 +1324,12 @@ impl<'src> Parser<'src> {
 
         let close_span = self
             .expect(TokenKind::BracketR)
-            .map_or(self.current.span, |t| t.span);
+            .map_or(self.current.span(), RawToken::span);
         self.leave_nested();
 
         Some(Value::new(
             ValueKind::List(items),
-            open.span.merge(close_span),
+            open.span().merge(close_span),
         ))
     }
 
@@ -1353,12 +1353,12 @@ impl<'src> Parser<'src> {
 
         let close_span = self
             .expect(TokenKind::BraceR)
-            .map_or(self.current.span, |t| t.span);
+            .map_or(self.current.span(), RawToken::span);
         self.leave_nested();
 
         Some(Value::new(
             ValueKind::Object(fields),
-            open.span.merge(close_span),
+            open.span().merge(close_span),
         ))
     }
 
@@ -1384,7 +1384,7 @@ impl<'src> Parser<'src> {
         };
 
         if let Some(bang) = self.eat(TokenKind::Bang) {
-            let span = Span::new(base.span().start, bang.span.end);
+            let span = Span::new(base.span().start, bang.span().end);
             // Reject double non-null (`T!!`) with a clear diagnostic.
             if self.at(TokenKind::Bang) {
                 self.double_non_null_error();
@@ -1407,10 +1407,10 @@ impl<'src> Parser<'src> {
         let close = self.expect(TokenKind::BracketR);
         self.leave_nested();
         let inner = inner?;
-        let close_span = close.map_or(inner.span(), |t| t.span);
+        let close_span = close.map_or(inner.span(), RawToken::span);
         Some(Type::List {
             inner: Box::new(inner),
-            span: open.span.merge(close_span),
+            span: open.span().merge(close_span),
         })
     }
 
@@ -1421,7 +1421,7 @@ impl<'src> Parser<'src> {
         self.push_error(
             ErrorKind::InvalidSyntax,
             "unexpected '!' on already non-null type",
-            extra.span,
+            extra.span(),
         );
     }
 
@@ -1461,7 +1461,7 @@ impl<'src> Parser<'src> {
         Some(Directive {
             name,
             arguments,
-            span: at.span.merge(end_span),
+            span: at.span().merge(end_span),
         })
     }
 
@@ -1479,12 +1479,13 @@ impl<'src> Parser<'src> {
         }
         let tok = self.advance();
         let raw = self.text(tok);
+        let span = tok.span();
         if tok.kind == TokenKind::BlockString {
             let decoded = decode_block_string_cow(raw);
-            Some(StringValue::new(decoded, true, tok.span))
+            Some(StringValue::new(decoded, true, span))
         } else {
-            match decode_single_line_string(raw, tok.span, self.source) {
-                Ok(decoded) => Some(StringValue::new(decoded, false, tok.span)),
+            match decode_single_line_string(raw, span, self.source) {
+                Ok(decoded) => Some(StringValue::new(decoded, false, span)),
                 Err(err) => {
                     self.raise(move || err);
                     None
@@ -1523,9 +1524,9 @@ impl<'src> Parser<'src> {
             self.push_error(
                 ErrorKind::InvalidSyntax,
                 "schema root operation types block cannot be empty",
-                open.span.merge(close.span),
+                open.span().merge(close.span()),
             );
-            return Some((ops, close.span));
+            return Some((ops, close.span()));
         }
 
         while !self.at(TokenKind::BraceR) && !self.at(TokenKind::Eof) {
@@ -1542,7 +1543,7 @@ impl<'src> Parser<'src> {
 
         let close_span = self
             .expect(TokenKind::BraceR)
-            .map_or(self.current.span, |t| t.span);
+            .map_or(self.current.span(), RawToken::span);
         Some((ops, close_span))
     }
 
@@ -1698,9 +1699,9 @@ impl<'src> Parser<'src> {
             self.push_error(
                 ErrorKind::InvalidSyntax,
                 "fields definition block cannot be empty",
-                open.span.merge(close.span),
+                open.span().merge(close.span()),
             );
-            return (fields, Some(close.span));
+            return (fields, Some(close.span()));
         }
 
         while !self.at(TokenKind::BraceR) && !self.at(TokenKind::Eof) {
@@ -1720,7 +1721,7 @@ impl<'src> Parser<'src> {
             }
         }
 
-        let close_span = self.expect(TokenKind::BraceR).map(|t| t.span);
+        let close_span = self.expect(TokenKind::BraceR).map(RawToken::span);
         (fields, close_span)
     }
 
@@ -1766,9 +1767,9 @@ impl<'src> Parser<'src> {
             self.push_error(
                 ErrorKind::InvalidSyntax,
                 "arguments definition cannot be empty",
-                open.span.merge(close.span),
+                open.span().merge(close.span()),
             );
-            return (Vec::new(), Some(close.span));
+            return (Vec::new(), Some(close.span()));
         }
 
         let mut args = Vec::new();
@@ -1787,7 +1788,7 @@ impl<'src> Parser<'src> {
             }
         }
 
-        let close_span = self.expect(TokenKind::ParenR).map(|t| t.span);
+        let close_span = self.expect(TokenKind::ParenR).map(RawToken::span);
         (args, close_span)
     }
 
@@ -1920,9 +1921,9 @@ impl<'src> Parser<'src> {
             self.push_error(
                 ErrorKind::InvalidSyntax,
                 "enum values definition block cannot be empty",
-                open.span.merge(close.span),
+                open.span().merge(close.span()),
             );
-            return (values, Some(close.span));
+            return (values, Some(close.span()));
         }
 
         while !self.at(TokenKind::BraceR) && !self.at(TokenKind::Eof) {
@@ -1938,7 +1939,7 @@ impl<'src> Parser<'src> {
             }
         }
 
-        let close_span = self.expect(TokenKind::BraceR).map(|t| t.span);
+        let close_span = self.expect(TokenKind::BraceR).map(RawToken::span);
         (values, close_span)
     }
 
@@ -1968,11 +1969,11 @@ impl<'src> Parser<'src> {
             self.push_error(
                 ErrorKind::InvalidSyntax,
                 format!("enum value cannot be named '{text}'"),
-                tok.span,
+                tok.span(),
             );
             return None;
         }
-        Some(Name::new(text, tok.span))
+        Some(Name::new(text, tok.span()))
     }
 
     fn parse_input_object_type_definition(
@@ -2014,9 +2015,9 @@ impl<'src> Parser<'src> {
             self.push_error(
                 ErrorKind::InvalidSyntax,
                 "input fields definition block cannot be empty",
-                open.span.merge(close.span),
+                open.span().merge(close.span()),
             );
-            return (fields, Some(close.span));
+            return (fields, Some(close.span()));
         }
 
         while !self.at(TokenKind::BraceR) && !self.at(TokenKind::Eof) {
@@ -2030,7 +2031,7 @@ impl<'src> Parser<'src> {
             }
         }
 
-        let close_span = self.expect(TokenKind::BraceR).map(|t| t.span);
+        let close_span = self.expect(TokenKind::BraceR).map(RawToken::span);
         (fields, close_span)
     }
 
@@ -2087,13 +2088,13 @@ impl<'src> Parser<'src> {
         if let Some(kind) = DirectiveLocationKind::from_str_name(text) {
             Some(DirectiveLocation {
                 kind,
-                span: tok.span,
+                span: tok.span(),
             })
         } else {
             self.push_error(
                 ErrorKind::InvalidSyntax,
                 format!("unknown directive location '{text}'"),
-                tok.span,
+                tok.span(),
             );
             None
         }
@@ -2116,7 +2117,7 @@ impl<'src> Parser<'src> {
         match self.current_text() {
             "schema" => {
                 let kw = self.advance();
-                self.parse_schema_extension(extend_span, kw.span)
+                self.parse_schema_extension(extend_span, kw.span())
                     .map(Definition::SchemaExtension)
             }
             "scalar" => {
