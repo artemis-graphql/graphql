@@ -10,10 +10,12 @@ use std::sync::{Arc, Mutex};
 use std::task::Poll;
 
 use crate::hash::{FastBuildHasher, FastHashMap};
-use crate::lifecycle::{Eviction, KeyPhase, transition};
+use crate::lifecycle::{
+    BatchEffect, BatchEvent, BatchPhase, Eviction, KeyPhase, batch_transition, transition,
+};
 use crate::slot::{
     Batch, LoadFuture, LoadManyFuture, LoadManyOrderedFuture, LoadManyOrderedState,
-    LoadManyPending, OrderedEntry, OrderedSlot,
+    LoadManyPending, OrderedEntry, OrderedSlot, SlotWaiter,
 };
 
 /// Trait implemented by backend data sources to load a batch of keys at once.
@@ -340,10 +342,32 @@ struct LoaderInner<K, L: BatchLoader<K>> {
     state: Mutex<LoaderState<K, L::Value, L::Error>>,
 }
 
+impl<K, L: BatchLoader<K>> Drop for LoaderInner<K, L> {
+    /// The last handle is gone, so a still-queued batch can never be
+    /// dispatched: abort it so its waiters panic (as for a cancelled
+    /// dispatch) instead of staying pending forever.
+    fn drop(&mut self) {
+        let state = self
+            .state
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(pending) = state.pending_batch.take() {
+            let (_, effect) = batch_transition(BatchPhase::Queued, BatchEvent::LoaderDropped);
+            if effect == BatchEffect::Abort {
+                pending.batch.abort_unresolved();
+            }
+        }
+    }
+}
+
 /// Per-request batching and caching loader wrapping a [`BatchLoader`].
 ///
 /// Cloning a `DataLoader` is cheap (an `Arc` increment) and shares the same
 /// pending queue and cache.
+///
+/// Dropping the last handle while keys are still queued aborts them: nothing
+/// can dispatch them any more, so their futures are woken and panic when
+/// polled, exactly as if their `dispatch()` had been cancelled.
 pub struct DataLoader<K, L: BatchLoader<K>> {
     inner: Arc<LoaderInner<K, L>>,
 }
@@ -801,7 +825,7 @@ where
             keys: &keys,
             batch_id,
             batch: &batch,
-            armed: true,
+            phase: batch_transition(BatchPhase::Queued, BatchEvent::Dispatch).0,
         };
 
         let max_batch = self.inner.config.effective_max_batch_size();
@@ -836,7 +860,7 @@ where
             }
         }
 
-        guard.armed = false;
+        guard.phase = batch_transition(guard.phase, BatchEvent::Settle).0;
         dispatched
     }
 }
@@ -936,7 +960,7 @@ where
             batch,
             start_slot,
             keys: keys_vec,
-            waiter_id: None,
+            waiter: SlotWaiter::UNREGISTERED,
         },
         None => LoadManyPending::Empty,
     }
@@ -1049,7 +1073,7 @@ where
                     batch,
                     start_slot,
                     keys: keys_vec,
-                    waiter_id: None,
+                    waiter: SlotWaiter::UNREGISTERED,
                 },
                 None => LoadManyPending::Empty,
             };
@@ -1076,7 +1100,7 @@ where
             Some(batch) => LoadManyPending::SingleIndexed {
                 batch,
                 entries,
-                waiter_id: None,
+                waiter: SlotWaiter::UNREGISTERED,
             },
             None => LoadManyPending::Empty,
         }
@@ -1099,7 +1123,7 @@ where
                 batch: Arc::clone(batch_ref),
                 start_slot,
                 keys: keys_vec,
-                waiter_id: None,
+                waiter: SlotWaiter::UNREGISTERED,
             }
         }
     }
@@ -1264,12 +1288,12 @@ impl<V, E> OrderedAcc<V, E> {
                 batch,
                 start_slot,
                 len,
-                waiter_id: None,
+                waiter: SlotWaiter::UNREGISTERED,
             },
             Self::SingleIndexed { batch, entries } => LoadManyOrderedState::SingleIndexed {
                 batch,
                 entries,
-                waiter_id: None,
+                waiter: SlotWaiter::UNREGISTERED,
             },
             Self::Multi { entries, remaining } => {
                 LoadManyOrderedState::Multi { entries, remaining }
@@ -1399,7 +1423,7 @@ where
                 batch: Arc::clone(batch_ref),
                 start_slot,
                 len: count,
-                waiter_id: None,
+                waiter: SlotWaiter::UNREGISTERED,
             }
         }
     }
@@ -1846,7 +1870,8 @@ where
     keys: &'a [K],
     batch_id: u32,
     batch: &'a Arc<Batch<L::Value, L::Error>>,
-    armed: bool,
+    /// `InFlight` until `dispatch()` returns; see [`batch_transition`].
+    phase: BatchPhase,
 }
 
 impl<K, L> Drop for DispatchGuard<'_, K, L>
@@ -1855,7 +1880,8 @@ where
     L: BatchLoader<K>,
 {
     fn drop(&mut self) {
-        if !self.armed {
+        let (_, effect) = batch_transition(self.phase, BatchEvent::Cancel);
+        if effect == BatchEffect::Nothing {
             return;
         }
         if self.inner.config.caching {

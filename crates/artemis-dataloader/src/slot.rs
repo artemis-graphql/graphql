@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering, fence};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 
+use crate::lifecycle::{WaiterEffect, WaiterEvent, WaiterPhase, waiter_transition};
+
 /// Shared resolution container for all keys queued in a single [`DataLoader`](crate::DataLoader)
 /// batch.
 ///
@@ -113,6 +115,19 @@ fn read_chunked_outcome<V: Clone, E: Clone>(
 }
 
 impl<V, E> Batch<V, E> {
+    /// Lock-free: whether `slot_idx` already has an outcome (value, error or
+    /// abort), so its publisher owns any waiter entry registered on it.
+    #[inline]
+    fn is_published(&self, slot_idx: u32) -> bool {
+        if self.fast_outcome.get().is_some() {
+            return true;
+        }
+        self.chunked.get().is_some_and(|chunked| {
+            let (chunk_idx, _) = chunked.split_index(slot_idx as usize);
+            chunked.chunks[chunk_idx].get().is_some()
+        })
+    }
+
     /// Publish that a waiter is about to re-check outcomes and register under
     /// `self.state`.
     ///
@@ -271,6 +286,18 @@ fn extract_range_waiters(
     ready
 }
 
+/// Reading a slot whose batch was aborted: its `dispatch()` was cancelled or
+/// panicked, or its `DataLoader` was dropped with the key still queued.
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn aborted() -> ! {
+    panic!(
+        "artemis-dataloader: dispatch was cancelled or panicked, or the DataLoader was dropped, \
+         before resolving key"
+    )
+}
+
 #[inline]
 fn read_fast_outcome<V: Clone, E: Clone>(
     outcome: &FastOutcome<V, E>,
@@ -279,9 +306,7 @@ fn read_fast_outcome<V: Clone, E: Clone>(
     match outcome {
         FastOutcome::Resolved(values) => Ok(values[slot_idx as usize].clone()),
         FastOutcome::Failed(err) => Err(err.clone()),
-        FastOutcome::Aborted => {
-            panic!("artemis-dataloader: dispatch was cancelled or panicked before resolving key")
-        }
+        FastOutcome::Aborted => aborted(),
     }
 }
 
@@ -300,7 +325,7 @@ enum LoadFutureInner<V, E> {
     Pending {
         batch: Arc<Batch<V, E>>,
         slot_idx: u32,
-        waiter_id: Option<NonZeroU32>,
+        waiter: Waiter,
     },
     Completed,
 }
@@ -317,7 +342,7 @@ impl<V, E> LoadFuture<V, E> {
             inner: LoadFutureInner::Pending {
                 batch,
                 slot_idx,
-                waiter_id: None,
+                waiter: Waiter::Unregistered,
             },
         }
     }
@@ -343,10 +368,11 @@ where
             LoadFutureInner::Pending {
                 batch,
                 slot_idx,
-                waiter_id,
+                waiter,
             } => {
                 // Lock-free fast path for resolved single-chunk or chunked batches.
                 if let Some(out) = batch.try_read_fast(*slot_idx) {
+                    waiter.settle(batch, *slot_idx, WaiterEvent::Finish);
                     this.inner = LoadFutureInner::Completed;
                     return Poll::Ready(out);
                 }
@@ -361,11 +387,12 @@ where
 
                 if let Some(out) = batch.try_read_fast(*slot_idx) {
                     drop(guard);
+                    waiter.settle(batch, *slot_idx, WaiterEvent::Finish);
                     this.inner = LoadFutureInner::Completed;
                     return Poll::Ready(out);
                 }
 
-                register_waiter(&mut guard, waiter_id, *slot_idx, cx.waker());
+                waiter.park(&mut guard, *slot_idx, cx.waker());
                 Poll::Pending
             }
             LoadFutureInner::Completed => {
@@ -375,39 +402,134 @@ where
     }
 }
 
-fn register_waiter(
-    guard: &mut BatchInner,
-    waiter_id: &mut Option<NonZeroU32>,
-    slot_idx: u32,
-    waker: &Waker,
-) {
-    if let Some(id) = *waiter_id
-        && let Some((_, existing_slot, existing_waker)) =
-            guard.waiters.iter_mut().find(|(wid, _, _)| *wid == id)
-    {
-        *existing_slot = slot_idx;
-        existing_waker.clone_from(waker);
-        return;
+/// One future's entry in a batch's waiter list: the explicit form of the
+/// [`WaiterPhase`] machine in `src/lifecycle.rs`. Every future that can wait
+/// on a batch keeps exactly one of these and changes it only through
+/// [`Waiter::park`] and [`Waiter::settle`].
+///
+/// It is as small as the `Option<NonZeroU32>` it replaces: the slot it waits
+/// on is passed in by the owner (a `LoadFuture` always waits on its own slot;
+/// the multi-key futures keep theirs in [`SlotWaiter`]).
+#[derive(Clone, Copy)]
+pub(crate) enum Waiter {
+    Unregistered,
+    /// `id` names the entry in `BatchInner::waiters`.
+    Registered(NonZeroU32),
+}
+
+impl Waiter {
+    #[inline]
+    fn phase<V, E>(self, batch: &Batch<V, E>, slot_idx: u32) -> WaiterPhase {
+        match self {
+            Self::Unregistered => WaiterPhase::Unregistered,
+            Self::Registered(_) if batch.is_published(slot_idx) => {
+                WaiterPhase::RegisteredOnPublished
+            }
+            Self::Registered(_) => WaiterPhase::Registered,
+        }
     }
 
-    let raw_id = guard.next_waiter_id;
-    guard.next_waiter_id = raw_id
-        .checked_add(1)
-        .expect("waiter id overflow in single batch");
-    let id = NonZeroU32::new(raw_id).expect("waiter id starts at 1");
-    *waiter_id = Some(id);
-    guard.waiters.push((id, slot_idx, waker.clone()));
+    /// `WaiterEvent::Park`: the poll returns `Pending` and waits on
+    /// `slot_idx`. Called with the batch lock held; refreshes this future's
+    /// entry if the publisher has not taken it, else pushes a new one.
+    fn park(&mut self, guard: &mut BatchInner, slot_idx: u32, waker: &Waker) {
+        // Every phase parks the same way (checked at compile time by
+        // `PARK_ALWAYS_REGISTERS`), so the phase is not computed here.
+        if let Self::Registered(id) = *self
+            && let Some((_, existing_slot, existing_waker)) =
+                guard.waiters.iter_mut().find(|(wid, _, _)| *wid == id)
+        {
+            *existing_slot = slot_idx;
+            existing_waker.clone_from(waker);
+            return;
+        }
+
+        let raw_id = guard.next_waiter_id;
+        guard.next_waiter_id = raw_id
+            .checked_add(1)
+            .expect("waiter id overflow in single batch");
+        let id = NonZeroU32::new(raw_id).expect("waiter id starts at 1");
+        guard.waiters.push((id, slot_idx, waker.clone()));
+        *self = Self::Registered(id);
+    }
+
+    /// `WaiterEvent::Finish` or `WaiterEvent::Drop`, for a future registered
+    /// on `slot_idx`. Must be called without the batch lock held.
+    #[inline]
+    fn settle<V, E>(&mut self, batch: &Batch<V, E>, slot_idx: u32, event: WaiterEvent) {
+        let (_, effect) = waiter_transition(self.phase(batch, slot_idx), event);
+        match effect {
+            WaiterEffect::Nothing => {}
+            WaiterEffect::Unregister => {
+                if let Self::Registered(id) = *self {
+                    batch.unregister(id);
+                }
+            }
+            WaiterEffect::Register => unreachable!("only Park registers"),
+        }
+        *self = Self::Unregistered;
+    }
+}
+
+/// `waiter_transition(phase, Park)` is `Register` from every phase, which is
+/// what lets [`Waiter::park`] skip computing the phase.
+const PARK_ALWAYS_REGISTERS: () = {
+    let phases = [
+        WaiterPhase::Unregistered,
+        WaiterPhase::Registered,
+        WaiterPhase::RegisteredOnPublished,
+    ];
+    let mut i = 0;
+    while i < phases.len() {
+        assert!(matches!(
+            waiter_transition(phases[i], WaiterEvent::Park).1,
+            WaiterEffect::Register
+        ));
+        i += 1;
+    }
+};
+const _: () = PARK_ALWAYS_REGISTERS;
+
+/// A [`Waiter`] together with the slot it last parked on, for the
+/// single-batch multi-key futures, whose wait slot changes between polls.
+#[derive(Clone, Copy)]
+pub(crate) struct SlotWaiter {
+    waiter: Waiter,
+    slot: u32,
+}
+
+impl SlotWaiter {
+    pub(crate) const UNREGISTERED: Self = Self {
+        waiter: Waiter::Unregistered,
+        slot: 0,
+    };
+
+    fn park<V, E>(
+        &mut self,
+        _batch: &Batch<V, E>,
+        guard: &mut BatchInner,
+        slot_idx: u32,
+        waker: &Waker,
+    ) {
+        self.waiter.park(guard, slot_idx, waker);
+        self.slot = slot_idx;
+    }
+
+    #[inline]
+    fn settle<V, E>(&mut self, batch: &Batch<V, E>, event: WaiterEvent) {
+        self.waiter.settle(batch, self.slot, event);
+    }
 }
 
 impl<V, E> Drop for LoadFuture<V, E> {
     fn drop(&mut self) {
         if let LoadFutureInner::Pending {
             batch,
-            waiter_id: Some(id),
-            ..
-        } = &self.inner
+            slot_idx,
+            waiter,
+        } = &mut self.inner
         {
-            batch.unregister(*id);
+            waiter.settle(batch, *slot_idx, WaiterEvent::Drop);
         }
     }
 }
@@ -420,13 +542,13 @@ pub(crate) enum LoadManyPending<K, V, E> {
         batch: Arc<Batch<V, E>>,
         start_slot: u32,
         keys: Vec<K>,
-        waiter_id: Option<NonZeroU32>,
+        waiter: SlotWaiter,
     },
     /// All pending keys belong to a single [`Batch`] at arbitrary `slot_idx` offsets.
     SingleIndexed {
         batch: Arc<Batch<V, E>>,
         entries: Vec<(K, u32)>,
-        waiter_id: Option<NonZeroU32>,
+        waiter: SlotWaiter,
     },
     /// Fallback when pending keys span multiple distinct batches.
     Multi(Vec<(K, LoadFuture<V, E>)>),
@@ -447,7 +569,7 @@ impl<K, V, E> LoadManyPending<K, V, E> {
                 *self = Self::SingleIndexed {
                     batch: Arc::clone(batch),
                     entries,
-                    waiter_id: None,
+                    waiter: SlotWaiter::UNREGISTERED,
                 };
             }
             Self::SingleIndexed {
@@ -486,7 +608,7 @@ impl<K, V, E> LoadManyPending<K, V, E> {
                     *self = Self::SingleIndexed {
                         batch: Arc::clone(existing_batch),
                         entries,
-                        waiter_id: None,
+                        waiter: SlotWaiter::UNREGISTERED,
                     };
                 } else {
                     let old_batch = Arc::clone(existing_batch);
@@ -536,20 +658,12 @@ impl<K, V, E> LoadManyFuture<K, V, E> {
 
 impl<K, V, E> Drop for LoadManyFuture<K, V, E> {
     fn drop(&mut self) {
-        match &self.pending {
-            LoadManyPending::SingleContiguous {
-                batch,
-                waiter_id: Some(id),
-                ..
+        match &mut self.pending {
+            LoadManyPending::SingleContiguous { batch, waiter, .. }
+            | LoadManyPending::SingleIndexed { batch, waiter, .. } => {
+                waiter.settle(batch, WaiterEvent::Drop);
             }
-            | LoadManyPending::SingleIndexed {
-                batch,
-                waiter_id: Some(id),
-                ..
-            } => {
-                batch.unregister(*id);
-            }
-            _ => {}
+            LoadManyPending::Empty | LoadManyPending::Multi(_) => {}
         }
     }
 }
@@ -583,9 +697,7 @@ where
             Ok(())
         }
         FastOutcome::Failed(err) => Err(err.clone()),
-        FastOutcome::Aborted => {
-            panic!("artemis-dataloader: dispatch was cancelled or panicked before resolving key")
-        }
+        FastOutcome::Aborted => aborted(),
     }
 }
 
@@ -613,9 +725,7 @@ where
             Ok(())
         }
         FastOutcome::Failed(err) => Err(err.clone()),
-        FastOutcome::Aborted => {
-            panic!("artemis-dataloader: dispatch was cancelled or panicked before resolving key")
-        }
+        FastOutcome::Aborted => aborted(),
     }
 }
 
@@ -624,7 +734,7 @@ fn poll_many_contiguous_slow<K, V, E>(
     batch: &Arc<Batch<V, E>>,
     start_slot: u32,
     keys: &mut Vec<K>,
-    waiter_id: &mut Option<NonZeroU32>,
+    waiter: &mut SlotWaiter,
     results: &mut HashMap<K, V>,
     cx: &mut Context<'_>,
 ) -> Poll<Result<(), E>>
@@ -641,11 +751,7 @@ where
                 match chunked.chunks[chunk_idx].get() {
                     Some(FastOutcome::Resolved(_)) => {}
                     Some(FastOutcome::Failed(err)) => return Err(err.clone()),
-                    Some(FastOutcome::Aborted) => {
-                        panic!(
-                            "artemis-dataloader: dispatch was cancelled or panicked before resolving key"
-                        );
-                    }
+                    Some(FastOutcome::Aborted) => aborted(),
                     None => {
                         return Ok(Some(
                             start_slot + u32::try_from(offset).expect("batch exceeds u32::MAX"),
@@ -701,7 +807,7 @@ where
         Ok(Some(slot)) => slot,
     };
 
-    register_waiter(&mut guard, waiter_id, wait_slot, cx.waker());
+    waiter.park(batch, &mut guard, wait_slot, cx.waker());
     Poll::Pending
 }
 
@@ -709,7 +815,7 @@ where
 fn poll_many_indexed_slow<K, V, E>(
     batch: &Arc<Batch<V, E>>,
     entries: &mut Vec<(K, u32)>,
-    waiter_id: &mut Option<NonZeroU32>,
+    waiter: &mut SlotWaiter,
     results: &mut HashMap<K, V>,
     cx: &mut Context<'_>,
 ) -> Poll<Result<(), E>>
@@ -778,7 +884,7 @@ where
     }
 
     let wait_slot = entries[0].1;
-    register_waiter(&mut guard, waiter_id, wait_slot, cx.waker());
+    waiter.park(batch, &mut guard, wait_slot, cx.waker());
     Poll::Pending
 }
 
@@ -847,7 +953,7 @@ where
                 batch,
                 start_slot,
                 keys,
-                waiter_id,
+                waiter,
             } => {
                 let p = if let Some(outcome) = batch.fast_outcome.get() {
                     Poll::Ready(resolve_contiguous_fast(
@@ -861,28 +967,28 @@ where
                         batch,
                         *start_slot,
                         keys,
-                        waiter_id,
+                        waiter,
                         &mut this.results,
                         cx,
                     )
                 };
                 if p.is_ready() {
-                    *waiter_id = None;
+                    waiter.settle(batch, WaiterEvent::Finish);
                 }
                 p
             }
             LoadManyPending::SingleIndexed {
                 batch,
                 entries,
-                waiter_id,
+                waiter,
             } => {
                 let p = if let Some(outcome) = batch.fast_outcome.get() {
                     Poll::Ready(resolve_indexed_fast(outcome, entries, &mut this.results))
                 } else {
-                    poll_many_indexed_slow(batch, entries, waiter_id, &mut this.results, cx)
+                    poll_many_indexed_slow(batch, entries, waiter, &mut this.results, cx)
                 };
                 if p.is_ready() {
-                    *waiter_id = None;
+                    waiter.settle(batch, WaiterEvent::Finish);
                 }
                 p
             }
@@ -923,13 +1029,13 @@ pub(crate) enum LoadManyOrderedState<V, E> {
         batch: Arc<Batch<V, E>>,
         start_slot: u32,
         len: u32,
-        waiter_id: Option<NonZeroU32>,
+        waiter: SlotWaiter,
     },
     /// All pending entries belong to a single [`Batch`], mixed with ready hits or duplicates.
     SingleIndexed {
         batch: Arc<Batch<V, E>>,
         entries: Vec<OrderedSlot<V>>,
-        waiter_id: Option<NonZeroU32>,
+        waiter: SlotWaiter,
     },
     /// Fallback when pending entries span multiple distinct batches.
     Multi {
@@ -959,20 +1065,14 @@ impl<V, E> LoadManyOrderedFuture<V, E> {
 
 impl<V, E> Drop for LoadManyOrderedFuture<V, E> {
     fn drop(&mut self) {
-        match &self.state {
-            LoadManyOrderedState::SingleContiguous {
-                batch,
-                waiter_id: Some(id),
-                ..
+        match &mut self.state {
+            LoadManyOrderedState::SingleContiguous { batch, waiter, .. }
+            | LoadManyOrderedState::SingleIndexed { batch, waiter, .. } => {
+                waiter.settle(batch, WaiterEvent::Drop);
             }
-            | LoadManyOrderedState::SingleIndexed {
-                batch,
-                waiter_id: Some(id),
-                ..
-            } => {
-                batch.unregister(*id);
-            }
-            _ => {}
+            LoadManyOrderedState::Ready(_)
+            | LoadManyOrderedState::Multi { .. }
+            | LoadManyOrderedState::Completed => {}
         }
     }
 }
@@ -991,9 +1091,7 @@ fn resolve_ordered_contiguous_fast<V: Clone, E: Clone>(
             Ok(values[start..start + len as usize].to_vec())
         }
         FastOutcome::Failed(err) => Err(err.clone()),
-        FastOutcome::Aborted => {
-            panic!("artemis-dataloader: dispatch was cancelled or panicked before resolving key")
-        }
+        FastOutcome::Aborted => aborted(),
     }
 }
 
@@ -1014,9 +1112,7 @@ fn resolve_ordered_indexed_fast<V: Clone, E: Clone>(
             Ok(out)
         }
         FastOutcome::Failed(err) => Err(err.clone()),
-        FastOutcome::Aborted => {
-            panic!("artemis-dataloader: dispatch was cancelled or panicked before resolving key")
-        }
+        FastOutcome::Aborted => aborted(),
     }
 }
 
@@ -1025,7 +1121,7 @@ fn poll_ordered_contiguous_slow<V: Clone, E: Clone>(
     batch: &Arc<Batch<V, E>>,
     start_slot: u32,
     len: u32,
-    waiter_id: &mut Option<NonZeroU32>,
+    waiter: &mut SlotWaiter,
     cx: &mut Context<'_>,
 ) -> Poll<Result<Vec<Option<V>>, E>> {
     let try_chunked = || -> Result<Result<Vec<Option<V>>, u32>, E> {
@@ -1037,11 +1133,7 @@ fn poll_ordered_contiguous_slow<V: Clone, E: Clone>(
                 match chunked.chunks[chunk_idx].get() {
                     Some(FastOutcome::Resolved(_)) => {}
                     Some(FastOutcome::Failed(err)) => return Err(err.clone()),
-                    Some(FastOutcome::Aborted) => {
-                        panic!(
-                            "artemis-dataloader: dispatch was cancelled or panicked before resolving key"
-                        );
-                    }
+                    Some(FastOutcome::Aborted) => aborted(),
                     None => {
                         return Ok(Err(
                             start_slot + u32::try_from(offset).expect("batch exceeds u32::MAX")
@@ -1093,7 +1185,7 @@ fn poll_ordered_contiguous_slow<V: Clone, E: Clone>(
         Ok(Err(slot)) => slot,
     };
 
-    register_waiter(&mut guard, waiter_id, wait_slot, cx.waker());
+    waiter.park(batch, &mut guard, wait_slot, cx.waker());
     Poll::Pending
 }
 
@@ -1101,7 +1193,7 @@ fn poll_ordered_contiguous_slow<V: Clone, E: Clone>(
 fn poll_ordered_indexed_slow<V: Clone, E: Clone>(
     batch: &Arc<Batch<V, E>>,
     entries: &mut Vec<OrderedSlot<V>>,
-    waiter_id: &mut Option<NonZeroU32>,
+    waiter: &mut SlotWaiter,
     cx: &mut Context<'_>,
 ) -> Poll<Result<Vec<Option<V>>, E>> {
     let try_resolve = |entries: &mut Vec<OrderedSlot<V>>| -> Result<Option<u32>, E> {
@@ -1176,7 +1268,7 @@ fn poll_ordered_indexed_slow<V: Clone, E: Clone>(
             .expect("SingleIndexed must contain at least one pending slot")
     };
 
-    register_waiter(&mut guard, waiter_id, wait_slot, cx.waker());
+    waiter.park(batch, &mut guard, wait_slot, cx.waker());
     Poll::Pending
 }
 
@@ -1209,16 +1301,16 @@ where
                 batch,
                 start_slot,
                 len,
-                waiter_id,
+                waiter,
             } => {
                 let outcome_poll = if let Some(outcome) = batch.fast_outcome.get() {
                     Poll::Ready(resolve_ordered_contiguous_fast(outcome, *start_slot, *len))
                 } else {
-                    poll_ordered_contiguous_slow(batch, *start_slot, *len, waiter_id, cx)
+                    poll_ordered_contiguous_slow(batch, *start_slot, *len, waiter, cx)
                 };
                 match outcome_poll {
                     Poll::Ready(res) => {
-                        *waiter_id = None;
+                        waiter.settle(batch, WaiterEvent::Finish);
                         this.state = LoadManyOrderedState::Completed;
                         Poll::Ready(res)
                     }
@@ -1228,16 +1320,16 @@ where
             LoadManyOrderedState::SingleIndexed {
                 batch,
                 entries,
-                waiter_id,
+                waiter,
             } => {
                 let outcome_poll = if let Some(outcome) = batch.fast_outcome.get() {
                     Poll::Ready(resolve_ordered_indexed_fast(outcome, entries))
                 } else {
-                    poll_ordered_indexed_slow(batch, entries, waiter_id, cx)
+                    poll_ordered_indexed_slow(batch, entries, waiter, cx)
                 };
                 match outcome_poll {
                     Poll::Ready(res) => {
-                        *waiter_id = None;
+                        waiter.settle(batch, WaiterEvent::Finish);
                         this.state = LoadManyOrderedState::Completed;
                         Poll::Ready(res)
                     }
