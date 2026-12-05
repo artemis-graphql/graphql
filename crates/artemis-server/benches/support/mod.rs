@@ -852,6 +852,7 @@ impl SubscriptionWorkload {
     pub fn all() -> Vec<Self> {
         vec![
             subscription_plain("event small (4 fields)", 0, 4),
+            subscription_plain_with_unused_loaders(),
             subscription_plain("event list_100 (404 fields)", 100, 404),
             subscription_dataloader(),
         ]
@@ -921,6 +922,44 @@ fn subscription_plain(name: &'static str, items: i64, fields: u64) -> Subscripti
         name,
         fields,
         query,
+        server,
+        core: Arc::new(core),
+        core_scope: None,
+    }
+}
+
+/// Same small event selection on a server that has dataloaders registered
+/// globally (used by other queries/fields), while this subscription's
+/// selection set uses none of them.
+fn subscription_plain_with_unused_loaders() -> SubscriptionWorkload {
+    let value = Arc::new(event(0));
+    let v = Arc::clone(&value);
+    let server = Server::builder()
+        .sdl(EVENT_SDL)
+        .batch_loader(AuthorLoader)
+        .batch_loader(OrgLoader)
+        .query("x", |_| Ok(1))
+        .subscription("events", move |_| {
+            let v = Arc::clone(&v);
+            Ok(stream::iter(std::iter::repeat_with(move || (*v).clone())))
+        })
+        .build()
+        .unwrap();
+    let core = SchemaBuilder::new()
+        .add_sdl(EVENT_SDL)
+        .sync_resolver("Query", "x", |_| Ok(Value::Int(1)))
+        .sync_subscription("Subscription", "events", move |_| {
+            let v = Arc::clone(&value);
+            Ok(event_stream(iter(std::iter::repeat_with(move || {
+                Ok((*v).clone())
+            }))))
+        })
+        .build()
+        .unwrap();
+    SubscriptionWorkload {
+        name: "event small (unused loaders)",
+        fields: 4,
+        query: "subscription { events { id title score } }",
         server,
         core: Arc::new(core),
         core_scope: None,

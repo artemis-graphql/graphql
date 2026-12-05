@@ -34,6 +34,10 @@ name = "subscription"
 harness = false
 
 [[bench]]
+name = "subscription_latency"
+harness = false
+
+[[bench]]
 name = "json"
 harness = false
 

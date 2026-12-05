@@ -549,6 +549,28 @@ impl Schema {
         self.types.get(name)
     }
 
+    /// Look up a named type together with its stable index in `self.types`.
+    #[inline]
+    pub(crate) fn get_type_indexed(&self, name: &str) -> Option<(u32, &TypeDef)> {
+        let (idx, td) = self.types.get_full(name)?;
+        Some((u32::try_from(idx).ok()?, td))
+    }
+
+    /// Access a [`TypeDef`] directly by its index from [`Schema::get_type_indexed`].
+    #[inline]
+    pub(crate) fn type_at(&self, idx: u32) -> &TypeDef {
+        &self.types.as_slice()[idx as usize].1
+    }
+
+    /// Access an [`ObjectType`] directly by its index from [`Schema::get_type_indexed`].
+    #[inline]
+    pub(crate) fn object_at(&self, idx: u32) -> &ObjectType {
+        match self.type_at(idx) {
+            TypeDef::Object(obj) => obj,
+            _ => unreachable!("compiled plan type_idx always points at an ObjectType"),
+        }
+    }
+
     /// All named types in the schema in declaration order.
     pub fn types(&self) -> &OrderedMap<String, TypeDef> {
         &self.types
