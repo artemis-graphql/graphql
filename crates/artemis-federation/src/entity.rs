@@ -469,11 +469,30 @@ impl FieldResolver for EntitiesResolver {
                 "_entities requires a list of representations",
             )));
         };
+        self.resolve_reps(ctx, reps.clone())
+    }
+
+    fn resolve_taking_args<'a>(
+        &'a self,
+        ctx: ResolveContext<'a>,
+        mut arguments: OrderedMap<String, Value>,
+    ) -> Result<ResolveFuture<'a>, OrderedMap<String, Value>> {
+        let Some(Value::List(reps)) = arguments.shift_remove("representations") else {
+            return Ok(ResolveFuture::ready(Err(FieldError::new(
+                "_entities requires a list of representations",
+            ))));
+        };
+        Ok(self.resolve_reps(ctx, reps))
+    }
+}
+
+impl EntitiesResolver {
+    fn resolve_reps<'a>(&'a self, ctx: ResolveContext<'a>, reps: Vec<Value>) -> ResolveFuture<'a> {
         let n = reps.len();
         let mut batches: Vec<Batch<'a>> = Vec::new();
-        for (i, rep) in reps.iter().enumerate() {
-            match self.route(rep) {
-                Ok((entity, resolver)) => {
+        for (i, rep) in reps.into_iter().enumerate() {
+            match self.route_owned(rep) {
+                Ok((entity, resolver, representation)) => {
                     let pos = if let Some(p) = batches
                         .iter()
                         .position(|b| b.entity.type_name == entity.type_name)
@@ -490,9 +509,7 @@ impl FieldResolver for EntitiesResolver {
                     };
                     let batch = &mut batches[pos];
                     batch.indices.push(i);
-                    batch.representations.push(Representation {
-                        fields: rep.as_object().cloned().unwrap_or_default(),
-                    });
+                    batch.representations.push(representation);
                 }
                 // Routing failure: the slot is Failed before any batch starts.
                 Err(err) => ctx.add_error_at(&[PathSegment::Index(i)], err),
@@ -560,19 +577,25 @@ impl FieldResolver for EntitiesResolver {
             Ok(Value::List(slots.out))
         })
     }
-}
 
-impl EntitiesResolver {
-    fn route<'s>(
-        &'s self,
-        rep: &Value,
-    ) -> Result<(BatchEntity<'s>, &'s Arc<dyn EntityResolver>), FieldError> {
-        coerce_any(rep)?;
-        let typename = rep
-            .as_object()
-            .and_then(|o| o.get("__typename"))
-            .and_then(Value::as_str)
-            .unwrap_or_default();
+    fn route_owned(
+        &self,
+        rep: Value,
+    ) -> Result<(BatchEntity<'_>, &Arc<dyn EntityResolver>, Representation), FieldError> {
+        let Value::Object(fields) = rep else {
+            return Err(FieldError::new(
+                "_Any must be an object with a string \"__typename\"",
+            ));
+        };
+        let typename = match fields.get("__typename") {
+            Some(Value::String(s)) => s.as_str(),
+            Some(_) => return Err(FieldError::new("_Any \"__typename\" must be a string")),
+            None => {
+                return Err(FieldError::new(
+                    "_Any representation is missing \"__typename\"",
+                ));
+            }
+        };
         let Some(entity) = self.metadata.entities.get(typename) else {
             return Err(FieldError::new(format!(
                 "Type \"{typename}\" is not an entity type in this subgraph"
@@ -597,6 +620,7 @@ impl EntitiesResolver {
                 kind: entity.kind,
             },
             resolver,
+            Representation { fields },
         ))
     }
 }
