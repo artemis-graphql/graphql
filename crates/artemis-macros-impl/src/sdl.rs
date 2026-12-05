@@ -188,8 +188,8 @@ impl Root {
 /// extensions merged).
 #[derive(Debug, Default)]
 pub struct SchemaIndex {
-    types: HashMap<String, TypeInfo>,
-    order: Vec<String>,
+    types: Vec<(Arc<str>, TypeInfo)>,
+    by_name: HashMap<Arc<str>, usize>,
     query: Option<String>,
     mutation: Option<String>,
 }
@@ -229,7 +229,14 @@ impl SchemaIndex {
     }
 
     fn index(docs: &[ast::Document]) -> Self {
-        let mut index = Self::default();
+        let def_count: usize = docs.iter().map(|d| d.definitions.len()).sum();
+        let cap = BUILTIN_SCALARS.len() + def_count;
+        let mut index = Self {
+            types: Vec::with_capacity(cap),
+            by_name: HashMap::with_capacity(cap),
+            query: None,
+            mutation: None,
+        };
         for name in BUILTIN_SCALARS {
             index.entry(name, Kind::Scalar);
         }
@@ -242,10 +249,10 @@ impl SchemaIndex {
                 _ => {}
             }
         }
-        if index.query.is_none() && index.types.contains_key("Query") {
+        if index.query.is_none() && index.by_name.contains_key("Query") {
             index.query = Some("Query".to_owned());
         }
-        if index.mutation.is_none() && index.types.contains_key("Mutation") {
+        if index.mutation.is_none() && index.by_name.contains_key("Mutation") {
             index.mutation = Some("Mutation".to_owned());
         }
         index
@@ -263,12 +270,14 @@ impl SchemaIndex {
     }
 
     fn entry(&mut self, name: &str, kind: Kind) -> &mut TypeInfo {
-        if !self.types.contains_key(name) {
-            self.order.push(name.to_owned());
+        if let Some(&idx) = self.by_name.get(name) {
+            return &mut self.types[idx].1;
         }
-        self.types
-            .entry(name.to_owned())
-            .or_insert_with(|| TypeInfo::new(kind))
+        let key: Arc<str> = Arc::from(name);
+        let idx = self.types.len();
+        self.types.push((Arc::clone(&key), TypeInfo::new(kind)));
+        self.by_name.insert(key, idx);
+        &mut self.types[idx].1
     }
 
     fn fields(info: &mut TypeInfo, fields: &[ast::FieldDefinition]) {
@@ -353,12 +362,12 @@ impl SchemaIndex {
 
     /// Type `name`.
     pub fn get(&self, name: &str) -> Option<&TypeInfo> {
-        self.types.get(name)
+        self.by_name.get(name).map(|&idx| &self.types[idx].1)
     }
 
     /// Every type name, in definition order (built-in scalars first).
     pub fn type_names(&self) -> impl Iterator<Item = &str> {
-        self.order.iter().map(String::as_str)
+        self.types.iter().map(|(n, _)| n.as_ref())
     }
 
     /// The name of a root operation type.
