@@ -239,6 +239,7 @@ mod error;
 mod generator;
 mod model;
 pub mod naming;
+mod output;
 mod paths;
 mod plan;
 mod source;
