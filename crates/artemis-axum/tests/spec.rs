@@ -182,6 +182,55 @@ mod post_requests {
         assert_eq!(r.content_type(), GQL);
     }
 
+    /// A body delivered in several frames (as hyper delivers a large one),
+    /// with empty data frames and trailers mixed in.
+    struct Chunked(std::collections::VecDeque<http_body::Frame<bytes::Bytes>>);
+
+    impl http_body::Body for Chunked {
+        type Data = bytes::Bytes;
+        type Error = std::convert::Infallible;
+
+        fn poll_frame(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+            std::task::Poll::Ready(self.0.pop_front().map(Ok))
+        }
+    }
+
+    fn chunked(body: &str, sizes: &[usize], content_length: bool) -> Request<Body> {
+        let mut frames = std::collections::VecDeque::new();
+        let mut rest = body.as_bytes();
+        frames.push_back(http_body::Frame::data(bytes::Bytes::new()));
+        for &n in sizes.iter().chain(std::iter::once(&usize::MAX)) {
+            let (head, tail) = rest.split_at(n.min(rest.len()));
+            frames.push_back(http_body::Frame::data(bytes::Bytes::copy_from_slice(head)));
+            rest = tail;
+        }
+        frames.push_back(http_body::Frame::trailers(http::HeaderMap::new()));
+        let mut b = Request::post("/graphql").header("content-type", "application/json");
+        if content_length {
+            b = b.header("content-length", body.len());
+        }
+        b.body(Body::new(Chunked(frames))).unwrap()
+    }
+
+    #[tokio::test]
+    async fn reads_a_body_in_several_frames() {
+        let body = r#"{"query":"query($n: String) { hello(name: $n) }","variables":{"n":"Ada"}}"#;
+        for sizes in [&[][..], &[1][..], &[10, 0, 7][..], &[5, 5, 5, 5, 5, 5][..]] {
+            for content_length in [true, false] {
+                let r = send(service(), chunked(body, sizes, content_length)).await;
+                assert_eq!(r.status, StatusCode::OK, "{sizes:?}: {}", r.body);
+                assert_eq!(r.body, r#"{"data":{"hello":"Hello, Ada!"}}"#);
+            }
+        }
+        // Over the limit only once the frames add up.
+        let svc = service().body_limit(body.len() - 1);
+        let r = send(svc, chunked(body, &[20, 20], false)).await;
+        r.assert_error(StatusCode::PAYLOAD_TOO_LARGE, "exceeds the limit");
+    }
+
     #[tokio::test]
     async fn default_body_limit_is_2_mib() {
         let big = format!(

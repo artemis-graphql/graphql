@@ -17,6 +17,9 @@
 //! | array | [`Value::List`] |
 //! | object | [`Value::Object`] (member order kept; a repeated key keeps its first position and its last value) |
 //!
+//! [`parse_object_members`] decodes an object's members one by one without
+//! building the object, for readers that pick out a few known keys.
+//!
 //! The decoder never produces [`Value::Enum`]. It rejects everything
 //! RFC 8259 does not allow (trailing commas, comments, leading zeros, lone
 //! surrogates in `\u` escapes, unescaped control characters, trailing
@@ -36,6 +39,7 @@
 //!
 //! [RFC 8259]: https://www.rfc-editor.org/rfc/rfc8259
 
+use std::borrow::Cow;
 use std::fmt;
 
 use crate::map::OrderedMap;
@@ -94,12 +98,7 @@ pub fn parse_slice(input: &[u8]) -> Result<Value, JsonError> {
 /// Parse a complete JSON text into a [`Value`], allowing at most
 /// `max_depth` nested arrays/objects (`0` accepts only scalars).
 pub fn parse_with_max_depth(input: &str, max_depth: usize) -> Result<Value, JsonError> {
-    let mut parser = Parser {
-        bytes: input.as_bytes(),
-        src: input,
-        pos: 0,
-        depth_left: max_depth,
-    };
+    let mut parser = Parser::new(input, max_depth);
     parser.skip_ws();
     let value = parser.value()?;
     parser.skip_ws();
@@ -109,6 +108,73 @@ pub fn parse_with_max_depth(input: &str, max_depth: usize) -> Result<Value, Json
     Ok(value)
 }
 
+/// The top level of a JSON text decoded by [`parse_object_members`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum TopLevel {
+    /// An object: its members were passed to the callback.
+    Object,
+    /// Any other value (an array, a string, …), returned whole.
+    Other(Value),
+}
+
+/// Parse UTF-8 bytes whose top level is expected to be an object, passing
+/// each member's key and decoded value to `member` instead of building the
+/// object.
+///
+/// This is for readers that pick a few known members out of a document
+/// (like a GraphQL-over-HTTP body's `query`, `operationName`, `variables`
+/// and `extensions`): the top-level object is never built and keys without
+/// escapes are never copied. Values are decoded as by [`parse_slice`].
+///
+/// Members are passed in document order, each occurrence of a repeated
+/// key included (where [`parse`] keeps the first position and the last
+/// value). The whole input is checked: on a syntax error the result is the
+/// [`JsonError`] [`parse_slice`] would report, and `member` may already
+/// have seen the members before it. When the top level is not an object,
+/// `member` is never called and the value is returned as
+/// [`TopLevel::Other`]. Nesting is limited to [`DEFAULT_MAX_DEPTH`], the
+/// top-level object counting as one level.
+///
+/// ```
+/// use artemis_core::json::{self, TopLevel};
+/// use artemis_core::Value;
+///
+/// let mut query = None;
+/// let top = json::parse_object_members(br#"{"query": "{ a }", "other": [1]}"#, |key, value| {
+///     if key == "query" {
+///         query = Some(value);
+///     }
+/// })
+/// .unwrap();
+/// assert_eq!(top, TopLevel::Object);
+/// assert_eq!(query, Some(Value::from("{ a }")));
+///
+/// let top = json::parse_object_members(b"[1]", |_, _| unreachable!()).unwrap();
+/// assert_eq!(top, TopLevel::Other(Value::List(vec![Value::Int(1)])));
+/// ```
+pub fn parse_object_members(
+    input: &[u8],
+    mut member: impl FnMut(&str, Value),
+) -> Result<TopLevel, JsonError> {
+    let input = match std::str::from_utf8(input) {
+        Ok(s) => s,
+        Err(e) => return Err(JsonError::new("invalid UTF-8", e.valid_up_to())),
+    };
+    let mut parser = Parser::new(input, DEFAULT_MAX_DEPTH);
+    parser.skip_ws();
+    let top = if parser.peek() == Some(b'{') {
+        parser.object_with(Parser::string_cow, |key, value| member(&key, value))?;
+        TopLevel::Object
+    } else {
+        TopLevel::Other(parser.value()?)
+    };
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() {
+        return Err(parser.err("unexpected trailing characters"));
+    }
+    Ok(top)
+}
+
 impl Value {
     /// Parse JSON text into a [`Value`] (see [`crate::json`]).
     pub fn from_json(input: &str) -> Result<Self, JsonError> {
@@ -116,14 +182,41 @@ impl Value {
     }
 }
 
+/// The nesting levels [`Parser`] keeps container size hints for.
+const HINT_LEVELS: usize = 8;
+/// The largest capacity a hint asks for.
+const MAX_HINT: usize = 64;
+/// A `Vec` that grows by pushes first allocates room for four elements:
+/// hints up to that are not worth sizing for.
+const GROWS_AT: usize = 4;
+
 struct Parser<'a> {
     bytes: &'a [u8],
     src: &'a str,
     pos: usize,
     depth_left: usize,
+    max_depth: usize,
+    /// Per nesting level, the length of the last array (`lists`) and
+    /// object (`objects`) closed there: siblings at one level usually
+    /// share a shape (a list of input objects), so the next container
+    /// starts with that capacity instead of growing to it.
+    lists: [u8; HINT_LEVELS],
+    objects: [u8; HINT_LEVELS],
 }
 
-impl Parser<'_> {
+impl<'a> Parser<'a> {
+    const fn new(src: &'a str, max_depth: usize) -> Self {
+        Self {
+            bytes: src.as_bytes(),
+            src,
+            pos: 0,
+            depth_left: max_depth,
+            max_depth,
+            lists: [0; HINT_LEVELS],
+            objects: [0; HINT_LEVELS],
+        }
+    }
+
     #[inline]
     const fn err(&self, message: &'static str) -> JsonError {
         JsonError::new(message, self.pos)
@@ -172,16 +265,49 @@ impl Parser<'_> {
         Ok(())
     }
 
+    /// Close the container [`Parser::enter`] opened.
+    #[inline]
+    const fn leave(&mut self) {
+        self.depth_left += 1;
+    }
+
+    /// How many containers are open.
+    #[inline]
+    const fn level(&self) -> usize {
+        self.max_depth - self.depth_left
+    }
+
+    /// The capacity hint for a container at the current level.
+    #[inline]
+    fn hint(hints: [u8; HINT_LEVELS], level: usize) -> usize {
+        hints.get(level).map_or(0, |&h| usize::from(h))
+    }
+
+    /// Record the length of a container closed at `level`.
+    #[inline]
+    fn record(hints: &mut [u8; HINT_LEVELS], level: usize, len: usize) {
+        if let Some(h) = hints.get_mut(level) {
+            *h = u8::try_from(len.min(MAX_HINT)).unwrap_or(0);
+        }
+    }
+
     fn array(&mut self) -> Result<Value, JsonError> {
         self.enter()?;
         self.pos += 1; // '['
-        let mut items = Vec::new();
+        let level = self.level();
         self.skip_ws();
         if self.peek() == Some(b']') {
             self.pos += 1;
-            self.depth_left += 1;
-            return Ok(Value::List(items));
+            self.leave();
+            Self::record(&mut self.lists, level, 0);
+            return Ok(Value::List(Vec::new()));
         }
+        let hint = Self::hint(self.lists, level);
+        let mut items = if hint > GROWS_AT {
+            Vec::with_capacity(hint)
+        } else {
+            Vec::new()
+        };
         loop {
             self.skip_ws();
             items.push(self.value()?);
@@ -196,19 +322,42 @@ impl Parser<'_> {
                 Some(_) => return Err(self.err("expected ',' or ']'")),
             }
         }
-        self.depth_left += 1;
+        self.leave();
+        Self::record(&mut self.lists, level, items.len());
         Ok(Value::List(items))
     }
 
     fn object(&mut self) -> Result<Value, JsonError> {
+        // The level `object_with` opens.
+        let level = self.level() + 1;
+        let hint = Self::hint(self.objects, level);
+        let mut map = if hint > GROWS_AT {
+            OrderedMap::with_capacity(hint)
+        } else {
+            OrderedMap::new()
+        };
+        self.object_with(Self::string, |key, value| {
+            map.insert(key, value);
+        })?;
+        Self::record(&mut self.objects, level, map.len());
+        Ok(Value::Object(map))
+    }
+
+    /// Decode the object at `pos`, passing each member to `member` in
+    /// document order, its key decoded by `key`.
+    #[inline]
+    fn object_with<K>(
+        &mut self,
+        key: impl Fn(&mut Self) -> Result<K, JsonError>,
+        mut member: impl FnMut(K, Value),
+    ) -> Result<(), JsonError> {
         self.enter()?;
         self.pos += 1; // '{'
-        let mut map = OrderedMap::new();
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
-            self.depth_left += 1;
-            return Ok(Value::Object(map));
+            self.leave();
+            return Ok(());
         }
         loop {
             self.skip_ws();
@@ -219,7 +368,7 @@ impl Parser<'_> {
                     self.err("expected a string key")
                 });
             }
-            let key = self.string()?;
+            let key = key(self)?;
             self.skip_ws();
             if self.peek() != Some(b':') {
                 return Err(self.err("expected ':'"));
@@ -227,7 +376,7 @@ impl Parser<'_> {
             self.pos += 1;
             self.skip_ws();
             let value = self.value()?;
-            map.insert(key, value);
+            member(key, value);
             self.skip_ws();
             match self.peek() {
                 Some(b',') => self.pos += 1,
@@ -239,40 +388,34 @@ impl Parser<'_> {
                 Some(_) => return Err(self.err("expected ',' or '}'")),
             }
         }
-        self.depth_left += 1;
-        Ok(Value::Object(map))
+        self.leave();
+        Ok(())
     }
 
     fn string(&mut self) -> Result<String, JsonError> {
         self.pos += 1; // opening quote
         let start = self.pos;
-        // Fast path: no escapes.
-        loop {
-            match self.peek() {
-                None => return Err(self.err("unterminated string")),
-                Some(b'"') => {
-                    let s = self.src[start..self.pos].to_owned();
-                    self.pos += 1;
-                    return Ok(s);
-                }
-                Some(b'\\') => break,
-                Some(0x00..=0x1F) => return Err(self.err("unescaped control character in string")),
-                Some(_) => self.pos += 1,
+        // Fast path: no escapes, one scan to the closing quote.
+        self.pos = scan_string(self.bytes, self.pos);
+        match self.peek() {
+            None => return Err(self.err("unterminated string")),
+            Some(b'"') => {
+                let s = self.src[start..self.pos].to_owned();
+                self.pos += 1;
+                return Ok(s);
             }
+            Some(b'\\') => {}
+            Some(_) => return Err(self.err("unescaped control character in string")),
         }
         let mut out = String::with_capacity(self.pos - start + 16);
         out.push_str(&self.src[start..self.pos]);
         loop {
             let run = self.pos;
-            loop {
-                match self.peek() {
-                    None => return Err(self.err("unterminated string")),
-                    Some(b'"' | b'\\') => break,
-                    Some(0x00..=0x1F) => {
-                        return Err(self.err("unescaped control character in string"));
-                    }
-                    Some(_) => self.pos += 1,
-                }
+            self.pos = scan_string(self.bytes, self.pos);
+            match self.peek() {
+                None => return Err(self.err("unterminated string")),
+                Some(b'"' | b'\\') => {}
+                Some(_) => return Err(self.err("unescaped control character in string")),
             }
             out.push_str(&self.src[run..self.pos]);
             if self.bytes[self.pos] == b'"' {
@@ -301,6 +444,21 @@ impl Parser<'_> {
                 }
             }
         }
+    }
+
+    /// [`Parser::string`], borrowed from the input when there are no
+    /// escapes.
+    #[inline]
+    fn string_cow(&mut self) -> Result<Cow<'a, str>, JsonError> {
+        let open = self.pos;
+        let start = open + 1;
+        let end = scan_string(self.bytes, start);
+        if self.bytes.get(end) == Some(&b'"') {
+            self.pos = end + 1;
+            return Ok(Cow::Borrowed(&self.src[start..end]));
+        }
+        // Escapes (or an error): decode it the usual way.
+        self.string().map(Cow::Owned)
     }
 
     fn hex4(&mut self) -> Result<u32, JsonError> {
@@ -345,9 +503,13 @@ impl Parser<'_> {
         char::from_u32(code).ok_or_else(|| JsonError::new("invalid \\u escape", start))
     }
 
-    fn digits(&mut self) -> usize {
+    /// Skip ASCII digits, accumulating them into `acc` (wrapping: callers
+    /// only use it when few enough digits were read). Returns how many.
+    #[inline]
+    fn digits(&mut self, acc: &mut u64) -> usize {
         let start = self.pos;
-        while let Some(b'0'..=b'9') = self.peek() {
+        while let Some(d @ b'0'..=b'9') = self.peek() {
+            *acc = acc.wrapping_mul(10).wrapping_add(u64::from(d - b'0'));
             self.pos += 1;
         }
         self.pos - start
@@ -355,38 +517,82 @@ impl Parser<'_> {
 
     fn number(&mut self) -> Result<Value, JsonError> {
         let start = self.pos;
-        if self.peek() == Some(b'-') {
+        let negative = self.peek() == Some(b'-');
+        if negative {
             self.pos += 1;
         }
-        match self.peek() {
+        // The significant digits as an integer (exact while there are at
+        // most 19 of them) and the decimal exponent applied to it.
+        let mut mantissa = 0u64;
+        let mut digit_count = match self.peek() {
             Some(b'0') => {
                 self.pos += 1;
                 if let Some(b'0'..=b'9') = self.peek() {
                     return Err(self.err("leading zeros are not allowed"));
                 }
+                1
             }
-            Some(b'1'..=b'9') => {
-                self.digits();
-            }
+            Some(b'1'..=b'9') => self.digits(&mut mantissa),
             _ => return Err(self.err("expected a digit")),
-        }
+        };
         let mut integral = true;
+        let mut exponent = 0i64;
         if self.peek() == Some(b'.') {
             integral = false;
             self.pos += 1;
-            if self.digits() == 0 {
+            let fraction = self.digits(&mut mantissa);
+            if fraction == 0 {
                 return Err(self.err("expected a digit after '.'"));
             }
+            digit_count += fraction;
+            exponent -= i64::try_from(fraction).unwrap_or(i64::MAX);
         }
         if let Some(b'e' | b'E') = self.peek() {
             integral = false;
             self.pos += 1;
-            if let Some(b'+' | b'-') = self.peek() {
-                self.pos += 1;
-            }
-            if self.digits() == 0 {
+            let negative_exp = match self.peek() {
+                Some(b'-') => {
+                    self.pos += 1;
+                    true
+                }
+                Some(b'+') => {
+                    self.pos += 1;
+                    false
+                }
+                _ => false,
+            };
+            let mut exp = 0u64;
+            let exp_digits = self.digits(&mut exp);
+            if exp_digits == 0 {
                 return Err(self.err("expected a digit in exponent"));
             }
+            // Only small exponents take the fast path below; anything with
+            // more digits is out of its range either way.
+            let exp = if exp_digits > 6 {
+                1_000_000
+            } else {
+                i64::try_from(exp).unwrap_or(1_000_000)
+            };
+            exponent += if negative_exp { -exp } else { exp };
+        }
+        if integral && digit_count <= 18 {
+            // Below 10^18: no wrapping happened and it fits an i64.
+            let magnitude = i64::try_from(mantissa).unwrap_or(i64::MAX);
+            return Ok(Value::Int(if negative { -magnitude } else { magnitude }));
+        }
+        if !integral
+            && digit_count <= 19
+            && mantissa <= MAX_EXACT_INT
+            && (-22..=22).contains(&exponent)
+        {
+            // Clinger's fast path: the mantissa and the power of ten are
+            // both exact doubles, so one correctly rounded operation gives
+            // the correctly rounded result.
+            #[allow(clippy::cast_precision_loss)] // at most 2^53: exact
+            let m = mantissa as f64;
+            let power = POWERS_OF_TEN[usize::try_from(exponent.unsigned_abs()).unwrap_or(0)];
+            let magnitude = if exponent < 0 { m / power } else { m * power };
+            return Ok(Value::Float(if negative { -magnitude } else { magnitude }));
         }
         let text = &self.src[start..self.pos];
         if integral && let Ok(i) = text.parse::<i64>() {
@@ -397,6 +603,56 @@ impl Parser<'_> {
             _ => Err(JsonError::new("number out of range", start)),
         }
     }
+}
+
+/// 2^53: the integers up to here are exact doubles.
+const MAX_EXACT_INT: u64 = 1 << 53;
+
+/// 10^0 ..= 10^22, the powers of ten that are exact doubles.
+const POWERS_OF_TEN: [f64; 23] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+    1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+];
+
+/// The bytes a string scan stops at: `"`, `\\` and the control
+/// characters (which must be escaped).
+const fn stops_string(b: u8) -> bool {
+    b == b'"' || b == b'\\' || b < 0x20
+}
+
+/// One high bit per byte of the little-endian word `w` that is `"`, `\\`
+/// or below `0x20`. Above the lowest set bit there can be false positives
+/// (borrows propagate upwards), so only the lowest one is meaningful.
+#[inline]
+const fn string_stops(w: u64) -> u64 {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let ctrl = w.wrapping_sub(LO * 0x20) & !w;
+    let q = w ^ (LO * b'"' as u64);
+    let quote = q.wrapping_sub(LO) & !q;
+    let bs = w ^ (LO * b'\\' as u64);
+    let backslash = bs.wrapping_sub(LO) & !bs;
+    (ctrl | quote | backslash) & HI
+}
+
+/// The index of the first byte at or after `i` that ends a run of plain
+/// string content ([`stops_string`]), or `bytes.len()`. Scans eight bytes
+/// at a time.
+#[inline]
+fn scan_string(bytes: &[u8], mut i: usize) -> usize {
+    while let Some(chunk) = bytes.get(i..i + 8) {
+        let mut word = [0u8; 8];
+        word.copy_from_slice(chunk);
+        let stops = string_stops(u64::from_le_bytes(word));
+        if stops != 0 {
+            return i + (stops.trailing_zeros() / 8) as usize;
+        }
+        i += 8;
+    }
+    while i < bytes.len() && !stops_string(bytes[i]) {
+        i += 1;
+    }
+    i
 }
 
 #[cfg(test)]
@@ -523,6 +779,196 @@ mod tests {
         assert!(parse_with_max_depth("{}", 0).is_err());
         // Hostile input fails cleanly instead of overflowing the stack.
         assert!(parse(&"[".repeat(1_000_000)).is_err());
+    }
+
+    /// The value `std` gives `text` (the decoder's reference behaviour).
+    fn reference_number(text: &str) -> Value {
+        let integral = !text.contains(['.', 'e', 'E']);
+        if integral && let Ok(i) = text.parse::<i64>() {
+            return Value::Int(i);
+        }
+        Value::Float(text.parse::<f64>().unwrap())
+    }
+
+    fn same_number(text: &str) {
+        let decoded = ok(text);
+        let expected = reference_number(text);
+        match (&decoded, &expected) {
+            (Value::Float(a), Value::Float(b)) => {
+                assert_eq!(a.to_bits(), b.to_bits(), "{text}: {a} vs {b}");
+            }
+            _ => assert_eq!(decoded, expected, "{text}"),
+        }
+    }
+
+    #[test]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    fn numbers_match_std_parsing() {
+        for text in [
+            "0",
+            "-0",
+            "7",
+            "-7",
+            "999999999999999999",
+            "-999999999999999999",
+            "1000000000000000000",
+            "9223372036854775807",
+            "-9223372036854775808",
+            "9223372036854775808",
+            "18446744073709551616",
+            "0.0",
+            "-0.0",
+            "0e0",
+            "-0E-0",
+            "0.1",
+            "0.2",
+            "0.3",
+            "1.5",
+            "-2.5E-1",
+            "1e22",
+            "1e23",
+            "1e-22",
+            "1e-23",
+            "9007199254740992.0",
+            "9007199254740993.0",
+            "9007199254740993",
+            "123456789012345678e-5",
+            "1234567890123456789e-3",
+            "4.9e-324",
+            "2.2250738585072014e-308",
+            "1.7976931348623157e308",
+            "0.000000000000000000000000001",
+            "1e0000001",
+            "3.141592653589793",
+            "2.718281828459045e+0",
+            "100e-2",
+            "12345.6789e3",
+        ] {
+            same_number(text);
+        }
+        // Pseudo-random mantissas and exponents around the fast path's
+        // limits (2^53, 19 digits, |e| <= 22).
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..20_000 {
+            let r = next();
+            let digits = 1 + (r % 20) as usize;
+            let mut mantissa = (next() % 9 + 1).to_string();
+            while mantissa.len() < digits {
+                mantissa.push(char::from(b'0' + (next() % 10) as u8));
+            }
+            let point = (next() % (digits as u64 + 1)) as usize;
+            let exp = (next() % 61) as i64 - 30;
+            let sign = if r & 1 == 0 { "" } else { "-" };
+            let text = match r % 4 {
+                0 => format!("{sign}{mantissa}"),
+                1 if point > 0 && point < digits => {
+                    format!("{sign}{}.{}", &mantissa[..point], &mantissa[point..])
+                }
+                2 => format!("{sign}{mantissa}e{exp}"),
+                _ => format!("{sign}0.{mantissa}E{exp:+}"),
+            };
+            same_number(&text);
+        }
+    }
+
+    #[test]
+    fn string_scan_finds_the_first_stop() {
+        // Every stop byte at every offset of buffers spanning several words,
+        // after plain ASCII and after bytes >= 0x80 (which never stop).
+        let fillers = [b'a', 0x7F, 0x80, 0xC3, 0xFF, b' ', b'!', b'#', b'[', b']'];
+        let stops = [b'"', b'\\', 0x00, 0x01, 0x1F];
+        for len in 0..24 {
+            for &fill in &fillers {
+                let plain = vec![fill; len];
+                assert_eq!(scan_string(&plain, 0), len);
+                for at in 0..len {
+                    for &stop in &stops {
+                        let mut bytes = plain.clone();
+                        bytes[at] = stop;
+                        // A later stop must not be reported first.
+                        if at + 1 < len {
+                            bytes[len - 1] = b'"';
+                        }
+                        for from in 0..=at {
+                            assert_eq!(scan_string(&bytes, from), at, "{bytes:?} from {from}");
+                        }
+                    }
+                }
+            }
+        }
+        // Bytes just outside the stop set.
+        for b in 0x20..=0xFF_u8 {
+            let stop = b == b'"' || b == b'\\';
+            assert_eq!(scan_string(&[b; 9], 0) == 0, stop, "{b:#x}");
+        }
+    }
+
+    /// `parse_object_members`, as `(members, top level)`.
+    fn members(input: &str) -> Result<(Vec<(String, Value)>, TopLevel), JsonError> {
+        let mut seen = Vec::new();
+        let top = parse_object_members(input.as_bytes(), |k, v| seen.push((k.to_owned(), v)))?;
+        Ok((seen, top))
+    }
+
+    #[test]
+    fn object_members_in_document_order() {
+        let (seen, top) =
+            members(r#" {"b": [1, {"c": null}], "a\u00e9": {}, "b": "again", "": 1.5} "#).unwrap();
+        assert_eq!(top, TopLevel::Object);
+        assert_eq!(
+            seen,
+            vec![
+                ("b".to_owned(), ok(r#"[1, {"c": null}]"#)),
+                ("aé".to_owned(), ok("{}")),
+                ("b".to_owned(), Value::from("again")),
+                (String::new(), Value::Float(1.5)),
+            ]
+        );
+        assert_eq!(members("{}").unwrap(), (vec![], TopLevel::Object));
+        for other in ["[1, 2]", "\"s\"", "null", "-3"] {
+            assert_eq!(
+                members(other).unwrap(),
+                (vec![], TopLevel::Other(ok(other)))
+            );
+        }
+    }
+
+    #[test]
+    fn object_members_report_what_parse_reports() {
+        // Every rejected input gives the same error as `parse_slice`.
+        for input in [
+            "",
+            "{",
+            "{\"a\":1,}",
+            "{\"a\" 1}",
+            "{\"a\":1",
+            "{a:1}",
+            "{} x",
+            "{\"a\":[1,]}",
+            "[1 2]",
+            "\"\\x\"",
+            "{\"a\":\"\\ud800\"}",
+            "{\"a\":01}",
+            "{\"\u{1}\":1}",
+        ] {
+            let expected = parse_slice(input.as_bytes()).expect_err(input);
+            assert_eq!(members(input).expect_err(input), expected, "{input:?}");
+        }
+        let e = parse_object_members(b"{\"\xff\":1}", |_, _| {}).unwrap_err();
+        assert_eq!((e.message(), e.offset()), ("invalid UTF-8", 2));
+        // The top-level object counts towards the depth limit.
+        let deep = |n: usize| format!("{{\"a\":{}{}}}", "[".repeat(n), "]".repeat(n));
+        assert!(members(&deep(DEFAULT_MAX_DEPTH - 1)).is_ok());
+        assert_eq!(
+            members(&deep(DEFAULT_MAX_DEPTH)).unwrap_err(),
+            parse(&deep(DEFAULT_MAX_DEPTH)).unwrap_err()
+        );
     }
 
     #[test]
