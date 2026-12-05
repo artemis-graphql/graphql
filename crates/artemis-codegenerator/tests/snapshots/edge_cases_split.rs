@@ -696,7 +696,7 @@ pub mod abstracts {
             let object = input_object(value, "Named")?;
             match object.get("__typename").and_then(::artemis_server::Value::as_str) {
                 Some("Person") => Person::from_value(value).map(Self::Person),
-                other => Err(::artemis_server::Error::internal_message(format!("{other:?} is not a type of Named"))),
+                other => Err(unknown_abstract_type("Named", other)),
             }
         }
     }
@@ -761,7 +761,7 @@ pub mod abstracts {
             match object.get("__typename").and_then(::artemis_server::Value::as_str) {
                 Some("Person") => Person::from_value(value).map(Self::Person),
                 Some("Robot") => Robot::from_value(value).map(Self::Robot),
-                other => Err(::artemis_server::Error::internal_message(format!("{other:?} is not a type of Node"))),
+                other => Err(unknown_abstract_type("Node", other)),
             }
         }
     }
@@ -825,7 +825,7 @@ pub mod abstracts {
                 Some("Person") => Person::from_value(value).map(Self::Person),
                 Some("Robot") => Robot::from_value(value).map(Self::Robot),
                 Some("Keywords") => Keywords::from_value(value).map(Self::Keywords),
-                other => Err(::artemis_server::Error::internal_message(format!("{other:?} is not a type of SearchResult"))),
+                other => Err(unknown_abstract_type("SearchResult", other)),
             }
         }
     }
@@ -1376,6 +1376,12 @@ fn with_typename(value: ::artemis_server::Value, typename: &str) -> ::artemis_se
         }
         other => other,
     }
+}
+
+/// The error for an interface or union value whose `__typename` is not a member.
+#[cold]
+fn unknown_abstract_type(type_name: &str, found: ::core::option::Option<&str>) -> ::artemis_server::Error {
+    ::artemis_server::Error::internal_message(format!("{found:?} is not a type of {type_name}"))
 }
 
 /// The error for a `@oneOf` input object without exactly one field set.

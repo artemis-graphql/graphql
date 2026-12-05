@@ -41,17 +41,9 @@ impl IntoValue for Book {
     }
 }
 
-impl Book {
-    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
-        Ok(Self {
-            id: input_field(object, "Book", "id")?,
-        })
-    }
-}
-
 impl FromValue for Book {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        Self::from_object(input_object(value, "Book")?)
+        Self::try_from(BookRef::from_value_ref(value)?)
     }
 }
 
@@ -80,11 +72,14 @@ impl<'a> From<BookRef<'a>> for &'a OrderedMap<String, Value> {
     }
 }
 
-impl<'a> TryFrom<BookRef<'a>> for Book {
+impl TryFrom<BookRef<'_>> for Book {
     type Error = Error;
 
-    fn try_from(value: BookRef<'a>) -> Result<Self, Error> {
-        Self::from_object(value.object)
+    fn try_from(value: BookRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
+        Ok(Self {
+            id: input_field(object, "Book", "id")?,
+        })
     }
 }
 

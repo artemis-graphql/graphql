@@ -183,22 +183,9 @@ impl IntoValue for Product {
     }
 }
 
-impl Product {
-    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
-        Ok(Self {
-            id: input_field(object, "Product", "id")?,
-            sku: input_field(object, "Product", "sku")?,
-            title: input_field(object, "Product", "title")?,
-            description: input_field(object, "Product", "description")?,
-            in_stock: input_field(object, "Product", "inStock")?,
-            created_at: input_field(object, "Product", "createdAt")?,
-        })
-    }
-}
-
 impl FromValue for Product {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        Self::from_object(input_object(value, "Product")?)
+        Self::try_from(ProductRef::from_value_ref(value)?)
     }
 }
 
@@ -235,8 +222,8 @@ impl<'a> ProductRef<'a> {
     }
 
     /// Read the field `createdAt`.
-    pub fn created_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Product", "createdAt")
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Product", "createdAt")
     }
 }
 
@@ -252,11 +239,19 @@ impl<'a> From<ProductRef<'a>> for &'a OrderedMap<String, Value> {
     }
 }
 
-impl<'a> TryFrom<ProductRef<'a>> for Product {
+impl TryFrom<ProductRef<'_>> for Product {
     type Error = Error;
 
-    fn try_from(value: ProductRef<'a>) -> Result<Self, Error> {
-        Self::from_object(value.object)
+    fn try_from(value: ProductRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
+        Ok(Self {
+            id: input_field(object, "Product", "id")?,
+            sku: input_field(object, "Product", "sku")?,
+            title: input_field(object, "Product", "title")?,
+            description: input_field(object, "Product", "description")?,
+            in_stock: input_field(object, "Product", "inStock")?,
+            created_at: input_field(object, "Product", "createdAt")?,
+        })
     }
 }
 
@@ -301,7 +296,7 @@ impl FromValue for Node {
         let object = input_object(value, "Node")?;
         match object.get("__typename").and_then(Value::as_str) {
             Some("Product") => Product::from_value(value).map(Self::Product),
-            other => Err(Error::internal_message(format!("{other:?} is not a type of Node"))),
+            other => Err(unknown_abstract_type("Node", other)),
         }
     }
 }
@@ -561,6 +556,12 @@ fn with_typename(value: Value, typename: &str) -> Value {
         }
         other => other,
     }
+}
+
+/// The error for an interface or union value whose `__typename` is not a member.
+#[cold]
+fn unknown_abstract_type(type_name: &str, found: Option<&str>) -> Error {
+    Error::internal_message(format!("{found:?} is not a type of {type_name}"))
 }
 
 /// Key field `field`: present (even when nullable) and of the right type.

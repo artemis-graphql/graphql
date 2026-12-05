@@ -598,6 +598,7 @@ impl<'a> Planner<'a> {
             "register_schema",
             "input_field_or_default",
             "with_typename",
+            "unknown_abstract_type",
             "key_field",
             "missing_key",
             "one_of_error",
@@ -853,15 +854,15 @@ impl<'a> Planner<'a> {
             && !self.config.scalars.contains_key(name)
         {
             "&'a str".to_owned()
-        } else if let Some(scalar) = self.config.scalars.get(name)
-            && matches!(
-                scalar.rust_type.trim(),
-                "Value" | "artemis_server::Value" | "::artemis_server::Value"
-            )
-        {
-            format!("&'a {}", self.paths().get(Rt::Value))
         } else {
-            return None;
+            let scalar = self.config.scalars.get(name)?;
+            match scalar.rust_type.trim() {
+                "String" | "::std::string::String" => "&'a str".to_owned(),
+                "Value" | "artemis_server::Value" | "::artemis_server::Value" => {
+                    format!("&'a {}", self.paths().get(Rt::Value))
+                }
+                _ => return None,
+            }
         };
         Some(if non_null {
             borrowed

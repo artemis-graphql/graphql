@@ -3123,25 +3123,9 @@ impl IntoValue for Domain0Entity {
     }
 }
 
-impl Domain0Entity {
-    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
-        Ok(Self {
-            id: input_field(object, "Domain0Entity", "id")?,
-            slug: input_field(object, "Domain0Entity", "slug")?,
-            title: input_field(object, "Domain0Entity", "title")?,
-            summary: input_field(object, "Domain0Entity", "summary")?,
-            status: input_field(object, "Domain0Entity", "status")?,
-            score: input_field(object, "Domain0Entity", "score")?,
-            metadata: input_field(object, "Domain0Entity", "metadata")?,
-            created_at: input_field(object, "Domain0Entity", "createdAt")?,
-            updated_at: input_field(object, "Domain0Entity", "updatedAt")?,
-        })
-    }
-}
-
 impl FromValue for Domain0Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        Self::from_object(input_object(value, "Domain0Entity")?)
+        Self::try_from(Domain0EntityRef::from_value_ref(value)?)
     }
 }
 
@@ -3188,13 +3172,13 @@ impl<'a> Domain0EntityRef<'a> {
     }
 
     /// Read the field `createdAt`.
-    pub fn created_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Domain0Entity", "createdAt")
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain0Entity", "createdAt")
     }
 
     /// Read the field `updatedAt`.
-    pub fn updated_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Domain0Entity", "updatedAt")
+    pub fn updated_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain0Entity", "updatedAt")
     }
 }
 
@@ -3210,11 +3194,22 @@ impl<'a> From<Domain0EntityRef<'a>> for &'a OrderedMap<String, Value> {
     }
 }
 
-impl<'a> TryFrom<Domain0EntityRef<'a>> for Domain0Entity {
+impl TryFrom<Domain0EntityRef<'_>> for Domain0Entity {
     type Error = Error;
 
-    fn try_from(value: Domain0EntityRef<'a>) -> Result<Self, Error> {
-        Self::from_object(value.object)
+    fn try_from(value: Domain0EntityRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
+        Ok(Self {
+            id: input_field(object, "Domain0Entity", "id")?,
+            slug: input_field(object, "Domain0Entity", "slug")?,
+            title: input_field(object, "Domain0Entity", "title")?,
+            summary: input_field(object, "Domain0Entity", "summary")?,
+            status: input_field(object, "Domain0Entity", "status")?,
+            score: input_field(object, "Domain0Entity", "score")?,
+            metadata: input_field(object, "Domain0Entity", "metadata")?,
+            created_at: input_field(object, "Domain0Entity", "createdAt")?,
+            updated_at: input_field(object, "Domain0Entity", "updatedAt")?,
+        })
     }
 }
 
@@ -3319,25 +3314,9 @@ impl IntoValue for Domain10Entity {
     }
 }
 
-impl Domain10Entity {
-    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
-        Ok(Self {
-            id: input_field(object, "Domain10Entity", "id")?,
-            slug: input_field(object, "Domain10Entity", "slug")?,
-            title: input_field(object, "Domain10Entity", "title")?,
-            summary: input_field(object, "Domain10Entity", "summary")?,
-            status: input_field(object, "Domain10Entity", "status")?,
-            score: input_field(object, "Domain10Entity", "score")?,
-            metadata: input_field(object, "Domain10Entity", "metadata")?,
-            created_at: input_field(object, "Domain10Entity", "createdAt")?,
-            updated_at: input_field(object, "Domain10Entity", "updatedAt")?,
-        })
-    }
-}
-
 impl FromValue for Domain10Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        Self::from_object(input_object(value, "Domain10Entity")?)
+        Self::try_from(Domain10EntityRef::from_value_ref(value)?)
     }
 }
 
@@ -3384,13 +3363,13 @@ impl<'a> Domain10EntityRef<'a> {
     }
 
     /// Read the field `createdAt`.
-    pub fn created_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Domain10Entity", "createdAt")
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain10Entity", "createdAt")
     }
 
     /// Read the field `updatedAt`.
-    pub fn updated_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Domain10Entity", "updatedAt")
+    pub fn updated_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain10Entity", "updatedAt")
     }
 }
 
@@ -3406,11 +3385,22 @@ impl<'a> From<Domain10EntityRef<'a>> for &'a OrderedMap<String, Value> {
     }
 }
 
-impl<'a> TryFrom<Domain10EntityRef<'a>> for Domain10Entity {
+impl TryFrom<Domain10EntityRef<'_>> for Domain10Entity {
     type Error = Error;
 
-    fn try_from(value: Domain10EntityRef<'a>) -> Result<Self, Error> {
-        Self::from_object(value.object)
+    fn try_from(value: Domain10EntityRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
+        Ok(Self {
+            id: input_field(object, "Domain10Entity", "id")?,
+            slug: input_field(object, "Domain10Entity", "slug")?,
+            title: input_field(object, "Domain10Entity", "title")?,
+            summary: input_field(object, "Domain10Entity", "summary")?,
+            status: input_field(object, "Domain10Entity", "status")?,
+            score: input_field(object, "Domain10Entity", "score")?,
+            metadata: input_field(object, "Domain10Entity", "metadata")?,
+            created_at: input_field(object, "Domain10Entity", "createdAt")?,
+            updated_at: input_field(object, "Domain10Entity", "updatedAt")?,
+        })
     }
 }
 
@@ -3515,25 +3505,9 @@ impl IntoValue for Domain11Entity {
     }
 }
 
-impl Domain11Entity {
-    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
-        Ok(Self {
-            id: input_field(object, "Domain11Entity", "id")?,
-            slug: input_field(object, "Domain11Entity", "slug")?,
-            title: input_field(object, "Domain11Entity", "title")?,
-            summary: input_field(object, "Domain11Entity", "summary")?,
-            status: input_field(object, "Domain11Entity", "status")?,
-            score: input_field(object, "Domain11Entity", "score")?,
-            metadata: input_field(object, "Domain11Entity", "metadata")?,
-            created_at: input_field(object, "Domain11Entity", "createdAt")?,
-            updated_at: input_field(object, "Domain11Entity", "updatedAt")?,
-        })
-    }
-}
-
 impl FromValue for Domain11Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        Self::from_object(input_object(value, "Domain11Entity")?)
+        Self::try_from(Domain11EntityRef::from_value_ref(value)?)
     }
 }
 
@@ -3580,13 +3554,13 @@ impl<'a> Domain11EntityRef<'a> {
     }
 
     /// Read the field `createdAt`.
-    pub fn created_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Domain11Entity", "createdAt")
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain11Entity", "createdAt")
     }
 
     /// Read the field `updatedAt`.
-    pub fn updated_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Domain11Entity", "updatedAt")
+    pub fn updated_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain11Entity", "updatedAt")
     }
 }
 
@@ -3602,11 +3576,22 @@ impl<'a> From<Domain11EntityRef<'a>> for &'a OrderedMap<String, Value> {
     }
 }
 
-impl<'a> TryFrom<Domain11EntityRef<'a>> for Domain11Entity {
+impl TryFrom<Domain11EntityRef<'_>> for Domain11Entity {
     type Error = Error;
 
-    fn try_from(value: Domain11EntityRef<'a>) -> Result<Self, Error> {
-        Self::from_object(value.object)
+    fn try_from(value: Domain11EntityRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
+        Ok(Self {
+            id: input_field(object, "Domain11Entity", "id")?,
+            slug: input_field(object, "Domain11Entity", "slug")?,
+            title: input_field(object, "Domain11Entity", "title")?,
+            summary: input_field(object, "Domain11Entity", "summary")?,
+            status: input_field(object, "Domain11Entity", "status")?,
+            score: input_field(object, "Domain11Entity", "score")?,
+            metadata: input_field(object, "Domain11Entity", "metadata")?,
+            created_at: input_field(object, "Domain11Entity", "createdAt")?,
+            updated_at: input_field(object, "Domain11Entity", "updatedAt")?,
+        })
     }
 }
 
@@ -3711,25 +3696,9 @@ impl IntoValue for Domain12Entity {
     }
 }
 
-impl Domain12Entity {
-    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
-        Ok(Self {
-            id: input_field(object, "Domain12Entity", "id")?,
-            slug: input_field(object, "Domain12Entity", "slug")?,
-            title: input_field(object, "Domain12Entity", "title")?,
-            summary: input_field(object, "Domain12Entity", "summary")?,
-            status: input_field(object, "Domain12Entity", "status")?,
-            score: input_field(object, "Domain12Entity", "score")?,
-            metadata: input_field(object, "Domain12Entity", "metadata")?,
-            created_at: input_field(object, "Domain12Entity", "createdAt")?,
-            updated_at: input_field(object, "Domain12Entity", "updatedAt")?,
-        })
-    }
-}
-
 impl FromValue for Domain12Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        Self::from_object(input_object(value, "Domain12Entity")?)
+        Self::try_from(Domain12EntityRef::from_value_ref(value)?)
     }
 }
 
@@ -3776,13 +3745,13 @@ impl<'a> Domain12EntityRef<'a> {
     }
 
     /// Read the field `createdAt`.
-    pub fn created_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Domain12Entity", "createdAt")
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain12Entity", "createdAt")
     }
 
     /// Read the field `updatedAt`.
-    pub fn updated_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Domain12Entity", "updatedAt")
+    pub fn updated_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain12Entity", "updatedAt")
     }
 }
 
@@ -3798,11 +3767,22 @@ impl<'a> From<Domain12EntityRef<'a>> for &'a OrderedMap<String, Value> {
     }
 }
 
-impl<'a> TryFrom<Domain12EntityRef<'a>> for Domain12Entity {
+impl TryFrom<Domain12EntityRef<'_>> for Domain12Entity {
     type Error = Error;
 
-    fn try_from(value: Domain12EntityRef<'a>) -> Result<Self, Error> {
-        Self::from_object(value.object)
+    fn try_from(value: Domain12EntityRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
+        Ok(Self {
+            id: input_field(object, "Domain12Entity", "id")?,
+            slug: input_field(object, "Domain12Entity", "slug")?,
+            title: input_field(object, "Domain12Entity", "title")?,
+            summary: input_field(object, "Domain12Entity", "summary")?,
+            status: input_field(object, "Domain12Entity", "status")?,
+            score: input_field(object, "Domain12Entity", "score")?,
+            metadata: input_field(object, "Domain12Entity", "metadata")?,
+            created_at: input_field(object, "Domain12Entity", "createdAt")?,
+            updated_at: input_field(object, "Domain12Entity", "updatedAt")?,
+        })
     }
 }
 
@@ -3907,25 +3887,9 @@ impl IntoValue for Domain13Entity {
     }
 }
 
-impl Domain13Entity {
-    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
-        Ok(Self {
-            id: input_field(object, "Domain13Entity", "id")?,
-            slug: input_field(object, "Domain13Entity", "slug")?,
-            title: input_field(object, "Domain13Entity", "title")?,
-            summary: input_field(object, "Domain13Entity", "summary")?,
-            status: input_field(object, "Domain13Entity", "status")?,
-            score: input_field(object, "Domain13Entity", "score")?,
-            metadata: input_field(object, "Domain13Entity", "metadata")?,
-            created_at: input_field(object, "Domain13Entity", "createdAt")?,
-            updated_at: input_field(object, "Domain13Entity", "updatedAt")?,
-        })
-    }
-}
-
 impl FromValue for Domain13Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        Self::from_object(input_object(value, "Domain13Entity")?)
+        Self::try_from(Domain13EntityRef::from_value_ref(value)?)
     }
 }
 
@@ -3972,13 +3936,13 @@ impl<'a> Domain13EntityRef<'a> {
     }
 
     /// Read the field `createdAt`.
-    pub fn created_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Domain13Entity", "createdAt")
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain13Entity", "createdAt")
     }
 
     /// Read the field `updatedAt`.
-    pub fn updated_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Domain13Entity", "updatedAt")
+    pub fn updated_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain13Entity", "updatedAt")
     }
 }
 
@@ -3994,11 +3958,22 @@ impl<'a> From<Domain13EntityRef<'a>> for &'a OrderedMap<String, Value> {
     }
 }
 
-impl<'a> TryFrom<Domain13EntityRef<'a>> for Domain13Entity {
+impl TryFrom<Domain13EntityRef<'_>> for Domain13Entity {
     type Error = Error;
 
-    fn try_from(value: Domain13EntityRef<'a>) -> Result<Self, Error> {
-        Self::from_object(value.object)
+    fn try_from(value: Domain13EntityRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
+        Ok(Self {
+            id: input_field(object, "Domain13Entity", "id")?,
+            slug: input_field(object, "Domain13Entity", "slug")?,
+            title: input_field(object, "Domain13Entity", "title")?,
+            summary: input_field(object, "Domain13Entity", "summary")?,
+            status: input_field(object, "Domain13Entity", "status")?,
+            score: input_field(object, "Domain13Entity", "score")?,
+            metadata: input_field(object, "Domain13Entity", "metadata")?,
+            created_at: input_field(object, "Domain13Entity", "createdAt")?,
+            updated_at: input_field(object, "Domain13Entity", "updatedAt")?,
+        })
     }
 }
 
@@ -4103,25 +4078,9 @@ impl IntoValue for Domain14Entity {
     }
 }
 
-impl Domain14Entity {
-    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
-        Ok(Self {
-            id: input_field(object, "Domain14Entity", "id")?,
-            slug: input_field(object, "Domain14Entity", "slug")?,
-            title: input_field(object, "Domain14Entity", "title")?,
-            summary: input_field(object, "Domain14Entity", "summary")?,
-            status: input_field(object, "Domain14Entity", "status")?,
-            score: input_field(object, "Domain14Entity", "score")?,
-            metadata: input_field(object, "Domain14Entity", "metadata")?,
-            created_at: input_field(object, "Domain14Entity", "createdAt")?,
-            updated_at: input_field(object, "Domain14Entity", "updatedAt")?,
-        })
-    }
-}
-
 impl FromValue for Domain14Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        Self::from_object(input_object(value, "Domain14Entity")?)
+        Self::try_from(Domain14EntityRef::from_value_ref(value)?)
     }
 }
 
@@ -4168,13 +4127,13 @@ impl<'a> Domain14EntityRef<'a> {
     }
 
     /// Read the field `createdAt`.
-    pub fn created_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Domain14Entity", "createdAt")
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain14Entity", "createdAt")
     }
 
     /// Read the field `updatedAt`.
-    pub fn updated_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Domain14Entity", "updatedAt")
+    pub fn updated_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain14Entity", "updatedAt")
     }
 }
 
@@ -4190,11 +4149,22 @@ impl<'a> From<Domain14EntityRef<'a>> for &'a OrderedMap<String, Value> {
     }
 }
 
-impl<'a> TryFrom<Domain14EntityRef<'a>> for Domain14Entity {
+impl TryFrom<Domain14EntityRef<'_>> for Domain14Entity {
     type Error = Error;
 
-    fn try_from(value: Domain14EntityRef<'a>) -> Result<Self, Error> {
-        Self::from_object(value.object)
+    fn try_from(value: Domain14EntityRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
+        Ok(Self {
+            id: input_field(object, "Domain14Entity", "id")?,
+            slug: input_field(object, "Domain14Entity", "slug")?,
+            title: input_field(object, "Domain14Entity", "title")?,
+            summary: input_field(object, "Domain14Entity", "summary")?,
+            status: input_field(object, "Domain14Entity", "status")?,
+            score: input_field(object, "Domain14Entity", "score")?,
+            metadata: input_field(object, "Domain14Entity", "metadata")?,
+            created_at: input_field(object, "Domain14Entity", "createdAt")?,
+            updated_at: input_field(object, "Domain14Entity", "updatedAt")?,
+        })
     }
 }
 
@@ -4299,25 +4269,9 @@ impl IntoValue for Domain15Entity {
     }
 }
 
-impl Domain15Entity {
-    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
-        Ok(Self {
-            id: input_field(object, "Domain15Entity", "id")?,
-            slug: input_field(object, "Domain15Entity", "slug")?,
-            title: input_field(object, "Domain15Entity", "title")?,
-            summary: input_field(object, "Domain15Entity", "summary")?,
-            status: input_field(object, "Domain15Entity", "status")?,
-            score: input_field(object, "Domain15Entity", "score")?,
-            metadata: input_field(object, "Domain15Entity", "metadata")?,
-            created_at: input_field(object, "Domain15Entity", "createdAt")?,
-            updated_at: input_field(object, "Domain15Entity", "updatedAt")?,
-        })
-    }
-}
-
 impl FromValue for Domain15Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        Self::from_object(input_object(value, "Domain15Entity")?)
+        Self::try_from(Domain15EntityRef::from_value_ref(value)?)
     }
 }
 
@@ -4364,13 +4318,13 @@ impl<'a> Domain15EntityRef<'a> {
     }
 
     /// Read the field `createdAt`.
-    pub fn created_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Domain15Entity", "createdAt")
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain15Entity", "createdAt")
     }
 
     /// Read the field `updatedAt`.
-    pub fn updated_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Domain15Entity", "updatedAt")
+    pub fn updated_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain15Entity", "updatedAt")
     }
 }
 
@@ -4386,11 +4340,22 @@ impl<'a> From<Domain15EntityRef<'a>> for &'a OrderedMap<String, Value> {
     }
 }
 
-impl<'a> TryFrom<Domain15EntityRef<'a>> for Domain15Entity {
+impl TryFrom<Domain15EntityRef<'_>> for Domain15Entity {
     type Error = Error;
 
-    fn try_from(value: Domain15EntityRef<'a>) -> Result<Self, Error> {
-        Self::from_object(value.object)
+    fn try_from(value: Domain15EntityRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
+        Ok(Self {
+            id: input_field(object, "Domain15Entity", "id")?,
+            slug: input_field(object, "Domain15Entity", "slug")?,
+            title: input_field(object, "Domain15Entity", "title")?,
+            summary: input_field(object, "Domain15Entity", "summary")?,
+            status: input_field(object, "Domain15Entity", "status")?,
+            score: input_field(object, "Domain15Entity", "score")?,
+            metadata: input_field(object, "Domain15Entity", "metadata")?,
+            created_at: input_field(object, "Domain15Entity", "createdAt")?,
+            updated_at: input_field(object, "Domain15Entity", "updatedAt")?,
+        })
     }
 }
 
@@ -4495,25 +4460,9 @@ impl IntoValue for Domain16Entity {
     }
 }
 
-impl Domain16Entity {
-    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
-        Ok(Self {
-            id: input_field(object, "Domain16Entity", "id")?,
-            slug: input_field(object, "Domain16Entity", "slug")?,
-            title: input_field(object, "Domain16Entity", "title")?,
-            summary: input_field(object, "Domain16Entity", "summary")?,
-            status: input_field(object, "Domain16Entity", "status")?,
-            score: input_field(object, "Domain16Entity", "score")?,
-            metadata: input_field(object, "Domain16Entity", "metadata")?,
-            created_at: input_field(object, "Domain16Entity", "createdAt")?,
-            updated_at: input_field(object, "Domain16Entity", "updatedAt")?,
-        })
-    }
-}
-
 impl FromValue for Domain16Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        Self::from_object(input_object(value, "Domain16Entity")?)
+        Self::try_from(Domain16EntityRef::from_value_ref(value)?)
     }
 }
 
@@ -4560,13 +4509,13 @@ impl<'a> Domain16EntityRef<'a> {
     }
 
     /// Read the field `createdAt`.
-    pub fn created_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Domain16Entity", "createdAt")
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain16Entity", "createdAt")
     }
 
     /// Read the field `updatedAt`.
-    pub fn updated_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Domain16Entity", "updatedAt")
+    pub fn updated_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain16Entity", "updatedAt")
     }
 }
 
@@ -4582,11 +4531,22 @@ impl<'a> From<Domain16EntityRef<'a>> for &'a OrderedMap<String, Value> {
     }
 }
 
-impl<'a> TryFrom<Domain16EntityRef<'a>> for Domain16Entity {
+impl TryFrom<Domain16EntityRef<'_>> for Domain16Entity {
     type Error = Error;
 
-    fn try_from(value: Domain16EntityRef<'a>) -> Result<Self, Error> {
-        Self::from_object(value.object)
+    fn try_from(value: Domain16EntityRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
+        Ok(Self {
+            id: input_field(object, "Domain16Entity", "id")?,
+            slug: input_field(object, "Domain16Entity", "slug")?,
+            title: input_field(object, "Domain16Entity", "title")?,
+            summary: input_field(object, "Domain16Entity", "summary")?,
+            status: input_field(object, "Domain16Entity", "status")?,
+            score: input_field(object, "Domain16Entity", "score")?,
+            metadata: input_field(object, "Domain16Entity", "metadata")?,
+            created_at: input_field(object, "Domain16Entity", "createdAt")?,
+            updated_at: input_field(object, "Domain16Entity", "updatedAt")?,
+        })
     }
 }
 
@@ -4691,25 +4651,9 @@ impl IntoValue for Domain17Entity {
     }
 }
 
-impl Domain17Entity {
-    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
-        Ok(Self {
-            id: input_field(object, "Domain17Entity", "id")?,
-            slug: input_field(object, "Domain17Entity", "slug")?,
-            title: input_field(object, "Domain17Entity", "title")?,
-            summary: input_field(object, "Domain17Entity", "summary")?,
-            status: input_field(object, "Domain17Entity", "status")?,
-            score: input_field(object, "Domain17Entity", "score")?,
-            metadata: input_field(object, "Domain17Entity", "metadata")?,
-            created_at: input_field(object, "Domain17Entity", "createdAt")?,
-            updated_at: input_field(object, "Domain17Entity", "updatedAt")?,
-        })
-    }
-}
-
 impl FromValue for Domain17Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        Self::from_object(input_object(value, "Domain17Entity")?)
+        Self::try_from(Domain17EntityRef::from_value_ref(value)?)
     }
 }
 
@@ -4756,13 +4700,13 @@ impl<'a> Domain17EntityRef<'a> {
     }
 
     /// Read the field `createdAt`.
-    pub fn created_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Domain17Entity", "createdAt")
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain17Entity", "createdAt")
     }
 
     /// Read the field `updatedAt`.
-    pub fn updated_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Domain17Entity", "updatedAt")
+    pub fn updated_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain17Entity", "updatedAt")
     }
 }
 
@@ -4778,11 +4722,22 @@ impl<'a> From<Domain17EntityRef<'a>> for &'a OrderedMap<String, Value> {
     }
 }
 
-impl<'a> TryFrom<Domain17EntityRef<'a>> for Domain17Entity {
+impl TryFrom<Domain17EntityRef<'_>> for Domain17Entity {
     type Error = Error;
 
-    fn try_from(value: Domain17EntityRef<'a>) -> Result<Self, Error> {
-        Self::from_object(value.object)
+    fn try_from(value: Domain17EntityRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
+        Ok(Self {
+            id: input_field(object, "Domain17Entity", "id")?,
+            slug: input_field(object, "Domain17Entity", "slug")?,
+            title: input_field(object, "Domain17Entity", "title")?,
+            summary: input_field(object, "Domain17Entity", "summary")?,
+            status: input_field(object, "Domain17Entity", "status")?,
+            score: input_field(object, "Domain17Entity", "score")?,
+            metadata: input_field(object, "Domain17Entity", "metadata")?,
+            created_at: input_field(object, "Domain17Entity", "createdAt")?,
+            updated_at: input_field(object, "Domain17Entity", "updatedAt")?,
+        })
     }
 }
 
@@ -4887,25 +4842,9 @@ impl IntoValue for Domain18Entity {
     }
 }
 
-impl Domain18Entity {
-    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
-        Ok(Self {
-            id: input_field(object, "Domain18Entity", "id")?,
-            slug: input_field(object, "Domain18Entity", "slug")?,
-            title: input_field(object, "Domain18Entity", "title")?,
-            summary: input_field(object, "Domain18Entity", "summary")?,
-            status: input_field(object, "Domain18Entity", "status")?,
-            score: input_field(object, "Domain18Entity", "score")?,
-            metadata: input_field(object, "Domain18Entity", "metadata")?,
-            created_at: input_field(object, "Domain18Entity", "createdAt")?,
-            updated_at: input_field(object, "Domain18Entity", "updatedAt")?,
-        })
-    }
-}
-
 impl FromValue for Domain18Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        Self::from_object(input_object(value, "Domain18Entity")?)
+        Self::try_from(Domain18EntityRef::from_value_ref(value)?)
     }
 }
 
@@ -4952,13 +4891,13 @@ impl<'a> Domain18EntityRef<'a> {
     }
 
     /// Read the field `createdAt`.
-    pub fn created_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Domain18Entity", "createdAt")
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain18Entity", "createdAt")
     }
 
     /// Read the field `updatedAt`.
-    pub fn updated_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Domain18Entity", "updatedAt")
+    pub fn updated_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain18Entity", "updatedAt")
     }
 }
 
@@ -4974,11 +4913,22 @@ impl<'a> From<Domain18EntityRef<'a>> for &'a OrderedMap<String, Value> {
     }
 }
 
-impl<'a> TryFrom<Domain18EntityRef<'a>> for Domain18Entity {
+impl TryFrom<Domain18EntityRef<'_>> for Domain18Entity {
     type Error = Error;
 
-    fn try_from(value: Domain18EntityRef<'a>) -> Result<Self, Error> {
-        Self::from_object(value.object)
+    fn try_from(value: Domain18EntityRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
+        Ok(Self {
+            id: input_field(object, "Domain18Entity", "id")?,
+            slug: input_field(object, "Domain18Entity", "slug")?,
+            title: input_field(object, "Domain18Entity", "title")?,
+            summary: input_field(object, "Domain18Entity", "summary")?,
+            status: input_field(object, "Domain18Entity", "status")?,
+            score: input_field(object, "Domain18Entity", "score")?,
+            metadata: input_field(object, "Domain18Entity", "metadata")?,
+            created_at: input_field(object, "Domain18Entity", "createdAt")?,
+            updated_at: input_field(object, "Domain18Entity", "updatedAt")?,
+        })
     }
 }
 
@@ -5083,25 +5033,9 @@ impl IntoValue for Domain19Entity {
     }
 }
 
-impl Domain19Entity {
-    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
-        Ok(Self {
-            id: input_field(object, "Domain19Entity", "id")?,
-            slug: input_field(object, "Domain19Entity", "slug")?,
-            title: input_field(object, "Domain19Entity", "title")?,
-            summary: input_field(object, "Domain19Entity", "summary")?,
-            status: input_field(object, "Domain19Entity", "status")?,
-            score: input_field(object, "Domain19Entity", "score")?,
-            metadata: input_field(object, "Domain19Entity", "metadata")?,
-            created_at: input_field(object, "Domain19Entity", "createdAt")?,
-            updated_at: input_field(object, "Domain19Entity", "updatedAt")?,
-        })
-    }
-}
-
 impl FromValue for Domain19Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        Self::from_object(input_object(value, "Domain19Entity")?)
+        Self::try_from(Domain19EntityRef::from_value_ref(value)?)
     }
 }
 
@@ -5148,13 +5082,13 @@ impl<'a> Domain19EntityRef<'a> {
     }
 
     /// Read the field `createdAt`.
-    pub fn created_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Domain19Entity", "createdAt")
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain19Entity", "createdAt")
     }
 
     /// Read the field `updatedAt`.
-    pub fn updated_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Domain19Entity", "updatedAt")
+    pub fn updated_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain19Entity", "updatedAt")
     }
 }
 
@@ -5170,11 +5104,22 @@ impl<'a> From<Domain19EntityRef<'a>> for &'a OrderedMap<String, Value> {
     }
 }
 
-impl<'a> TryFrom<Domain19EntityRef<'a>> for Domain19Entity {
+impl TryFrom<Domain19EntityRef<'_>> for Domain19Entity {
     type Error = Error;
 
-    fn try_from(value: Domain19EntityRef<'a>) -> Result<Self, Error> {
-        Self::from_object(value.object)
+    fn try_from(value: Domain19EntityRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
+        Ok(Self {
+            id: input_field(object, "Domain19Entity", "id")?,
+            slug: input_field(object, "Domain19Entity", "slug")?,
+            title: input_field(object, "Domain19Entity", "title")?,
+            summary: input_field(object, "Domain19Entity", "summary")?,
+            status: input_field(object, "Domain19Entity", "status")?,
+            score: input_field(object, "Domain19Entity", "score")?,
+            metadata: input_field(object, "Domain19Entity", "metadata")?,
+            created_at: input_field(object, "Domain19Entity", "createdAt")?,
+            updated_at: input_field(object, "Domain19Entity", "updatedAt")?,
+        })
     }
 }
 
@@ -5279,25 +5224,9 @@ impl IntoValue for Domain1Entity {
     }
 }
 
-impl Domain1Entity {
-    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
-        Ok(Self {
-            id: input_field(object, "Domain1Entity", "id")?,
-            slug: input_field(object, "Domain1Entity", "slug")?,
-            title: input_field(object, "Domain1Entity", "title")?,
-            summary: input_field(object, "Domain1Entity", "summary")?,
-            status: input_field(object, "Domain1Entity", "status")?,
-            score: input_field(object, "Domain1Entity", "score")?,
-            metadata: input_field(object, "Domain1Entity", "metadata")?,
-            created_at: input_field(object, "Domain1Entity", "createdAt")?,
-            updated_at: input_field(object, "Domain1Entity", "updatedAt")?,
-        })
-    }
-}
-
 impl FromValue for Domain1Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        Self::from_object(input_object(value, "Domain1Entity")?)
+        Self::try_from(Domain1EntityRef::from_value_ref(value)?)
     }
 }
 
@@ -5344,13 +5273,13 @@ impl<'a> Domain1EntityRef<'a> {
     }
 
     /// Read the field `createdAt`.
-    pub fn created_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Domain1Entity", "createdAt")
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain1Entity", "createdAt")
     }
 
     /// Read the field `updatedAt`.
-    pub fn updated_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Domain1Entity", "updatedAt")
+    pub fn updated_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain1Entity", "updatedAt")
     }
 }
 
@@ -5366,11 +5295,22 @@ impl<'a> From<Domain1EntityRef<'a>> for &'a OrderedMap<String, Value> {
     }
 }
 
-impl<'a> TryFrom<Domain1EntityRef<'a>> for Domain1Entity {
+impl TryFrom<Domain1EntityRef<'_>> for Domain1Entity {
     type Error = Error;
 
-    fn try_from(value: Domain1EntityRef<'a>) -> Result<Self, Error> {
-        Self::from_object(value.object)
+    fn try_from(value: Domain1EntityRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
+        Ok(Self {
+            id: input_field(object, "Domain1Entity", "id")?,
+            slug: input_field(object, "Domain1Entity", "slug")?,
+            title: input_field(object, "Domain1Entity", "title")?,
+            summary: input_field(object, "Domain1Entity", "summary")?,
+            status: input_field(object, "Domain1Entity", "status")?,
+            score: input_field(object, "Domain1Entity", "score")?,
+            metadata: input_field(object, "Domain1Entity", "metadata")?,
+            created_at: input_field(object, "Domain1Entity", "createdAt")?,
+            updated_at: input_field(object, "Domain1Entity", "updatedAt")?,
+        })
     }
 }
 
@@ -5475,25 +5415,9 @@ impl IntoValue for Domain20Entity {
     }
 }
 
-impl Domain20Entity {
-    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
-        Ok(Self {
-            id: input_field(object, "Domain20Entity", "id")?,
-            slug: input_field(object, "Domain20Entity", "slug")?,
-            title: input_field(object, "Domain20Entity", "title")?,
-            summary: input_field(object, "Domain20Entity", "summary")?,
-            status: input_field(object, "Domain20Entity", "status")?,
-            score: input_field(object, "Domain20Entity", "score")?,
-            metadata: input_field(object, "Domain20Entity", "metadata")?,
-            created_at: input_field(object, "Domain20Entity", "createdAt")?,
-            updated_at: input_field(object, "Domain20Entity", "updatedAt")?,
-        })
-    }
-}
-
 impl FromValue for Domain20Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        Self::from_object(input_object(value, "Domain20Entity")?)
+        Self::try_from(Domain20EntityRef::from_value_ref(value)?)
     }
 }
 
@@ -5540,13 +5464,13 @@ impl<'a> Domain20EntityRef<'a> {
     }
 
     /// Read the field `createdAt`.
-    pub fn created_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Domain20Entity", "createdAt")
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain20Entity", "createdAt")
     }
 
     /// Read the field `updatedAt`.
-    pub fn updated_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Domain20Entity", "updatedAt")
+    pub fn updated_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain20Entity", "updatedAt")
     }
 }
 
@@ -5562,11 +5486,22 @@ impl<'a> From<Domain20EntityRef<'a>> for &'a OrderedMap<String, Value> {
     }
 }
 
-impl<'a> TryFrom<Domain20EntityRef<'a>> for Domain20Entity {
+impl TryFrom<Domain20EntityRef<'_>> for Domain20Entity {
     type Error = Error;
 
-    fn try_from(value: Domain20EntityRef<'a>) -> Result<Self, Error> {
-        Self::from_object(value.object)
+    fn try_from(value: Domain20EntityRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
+        Ok(Self {
+            id: input_field(object, "Domain20Entity", "id")?,
+            slug: input_field(object, "Domain20Entity", "slug")?,
+            title: input_field(object, "Domain20Entity", "title")?,
+            summary: input_field(object, "Domain20Entity", "summary")?,
+            status: input_field(object, "Domain20Entity", "status")?,
+            score: input_field(object, "Domain20Entity", "score")?,
+            metadata: input_field(object, "Domain20Entity", "metadata")?,
+            created_at: input_field(object, "Domain20Entity", "createdAt")?,
+            updated_at: input_field(object, "Domain20Entity", "updatedAt")?,
+        })
     }
 }
 
@@ -5671,25 +5606,9 @@ impl IntoValue for Domain21Entity {
     }
 }
 
-impl Domain21Entity {
-    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
-        Ok(Self {
-            id: input_field(object, "Domain21Entity", "id")?,
-            slug: input_field(object, "Domain21Entity", "slug")?,
-            title: input_field(object, "Domain21Entity", "title")?,
-            summary: input_field(object, "Domain21Entity", "summary")?,
-            status: input_field(object, "Domain21Entity", "status")?,
-            score: input_field(object, "Domain21Entity", "score")?,
-            metadata: input_field(object, "Domain21Entity", "metadata")?,
-            created_at: input_field(object, "Domain21Entity", "createdAt")?,
-            updated_at: input_field(object, "Domain21Entity", "updatedAt")?,
-        })
-    }
-}
-
 impl FromValue for Domain21Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        Self::from_object(input_object(value, "Domain21Entity")?)
+        Self::try_from(Domain21EntityRef::from_value_ref(value)?)
     }
 }
 
@@ -5736,13 +5655,13 @@ impl<'a> Domain21EntityRef<'a> {
     }
 
     /// Read the field `createdAt`.
-    pub fn created_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Domain21Entity", "createdAt")
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain21Entity", "createdAt")
     }
 
     /// Read the field `updatedAt`.
-    pub fn updated_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Domain21Entity", "updatedAt")
+    pub fn updated_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain21Entity", "updatedAt")
     }
 }
 
@@ -5758,11 +5677,22 @@ impl<'a> From<Domain21EntityRef<'a>> for &'a OrderedMap<String, Value> {
     }
 }
 
-impl<'a> TryFrom<Domain21EntityRef<'a>> for Domain21Entity {
+impl TryFrom<Domain21EntityRef<'_>> for Domain21Entity {
     type Error = Error;
 
-    fn try_from(value: Domain21EntityRef<'a>) -> Result<Self, Error> {
-        Self::from_object(value.object)
+    fn try_from(value: Domain21EntityRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
+        Ok(Self {
+            id: input_field(object, "Domain21Entity", "id")?,
+            slug: input_field(object, "Domain21Entity", "slug")?,
+            title: input_field(object, "Domain21Entity", "title")?,
+            summary: input_field(object, "Domain21Entity", "summary")?,
+            status: input_field(object, "Domain21Entity", "status")?,
+            score: input_field(object, "Domain21Entity", "score")?,
+            metadata: input_field(object, "Domain21Entity", "metadata")?,
+            created_at: input_field(object, "Domain21Entity", "createdAt")?,
+            updated_at: input_field(object, "Domain21Entity", "updatedAt")?,
+        })
     }
 }
 
@@ -5867,25 +5797,9 @@ impl IntoValue for Domain22Entity {
     }
 }
 
-impl Domain22Entity {
-    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
-        Ok(Self {
-            id: input_field(object, "Domain22Entity", "id")?,
-            slug: input_field(object, "Domain22Entity", "slug")?,
-            title: input_field(object, "Domain22Entity", "title")?,
-            summary: input_field(object, "Domain22Entity", "summary")?,
-            status: input_field(object, "Domain22Entity", "status")?,
-            score: input_field(object, "Domain22Entity", "score")?,
-            metadata: input_field(object, "Domain22Entity", "metadata")?,
-            created_at: input_field(object, "Domain22Entity", "createdAt")?,
-            updated_at: input_field(object, "Domain22Entity", "updatedAt")?,
-        })
-    }
-}
-
 impl FromValue for Domain22Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        Self::from_object(input_object(value, "Domain22Entity")?)
+        Self::try_from(Domain22EntityRef::from_value_ref(value)?)
     }
 }
 
@@ -5932,13 +5846,13 @@ impl<'a> Domain22EntityRef<'a> {
     }
 
     /// Read the field `createdAt`.
-    pub fn created_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Domain22Entity", "createdAt")
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain22Entity", "createdAt")
     }
 
     /// Read the field `updatedAt`.
-    pub fn updated_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Domain22Entity", "updatedAt")
+    pub fn updated_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain22Entity", "updatedAt")
     }
 }
 
@@ -5954,11 +5868,22 @@ impl<'a> From<Domain22EntityRef<'a>> for &'a OrderedMap<String, Value> {
     }
 }
 
-impl<'a> TryFrom<Domain22EntityRef<'a>> for Domain22Entity {
+impl TryFrom<Domain22EntityRef<'_>> for Domain22Entity {
     type Error = Error;
 
-    fn try_from(value: Domain22EntityRef<'a>) -> Result<Self, Error> {
-        Self::from_object(value.object)
+    fn try_from(value: Domain22EntityRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
+        Ok(Self {
+            id: input_field(object, "Domain22Entity", "id")?,
+            slug: input_field(object, "Domain22Entity", "slug")?,
+            title: input_field(object, "Domain22Entity", "title")?,
+            summary: input_field(object, "Domain22Entity", "summary")?,
+            status: input_field(object, "Domain22Entity", "status")?,
+            score: input_field(object, "Domain22Entity", "score")?,
+            metadata: input_field(object, "Domain22Entity", "metadata")?,
+            created_at: input_field(object, "Domain22Entity", "createdAt")?,
+            updated_at: input_field(object, "Domain22Entity", "updatedAt")?,
+        })
     }
 }
 
@@ -6063,25 +5988,9 @@ impl IntoValue for Domain23Entity {
     }
 }
 
-impl Domain23Entity {
-    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
-        Ok(Self {
-            id: input_field(object, "Domain23Entity", "id")?,
-            slug: input_field(object, "Domain23Entity", "slug")?,
-            title: input_field(object, "Domain23Entity", "title")?,
-            summary: input_field(object, "Domain23Entity", "summary")?,
-            status: input_field(object, "Domain23Entity", "status")?,
-            score: input_field(object, "Domain23Entity", "score")?,
-            metadata: input_field(object, "Domain23Entity", "metadata")?,
-            created_at: input_field(object, "Domain23Entity", "createdAt")?,
-            updated_at: input_field(object, "Domain23Entity", "updatedAt")?,
-        })
-    }
-}
-
 impl FromValue for Domain23Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        Self::from_object(input_object(value, "Domain23Entity")?)
+        Self::try_from(Domain23EntityRef::from_value_ref(value)?)
     }
 }
 
@@ -6128,13 +6037,13 @@ impl<'a> Domain23EntityRef<'a> {
     }
 
     /// Read the field `createdAt`.
-    pub fn created_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Domain23Entity", "createdAt")
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain23Entity", "createdAt")
     }
 
     /// Read the field `updatedAt`.
-    pub fn updated_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Domain23Entity", "updatedAt")
+    pub fn updated_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain23Entity", "updatedAt")
     }
 }
 
@@ -6150,11 +6059,22 @@ impl<'a> From<Domain23EntityRef<'a>> for &'a OrderedMap<String, Value> {
     }
 }
 
-impl<'a> TryFrom<Domain23EntityRef<'a>> for Domain23Entity {
+impl TryFrom<Domain23EntityRef<'_>> for Domain23Entity {
     type Error = Error;
 
-    fn try_from(value: Domain23EntityRef<'a>) -> Result<Self, Error> {
-        Self::from_object(value.object)
+    fn try_from(value: Domain23EntityRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
+        Ok(Self {
+            id: input_field(object, "Domain23Entity", "id")?,
+            slug: input_field(object, "Domain23Entity", "slug")?,
+            title: input_field(object, "Domain23Entity", "title")?,
+            summary: input_field(object, "Domain23Entity", "summary")?,
+            status: input_field(object, "Domain23Entity", "status")?,
+            score: input_field(object, "Domain23Entity", "score")?,
+            metadata: input_field(object, "Domain23Entity", "metadata")?,
+            created_at: input_field(object, "Domain23Entity", "createdAt")?,
+            updated_at: input_field(object, "Domain23Entity", "updatedAt")?,
+        })
     }
 }
 
@@ -6259,25 +6179,9 @@ impl IntoValue for Domain24Entity {
     }
 }
 
-impl Domain24Entity {
-    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
-        Ok(Self {
-            id: input_field(object, "Domain24Entity", "id")?,
-            slug: input_field(object, "Domain24Entity", "slug")?,
-            title: input_field(object, "Domain24Entity", "title")?,
-            summary: input_field(object, "Domain24Entity", "summary")?,
-            status: input_field(object, "Domain24Entity", "status")?,
-            score: input_field(object, "Domain24Entity", "score")?,
-            metadata: input_field(object, "Domain24Entity", "metadata")?,
-            created_at: input_field(object, "Domain24Entity", "createdAt")?,
-            updated_at: input_field(object, "Domain24Entity", "updatedAt")?,
-        })
-    }
-}
-
 impl FromValue for Domain24Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        Self::from_object(input_object(value, "Domain24Entity")?)
+        Self::try_from(Domain24EntityRef::from_value_ref(value)?)
     }
 }
 
@@ -6324,13 +6228,13 @@ impl<'a> Domain24EntityRef<'a> {
     }
 
     /// Read the field `createdAt`.
-    pub fn created_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Domain24Entity", "createdAt")
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain24Entity", "createdAt")
     }
 
     /// Read the field `updatedAt`.
-    pub fn updated_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Domain24Entity", "updatedAt")
+    pub fn updated_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain24Entity", "updatedAt")
     }
 }
 
@@ -6346,11 +6250,22 @@ impl<'a> From<Domain24EntityRef<'a>> for &'a OrderedMap<String, Value> {
     }
 }
 
-impl<'a> TryFrom<Domain24EntityRef<'a>> for Domain24Entity {
+impl TryFrom<Domain24EntityRef<'_>> for Domain24Entity {
     type Error = Error;
 
-    fn try_from(value: Domain24EntityRef<'a>) -> Result<Self, Error> {
-        Self::from_object(value.object)
+    fn try_from(value: Domain24EntityRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
+        Ok(Self {
+            id: input_field(object, "Domain24Entity", "id")?,
+            slug: input_field(object, "Domain24Entity", "slug")?,
+            title: input_field(object, "Domain24Entity", "title")?,
+            summary: input_field(object, "Domain24Entity", "summary")?,
+            status: input_field(object, "Domain24Entity", "status")?,
+            score: input_field(object, "Domain24Entity", "score")?,
+            metadata: input_field(object, "Domain24Entity", "metadata")?,
+            created_at: input_field(object, "Domain24Entity", "createdAt")?,
+            updated_at: input_field(object, "Domain24Entity", "updatedAt")?,
+        })
     }
 }
 
@@ -6455,25 +6370,9 @@ impl IntoValue for Domain2Entity {
     }
 }
 
-impl Domain2Entity {
-    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
-        Ok(Self {
-            id: input_field(object, "Domain2Entity", "id")?,
-            slug: input_field(object, "Domain2Entity", "slug")?,
-            title: input_field(object, "Domain2Entity", "title")?,
-            summary: input_field(object, "Domain2Entity", "summary")?,
-            status: input_field(object, "Domain2Entity", "status")?,
-            score: input_field(object, "Domain2Entity", "score")?,
-            metadata: input_field(object, "Domain2Entity", "metadata")?,
-            created_at: input_field(object, "Domain2Entity", "createdAt")?,
-            updated_at: input_field(object, "Domain2Entity", "updatedAt")?,
-        })
-    }
-}
-
 impl FromValue for Domain2Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        Self::from_object(input_object(value, "Domain2Entity")?)
+        Self::try_from(Domain2EntityRef::from_value_ref(value)?)
     }
 }
 
@@ -6520,13 +6419,13 @@ impl<'a> Domain2EntityRef<'a> {
     }
 
     /// Read the field `createdAt`.
-    pub fn created_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Domain2Entity", "createdAt")
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain2Entity", "createdAt")
     }
 
     /// Read the field `updatedAt`.
-    pub fn updated_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Domain2Entity", "updatedAt")
+    pub fn updated_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain2Entity", "updatedAt")
     }
 }
 
@@ -6542,11 +6441,22 @@ impl<'a> From<Domain2EntityRef<'a>> for &'a OrderedMap<String, Value> {
     }
 }
 
-impl<'a> TryFrom<Domain2EntityRef<'a>> for Domain2Entity {
+impl TryFrom<Domain2EntityRef<'_>> for Domain2Entity {
     type Error = Error;
 
-    fn try_from(value: Domain2EntityRef<'a>) -> Result<Self, Error> {
-        Self::from_object(value.object)
+    fn try_from(value: Domain2EntityRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
+        Ok(Self {
+            id: input_field(object, "Domain2Entity", "id")?,
+            slug: input_field(object, "Domain2Entity", "slug")?,
+            title: input_field(object, "Domain2Entity", "title")?,
+            summary: input_field(object, "Domain2Entity", "summary")?,
+            status: input_field(object, "Domain2Entity", "status")?,
+            score: input_field(object, "Domain2Entity", "score")?,
+            metadata: input_field(object, "Domain2Entity", "metadata")?,
+            created_at: input_field(object, "Domain2Entity", "createdAt")?,
+            updated_at: input_field(object, "Domain2Entity", "updatedAt")?,
+        })
     }
 }
 
@@ -6651,25 +6561,9 @@ impl IntoValue for Domain3Entity {
     }
 }
 
-impl Domain3Entity {
-    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
-        Ok(Self {
-            id: input_field(object, "Domain3Entity", "id")?,
-            slug: input_field(object, "Domain3Entity", "slug")?,
-            title: input_field(object, "Domain3Entity", "title")?,
-            summary: input_field(object, "Domain3Entity", "summary")?,
-            status: input_field(object, "Domain3Entity", "status")?,
-            score: input_field(object, "Domain3Entity", "score")?,
-            metadata: input_field(object, "Domain3Entity", "metadata")?,
-            created_at: input_field(object, "Domain3Entity", "createdAt")?,
-            updated_at: input_field(object, "Domain3Entity", "updatedAt")?,
-        })
-    }
-}
-
 impl FromValue for Domain3Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        Self::from_object(input_object(value, "Domain3Entity")?)
+        Self::try_from(Domain3EntityRef::from_value_ref(value)?)
     }
 }
 
@@ -6716,13 +6610,13 @@ impl<'a> Domain3EntityRef<'a> {
     }
 
     /// Read the field `createdAt`.
-    pub fn created_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Domain3Entity", "createdAt")
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain3Entity", "createdAt")
     }
 
     /// Read the field `updatedAt`.
-    pub fn updated_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Domain3Entity", "updatedAt")
+    pub fn updated_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain3Entity", "updatedAt")
     }
 }
 
@@ -6738,11 +6632,22 @@ impl<'a> From<Domain3EntityRef<'a>> for &'a OrderedMap<String, Value> {
     }
 }
 
-impl<'a> TryFrom<Domain3EntityRef<'a>> for Domain3Entity {
+impl TryFrom<Domain3EntityRef<'_>> for Domain3Entity {
     type Error = Error;
 
-    fn try_from(value: Domain3EntityRef<'a>) -> Result<Self, Error> {
-        Self::from_object(value.object)
+    fn try_from(value: Domain3EntityRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
+        Ok(Self {
+            id: input_field(object, "Domain3Entity", "id")?,
+            slug: input_field(object, "Domain3Entity", "slug")?,
+            title: input_field(object, "Domain3Entity", "title")?,
+            summary: input_field(object, "Domain3Entity", "summary")?,
+            status: input_field(object, "Domain3Entity", "status")?,
+            score: input_field(object, "Domain3Entity", "score")?,
+            metadata: input_field(object, "Domain3Entity", "metadata")?,
+            created_at: input_field(object, "Domain3Entity", "createdAt")?,
+            updated_at: input_field(object, "Domain3Entity", "updatedAt")?,
+        })
     }
 }
 
@@ -6847,25 +6752,9 @@ impl IntoValue for Domain4Entity {
     }
 }
 
-impl Domain4Entity {
-    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
-        Ok(Self {
-            id: input_field(object, "Domain4Entity", "id")?,
-            slug: input_field(object, "Domain4Entity", "slug")?,
-            title: input_field(object, "Domain4Entity", "title")?,
-            summary: input_field(object, "Domain4Entity", "summary")?,
-            status: input_field(object, "Domain4Entity", "status")?,
-            score: input_field(object, "Domain4Entity", "score")?,
-            metadata: input_field(object, "Domain4Entity", "metadata")?,
-            created_at: input_field(object, "Domain4Entity", "createdAt")?,
-            updated_at: input_field(object, "Domain4Entity", "updatedAt")?,
-        })
-    }
-}
-
 impl FromValue for Domain4Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        Self::from_object(input_object(value, "Domain4Entity")?)
+        Self::try_from(Domain4EntityRef::from_value_ref(value)?)
     }
 }
 
@@ -6912,13 +6801,13 @@ impl<'a> Domain4EntityRef<'a> {
     }
 
     /// Read the field `createdAt`.
-    pub fn created_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Domain4Entity", "createdAt")
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain4Entity", "createdAt")
     }
 
     /// Read the field `updatedAt`.
-    pub fn updated_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Domain4Entity", "updatedAt")
+    pub fn updated_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain4Entity", "updatedAt")
     }
 }
 
@@ -6934,11 +6823,22 @@ impl<'a> From<Domain4EntityRef<'a>> for &'a OrderedMap<String, Value> {
     }
 }
 
-impl<'a> TryFrom<Domain4EntityRef<'a>> for Domain4Entity {
+impl TryFrom<Domain4EntityRef<'_>> for Domain4Entity {
     type Error = Error;
 
-    fn try_from(value: Domain4EntityRef<'a>) -> Result<Self, Error> {
-        Self::from_object(value.object)
+    fn try_from(value: Domain4EntityRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
+        Ok(Self {
+            id: input_field(object, "Domain4Entity", "id")?,
+            slug: input_field(object, "Domain4Entity", "slug")?,
+            title: input_field(object, "Domain4Entity", "title")?,
+            summary: input_field(object, "Domain4Entity", "summary")?,
+            status: input_field(object, "Domain4Entity", "status")?,
+            score: input_field(object, "Domain4Entity", "score")?,
+            metadata: input_field(object, "Domain4Entity", "metadata")?,
+            created_at: input_field(object, "Domain4Entity", "createdAt")?,
+            updated_at: input_field(object, "Domain4Entity", "updatedAt")?,
+        })
     }
 }
 
@@ -7043,25 +6943,9 @@ impl IntoValue for Domain5Entity {
     }
 }
 
-impl Domain5Entity {
-    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
-        Ok(Self {
-            id: input_field(object, "Domain5Entity", "id")?,
-            slug: input_field(object, "Domain5Entity", "slug")?,
-            title: input_field(object, "Domain5Entity", "title")?,
-            summary: input_field(object, "Domain5Entity", "summary")?,
-            status: input_field(object, "Domain5Entity", "status")?,
-            score: input_field(object, "Domain5Entity", "score")?,
-            metadata: input_field(object, "Domain5Entity", "metadata")?,
-            created_at: input_field(object, "Domain5Entity", "createdAt")?,
-            updated_at: input_field(object, "Domain5Entity", "updatedAt")?,
-        })
-    }
-}
-
 impl FromValue for Domain5Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        Self::from_object(input_object(value, "Domain5Entity")?)
+        Self::try_from(Domain5EntityRef::from_value_ref(value)?)
     }
 }
 
@@ -7108,13 +6992,13 @@ impl<'a> Domain5EntityRef<'a> {
     }
 
     /// Read the field `createdAt`.
-    pub fn created_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Domain5Entity", "createdAt")
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain5Entity", "createdAt")
     }
 
     /// Read the field `updatedAt`.
-    pub fn updated_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Domain5Entity", "updatedAt")
+    pub fn updated_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain5Entity", "updatedAt")
     }
 }
 
@@ -7130,11 +7014,22 @@ impl<'a> From<Domain5EntityRef<'a>> for &'a OrderedMap<String, Value> {
     }
 }
 
-impl<'a> TryFrom<Domain5EntityRef<'a>> for Domain5Entity {
+impl TryFrom<Domain5EntityRef<'_>> for Domain5Entity {
     type Error = Error;
 
-    fn try_from(value: Domain5EntityRef<'a>) -> Result<Self, Error> {
-        Self::from_object(value.object)
+    fn try_from(value: Domain5EntityRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
+        Ok(Self {
+            id: input_field(object, "Domain5Entity", "id")?,
+            slug: input_field(object, "Domain5Entity", "slug")?,
+            title: input_field(object, "Domain5Entity", "title")?,
+            summary: input_field(object, "Domain5Entity", "summary")?,
+            status: input_field(object, "Domain5Entity", "status")?,
+            score: input_field(object, "Domain5Entity", "score")?,
+            metadata: input_field(object, "Domain5Entity", "metadata")?,
+            created_at: input_field(object, "Domain5Entity", "createdAt")?,
+            updated_at: input_field(object, "Domain5Entity", "updatedAt")?,
+        })
     }
 }
 
@@ -7239,25 +7134,9 @@ impl IntoValue for Domain6Entity {
     }
 }
 
-impl Domain6Entity {
-    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
-        Ok(Self {
-            id: input_field(object, "Domain6Entity", "id")?,
-            slug: input_field(object, "Domain6Entity", "slug")?,
-            title: input_field(object, "Domain6Entity", "title")?,
-            summary: input_field(object, "Domain6Entity", "summary")?,
-            status: input_field(object, "Domain6Entity", "status")?,
-            score: input_field(object, "Domain6Entity", "score")?,
-            metadata: input_field(object, "Domain6Entity", "metadata")?,
-            created_at: input_field(object, "Domain6Entity", "createdAt")?,
-            updated_at: input_field(object, "Domain6Entity", "updatedAt")?,
-        })
-    }
-}
-
 impl FromValue for Domain6Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        Self::from_object(input_object(value, "Domain6Entity")?)
+        Self::try_from(Domain6EntityRef::from_value_ref(value)?)
     }
 }
 
@@ -7304,13 +7183,13 @@ impl<'a> Domain6EntityRef<'a> {
     }
 
     /// Read the field `createdAt`.
-    pub fn created_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Domain6Entity", "createdAt")
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain6Entity", "createdAt")
     }
 
     /// Read the field `updatedAt`.
-    pub fn updated_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Domain6Entity", "updatedAt")
+    pub fn updated_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain6Entity", "updatedAt")
     }
 }
 
@@ -7326,11 +7205,22 @@ impl<'a> From<Domain6EntityRef<'a>> for &'a OrderedMap<String, Value> {
     }
 }
 
-impl<'a> TryFrom<Domain6EntityRef<'a>> for Domain6Entity {
+impl TryFrom<Domain6EntityRef<'_>> for Domain6Entity {
     type Error = Error;
 
-    fn try_from(value: Domain6EntityRef<'a>) -> Result<Self, Error> {
-        Self::from_object(value.object)
+    fn try_from(value: Domain6EntityRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
+        Ok(Self {
+            id: input_field(object, "Domain6Entity", "id")?,
+            slug: input_field(object, "Domain6Entity", "slug")?,
+            title: input_field(object, "Domain6Entity", "title")?,
+            summary: input_field(object, "Domain6Entity", "summary")?,
+            status: input_field(object, "Domain6Entity", "status")?,
+            score: input_field(object, "Domain6Entity", "score")?,
+            metadata: input_field(object, "Domain6Entity", "metadata")?,
+            created_at: input_field(object, "Domain6Entity", "createdAt")?,
+            updated_at: input_field(object, "Domain6Entity", "updatedAt")?,
+        })
     }
 }
 
@@ -7435,25 +7325,9 @@ impl IntoValue for Domain7Entity {
     }
 }
 
-impl Domain7Entity {
-    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
-        Ok(Self {
-            id: input_field(object, "Domain7Entity", "id")?,
-            slug: input_field(object, "Domain7Entity", "slug")?,
-            title: input_field(object, "Domain7Entity", "title")?,
-            summary: input_field(object, "Domain7Entity", "summary")?,
-            status: input_field(object, "Domain7Entity", "status")?,
-            score: input_field(object, "Domain7Entity", "score")?,
-            metadata: input_field(object, "Domain7Entity", "metadata")?,
-            created_at: input_field(object, "Domain7Entity", "createdAt")?,
-            updated_at: input_field(object, "Domain7Entity", "updatedAt")?,
-        })
-    }
-}
-
 impl FromValue for Domain7Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        Self::from_object(input_object(value, "Domain7Entity")?)
+        Self::try_from(Domain7EntityRef::from_value_ref(value)?)
     }
 }
 
@@ -7500,13 +7374,13 @@ impl<'a> Domain7EntityRef<'a> {
     }
 
     /// Read the field `createdAt`.
-    pub fn created_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Domain7Entity", "createdAt")
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain7Entity", "createdAt")
     }
 
     /// Read the field `updatedAt`.
-    pub fn updated_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Domain7Entity", "updatedAt")
+    pub fn updated_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain7Entity", "updatedAt")
     }
 }
 
@@ -7522,11 +7396,22 @@ impl<'a> From<Domain7EntityRef<'a>> for &'a OrderedMap<String, Value> {
     }
 }
 
-impl<'a> TryFrom<Domain7EntityRef<'a>> for Domain7Entity {
+impl TryFrom<Domain7EntityRef<'_>> for Domain7Entity {
     type Error = Error;
 
-    fn try_from(value: Domain7EntityRef<'a>) -> Result<Self, Error> {
-        Self::from_object(value.object)
+    fn try_from(value: Domain7EntityRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
+        Ok(Self {
+            id: input_field(object, "Domain7Entity", "id")?,
+            slug: input_field(object, "Domain7Entity", "slug")?,
+            title: input_field(object, "Domain7Entity", "title")?,
+            summary: input_field(object, "Domain7Entity", "summary")?,
+            status: input_field(object, "Domain7Entity", "status")?,
+            score: input_field(object, "Domain7Entity", "score")?,
+            metadata: input_field(object, "Domain7Entity", "metadata")?,
+            created_at: input_field(object, "Domain7Entity", "createdAt")?,
+            updated_at: input_field(object, "Domain7Entity", "updatedAt")?,
+        })
     }
 }
 
@@ -7631,25 +7516,9 @@ impl IntoValue for Domain8Entity {
     }
 }
 
-impl Domain8Entity {
-    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
-        Ok(Self {
-            id: input_field(object, "Domain8Entity", "id")?,
-            slug: input_field(object, "Domain8Entity", "slug")?,
-            title: input_field(object, "Domain8Entity", "title")?,
-            summary: input_field(object, "Domain8Entity", "summary")?,
-            status: input_field(object, "Domain8Entity", "status")?,
-            score: input_field(object, "Domain8Entity", "score")?,
-            metadata: input_field(object, "Domain8Entity", "metadata")?,
-            created_at: input_field(object, "Domain8Entity", "createdAt")?,
-            updated_at: input_field(object, "Domain8Entity", "updatedAt")?,
-        })
-    }
-}
-
 impl FromValue for Domain8Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        Self::from_object(input_object(value, "Domain8Entity")?)
+        Self::try_from(Domain8EntityRef::from_value_ref(value)?)
     }
 }
 
@@ -7696,13 +7565,13 @@ impl<'a> Domain8EntityRef<'a> {
     }
 
     /// Read the field `createdAt`.
-    pub fn created_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Domain8Entity", "createdAt")
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain8Entity", "createdAt")
     }
 
     /// Read the field `updatedAt`.
-    pub fn updated_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Domain8Entity", "updatedAt")
+    pub fn updated_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain8Entity", "updatedAt")
     }
 }
 
@@ -7718,11 +7587,22 @@ impl<'a> From<Domain8EntityRef<'a>> for &'a OrderedMap<String, Value> {
     }
 }
 
-impl<'a> TryFrom<Domain8EntityRef<'a>> for Domain8Entity {
+impl TryFrom<Domain8EntityRef<'_>> for Domain8Entity {
     type Error = Error;
 
-    fn try_from(value: Domain8EntityRef<'a>) -> Result<Self, Error> {
-        Self::from_object(value.object)
+    fn try_from(value: Domain8EntityRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
+        Ok(Self {
+            id: input_field(object, "Domain8Entity", "id")?,
+            slug: input_field(object, "Domain8Entity", "slug")?,
+            title: input_field(object, "Domain8Entity", "title")?,
+            summary: input_field(object, "Domain8Entity", "summary")?,
+            status: input_field(object, "Domain8Entity", "status")?,
+            score: input_field(object, "Domain8Entity", "score")?,
+            metadata: input_field(object, "Domain8Entity", "metadata")?,
+            created_at: input_field(object, "Domain8Entity", "createdAt")?,
+            updated_at: input_field(object, "Domain8Entity", "updatedAt")?,
+        })
     }
 }
 
@@ -7827,25 +7707,9 @@ impl IntoValue for Domain9Entity {
     }
 }
 
-impl Domain9Entity {
-    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
-        Ok(Self {
-            id: input_field(object, "Domain9Entity", "id")?,
-            slug: input_field(object, "Domain9Entity", "slug")?,
-            title: input_field(object, "Domain9Entity", "title")?,
-            summary: input_field(object, "Domain9Entity", "summary")?,
-            status: input_field(object, "Domain9Entity", "status")?,
-            score: input_field(object, "Domain9Entity", "score")?,
-            metadata: input_field(object, "Domain9Entity", "metadata")?,
-            created_at: input_field(object, "Domain9Entity", "createdAt")?,
-            updated_at: input_field(object, "Domain9Entity", "updatedAt")?,
-        })
-    }
-}
-
 impl FromValue for Domain9Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        Self::from_object(input_object(value, "Domain9Entity")?)
+        Self::try_from(Domain9EntityRef::from_value_ref(value)?)
     }
 }
 
@@ -7892,13 +7756,13 @@ impl<'a> Domain9EntityRef<'a> {
     }
 
     /// Read the field `createdAt`.
-    pub fn created_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Domain9Entity", "createdAt")
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain9Entity", "createdAt")
     }
 
     /// Read the field `updatedAt`.
-    pub fn updated_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Domain9Entity", "updatedAt")
+    pub fn updated_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain9Entity", "updatedAt")
     }
 }
 
@@ -7914,11 +7778,22 @@ impl<'a> From<Domain9EntityRef<'a>> for &'a OrderedMap<String, Value> {
     }
 }
 
-impl<'a> TryFrom<Domain9EntityRef<'a>> for Domain9Entity {
+impl TryFrom<Domain9EntityRef<'_>> for Domain9Entity {
     type Error = Error;
 
-    fn try_from(value: Domain9EntityRef<'a>) -> Result<Self, Error> {
-        Self::from_object(value.object)
+    fn try_from(value: Domain9EntityRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
+        Ok(Self {
+            id: input_field(object, "Domain9Entity", "id")?,
+            slug: input_field(object, "Domain9Entity", "slug")?,
+            title: input_field(object, "Domain9Entity", "title")?,
+            summary: input_field(object, "Domain9Entity", "summary")?,
+            status: input_field(object, "Domain9Entity", "status")?,
+            score: input_field(object, "Domain9Entity", "score")?,
+            metadata: input_field(object, "Domain9Entity", "metadata")?,
+            created_at: input_field(object, "Domain9Entity", "createdAt")?,
+            updated_at: input_field(object, "Domain9Entity", "updatedAt")?,
+        })
     }
 }
 
@@ -8263,7 +8138,7 @@ impl FromValue for Node {
             Some("Domain7Entity") => Domain7Entity::from_value(value).map(Self::Domain7Entity),
             Some("Domain8Entity") => Domain8Entity::from_value(value).map(Self::Domain8Entity),
             Some("Domain9Entity") => Domain9Entity::from_value(value).map(Self::Domain9Entity),
-            other => Err(Error::internal_message(format!("{other:?} is not a type of Node"))),
+            other => Err(unknown_abstract_type("Node", other)),
         }
     }
 }
@@ -13212,6 +13087,12 @@ fn with_typename(value: Value, typename: &str) -> Value {
         }
         other => other,
     }
+}
+
+/// The error for an interface or union value whose `__typename` is not a member.
+#[cold]
+fn unknown_abstract_type(type_name: &str, found: Option<&str>) -> Error {
+    Error::internal_message(format!("{found:?} is not a type of {type_name}"))
 }
 
 /// Key field `field`: present (even when nullable) and of the right type.

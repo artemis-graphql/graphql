@@ -387,37 +387,8 @@ impl Emitter<'_> {
         c.close("}");
         c.close("}");
 
-        let object = format!("{}(value, {})?", self.rt(Rt::InputObject), lit(&s.name));
-        let has_from_object = s.parent_ref.is_some() && !s.fields.is_empty();
-        if has_from_object {
-            c.blank();
-            if deprecated {
-                c.line("#[allow(deprecated)]");
-            }
-            c.open(&format!("impl {} {{", s.rust));
-            c.open(&format!(
-                "fn from_object(object: &{}<{}, {value}>) -> {} {{",
-                self.rt(Rt::OrderedMap),
-                self.rt(Rt::String),
-                self.result("Self")
-            ));
-            c.open("Ok(Self {");
-            for f in &s.fields {
-                c.line(&format!(
-                    "{}: {}(object, {}, {})?,",
-                    f.rust,
-                    self.rt(Rt::InputField),
-                    lit(&s.name),
-                    lit(&f.key)
-                ));
-            }
-            c.close("})");
-            c.close("}");
-            c.close("}");
-        }
-
         c.blank();
-        if deprecated && !has_from_object {
+        if deprecated && s.parent_ref.is_none() {
             c.line("#[allow(deprecated)]");
         }
         c.open(&format!(
@@ -429,43 +400,50 @@ impl Emitter<'_> {
             "fn from_value(value: &{value}) -> {} {{",
             self.result("Self")
         ));
-        if s.fields.is_empty() {
-            c.line(&format!("{object};"));
-            c.line("Ok(Self {})");
-        } else if has_from_object {
-            c.line(&format!("Self::from_object({object})"));
+        if let Some(ref_name) = &s.parent_ref {
+            let _ = self.rt(Rt::FromValueRef);
+            c.line(&format!(
+                "Self::try_from({ref_name}::from_value_ref(value)?)"
+            ));
         } else {
-            c.line(&format!("let object = {object};"));
-            c.open("Ok(Self {");
-            for f in &s.fields {
-                let read = match (&f.default, input) {
-                    (Some(DefaultExpr::Typed(expr)), true) => format!(
-                        "{}(object, {}, {}, || {expr})?",
-                        self.rt(Rt::InputFieldOrElse),
-                        lit(&s.name),
-                        lit(&f.key),
-                    ),
-                    (Some(DefaultExpr::Value(default)), true) => format!(
-                        "input_field_or_default(object, {}, {}, || {})?",
-                        lit(&s.name),
-                        lit(&f.key),
-                        self.value_expr(default)
-                    ),
-                    _ => format!(
-                        "{}(object, {}, {})?",
-                        self.rt(Rt::InputField),
-                        lit(&s.name),
-                        lit(&f.key)
-                    ),
-                };
-                c.line(&format!("{}: {read},", f.rust));
+            let object = format!("{}(value, {})?", self.rt(Rt::InputObject), lit(&s.name));
+            if s.fields.is_empty() {
+                c.line(&format!("{object};"));
+                c.line("Ok(Self {})");
+            } else {
+                c.line(&format!("let object = {object};"));
+                c.open("Ok(Self {");
+                for f in &s.fields {
+                    let read = match (&f.default, input) {
+                        (Some(DefaultExpr::Typed(expr)), true) => format!(
+                            "{}(object, {}, {}, || {expr})?",
+                            self.rt(Rt::InputFieldOrElse),
+                            lit(&s.name),
+                            lit(&f.key),
+                        ),
+                        (Some(DefaultExpr::Value(default)), true) => format!(
+                            "input_field_or_default(object, {}, {}, || {})?",
+                            lit(&s.name),
+                            lit(&f.key),
+                            self.value_expr(default)
+                        ),
+                        _ => format!(
+                            "{}(object, {}, {})?",
+                            self.rt(Rt::InputField),
+                            lit(&s.name),
+                            lit(&f.key)
+                        ),
+                    };
+                    c.line(&format!("{}: {read},", f.rust));
+                }
+                c.close("})");
             }
-            c.close("})");
         }
         c.close("}");
         c.close("}");
     }
 
+    #[allow(clippy::too_many_lines)]
     fn parent_ref_view(&self, c: &mut Code, s: &StructItem, ref_name: &str) {
         let (value, error, map, string) = (
             self.rt(Rt::Value),
@@ -547,21 +525,32 @@ impl Emitter<'_> {
         c.close("}");
 
         c.blank();
-        c.open(&format!(
-            "impl<'a> TryFrom<{ref_name}<'a>> for {} {{",
-            s.rust
-        ));
+        if deprecated {
+            c.line("#[allow(deprecated)]");
+        }
+        c.open(&format!("impl TryFrom<{ref_name}<'_>> for {} {{", s.rust));
         c.line(&format!("type Error = {error};"));
         c.line("");
         c.open(&format!(
-            "fn try_from(value: {ref_name}<'a>) -> {} {{",
+            "fn try_from(value: {ref_name}<'_>) -> {} {{",
             self.result("Self")
         ));
         if s.fields.is_empty() {
             c.line("let _ = value;");
             c.line("Ok(Self {})");
         } else {
-            c.line("Self::from_object(value.object)");
+            c.line("let object = value.object;");
+            c.open("Ok(Self {");
+            for f in &s.fields {
+                c.line(&format!(
+                    "{}: {}(object, {}, {})?,",
+                    f.rust,
+                    self.rt(Rt::InputField),
+                    lit(&s.name),
+                    lit(&f.key)
+                ));
+            }
+            c.close("})");
         }
         c.close("}");
         c.close("}");
@@ -745,9 +734,8 @@ impl Emitter<'_> {
             ));
         }
         c.line(&format!(
-            "other => Err({}::internal_message(format!(\"{{other:?}} is not a type of {}\"))),",
-            self.rt(Rt::Error),
-            a.name
+            "other => Err(unknown_abstract_type({}, other)),",
+            lit(&a.name)
         ));
         c.close("}");
         c.close("}");
@@ -1380,7 +1368,7 @@ impl Emitter<'_> {
             c.close("}");
         }
         if !self.plan.abstracts.is_empty() {
-            let value = self.rt(Rt::Value);
+            let (value, error) = (self.rt(Rt::Value), self.rt(Rt::Error));
             c.blank();
             c.doc(&["An object value with `__typename` set (how the executor resolves an interface or union to its concrete type)."]);
             c.open(&format!(
@@ -1395,6 +1383,19 @@ impl Emitter<'_> {
             c.close("}");
             c.line("other => other,");
             c.close("}");
+            c.close("}");
+            c.blank();
+            c.doc(&[
+                "The error for an interface or union value whose `__typename` is not a member.",
+            ]);
+            c.line("#[cold]");
+            c.open(&format!(
+                "fn unknown_abstract_type(type_name: &str, found: {}<&str>) -> {error} {{",
+                self.rt(Rt::Option)
+            ));
+            c.line(&format!(
+                "{error}::internal_message(format!(\"{{found:?}} is not a type of {{type_name}}\"))"
+            ));
             c.close("}");
         }
         if !self.plan.keys.is_empty() {

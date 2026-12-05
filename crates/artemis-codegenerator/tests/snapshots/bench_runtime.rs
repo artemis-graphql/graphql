@@ -212,25 +212,9 @@ impl IntoValue for Listing {
     }
 }
 
-impl Listing {
-    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
-        Ok(Self {
-            id: input_field(object, "Listing", "id")?,
-            sku: input_field(object, "Listing", "sku")?,
-            title: input_field(object, "Listing", "title")?,
-            description: input_field(object, "Listing", "description")?,
-            category: input_field(object, "Listing", "category")?,
-            currency: input_field(object, "Listing", "currency")?,
-            status: input_field(object, "Listing", "status")?,
-            price: input_field(object, "Listing", "price")?,
-            author_id: input_field(object, "Listing", "authorId")?,
-        })
-    }
-}
-
 impl FromValue for Listing {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        Self::from_object(input_object(value, "Listing")?)
+        Self::try_from(ListingRef::from_value_ref(value)?)
     }
 }
 
@@ -299,11 +283,22 @@ impl<'a> From<ListingRef<'a>> for &'a OrderedMap<String, Value> {
     }
 }
 
-impl<'a> TryFrom<ListingRef<'a>> for Listing {
+impl TryFrom<ListingRef<'_>> for Listing {
     type Error = Error;
 
-    fn try_from(value: ListingRef<'a>) -> Result<Self, Error> {
-        Self::from_object(value.object)
+    fn try_from(value: ListingRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
+        Ok(Self {
+            id: input_field(object, "Listing", "id")?,
+            sku: input_field(object, "Listing", "sku")?,
+            title: input_field(object, "Listing", "title")?,
+            description: input_field(object, "Listing", "description")?,
+            category: input_field(object, "Listing", "category")?,
+            currency: input_field(object, "Listing", "currency")?,
+            status: input_field(object, "Listing", "status")?,
+            price: input_field(object, "Listing", "price")?,
+            author_id: input_field(object, "Listing", "authorId")?,
+        })
     }
 }
 
@@ -331,20 +326,9 @@ impl IntoValue for Product {
     }
 }
 
-impl Product {
-    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
-        Ok(Self {
-            id: input_field(object, "Product", "id")?,
-            name: input_field(object, "Product", "name")?,
-            price: input_field(object, "Product", "price")?,
-            author_id: input_field(object, "Product", "authorId")?,
-        })
-    }
-}
-
 impl FromValue for Product {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        Self::from_object(input_object(value, "Product")?)
+        Self::try_from(ProductRef::from_value_ref(value)?)
     }
 }
 
@@ -388,11 +372,17 @@ impl<'a> From<ProductRef<'a>> for &'a OrderedMap<String, Value> {
     }
 }
 
-impl<'a> TryFrom<ProductRef<'a>> for Product {
+impl TryFrom<ProductRef<'_>> for Product {
     type Error = Error;
 
-    fn try_from(value: ProductRef<'a>) -> Result<Self, Error> {
-        Self::from_object(value.object)
+    fn try_from(value: ProductRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
+        Ok(Self {
+            id: input_field(object, "Product", "id")?,
+            name: input_field(object, "Product", "name")?,
+            price: input_field(object, "Product", "price")?,
+            author_id: input_field(object, "Product", "authorId")?,
+        })
     }
 }
 

@@ -48,18 +48,9 @@ impl IntoValue for Account {
     }
 }
 
-impl Account {
-    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
-        Ok(Self {
-            uid: input_field(object, "Account", "uid")?,
-            balance: input_field(object, "Account", "balance")?,
-        })
-    }
-}
-
 impl FromValue for Account {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        Self::from_object(input_object(value, "Account")?)
+        Self::try_from(AccountRef::from_value_ref(value)?)
     }
 }
 
@@ -93,11 +84,15 @@ impl<'a> From<AccountRef<'a>> for &'a OrderedMap<String, Value> {
     }
 }
 
-impl<'a> TryFrom<AccountRef<'a>> for Account {
+impl TryFrom<AccountRef<'_>> for Account {
     type Error = Error;
 
-    fn try_from(value: AccountRef<'a>) -> Result<Self, Error> {
-        Self::from_object(value.object)
+    fn try_from(value: AccountRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
+        Ok(Self {
+            uid: input_field(object, "Account", "uid")?,
+            balance: input_field(object, "Account", "balance")?,
+        })
     }
 }
 
@@ -262,7 +257,7 @@ impl FromValue for Media {
         let object = input_object(value, "Media")?;
         match object.get("__typename").and_then(Value::as_str) {
             Some("Book") => Book::from_value(value).map(Self::Book),
-            other => Err(Error::internal_message(format!("{other:?} is not a type of Media"))),
+            other => Err(unknown_abstract_type("Media", other)),
         }
     }
 }
@@ -647,6 +642,12 @@ fn with_typename(value: Value, typename: &str) -> Value {
         }
         other => other,
     }
+}
+
+/// The error for an interface or union value whose `__typename` is not a member.
+#[cold]
+fn unknown_abstract_type(type_name: &str, found: Option<&str>) -> Error {
+    Error::internal_message(format!("{found:?} is not a type of {type_name}"))
 }
 
 /// Key field `field`: present (even when nullable) and of the right type.

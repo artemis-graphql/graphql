@@ -262,19 +262,9 @@ impl IntoValue for Person {
     }
 }
 
-impl Person {
-    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
-        Ok(Self {
-            id: input_field(object, "Person", "id")?,
-            name: input_field(object, "Person", "name")?,
-            greeting: input_field(object, "Person", "greeting")?,
-        })
-    }
-}
-
 impl FromValue for Person {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        Self::from_object(input_object(value, "Person")?)
+        Self::try_from(PersonRef::from_value_ref(value)?)
     }
 }
 
@@ -313,11 +303,16 @@ impl<'a> From<PersonRef<'a>> for &'a OrderedMap<String, Value> {
     }
 }
 
-impl<'a> TryFrom<PersonRef<'a>> for Person {
+impl TryFrom<PersonRef<'_>> for Person {
     type Error = Error;
 
-    fn try_from(value: PersonRef<'a>) -> Result<Self, Error> {
-        Self::from_object(value.object)
+    fn try_from(value: PersonRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
+        Ok(Self {
+            id: input_field(object, "Person", "id")?,
+            name: input_field(object, "Person", "name")?,
+            greeting: input_field(object, "Person", "greeting")?,
+        })
     }
 }
 
@@ -431,7 +426,7 @@ impl FromValue for Named {
         let object = input_object(value, "Named")?;
         match object.get("__typename").and_then(Value::as_str) {
             Some("Person") => Person::from_value(value).map(Self::Person),
-            other => Err(Error::internal_message(format!("{other:?} is not a type of Named"))),
+            other => Err(unknown_abstract_type("Named", other)),
         }
     }
 }
@@ -484,7 +479,7 @@ impl FromValue for Node {
         match object.get("__typename").and_then(Value::as_str) {
             Some("Person") => Person::from_value(value).map(Self::Person),
             Some("Robot") => Robot::from_value(value).map(Self::Robot),
-            other => Err(Error::internal_message(format!("{other:?} is not a type of Node"))),
+            other => Err(unknown_abstract_type("Node", other)),
         }
     }
 }
@@ -537,7 +532,7 @@ impl FromValue for SearchResult {
         match object.get("__typename").and_then(Value::as_str) {
             Some("Person") => Person::from_value(value).map(Self::Person),
             Some("Robot") => Robot::from_value(value).map(Self::Robot),
-            other => Err(Error::internal_message(format!("{other:?} is not a type of SearchResult"))),
+            other => Err(unknown_abstract_type("SearchResult", other)),
         }
     }
 }
@@ -987,6 +982,12 @@ fn with_typename(value: Value, typename: &str) -> Value {
         }
         other => other,
     }
+}
+
+/// The error for an interface or union value whose `__typename` is not a member.
+#[cold]
+fn unknown_abstract_type(type_name: &str, found: Option<&str>) -> Error {
+    Error::internal_message(format!("{found:?} is not a type of {type_name}"))
 }
 
 /// The error for a `@oneOf` input object without exactly one field set.

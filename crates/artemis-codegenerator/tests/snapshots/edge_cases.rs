@@ -450,22 +450,9 @@ impl IntoValue for Person {
     }
 }
 
-#[allow(deprecated)]
-impl Person {
-    fn from_object(object: &OrderedMap<String, ::artemis_server::Value>) -> Result<Self, ::artemis_server::Error> {
-        Ok(Self {
-            id: input_field(object, "Person", "id")?,
-            name: input_field(object, "Person", "name")?,
-            best_friend: input_field(object, "Person", "bestFriend")?,
-            partner: input_field(object, "Person", "partner")?,
-            old_name: input_field(object, "Person", "oldName")?,
-        })
-    }
-}
-
 impl FromValue for Person {
     fn from_value(value: &::artemis_server::Value) -> Result<Self, ::artemis_server::Error> {
-        Self::from_object(input_object(value, "Person")?)
+        Self::try_from(PersonRef::from_value_ref(value)?)
     }
 }
 
@@ -528,11 +515,19 @@ impl<'a> From<PersonRef<'a>> for &'a OrderedMap<String, ::artemis_server::Value>
     }
 }
 
-impl<'a> TryFrom<PersonRef<'a>> for Person {
+#[allow(deprecated)]
+impl TryFrom<PersonRef<'_>> for Person {
     type Error = ::artemis_server::Error;
 
-    fn try_from(value: PersonRef<'a>) -> Result<Self, ::artemis_server::Error> {
-        Self::from_object(value.object)
+    fn try_from(value: PersonRef<'_>) -> Result<Self, ::artemis_server::Error> {
+        let object = value.object;
+        Ok(Self {
+            id: input_field(object, "Person", "id")?,
+            name: input_field(object, "Person", "name")?,
+            best_friend: input_field(object, "Person", "bestFriend")?,
+            partner: input_field(object, "Person", "partner")?,
+            old_name: input_field(object, "Person", "oldName")?,
+        })
     }
 }
 
@@ -606,18 +601,9 @@ impl IntoValue for Tree {
     }
 }
 
-impl Tree {
-    fn from_object(object: &OrderedMap<String, ::artemis_server::Value>) -> Result<Self, ::artemis_server::Error> {
-        Ok(Self {
-            value: input_field(object, "Tree", "value")?,
-            parent: input_field(object, "Tree", "parent")?,
-        })
-    }
-}
-
 impl FromValue for Tree {
     fn from_value(value: &::artemis_server::Value) -> Result<Self, ::artemis_server::Error> {
-        Self::from_object(input_object(value, "Tree")?)
+        Self::try_from(TreeRef::from_value_ref(value)?)
     }
 }
 
@@ -663,11 +649,15 @@ impl<'a> From<TreeRef<'a>> for &'a OrderedMap<String, ::artemis_server::Value> {
     }
 }
 
-impl<'a> TryFrom<TreeRef<'a>> for Tree {
+impl TryFrom<TreeRef<'_>> for Tree {
     type Error = ::artemis_server::Error;
 
-    fn try_from(value: TreeRef<'a>) -> Result<Self, ::artemis_server::Error> {
-        Self::from_object(value.object)
+    fn try_from(value: TreeRef<'_>) -> Result<Self, ::artemis_server::Error> {
+        let object = value.object;
+        Ok(Self {
+            value: input_field(object, "Tree", "value")?,
+            parent: input_field(object, "Tree", "parent")?,
+        })
     }
 }
 
@@ -784,7 +774,7 @@ impl FromValue for Named {
         let object = input_object(value, "Named")?;
         match object.get("__typename").and_then(::artemis_server::Value::as_str) {
             Some("Person") => Person::from_value(value).map(Self::Person),
-            other => Err(::artemis_server::Error::internal_message(format!("{other:?} is not a type of Named"))),
+            other => Err(unknown_abstract_type("Named", other)),
         }
     }
 }
@@ -849,7 +839,7 @@ impl FromValue for Node {
         match object.get("__typename").and_then(::artemis_server::Value::as_str) {
             Some("Person") => Person::from_value(value).map(Self::Person),
             Some("Robot") => Robot::from_value(value).map(Self::Robot),
-            other => Err(::artemis_server::Error::internal_message(format!("{other:?} is not a type of Node"))),
+            other => Err(unknown_abstract_type("Node", other)),
         }
     }
 }
@@ -913,7 +903,7 @@ impl FromValue for SearchResult {
             Some("Person") => Person::from_value(value).map(Self::Person),
             Some("Robot") => Robot::from_value(value).map(Self::Robot),
             Some("Keywords") => Keywords::from_value(value).map(Self::Keywords),
-            other => Err(::artemis_server::Error::internal_message(format!("{other:?} is not a type of SearchResult"))),
+            other => Err(unknown_abstract_type("SearchResult", other)),
         }
     }
 }
@@ -1515,6 +1505,12 @@ fn with_typename(value: ::artemis_server::Value, typename: &str) -> ::artemis_se
         }
         other => other,
     }
+}
+
+/// The error for an interface or union value whose `__typename` is not a member.
+#[cold]
+fn unknown_abstract_type(type_name: &str, found: ::core::option::Option<&str>) -> ::artemis_server::Error {
+    ::artemis_server::Error::internal_message(format!("{found:?} is not a type of {type_name}"))
 }
 
 /// The error for a `@oneOf` input object without exactly one field set.
