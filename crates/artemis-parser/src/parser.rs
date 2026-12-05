@@ -665,6 +665,8 @@ impl<'src> Parser<'src> {
 
         let initial_cap = if self.source.len() < 512 {
             1
+        } else if self.source.len() >= 4096 {
+            (self.source.len() / 135).clamp(16, 4096)
         } else {
             (self.source.len() / 220).clamp(4, 2048)
         };
@@ -1025,20 +1027,35 @@ impl<'src> Parser<'src> {
             });
         }
 
+        let mut first: Option<Selection> = None;
         let mut selections = Vec::new();
         while !self.at(TokenKind::BraceR) && !self.at(TokenKind::Eof) {
             let before = self.token_index();
             if let Some(sel) = self.parse_selection() {
-                if selections.is_empty() && self.at(TokenKind::BraceR) {
+                if !selections.is_empty() {
+                    selections.push(sel);
+                } else if let Some(f) = first.take() {
+                    if self.at(TokenKind::BraceR) {
+                        selections = vec![f, sel];
+                        break;
+                    }
+                    selections = Vec::with_capacity(8);
+                    selections.push(f);
+                    selections.push(sel);
+                } else if self.at(TokenKind::BraceR) {
                     selections = vec![sel];
                     break;
+                } else {
+                    first = Some(sel);
                 }
-                selections.push(sel);
             } else {
                 self.recover_until(before, TokenKind::BraceR, |p| {
                     p.at(TokenKind::Spread) || p.at(TokenKind::Name)
                 });
             }
+        }
+        if let Some(f) = first {
+            selections = vec![f];
         }
 
         let close_span = self
@@ -1439,17 +1456,31 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_directives_nonempty(&mut self, const_only: bool) -> Vec<Directive> {
+        let mut first: Option<Directive> = None;
         let mut directives = Vec::new();
         while self.at(TokenKind::At) {
             let before = self.token_index();
             if let Some(dir) = self.parse_directive(const_only) {
-                if directives.is_empty() && !self.at(TokenKind::At) {
+                if !directives.is_empty() {
+                    directives.push(dir);
+                } else if let Some(f) = first.take() {
+                    if !self.at(TokenKind::At) {
+                        return vec![f, dir];
+                    }
+                    directives = Vec::with_capacity(4);
+                    directives.push(f);
+                    directives.push(dir);
+                } else if !self.at(TokenKind::At) {
                     return vec![dir];
+                } else {
+                    first = Some(dir);
                 }
-                directives.push(dir);
             } else if self.token_index() == before {
                 self.advance();
             }
+        }
+        if let Some(f) = first {
+            return vec![f];
         }
         directives
     }
@@ -1698,7 +1729,6 @@ impl<'src> Parser<'src> {
             return (Vec::new(), None);
         };
 
-        let mut fields = Vec::new();
         if self.at(TokenKind::BraceR) {
             let close = self.advance();
             self.push_error(
@@ -1706,25 +1736,15 @@ impl<'src> Parser<'src> {
                 "fields definition block cannot be empty",
                 open.span().merge(close.span()),
             );
-            return (fields, Some(close.span()));
+            return (Vec::new(), Some(close.span()));
         }
 
-        while !self.at(TokenKind::BraceR) && !self.at(TokenKind::Eof) {
-            let before = self.token_index();
-            if let Some(field) = self.parse_field_definition() {
-                if fields.is_empty() && self.at(TokenKind::BraceR) {
-                    fields = vec![field];
-                    break;
-                }
-                fields.push(field);
-            } else {
-                self.recover_until(before, TokenKind::BraceR, |p| {
-                    p.at_string()
-                        || (p.at(TokenKind::Name)
-                            && matches!(p.peek().kind, TokenKind::ParenL | TokenKind::Colon))
-                });
-            }
-        }
+        let fields =
+            self.parse_delimited_items(TokenKind::BraceR, 8, Self::parse_field_definition, |p| {
+                p.at_string()
+                    || (p.at(TokenKind::Name)
+                        && matches!(p.peek().kind, TokenKind::ParenL | TokenKind::Colon))
+            });
 
         let close_span = self.expect(TokenKind::BraceR).map(RawToken::span);
         (fields, close_span)
@@ -1777,21 +1797,12 @@ impl<'src> Parser<'src> {
             return (Vec::new(), Some(close.span()));
         }
 
-        let mut args = Vec::new();
-        while !self.at(TokenKind::ParenR) && !self.at(TokenKind::Eof) {
-            let before = self.token_index();
-            if let Some(arg) = self.parse_input_value_definition() {
-                if args.is_empty() && self.at(TokenKind::ParenR) {
-                    args = vec![arg];
-                    break;
-                }
-                args.push(arg);
-            } else {
-                self.recover_until(before, TokenKind::ParenR, |p| {
-                    p.at_string() || (p.at(TokenKind::Name) && p.peek().kind == TokenKind::Colon)
-                });
-            }
-        }
+        let args = self.parse_delimited_items(
+            TokenKind::ParenR,
+            4,
+            Self::parse_input_value_definition,
+            |p| p.at_string() || (p.at(TokenKind::Name) && p.peek().kind == TokenKind::Colon),
+        );
 
         let close_span = self.expect(TokenKind::ParenR).map(RawToken::span);
         (args, close_span)
@@ -2014,7 +2025,6 @@ impl<'src> Parser<'src> {
             return (Vec::new(), None);
         };
 
-        let mut fields = Vec::new();
         if self.at(TokenKind::BraceR) {
             let close = self.advance();
             self.push_error(
@@ -2022,19 +2032,15 @@ impl<'src> Parser<'src> {
                 "input fields definition block cannot be empty",
                 open.span().merge(close.span()),
             );
-            return (fields, Some(close.span()));
+            return (Vec::new(), Some(close.span()));
         }
 
-        while !self.at(TokenKind::BraceR) && !self.at(TokenKind::Eof) {
-            let before = self.token_index();
-            if let Some(field) = self.parse_input_value_definition() {
-                fields.push(field);
-            } else {
-                self.recover_until(before, TokenKind::BraceR, |p| {
-                    p.at_string() || (p.at(TokenKind::Name) && p.peek().kind == TokenKind::Colon)
-                });
-            }
-        }
+        let fields = self.parse_delimited_items(
+            TokenKind::BraceR,
+            6,
+            Self::parse_input_value_definition,
+            |p| p.at_string() || (p.at(TokenKind::Name) && p.peek().kind == TokenKind::Colon),
+        );
 
         let close_span = self.expect(TokenKind::BraceR).map(RawToken::span);
         (fields, close_span)
@@ -2445,6 +2451,66 @@ impl<'src> Parser<'src> {
     // -------------------------------------------------------------------------
     // Recovery Helpers
     // -------------------------------------------------------------------------
+
+    /// Parse a delimited list of items until `closing` or `Eof`, sizing 1- and
+    /// 2-element lists exactly and pre-sizing 3+ element lists to `multi_cap`
+    /// without storing an `Option` wrapper in the steady-state loop.
+    #[inline]
+    fn parse_delimited_items<T, P, R>(
+        &mut self,
+        closing: TokenKind,
+        multi_cap: usize,
+        mut parse_one: P,
+        mut is_item_start: R,
+    ) -> Vec<T>
+    where
+        P: FnMut(&mut Self) -> Option<T>,
+        R: FnMut(&mut Self) -> bool,
+    {
+        let Some(first) = self.next_delimited_item(closing, &mut parse_one, &mut is_item_start)
+        else {
+            return Vec::new();
+        };
+        if self.at(closing) {
+            return vec![first];
+        }
+        let Some(second) = self.next_delimited_item(closing, &mut parse_one, &mut is_item_start)
+        else {
+            return vec![first];
+        };
+        if self.at(closing) {
+            return vec![first, second];
+        }
+        let mut items = Vec::with_capacity(multi_cap);
+        items.push(first);
+        items.push(second);
+        while let Some(item) = self.next_delimited_item(closing, &mut parse_one, &mut is_item_start)
+        {
+            items.push(item);
+        }
+        items
+    }
+
+    #[inline]
+    fn next_delimited_item<T, P, R>(
+        &mut self,
+        closing: TokenKind,
+        parse_one: &mut P,
+        is_item_start: &mut R,
+    ) -> Option<T>
+    where
+        P: FnMut(&mut Self) -> Option<T>,
+        R: FnMut(&mut Self) -> bool,
+    {
+        while !self.at(closing) && !self.at(TokenKind::Eof) {
+            let before = self.token_index();
+            if let Some(item) = parse_one(self) {
+                return Some(item);
+            }
+            self.recover_until(before, closing, &mut *is_item_start);
+        }
+        None
+    }
 
     /// Advance past invalid tokens inside a delimited construct until reaching
     /// `closing`, `Eof`, or a token for which `is_item_start` holds, always
