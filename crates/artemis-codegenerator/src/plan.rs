@@ -8,12 +8,16 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use artemis_core::Value;
-use artemis_parser::{self as ast, OperationType};
+use artemis_parser as ast;
 
+use crate::classify::{FieldFacts, FieldRole, classify};
 use crate::config::{Config, FieldMode, Layout};
 use crate::error::Diagnostic;
 use crate::model::{self, Kind, Model, Pos, TypeDef, TypeRef};
-use crate::naming::{Namer, pascal_case, rust_field_ident, rust_type_ident, snake_case};
+use crate::naming::{
+    Namer, RenameConflict, TypeName, decide_type_names, pascal_case, rust_field_ident,
+    rust_type_ident, snake_case,
+};
 use crate::paths::{Paths, Rt};
 use crate::source::Source;
 
@@ -174,7 +178,6 @@ pub(crate) struct Plan {
     pub(crate) coercions: Vec<(String, String, String)>,
     pub(crate) properties: Vec<(String, String)>,
     pub(crate) sdl: Vec<SdlEmbed>,
-    pub(crate) subscription: Option<String>,
 }
 
 /// Edit distance, for "did you mean" hints.
@@ -251,8 +254,10 @@ pub(crate) fn plan(
         return Err(p.diags);
     }
     p.name_types();
+    if !p.diags.is_empty() {
+        return Err(p.diags);
+    }
     p.find_boxes();
-    let subscription = model.root(OperationType::Subscription).map(str::to_owned);
     // Aux names: argument structs, keys and traits, claimed after every
     // schema type so schema names never get suffixes because of them.
     let mut plan = Plan {
@@ -271,13 +276,13 @@ pub(crate) fn plan(
         coercions: Vec::new(),
         properties: Vec::new(),
         sdl,
-        subscription,
     };
     let aux = p.claim_aux_names();
     let types = &p.types;
     let fns = &p.fns;
     p.paths = Some(Paths::new(|n| types.is_taken(n) || fns.is_taken(n)));
     p.build(&mut plan, &aux);
+    p.check_attribute_targets(&plan);
     if !p.diags.is_empty() {
         return Err(p.diags);
     }
@@ -304,10 +309,6 @@ impl<'a> Planner<'a> {
         let mut types: Vec<&'a TypeDef> = model.types.iter().filter(|t| !t.builtin).collect();
         types.sort_by(|a, b| a.name.cmp(&b.name));
         types
-    }
-
-    fn is_subscription(&self, name: &str) -> bool {
-        self.model.root(OperationType::Subscription) == Some(name)
     }
 
     fn type_names(&self) -> impl Iterator<Item = &str> {
@@ -442,6 +443,18 @@ impl<'a> Planner<'a> {
                 None => self.unknown_type(&format!("entity_async(\"{name}\")"), name),
             }
         }
+        let mut attribute_targets: Vec<&String> = config
+            .attributes
+            .iter()
+            .map(|(t, _)| t)
+            .filter(|t| *t != "*")
+            .collect();
+        attribute_targets.dedup();
+        for name in attribute_targets {
+            if self.model.get(name).is_none() {
+                self.unknown_type(&format!("type_attribute(\"{name}\")"), name);
+            }
+        }
         for extra in &config.extra_fields {
             let option = format!("extra_field(\"{}\", \"{}\")", extra.type_name, extra.key);
             match self.model.get(&extra.type_name) {
@@ -473,14 +486,46 @@ impl<'a> Planner<'a> {
         }
     }
 
+    /// Every type named by `type_attribute` has a generated struct or enum
+    /// to put the attribute on (spec/Options.tla `NoOptionIgnored`).
+    fn check_attribute_targets(&mut self, plan: &Plan) {
+        let emitted: HashSet<&str> = plan
+            .enums
+            .iter()
+            .map(|e| e.name.as_str())
+            .chain(plan.inputs.iter().map(|s| s.name.as_str()))
+            .chain(plan.objects.iter().map(|s| s.name.as_str()))
+            .chain(plan.abstracts.iter().map(|a| a.name.as_str()))
+            .collect();
+        let mut reported = HashSet::new();
+        for (name, _) in &self.config.attributes {
+            if name == "*" || emitted.contains(name.as_str()) || !reported.insert(name) {
+                continue;
+            }
+            let Some(t) = self.model.get(name) else {
+                continue; // reported by validate_config
+            };
+            let why = if let Some(target) = self.config.type_map.get(name) {
+                format!("it is mapped to `{target}`")
+            } else if t.kind == Kind::Scalar {
+                "it is a scalar".to_owned()
+            } else {
+                "every field is a resolver method".to_owned()
+            };
+            self.config_error(
+                format!(
+                    "type_attribute(\"{name}\"): `{name}` has no generated type to put an attribute on: {why}"
+                ),
+                None,
+            );
+        }
+    }
+
     /// Every custom scalar a field, argument or input field uses must have
     /// a Rust type.
     fn check_scalars(&mut self) {
         let mut used = HashSet::new();
         for t in &self.model.types {
-            if self.is_subscription(&t.name) {
-                continue;
-            }
             for f in &t.fields {
                 used.insert(f.ty.base());
                 used.extend(f.args.iter().map(|a| a.ty.base()));
@@ -531,31 +576,54 @@ impl<'a> Planner<'a> {
         ] {
             self.fns.reserve(name);
         }
-        let types: Vec<(String, String)> = self
-            .sorted_types()
-            .into_iter()
-            .filter(|t| !self.is_subscription(&t.name))
-            .map(|t| {
-                let base = self
-                    .config
-                    .renames
-                    .get(&t.name)
-                    .cloned()
-                    .unwrap_or_else(|| rust_type_ident(&pascal_case(&t.name)));
-                (t.name.clone(), base)
+        let sorted = self.sorted_types();
+        let generated: Vec<String> = sorted
+            .iter()
+            .map(|t| rust_type_ident(&pascal_case(&t.name)))
+            .collect();
+        let types: Vec<TypeName<'_>> = sorted
+            .iter()
+            .zip(&generated)
+            .map(|(t, generated)| TypeName {
+                generated,
+                rename: self.config.renames.get(&t.name).map(String::as_str),
             })
             .collect();
-        for (name, base) in types {
-            let rust = self.types.claim(&base);
-            if rust != base && self.config.renames.contains_key(&name) {
-                self.diags.push(
-                    Diagnostic::config(format!(
-                        "rename_type(\"{name}\", \"{base}\"): `{base}` is already the name of another generated item"
-                    ))
-                    .help("choose another name, or rename the other type too"),
-                );
+        match decide_type_names(&mut self.types, &types) {
+            Ok(names) => {
+                for (t, rust) in sorted.iter().zip(names) {
+                    self.names.insert(t.name.clone(), rust);
+                }
             }
-            self.names.insert(name, rust);
+            Err(conflicts) => {
+                for (i, conflict) in conflicts {
+                    let name = &sorted[i].name;
+                    let rename = types[i].rename.unwrap_or_default();
+                    let option = format!("rename_type(\"{name}\", \"{rename}\")");
+                    let d = match conflict {
+                        RenameConflict::Keyword => {
+                            Diagnostic::config(format!("{option}: `{rename}` is a Rust keyword"))
+                        }
+                        RenameConflict::Reserved => Diagnostic::config(format!(
+                            "{option}: `{rename}` is the name of an item the generator emits"
+                        ))
+                        .help("choose another name"),
+                        RenameConflict::Rename(j) => Diagnostic::config(format!(
+                            "{option}: `rename_type(\"{}\", \"{rename}\")` gives another type the same name",
+                            sorted[j].name
+                        )),
+                        RenameConflict::Generated(j) => Diagnostic::config(format!(
+                            "{option}: `{rename}` is the generated name of type `{}`",
+                            sorted[j].name
+                        ))
+                        .help(format!(
+                            "choose another name, or rename `{}` too",
+                            sorted[j].name
+                        )),
+                    };
+                    self.diags.push(d);
+                }
+            }
         }
     }
 
@@ -563,16 +631,21 @@ impl<'a> Planner<'a> {
         self.config.type_map.contains_key(name)
     }
 
+    /// What `t.field` becomes (see [`classify`]).
+    fn role(&self, t: &TypeDef, field: &model::Field) -> FieldRole {
+        classify(
+            FieldFacts {
+                root: self.model.root_operation(&t.name).is_some(),
+                args: !field.args.is_empty(),
+                external: field.external,
+            },
+            self.config.field_mode(&t.name, &field.name),
+        )
+    }
+
     /// Is `t.field` a struct field (not a resolver method)?
     fn is_property(&self, t: &TypeDef, field: &model::Field) -> bool {
-        if self.model.root_operation(&t.name).is_some() {
-            return false;
-        }
-        match self.config.field_mode(&t.name, &field.name) {
-            Some(FieldMode::Resolver | FieldMode::AsyncResolver) => false,
-            Some(FieldMode::Property) => true,
-            None => field.args.is_empty() || field.external,
-        }
+        self.role(t, field).is_property()
     }
 
     /// Strongly connected components over by-value containment (struct
@@ -588,7 +661,6 @@ impl<'a> Planner<'a> {
                     t.kind,
                     Kind::Object | Kind::InputObject | Kind::Interface | Kind::Union
                 ) && !self.mapped(&t.name)
-                    && !self.is_subscription(&t.name)
             })
             .collect();
         let index: HashMap<&str, usize> = nodes
@@ -648,9 +720,6 @@ impl<'a> Planner<'a> {
         let mut aux: HashMap<String, Aux> = HashMap::new();
         let types: Vec<&TypeDef> = self.sorted_types();
         for t in types {
-            if self.is_subscription(&t.name) {
-                continue;
-            }
             let rust = self.names[&t.name].clone();
             let entry = aux.entry(t.name.clone()).or_default();
             if t.kind == Kind::Object {
@@ -815,9 +884,6 @@ impl<'a> Planner<'a> {
             .flat_map(|t| t.fields.iter().map(|f| f.ty.base()))
             .collect();
         for t in self.sorted_types() {
-            if self.is_subscription(&t.name) {
-                continue;
-            }
             let rust = self.names[&t.name].clone();
             if let Some(target) = self.config.type_map.get(&t.name) {
                 plan.scalars.push(ScalarItem {
@@ -1012,11 +1078,16 @@ impl<'a> Planner<'a> {
             }
         }
         for t in self.sorted_types() {
-            if t.kind != Kind::Object || self.is_subscription(&t.name) {
+            if t.kind != Kind::Object {
                 continue;
             }
-            for f in &t.fields {
-                if !f.args.is_empty() && self.is_property(t, f) && !f.external {
+            // Only a field with arguments can need `default_resolver`.
+            for f in t.fields.iter().filter(|f| !f.args.is_empty()) {
+                if self.role(t, f)
+                    == (FieldRole::Property {
+                        default_resolver: true,
+                    })
+                {
                     plan.properties.push((t.name.clone(), f.name.clone()));
                 }
             }
@@ -1056,8 +1127,7 @@ impl<'a> Planner<'a> {
                 deprecated: f.deprecated.clone(),
                 args,
                 ret: self.ty(&f.ty, false),
-                is_async: self.config.field_mode(&t.name, &f.name)
-                    == Some(FieldMode::AsyncResolver),
+                is_async: self.role(t, f) == (FieldRole::Method { is_async: true }),
             });
         }
         let why = if is_root {
@@ -1387,6 +1457,52 @@ mod tests {
         assert_eq!(c[1], c[2]);
         assert_ne!(c[3], c[0]);
         assert_ne!(c[4], c[0]);
+    }
+
+    /// The recursion marking (`index` / `low` / `on_stack`) never misses a
+    /// cycle or merges two: on every directed graph of up to 4 nodes
+    /// (self-loops included, 66,066 graphs), two nodes share a component
+    /// exactly when each reaches the other, so a containment edge is boxed
+    /// exactly when it closes a cycle.
+    #[test]
+    fn components_are_exactly_the_mutually_reachable_nodes() {
+        for n in 1..=4usize {
+            for bits in 0u32..(1 << (n * n)) {
+                let edges: Vec<Vec<(usize, Option<String>)>> = (0..n)
+                    .map(|i| {
+                        (0..n)
+                            .filter(|j| bits & (1 << (i * n + j)) != 0)
+                            .map(|j| (j, None))
+                            .collect()
+                    })
+                    .collect();
+                // Reachability in one or more steps (Floyd–Warshall).
+                let mut reach = vec![vec![false; n]; n];
+                for (i, out) in edges.iter().enumerate() {
+                    for (j, _) in out {
+                        reach[i][*j] = true;
+                    }
+                }
+                for k in 0..n {
+                    for i in 0..n {
+                        for j in 0..n {
+                            reach[i][j] |= reach[i][k] && reach[k][j];
+                        }
+                    }
+                }
+                let c = tarjan(&edges);
+                for i in 0..n {
+                    for j in 0..n {
+                        let mutual = i == j || (reach[i][j] && reach[j][i]);
+                        assert_eq!(
+                            c[i] == c[j],
+                            mutual,
+                            "graph {bits:#b} on {n} nodes: {i}, {j}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

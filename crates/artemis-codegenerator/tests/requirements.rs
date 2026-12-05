@@ -1,0 +1,248 @@
+//! The generated registration against `artemis-server`'s startup
+//! verification, for every row of `spec/Classification.tla`: where the
+//! field's parent is (no root, the query, mutation or subscription root),
+//! whether it takes arguments, whether it is `@external`, whether the
+//! schema is a federation subgraph, how it is configured, and its type's
+//! shape.
+//!
+//! Each row is generated, the builder calls the generated registration
+//! makes (`resolver`, `resolver_async`, `default_resolver`, `entity_fn`,
+//! `entity_fn_async`) are read from the code and made on a real
+//! `ServerBuilder` with the same SDL and the default
+//! `ResolverRequirements`, and `build` must succeed: codegen and the
+//! server never disagree about which resolvers are required. The row's
+//! outcome in the generated code (method or struct field, sync or async,
+//! return type) is checked against the model too.
+
+use artemis_codegenerator::{Config, Generator};
+use artemis_server::{Server, Value};
+
+/// The string arguments of every `.{method}(` call in `code`.
+fn calls(code: &str, method: &str) -> Vec<Vec<String>> {
+    let pat = format!(".{method}(");
+    let mut out = Vec::new();
+    for (i, _) in code.match_indices(&pat) {
+        let mut rest = &code[i + pat.len()..];
+        let mut args = Vec::new();
+        while let Some(s) = rest.strip_prefix('"') {
+            let end = s.find('"').expect("closing quote");
+            args.push(s[..end].to_owned());
+            rest = s[end + 1..].trim_start_matches([',', ' ']);
+        }
+        if !args.is_empty() {
+            out.push(args);
+        }
+    }
+    out
+}
+
+/// Build a server from `sdl` with the registrations `code` makes.
+fn serve(sdl: &str, code: &str) -> Result<(), String> {
+    let mut b = Server::builder().sdl(sdl);
+    for a in calls(code, "resolver")
+        .into_iter()
+        .chain(calls(code, "resolver_async"))
+    {
+        b = b.resolver(a[0].clone(), a[1].clone(), |_| Ok(Value::Null));
+    }
+    for a in calls(code, "default_resolver") {
+        b = b.default_resolver(a[0].clone(), a[1].clone());
+    }
+    for a in calls(code, "entity_fn")
+        .into_iter()
+        .chain(calls(code, "entity_fn_async"))
+    {
+        b = b.entity_fn(a[0].clone(), |_, _| Ok(Value::Null));
+    }
+    b.build().map(|_| ()).map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Root {
+    None,
+    Query,
+    Mutation,
+    Subscription,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    None,
+    Resolve,
+    Async,
+    Property,
+}
+
+/// The type of the field per shape, and the Rust type the generator gives
+/// it.
+const SHAPES: [(&str, &str); 4] = [
+    ("Int!", "i32"),
+    ("Int", "Option<i32>"),
+    ("[Int!]!", "Vec<i32>"),
+    ("[Int]", "Option<Vec<Option<i32>>>"),
+];
+
+struct Row {
+    root: Root,
+    args: bool,
+    ext: bool,
+    federated: bool,
+    mode: Mode,
+    shape: usize,
+}
+
+impl Row {
+    fn parent(&self) -> &'static str {
+        match self.root {
+            Root::None => "P",
+            Root::Query => "Query",
+            Root::Mutation => "Mutation",
+            Root::Subscription => "Subscription",
+        }
+    }
+
+    fn sdl(&self) -> String {
+        let mut sdl = String::new();
+        if self.federated {
+            sdl.push_str(
+                "extend schema @link(url: \"https://specs.apollo.dev/federation/v2.3\", \
+                 import: [\"@key\", \"@external\"])\n",
+            );
+        } else if self.ext {
+            sdl.push_str("directive @external on FIELD_DEFINITION\n");
+        }
+        let field = format!(
+            "f{}: {}{}",
+            if self.args { "(x: Int)" } else { "" },
+            SHAPES[self.shape].0,
+            if self.ext { " @external" } else { "" }
+        );
+        let key = if self.federated {
+            " @key(fields: \"id\")"
+        } else {
+            ""
+        };
+        let types = match self.root {
+            Root::None => format!("type Query {{ p: P }}\ntype P{key} {{ id: ID! {field} }}\n"),
+            Root::Query => format!("type Query {{ {field} }}\n"),
+            Root::Mutation | Root::Subscription => format!(
+                "type Query {{ x: Int }}\ntype {} {{ {field} }}\n",
+                self.parent()
+            ),
+        };
+        sdl.push_str(&types);
+        sdl
+    }
+
+    fn config(&self) -> Config {
+        let coordinate = format!("{}.f", self.parent());
+        match self.mode {
+            Mode::None => Config::new(),
+            Mode::Resolve => Config::new().resolve(coordinate),
+            Mode::Async => Config::new().resolve_async(coordinate),
+            Mode::Property => Config::new().property(coordinate),
+        }
+    }
+
+    /// spec/Classification.tla: `ConfigErr`, `Role`, `isAsync`.
+    fn model(&self) -> Option<(bool, bool)> {
+        let root = self.root != Root::None;
+        if root && self.mode == Mode::Property {
+            return None;
+        }
+        let external = self.ext && self.federated;
+        let method = root
+            || match self.mode {
+                Mode::Resolve | Mode::Async => true,
+                Mode::Property => false,
+                Mode::None => self.args && !external,
+            };
+        Some((method, method && self.mode == Mode::Async))
+    }
+}
+
+#[test]
+fn generated_registrations_pass_the_server_startup_check() {
+    let mut rows = 0;
+    let mut failures = Vec::new();
+    for root in [Root::None, Root::Query, Root::Mutation, Root::Subscription] {
+        for args in [false, true] {
+            for ext in [false, true] {
+                for federated in [false, true] {
+                    for mode in [Mode::None, Mode::Resolve, Mode::Async, Mode::Property] {
+                        for (shape, (graphql, _)) in SHAPES.iter().enumerate() {
+                            rows += 1;
+                            let row = Row {
+                                root,
+                                args,
+                                ext,
+                                federated,
+                                mode,
+                                shape,
+                            };
+                            if let Some(problem) = check(&row) {
+                                failures.push(format!(
+                                    "root {root:?}, args {args}, ext {ext}, federated {federated}, \
+                                     mode {mode:?}, shape {graphql}: {problem}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(rows, 512);
+    assert!(
+        failures.is_empty(),
+        "{} rows:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+fn check(row: &Row) -> Option<String> {
+    let sdl = row.sdl();
+    let generated = Generator::new()
+        .schema_str("s.graphql", sdl.as_str())
+        .config(row.config())
+        .render();
+    let Some((method, is_async)) = row.model() else {
+        return generated
+            .is_ok()
+            .then(|| "accepted `property` on a root field".to_owned());
+    };
+    let code = match generated {
+        Ok(code) => code,
+        Err(e) => return Some(format!("generation failed: {e}")),
+    };
+    let ty = SHAPES[row.shape].1;
+    let returns = if is_async {
+        format!("-> ResolverFuture<{ty}>;")
+    } else {
+        format!("-> Result<{ty}, Error>;")
+    };
+    // The trait method's signature (wrapped or not), up to its `;`.
+    let has_method = code.match_indices("    fn f(").any(|(i, _)| {
+        let signature = &code[i..i + code[i..].find(';').map_or(0, |e| e + 1)];
+        signature
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .replace("( ", "(")
+            .replace(", )", ")")
+            .ends_with(&returns)
+    });
+    let has_field = code.contains(&format!("    pub f: {ty},\n"));
+    if method != has_method || method == has_field {
+        return Some(format!(
+            "expected {}, generated method {has_method}, field {has_field}",
+            if method {
+                format!("a method `{returns}`")
+            } else {
+                "a struct field".to_owned()
+            }
+        ));
+    }
+    serve(&sdl, &code).err()
+}

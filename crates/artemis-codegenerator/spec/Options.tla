@@ -1,0 +1,66 @@
+---------------------------- MODULE Options ------------------------------
+\* What the generator does with each `Config` option, per kind of type it
+\* names (src/plan.rs `validate_config`, `build`; src/config.rs). The
+\* as-is model is asis/OptionsAsIs.tla. Pinned by tests/options.rs
+\* `outcomes_agree_with_the_model`, which renders every row with and
+\* without the option and compares.
+\* Field modes (`resolve`, `resolve_async`, `property`) per field are the
+\* Classification model; here `resolve` stands for "an option on a field
+\* of this type".
+\*
+\* One row per option and target:
+\*   missing     a name the schema does not have
+\*   builtin     a built-in scalar (`Int`)
+\*   scalar      a custom scalar (mapped with Config::scalar)
+\*   enum, input, interface, union, object
+\*   mapped      an object type mapped with Config::map_type
+\*   rootBare    the query root, all of whose fields are methods (it has
+\*               no struct)
+\*   rootStruct  the query root with an extra field (it has a struct)
+\*   subscription  the subscription root
+\* and, for `extra_field`, whether the same (type, key) is given twice.
+\* The outcome: "error" (reported), "effect" (the output changes as the
+\* option says), "ignored" (accepted, output unchanged) or "both" (the
+\* option given twice is emitted twice).
+
+Options == {"scalar", "map_type", "rename_type", "resolve", "extra_field", "type_attribute"}
+Targets == {"missing", "builtin", "scalar", "enum", "input", "interface", "union",
+            "object", "mapped", "rootBare", "rootStruct", "subscription"}
+Objects == {"object", "mapped", "rootBare", "rootStruct", "subscription"}
+
+VARIABLES option, target, twice, outcome
+vars == <<option, target, twice, outcome>>
+
+Outcome ==
+    CASE target = "missing" -> "error"
+      [] option = "scalar" -> IF target \in {"builtin", "scalar"} THEN "effect" ELSE "error"
+      [] option = "map_type" -> IF target \in {"builtin", "scalar"} THEN "error" ELSE "effect"
+      [] option = "rename_type" -> IF target = "builtin" THEN "error" ELSE "effect"
+      [] option = "resolve" -> IF target \in Objects THEN "effect" ELSE "error"
+      \* config.rs `extra_field`: the same (type, key) replaces the earlier
+      [] option = "extra_field" ->
+            IF target \in Objects \ {"mapped"} THEN "effect" ELSE "error"
+      \* `validate_config`: a type attribute needs a generated item to go on
+      [] option = "type_attribute" ->
+            IF target \in {"enum", "input", "interface", "union", "object", "rootStruct"}
+            THEN "effect" ELSE "error"
+
+Init ==
+    /\ option \in Options /\ target \in Targets /\ twice \in BOOLEAN
+    /\ twice => option = "extra_field"
+    /\ outcome = Outcome
+
+Next == UNCHANGED vars
+Spec == Init /\ [][Next]_vars
+
+-----------------------------------------------------------------------------
+\* Every option is applied or reported: none is accepted and dropped.
+NoOptionIgnored == outcome # "ignored"
+\* A setting given twice: the later replaces the earlier, as for every
+\* other option (config.rs `later_settings_replace_earlier_ones`).
+LaterReplacesEarlier == outcome # "both"
+
+ProbeError == outcome # "error"
+ProbeEffect == ~(outcome = "effect" /\ option = "type_attribute")
+ProbeSubscription == ~(outcome = "effect" /\ target = "subscription")
+=============================================================================

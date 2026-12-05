@@ -6,6 +6,7 @@ use crate::config::Config;
 use crate::emit::{Frame, emit};
 use crate::error::{CodegenError, Diagnostic, Location};
 use crate::model::Model;
+use crate::output::write_if_changed;
 use crate::plan::{SdlEmbed, plan};
 use crate::source::{Source, Tracked, read_path};
 
@@ -62,7 +63,9 @@ enum Input {
 ///
 /// To commit the generated code instead, write it to a module file in the
 /// crate with [`write_to`](Generator::write_to); it is rewritten only when
-/// its content changes. Declare it with `#[rustfmt::skip]`, so `cargo fmt`
+/// its content changes, and then replaced whole (written to a temporary
+/// file next to it, which is renamed over it), so a build reading it
+/// meanwhile never sees it half written. Declare it with `#[rustfmt::skip]`, so `cargo fmt`
 /// leaves it as generated (the emitter's layout is close to, but not
 /// exactly, rustfmt's, and a reformatted file would be rewritten by the
 /// next build):
@@ -313,17 +316,11 @@ impl Generator {
             };
             PathBuf::from(dir).join(self.out_file.as_deref().unwrap_or(DEFAULT_OUT_FILE))
         };
-        let unchanged = std::fs::read_to_string(&path).is_ok_and(|existing| existing == code);
-        if !unchanged {
-            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                std::fs::create_dir_all(parent).map_err(|e| write_error(&path, &e))?;
-            }
-            std::fs::write(&path, &code).map_err(|e| write_error(&path, &e))?;
-        }
+        let written = write_if_changed(&path, &code).map_err(|e| write_error(&path, &e))?;
         Ok(Generated {
             path,
             code,
-            written: !unchanged,
+            written,
             tracked: tracked.paths,
         })
     }

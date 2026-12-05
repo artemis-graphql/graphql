@@ -280,7 +280,7 @@ fn configuration_errors_name_the_option_and_suggest() {
         .render()
         .unwrap_err();
     assert!(
-        messages(&err)[0].contains("`A` is already the name of another generated item"),
+        messages(&err)[0].contains("`A` is the generated name of type `A`"),
         "{err}"
     );
 }

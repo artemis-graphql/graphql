@@ -20,8 +20,22 @@ impl Code {
         }
     }
 
+    /// The text written. Every `open`/`indent` was closed.
     pub(crate) fn finish(self) -> String {
+        debug_assert_eq!(self.depth, 0, "unbalanced open/close in the emitter");
         self.out
+    }
+
+    /// Append `text`, already laid out, as it is.
+    pub(crate) fn verbatim(&mut self, text: &str) {
+        self.out.push_str(text);
+    }
+
+    fn leave(&mut self) {
+        self.depth = self
+            .depth
+            .checked_sub(1)
+            .expect("the emitter closed a block it did not open");
     }
 
     /// Width available on the current line.
@@ -49,7 +63,7 @@ impl Code {
 
     /// Dedent, then a closing line.
     pub(crate) fn close(&mut self, text: &str) {
-        self.depth -= 1;
+        self.leave();
         self.line(text);
     }
 
@@ -119,7 +133,7 @@ impl Code {
         for item in items {
             self.line(&format!("{item},"));
         }
-        self.depth -= 1;
+        self.leave();
         if tail.ends_with('{') {
             self.open(tail);
         } else {
@@ -137,7 +151,7 @@ impl Code {
     }
 
     pub(crate) fn dedent(&mut self) {
-        self.depth -= 1;
+        self.leave();
     }
 }
 
