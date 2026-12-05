@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use crate::error::{Diagnostic, ErrorCode};
-use crate::link::{LINK_SPEC_IDENTITY, Link, Links, Version};
+use crate::link::{Link, Links, Version};
 
 /// The federation spec identity URL (without version).
 pub const FEDERATION_SPEC_IDENTITY: &str = "https://specs.apollo.dev/federation";
@@ -185,14 +185,25 @@ impl FederationType {
     }
 }
 
+/// Whether the subgraph links the federation spec: the outcome of `@link`
+/// resolution (`spec/LinkResolution.tla`). A version and its link exist
+/// together or not at all.
+#[derive(Debug, Clone)]
+enum Linkage {
+    /// No federation `@link`: a federation v1 subgraph.
+    V1,
+    /// `@link(url: ".../federation/vX.Y")`.
+    V2 { version: Version, link: Link },
+}
+
 /// How this subgraph uses federation: its version and the local names of
 /// every federation element.
 #[derive(Debug, Clone)]
 pub struct FederationSpec {
-    version: Option<Version>,
-    link: Option<Link>,
+    linkage: Linkage,
+    /// The local name of the link directive, which is also the link spec's
+    /// namespace (`link__Import`): both come from the link spec's `as:`.
     link_directive: String,
-    link_namespace: String,
     directives: HashMap<FederationDirective, String>,
     types: HashMap<FederationType, String>,
 }
@@ -214,13 +225,6 @@ impl FederationSpec {
                 "The federation spec may only be @link-ed once",
             ));
         }
-        let link_namespace = links
-            .find(LINK_SPEC_IDENTITY)
-            .next()
-            .and_then(Link::namespace)
-            .unwrap_or("link")
-            .to_owned();
-
         let Some(link) = link else {
             let directives = FederationDirective::ALL
                 .into_iter()
@@ -230,10 +234,8 @@ impl FederationSpec {
             let types = HashMap::from([(FederationType::FieldSet, "_FieldSet".to_owned())]);
             return if diagnostics.is_empty() {
                 Ok(Self {
-                    version: None,
-                    link: None,
+                    linkage: Linkage::V1,
                     link_directive: links.directive_name.clone(),
-                    link_namespace,
                     directives,
                     types,
                 })
@@ -302,10 +304,8 @@ impl FederationSpec {
 
         if diagnostics.is_empty() {
             Ok(Self {
-                version: Some(version),
-                link: Some(link),
+                linkage: Linkage::V2 { version, link },
                 link_directive: links.directive_name.clone(),
-                link_namespace,
                 directives,
                 types,
             })
@@ -316,17 +316,23 @@ impl FederationSpec {
 
     /// The linked federation version, or `None` for a federation v1 subgraph.
     pub const fn version(&self) -> Option<Version> {
-        self.version
+        match self.linkage {
+            Linkage::V1 => None,
+            Linkage::V2 { version, .. } => Some(version),
+        }
     }
 
     /// `true` for federation v2 subgraphs (those that `@link` the federation spec).
     pub const fn is_fed2(&self) -> bool {
-        self.version.is_some()
+        matches!(self.linkage, Linkage::V2 { .. })
     }
 
     /// The federation `@link`, if any.
     pub const fn link(&self) -> Option<&Link> {
-        self.link.as_ref()
+        match &self.linkage {
+            Linkage::V1 => None,
+            Linkage::V2 { link, .. } => Some(link),
+        }
     }
 
     /// The local name of the `@link` directive.
@@ -375,7 +381,7 @@ impl FederationSpec {
         };
 
         if self.is_fed2() {
-            let ns = &self.link_namespace;
+            let ns = &self.link_directive;
             emit(&format!("{ns}__Import"), format!("scalar {ns}__Import"));
             emit(
                 &format!("{ns}__Purpose"),
@@ -402,7 +408,7 @@ impl FederationSpec {
             .type_name(FederationType::FieldSet)
             .unwrap_or("FieldSet")
             .to_owned();
-        let version = self.version.unwrap_or(Version::new(1, 0));
+        let version = self.version().unwrap_or(Version::new(1, 0));
         for d in FederationDirective::ALL {
             let Some(name) = self.directive_name(d) else {
                 continue;
