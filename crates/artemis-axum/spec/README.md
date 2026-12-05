@@ -41,6 +41,12 @@ TLA+ specifications for the request lifecycle of `artemis-axum`. "§" is the
     executing mutation operations."
   - `AllowIff405` (§4.3 Note, RFC 9110 §15.5.6), `ExecutesOnlyWellFormed`,
     `ReplyIffDone`, `DoneIsFinal`, and that every request finishes.
+  - `SubscriptionIsRequestError`: a subscription operation, selected by a
+    GET's parameters (decoded like a query: `selects_mutation` only tells
+    mutations apart) or carried by a POST body, is executed and answered
+    with the server's request error: `400`,
+    `application/graphql-response+json`, no `Allow`; never a `2xx` or a
+    `405` (probes `ProbeSubscriptionOverGet`, `ProbeSubscriptionOverPost`).
 
   Pinned by `lifecycle::tests::transition_agrees_with_the_model_on_every_pair`
   (all 25 × 25 `(Stage, Event)` pairs, 52 defined) and
@@ -105,7 +111,7 @@ npx --yes tla@0.0.11 -continue asis/NegotiationAsIs.tla | grep "is violated" | s
 ```
 
 Invariants named `Probe*` are reachability probes and are *supposed* to be
-listed: each proves the model reaches that outcome (all 11 in
+listed: each proves the model reaches that outcome (all 13 in
 `HttpRequest.cfg`, all 6 in `Negotiation.cfg`). Any other name is a bug in
 the code or in the model; drop the `grep` to see its shortest
 counterexample. A temporal violation prints `Temporal property ... was
@@ -113,7 +119,7 @@ violated`. The as-is models are expected to list `RequestErrorIsNot2xx`,
 `Non2xxIsGraphQLResponseJson`, `PageRespectsAccept`,
 `PageOnlyWithoutQuery`, `HeadIsServed` (`HttpRequestAsIs`) and
 `ChoiceIsHighest`, `PageRespectsAccept` (`NegotiationAsIs`). Each takes a few
-seconds (`HttpRequest.tla`: 4,808 distinct states, `Negotiation.tla`: 4,096).
+seconds (`HttpRequest.tla`: 6,964 distinct states, `Negotiation.tla`: 4,096).
 
 ## Rerun when
 
@@ -149,7 +155,9 @@ seconds (`HttpRequest.tla`: 4,808 distinct states, `Negotiation.tla`: 4,096).
   absent.
 - **HEAD executes the query** (it is GET's response without content); a
   mutation is refused as over GET.
-- **A subscription over POST or GET** is not a new state: the server's
+- **A subscription over POST or GET** is not a new state (modelled as the
+  executed operation's type in `HttpRequest.tla`, rerun for PR #32's
+  subscriptions): the server's
   `execute` answers it with a request error (`SUBSCRIPTION_NEEDS_STREAM`)
   before any subscribe resolver runs, so it is `Executed { has_data: false }`
   (`400`, `application/graphql-response+json`) like any other request

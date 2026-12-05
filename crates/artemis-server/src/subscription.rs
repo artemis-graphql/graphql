@@ -6,8 +6,10 @@
 //! - **Per subscription:** the [`crate::Request`]'s data and extensions, the
 //!   application data, and the request scope the subscribe resolver runs in
 //!   (with its own dataloaders, for loads made while setting up the
-//!   stream). They are created once by [`crate::Server::subscribe`] and live
-//!   until the response stream is dropped.
+//!   stream, and by the source stream through a loader taken from the
+//!   subscribe `Ctx`: the response stream dispatches them while it waits
+//!   for the source). They are created once by [`crate::Server::subscribe`]
+//!   and live until the response stream is dropped.
 //! - **Per event:** each source event is executed with a fresh request scope
 //!   ([`EventLoaders`]): a new dataloader registry, so loads are batched
 //!   within the event and nothing is served from an earlier event's cache
