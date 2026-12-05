@@ -993,9 +993,10 @@ impl<'a> Planner<'a> {
                                         return None;
                                     }
                                     let rust = namer.claim(&rust_field_ident(&snake_case(&f.name)));
-                                    let f_boxed = self
-                                        .boxed_edges
-                                        .contains(&(def.name.clone(), f.name.clone()));
+                                    let f_boxed = !self.boxed_edges.is_empty()
+                                        && self
+                                            .boxed_edges
+                                            .contains(&(def.name.clone(), f.name.clone()));
                                     let f_expr = if let Some(v) = map.get(&f.name) {
                                         self.typed_default(&f.ty, f_boxed, v)?
                                     } else if let Some((def_val, _)) = &f.default {
@@ -1053,7 +1054,8 @@ impl<'a> Planner<'a> {
                 } else {
                     namer.claim(&rust_field_ident(&snake_case(&v.name)))
                 };
-                let boxed = self.boxed_edges.contains(&(t.name.clone(), v.name.clone()));
+                let boxed = !self.boxed_edges.is_empty()
+                    && self.boxed_edges.contains(&(t.name.clone(), v.name.clone()));
                 // A `oneOf` variant holds the value of its (nullable) field.
                 let ty = match &v.ty {
                     TypeRef::NonNull(_) => v.ty.clone(),
@@ -1186,8 +1188,8 @@ impl<'a> Planner<'a> {
                             .map(|f| {
                                 let mut docs = Vec::new();
                                 push_description(&mut docs, f.description.as_ref());
-                                let boxed =
-                                    self.boxed_edges.contains(&(t.name.clone(), f.name.clone()));
+                                let boxed = !self.boxed_edges.is_empty()
+                                    && self.boxed_edges.contains(&(t.name.clone(), f.name.clone()));
                                 FieldItem {
                                     key: f.name.clone(),
                                     rust: namer.claim(&rust_field_ident(&snake_case(&f.name))),

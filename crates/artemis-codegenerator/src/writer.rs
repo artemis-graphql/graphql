@@ -2,6 +2,8 @@
 //! few layout rules the generator needs (doc comments, signatures that
 //! wrap like rustfmt's at 100 columns).
 
+use std::fmt::{self, Write as _};
+
 /// The line width generated code wraps at (rustfmt's default).
 const MAX_WIDTH: usize = 100;
 const INDENT: &str = "    ";
@@ -43,21 +45,39 @@ impl Code {
         MAX_WIDTH.saturating_sub(self.depth * INDENT.len())
     }
 
+    fn push_indent(&mut self) {
+        for _ in 0..self.depth {
+            self.out.push_str(INDENT);
+        }
+    }
+
     pub(crate) fn line(&mut self, text: &str) {
         if text.is_empty() {
             self.out.push('\n');
             return;
         }
-        for _ in 0..self.depth {
-            self.out.push_str(INDENT);
-        }
+        self.push_indent();
         self.out.push_str(text);
+        self.out.push('\n');
+    }
+
+    /// Write a formatted line directly into the output buffer without an
+    /// intermediate `String` allocation.
+    pub(crate) fn line_fmt(&mut self, args: fmt::Arguments<'_>) {
+        self.push_indent();
+        let _ = self.out.write_fmt(args);
         self.out.push('\n');
     }
 
     /// A line ending in an opening brace; indents what follows.
     pub(crate) fn open(&mut self, text: &str) {
         self.line(text);
+        self.depth += 1;
+    }
+
+    /// A formatted line ending in an opening brace; indents what follows.
+    pub(crate) fn open_fmt(&mut self, args: fmt::Arguments<'_>) {
+        self.line_fmt(args);
         self.depth += 1;
     }
 
@@ -107,7 +127,10 @@ impl Code {
                 if line.is_empty() {
                     self.line("///");
                 } else {
-                    self.line(&format!("/// {line}"));
+                    self.push_indent();
+                    self.out.push_str("/// ");
+                    self.out.push_str(line);
+                    self.out.push('\n');
                 }
             }
             if in_fence {
@@ -120,18 +143,32 @@ impl Code {
     /// per line (rustfmt's vertical layout for parameters and arguments).
     /// `open_tail` is appended to `tail` when the tail opens a block.
     pub(crate) fn list(&mut self, head: &str, items: &[String], tail: &str) {
-        let one_line = format!("{head}{}{tail}", items.join(", "));
-        if one_line.len() <= self.width() && !one_line.contains('\n') {
+        let sep_len = items.len().saturating_sub(1) * 2;
+        let items_len: usize = items.iter().map(String::len).sum();
+        let one_line_len = head.len() + items_len + sep_len + tail.len();
+        let has_newline =
+            head.contains('\n') || tail.contains('\n') || items.iter().any(|s| s.contains('\n'));
+        if one_line_len <= self.width() && !has_newline {
+            self.push_indent();
+            self.out.push_str(head);
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    self.out.push_str(", ");
+                }
+                self.out.push_str(item);
+            }
+            self.out.push_str(tail);
+            self.out.push('\n');
             if tail.ends_with('{') {
-                self.open(&one_line);
-            } else {
-                self.line(&one_line);
+                self.depth += 1;
             }
             return;
         }
         self.open(head);
         for item in items {
-            self.line(&format!("{item},"));
+            self.push_indent();
+            self.out.push_str(item);
+            self.out.push_str(",\n");
         }
         self.leave();
         if tail.ends_with('{') {
@@ -152,6 +189,15 @@ impl Code {
 
     pub(crate) fn dedent(&mut self) {
         self.leave();
+    }
+}
+
+/// A Rust string literal formatter for `s` (zero intermediate allocation).
+pub(crate) struct Lit<'a>(pub(crate) &'a str);
+
+impl fmt::Display for Lit<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.0, f)
     }
 }
 

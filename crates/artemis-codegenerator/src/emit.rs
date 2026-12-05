@@ -8,7 +8,7 @@ use crate::plan::{
     AbstractItem, ArgsItem, DefaultExpr, EnumItem, FieldItem, KeyItem, KeyShape, Method,
     ParentParam, Plan, ScalarItem, SdlEmbed, StructItem, TraitItem, TraitKind,
 };
-use crate::writer::{Code, lit};
+use crate::writer::{Code, Lit, lit};
 
 /// Lints the generated module allows: each fires (or not) depending on
 /// the schema's names and descriptions rather than on the generator, so
@@ -39,11 +39,33 @@ pub(crate) struct Frame {
     pub(crate) sources: Vec<String>,
 }
 
+fn estimate_capacity(plan: &Plan) -> usize {
+    let sdl_bytes: usize = plan
+        .sdl
+        .iter()
+        .map(|s| match s {
+            SdlEmbed::Text { text, .. } => text.len() + 64,
+            SdlEmbed::File { name, include } => name.len() + include.len() + 64,
+        })
+        .sum();
+    let est = plan.scalars.len() * 128
+        + plan.enums.len() * 700
+        + plan.inputs.len() * 1100
+        + plan.objects.len() * 1800
+        + plan.abstracts.len() * 1100
+        + plan.keys.len() * 700
+        + plan.args.len() * 600
+        + plan.traits.len() * 900
+        + sdl_bytes
+        + 4096;
+    est.max(16 * 1024)
+}
+
 pub(crate) fn emit(plan: &Plan, frame: &Frame) -> String {
     // The body is written at the depth it ends up at, and copied verbatim:
     // re-indenting it line by line would also indent the lines inside its
     // multi-line string literals (the embedded SDL), changing their text.
-    let mut body = Code::with_capacity(16 * 1024);
+    let mut body = Code::with_capacity(estimate_capacity(plan));
     let e = Emitter {
         plan,
         p: &plan.paths,
@@ -208,13 +230,13 @@ impl Emitter<'_> {
 
     fn deprecated(c: &mut Code, reason: Option<&String>) {
         if let Some(reason) = reason {
-            c.line(&format!("#[deprecated(note = {})]", lit(reason)));
+            c.line_fmt(format_args!("#[deprecated(note = {})]", Lit(reason)));
         }
     }
 
     fn field_docs(c: &mut Code, f: &FieldItem, fallback: &str) {
         if f.docs.is_empty() {
-            c.doc(&[format!("{fallback} `{}`.", f.key)]);
+            c.line_fmt(format_args!("/// {fallback} `{}`.", f.key));
         } else {
             c.doc(&f.docs);
         }
@@ -247,11 +269,11 @@ impl Emitter<'_> {
         if deprecated {
             c.line(allow);
         }
-        c.open(&format!("pub enum {} {{", e.rust));
+        c.open_fmt(format_args!("pub enum {} {{", e.rust));
         for v in &e.values {
             c.doc(&v.docs);
             Self::deprecated(c, v.deprecated.as_ref());
-            c.line(&format!("{},", v.rust));
+            c.line_fmt(format_args!("{},", v.rust));
         }
         c.close("}");
 
@@ -259,7 +281,7 @@ impl Emitter<'_> {
         if deprecated {
             c.line(allow);
         }
-        c.open(&format!("impl {} {{", e.rust));
+        c.open_fmt(format_args!("impl {} {{", e.rust));
         c.doc(&["The GraphQL name of this value."]);
         c.open("pub const fn graphql_name(self) -> &'static str {");
         if e.values.is_empty() {
@@ -267,7 +289,7 @@ impl Emitter<'_> {
         } else {
             c.open("match self {");
             for v in &e.values {
-                c.line(&format!("Self::{} => {},", v.rust, lit(&v.name)));
+                c.line_fmt(format_args!("Self::{} => {},", v.rust, Lit(&v.name)));
             }
             c.close("}");
         }
@@ -279,43 +301,50 @@ impl Emitter<'_> {
         if deprecated {
             c.line(allow);
         }
-        c.open(&format!(
+        c.open_fmt(format_args!(
             "impl {} for {} {{",
             self.rt(Rt::FromValue),
             e.rust
         ));
-        c.open(&format!(
-            "fn from_value(value: &{value}) -> {} {{",
-            self.result("Self")
+        c.open_fmt(format_args!(
+            "fn from_value(value: &{value}) -> {}<Self, {error}> {{",
+            self.rt(Rt::Result)
         ));
-        let read = format!("{}(value, {})?", self.rt(Rt::EnumValue), lit(&e.name));
+        let enum_val = self.rt(Rt::EnumValue);
         let unknown = self.rt(Rt::UnknownEnumValue);
         if e.values.is_empty() {
-            c.line(&format!("let name = {read};"));
-            c.line(&format!("Err({unknown}({}, name))", lit(&e.name)));
+            c.line_fmt(format_args!(
+                "let name = {enum_val}(value, {})?;",
+                Lit(&e.name)
+            ));
+            c.line_fmt(format_args!("Err({unknown}({}, name))", Lit(&e.name)));
         } else {
-            c.open(&format!("match {read} {{"));
+            c.open_fmt(format_args!(
+                "match {enum_val}(value, {})? {{",
+                Lit(&e.name)
+            ));
             for v in &e.values {
-                c.line(&format!("{} => Ok(Self::{}),", lit(&v.name), v.rust));
+                c.line_fmt(format_args!("{} => Ok(Self::{}),", Lit(&v.name), v.rust));
             }
-            c.line(&format!(
+            c.line_fmt(format_args!(
                 "other => Err({unknown}({}, other)),",
-                lit(&e.name)
+                Lit(&e.name)
             ));
             c.close("}");
         }
         c.close("}");
         c.close("}");
-        let _ = error;
 
         c.blank();
-        c.open(&format!(
+        c.open_fmt(format_args!(
             "impl {} for {} {{",
             self.rt(Rt::IntoValue),
             e.rust
         ));
-        c.open(&format!("fn into_value(self) -> {value} {{"));
-        c.line(&format!("{value}::Enum(self.graphql_name().to_owned())"));
+        c.open_fmt(format_args!("fn into_value(self) -> {value} {{"));
+        c.line_fmt(format_args!(
+            "{value}::Enum(self.graphql_name().to_owned())"
+        ));
         c.close("}");
         c.close("}");
     }
@@ -331,21 +360,21 @@ impl Emitter<'_> {
             c.line("#[allow(deprecated)]");
         }
         if s.one_of {
-            c.open(&format!("pub enum {} {{", s.rust));
+            c.open_fmt(format_args!("pub enum {} {{", s.rust));
             for f in &s.fields {
                 Self::field_docs(c, f, "The field");
                 Self::deprecated(c, f.deprecated.as_ref());
-                c.line(&format!("{}({}),", f.rust, f.ty));
+                c.line_fmt(format_args!("{}({}),", f.rust, f.ty));
             }
             c.close("}");
         } else if s.fields.is_empty() {
-            c.line(&format!("pub struct {} {{}}", s.rust));
+            c.line_fmt(format_args!("pub struct {} {{}}", s.rust));
         } else {
-            c.open(&format!("pub struct {} {{", s.rust));
+            c.open_fmt(format_args!("pub struct {} {{", s.rust));
             for f in &s.fields {
                 Self::field_docs(c, f, "The field");
                 Self::deprecated(c, f.deprecated.as_ref());
-                c.line(&format!("pub {}: {},", f.rust, f.ty));
+                c.line_fmt(format_args!("pub {}: {},", f.rust, f.ty));
             }
             c.close("}");
         }
@@ -368,19 +397,19 @@ impl Emitter<'_> {
         if deprecated {
             c.line("#[allow(deprecated)]");
         }
-        c.open(&format!(
+        c.open_fmt(format_args!(
             "impl {} for {} {{",
             self.rt(Rt::IntoValue),
             s.rust
         ));
-        c.open(&format!("fn into_value(self) -> {value} {{"));
+        c.open_fmt(format_args!("fn into_value(self) -> {value} {{"));
         if s.fields.is_empty() {
-            c.line(&format!("{value}::empty_object()"));
+            c.line_fmt(format_args!("{value}::empty_object()"));
         } else {
             let entries: Vec<String> = s
                 .fields
                 .iter()
-                .map(|f| format!("({}, self.{}.into_value())", lit(&f.key), f.rust))
+                .map(|f| format!("({}, self.{}.into_value())", Lit(&f.key), f.rust))
                 .collect();
             c.list(&format!("{value}::object_unique(["), &entries, "])");
         }
@@ -391,53 +420,61 @@ impl Emitter<'_> {
         if deprecated && s.parent_ref.is_none() {
             c.line("#[allow(deprecated)]");
         }
-        c.open(&format!(
+        c.open_fmt(format_args!(
             "impl {} for {} {{",
             self.rt(Rt::FromValue),
             s.rust
         ));
-        c.open(&format!(
-            "fn from_value(value: &{value}) -> {} {{",
-            self.result("Self")
+        c.open_fmt(format_args!(
+            "fn from_value(value: &{value}) -> {}<Self, {}> {{",
+            self.rt(Rt::Result),
+            self.rt(Rt::Error)
         ));
         if let Some(ref_name) = &s.parent_ref {
             let _ = self.rt(Rt::FromValueRef);
-            c.line(&format!(
+            c.line_fmt(format_args!(
                 "Self::try_from({ref_name}::from_value_ref(value)?)"
             ));
+        } else if s.fields.is_empty() {
+            c.line_fmt(format_args!(
+                "{}(value, {})?;",
+                self.rt(Rt::InputObject),
+                Lit(&s.name)
+            ));
+            c.line("Ok(Self {})");
         } else {
-            let object = format!("{}(value, {})?", self.rt(Rt::InputObject), lit(&s.name));
-            if s.fields.is_empty() {
-                c.line(&format!("{object};"));
-                c.line("Ok(Self {})");
-            } else {
-                c.line(&format!("let object = {object};"));
-                c.open("Ok(Self {");
-                for f in &s.fields {
-                    let read = match (&f.default, input) {
-                        (Some(DefaultExpr::Typed(expr)), true) => format!(
-                            "{}(object, {}, {}, || {expr})?",
-                            self.rt(Rt::InputFieldOrElse),
-                            lit(&s.name),
-                            lit(&f.key),
-                        ),
-                        (Some(DefaultExpr::Value(default)), true) => format!(
-                            "input_field_or_default(object, {}, {}, || {})?",
-                            lit(&s.name),
-                            lit(&f.key),
-                            self.value_expr(default)
-                        ),
-                        _ => format!(
-                            "{}(object, {}, {})?",
-                            self.rt(Rt::InputField),
-                            lit(&s.name),
-                            lit(&f.key)
-                        ),
-                    };
-                    c.line(&format!("{}: {read},", f.rust));
+            c.line_fmt(format_args!(
+                "let object = {}(value, {})?;",
+                self.rt(Rt::InputObject),
+                Lit(&s.name)
+            ));
+            c.open("Ok(Self {");
+            for f in &s.fields {
+                match (&f.default, input) {
+                    (Some(DefaultExpr::Typed(expr)), true) => c.line_fmt(format_args!(
+                        "{}: {}(object, {}, {}, || {expr})?,",
+                        f.rust,
+                        self.rt(Rt::InputFieldOrElse),
+                        Lit(&s.name),
+                        Lit(&f.key),
+                    )),
+                    (Some(DefaultExpr::Value(default)), true) => c.line_fmt(format_args!(
+                        "{}: input_field_or_default(object, {}, {}, || {})?,",
+                        f.rust,
+                        Lit(&s.name),
+                        Lit(&f.key),
+                        self.value_expr(default)
+                    )),
+                    _ => c.line_fmt(format_args!(
+                        "{}: {}(object, {}, {})?,",
+                        f.rust,
+                        self.rt(Rt::InputField),
+                        Lit(&s.name),
+                        Lit(&f.key)
+                    )),
                 }
-                c.close("})");
             }
+            c.close("})");
         }
         c.close("}");
         c.close("}");
@@ -445,21 +482,22 @@ impl Emitter<'_> {
 
     #[allow(clippy::too_many_lines)]
     fn parent_ref_view(&self, c: &mut Code, s: &StructItem, ref_name: &str) {
-        let (value, error, map, string) = (
+        let (value, error, map, string, result) = (
             self.rt(Rt::Value),
             self.rt(Rt::Error),
             self.rt(Rt::OrderedMap),
             self.rt(Rt::String),
+            self.rt(Rt::Result),
         );
         let deprecated = Self::any_deprecated(&s.fields);
         c.blank();
-        c.doc(&[format!(
-            "A borrowed view of a [`{}`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.",
+        c.line_fmt(format_args!(
+            "/// A borrowed view of a [`{}`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.",
             s.rust
-        )]);
+        ));
         c.line("#[derive(Debug, Clone, Copy)]");
-        c.open(&format!("pub struct {ref_name}<'a> {{"));
-        c.line(&format!("object: &'a {map}<{string}, {value}>,"));
+        c.open_fmt(format_args!("pub struct {ref_name}<'a> {{"));
+        c.line_fmt(format_args!("object: &'a {map}<{string}, {value}>,"));
         c.close("}");
 
         if !s.fields.is_empty() {
@@ -469,9 +507,9 @@ impl Emitter<'_> {
                 c.line("#[allow(deprecated)]");
             }
             if uses_lifetime {
-                c.open(&format!("impl<'a> {ref_name}<'a> {{"));
+                c.open_fmt(format_args!("impl<'a> {ref_name}<'a> {{"));
             } else {
-                c.open(&format!("impl {ref_name}<'_> {{"));
+                c.open_fmt(format_args!("impl {ref_name}<'_> {{"));
             }
             for (i, f) in s.fields.iter().enumerate() {
                 if i > 0 {
@@ -483,15 +521,14 @@ impl Emitter<'_> {
                     Some(ref_ty) => (ref_ty.as_str(), self.rt(Rt::InputFieldRef)),
                     None => (f.ty.as_str(), self.rt(Rt::InputField)),
                 };
-                c.open(&format!(
-                    "pub fn {}(self) -> {} {{",
-                    f.rust,
-                    self.result(ret_ty)
+                c.open_fmt(format_args!(
+                    "pub fn {}(self) -> {result}<{ret_ty}, {error}> {{",
+                    f.rust
                 ));
-                c.line(&format!(
+                c.line_fmt(format_args!(
                     "{helper}(self.object, {}, {})",
-                    lit(&s.name),
-                    lit(&f.key)
+                    Lit(&s.name),
+                    Lit(&f.key)
                 ));
                 c.close("}");
             }
@@ -499,27 +536,26 @@ impl Emitter<'_> {
         }
 
         c.blank();
-        c.open(&format!(
+        c.open_fmt(format_args!(
             "impl<'a> {}<'a> for {ref_name}<'a> {{",
             self.rt(Rt::FromValueRef)
         ));
-        c.open(&format!(
-            "fn from_value_ref(value: &'a {value}) -> {} {{",
-            self.result("Self")
+        c.open_fmt(format_args!(
+            "fn from_value_ref(value: &'a {value}) -> {result}<Self, {error}> {{"
         ));
-        c.line(&format!(
+        c.line_fmt(format_args!(
             "Ok(Self {{ object: {}(value, {})? }})",
             self.rt(Rt::InputObject),
-            lit(&s.name)
+            Lit(&s.name)
         ));
         c.close("}");
         c.close("}");
 
         c.blank();
-        c.open(&format!(
+        c.open_fmt(format_args!(
             "impl<'a> From<{ref_name}<'a>> for &'a {map}<{string}, {value}> {{"
         ));
-        c.open(&format!("fn from(value: {ref_name}<'a>) -> Self {{"));
+        c.open_fmt(format_args!("fn from(value: {ref_name}<'a>) -> Self {{"));
         c.line("value.object");
         c.close("}");
         c.close("}");
@@ -528,12 +564,14 @@ impl Emitter<'_> {
         if deprecated {
             c.line("#[allow(deprecated)]");
         }
-        c.open(&format!("impl TryFrom<{ref_name}<'_>> for {} {{", s.rust));
-        c.line(&format!("type Error = {error};"));
+        c.open_fmt(format_args!(
+            "impl TryFrom<{ref_name}<'_>> for {} {{",
+            s.rust
+        ));
+        c.line_fmt(format_args!("type Error = {error};"));
         c.line("");
-        c.open(&format!(
-            "fn try_from(value: {ref_name}<'_>) -> {} {{",
-            self.result("Self")
+        c.open_fmt(format_args!(
+            "fn try_from(value: {ref_name}<'_>) -> {result}<Self, {error}> {{"
         ));
         if s.fields.is_empty() {
             c.line("let _ = value;");
@@ -542,12 +580,12 @@ impl Emitter<'_> {
             c.line("let object = value.object;");
             c.open("Ok(Self {");
             for f in &s.fields {
-                c.line(&format!(
+                c.line_fmt(format_args!(
                     "{}: {}(object, {}, {})?,",
                     f.rust,
                     self.rt(Rt::InputField),
-                    lit(&s.name),
-                    lit(&f.key)
+                    Lit(&s.name),
+                    Lit(&f.key)
                 ));
             }
             c.close("})");
@@ -865,27 +903,28 @@ impl Emitter<'_> {
         c.blank();
         c.doc(&a.docs);
         Self::derives(c, &self.plan.derives, &a.attrs);
-        c.open(&format!("pub struct {} {{", a.rust));
+        c.open_fmt(format_args!("pub struct {} {{", a.rust));
         for f in &a.fields {
             Self::field_docs(c, f, "The argument");
             Self::deprecated(c, f.deprecated.as_ref());
-            c.line(&format!("pub {}: {},", f.rust, f.ty));
+            c.line_fmt(format_args!("pub {}: {},", f.rust, f.ty));
         }
         c.close("}");
         c.blank();
         if deprecated {
             c.line("#[allow(deprecated)]");
         }
-        c.open(&format!("impl {} {{", a.rust));
+        c.open_fmt(format_args!("impl {} {{", a.rust));
         c.doc(&["Read the arguments from a resolver's context (the executor has already applied their defaults)."]);
-        c.open(&format!(
-            "pub fn from_ctx(ctx: &{}<'_>) -> {} {{",
+        c.open_fmt(format_args!(
+            "pub fn from_ctx(ctx: &{}<'_>) -> {}<Self, {}> {{",
             self.rt(Rt::Ctx),
-            self.result("Self")
+            self.rt(Rt::Result),
+            self.rt(Rt::Error)
         ));
         c.open("Ok(Self {");
         for f in &a.fields {
-            c.line(&format!("{}: ctx.arg({})?,", f.rust, lit(&f.key)));
+            c.line_fmt(format_args!("{}: ctx.arg({})?,", f.rust, Lit(&f.key)));
         }
         c.close("})");
         c.close("}");
