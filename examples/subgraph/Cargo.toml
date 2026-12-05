@@ -1,0 +1,29 @@
+[package]
+name = "artemis-example-subgraph"
+description = "Example federated subgraph served by artemis-axum; the workspace's end-to-end test"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Serve the GraphiQL IDE at the endpoint.
+graphiql = ["artemis-axum/graphiql"]
+
+[dependencies]
+artemis-axum = { workspace = true }
+artemis-dataloader = { workspace = true }
+artemis-server = { workspace = true }
+axum = { workspace = true, features = ["http1", "tokio"] }
+tokio = { workspace = true, features = ["net", "signal"] }
+
+[dev-dependencies]
+artemis-core = { workspace = true }
+bytes = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, features = ["client-legacy", "http1", "tokio"] }

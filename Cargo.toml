@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/*",
     "bench",
+    "examples/*",
 ]
 
 [workspace.package]
