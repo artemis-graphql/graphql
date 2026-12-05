@@ -44,6 +44,7 @@ fn small_config() -> Config {
 /// rendered as module files (`#[path] mod x;` in the compile test), and
 /// SDL is given as strings so the embedded SDL does not depend on where
 /// the repository is checked out.
+#[allow(clippy::too_many_lines)] // a table of cases
 fn cases() -> Vec<(&'static str, Generator)> {
     let inventory = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../examples/subgraph/schema/inventory.graphql");
@@ -129,6 +130,21 @@ fn cases() -> Vec<(&'static str, Generator)> {
                 "type Query { book(id: ID!): Book books: [Book!]! }\n\
                  type Book { id: ID! title(upper: Boolean = false): String! }\n",
             ),
+        ),
+        (
+            // The generated side of the runtime benches
+            // (`benches/support/mod.rs`).
+            "bench_runtime",
+            Generator::new()
+                .schema_str("bench_runtime.graphql", fixture("bench_runtime.graphql"))
+                .config(
+                    Config::new()
+                        .resolve("Product.label")
+                        .resolve_async("Product.author")
+                        .resolve_async("Query.product")
+                        .entity_async("Product")
+                        .extra_field("Product", "authorId", "String"),
+                ),
         ),
         (
             "behaviour",

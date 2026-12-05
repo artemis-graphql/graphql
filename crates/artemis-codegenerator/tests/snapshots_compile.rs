@@ -34,6 +34,9 @@ pub mod datetime {
 }
 
 #[rustfmt::skip]
+#[path = "snapshots/bench_runtime.rs"]
+pub mod bench_runtime;
+#[rustfmt::skip]
 #[path = "snapshots/behaviour.rs"]
 pub mod behaviour;
 #[rustfmt::skip]

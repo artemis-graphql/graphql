@@ -24,3 +24,19 @@ artemis-server = { workspace = true }
 criterion = { workspace = true }
 tokio = { workspace = true }
 trybuild = { workspace = true }
+
+[[bench]]
+name = "generate"
+harness = false
+
+[[bench]]
+name = "generate_allocs"
+harness = false
+
+[[bench]]
+name = "runtime"
+harness = false
+
+[[bench]]
+name = "runtime_allocs"
+harness = false
