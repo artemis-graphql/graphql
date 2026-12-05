@@ -26,6 +26,7 @@
 
 pub mod ast;
 pub mod compact_str;
+mod diagnostics;
 pub mod error;
 pub mod lexer;
 pub mod parser;
