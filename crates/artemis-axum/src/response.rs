@@ -1,7 +1,10 @@
 //! [`GraphQLResponse`]: an executed GraphQL response encoded for HTTP.
 
+use axum::body::Body;
 use axum::response::{IntoResponse, Response};
+use bytes::Bytes;
 use http::header::CONTENT_TYPE;
+use http_body_util::Full;
 
 use crate::format::ResponseFormat;
 use crate::lifecycle::Reply;
@@ -46,12 +49,30 @@ impl GraphQLResponse {
 
 impl IntoResponse for GraphQLResponse {
     fn into_response(self) -> Response {
-        let status = self.status();
-        let content = self.content_format();
-        let mut response = (status, self.response.to_json_string()).into_response();
-        response
-            .headers_mut()
-            .insert(CONTENT_TYPE, content.header_value());
-        response
+        json_response(
+            self.status(),
+            self.content_format(),
+            self.response.to_json_string(),
+        )
     }
+}
+
+/// A response with `body` as its content, labelled `format`: the encoded
+/// JSON is handed to the body without a copy, and the only header set is
+/// `Content-Type` (HTTP servers derive `Content-Length` from the body's
+/// exact size).
+pub(crate) fn json_response(
+    status: http::StatusCode,
+    format: ResponseFormat,
+    body: String,
+) -> Response {
+    // An exactly sized buffer becomes a `Bytes` without allocating the
+    // shared-ownership header a partly filled one needs.
+    let body = Bytes::from(body.into_boxed_str().into_boxed_bytes());
+    let mut response = Response::new(Body::new(Full::new(body)));
+    *response.status_mut() = status;
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, format.header_value());
+    response
 }

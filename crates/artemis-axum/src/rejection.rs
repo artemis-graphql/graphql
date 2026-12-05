@@ -6,11 +6,12 @@ use std::fmt;
 use artemis_core::GraphQLError;
 use artemis_server::Response as GraphQLResponseBody;
 use axum::response::{IntoResponse, Response};
-use http::header::{ALLOW, CONTENT_TYPE};
+use http::header::ALLOW;
 use http::{HeaderValue, StatusCode};
 
 use crate::format::ResponseFormat;
 use crate::lifecycle::{Failure, Reply};
+use crate::response::json_response;
 
 /// A request rejected before execution: not a well-formed GraphQL-over-HTTP
 /// request (`400`), a mutation over GET or an unsupported method (`405`),
@@ -88,11 +89,11 @@ impl std::error::Error for GraphQLRejection {}
 
 impl IntoResponse for GraphQLRejection {
     fn into_response(self) -> Response {
-        let mut response = (self.status(), self.body()).into_response();
-        let headers = response.headers_mut();
-        headers.insert(CONTENT_TYPE, self.format().header_value());
+        let mut response = json_response(self.status(), self.format(), self.body());
         if let Some(allow) = Reply::Rejected(self.failure).allow() {
-            headers.insert(ALLOW, HeaderValue::from_static(allow));
+            response
+                .headers_mut()
+                .insert(ALLOW, HeaderValue::from_static(allow));
         }
         response
     }
