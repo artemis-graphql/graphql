@@ -30,7 +30,3 @@ difference is the typed layer, and it is not zero:
 - **Arguments and results** decode and encode through structs instead of
   values; for root fields this is at parity (the dynamic side clones the
   filter value, the generated side decodes it into `ProductFilter`).
-
-A resolver that needs to avoid the parent decode on a hot path can keep
-the field dynamic (`Config::property`, or not generating a method) and
-register a hand-written resolver for it.

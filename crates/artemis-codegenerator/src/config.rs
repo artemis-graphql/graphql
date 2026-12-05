@@ -39,6 +39,18 @@ pub struct ScalarType {
 impl ScalarType {
     /// The scalar is the Rust type at path `rust_type` (for example
     /// `crate::DateTime`, `i64` or `artemis_server::Value`).
+    ///
+    /// ```
+    /// use artemis_codegenerator::{Config, Generator, ScalarType};
+    ///
+    /// let code = Generator::new()
+    ///     .schema_str("s.graphql", "scalar Url type Query { home: Url! }")
+    ///     .config(Config::new().scalar("Url", ScalarType::new("String")))
+    ///     .render()?;
+    /// assert!(code.contains("pub type Url = String;"));
+    /// assert!(code.contains("fn home(&self, ctx: &Ctx<'_>) -> Result<Url, Error>;"));
+    /// # Ok::<(), artemis_codegenerator::CodegenError>(())
+    /// ```
     pub fn new(rust_type: impl Into<String>) -> Self {
         Self {
             rust_type: rust_type.into(),
@@ -50,6 +62,21 @@ impl ScalarType {
     /// `fn(&Value) -> Result<Value, artemis_server::Error>`, `serialize`
     /// (internal value to wire value) and `parse` (client input to
     /// internal value), passed to `ServerBuilder::scalar_fn`.
+    ///
+    /// ```
+    /// use artemis_codegenerator::{Config, Generator, ScalarType};
+    ///
+    /// let datetime = ScalarType::new("crate::DateTime")
+    ///     .coercion("crate::datetime::serialize", "crate::datetime::parse");
+    /// let code = Generator::new()
+    ///     .schema_str("s.graphql", "scalar DateTime type Query { now: DateTime! }")
+    ///     .config(Config::new().scalar("DateTime", datetime))
+    ///     .render()?;
+    /// assert!(code.contains(
+    ///     r#".scalar_fn("DateTime", crate::datetime::serialize, crate::datetime::parse)"#
+    /// ));
+    /// # Ok::<(), artemis_codegenerator::CodegenError>(())
+    /// ```
     pub fn coercion(mut self, serialize: impl Into<String>, parse: impl Into<String>) -> Self {
         self.coercion = Some((serialize.into(), parse.into()));
         self
@@ -57,6 +84,18 @@ impl ScalarType {
 }
 
 /// How the generated items are arranged.
+///
+/// ```
+/// use artemis_codegenerator::{Config, Generator, Layout};
+///
+/// let code = Generator::new()
+///     .schema_str("s.graphql", "type Query { book: Book } type Book { id: ID! }")
+///     .config(Config::new().layout(Layout::Split))
+///     .render()?;
+/// assert!(code.contains("pub use self::objects::*;"));
+/// assert!(code.contains("pub mod objects {"));
+/// # Ok::<(), artemis_codegenerator::CodegenError>(())
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Layout {
     /// Every item in one module (the default).
@@ -163,6 +202,17 @@ impl Config {
     /// `String` and `bool`, derives `Debug, Clone, PartialEq` (enums also
     /// `Copy, Eq, Hash`), a flat layout, and the SDL embedded in the
     /// generated registration.
+    ///
+    /// ```
+    /// use artemis_codegenerator::{Config, Generator};
+    ///
+    /// let code = Generator::new()
+    ///     .schema_str("s.graphql", "type Query { book: Book } type Book { id: ID! }")
+    ///     .config(Config::new())
+    ///     .render()?;
+    /// assert!(code.contains("#[derive(Debug, Clone, PartialEq)]\n    pub struct Book {"));
+    /// # Ok::<(), artemis_codegenerator::CodegenError>(())
+    /// ```
     pub fn new() -> Self {
         Self::default()
     }
@@ -170,6 +220,17 @@ impl Config {
     /// Map scalar `name` to a Rust type. Every custom scalar the schema
     /// uses needs one; built-in scalars can be remapped too (for example
     /// `Int` to `i64`), but without a coercion.
+    ///
+    /// ```
+    /// use artemis_codegenerator::{Config, Generator, ScalarType};
+    ///
+    /// let code = Generator::new()
+    ///     .schema_str("s.graphql", "scalar JSON type Query { config: JSON }")
+    ///     .config(Config::new().scalar("JSON", ScalarType::new("artemis_server::Value")))
+    ///     .render()?;
+    /// assert!(code.contains("pub type Json = artemis_server::Value;"));
+    /// # Ok::<(), artemis_codegenerator::CodegenError>(())
+    /// ```
     pub fn scalar(mut self, name: impl Into<String>, scalar: ScalarType) -> Self {
         self.scalars.insert(name.into(), scalar);
         self
@@ -182,6 +243,18 @@ impl Config {
     /// `artemis_server::FromValue` where it is read (arguments, and parents
     /// of resolver methods); for an object returned through an interface
     /// or union, the generated enum adds `__typename`.
+    ///
+    /// ```
+    /// use artemis_codegenerator::{Config, Generator};
+    ///
+    /// let code = Generator::new()
+    ///     .schema_str("s.graphql", "type Query { me: User } type User { id: ID! }")
+    ///     .config(Config::new().map_type("User", "crate::accounts::User"))
+    ///     .render()?;
+    /// assert!(code.contains("pub type User = crate::accounts::User;"));
+    /// assert!(!code.contains("pub struct User"));
+    /// # Ok::<(), artemis_codegenerator::CodegenError>(())
+    /// ```
     pub fn map_type(
         mut self,
         graphql_type: impl Into<String>,
@@ -194,6 +267,18 @@ impl Config {
     /// Name the Rust type generated for `graphql_type` `rust_name` instead
     /// of its `PascalCase` GraphQL name (for example to resolve a name
     /// collision differently from the default numeric suffix).
+    ///
+    /// ```
+    /// use artemis_codegenerator::{Config, Generator};
+    ///
+    /// let code = Generator::new()
+    ///     .schema_str("s.graphql", "type Query { me: User } type User { id: ID! }")
+    ///     .config(Config::new().rename_type("User", "Account"))
+    ///     .render()?;
+    /// assert!(code.contains("pub struct Account {"));
+    /// assert!(code.contains("-> Result<Option<Account>, Error>;"));
+    /// # Ok::<(), artemis_codegenerator::CodegenError>(())
+    /// ```
     pub fn rename_type(
         mut self,
         graphql_type: impl Into<String>,
@@ -206,15 +291,37 @@ impl Config {
     /// Give field `coordinate` (`"Type.field"`, or `"Type.*"` for every
     /// field of the type) a synchronous resolver method instead of a struct
     /// field.
+    ///
+    /// ```
+    /// use artemis_codegenerator::{Config, Generator};
+    ///
+    /// let code = Generator::new()
+    ///     .schema_str("s.graphql", "type Query { me: User } type User { id: ID! name: String! }")
+    ///     .config(Config::new().resolve("User.name"))
+    ///     .render()?;
+    /// assert!(code.contains("fn name(&self, ctx: &Ctx<'_>, parent: User) -> Result<String, Error>;"));
+    /// # Ok::<(), artemis_codegenerator::CodegenError>(())
+    /// ```
     pub fn resolve(mut self, coordinate: impl Into<String>) -> Self {
         self.fields.insert(coordinate.into(), FieldMode::Resolver);
         self
     }
 
     /// Like [`resolve`](Config::resolve), with an async resolver method
-    /// (`fn(..) -> impl Future<Output = Result<T, Error>> + Send +
-    /// 'static`). Also makes a field that has a method anyway (a root
-    /// field, a field with arguments) async.
+    /// (returning the generated `ResolverFuture<T>`, a boxed `Send +
+    /// 'static` future; see the crate docs). Also makes a field that has a
+    /// method anyway (a root field, a field with arguments) async.
+    ///
+    /// ```
+    /// use artemis_codegenerator::{Config, Generator};
+    ///
+    /// let code = Generator::new()
+    ///     .schema_str("s.graphql", "type Query { me: User } type User { id: ID! }")
+    ///     .config(Config::new().resolve_async("Query.me"))
+    ///     .render()?;
+    /// assert!(code.contains("fn me(&self, ctx: &Ctx<'_>) -> ResolverFuture<Option<User>>;"));
+    /// # Ok::<(), artemis_codegenerator::CodegenError>(())
+    /// ```
     pub fn resolve_async(mut self, coordinate: impl Into<String>) -> Self {
         self.fields
             .insert(coordinate.into(), FieldMode::AsyncResolver);
@@ -224,12 +331,35 @@ impl Config {
     /// Serve field `coordinate`, which has arguments, from the struct with
     /// the default property resolver (`ServerBuilder::default_resolver`)
     /// instead of a resolver method.
+    ///
+    /// ```
+    /// use artemis_codegenerator::{Config, Generator};
+    ///
+    /// let code = Generator::new()
+    ///     .schema_str("s.graphql", "type Query { me: User } type User { avatar(size: Int): String }")
+    ///     .config(Config::new().property("User.avatar"))
+    ///     .render()?;
+    /// assert!(code.contains("pub avatar: Option<String>,"));
+    /// assert!(code.contains(r#".default_resolver("User", "avatar")"#));
+    /// # Ok::<(), artemis_codegenerator::CodegenError>(())
+    /// ```
     pub fn property(mut self, coordinate: impl Into<String>) -> Self {
         self.fields.insert(coordinate.into(), FieldMode::Property);
         self
     }
 
     /// Make the reference resolver of entity `type_name` async.
+    ///
+    /// ```
+    /// use artemis_codegenerator::{Config, Generator};
+    ///
+    /// let code = Generator::new()
+    ///     .schema_str("s.graphql", r#"type Query { a: Int } type User @key(fields: "id") { id: ID! }"#)
+    ///     .config(Config::new().entity_async("User"))
+    ///     .render()?;
+    /// assert!(code.contains("key: UserKey) -> ResolverFuture<Option<User>>;"));
+    /// # Ok::<(), artemis_codegenerator::CodegenError>(())
+    /// ```
     pub fn entity_async(mut self, type_name: impl Into<String>) -> Self {
         self.async_entities.insert(type_name.into());
         self
@@ -242,6 +372,18 @@ impl Config {
     /// in `snake_case`. Use it for data that resolver methods need but the
     /// schema does not expose — a foreign key behind a resolved field, for
     /// example.
+    ///
+    /// ```
+    /// use artemis_codegenerator::{Config, Generator};
+    ///
+    /// let code = Generator::new()
+    ///     .schema_str("s.graphql", "type Query { book: Book } type Book { author: Author! } type Author { name: String! }")
+    ///     .config(Config::new().resolve("Book.author").extra_field("Book", "authorId", "String"))
+    ///     .render()?;
+    /// assert!(code.contains("pub author_id: String,"));
+    /// assert!(code.contains(r#"("authorId", self.author_id.into_value())"#));
+    /// # Ok::<(), artemis_codegenerator::CodegenError>(())
+    /// ```
     pub fn extra_field(
         mut self,
         type_name: impl Into<String>,
@@ -259,6 +401,17 @@ impl Config {
     /// Replace the derives of generated structs and enums that carry data
     /// (objects, input objects, interfaces, unions, arguments and entity
     /// keys). Default: `Debug, Clone, PartialEq`.
+    ///
+    /// ```
+    /// use artemis_codegenerator::{Config, Generator};
+    ///
+    /// let code = Generator::new()
+    ///     .schema_str("s.graphql", "type Query { book: Book } type Book { id: ID! }")
+    ///     .config(Config::new().derives(["Debug", "Clone", "PartialEq", "Eq", "Hash"]))
+    ///     .render()?;
+    /// assert!(code.contains("#[derive(Debug, Clone, PartialEq, Eq, Hash)]\n    pub struct Book {"));
+    /// # Ok::<(), artemis_codegenerator::CodegenError>(())
+    /// ```
     pub fn derives<I, S>(mut self, derives: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -270,6 +423,17 @@ impl Config {
 
     /// Replace the derives of generated GraphQL enums. Default: `Debug,
     /// Clone, Copy, PartialEq, Eq, Hash`.
+    ///
+    /// ```
+    /// use artemis_codegenerator::{Config, Generator};
+    ///
+    /// let code = Generator::new()
+    ///     .schema_str("s.graphql", "type Query { kind: Kind } enum Kind { A B }")
+    ///     .config(Config::new().enum_derives(["Debug", "Clone", "Copy", "PartialEq", "Eq", "PartialOrd", "Ord"]))
+    ///     .render()?;
+    /// assert!(code.contains("#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]\n    pub enum Kind {"));
+    /// # Ok::<(), artemis_codegenerator::CodegenError>(())
+    /// ```
     pub fn enum_derives<I, S>(mut self, derives: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -282,6 +446,17 @@ impl Config {
     /// Add `attribute` (for example `#[derive(Hash)]` or
     /// `#[non_exhaustive]`) to the type generated for `graphql_type`, or
     /// to every generated type with `"*"`.
+    ///
+    /// ```
+    /// use artemis_codegenerator::{Config, Generator};
+    ///
+    /// let code = Generator::new()
+    ///     .schema_str("s.graphql", "type Query { book: Book } type Book { id: ID! }")
+    ///     .config(Config::new().type_attribute("Book", "#[non_exhaustive]"))
+    ///     .render()?;
+    /// assert!(code.contains("#[non_exhaustive]\n    pub struct Book {"));
+    /// # Ok::<(), artemis_codegenerator::CodegenError>(())
+    /// ```
     pub fn type_attribute(
         mut self,
         graphql_type: impl Into<String>,
@@ -293,6 +468,13 @@ impl Config {
     }
 
     /// Choose the module layout (default [`Layout::Flat`]).
+    ///
+    /// ```
+    /// use artemis_codegenerator::{Config, Layout};
+    ///
+    /// let config = Config::new().layout(Layout::Split);
+    /// # let _ = config;
+    /// ```
     pub fn layout(mut self, layout: Layout) -> Self {
         self.layout = layout;
         self
@@ -301,6 +483,17 @@ impl Config {
     /// Whether the generated `register_schema` adds the SDL to the builder
     /// (default `true`: the files are embedded with `include_str!`, strings
     /// as literals). Turn it off to add the SDL yourself.
+    ///
+    /// ```
+    /// use artemis_codegenerator::{Config, Generator};
+    ///
+    /// let code = Generator::new()
+    ///     .schema_str("s.graphql", "type Query { a: Int }")
+    ///     .config(Config::new().embed_sdl(false))
+    ///     .render()?;
+    /// assert!(!code.contains("sdl_named"));
+    /// # Ok::<(), artemis_codegenerator::CodegenError>(())
+    /// ```
     pub fn embed_sdl(mut self, embed: bool) -> Self {
         self.embed_sdl = embed;
         self

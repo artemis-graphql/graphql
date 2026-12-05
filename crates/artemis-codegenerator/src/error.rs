@@ -5,6 +5,16 @@ use std::fmt;
 
 /// Where a [`Diagnostic`] points: an SDL source and a 1-based line and
 /// column, or the build configuration.
+///
+/// ```
+/// use artemis_codegenerator::{Generator, Location};
+///
+/// let err = Generator::new().schema_str("s.graphql", "type Query {\n  a: Nope\n}").render().unwrap_err();
+/// assert_eq!(
+///     err.diagnostics[0].location,
+///     Location::Sdl { source: "s.graphql".into(), line: 2, column: 6 }
+/// );
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Location {
     /// A position in an SDL source (a file path, or the name given to an
@@ -42,6 +52,16 @@ impl fmt::Display for Location {
 }
 
 /// One problem: where, what, and (when there is one) how to fix it.
+///
+/// ```
+/// use artemis_codegenerator::Generator;
+///
+/// let err = Generator::new().schema_str("s.graphql", "type Query { a: Strng }").render().unwrap_err();
+/// let d = &err.diagnostics[0];
+/// assert_eq!(d.message, "`Query.a` refers to unknown type `Strng`");
+/// assert_eq!(d.help.as_deref(), Some("did you mean `String`?"));
+/// assert_eq!(d.to_string(), "s.graphql:1:17: `Query.a` refers to unknown type `Strng`\n  help: did you mean `String`?");
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diagnostic {
     /// Where the problem is.

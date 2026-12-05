@@ -10,10 +10,22 @@ use crate::plan::{SdlEmbed, plan};
 use crate::source::{Source, Tracked, read_path};
 
 /// The default file name in `OUT_DIR`.
+///
+/// ```
+/// assert_eq!(artemis_codegenerator::DEFAULT_OUT_FILE, "artemis_schema.rs");
+/// ```
 pub const DEFAULT_OUT_FILE: &str = "artemis_schema.rs";
 
 /// The default name of the module the generated code is wrapped in when
 /// it is written to `OUT_DIR`.
+///
+/// ```
+/// use artemis_codegenerator::{DEFAULT_MODULE, Generator};
+///
+/// let code = Generator::new().schema_str("s.graphql", "type Query { a: Int }").render()?;
+/// assert!(code.contains(&format!("pub mod {DEFAULT_MODULE} {{")));
+/// # Ok::<(), artemis_codegenerator::CodegenError>(())
+/// ```
 pub const DEFAULT_MODULE: &str = "schema";
 
 #[derive(Debug, Clone)]
@@ -87,6 +99,17 @@ enum ModuleChoice {
 }
 
 /// What [`Generator::generate`] wrote.
+///
+/// ```no_run
+/// // build.rs
+/// use artemis_codegenerator::Generator;
+///
+/// let generated = Generator::new().schema("schema").write_to("src/schema.rs").generate()?;
+/// if generated.written {
+///     println!("cargo:warning=regenerated {}", generated.path.display());
+/// }
+/// # Ok::<(), artemis_codegenerator::CodegenError>(())
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Generated {
     /// The file written (or left unchanged).
@@ -103,6 +126,11 @@ pub struct Generated {
 
 impl Generator {
     /// A generator with no schema and the default [`Config`].
+    ///
+    /// ```
+    /// let generator = artemis_codegenerator::Generator::new();
+    /// assert!(generator.render().is_err()); // no schema yet
+    /// ```
     pub fn new() -> Self {
         Self::default()
     }
@@ -112,6 +140,15 @@ impl Generator {
     /// `artemis-server`'s `ServerBuilder::sdl_file`. Relative paths are
     /// relative to the current directory — the package root in a build
     /// script.
+    ///
+    /// ```no_run
+    /// use artemis_codegenerator::Generator;
+    ///
+    /// let generator = Generator::new()
+    ///     .schema("schema/inventory.graphql") // a file
+    ///     .schema("schema/shared"); // a directory
+    /// # let _ = generator;
+    /// ```
     pub fn schema(mut self, path: impl AsRef<Path>) -> Self {
         self.inputs.push(Input::Path(path.as_ref().to_path_buf()));
         self
@@ -119,6 +156,17 @@ impl Generator {
 
     /// Add an SDL document from a string; `name` is used in diagnostics
     /// and as its name in the generated registration.
+    ///
+    /// ```
+    /// use artemis_codegenerator::Generator;
+    ///
+    /// let code = Generator::new()
+    ///     .schema_str("base.graphql", "type Query { a: Int }")
+    ///     .schema_str("more.graphql", "extend type Query { b: Int }")
+    ///     .render()?;
+    /// assert!(code.contains("fn b(&self, ctx: &Ctx<'_>) -> Result<Option<i32>, Error>;"));
+    /// # Ok::<(), artemis_codegenerator::CodegenError>(())
+    /// ```
     pub fn schema_str(mut self, name: impl Into<String>, sdl: impl Into<String>) -> Self {
         self.inputs.push(Input::Text {
             name: name.into(),
@@ -128,12 +176,29 @@ impl Generator {
     }
 
     /// Use `config`.
+    ///
+    /// ```
+    /// use artemis_codegenerator::{Config, Generator, ScalarType};
+    ///
+    /// let generator = Generator::new()
+    ///     .schema_str("s.graphql", "scalar Url type Query { home: Url }")
+    ///     .config(Config::new().scalar("Url", ScalarType::new("String")));
+    /// assert!(generator.render().is_ok());
+    /// ```
     pub fn config(mut self, config: Config) -> Self {
         self.config = config;
         self
     }
 
     /// The file name in `OUT_DIR` (default `artemis_schema.rs`).
+    ///
+    /// ```no_run
+    /// // build.rs: then `include!(concat!(env!("OUT_DIR"), "/inventory.rs"));`
+    /// use artemis_codegenerator::Generator;
+    ///
+    /// Generator::new().schema("schema").out_file("inventory.rs").generate()?;
+    /// # Ok::<(), artemis_codegenerator::CodegenError>(())
+    /// ```
     pub fn out_file(mut self, file_name: impl Into<String>) -> Self {
         self.out_file = Some(file_name.into());
         self
@@ -142,6 +207,14 @@ impl Generator {
     /// Write the code to `path` (relative to the package root in a build
     /// script) instead of `OUT_DIR`, as a module file (no wrapping module,
     /// unless [`module`](Generator::module) asks for one).
+    ///
+    /// ```no_run
+    /// // build.rs: then `#[rustfmt::skip] mod schema;` in src/lib.rs
+    /// use artemis_codegenerator::Generator;
+    ///
+    /// Generator::new().schema("schema").write_to("src/schema.rs").generate()?;
+    /// # Ok::<(), artemis_codegenerator::CodegenError>(())
+    /// ```
     pub fn write_to(mut self, path: impl AsRef<Path>) -> Self {
         self.write_to = Some(path.as_ref().to_path_buf());
         self
@@ -149,6 +222,17 @@ impl Generator {
 
     /// Wrap the code in `pub mod <name> { .. }` (the default for `OUT_DIR`
     /// output, with name `schema`).
+    ///
+    /// ```
+    /// use artemis_codegenerator::Generator;
+    ///
+    /// let code = Generator::new()
+    ///     .schema_str("s.graphql", "type Query { a: Int }")
+    ///     .module("inventory")
+    ///     .render()?;
+    /// assert!(code.contains("pub mod inventory {"));
+    /// # Ok::<(), artemis_codegenerator::CodegenError>(())
+    /// ```
     pub fn module(mut self, name: impl Into<String>) -> Self {
         self.module = ModuleChoice::Named(name.into());
         self
@@ -156,6 +240,18 @@ impl Generator {
 
     /// Do not wrap the code in a module: the output is a module file with
     /// inner attributes (the default for [`write_to`](Generator::write_to)).
+    ///
+    /// ```
+    /// use artemis_codegenerator::Generator;
+    ///
+    /// let code = Generator::new()
+    ///     .schema_str("s.graphql", "type Query { a: Int }")
+    ///     .module_file()
+    ///     .render()?;
+    /// assert!(code.contains("\n#![allow("));
+    /// assert!(!code.contains("pub mod schema"));
+    /// # Ok::<(), artemis_codegenerator::CodegenError>(())
+    /// ```
     pub fn module_file(mut self) -> Self {
         self.module = ModuleChoice::File;
         self
@@ -171,6 +267,14 @@ impl Generator {
     }
 
     /// Generate the code without writing it (for tests, or to inspect).
+    ///
+    /// ```
+    /// use artemis_codegenerator::Generator;
+    ///
+    /// let code = Generator::new().schema_str("s.graphql", "type Query { a: Int }").render()?;
+    /// assert!(code.starts_with("// @generated by artemis-codegenerator"));
+    /// # Ok::<(), artemis_codegenerator::CodegenError>(())
+    /// ```
     pub fn render(&self) -> Result<String, CodegenError> {
         self.run().1
     }
@@ -178,6 +282,16 @@ impl Generator {
     /// Generate the code and write it (to `$OUT_DIR`, or the
     /// [`write_to`](Generator::write_to) path), printing
     /// `cargo:rerun-if-changed` lines when run by Cargo.
+    ///
+    /// ```no_run
+    /// // build.rs
+    /// use artemis_codegenerator::{CodegenError, Generator};
+    ///
+    /// fn main() -> Result<(), CodegenError> {
+    ///     Generator::new().schema("schema").generate()?;
+    ///     Ok(())
+    /// }
+    /// ```
     pub fn generate(&self) -> Result<Generated, CodegenError> {
         let in_build_script = std::env::var_os("OUT_DIR").is_some();
         let (tracked, code) = self.run();

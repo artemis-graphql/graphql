@@ -182,6 +182,12 @@ pub struct Namer {
 
 impl Namer {
     /// A namer for `PascalCase` names (suffix `2`, `3`, ...).
+    ///
+    /// ```
+    /// let mut types = artemis_codegenerator::naming::Namer::pascal();
+    /// assert_eq!(types.claim("Product"), "Product");
+    /// assert_eq!(types.claim("Product"), "Product2");
+    /// ```
     pub fn pascal() -> Self {
         Self {
             taken: HashSet::new(),
@@ -190,6 +196,12 @@ impl Namer {
     }
 
     /// A namer for `snake_case` names (suffix `_2`, `_3`, ...).
+    ///
+    /// ```
+    /// let mut fields = artemis_codegenerator::naming::Namer::snake();
+    /// assert_eq!(fields.claim("name"), "name");
+    /// assert_eq!(fields.claim("name"), "name_2");
+    /// ```
     pub fn snake() -> Self {
         Self {
             taken: HashSet::new(),
@@ -199,16 +211,36 @@ impl Namer {
 
     /// Reserve `name` without returning it (for names the generated code
     /// uses itself).
+    ///
+    /// ```
+    /// let mut types = artemis_codegenerator::naming::Namer::pascal();
+    /// types.reserve("Resolvers");
+    /// assert_eq!(types.claim("Resolvers"), "Resolvers2");
+    /// ```
     pub fn reserve(&mut self, name: &str) {
         self.taken.insert(strip_raw(name).to_owned());
     }
 
     /// Is `name` taken?
+    ///
+    /// ```
+    /// let mut fields = artemis_codegenerator::naming::Namer::snake();
+    /// fields.claim("r#type");
+    /// assert!(fields.is_taken("type"));
+    /// assert!(!fields.is_taken("kind"));
+    /// ```
     pub fn is_taken(&self, name: &str) -> bool {
         self.taken.contains(strip_raw(name))
     }
 
     /// Claim `name`, or the first free suffixed variant of it.
+    ///
+    /// ```
+    /// let mut fields = artemis_codegenerator::naming::Namer::snake();
+    /// assert_eq!(fields.claim("foo_bar"), "foo_bar");
+    /// assert_eq!(fields.claim("foo_bar"), "foo_bar_2");
+    /// assert_eq!(fields.claim("foo_bar"), "foo_bar_3");
+    /// ```
     pub fn claim(&mut self, name: &str) -> String {
         let base = strip_raw(name);
         if self.taken.insert(base.to_owned()) {
