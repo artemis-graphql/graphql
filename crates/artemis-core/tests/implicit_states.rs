@@ -515,3 +515,271 @@ async fn dispatch_driver_completes_sibling_external_io_during_async_dispatch() {
         ]))
     );
 }
+
+// ---------------------------------------------------------------------------
+// Bug: FieldTimingInstrumentation shared by concurrent executions
+// (spec/asis/FieldTimingAsIs.tla: NoForeignSamples, NoLostSamples)
+// ---------------------------------------------------------------------------
+
+mod field_timing_sessions {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use artemis_core::{
+        ExecutionInfo, ExecutionRequest, ExecutionResponse, FieldTimingInstrumentation,
+        Instrumentation, Schema, SchemaBuilder, Value, execute,
+    };
+    use tokio::sync::Notify;
+
+    fn gated_schema(gate: &Arc<Notify>) -> Schema {
+        let g = Arc::clone(gate);
+        SchemaBuilder::new()
+            .add_sdl("type Query { slow: Int, fast: Int }")
+            .async_resolver("Query", "slow", move |_| {
+                let g = Arc::clone(&g);
+                async move {
+                    g.notified().await;
+                    Ok(Value::Int(1))
+                }
+            })
+            .sync_resolver("Query", "fast", |_| Ok(Value::Int(2)))
+            .build()
+            .unwrap()
+    }
+
+    fn traced_fields(resp: &ExecutionResponse) -> Vec<String> {
+        let tracing = resp.extensions.get("tracing").expect("tracing attached");
+        let Some(Value::List(entries)) = tracing.as_object().and_then(|o| o.get("resolvers"))
+        else {
+            panic!("tracing.resolvers missing");
+        };
+        let mut names: Vec<String> = entries
+            .iter()
+            .filter_map(|e| e.as_object()?.get("fieldName")?.as_str().map(str::to_owned))
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Trace (NoForeignSamples): A starts, suspends on `slow`; B runs `{ fast }`
+    /// to completion; A resumes and ends. A's tracing held B's `fast`.
+    #[tokio::test]
+    async fn concurrent_execution_does_not_receive_another_requests_samples() {
+        let gate = Arc::new(Notify::new());
+        let schema = gated_schema(&gate);
+        let timing = Arc::new(FieldTimingInstrumentation::new(true));
+
+        let a = execute(
+            &schema,
+            ExecutionRequest::new("{ slow }").with_instrumentation(timing.clone()),
+        );
+        let b = async {
+            tokio::task::yield_now().await;
+            let r = execute(
+                &schema,
+                ExecutionRequest::new("{ fast }").with_instrumentation(timing.clone()),
+            )
+            .await;
+            gate.notify_one();
+            r
+        };
+        let (ra, rb) = tokio::join!(a, b);
+        assert_eq!(traced_fields(&ra), ["slow"]);
+        assert_eq!(traced_fields(&rb), ["fast"]);
+    }
+
+    /// Trace (NoLostSamples): B records `fast` and suspends on `slow`; A's
+    /// `on_execute_start` cleared the shared buffer, so B's tracing lost `fast`.
+    #[tokio::test]
+    async fn concurrent_execution_start_does_not_erase_another_requests_samples() {
+        let gate = Arc::new(Notify::new());
+        let schema = gated_schema(&gate);
+        let timing = Arc::new(FieldTimingInstrumentation::new(true));
+
+        let b = execute(
+            &schema,
+            ExecutionRequest::new("{ fast slow }").with_instrumentation(timing.clone()),
+        );
+        let a = async {
+            tokio::task::yield_now().await;
+            let r = execute(
+                &schema,
+                ExecutionRequest::new("{ __typename }").with_instrumentation(timing.clone()),
+            )
+            .await;
+            gate.notify_one();
+            r
+        };
+        let (rb, ra) = tokio::join!(b, a);
+        assert_eq!(traced_fields(&rb), ["fast", "slow"]);
+        assert_eq!(traced_fields(&ra), ["__typename"]);
+        assert_eq!(
+            timing.timings().len(),
+            2,
+            "timings() is the last finished execution"
+        );
+    }
+
+    #[derive(Default)]
+    struct Lifecycle {
+        started: AtomicUsize,
+        ended: AtomicUsize,
+        cancelled: AtomicUsize,
+    }
+
+    impl Instrumentation for Lifecycle {
+        fn on_execute_start(&self, _info: &ExecutionInfo<'_>) {
+            self.started.fetch_add(1, Ordering::SeqCst);
+        }
+        fn on_execute_end(&self, _info: &ExecutionInfo<'_>, _r: &mut ExecutionResponse) {
+            self.ended.fetch_add(1, Ordering::SeqCst);
+        }
+        fn on_execute_cancelled(&self, _info: &ExecutionInfo<'_>) {
+            self.cancelled.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// A dropped execution (client disconnect) closes its hooks with
+    /// `on_execute_cancelled`, so per-execution state is released; a completed
+    /// one closes with `on_execute_end` only.
+    #[tokio::test]
+    async fn every_execute_start_is_closed_by_exactly_one_end_or_cancel() {
+        let gate = Arc::new(Notify::new());
+        let schema = gated_schema(&gate);
+        let lifecycle = Arc::new(Lifecycle::default());
+        let timing = Arc::new(FieldTimingInstrumentation::new(true));
+
+        let request = || {
+            ExecutionRequest::new("{ fast slow }")
+                .with_instrumentation(lifecycle.clone())
+                .with_instrumentation(timing.clone())
+        };
+
+        // Cancelled mid-flight: `slow` never resolves before the timeout.
+        let dropped = tokio::time::timeout(
+            std::time::Duration::from_millis(5),
+            execute(&schema, request()),
+        )
+        .await;
+        assert!(dropped.is_err(), "execution should still be pending");
+        assert_eq!(lifecycle.started.load(Ordering::SeqCst), 1);
+        assert_eq!(lifecycle.ended.load(Ordering::SeqCst), 0);
+        assert_eq!(lifecycle.cancelled.load(Ordering::SeqCst), 1);
+
+        // Completed: end only, and the cancelled run left nothing behind.
+        let done = async {
+            tokio::task::yield_now().await;
+            gate.notify_one();
+        };
+        let (resp, ()) = tokio::join!(execute(&schema, request()), done);
+        assert_eq!(lifecycle.started.load(Ordering::SeqCst), 2);
+        assert_eq!(lifecycle.ended.load(Ordering::SeqCst), 1);
+        assert_eq!(lifecycle.cancelled.load(Ordering::SeqCst), 1);
+        assert_eq!(traced_fields(&resp), ["fast", "slow"]);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Executor mode split (ef34258): the zero-instrumentation fast path and the
+// instrumented path must produce identical responses.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn instrumented_and_uninstrumented_execution_agree() {
+    use std::sync::Arc;
+
+    use artemis_core::{ExecutionRequest, FieldError, Instrumentation, execute};
+
+    struct Noop;
+    impl Instrumentation for Noop {}
+
+    let schema = SchemaBuilder::new()
+        .add_sdl(
+            r#"
+            "desc" type Query { a: Int, items: [Item!]!, slow: Item, boom: Int!, list: [[Int]] }
+            interface Node { id: ID! }
+            type Item implements Node { id: ID!, name: String, bad: String!, child: Item, slowName: String }
+            type Mutation { m1: Int, m2: Item! }
+            enum E { X Y @deprecated(reason: "r") }
+            input In { a: Int = 3, e: E }
+            "#,
+        )
+        .sync_resolver("Query", "items", |_| {
+            Ok(Value::List(vec![
+                Value::object([("id", Value::from("1")), ("name", Value::from("one"))]),
+                Value::object([("id", Value::from("2"))]),
+            ]))
+        })
+        .async_resolver("Query", "slow", |_| async {
+            Ok(Value::object([("id", Value::from("s"))]))
+        })
+        .sync_resolver("Query", "boom", |_| Err(FieldError::new("boom")))
+        .async_resolver("Item", "slowName", |_| async { Ok(Value::from("sn")) })
+        .sync_resolver("Query", "list", |_| {
+            Ok(Value::List(vec![Value::List(vec![Value::Int(1), Value::Null])]))
+        })
+        .async_resolver("Mutation", "m1", |_| async { Ok(Value::Int(1)) })
+        .async_resolver("Mutation", "m2", |_| async { Ok(Value::Null) })
+        .build()
+        .unwrap();
+
+    let cases: &[(&str, bool)] = &[
+        (artemis_bench::corpora::graphql::INTROSPECTION_QUERY, true),
+        ("{ __typename a }", true),
+        (
+            "{ __schema { queryType { name } t: types { name kind } description } }",
+            true,
+        ),
+        (
+            r#"{ __type(name: "Item") { name fields { name type { kind ofType { name kind } } } interfaces { name } } }"#,
+            true,
+        ),
+        (
+            r#"{ __type(name: "E") { enumValues(includeDeprecated: true) { name isDeprecated deprecationReason } } }"#,
+            true,
+        ),
+        (
+            r#"{ __type(name: "In") { inputFields { name defaultValue type { name } } } }"#,
+            true,
+        ),
+        (r#"{ __type(name: "Nope") { name } }"#, true),
+        (
+            "query($n: String!) { __type(name: $n) { name __typename } }",
+            true,
+        ),
+        ("{ items { id name bad __typename } }", true),
+        (
+            "{ items { id slowName child { id } } slow { id slowName } }",
+            true,
+        ),
+        ("{ boom a }", true),
+        ("{ list }", true),
+        (
+            "{ a unknownField __schema { unknown queryType { name } } }",
+            false,
+        ),
+        (r#"{ __type(name: "Item", extra: 1) { name } }"#, false),
+        ("mutation { m1 m2 { id } }", true),
+        (
+            "{ x: __typename ...F } fragment F on Query { __typename a }",
+            true,
+        ),
+        ("{ __schema { __typename queryType { __typename } } }", true),
+    ];
+    for &(query, validate) in cases {
+        let mut vars = OrderedMap::new();
+        vars.insert("n".to_owned(), Value::from("Item"));
+        let request = || {
+            ExecutionRequest::new(query)
+                .validate(validate)
+                .variables(vars.clone())
+        };
+        let plain = execute(&schema, request()).await;
+        let instrumented = execute(&schema, request().with_instrumentation(Arc::new(Noop))).await;
+        assert_eq!(
+            plain.to_json_string(),
+            instrumented.to_json_string(),
+            "modes disagree for {query}"
+        );
+    }
+}
