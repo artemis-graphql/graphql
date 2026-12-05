@@ -1,0 +1,29 @@
+error: `Query.count` returns `Int!`: the field is non-null (`Int!`) and the Rust type is an `Option`: return the value itself, or make the field nullable in the SDL
+  --> tests/ui/return_types.rs:13:19
+   |
+13 |     fn count() -> Option<i32> {
+   |                   ^^^^^^^^^^^
+
+error: `Query.titles` returns `[String!]!`: the SDL type `[String!]` is a list and the Rust type is not a `Vec`
+  --> tests/ui/return_types.rs:18:20
+   |
+18 |     fn titles() -> String {
+   |                    ^^^^^^
+
+error: `Query.rating` returns `Float`: the SDL type `Float` is not a list and the Rust type is a `Vec`
+  --> tests/ui/return_types.rs:23:43
+   |
+23 |     async fn rating(id: String) -> Result<Vec<f64>, Error> {
+   |                                           ^^^^^^^^
+
+error: `Book.title` returns `String!`: `String` is a built-in scalar and the Rust type is an integer; use `String`
+  --> tests/ui/return_types.rs:28:19
+   |
+28 |     fn title() -> i64 {
+   |                   ^^^
+
+error: `Book.author` returns `Author!`: `Author` is an object type and the Rust type is a string; use a type converting to an object (such as `Value`)
+  --> tests/ui/return_types.rs:33:20
+   |
+33 |     fn author() -> String {
+   |                    ^^^^^^

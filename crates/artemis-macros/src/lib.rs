@@ -1,0 +1,429 @@
+//! Proc macros for [`artemis-server`]: resolver and entity registration
+//! with typed argument and context extraction, derives for input objects,
+//! enums and scalars, and compile-time checks against the SDL.
+//!
+//! The macros only generate calls a user could write by hand: every
+//! expansion is plain calls into `artemis-server`'s public API
+//! (`ServerBuilder::query`, `resolver_async`, `entity_loader`, `Ctx::arg`,
+//! `input_field`, …), so the framework is fully usable without them, and
+//! the server's startup verification still checks everything they
+//! register.
+//!
+//! # Importing
+//!
+//! Enable `artemis-server`'s `macros` feature and import from there (the
+//! expansions refer to `::artemis_server`):
+//!
+//! ```toml
+//! [dependencies]
+//! artemis-server = { version = "0.1", features = ["macros"] }
+//! ```
+//!
+//! ```ignore
+//! use artemis_server::{resolvers, Enum, InputObject};
+//! ```
+//!
+//! Depending on `artemis-macros` directly works too. If `artemis-server`
+//! is renamed in your `Cargo.toml`, pass its path with `crate = ...`
+//! (`#[resolvers(crate = ::my_server)]`, `#[graphql(crate = ::my_server)]`).
+//!
+//! # Resolvers
+//!
+//! Put `#[resolvers]` on an inherent `impl` block and mark its functions:
+//!
+//! | Attribute | Registers | Builder call |
+//! |---|---|---|
+//! | `#[query]`, `#[query("name")]` | a field of the query root type | `query` / `query_async` |
+//! | `#[mutation]`, `#[mutation("name")]` | a field of the mutation root type | `mutation` / `mutation_async` |
+//! | `#[resolver(Type)]`, `#[resolver(Type.field)]`, `#[resolver(Type, name = "field")]` | `Type.field` | `resolver` / `resolver_async` |
+//! | `#[entity(Type)]` | a per-representation reference resolver | `entity_fn` / `entity_fn_async` |
+//! | `#[entity(Type, batch)]` | a batch reference resolver | `entity_batch` |
+//! | `#[entity(Type, loader = L)]` | a dataloader-backed reference resolver | `entity_loader` / `entity_loader_named` (`loader_name = "..."`) |
+//!
+//! The field name defaults to the function name in camelCase
+//! (`fn updated_at` → `updatedAt`); `#[resolvers(Product)]` gives
+//! `#[resolver]` (and `#[entity]`) a default type. The block implements
+//! [`Registration`], so the whole block registers in one call:
+//! `builder.register(MyResolvers)`. Methods may take `&self` (the value is
+//! moved into an `Arc` shared by every request) and unmarked methods are
+//! left alone.
+//!
+//! The same attributes work on free functions, which additionally get a
+//! `register_<name>(ServerBuilder) -> ServerBuilder` function to pass to
+//! `register` (several at once as a tuple).
+//!
+//! Functions may be sync or `async`; returning `Result<T, E>` routes `E`
+//! through the server's error mapping (`E: Into<Error>`: any
+//! `std::error::Error`, or `artemis_server::Error`), anything else is
+//! returned as `Ok`. The success type converts with `IntoValue`.
+//!
+//! ## Parameters
+//!
+//! | Parameter | Receives |
+//! |---|---|
+//! | `name: T` | GraphQL argument `name` (camelCased), converted with `FromValue`; `#[arg("gqlName")]` renames it |
+//! | `#[data] x: &T`, `Option<&T>` | application or request data (`Ctx::try_data` / `Ctx::data`) |
+//! | `#[data] x: Arc<T>`, `Option<Arc<T>>`, `T`, `Option<T>` | the same, shared or cloned (usable in `async fn`) |
+//! | `loader: DataLoader<K, L>`, `#[loader("name")]` | this request's dataloader |
+//! | `#[parent] p: T` | the parent value (`&Value`, `Value`, or any `T: FromValue`) |
+//! | `#[parent("field")] f: T` | one field of the parent value |
+//! | `ctx: &Ctx<'_>` / `Ctx<'_>` | the context itself (sync resolvers) |
+//!
+//! In `#[entity]` functions, plain parameters are fields of the
+//! representation (`#[key("field")]` renames them), and `EntityCtx<'_>`,
+//! `Representation` (single) or `Vec<Representation>` (batch) give raw
+//! access. A batch function takes its keys as `Vec<K>`:
+//! `#[key("sku")] skus: Vec<String>` reads one field of each
+//! representation, `keys: Vec<K>` converts each whole representation with
+//! `K: FromValue` (e.g. a `#[derive(InputObject)]` struct for compound
+//! keys). A dataloader-backed function maps key fields to the loader key
+//! (`fn product(sku: String) -> String { sku }`).
+//!
+//! `async fn`s return a `'static` future, so they cannot borrow from the
+//! context: take `Arc<T>` / owned data instead of `&T`, and no `Ctx`.
+//!
+//! # Derives
+//!
+//! - [`InputObject`] (structs with named fields): `FromValue` reading each
+//!   field (camelCased) with `input_field`; `Option` fields are optional,
+//!   `#[graphql(default)]` / `#[graphql(default = expr)]` fill absent
+//!   fields, `#[graphql(skip)]` always uses `Default::default()`.
+//! - [`Enum`] (unit-only enums): `FromValue` and `IntoValue`; values are
+//!   `SCREAMING_SNAKE_CASE` (`InStock` → `IN_STOCK`).
+//! - [`Scalar`] (newtypes): `FromValue` and `IntoValue` through the
+//!   wrapped type, and with `#[graphql(serialize = f, parse = g)]` a
+//!   `register_scalar` function registering the coercion
+//!   (`ServerBuilder::scalar_fn`).
+//!
+//! Names are overridable with `#[graphql(name = "...")]` (type, field,
+//! variant) and `#[graphql(rename_all = "...")]` (`camelCase`,
+//! `PascalCase`, `snake_case`, `SCREAMING_SNAKE_CASE`, `lowercase`,
+//! `UPPERCASE`, `verbatim`).
+//!
+//! # Compile-time SDL checks
+//!
+//! Give a macro the schema — `#[resolvers(schema = "schema/app.graphql")]`,
+//! `#[query(schema = ...)]`, `#[graphql(schema = ...)]`, a path or a list
+//! of files and directories relative to the crate's `Cargo.toml` — or set
+//! it once for the crate:
+//!
+//! ```toml
+//! [package.metadata.artemis]
+//! schema = "schema/app.graphql"   # or ["a.graphql", "schema_dir/"]
+//! ```
+//!
+//! The SDL is then parsed at expansion time with `artemis-parser`, and
+//! these are compile errors, spanned on the offending Rust tokens:
+//!
+//! - an unknown type or field (with "did you mean" suggestions), a
+//!   resolver on a non-object type, an `#[entity]` type without `@key`;
+//! - an unknown argument, a missing required argument (unless the
+//!   function takes `Ctx` and may read it itself), an unknown
+//!   representation field;
+//! - argument / input field / return types that cannot match:
+//!   `Option` for a non-null field, a non-`Option` for a nullable argument
+//!   without a default, `Vec` against a non-list and vice versa, and
+//!   primitives against the wrong scalar kind (`String` for `Int`, a
+//!   primitive for an object, enum or input type);
+//! - derive mismatches: an input object field or enum value missing from
+//!   the SDL, a required input field or an enum value without a Rust
+//!   counterpart, a type of the wrong kind.
+//!
+//! What only rustc can tell (user types, aliases, `Value`) is accepted
+//! here; the server's startup verification remains the safety net, and
+//! is the only check when no schema path is configured. Schema files are
+//! `include_str!`ed by the expansion so Cargo re-runs the macros when they
+//! change.
+//!
+//! # Example
+//!
+//! ```
+//! use std::sync::Arc;
+//! use artemis_macros::{Enum, InputObject, resolvers};
+//! use artemis_server::{Request, Server, Value};
+//!
+//! #[derive(Enum, Clone, Copy, PartialEq)]
+//! enum Shelf { Top, Bottom }
+//!
+//! #[derive(InputObject)]
+//! struct BookFilter {
+//!     shelf: Option<Shelf>,
+//!     #[graphql(default = 10)]
+//!     limit: usize,
+//! }
+//!
+//! struct Library { books: Vec<(String, Shelf)> }
+//!
+//! struct LibraryResolvers;
+//!
+//! #[resolvers]
+//! impl LibraryResolvers {
+//!     #[query]
+//!     fn books(filter: Option<BookFilter>, #[data] library: &Library) -> Vec<String> {
+//!         let (shelf, limit) = filter.map_or((None, 10), |f| (f.shelf, f.limit));
+//!         library.books.iter()
+//!             .filter(|(_, s)| shelf.is_none_or(|want| *s == want))
+//!             .take(limit)
+//!             .map(|(title, _)| title.clone())
+//!             .collect()
+//!     }
+//!
+//!     #[query]
+//!     async fn shelf_of(title: String, #[data] library: Arc<Library>) -> Option<Shelf> {
+//!         library.books.iter().find(|(t, _)| *t == title).map(|(_, s)| *s)
+//!     }
+//! }
+//!
+//! let server = Server::builder()
+//!     .sdl(r#"
+//!         enum Shelf { TOP BOTTOM }
+//!         input BookFilter { shelf: Shelf limit: Int }
+//!         type Query { books(filter: BookFilter): [String!]! shelfOf(title: String!): Shelf }
+//!     "#)
+//!     .app_data(Library { books: vec![("Dune".into(), Shelf::Top), ("Emma".into(), Shelf::Bottom)] })
+//!     .register(LibraryResolvers)
+//!     .build()
+//!     .unwrap();
+//!
+//! let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+//! let response = rt.block_on(server.execute(Request::new(
+//!     r#"{ books(filter: { shelf: BOTTOM }) shelfOf(title: "Dune") }"#,
+//! )));
+//! assert!(response.errors.is_empty(), "{:?}", response.errors);
+//! assert_eq!(response.data.unwrap().to_json_string(), r#"{"books":["Emma"],"shelfOf":"TOP"}"#);
+//! ```
+//!
+//! [`artemis-server`]: https://docs.rs/artemis-server
+//! [`Registration`]: https://docs.rs/artemis-server/latest/artemis_server/trait.Registration.html
+
+use proc_macro::TokenStream;
+
+/// Register the marked functions of an inherent `impl` block and implement
+/// `artemis_server::Registration` for its type.
+///
+/// Arguments (all optional): a default type for `#[resolver]` /
+/// `#[entity]` methods, `schema = "path"` for compile-time SDL checks, and
+/// `crate = path` for a renamed `artemis-server`. See the [crate
+/// documentation](crate) for the method attributes and parameter roles.
+///
+/// ```
+/// use artemis_macros::resolvers;
+/// use artemis_server::{Request, Server};
+///
+/// struct Greeter { greeting: String }
+///
+/// #[resolvers]
+/// impl Greeter {
+///     #[query]
+///     fn hello(&self, name: Option<String>) -> String {
+///         format!("{}, {}!", self.greeting, name.as_deref().unwrap_or("world"))
+///     }
+/// }
+///
+/// let server = Server::builder()
+///     .sdl("type Query { hello(name: String): String! }")
+///     .register(Greeter { greeting: "Hi".into() })
+///     .build()
+///     .unwrap();
+/// # let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+/// # let response = rt.block_on(server.execute(Request::new("{ hello }")));
+/// # assert_eq!(response.data.unwrap().to_json_string(), r#"{"hello":"Hi, world!"}"#);
+/// ```
+#[proc_macro_attribute]
+pub fn resolvers(attr: TokenStream, item: TokenStream) -> TokenStream {
+    artemis_macros_impl::resolvers(attr.into(), item.into()).into()
+}
+
+/// Register a function as the resolver of a field of the query root type;
+/// on a free function this also defines `register_<name>`.
+///
+/// ```
+/// use artemis_macros::query;
+/// use artemis_server::Server;
+///
+/// #[query]
+/// fn add(a: i32, b: i32) -> i32 { a + b }
+///
+/// #[query("double")]
+/// async fn twice(n: i32) -> Result<i32, std::num::TryFromIntError> {
+///     i32::try_from(i64::from(n) * 2)
+/// }
+///
+/// let server = Server::builder()
+///     .sdl("type Query { add(a: Int!, b: Int!): Int! double(n: Int!): Int! }")
+///     .register((register_add, register_twice))
+///     .build()
+///     .unwrap();
+/// ```
+#[proc_macro_attribute]
+pub fn query(attr: TokenStream, item: TokenStream) -> TokenStream {
+    artemis_macros_impl::query(attr.into(), item.into()).into()
+}
+
+/// Register a function as the resolver of a field of the mutation root
+/// type; on a free function this also defines `register_<name>`.
+///
+/// ```
+/// use std::sync::atomic::{AtomicI64, Ordering};
+/// use artemis_macros::{mutation, query};
+/// use artemis_server::Server;
+///
+/// #[query]
+/// fn count(#[data] counter: &AtomicI64) -> i64 { counter.load(Ordering::SeqCst) }
+///
+/// #[mutation]
+/// fn increment(by: i64, #[data] counter: &AtomicI64) -> i64 {
+///     counter.fetch_add(by, Ordering::SeqCst) + by
+/// }
+///
+/// let server = Server::builder()
+///     .sdl("type Query { count: Int! } type Mutation { increment(by: Int!): Int! }")
+///     .app_data(AtomicI64::new(0))
+///     .register((register_count, register_increment))
+///     .build()
+///     .unwrap();
+/// ```
+#[proc_macro_attribute]
+pub fn mutation(attr: TokenStream, item: TokenStream) -> TokenStream {
+    artemis_macros_impl::mutation(attr.into(), item.into()).into()
+}
+
+/// Register a function as the resolver of `Type.field`:
+/// `#[resolver(Type.field)]`, `#[resolver(Type)]` (field named after the
+/// function) or `#[resolver(Type, name = "field")]`; on a free function
+/// this also defines `register_<name>`.
+///
+/// ```
+/// use artemis_macros::{query, resolver};
+/// use artemis_server::{Server, Value};
+///
+/// #[query]
+/// fn me() -> Value {
+///     Value::object([("firstName", Value::from("Ada")), ("lastName", Value::from("Lovelace"))])
+/// }
+///
+/// #[resolver(User)]
+/// fn full_name(#[parent("firstName")] first: String, #[parent("lastName")] last: String) -> String {
+///     format!("{first} {last}")
+/// }
+///
+/// let server = Server::builder()
+///     .sdl("type Query { me: User! } type User { firstName: String! lastName: String! fullName: String! }")
+///     .register((register_me, register_full_name))
+///     .build()
+///     .unwrap();
+/// ```
+#[proc_macro_attribute]
+pub fn resolver(attr: TokenStream, item: TokenStream) -> TokenStream {
+    artemis_macros_impl::resolver(attr.into(), item.into()).into()
+}
+
+/// Register a federation reference resolver for an entity type:
+/// `#[entity(Type)]` (one representation per call, sync or async),
+/// `#[entity(Type, batch)]` (every representation of a request at once)
+/// or `#[entity(Type, loader = L)]` (backed by this request's
+/// `DataLoader<K, L>`; the function maps key fields to the key `K`). On a
+/// free function this also defines `register_<name>`.
+///
+/// ```
+/// use artemis_macros::{entity, query};
+/// use artemis_server::{Server, Value};
+///
+/// #[query]
+/// fn ping() -> bool { true }
+///
+/// #[entity(User)]
+/// fn user(id: String) -> Option<Value> {
+///     (id != "0").then(|| Value::object([("id", Value::from(id)), ("name", Value::from("Ada"))]))
+/// }
+///
+/// let server = Server::builder()
+///     .sdl(r#"
+///         extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+///         type Query { ping: Boolean }
+///         type User @key(fields: "id") { id: ID! name: String! }
+///     "#)
+///     .register((register_ping, register_user))
+///     .build()
+///     .unwrap();
+/// ```
+#[proc_macro_attribute]
+pub fn entity(attr: TokenStream, item: TokenStream) -> TokenStream {
+    artemis_macros_impl::entity(attr.into(), item.into()).into()
+}
+
+/// Derive `FromValue` for a struct with named fields read from a GraphQL
+/// input object.
+///
+/// ```
+/// use artemis_macros::InputObject;
+/// use artemis_server::{FromValue, Value};
+///
+/// #[derive(InputObject)]
+/// #[graphql(name = "RangeInput")]
+/// struct Range {
+///     from_value: i64,
+///     to_value: Option<i64>,
+///     #[graphql(default = 1)]
+///     step: i64,
+/// }
+///
+/// let range = Range::from_value(&Value::object([("fromValue", Value::Int(3))])).unwrap();
+/// assert_eq!((range.from_value, range.to_value, range.step), (3, None, 1));
+/// ```
+#[proc_macro_derive(InputObject, attributes(graphql))]
+pub fn derive_input_object(item: TokenStream) -> TokenStream {
+    artemis_macros_impl::derive_input_object(item.into()).into()
+}
+
+/// Derive `FromValue` and `IntoValue` for a unit-only enum mapped to a
+/// GraphQL enum.
+///
+/// ```
+/// use artemis_macros::Enum;
+/// use artemis_server::{FromValue, IntoValue, Value};
+///
+/// #[derive(Enum, Debug, PartialEq)]
+/// enum Status {
+///     InStock,
+///     #[graphql(name = "GONE")]
+///     SoldOut,
+/// }
+///
+/// assert_eq!(Status::InStock.into_value(), Value::Enum("IN_STOCK".into()));
+/// assert_eq!(Status::from_value(&Value::Enum("GONE".into())).unwrap(), Status::SoldOut);
+/// ```
+#[proc_macro_derive(Enum, attributes(graphql))]
+pub fn derive_enum(item: TokenStream) -> TokenStream {
+    artemis_macros_impl::derive_enum(item.into()).into()
+}
+
+/// Derive `FromValue` and `IntoValue` for a newtype through the value it
+/// wraps, and — with `#[graphql(serialize = f, parse = g)]` — a
+/// `register_scalar` function that registers the scalar's coercion.
+///
+/// ```
+/// use artemis_macros::Scalar;
+/// use artemis_server::{Error, FromValue, IntoValue, Value};
+///
+/// #[derive(Scalar, Debug, PartialEq)]
+/// #[graphql(name = "Upper", serialize = upper, parse = upper)]
+/// struct Upper(String);
+///
+/// fn upper(value: &Value) -> Result<Value, Error> {
+///     value.as_str().map(|s| Value::from(s.to_uppercase())).ok_or_else(|| Error::new("not a string"))
+/// }
+///
+/// assert_eq!(Upper::from_value(&Value::from("A")).unwrap(), Upper("A".into()));
+/// assert_eq!(Upper("b".into()).into_value(), Value::from("b"));
+/// let server = artemis_server::Server::builder()
+///     .sdl("scalar Upper type Query { echo(v: Upper!): Upper! }")
+///     .register(Upper::register_scalar)
+///     .query("echo", |ctx| ctx.arg::<Upper>("v"))
+///     .build()
+///     .unwrap();
+/// ```
+#[proc_macro_derive(Scalar, attributes(graphql))]
+pub fn derive_scalar(item: TokenStream) -> TokenStream {
+    artemis_macros_impl::derive_scalar(item.into()).into()
+}

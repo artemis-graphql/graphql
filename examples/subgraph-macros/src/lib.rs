@@ -1,0 +1,170 @@
+//! The example inventory subgraph of `artemis-example-subgraph`, with its
+//! registrations written with `artemis-macros` instead of by hand.
+//!
+//! Everything except the registrations — the store, the dataloaders, the
+//! domain error, the `DateTime` coercion and the SDL — is shared with the
+//! hand-written example, and `tests/equivalence.rs` checks that both
+//! servers answer the same requests identically (data, errors and
+//! dataloader batches).
+//!
+//! Compare [`server`] with `artemis_example_subgraph::server`:
+//!
+//! - resolver functions take typed GraphQL arguments, injected data
+//!   (`#[data]`), dataloaders and parent fields (`#[parent("...")]`) as
+//!   parameters instead of pulling them out of a `Ctx`;
+//! - `#[resolvers]` turns the impl block into one
+//!   [`Registration`](artemis_server::Registration), registered with
+//!   `ServerBuilder::register`;
+//! - the `DateTime` scalar is a `#[derive(Scalar)]` newtype, used as an
+//!   argument type and registering its own coercion;
+//! - every name, argument and type is checked against
+//!   `schema/inventory.graphql` at compile time (configured once in this
+//!   crate's `Cargo.toml` under `[package.metadata.artemis]`).
+//!
+//! Run it with `cargo run -p artemis-example-subgraph-macros`.
+
+use std::sync::Arc;
+
+use artemis_axum::GraphQL;
+use artemis_dataloader::DataLoader;
+use artemis_example_subgraph::datetime;
+use artemis_server::{Error, Request, Scalar, Server, Value, codes, resolvers};
+use axum::Router;
+use axum::http::StatusCode;
+use axum::http::request::Parts;
+use axum::response::IntoResponse;
+use axum::routing::get;
+
+pub use artemis_example_subgraph::{
+    Inventory, InventoryError, Product, ProductLoader, SCHEMA, USER_HEADER, Viewer, WarehouseLoader,
+};
+
+/// An instant, in seconds since the Unix epoch; RFC 3339 on the wire.
+#[derive(Scalar, Debug, Clone, Copy, PartialEq, Eq)]
+#[graphql(serialize = datetime::serialize, parse = datetime::parse_value)]
+pub struct DateTime(pub i64);
+
+/// The subgraph's resolvers.
+pub struct InventoryResolvers;
+
+#[resolvers]
+impl InventoryResolvers {
+    /// A product by SKU, through this request's product loader (so
+    /// `_entities` and `product` share one batch and cache).
+    #[query]
+    async fn product(
+        sku: String,
+        products: DataLoader<String, ProductLoader>,
+    ) -> Result<Option<Value>, Error> {
+        Ok(products.load(sku).await?)
+    }
+
+    /// Products in SKU order.
+    #[query]
+    fn products(
+        first: Option<usize>,
+        updated_since: Option<DateTime>,
+        #[data] inventory: &Inventory,
+    ) -> Vec<Value> {
+        inventory
+            .list(first.unwrap_or(10), updated_since.map(|d| d.0))
+            .iter()
+            .map(Product::to_value)
+            .collect()
+    }
+
+    /// The caller, if the request names one.
+    #[query]
+    fn me(#[data] viewer: Option<&Viewer>) -> Option<Value> {
+        viewer.map(|v| Value::object([("id", Value::from(v.id.as_str()))]))
+    }
+
+    /// Add stock; requires a caller.
+    #[mutation]
+    fn restock(
+        sku: String,
+        quantity: i64,
+        #[data] viewer: Option<&Viewer>,
+        #[data] inventory: &Inventory,
+    ) -> Result<Value, Error> {
+        if viewer.is_none() {
+            return Err(
+                Error::new(format!("restocking requires the {USER_HEADER} header"))
+                    .with_code(codes::UNAUTHENTICATED),
+            );
+        }
+        Ok(inventory.restock(&sku, quantity)?.to_value())
+    }
+
+    /// A product's warehouse, batched per level by the warehouse loader.
+    #[resolver(Product)]
+    async fn warehouse(
+        #[parent("warehouseCode")] code: String,
+        warehouses: DataLoader<String, WarehouseLoader>,
+    ) -> Result<Value, Error> {
+        warehouses
+            .load(code.clone())
+            .await?
+            .ok_or_else(|| Error::internal_message(format!("warehouse {code} is missing")))
+    }
+
+    /// `Product` entities: the `sku` key is the product loader's key.
+    #[entity(Product, loader = ProductLoader)]
+    fn product_reference(sku: String) -> String {
+        sku
+    }
+}
+
+/// Build the subgraph's GraphQL server over `inventory`.
+pub fn server(inventory: &Arc<Inventory>) -> Result<Server, artemis_server::BuildError> {
+    Server::builder()
+        .sdl_named("inventory.graphql", SCHEMA)
+        .app_data_arc(Arc::clone(inventory))
+        .batch_loader(ProductLoader(Arc::clone(inventory)))
+        .batch_loader(WarehouseLoader(Arc::clone(inventory)))
+        .map_error::<InventoryError>()
+        .register((DateTime::register_scalar, InventoryResolvers))
+        .build()
+}
+
+/// The context hook: attach a [`Viewer`] when [`USER_HEADER`] is present;
+/// reject a request whose header is empty or not visible ASCII with `400`.
+fn viewer_from_headers(
+    parts: &Parts,
+    request: Request,
+) -> Result<Request, axum::response::Response> {
+    let Some(header) = parts.headers.get(USER_HEADER) else {
+        return Ok(request);
+    };
+    match header.to_str() {
+        Ok(id) if !id.trim().is_empty() => Ok(request.data(Viewer {
+            id: id.trim().to_owned(),
+        })),
+        _ => Err((
+            StatusCode::BAD_REQUEST,
+            format!("invalid {USER_HEADER} header"),
+        )
+            .into_response()),
+    }
+}
+
+/// The HTTP application: GraphQL at `/graphql`, a liveness probe at
+/// `/health`.
+pub fn app(inventory: &Arc<Inventory>) -> Result<Router, artemis_server::BuildError> {
+    let graphql = GraphQL::new(server(inventory)?).context(viewer_from_headers);
+    Ok(Router::new()
+        .route_service("/graphql", graphql)
+        .route("/health", get(|| async { "ok" })))
+}
+
+/// Serve the subgraph on `listener` until `shutdown` resolves.
+pub async fn serve(
+    listener: tokio::net::TcpListener,
+    inventory: Arc<Inventory>,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    let app = app(&inventory).map_err(std::io::Error::other)?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown)
+        .await
+}

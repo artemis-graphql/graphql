@@ -34,8 +34,13 @@
 //!   errors are hidden from clients unless mapped ([`ToFieldError`],
 //!   [`ServerBuilder::error_mapper`]) or explicitly exposed.
 //!
-//! Everything is plain method calls — no macros are needed; the future
-//! `artemis-macros` and `artemis-codegenerator` only generate these calls.
+//! Everything is plain method calls — no macros are needed. The optional
+//! `macros` feature re-exports `artemis-macros` (`#[resolvers]`,
+//! `#[query]`, `#[mutation]`, `#[resolver]`, `#[entity]`, and the
+//! `InputObject`, `Enum` and `Scalar` derives), which only generate these
+//! calls — with typed argument and context extraction and, given the
+//! schema path, compile-time checks against the SDL. Group registrations
+//! with [`Registration`] and apply them with [`ServerBuilder::register`].
 //! The crate depends on no async runtime and knows nothing about HTTP.
 //!
 //! # Example
@@ -92,6 +97,7 @@ mod entity;
 mod error;
 mod lifecycle;
 mod loaders;
+mod registration;
 mod resolver;
 mod scalar;
 mod sdl;
@@ -107,6 +113,15 @@ pub use directive::{DirectiveLocation, DirectiveSite, DirectiveWiring};
 pub use error::{
     Error, ErrorPolicy, INTERNAL_ERROR_MESSAGE, InternalErrorHook, Result, ToFieldError, codes,
 };
+pub use registration::Registration;
+
+/// The `artemis-macros` proc macros (with the `macros` feature): see the
+/// `artemis-macros` documentation.
+#[cfg(feature = "macros")]
+pub use artemis_macros::{Enum, InputObject, Scalar, entity, mutation, query, resolver, resolvers};
 pub use resolver::{MapResult, PropertyResolver};
 pub use server::{Request, Response, Server};
-pub use value::{FromValue, IntoValue};
+pub use value::{
+    FromValue, IntoValue, enum_value, input_field, input_field_or_else, input_object,
+    unknown_enum_value,
+};
