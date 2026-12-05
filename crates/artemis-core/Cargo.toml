@@ -25,3 +25,11 @@ harness = false
 [[bench]]
 name = "allocs"
 harness = false
+
+[[bench]]
+name = "json"
+harness = false
+
+[[bench]]
+name = "json_allocs"
+harness = false
