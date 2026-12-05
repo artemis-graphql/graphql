@@ -1,0 +1,551 @@
+//! Behaviour of generated code, executed through `artemis-server`: the
+//! checked-in `behaviour` and `federation` snapshots, implemented here.
+//! Interfaces and unions resolve to their concrete types, input defaults
+//! and `@oneOf` inputs convert, recursive and nested-list types round-trip,
+//! keyword names work, and entities resolve by every key form.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use artemis_server::{Ctx, EntityCtx, Error, FromValue, Representation, Request, Server, Value};
+
+#[allow(clippy::all, clippy::pedantic, dead_code)]
+#[rustfmt::skip]
+#[path = "snapshots/behaviour.rs"]
+mod behaviour;
+#[allow(clippy::all, clippy::pedantic, dead_code)]
+#[rustfmt::skip]
+#[path = "snapshots/federation.rs"]
+mod federation;
+
+use behaviour::{
+    Choice, EchoInput, EchoOutput, Kind, MutationRenameArgs, Named, Node, Person, QueryEchoArgs,
+    QueryKindArgs, QueryMatrixArgs, QueryPickArgs, QueryRawArgs, QuerySearchArgs, QueryTreeArgs,
+    QueryTypeArgs, ResolverFuture, Robot, SearchResult, Tree,
+};
+
+fn run(server: &Server, request: Request) -> String {
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(server.execute(request))
+        .to_json_string()
+}
+
+fn query(server: &Server, query: &str) -> String {
+    run(server, Request::new(query))
+}
+
+// ---------------------------------------------------------------------------
+// The behaviour schema
+// ---------------------------------------------------------------------------
+
+struct App {
+    /// How often `Person.friend` was called.
+    friend_calls: AtomicUsize,
+}
+
+fn ada() -> Person {
+    Person {
+        id: "p1".into(),
+        name: "Ada".into(),
+        greeting: "Hello, Ada".into(),
+    }
+}
+
+fn r2() -> Robot {
+    Robot {
+        id: "r1".into(),
+        model: "R2".into(),
+    }
+}
+
+fn echo(input: EchoInput) -> EchoOutput {
+    EchoOutput {
+        count: input.count.unwrap_or(-1),
+        ratio: input.ratio,
+        tags: input.tags,
+        kind: input.kind.unwrap_or(Kind::Type),
+        nested: input.child.map(|child| Box::new(echo(*child))),
+    }
+}
+
+fn describe(choice: &Choice) -> String {
+    match choice {
+        Choice::Text(text) => format!("text({text})"),
+        Choice::Number(n) => format!("number({n})"),
+        Choice::Nested(inner) => format!("nested({})", describe(inner)),
+    }
+}
+
+fn tree(depth: i32, parent: Option<Tree>) -> Tree {
+    let mut node = Tree {
+        depth,
+        children: Vec::new(),
+        parent: parent.map(Box::new),
+    };
+    if depth > 0 {
+        let me = Tree {
+            children: Vec::new(),
+            ..node.clone()
+        };
+        node.children = vec![tree(depth - 1, Some(me))];
+    }
+    node
+}
+
+impl behaviour::QueryResolvers for App {
+    fn search(&self, _: &Ctx<'_>, args: QuerySearchArgs) -> Result<Vec<SearchResult>, Error> {
+        Ok([SearchResult::from(ada()), SearchResult::from(r2())]
+            .into_iter()
+            .filter(|r| match r {
+                SearchResult::Person(p) => p.name.contains(&args.term),
+                SearchResult::Robot(r) => r.model.contains(&args.term),
+            })
+            .collect())
+    }
+
+    fn nodes(&self, _: &Ctx<'_>) -> ResolverFuture<Vec<Node>> {
+        Box::pin(async { Ok(vec![Node::from(r2()), ada().into()]) })
+    }
+
+    fn named(&self, _: &Ctx<'_>) -> Result<Option<Named>, Error> {
+        Ok(Some(ada().into()))
+    }
+
+    fn echo(&self, _: &Ctx<'_>, args: QueryEchoArgs) -> Result<EchoOutput, Error> {
+        // `input` has a default, so it is always present.
+        Ok(echo(args.input.expect("defaulted")))
+    }
+
+    fn pick(&self, _: &Ctx<'_>, args: QueryPickArgs) -> Result<String, Error> {
+        Ok(describe(&args.choice))
+    }
+
+    fn matrix(&self, _: &Ctx<'_>, args: QueryMatrixArgs) -> Result<Vec<Option<Vec<i32>>>, Error> {
+        let size = args.size.unwrap_or(0);
+        Ok((0..size)
+            .map(|row| (row % 2 == 0).then(|| (0..size).map(|col| row * size + col).collect()))
+            .collect())
+    }
+
+    fn tree(&self, _: &Ctx<'_>, args: QueryTreeArgs) -> Result<Tree, Error> {
+        Ok(tree(args.depth, None))
+    }
+
+    fn r#type(&self, _: &Ctx<'_>, args: QueryTypeArgs) -> Result<String, Error> {
+        Ok(format!("type:{}", args.r#match.unwrap_or_default()))
+    }
+
+    fn raw(&self, _: &Ctx<'_>, args: QueryRawArgs) -> Result<Option<Value>, Error> {
+        Ok(args.value)
+    }
+
+    fn kind(&self, _: &Ctx<'_>, args: QueryKindArgs) -> Result<Kind, Error> {
+        Ok(match args.kind {
+            Some(Kind::Alpha) => Kind::Beta,
+            Some(Kind::Beta) => Kind::Type,
+            Some(Kind::Type) | None => Kind::Alpha,
+        })
+    }
+}
+
+impl behaviour::MutationResolvers for App {
+    fn rename(&self, _: &Ctx<'_>, args: MutationRenameArgs) -> Result<Option<Person>, Error> {
+        Ok((args.id == "p1").then(|| Person {
+            name: args.name,
+            ..ada()
+        }))
+    }
+}
+
+impl behaviour::PersonResolvers for App {
+    /// The typed parent: the `Person` the parent resolver returned.
+    fn friend(&self, _: &Ctx<'_>, parent: Person) -> Result<Option<Person>, Error> {
+        self.friend_calls.fetch_add(1, Ordering::SeqCst);
+        Ok((parent.id == "p1").then(|| Person {
+            id: "p2".into(),
+            name: format!("friend of {}", parent.name),
+            greeting: "Hi".into(),
+        }))
+    }
+}
+
+fn behaviour_server() -> (Server, Arc<App>) {
+    let app = Arc::new(App {
+        friend_calls: AtomicUsize::new(0),
+    });
+    let server = Server::builder()
+        .register(behaviour::register(Shared(Arc::clone(&app))))
+        .build()
+        .unwrap();
+    (server, app)
+}
+
+/// The resolvers behind an `Arc`, so the test can read the call count.
+struct Shared(Arc<App>);
+
+impl behaviour::QueryResolvers for Shared {
+    fn search(&self, ctx: &Ctx<'_>, args: QuerySearchArgs) -> Result<Vec<SearchResult>, Error> {
+        self.0.search(ctx, args)
+    }
+    fn nodes(&self, ctx: &Ctx<'_>) -> ResolverFuture<Vec<Node>> {
+        self.0.nodes(ctx)
+    }
+    fn named(&self, ctx: &Ctx<'_>) -> Result<Option<Named>, Error> {
+        self.0.named(ctx)
+    }
+    fn echo(&self, ctx: &Ctx<'_>, args: QueryEchoArgs) -> Result<EchoOutput, Error> {
+        self.0.echo(ctx, args)
+    }
+    fn pick(&self, ctx: &Ctx<'_>, args: QueryPickArgs) -> Result<String, Error> {
+        self.0.pick(ctx, args)
+    }
+    fn matrix(&self, ctx: &Ctx<'_>, args: QueryMatrixArgs) -> Result<Vec<Option<Vec<i32>>>, Error> {
+        self.0.matrix(ctx, args)
+    }
+    fn tree(&self, ctx: &Ctx<'_>, args: QueryTreeArgs) -> Result<Tree, Error> {
+        self.0.tree(ctx, args)
+    }
+    fn r#type(&self, ctx: &Ctx<'_>, args: QueryTypeArgs) -> Result<String, Error> {
+        self.0.r#type(ctx, args)
+    }
+    fn raw(&self, ctx: &Ctx<'_>, args: QueryRawArgs) -> Result<Option<Value>, Error> {
+        self.0.raw(ctx, args)
+    }
+    fn kind(&self, ctx: &Ctx<'_>, args: QueryKindArgs) -> Result<Kind, Error> {
+        self.0.kind(ctx, args)
+    }
+}
+
+impl behaviour::MutationResolvers for Shared {
+    fn rename(&self, ctx: &Ctx<'_>, args: MutationRenameArgs) -> Result<Option<Person>, Error> {
+        self.0.rename(ctx, args)
+    }
+}
+
+impl behaviour::PersonResolvers for Shared {
+    fn friend(&self, ctx: &Ctx<'_>, parent: Person) -> Result<Option<Person>, Error> {
+        self.0.friend(ctx, parent)
+    }
+}
+
+#[test]
+fn unions_and_interfaces_resolve_to_their_concrete_types() {
+    let (server, _) = behaviour_server();
+    assert_eq!(
+        query(
+            &server,
+            r#"{ search(term: "") { __typename ... on Person { name } ... on Robot { model } } }"#
+        ),
+        r#"{"data":{"search":[{"__typename":"Person","name":"Ada"},{"__typename":"Robot","model":"R2"}]}}"#
+    );
+    assert_eq!(
+        query(&server, r#"{ search(term: "R") { __typename } }"#),
+        r#"{"data":{"search":[{"__typename":"Robot"}]}}"#
+    );
+    // An async resolver returning an interface; fragments on the
+    // interface and on an interface it implements.
+    assert_eq!(
+        query(
+            &server,
+            "{ nodes { __typename id ... on Named { name } } named { __typename id name } }"
+        ),
+        r#"{"data":{"nodes":[{"__typename":"Robot","id":"r1"},{"__typename":"Person","id":"p1","name":"Ada"}],"named":{"__typename":"Person","id":"p1","name":"Ada"}}}"#
+    );
+}
+
+#[test]
+fn parents_are_typed_and_property_fields_need_no_resolver() {
+    let (server, app) = behaviour_server();
+    assert_eq!(
+        query(
+            &server,
+            "{ named { ... on Person { greeting(polite: true) friend { name friend { name } } } } }"
+        ),
+        r#"{"data":{"named":{"greeting":"Hello, Ada","friend":{"name":"friend of Ada","friend":null}}}}"#
+    );
+    assert_eq!(app.friend_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        query(
+            &server,
+            r#"mutation { rename(id: "p1", name: "Grace") { name } }"#
+        ),
+        r#"{"data":{"rename":{"name":"Grace"}}}"#
+    );
+}
+
+#[test]
+fn input_defaults_apply_at_every_level() {
+    let (server, _) = behaviour_server();
+    // The argument's default, then the input fields' defaults.
+    assert_eq!(
+        query(
+            &server,
+            "{ echo { count ratio tags kind nested { count } } }"
+        ),
+        r#"{"data":{"echo":{"count":3,"ratio":0.5,"tags":["default"],"kind":"BETA","nested":null}}}"#
+    );
+    // An explicit null is not replaced by the default; a nested input
+    // gets its own defaults.
+    assert_eq!(
+        query(
+            &server,
+            r#"{ echo(input: { tags: ["a"], ratio: null, kind: type, child: { tags: [] } }) { count ratio kind nested { count ratio tags kind } } }"#
+        ),
+        r#"{"data":{"echo":{"count":3,"ratio":null,"kind":"type","nested":{"count":3,"ratio":0.5,"tags":[],"kind":"BETA"}}}}"#
+    );
+    // Variables convert the same way.
+    let request = Request::new("query($input: EchoInput) { echo(input: $input) { count tags } }")
+        .variable(
+            "input",
+            Value::object([
+                ("tags", Value::List(vec![Value::from("v")])),
+                ("count", Value::Int(9)),
+            ]),
+        );
+    assert_eq!(
+        run(&server, request),
+        r#"{"data":{"echo":{"count":9,"tags":["v"]}}}"#
+    );
+}
+
+#[test]
+fn one_of_inputs_are_enums() {
+    let (server, _) = behaviour_server();
+    assert_eq!(
+        query(
+            &server,
+            r#"{ a: pick(choice: { text: "x" }) b: pick(choice: { nested: { nested: { number: 3 } } }) }"#
+        ),
+        r#"{"data":{"a":"text(x)","b":"nested(nested(number(3)))"}}"#
+    );
+    let body = query(&server, r#"{ pick(choice: { text: "x", number: 1 }) }"#);
+    assert!(
+        body.contains("errors") && !body.contains("text(x)"),
+        "{body}"
+    );
+}
+
+#[test]
+fn lists_recursion_keywords_scalars_and_enums() {
+    let (server, _) = behaviour_server();
+    assert_eq!(
+        query(&server, "{ matrix m3: matrix(size: 3) }"),
+        r#"{"data":{"matrix":[[0,1],null],"m3":[[0,1,2],null,[6,7,8]]}}"#
+    );
+    assert_eq!(
+        query(
+            &server,
+            "{ tree(depth: 2) { depth parent { depth } children { depth parent { depth } children { depth children { depth } } } } }"
+        ),
+        r#"{"data":{"tree":{"depth":2,"parent":null,"children":[{"depth":1,"parent":{"depth":2},"children":[{"depth":0,"children":[]}]}]}}}"#
+    );
+    assert_eq!(
+        query(&server, r#"{ a: type b: type(match: "x") }"#),
+        r#"{"data":{"a":"type:m","b":"type:x"}}"#
+    );
+    assert_eq!(
+        query(&server, r#"{ raw(value: { a: [1, "two", null] }) }"#),
+        r#"{"data":{"raw":{"a":[1,"two",null]}}}"#
+    );
+    assert_eq!(
+        query(
+            &server,
+            "{ a: kind b: kind(kind: BETA) c: kind(kind: type) }"
+        ),
+        r#"{"data":{"a":"BETA","b":"type","c":"ALPHA"}}"#
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Federation
+// ---------------------------------------------------------------------------
+
+struct Subgraph {
+    /// How often a `Book` reference was resolved.
+    books: Arc<AtomicUsize>,
+}
+
+fn book(id: &str) -> federation::Book {
+    federation::Book {
+        id: id.into(),
+        title: Some(format!("Book {id}")),
+        pages: Some(100),
+    }
+}
+
+impl federation::QueryResolvers for Subgraph {
+    fn me(&self, _: &Ctx<'_>) -> Result<Option<federation::User>, Error> {
+        Ok(None)
+    }
+
+    fn media(
+        &self,
+        _: &Ctx<'_>,
+        args: federation::QueryMediaArgs,
+    ) -> Result<Option<federation::Media>, Error> {
+        Ok(Some(book(&args.id).into()))
+    }
+}
+
+impl federation::UserEntity for Subgraph {
+    fn resolve_reference(
+        &self,
+        _: &EntityCtx<'_>,
+        key: federation::UserKey,
+    ) -> Result<Option<federation::User>, Error> {
+        let (id, email, org) = match key {
+            federation::UserKey::Id { id } => {
+                (id.clone(), format!("{id}@example.com"), "o1".to_owned())
+            }
+            federation::UserKey::OrgEmail { org, email } => {
+                ("u-by-email".to_owned(), email, org.id)
+            }
+        };
+        Ok(Some(federation::User {
+            id,
+            email,
+            org: federation::Org {
+                id: org,
+                name: None,
+            },
+            reviews: Vec::new(),
+        }))
+    }
+}
+
+impl federation::AccountEntity for Subgraph {
+    /// The representation carries `balance` (`@requires`).
+    fn resolve_reference(
+        &self,
+        _: &EntityCtx<'_>,
+        key: federation::AccountKey,
+        representation: Representation,
+    ) -> Result<Option<federation::Account>, Error> {
+        let balance = representation
+            .fields()
+            .get("balance")
+            .map(Option::<f64>::from_value)
+            .transpose()?
+            .flatten();
+        Ok(Some(federation::Account {
+            uid: key.uid,
+            balance,
+        }))
+    }
+}
+
+impl federation::AccountResolvers for Subgraph {
+    fn score(
+        &self,
+        _: &Ctx<'_>,
+        parent: federation::Account,
+        args: federation::AccountScoreArgs,
+    ) -> Result<Option<i32>, Error> {
+        #[allow(clippy::cast_possible_truncation)]
+        Ok(parent.balance.map(|b| b as i32 * args.scale.unwrap_or(1)))
+    }
+}
+
+impl federation::BookEntity for Subgraph {
+    fn resolve_reference(
+        &self,
+        _: &EntityCtx<'_>,
+        key: federation::BookKey,
+    ) -> federation::ResolverFuture<Option<federation::Book>> {
+        self.books.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move { Ok((key.id != "missing").then(|| book(&key.id))) })
+    }
+}
+
+impl federation::MediaEntity for Subgraph {
+    fn resolve_reference(
+        &self,
+        _: &EntityCtx<'_>,
+        key: federation::MediaKey,
+    ) -> Result<Option<federation::Media>, Error> {
+        Ok(Some(book(&key.id).into()))
+    }
+}
+
+fn federation_server(books: &Arc<AtomicUsize>) -> Server {
+    Server::builder()
+        .register(federation::register(Subgraph {
+            books: Arc::clone(books),
+        }))
+        .build()
+        .unwrap()
+}
+
+fn entities(server: &Server, representations: &str, selection: &str) -> String {
+    query(
+        server,
+        &format!("{{ _entities(representations: [{representations}]) {{ {selection} }} }}"),
+    )
+}
+
+#[test]
+fn entities_resolve_by_every_key() {
+    let books = Arc::new(AtomicUsize::new(0));
+    let server = federation_server(&books);
+    // Two keys: the simple one and the nested compound one.
+    assert_eq!(
+        entities(
+            &server,
+            r#"{ __typename: "User", id: "u1" }, { __typename: "User", email: "e@x", org: { id: "o9" } }"#,
+            "... on User { id email org { id } }"
+        ),
+        r#"{"data":{"_entities":[{"id":"u1","email":"u1@example.com","org":{"id":"o1"}},{"id":"u-by-email","email":"e@x","org":{"id":"o9"}}]}}"#
+    );
+    // A representation without a key: the runtime's error and code.
+    let body = entities(
+        &server,
+        r#"{ __typename: "User", email: "e@x" }"#,
+        "... on User { id }",
+    );
+    assert!(
+        body.contains("representation of User does not contain its key fields")
+            && body.contains("BAD_USER_INPUT"),
+        "{body}"
+    );
+    // An async entity resolver; `None` is `null`.
+    assert_eq!(
+        entities(
+            &server,
+            r#"{ __typename: "Book", id: "b1" }, { __typename: "Book", id: "missing" }"#,
+            "... on Book { title pages }"
+        ),
+        r#"{"data":{"_entities":[{"title":"Book b1","pages":100},null]}}"#
+    );
+    assert_eq!(books.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn entities_get_required_external_fields_and_interfaces_resolve() {
+    let books = Arc::new(AtomicUsize::new(0));
+    let server = federation_server(&books);
+    // An extended type with `@requires`: the external field comes from the
+    // representation, the field with arguments from its resolver.
+    assert_eq!(
+        entities(
+            &server,
+            r#"{ __typename: "Account", uid: 7, balance: 2.5 }"#,
+            "... on Account { uid score(scale: 10) }"
+        ),
+        r#"{"data":{"_entities":[{"uid":7,"score":20}]}}"#
+    );
+    // An entity interface resolves to its concrete type.
+    assert_eq!(
+        entities(
+            &server,
+            r#"{ __typename: "Media", id: "m1" }"#,
+            "__typename ... on Book { title }"
+        ),
+        r#"{"data":{"_entities":[{"__typename":"Book","title":"Book m1"}]}}"#
+    );
+    assert_eq!(
+        query(&server, r#"{ media(id: "q") { __typename title } }"#),
+        r#"{"data":{"media":{"__typename":"Book","title":"Book q"}}}"#
+    );
+}

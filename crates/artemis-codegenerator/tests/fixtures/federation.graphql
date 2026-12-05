@@ -1,0 +1,50 @@
+# Federation: entities with simple, compound, nested and several keys,
+# non-resolvable keys, a type the subgraph only extends, @external and
+# @requires fields, renamed imports, and an entity interface.
+
+extend schema
+  @link(
+    url: "https://specs.apollo.dev/federation/v2.3"
+    import: ["@key", "@external", "@requires", "@shareable", { name: "@provides", as: "@supplies" }]
+  )
+
+type Query {
+  me: User
+  media(id: ID!): Media
+}
+
+type User @key(fields: "id") @key(fields: "org { id } email") {
+  id: ID!
+  email: String!
+  org: Org!
+  reviews: [Review!]! @supplies(fields: "body")
+}
+
+type Org @shareable {
+  id: ID!
+  name: String
+}
+
+"Only referenced here: its representations never come to this subgraph."
+type Review @key(fields: "id", resolvable: false) {
+  id: ID!
+  body: String @external
+}
+
+# Extended without a definition in this subgraph.
+extend type Account @key(fields: "uid") {
+  uid: Int!
+  balance: Float @external
+  score(scale: Int = 1): Int @requires(fields: "balance")
+}
+
+interface Media @key(fields: "id") {
+  id: ID!
+  title: String
+}
+
+type Book implements Media @key(fields: "id") {
+  id: ID!
+  title: String
+  pages: Int
+}
