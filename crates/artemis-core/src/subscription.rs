@@ -90,6 +90,7 @@ use crate::executor::{
 use crate::instrumentation::Instrumentation;
 use crate::map::OrderedMap;
 use crate::resolver::{BoxFuture, RequestData, ResolveContext, ResolverRegistry};
+use crate::sub_plan::CompiledSubPlan;
 use crate::types::Schema;
 use crate::value::Value;
 
@@ -625,9 +626,48 @@ impl<S: Deref<Target = Schema>> Subscription<S> {
     }
 }
 
+/// How a subscription executes each source event: either through a precompiled
+/// synchronous [`CompiledSubPlan`] (inline, no `Arc`, no AST/query/variables
+/// retained, zero `BoxFuture` allocation per event) or through the general
+/// async executor ([`Subscription`]) when custom resolvers, abstract types, or
+/// instrumentations are present.
+enum SubscriptionRunner<S> {
+    Compiled {
+        schema: S,
+        plan: CompiledSubPlan,
+        data: RequestData,
+        dispatcher: Option<Arc<dyn BatchDispatcher>>,
+        event_scope: Option<Arc<dyn EventScope>>,
+    },
+    Dynamic(Arc<Subscription<S>>),
+}
+
+impl<S: Deref<Target = Schema>> SubscriptionRunner<S> {
+    fn dispatcher(&self) -> Option<Arc<dyn BatchDispatcher>> {
+        match self {
+            Self::Compiled { dispatcher, .. } => dispatcher.clone(),
+            Self::Dynamic(sub) => sub.dispatcher.clone(),
+        }
+    }
+
+    fn source_error(&self, error: FieldError) -> ExecutionResponse {
+        match self {
+            Self::Compiled { schema, plan, .. } => {
+                ExecutionResponse::from_errors(vec![error.into_graphql_error(
+                    plan.root_location(),
+                    vec![PathSegment::Field(
+                        plan.root_response_name(schema).to_owned(),
+                    )],
+                )])
+            }
+            Self::Dynamic(sub) => sub.source_error(error),
+        }
+    }
+}
+
 /// The response stream of a subscription (`MapSourceToResponseEvent`).
 struct SourceEventMapper<'s, S> {
-    subscription: Arc<Subscription<S>>,
+    runner: SubscriptionRunner<S>,
     state: SubscriptionState<'s>,
 }
 
@@ -684,7 +724,7 @@ where
         loop {
             match &mut this.state {
                 SubscriptionState::Created { .. } => {
-                    let dispatcher = this.subscription.dispatcher.clone();
+                    let dispatcher = this.runner.dispatcher();
                     this.advance(SubscriptionEvent::Polled, |s| {
                         SubscriptionState::Streaming {
                             next: NextEvent::new(into_source(s), dispatcher),
@@ -693,19 +733,60 @@ where
                 }
                 SubscriptionState::Streaming { next } => match next.poll_event(cx) {
                     Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Some(Ok(event))) => {
-                        let subscription = Arc::clone(&this.subscription);
-                        let execution: BoxFuture<'s, ExecutionResponse> =
-                            Box::pin(async move { subscription.execute_event(event).await });
-                        this.advance(SubscriptionEvent::EventReceived, |s| {
-                            SubscriptionState::Executing {
-                                source: into_source(s),
-                                execution,
+                    Poll::Ready(Some(Ok(event))) => match &this.runner {
+                        SubscriptionRunner::Compiled {
+                            schema,
+                            plan,
+                            data,
+                            dispatcher,
+                            event_scope,
+                        } => {
+                            // Verify the same Streaming -> Executing -> Streaming
+                            // transitions pinned by `spec/SubscriptionStream.tla`.
+                            debug_assert_eq!(
+                                subscription_transition(
+                                    SubscriptionPhase::Streaming,
+                                    SubscriptionEvent::EventReceived,
+                                ),
+                                Some(SubscriptionPhase::Executing),
+                            );
+                            let response =
+                                plan.execute(schema, event, event_scope.as_deref(), data);
+                            debug_assert_eq!(
+                                subscription_transition(
+                                    SubscriptionPhase::Executing,
+                                    SubscriptionEvent::ResponseReady,
+                                ),
+                                Some(SubscriptionPhase::Streaming),
+                            );
+                            if let Some(dispatcher) = dispatcher.clone() {
+                                let source = match std::mem::replace(
+                                    &mut this.state,
+                                    SubscriptionState::Cancelled,
+                                ) {
+                                    SubscriptionState::Streaming { next } => next.into_source(),
+                                    _ => unreachable!("checked Streaming above"),
+                                };
+                                this.state = SubscriptionState::Streaming {
+                                    next: NextEvent::new(source, Some(dispatcher)),
+                                };
                             }
-                        });
-                    }
+                            return Poll::Ready(Some(response));
+                        }
+                        SubscriptionRunner::Dynamic(sub) => {
+                            let subscription = Arc::clone(sub);
+                            let execution: BoxFuture<'s, ExecutionResponse> =
+                                Box::pin(async move { subscription.execute_event(event).await });
+                            this.advance(SubscriptionEvent::EventReceived, |s| {
+                                SubscriptionState::Executing {
+                                    source: into_source(s),
+                                    execution,
+                                }
+                            });
+                        }
+                    },
                     Poll::Ready(Some(Err(error))) => {
-                        let response = this.subscription.source_error(error);
+                        let response = this.runner.source_error(error);
                         this.advance(SubscriptionEvent::SourceFailed, |_| {
                             SubscriptionState::Errored
                         });
@@ -722,7 +803,7 @@ where
                     match execution.as_mut().poll(cx) {
                         Poll::Pending => return Poll::Pending,
                         Poll::Ready(response) => {
-                            let dispatcher = this.subscription.dispatcher.clone();
+                            let dispatcher = this.runner.dispatcher();
                             this.advance(SubscriptionEvent::ResponseReady, |s| {
                                 SubscriptionState::Streaming {
                                     next: NextEvent::new(into_source(s), dispatcher),
@@ -830,26 +911,39 @@ where
         event_scope,
         ..
     } = request;
-    let subscription = Subscription {
-        schema,
-        document,
-        query,
-        operation_name,
-        data,
-        resolvers,
-        dispatcher,
-        instrumentations,
-        event_scope,
-        op_index,
-        has_fragments,
-        variables,
-        root_field: root_info.root_field,
-        root_response_name: root_info.root_response_name,
-        root_location: root_info.root_location,
-        event_is_value: root_info.event_is_value,
+    let runner = if let Some(plan) = root_info.compiled_plan {
+        // The compiled plan carries all schema indices and error locations:
+        // drop `document`, `query`, `operation_name`, `variables`, `resolvers`,
+        // and `instrumentations` so idle subscribers retain minimal memory.
+        SubscriptionRunner::Compiled {
+            schema,
+            plan,
+            data,
+            dispatcher,
+            event_scope,
+        }
+    } else {
+        SubscriptionRunner::Dynamic(Arc::new(Subscription {
+            schema,
+            document,
+            query,
+            operation_name,
+            data,
+            resolvers,
+            dispatcher,
+            instrumentations,
+            event_scope,
+            op_index,
+            has_fragments,
+            variables,
+            root_field: root_info.root_field,
+            root_response_name: root_info.root_response_name,
+            root_location: root_info.root_location,
+            event_is_value: root_info.event_is_value,
+        }))
     };
     Ok(ResponseStream::new(SourceEventMapper {
-        subscription: Arc::new(subscription),
+        runner,
         state: SubscriptionState::Created { source },
     }))
 }
@@ -859,6 +953,7 @@ struct RootFieldInfo {
     root_response_name: String,
     root_location: Option<ErrorLocation>,
     event_is_value: bool,
+    compiled_plan: Option<CompiledSubPlan>,
 }
 
 /// Spec `CreateSourceEventStream`: find the root field, coerce its
@@ -981,13 +1076,38 @@ async fn create_source_event_stream<'d>(
         }
     };
 
+    let compiled_plan =
+        if event_is_value && request.instrumentations.is_empty() && grouped.len() == 1 {
+            CompiledSubPlan::try_compile(
+                schema,
+                request.resolvers.as_deref(),
+                source,
+                fragments,
+                variables,
+                root_type,
+                response_name,
+                field_def,
+                field_nodes,
+                location,
+            )
+        } else {
+            None
+        };
+
+    let (root_field, root_response_name) = if compiled_plan.is_some() {
+        (String::new(), String::new())
+    } else {
+        (field_name.to_owned(), response_name.to_owned())
+    };
+
     Ok((
         stream,
         RootFieldInfo {
-            root_field: field_name.to_owned(),
-            root_response_name: response_name.to_owned(),
+            root_field,
+            root_response_name,
             root_location: location,
             event_is_value,
+            compiled_plan,
         },
     ))
 }

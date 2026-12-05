@@ -717,3 +717,229 @@ async fn two_subscriptions_do_not_share_state() {
     assert!(tx1.receiver_dropped());
     assert!(!tx2.receiver_dropped());
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn compiled_plan_handles_aliases_typename_duplicates_lists_enums_and_errors() {
+    use artemis_core::PathSegment;
+    struct Doubler;
+    impl artemis_core::ScalarCoercer for Doubler {
+        fn serialize(&self, value: &Value) -> Result<Value, FieldError> {
+            value
+                .as_i64()
+                .map(|n| Value::Int(n * 2))
+                .ok_or_else(|| FieldError::new("expected int"))
+        }
+        fn parse_value(&self, value: &Value) -> Result<Value, FieldError> {
+            Ok(value.clone())
+        }
+    }
+
+    let (tx, rx) = channel();
+    let rx = Arc::new(Mutex::new(Some(rx)));
+    let schema = SchemaBuilder::new()
+        .add_sdl(
+            r"
+            scalar Twice
+            enum Status { OPEN CLOSED }
+            type Item { id: Int! status: Status! }
+            type Payload {
+                id: Int!
+                twice: Twice
+                tags: [String!]
+                items: [Item!]!
+                optItems: [Item]
+            }
+            type Query { ok: Boolean }
+            type Subscription { feed: Payload }
+            ",
+        )
+        .scalar_coercer("Twice", Doubler)
+        .sync_subscription("Subscription", "feed", move |_| {
+            Ok(subscription::event_stream(
+                rx.lock().unwrap().take().unwrap(),
+            ))
+        })
+        .build()
+        .unwrap();
+
+    // Duplicate aliased fields + aliased __typename + list of scalars + list of objects + custom scalar + enum.
+    let query = r"
+        subscription {
+            f: feed {
+                __typename
+                t: __typename
+                a: id
+                b: id
+                twice
+                tags
+                items { __typename id status }
+                optItems { id }
+            }
+        }
+    ";
+    let mut stream = subscribe(&schema, ExecutionRequest::new(query))
+        .await
+        .unwrap();
+
+    // 1. Happy path.
+    tx.send(Value::object([
+        ("id", Value::Int(5)),
+        ("twice", Value::Int(21)),
+        (
+            "tags",
+            Value::List(vec![Value::from("x"), Value::from("y")]),
+        ),
+        (
+            "items",
+            Value::List(vec![Value::object([
+                ("id", Value::Int(1)),
+                ("status", Value::from("OPEN")),
+            ])]),
+        ),
+        (
+            "optItems",
+            Value::List(vec![Value::Null, Value::object([("id", Value::Int(2))])]),
+        ),
+    ]));
+    let r1 = stream.next().await.unwrap();
+    assert!(r1.is_ok(), "{:?}", r1.errors);
+    assert_eq!(
+        json(&r1),
+        r#"{"data":{"f":{"__typename":"Payload","t":"Payload","a":5,"b":5,"twice":42,"tags":["x","y"],"items":[{"__typename":"Item","id":1,"status":"OPEN"}],"optItems":[null,{"id":2}]}}}"#
+    );
+
+    // 2. Non-null item bubbling inside nullable `tags: [String!]` + custom scalar error on nullable `twice`.
+    tx.send(Value::object([
+        ("id", Value::Int(6)),
+        ("twice", Value::from("bad")),
+        ("tags", Value::List(vec![Value::from("ok"), Value::Null])),
+        ("items", Value::List(vec![])),
+        ("optItems", Value::Null),
+    ]));
+    let r2 = stream.next().await.unwrap();
+    assert_eq!(r2.errors.len(), 2);
+    assert_eq!(
+        r2.errors[0].path,
+        vec![
+            PathSegment::Field("f".to_owned()),
+            PathSegment::Field("twice".to_owned()),
+        ]
+    );
+    assert_eq!(
+        r2.errors[1].path,
+        vec![
+            PathSegment::Field("f".to_owned()),
+            PathSegment::Field("tags".to_owned()),
+            PathSegment::Index(1),
+        ]
+    );
+    assert_eq!(
+        r2.data.as_ref().unwrap().to_json_string(),
+        r#"{"f":{"__typename":"Payload","t":"Payload","a":6,"b":6,"twice":null,"tags":null,"items":[],"optItems":null}}"#
+    );
+
+    // 3. Non-iterable list on non-null `items` bubbles to nullable root `feed`.
+    tx.send(Value::object([
+        ("id", Value::Int(7)),
+        ("items", Value::Int(99)),
+    ]));
+    let r3 = stream.next().await.unwrap();
+    assert_eq!(r3.errors.len(), 1);
+    assert!(r3.errors[0].message.contains("Expected Iterable"));
+    assert_eq!(r3.data.as_ref().unwrap().to_json_string(), r#"{"f":null}"#);
+
+    // 4. Null event on nullable root field.
+    tx.send(Value::Null);
+    let r4 = stream.next().await.unwrap();
+    assert!(r4.is_ok());
+    assert_eq!(json(&r4), r#"{"data":{"f":null}}"#);
+
+    tx.close();
+    assert!(stream.next().await.is_none());
+}
+
+#[tokio::test]
+async fn compiled_plan_still_invokes_event_scope_per_event() {
+    struct CountingScope(Arc<AtomicUsize>);
+    impl EventScope for CountingScope {
+        fn event_context(&self, subscription_data: &RequestData) -> EventContext {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            EventContext {
+                data: subscription_data.clone(),
+                dispatcher: None,
+            }
+        }
+    }
+
+    let (tx, rx) = channel();
+    let rx = Arc::new(Mutex::new(Some(rx)));
+    let schema = SchemaBuilder::new()
+        .add_sdl("type Query { ok: Boolean } type Subscription { n: Int! }")
+        .sync_subscription("Subscription", "n", move |_| {
+            Ok(subscription::event_stream(
+                rx.lock().unwrap().take().unwrap(),
+            ))
+        })
+        .build()
+        .unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut stream = subscribe(
+        &schema,
+        ExecutionRequest::new("subscription { n }")
+            .with_event_scope(Arc::new(CountingScope(Arc::clone(&calls)))),
+    )
+    .await
+    .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    tx.send(Value::Int(1));
+    tx.send(Value::Int(2));
+    tx.close();
+    assert_eq!(json(&stream.next().await.unwrap()), r#"{"data":{"n":1}}"#);
+    assert_eq!(json(&stream.next().await.unwrap()), r#"{"data":{"n":2}}"#);
+    assert!(stream.next().await.is_none());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn compiled_plan_panic_in_scalar_coercer_leaves_stream_finished() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::task::Poll;
+
+    struct PanickingScalar;
+    impl artemis_core::ScalarCoercer for PanickingScalar {
+        fn serialize(&self, _: &Value) -> Result<Value, FieldError> {
+            panic!("scalar boom")
+        }
+        fn parse_value(&self, v: &Value) -> Result<Value, FieldError> {
+            Ok(v.clone())
+        }
+    }
+
+    let (tx, rx) = channel();
+    let rx = Arc::new(Mutex::new(Some(rx)));
+    let schema = SchemaBuilder::new()
+        .add_sdl("scalar Boom type Query { ok: Boolean } type Subscription { x: Boom! }")
+        .scalar_coercer("Boom", PanickingScalar)
+        .sync_subscription("Subscription", "x", move |_| {
+            Ok(subscription::event_stream(
+                rx.lock().unwrap().take().unwrap(),
+            ))
+        })
+        .build()
+        .unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let mut stream = rt
+        .block_on(subscribe(
+            &schema,
+            ExecutionRequest::new("subscription { x }"),
+        ))
+        .unwrap();
+    tx.send(Value::Int(1));
+    assert!(catch_unwind(AssertUnwindSafe(|| support::poll_once(&mut stream))).is_err());
+    assert!(tx.receiver_dropped(), "source dropped on unwind");
+    assert!(stream.is_finished());
+    assert!(matches!(support::poll_once(&mut stream), Poll::Ready(None)));
+}
