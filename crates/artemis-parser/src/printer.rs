@@ -13,10 +13,11 @@ use crate::ast::{
     Type, TypeDefinition, TypeExtension, UnionTypeDefinition, UnionTypeExtension, Value, ValueKind,
     VariableDefinition,
 };
-use crate::compact_str::CompactStr;
+use crate::compact_str::{CompactStr, INLINE_CAP};
 
 const NEWLINE_SPACES: &str = "\n                                                                ";
 const MAX_FAST_INDENT: usize = (NEWLINE_SPACES.len() - 1) / 2;
+const STAGE_CAP: usize = 1536;
 
 /// Options controlling how GraphQL AST nodes are formatted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,16 +66,15 @@ pub fn print_document_with_options(doc: &Document, options: PrintOptions) -> Str
         }
     };
 
-    let mut buf = Vec::with_capacity(estimated_cap);
+    let mut sink = BufferedSink::new(estimated_cap);
     if options.compact {
-        let mut printer = Printer::<_, true>::new(&mut buf, options.indent);
+        let mut printer = Printer::<_, true>::new(&mut sink, options.indent);
         printer.print_document(doc);
     } else {
-        let mut printer = Printer::<_, false>::new(&mut buf, options.indent);
+        let mut printer = Printer::<_, false>::new(&mut sink, options.indent);
         printer.print_document(doc);
     }
-    // Invariant: every slice written to `buf` is valid UTF-8.
-    String::from_utf8(buf).unwrap_or_default()
+    sink.into_string()
 }
 
 /// Format a single [`Value`] into GraphQL syntax.
@@ -194,6 +194,141 @@ trait Sink {
 }
 
 const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+
+/// Fixed-size stack-staged byte sink that coalesces tiny writes (identifiers,
+/// punctuators, indentation) in L1 cache and avoids per-token `memcpy` calls
+/// and `Vec` capacity checks.
+///
+/// Documents that fit inside [`STAGE_CAP`] never flush and allocate their exact
+/// final byte length once in [`Self::into_string`]; larger documents reserve
+/// `estimated_cap` once on the first flush.
+struct BufferedSink {
+    out: Vec<u8>,
+    estimated_cap: usize,
+    stage: [u8; STAGE_CAP],
+    pos: usize,
+}
+
+impl BufferedSink {
+    #[inline]
+    fn new(estimated_cap: usize) -> Self {
+        Self {
+            out: Vec::new(),
+            estimated_cap,
+            stage: [0u8; STAGE_CAP],
+            pos: 0,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flush(&mut self) {
+        if self.out.is_empty() {
+            self.out.reserve(self.estimated_cap.max(self.pos));
+        }
+        self.out.extend_from_slice(&self.stage[..self.pos]);
+        self.pos = 0;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_bytes_slow(&mut self, bytes: &[u8]) {
+        if self.out.is_empty() {
+            self.out
+                .reserve(self.estimated_cap.max(self.pos + bytes.len()));
+        }
+        if self.pos > 0 {
+            self.out.extend_from_slice(&self.stage[..self.pos]);
+            self.pos = 0;
+        }
+        if bytes.len() <= STAGE_CAP / 2 {
+            self.stage[..bytes.len()].copy_from_slice(bytes);
+            self.pos = bytes.len();
+        } else {
+            self.out.extend_from_slice(bytes);
+        }
+    }
+
+    #[inline]
+    fn into_string(mut self) -> String {
+        if self.out.is_empty() {
+            std::str::from_utf8(&self.stage[..self.pos])
+                .map(str::to_owned)
+                .unwrap_or_default()
+        } else {
+            if self.pos > 0 {
+                self.out.extend_from_slice(&self.stage[..self.pos]);
+            }
+            // Invariant: every slice written to `out` is valid UTF-8.
+            String::from_utf8(self.out).unwrap_or_default()
+        }
+    }
+}
+
+impl Sink for BufferedSink {
+    #[inline]
+    fn write_str(&mut self, s: &str) {
+        let bytes = s.as_bytes();
+        let len = bytes.len();
+        if len <= STAGE_CAP - self.pos {
+            self.stage[self.pos..self.pos + len].copy_from_slice(bytes);
+            self.pos += len;
+        } else {
+            self.write_bytes_slow(bytes);
+        }
+    }
+
+    #[inline]
+    fn write_compact(&mut self, s: &CompactStr) {
+        if let Some((len, inline_buf)) = s.as_inline() {
+            if self.pos + INLINE_CAP > STAGE_CAP {
+                self.flush();
+            }
+            self.stage[self.pos..self.pos + INLINE_CAP].copy_from_slice(inline_buf);
+            self.pos += len;
+        } else {
+            self.write_utf8_bytes(s.as_bytes());
+        }
+    }
+
+    #[inline]
+    fn write_utf8_bytes(&mut self, bytes: &[u8]) {
+        let len = bytes.len();
+        if len <= STAGE_CAP - self.pos {
+            self.stage[self.pos..self.pos + len].copy_from_slice(bytes);
+            self.pos += len;
+        } else {
+            self.write_bytes_slow(bytes);
+        }
+    }
+
+    #[inline]
+    fn write_ascii(&mut self, b: u8) {
+        if self.pos == STAGE_CAP {
+            self.flush();
+        }
+        self.stage[self.pos] = b;
+        self.pos += 1;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_unicode_escape(&mut self, code: u32) {
+        let esc = [
+            b'\\',
+            b'u',
+            HEX_UPPER[((code >> 12) & 0xF) as usize],
+            HEX_UPPER[((code >> 8) & 0xF) as usize],
+            HEX_UPPER[((code >> 4) & 0xF) as usize],
+            HEX_UPPER[(code & 0xF) as usize],
+        ];
+        if self.pos + esc.len() > STAGE_CAP {
+            self.flush();
+        }
+        self.stage[self.pos..self.pos + esc.len()].copy_from_slice(&esc);
+        self.pos += esc.len();
+    }
+}
 
 impl Sink for Vec<u8> {
     #[inline]

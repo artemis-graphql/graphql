@@ -8,7 +8,7 @@ use std::hash::{Hash, Hasher};
 use std::ops::Deref;
 
 /// Maximum UTF-8 byte length stored inline without heap allocation.
-const INLINE_CAP: usize = 22;
+pub(crate) const INLINE_CAP: usize = 22;
 
 #[derive(Clone)]
 enum Repr {
@@ -112,6 +112,16 @@ impl CompactStr {
         match &self.0 {
             Repr::Inline { len, buf } => &buf[..usize::from(*len)],
             Repr::Heap(s) => s.as_bytes(),
+        }
+    }
+
+    /// Return the inline backing buffer and byte length if stored inline,
+    /// enabling fixed-size branchless copies into staging buffers.
+    #[inline]
+    pub(crate) fn as_inline(&self) -> Option<(usize, &[u8; INLINE_CAP])> {
+        match &self.0 {
+            Repr::Inline { len, buf } => Some((usize::from(*len), buf)),
+            Repr::Heap(_) => None,
         }
     }
 
