@@ -110,6 +110,19 @@ impl LeafPlan {
         }
     }
 
+    /// Return `true` when `value` is already a valid, serialized runtime value
+    /// for this built-in scalar and needs no coercion or movement in place.
+    #[inline]
+    fn is_valid_in_place(self, value: &Value) -> bool {
+        match (self, value) {
+            (Self::Int(_), Value::Int(i)) => i32::try_from(*i).is_ok(),
+            (Self::String(_) | Self::Id(_), Value::String(_))
+            | (Self::Boolean(_), Value::Boolean(_)) => true,
+            (Self::Float(_), Value::Float(f)) => f.is_finite(),
+            _ => false,
+        }
+    }
+
     #[inline]
     fn serialize_owned(self, schema: &Schema, value: Value) -> Result<Value, crate::FieldError> {
         let type_idx = match self {
@@ -194,6 +207,10 @@ struct SubPlanObject {
     /// `true` when every non-`__typename` field selects a distinct `field_idx`
     /// (safe to consume an owned `Value::Object` in-place or by draining).
     unique_fields: bool,
+    /// `true` if any field has an alias (prevents in-place key reuse).
+    any_alias: bool,
+    /// `true` if any field is `__typename`.
+    has_typename: bool,
 }
 
 struct SubPlanField {
@@ -469,6 +486,8 @@ fn compile_object<'d>(
 
     let mut fields = Vec::with_capacity(grouped.len());
     let mut unique_fields = true;
+    let mut any_alias = false;
+    let mut has_typename = false;
 
     for (response_name, nodes) in &grouped {
         let first = nodes[0];
@@ -476,9 +495,11 @@ fn compile_object<'d>(
         let location = source.map(|s| ErrorLocation::from_span(s, first.span));
 
         if field_name == "__typename" {
+            has_typename = true;
             let alias = if *response_name == "__typename" {
                 None
             } else {
+                any_alias = true;
                 Some((*response_name).into())
             };
             fields.push(SubPlanField {
@@ -515,6 +536,7 @@ fn compile_object<'d>(
         let alias = if *response_name == field_name {
             None
         } else {
+            any_alias = true;
             Some((*response_name).into())
         };
         let non_null = field_def.ty.is_non_null();
@@ -542,6 +564,8 @@ fn compile_object<'d>(
         type_idx,
         fields: fields.into_boxed_slice(),
         unique_fields,
+        any_alias,
+        has_typename,
     })
 }
 
@@ -745,45 +769,79 @@ fn complete_object_owned(
     }
 
     let obj = schema.object_at(obj_plan.type_idx);
+    let obj_fields = obj.fields.as_slice();
     let fields = &obj_plan.fields;
 
-    let in_place = parent_map.len() >= fields.len()
-        && parent_map.as_slice()[..fields.len()]
-            .iter()
-            .zip(fields.iter())
-            .all(|((k, _), f)| f.alias.is_none() && k == f.field_name(obj));
+    let in_place = !obj_plan.any_alias
+        && parent_map.len() >= fields.len()
+        && if obj_plan.has_typename {
+            parent_map.as_slice()[..fields.len()]
+                .iter()
+                .zip(fields.iter())
+                .all(|((k, _), f)| k == f.field_name(obj))
+        } else {
+            parent_map.as_slice()[..fields.len()]
+                .iter()
+                .zip(fields.iter())
+                .all(|((k, _), f)| k == &obj_fields[f.field_idx as usize].0)
+        };
 
     let mut bubbled = false;
 
     if in_place {
         parent_map.truncate(fields.len());
+        let slice = parent_map.as_mut_slice();
         for (idx, f) in fields.iter().enumerate() {
-            if matches!(f.kind, SubPlanKind::Typename) {
-                let keep = matches!(
-                    &parent_map.as_slice()[idx].1,
-                    Value::String(s) if *s == obj.name
-                );
-                if !keep {
-                    parent_map.set_value_at(idx, Value::String(obj.name.clone()));
+            let slot = &mut slice[idx].1;
+            match &f.kind {
+                SubPlanKind::Leaf(leaf) => {
+                    // Valid built-in leaves need zero movement or coercion.
+                    if leaf.is_valid_in_place(slot) {
+                        continue;
+                    }
+                    let field_name = obj_fields[f.field_idx as usize].0.as_str();
+                    let raw_val = std::mem::replace(slot, Value::Null);
+                    let field_path = PlanPath::Field(path, field_name);
+                    match complete_value_owned(
+                        schema,
+                        &f.kind,
+                        f.non_null,
+                        &obj.name,
+                        field_name,
+                        f.location,
+                        &field_path,
+                        raw_val,
+                        errors,
+                    ) {
+                        Ok(v) => *slot = v,
+                        Err(NullBubble) => bubbled = true,
+                    }
                 }
-                continue;
-            }
-            let field_name = f.field_name(obj);
-            let field_path = PlanPath::Field(path, field_name);
-            let raw_val = parent_map.replace_value_at(idx, Value::Null);
-            match complete_value_owned(
-                schema,
-                &f.kind,
-                f.non_null,
-                &obj.name,
-                field_name,
-                f.location,
-                &field_path,
-                raw_val,
-                errors,
-            ) {
-                Ok(v) => parent_map.set_value_at(idx, v),
-                Err(NullBubble) => bubbled = true,
+                SubPlanKind::Typename => {
+                    let keep = matches!(slot, Value::String(s) if *s == obj.name);
+                    if !keep {
+                        *slot = Value::String(obj.name.clone());
+                    }
+                }
+                _ => {
+                    let field_name = obj_fields[f.field_idx as usize].0.as_str();
+                    let raw_val = std::mem::replace(slot, Value::Null);
+                    let field_path = PlanPath::Field(path, field_name);
+                    match complete_value_owned(
+                        schema,
+                        &f.kind,
+                        f.non_null,
+                        &obj.name,
+                        field_name,
+                        f.location,
+                        &field_path,
+                        raw_val,
+                        errors,
+                    ) {
+                        Ok(v) => *slot = v,
+                        Err(NullBubble) => bubbled = true,
+                    }
+                }
             }
         }
         return if bubbled {
@@ -1008,6 +1066,9 @@ fn complete_list_of_leaf_owned(
 
     let mut bubbled = false;
     for (idx, slot) in items.iter_mut().enumerate() {
+        if leaf.is_valid_in_place(slot) {
+            continue;
+        }
         let item = std::mem::replace(slot, Value::Null);
         let item_path = PlanPath::Index(path, idx);
         if item.is_null() {
