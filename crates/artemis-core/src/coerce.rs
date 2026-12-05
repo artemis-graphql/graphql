@@ -1,6 +1,8 @@
 //! GraphQL value coercion for variables, arguments, input literals, scalars,
 //! enums, input objects (`@oneOf` included), and serialized output results.
 
+use std::fmt;
+
 use artemis_parser as ast;
 
 use crate::error::{ErrorLocation, FieldError, GraphQLError};
@@ -77,7 +79,19 @@ pub fn coerce_variable_values(
             continue;
         }
 
-        match coerce_input_value(schema, raw_val, &var_type, &format!("${var_name}")) {
+        match coerce_input_value_inner(
+            schema,
+            raw_val,
+            &var_type,
+            CoercePath::Var(var_name),
+            &mut |tname, fname| {
+                Ok(schema
+                    .get_type(tname)
+                    .and_then(TypeDef::as_input_object)
+                    .and_then(|io| io.fields.get(fname))
+                    .and_then(|f| f.default_value.clone()))
+            },
+        ) {
             Ok(val) => {
                 coerced.insert(var_name.to_owned(), val);
             }
@@ -209,15 +223,48 @@ pub fn coerce_input_value(
     })
 }
 
+/// Zero-allocation error path node formatted lazily only when coercion fails.
+#[derive(Clone, Copy)]
+enum CoercePath<'a> {
+    Root(&'a str),
+    Var(&'a str),
+    Index(&'a Self, usize),
+    Field(&'a Self, &'a str),
+}
+
+impl fmt::Display for CoercePath<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Root(s) => f.write_str(s),
+            Self::Var(name) => write!(f, "${name}"),
+            Self::Index(parent, idx) => write!(f, "{parent}[{idx}]"),
+            Self::Field(parent, name) => write!(f, "{parent}.{name}"),
+        }
+    }
+}
+
 /// Internal variant of [`coerce_input_value`] that resolves omitted input object
 /// field defaults through `resolve_default` (used by `schema_builder` for
 /// cycle-checked topological default coercion).
-#[allow(clippy::too_many_lines)]
 pub(crate) fn coerce_input_value_with_default_resolver<F>(
     schema: &Schema,
     value: &Value,
     ty: &TypeRef,
     path: &str,
+    resolve_default: &mut F,
+) -> Result<Value, Vec<String>>
+where
+    F: FnMut(&str, &str) -> Result<Option<Value>, String>,
+{
+    coerce_input_value_inner(schema, value, ty, CoercePath::Root(path), resolve_default)
+}
+
+#[allow(clippy::too_many_lines)]
+fn coerce_input_value_inner<F>(
+    schema: &Schema,
+    value: &Value,
+    ty: &TypeRef,
+    path: CoercePath<'_>,
     resolve_default: &mut F,
 ) -> Result<Value, Vec<String>>
 where
@@ -230,7 +277,7 @@ where
                     "Expected non-nullable type \"{ty}\" not to be null at {path}."
                 )]);
             }
-            coerce_input_value_with_default_resolver(schema, value, inner, path, resolve_default)
+            coerce_input_value_inner(schema, value, inner, path, resolve_default)
         }
         TypeRef::List(inner) => {
             if value.is_null() {
@@ -238,15 +285,49 @@ where
             }
             match value {
                 Value::List(items) => {
+                    // Fast path for lists of scalars (`[Scalar]` / `[Scalar!]`, e.g. `[_Any!]!`):
+                    // resolve the scalar type definition once before the loop instead of per item.
+                    let item_non_null = inner.is_non_null();
+                    if let TypeRef::Named(scalar_name) = inner.nullable_type()
+                        && let Some(TypeDef::Scalar(scalar)) = schema.get_type(scalar_name)
+                    {
+                        let mut out = Vec::with_capacity(items.len());
+                        let mut errors = Vec::new();
+                        for (i, item) in items.iter().enumerate() {
+                            if item.is_null() {
+                                if item_non_null {
+                                    let item_path = CoercePath::Index(&path, i);
+                                    errors.push(format!(
+                                        "Expected non-nullable type \"{inner}\" not to be null at {item_path}."
+                                    ));
+                                } else {
+                                    out.push(Value::Null);
+                                }
+                                continue;
+                            }
+                            match coerce_scalar_input(scalar, item) {
+                                Ok(v) => out.push(v),
+                                Err(e) => {
+                                    let item_path = CoercePath::Index(&path, i);
+                                    errors.push(format!("{} at {item_path}.", e.message));
+                                }
+                            }
+                        }
+                        return if errors.is_empty() {
+                            Ok(Value::List(out))
+                        } else {
+                            Err(errors)
+                        };
+                    }
+
                     let mut out = Vec::with_capacity(items.len());
                     let mut errors = Vec::new();
                     for (i, item) in items.iter().enumerate() {
-                        let item_path = format!("{path}[{i}]");
-                        match coerce_input_value_with_default_resolver(
+                        match coerce_input_value_inner(
                             schema,
                             item,
                             inner,
-                            &item_path,
+                            CoercePath::Index(&path, i),
                             resolve_default,
                         ) {
                             Ok(v) => out.push(v),
@@ -261,13 +342,8 @@ where
                 }
                 single => {
                     // GraphQL spec Section 3.11: single item coerces to a 1-element list.
-                    let coerced = coerce_input_value_with_default_resolver(
-                        schema,
-                        single,
-                        inner,
-                        path,
-                        resolve_default,
-                    )?;
+                    let coerced =
+                        coerce_input_value_inner(schema, single, inner, path, resolve_default)?;
                     Ok(Value::List(vec![coerced]))
                 }
             }
@@ -316,7 +392,6 @@ where
                     }
                     let mut out = OrderedMap::with_capacity(input_obj.fields.len());
                     for (fname, fdef) in &input_obj.fields {
-                        let field_path = format!("{path}.{fname}");
                         match obj.get(fname) {
                             None => match resolve_default(&input_obj.name, fname) {
                                 Ok(Some(default_val)) => {
@@ -333,11 +408,11 @@ where
                                 Err(msg) => errors.push(msg),
                             },
                             Some(val) => {
-                                match coerce_input_value_with_default_resolver(
+                                match coerce_input_value_inner(
                                     schema,
                                     val,
                                     &fdef.ty,
-                                    &field_path,
+                                    CoercePath::Field(&path, fname),
                                     resolve_default,
                                 ) {
                                     Ok(coerced) => {
