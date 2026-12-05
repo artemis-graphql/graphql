@@ -33,6 +33,10 @@ name = "expand"
 harness = false
 
 [[bench]]
+name = "expand_allocs"
+harness = false
+
+[[bench]]
 name = "runtime"
 harness = false
 
