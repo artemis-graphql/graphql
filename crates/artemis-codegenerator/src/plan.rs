@@ -282,6 +282,7 @@ pub(crate) fn plan(
     let fns = &p.fns;
     p.paths = Some(Paths::new(|n| types.is_taken(n) || fns.is_taken(n)));
     p.build(&mut plan, &aux);
+    p.check_attribute_targets(&plan);
     if !p.diags.is_empty() {
         return Err(p.diags);
     }
@@ -442,6 +443,18 @@ impl<'a> Planner<'a> {
                 None => self.unknown_type(&format!("entity_async(\"{name}\")"), name),
             }
         }
+        let mut attribute_targets: Vec<&String> = config
+            .attributes
+            .iter()
+            .map(|(t, _)| t)
+            .filter(|t| *t != "*")
+            .collect();
+        attribute_targets.dedup();
+        for name in attribute_targets {
+            if self.model.get(name).is_none() {
+                self.unknown_type(&format!("type_attribute(\"{name}\")"), name);
+            }
+        }
         for extra in &config.extra_fields {
             let option = format!("extra_field(\"{}\", \"{}\")", extra.type_name, extra.key);
             match self.model.get(&extra.type_name) {
@@ -470,6 +483,41 @@ impl<'a> Planner<'a> {
                 Some(_) => {}
                 None => self.unknown_type(&option, &extra.type_name),
             }
+        }
+    }
+
+    /// Every type named by `type_attribute` has a generated struct or enum
+    /// to put the attribute on (spec/Options.tla `NoOptionIgnored`).
+    fn check_attribute_targets(&mut self, plan: &Plan) {
+        let emitted: HashSet<&str> = plan
+            .enums
+            .iter()
+            .map(|e| e.name.as_str())
+            .chain(plan.inputs.iter().map(|s| s.name.as_str()))
+            .chain(plan.objects.iter().map(|s| s.name.as_str()))
+            .chain(plan.abstracts.iter().map(|a| a.name.as_str()))
+            .collect();
+        let mut reported = HashSet::new();
+        for (name, _) in &self.config.attributes {
+            if name == "*" || emitted.contains(name.as_str()) || !reported.insert(name) {
+                continue;
+            }
+            let Some(t) = self.model.get(name) else {
+                continue; // reported by validate_config
+            };
+            let why = if let Some(target) = self.config.type_map.get(name) {
+                format!("it is mapped to `{target}`")
+            } else if t.kind == Kind::Scalar {
+                "it is a scalar".to_owned()
+            } else {
+                "every field is a resolver method".to_owned()
+            };
+            self.config_error(
+                format!(
+                    "type_attribute(\"{name}\"): `{name}` has no generated type to put an attribute on: {why}"
+                ),
+                None,
+            );
         }
     }
 

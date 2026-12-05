@@ -371,7 +371,8 @@ impl Config {
     /// the schema, and clients cannot select it. The Rust field is `key`
     /// in `snake_case`. Use it for data that resolver methods need but the
     /// schema does not expose — a foreign key behind a resolved field, for
-    /// example.
+    /// example. Adding the same `key` to a type again replaces its Rust
+    /// type, as every other option replaces an earlier setting.
     ///
     /// ```
     /// use artemis_codegenerator::{Config, Generator};
@@ -390,11 +391,19 @@ impl Config {
         key: impl Into<String>,
         rust_type: impl Into<String>,
     ) -> Self {
-        self.extra_fields.push(ExtraField {
+        let field = ExtraField {
             type_name: type_name.into(),
             key: key.into(),
             rust_type: rust_type.into(),
-        });
+        };
+        match self
+            .extra_fields
+            .iter_mut()
+            .find(|e| e.type_name == field.type_name && e.key == field.key)
+        {
+            Some(existing) => *existing = field,
+            None => self.extra_fields.push(field),
+        }
         self
     }
 
@@ -445,7 +454,9 @@ impl Config {
 
     /// Add `attribute` (for example `#[derive(Hash)]` or
     /// `#[non_exhaustive]`) to the type generated for `graphql_type`, or
-    /// to every generated type with `"*"`.
+    /// to every generated type with `"*"`. Naming a type that has no
+    /// generated struct or enum (a scalar, a mapped type, a root type whose
+    /// fields are all resolver methods) is an error.
     ///
     /// ```
     /// use artemis_codegenerator::{Config, Generator};
