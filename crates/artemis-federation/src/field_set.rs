@@ -522,9 +522,18 @@ mod tests {
 
     #[test]
     fn validates_against_schema() {
-        assert!(check("id", FieldSetUsage::Key, false).is_empty());
-        assert!(check("sku variation { id }", FieldSetUsage::Key, false).is_empty());
-        assert!(check("__typename id", FieldSetUsage::Key, false).is_empty());
+        {
+            let found = check("id", FieldSetUsage::Key, false);
+            assert!(found.is_empty(), "{found:?}");
+        }
+        {
+            let found = check("sku variation { id }", FieldSetUsage::Key, false);
+            assert!(found.is_empty(), "{found:?}");
+        }
+        {
+            let found = check("__typename id", FieldSetUsage::Key, false);
+            assert!(found.is_empty(), "{found:?}");
+        }
         assert_eq!(
             check("upc", FieldSetUsage::Key, false),
             [ErrorCode::KeyInvalidFields]
@@ -553,14 +562,14 @@ mod tests {
             check("node { id }", FieldSetUsage::Key, false),
             [ErrorCode::KeyFieldsSelectInvalidType]
         );
-        assert!(
-            check(
+        {
+            let found = check(
                 "node { id ... on Impl { extra } }",
                 FieldSetUsage::Requires,
-                false
-            )
-            .is_empty()
-        );
+                false,
+            );
+            assert!(found.is_empty(), "{found:?}");
+        }
         assert_eq!(
             check(
                 "node { ... on Variation { id } }",
@@ -577,7 +586,10 @@ mod tests {
 
     #[test]
     fn external_requirement() {
-        assert!(check("ext", FieldSetUsage::Requires, true).is_empty());
+        {
+            let found = check("ext", FieldSetUsage::Requires, true);
+            assert!(found.is_empty(), "{found:?}");
+        }
         assert_eq!(
             check("sku", FieldSetUsage::Requires, true),
             [ErrorCode::RequiresFieldsMissingExternal]

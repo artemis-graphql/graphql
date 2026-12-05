@@ -675,7 +675,7 @@ mod tests {
         .unwrap();
         let mut diags = Vec::new();
         let links = Links::collect(std::slice::from_ref(&doc), &mut diags);
-        assert!(diags.is_empty());
+        assert!(diags.is_empty(), "{diags:?}");
         assert_eq!(links.directive_name, "lk");
         assert_eq!(links.links.len(), 2);
         assert_eq!(links.find("https://specs.apollo.dev/federation").count(), 1);

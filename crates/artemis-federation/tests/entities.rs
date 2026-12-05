@@ -174,7 +174,7 @@ fn large_batches_are_single_calls() {
         Q,
         Some(&reps(&format!("[{}]", list.join(", ")))),
     );
-    assert!(response.errors.is_empty());
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
     let data = response.data.unwrap();
     let items = common::field(&data, "_entities")
         .unwrap()
@@ -406,7 +406,7 @@ fn any_coercion_rejects_invalid_representations() {
         None,
     );
     assert!(response.data.is_none());
-    assert!(!response.errors.is_empty());
+    assert!(!response.errors.is_empty(), "expected at least one element");
     // Representations pass through unchanged, extra fields included.
     assert_eq!(
         run_ok(
