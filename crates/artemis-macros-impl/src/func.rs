@@ -22,7 +22,9 @@ use syn::{FnArg, Ident, LitStr, Pat, ReturnType, Signature, Type};
 use crate::args::Args;
 use crate::diag::Errors;
 use crate::names::to_camel_case;
-use crate::types::{is_named, last_segment, named_or_ref, unwrap_named, unwrap_ref};
+use crate::types::{
+    is_named, named_or_ref, unwrap_first_arg, unwrap_named, unwrap_pair, unwrap_ref,
+};
 
 /// Where a function is registered.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -250,13 +252,27 @@ impl Func {
     }
 }
 
-const HELPERS: [&str; 6] = ["arg", "key", "data", "loader", "parent", "ctx"];
-
-fn helper_name(attr: &syn::Attribute) -> Option<String> {
+fn helper_name(attr: &syn::Attribute) -> Option<&'static str> {
     let path = attr.path();
-    (path.segments.len() == 1)
-        .then(|| path.segments[0].ident.to_string())
-        .filter(|n| HELPERS.contains(&n.as_str()))
+    if path.segments.len() != 1 {
+        return None;
+    }
+    let ident = &path.segments[0].ident;
+    if ident == "arg" {
+        Some("arg")
+    } else if ident == "key" {
+        Some("key")
+    } else if ident == "data" {
+        Some("data")
+    } else if ident == "loader" {
+        Some("loader")
+    } else if ident == "parent" {
+        Some("parent")
+    } else if ident == "ctx" {
+        Some("ctx")
+    } else {
+        None
+    }
 }
 
 /// Parse `sig` for `site`, removing the helper attributes from its
@@ -277,7 +293,7 @@ pub(crate) fn parse(sig: &mut Signature, site: Site, errors: &mut Errors) -> Fun
         );
     }
     let mut receiver = false;
-    let mut params = Vec::new();
+    let mut params = Vec::with_capacity(sig.inputs.len());
     let mut uses = Uses::default();
     for input in &mut sig.inputs {
         match input {
@@ -300,20 +316,22 @@ pub(crate) fn parse(sig: &mut Signature, site: Site, errors: &mut Errors) -> Fun
             }
             FnArg::Typed(pt) => {
                 let mut helper = None;
-                let mut keep = Vec::with_capacity(pt.attrs.len());
-                for attr in pt.attrs.drain(..) {
-                    match helper_name(&attr) {
-                        Some(name) if helper.is_some() => {
-                            errors.spanned(
-                                &attr,
-                                format!("`#[{name}]`: a parameter takes one role attribute"),
-                            );
+                if !pt.attrs.is_empty() {
+                    let mut keep = Vec::with_capacity(pt.attrs.len());
+                    for attr in pt.attrs.drain(..) {
+                        match helper_name(&attr) {
+                            Some(name) if helper.is_some() => {
+                                errors.spanned(
+                                    &attr,
+                                    format!("`#[{name}]`: a parameter takes one role attribute"),
+                                );
+                            }
+                            Some(name) => helper = Some((name, attr)),
+                            None => keep.push(attr),
                         }
-                        Some(name) => helper = Some((name, attr)),
-                        None => keep.push(attr),
                     }
+                    pt.attrs = keep;
                 }
-                pt.attrs = keep;
                 let ident = match &*pt.pat {
                     Pat::Ident(p) if p.by_ref.is_none() && p.subpat.is_none() => p.ident.clone(),
                     other => {
@@ -321,7 +339,7 @@ pub(crate) fn parse(sig: &mut Signature, site: Site, errors: &mut Errors) -> Fun
                             other,
                             "use a plain identifier here: the macro derives the GraphQL name from it",
                         );
-                        format_ident!("__artemis_unnamed")
+                        Ident::new("__artemis_unnamed", Span::call_site())
                     }
                 };
                 let Some(role) = role(
@@ -361,12 +379,8 @@ pub(crate) fn parse(sig: &mut Signature, site: Site, errors: &mut Errors) -> Fun
 fn output_of(output: &ReturnType) -> Output {
     match output {
         ReturnType::Default => Output::Unit,
-        ReturnType::Type(_, ty) => match unwrap_named(ty, "Result") {
+        ReturnType::Type(_, ty) => match unwrap_first_arg(ty, "Result") {
             Some(ok) => Output::Result(ok.clone()),
-            None if is_named(ty, "Result") => match last_segment(ty) {
-                Some((_, args)) if !args.is_empty() => Output::Result(args[0].clone()),
-                _ => Output::Plain((**ty).clone()),
-            },
             None => Output::Plain((**ty).clone()),
         },
     }
@@ -412,7 +426,7 @@ fn admit(site: Site, role: &Role, ty: &Type, uses: &mut Uses, errors: &mut Error
 fn role(
     ident: &Ident,
     ty: &Type,
-    helper: Option<(String, syn::Attribute)>,
+    helper: Option<(&'static str, syn::Attribute)>,
     site: Site,
     is_async: bool,
     errors: &mut Errors,
@@ -423,9 +437,7 @@ fn role(
         errors.spanned(ty, "parameters cannot be `impl Trait`: name the type");
         return None;
     }
-    if site == Site::EntityLoader
-        && !matches!(helper.as_ref().map(|h| h.0.as_str()), None | Some("key"))
-    {
+    if site == Site::EntityLoader && !matches!(helper.as_ref().map(|h| h.0), None | Some("key")) {
         let (name, attr) = helper.as_ref()?;
         errors.spanned(
             attr,
@@ -470,9 +482,9 @@ fn role(
     match helper {
         Some((kind, attr)) => {
             let args = errors.take(Args::from_attr(&attr))?;
-            match kind.as_str() {
+            match kind {
                 "arg" | "key" => {
-                    let wrong = match (kind.as_str(), site.is_entity()) {
+                    let wrong = match (kind, site.is_entity()) {
                         ("arg", true) => {
                             Some("#[entity] functions take representation fields: use `#[key]`")
                         }
@@ -485,7 +497,8 @@ fn role(
                         errors.spanned(&attr, msg);
                         return None;
                     }
-                    let name = errors.take(args.name(&format!("#[{kind}]")))?;
+                    let what = if kind == "arg" { "#[arg]" } else { "#[key]" };
+                    let name = errors.take(args.name(what))?;
                     if site == Site::EntityBatch {
                         return batch_input(ident, ty, name, errors);
                     }
@@ -630,16 +643,15 @@ fn context(ty: &Type, site: Site, is_async: bool, errors: &mut Errors) -> Option
 }
 
 fn loader(ty: &Type, name: Option<LitStr>, errors: &mut Errors) -> Option<Role> {
-    match last_segment(ty) {
-        Some((n, args)) if n == "DataLoader" && args.len() == 2 => Some(Role::Loader {
-            key: Box::new(args[0].clone()),
-            loader: Box::new(args[1].clone()),
+    if let Some((key, loader)) = unwrap_pair(ty, "DataLoader") {
+        Some(Role::Loader {
+            key: Box::new(key.clone()),
+            loader: Box::new(loader.clone()),
             name,
-        }),
-        _ => {
-            errors.spanned(ty, "dataloader parameters must be `DataLoader<K, L>`");
-            None
-        }
+        })
+    } else {
+        errors.spanned(ty, "dataloader parameters must be `DataLoader<K, L>`");
+        None
     }
 }
 
@@ -686,8 +698,31 @@ enum Extract {
     Direct(TokenStream),
 }
 
+const LOCAL_NAMES: [&str; 16] = [
+    "__artemis_0",
+    "__artemis_1",
+    "__artemis_2",
+    "__artemis_3",
+    "__artemis_4",
+    "__artemis_5",
+    "__artemis_6",
+    "__artemis_7",
+    "__artemis_8",
+    "__artemis_9",
+    "__artemis_10",
+    "__artemis_11",
+    "__artemis_12",
+    "__artemis_13",
+    "__artemis_14",
+    "__artemis_15",
+];
+
 fn local(i: usize) -> Ident {
-    format_ident!("__artemis_{}", i)
+    if let Some(&name) = LOCAL_NAMES.get(i) {
+        Ident::new(name, Span::call_site())
+    } else {
+        format_ident!("__artemis_{i}")
+    }
 }
 
 fn extraction(g: &Gen<'_>, p: &Param, ctx: &Ident, rep: &Ident) -> Extract {
@@ -833,8 +868,8 @@ fn this_clone(f: &Func) -> TokenStream {
 /// The resolver closure for `ServerBuilder::{resolver, query, mutation}`
 /// (sync) or their `_async` variants.
 pub(crate) fn resolver_closure(g: &Gen<'_>, f: &Func) -> TokenStream {
-    let ctx = format_ident!("__artemis_ctx");
-    let rep = format_ident!("__artemis_none");
+    let ctx = Ident::new("__artemis_ctx", Span::call_site());
+    let rep = Ident::new("__artemis_none", Span::call_site());
     let krate = g.krate;
     let Body { pre, post, call } = body(g, f, &ctx, &rep, f.is_async);
     if f.is_async {
@@ -863,8 +898,8 @@ pub(crate) fn resolver_closure(g: &Gen<'_>, f: &Func) -> TokenStream {
 
 /// The closure for `ServerBuilder::entity_fn` / `entity_fn_async`.
 pub(crate) fn entity_single_closure(g: &Gen<'_>, f: &Func) -> TokenStream {
-    let ctx = format_ident!("__artemis_ctx");
-    let rep = format_ident!("__artemis_rep");
+    let ctx = Ident::new("__artemis_ctx", Span::call_site());
+    let rep = Ident::new("__artemis_rep", Span::call_site());
     let krate = g.krate;
     let Body { pre, post, call } = body(g, f, &ctx, &rep, f.is_async);
     if f.is_async {
@@ -917,8 +952,8 @@ pub(crate) fn batch_output(f: &Func) -> Option<BatchOutput> {
 
 /// The closure for `ServerBuilder::entity_batch`.
 pub(crate) fn entity_batch_closure(g: &Gen<'_>, f: &Func, out: BatchOutput) -> TokenStream {
-    let ctx = format_ident!("__artemis_ctx");
-    let reps = format_ident!("__artemis_reps");
+    let ctx = Ident::new("__artemis_ctx", Span::call_site());
+    let reps = Ident::new("__artemis_reps", Span::call_site());
     let krate = g.krate;
     let Body { pre, post, call } = body(g, f, &ctx, &reps, f.is_async);
     let call = if f.is_async {
@@ -971,7 +1006,7 @@ pub(crate) fn entity_batch_closure(g: &Gen<'_>, f: &Func, out: BatchOutput) -> T
 /// The key closure for `ServerBuilder::entity_loader`: key fields → the
 /// loader key (`None` when a field is missing or malformed).
 pub(crate) fn entity_loader_closure(g: &Gen<'_>, f: &Func, returns_option: bool) -> TokenStream {
-    let rep = format_ident!("__artemis_rep");
+    let rep = Ident::new("__artemis_rep", Span::call_site());
     let krate = g.krate;
     let type_name = g.type_name;
     let mut lets = Vec::new();
@@ -1312,7 +1347,7 @@ mod tests {
                     let FnArg::Typed(pt) = &f.sig.inputs[0] else {
                         unreachable!()
                     };
-                    let helper = pt.attrs.first().map(|a| (h.to_owned(), a.clone()));
+                    let helper = pt.attrs.first().map(|a| (h, a.clone()));
                     let mut errors = Errors::default();
                     let ident = format_ident!("p0");
                     let got = role(&ident, &pt.ty, helper, site, false, &mut errors)

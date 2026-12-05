@@ -78,10 +78,35 @@ pub(crate) struct Args {
     pub(crate) named: Vec<Named>,
 }
 
+/// Compare an identifier against an ASCII key (matching both `key` and
+/// `r#key`) without heap allocation.
+fn ident_eq_key(ident: &Ident, key: &str) -> bool {
+    if ident == key {
+        return true;
+    }
+    let mut buf = [0u8; 32];
+    if key.len() + 2 <= buf.len() {
+        buf[0] = b'r';
+        buf[1] = b'#';
+        buf[2..2 + key.len()].copy_from_slice(key.as_bytes());
+        if let Ok(raw) = std::str::from_utf8(&buf[..2 + key.len()]) {
+            return ident == raw;
+        }
+    }
+    ident.unraw() == key
+}
+
 /// Keys whose value is an expression.
-const EXPR_KEYS: &[&str] = &["default", "serialize", "parse"];
+fn is_expr_key(ident: &Ident) -> bool {
+    ident_eq_key(ident, "default")
+        || ident_eq_key(ident, "serialize")
+        || ident_eq_key(ident, "parse")
+}
+
 /// Keys whose value is a type or path.
-const TYPE_KEYS: &[&str] = &["loader", "crate"];
+fn is_type_key(ident: &Ident) -> bool {
+    ident_eq_key(ident, "loader") || ident_eq_key(ident, "crate")
+}
 
 impl Parse for Args {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
@@ -98,10 +123,9 @@ impl Parse for Args {
                 })?;
                 if input.peek(Token![=]) {
                     input.parse::<Token![=]>()?;
-                    let key = ident.unraw().to_string();
-                    let value = if EXPR_KEYS.contains(&key.as_str()) {
+                    let value = if is_expr_key(&ident) {
                         Value::Expr(Box::new(input.parse()?))
-                    } else if TYPE_KEYS.contains(&key.as_str()) {
+                    } else if is_type_key(&ident) {
                         Value::Type(Box::new(input.parse()?))
                     } else if input.peek(LitStr) {
                         Value::Str(input.parse()?)
@@ -114,6 +138,7 @@ impl Parse for Args {
                             content.parse_terminated(<LitStr as Parse>::parse, Token![,])?;
                         Value::StrList(items.into_iter().collect(), bracket.span.join())
                     } else {
+                        let key = ident.unraw();
                         return Err(
                             input.error(format!("expected a string literal after `{key} =`"))
                         );
@@ -146,7 +171,7 @@ impl Args {
     pub(crate) fn from_attr(attr: &syn::Attribute) -> syn::Result<Self> {
         match &attr.meta {
             syn::Meta::Path(_) => Ok(Self::default()),
-            syn::Meta::List(list) => syn::parse2(list.tokens.clone()),
+            syn::Meta::List(list) => list.parse_args(),
             syn::Meta::NameValue(nv) => Err(syn::Error::new_spanned(
                 nv,
                 format!(
@@ -165,16 +190,23 @@ impl Args {
         allowed: &[&str],
         max_positional: usize,
     ) -> syn::Result<()> {
+        if self.named.is_empty() && self.positional.len() <= max_positional {
+            return Ok(());
+        }
         let mut errors = crate::diag::Errors::default();
         for (i, n) in self.named.iter().enumerate() {
-            let key = n.key.unraw().to_string();
-            // The last one used to win silently (`spec/AttrArgs.tla`,
-            // `NoDuplicateEntityKey` / `NoDuplicateName`).
-            if self.named[..i].iter().any(|m| m.key.unraw() == key) {
+            // Fast path: check allowed directly without allocating a String.
+            let is_allowed = allowed.iter().any(|&k| n.key == k);
+            let is_dup = self.named[..i]
+                .iter()
+                .any(|m| m.key == n.key || m.key.unraw() == n.key.unraw());
+            if is_dup {
+                let key = n.key.unraw();
                 errors.at(n.key.span(), format!("`{key}` is given twice"));
                 continue;
             }
-            if !allowed.contains(&key.as_str()) {
+            if !is_allowed && !allowed.iter().any(|&k| ident_eq_key(&n.key, k)) {
+                let key = n.key.unraw().to_string();
                 let expected = if allowed.is_empty() {
                     String::from("it takes no `key = value` arguments")
                 } else {
@@ -204,7 +236,10 @@ impl Args {
 
     /// The value of `key`, if given (`check` rejects a key given twice).
     pub(crate) fn get(&self, key: &str) -> Option<&Named> {
-        self.named.iter().rev().find(|n| n.key.unraw() == key)
+        self.named
+            .iter()
+            .rev()
+            .find(|n| n.key == key || ident_eq_key(&n.key, key))
     }
 
     /// A string-valued `key`.

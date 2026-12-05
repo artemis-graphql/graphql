@@ -36,13 +36,17 @@ pub enum Marker {
 }
 
 impl Marker {
-    fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "query" => Some(Self::Query),
-            "mutation" => Some(Self::Mutation),
-            "resolver" => Some(Self::Resolver),
-            "entity" => Some(Self::Entity),
-            _ => None,
+    fn from_ident(ident: &Ident) -> Option<Self> {
+        if ident == "query" {
+            Some(Self::Query)
+        } else if ident == "mutation" {
+            Some(Self::Mutation)
+        } else if ident == "resolver" {
+            Some(Self::Resolver)
+        } else if ident == "entity" {
+            Some(Self::Entity)
+        } else {
+            None
         }
     }
 
@@ -154,14 +158,6 @@ fn target(
     free: bool,
 ) -> syn::Result<Target> {
     let what = marker.attr();
-    let common: &[&str] = if free { &["schema", "crate"] } else { &[] };
-    let allowed = |extra: &[&'static str]| -> Vec<&str> {
-        extra
-            .iter()
-            .copied()
-            .chain(common.iter().copied())
-            .collect()
-    };
     if !free
         && let Some(n) = args
             .named
@@ -178,7 +174,12 @@ fn target(
     let key_span = |key: &str| args.get(key).map_or_else(Span::call_site, |n| n.key.span());
     match marker {
         Marker::Query | Marker::Mutation => {
-            args.check(what, &allowed(&["name"]), 1)?;
+            let allowed: &[&str] = if free {
+                &["name", "schema", "crate"]
+            } else {
+                &["name"]
+            };
+            args.check(what, allowed, 1)?;
             let name = args.str("name")?;
             let (field, span) = match decide_naming(
                 NameRule::RootField,
@@ -217,7 +218,12 @@ fn target(
             Ok(Target::Root { root, field, span })
         }
         Marker::Resolver => {
-            args.check(what, &allowed(&["name"]), 1)?;
+            let allowed: &[&str] = if free {
+                &["name", "schema", "crate"]
+            } else {
+                &["name"]
+            };
+            args.check(what, allowed, 1)?;
             let name = args.str("name")?;
             let rule = NameRule::Resolver {
                 default_type: cx.default_type.is_some(),
@@ -269,12 +275,22 @@ fn target(
             })
         }
         Marker::Entity => {
-            args.check(what, &allowed(&["loader", "loader_name"]), 2)?;
+            let allowed: &[&str] = if free {
+                &["loader", "loader_name", "schema", "crate"]
+            } else {
+                &["loader", "loader_name"]
+            };
+            args.check(what, allowed, 2)?;
             let loader = args.ty("loader").cloned().map(Box::new);
             let loader_name = args.str("loader_name")?;
-            let syms: Vec<EntitySym> = args.positional.iter().map(EntitySym::of).collect();
+            let mut sym_buf = [EntitySym::Other; 2];
+            let sym_len = args.positional.len().min(2);
+            for (slot, p) in sym_buf[..sym_len].iter_mut().zip(&args.positional) {
+                *slot = EntitySym::of(p);
+            }
+            let syms = &sym_buf[..sym_len];
             let decided = decide_entity(
-                &syms,
+                syms,
                 loader.is_some(),
                 loader_name.is_some(),
                 cx.default_type.is_some(),
@@ -348,7 +364,6 @@ fn target(
 #[allow(clippy::too_many_lines)]
 fn check_sdl(target: &Target, f: &Func, schema: &Schema, sig_ident: &Ident, errors: &mut Errors) {
     let index = &schema.index;
-    let coord = target.coordinate(Some(schema));
     let field: Option<&FieldInfo> = match target {
         Target::Root { root, field, span } => {
             let Some(root_name) = index.root(*root) else {
@@ -418,10 +433,9 @@ fn check_sdl(target: &Target, f: &Func, schema: &Schema, sig_ident: &Ident, erro
     };
     let Some(field) = field else { return };
     // Arguments.
-    let mut seen = Vec::new();
     for (p, name, span) in f.inputs() {
-        seen.push(name);
         let Some(arg) = field.args.iter().find(|a| a.name == name) else {
+            let coord = target.coordinate(Some(schema));
             let known = field.args.iter().map(|a| a.name.as_str());
             let list = if field.args.is_empty() {
                 " (it takes no arguments)".to_owned()
@@ -432,6 +446,7 @@ fn check_sdl(target: &Target, f: &Func, schema: &Schema, sig_ident: &Ident, erro
             continue;
         };
         if let Err(e) = check::input(index, &arg.ty, &Shape::of(&p.ty), arg.has_default) {
+            let coord = target.coordinate(Some(schema));
             errors.spanned(&p.ty, format!("argument `{name}` of `{coord}`: {e}"));
         }
     }
@@ -439,8 +454,9 @@ fn check_sdl(target: &Target, f: &Func, schema: &Schema, sig_ident: &Ident, erro
         for arg in field
             .args
             .iter()
-            .filter(|a| a.is_required() && !seen.contains(&a.name.as_str()))
+            .filter(|a| a.is_required() && !f.inputs().any(|(_, n, _)| n == a.name))
         {
+            let coord = target.coordinate(Some(schema));
             errors.at(
                 sig_ident.span(),
                 format!(
@@ -455,6 +471,7 @@ fn check_sdl(target: &Target, f: &Func, schema: &Schema, sig_ident: &Ident, erro
     if let Some(ty) = f.output.value_type()
         && let Err(e) = check::output(index, &field.ty, &Shape::of(ty))
     {
+        let coord = target.coordinate(Some(schema));
         errors.spanned(ty, format!("`{coord}` returns `{}`: {e}", field.ty));
     }
 }
@@ -552,43 +569,50 @@ fn registration_call(
     ret_span: Span,
 ) -> TokenStream {
     let krate = &cx.krate;
-    let type_name = match target {
-        Target::Root { .. } => String::new(),
-        Target::Field { ty, .. } | Target::Entity { ty, .. } => ty.clone(),
+    let type_name: &str = match target {
+        Target::Root { .. } => "",
+        Target::Field { ty, .. } | Target::Entity { ty, .. } => ty.as_str(),
     };
     let g = Gen {
         krate,
         callee,
-        type_name: &type_name,
+        type_name,
         site: target.site(),
     };
     match target {
         Target::Root { root, field, .. } => {
-            let method = match (root, f.is_async) {
-                (Root::Query, false) => format_ident!("query"),
-                (Root::Query, true) => format_ident!("query_async"),
-                (Root::Mutation, false) => format_ident!("mutation"),
-                (Root::Mutation, true) => format_ident!("mutation_async"),
+            let method_name = match (root, f.is_async) {
+                (Root::Query, false) => "query",
+                (Root::Query, true) => "query_async",
+                (Root::Mutation, false) => "mutation",
+                (Root::Mutation, true) => "mutation_async",
             };
+            let method = Ident::new(method_name, Span::call_site());
             let closure = func::resolver_closure(&g, f);
             quote!(let __artemis_builder = __artemis_builder.#method(#field, #closure);)
         }
         Target::Field { ty, field, .. } => {
-            let method = if f.is_async {
-                format_ident!("resolver_async")
-            } else {
-                format_ident!("resolver")
-            };
+            let method = Ident::new(
+                if f.is_async {
+                    "resolver_async"
+                } else {
+                    "resolver"
+                },
+                Span::call_site(),
+            );
             let closure = func::resolver_closure(&g, f);
             quote!(let __artemis_builder = __artemis_builder.#method(#ty, #field, #closure);)
         }
         Target::Entity { ty, mode, .. } => match mode {
             EntityMode::Single => {
-                let method = if f.is_async {
-                    format_ident!("entity_fn_async")
-                } else {
-                    format_ident!("entity_fn")
-                };
+                let method = Ident::new(
+                    if f.is_async {
+                        "entity_fn_async"
+                    } else {
+                        "entity_fn"
+                    },
+                    Span::call_site(),
+                );
                 let closure = func::entity_single_closure(&g, f);
                 quote!(let __artemis_builder = __artemis_builder.#method(#ty, #closure);)
             }
@@ -657,7 +681,7 @@ fn marker_of(attr: &syn::Attribute) -> Option<Marker> {
     attr.path()
         .segments
         .last()
-        .and_then(|s| Marker::from_name(&s.ident.to_string()))
+        .and_then(|s| Marker::from_ident(&s.ident))
 }
 
 fn ret_span(sig: &syn::Signature) -> Span {
@@ -945,9 +969,9 @@ pub(crate) fn resolvers(attr: TokenStream, item: TokenStream) -> TokenStream {
         schema: loaded.schema,
         default_type,
     };
-    let mut stmts = Vec::new();
+    let mut stmts = Vec::with_capacity(imp.items.len());
     let mut uses_self = false;
-    let mut seen: HashMap<String, Ident> = HashMap::new();
+    let mut seen: HashMap<String, Ident> = HashMap::with_capacity(imp.items.len());
     for item in &mut imp.items {
         let RawImplItem::Fn(method) = item else {
             continue;
