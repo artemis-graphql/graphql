@@ -319,16 +319,47 @@ impl GraphQL {
         if declared.is_some_and(|len| len > self.body_limit as u64) {
             return Err(GraphQLRejection::payload_too_large(self.body_limit));
         }
-        match Limited::new(body, self.body_limit).collect().await {
-            Ok(collected) => Ok(collected.to_bytes()),
-            Err(e) if e.is::<LengthLimitError>() => {
-                Err(GraphQLRejection::payload_too_large(self.body_limit))
+        let limit_error = |e: BoxError| {
+            if e.is::<LengthLimitError>() {
+                GraphQLRejection::payload_too_large(self.body_limit)
+            } else {
+                GraphQLRejection::new(
+                    Failure::BadRequest,
+                    format!("failed to read the request body: {e}"),
+                )
             }
-            Err(e) => Err(GraphQLRejection::new(
-                Failure::BadRequest,
-                format!("failed to read the request body: {e}"),
-            )),
+        };
+        // Collect the data frames: a body that arrives in one chunk (the
+        // common case in process and for small bodies) is returned as is,
+        // without a copy; several are concatenated once into a buffer sized
+        // from `Content-Length`.
+        let mut body = std::pin::pin!(Limited::new(body, self.body_limit));
+        let mut first = Bytes::new();
+        let mut joined: Option<Vec<u8>> = None;
+        while let Some(frame) = body.frame().await {
+            let Ok(data) = frame.map_err(limit_error)?.into_data() else {
+                continue; // trailers
+            };
+            if data.is_empty() {
+                continue;
+            }
+            if let Some(buf) = &mut joined {
+                buf.extend_from_slice(&data);
+            } else if first.is_empty() {
+                first = data;
+            } else {
+                let hint = declared.and_then(|len| usize::try_from(len).ok());
+                let mut buf = Vec::with_capacity(
+                    hint.unwrap_or(0)
+                        .max(first.len() + data.len())
+                        .min(self.body_limit),
+                );
+                buf.extend_from_slice(&first);
+                buf.extend_from_slice(&data);
+                joined = Some(buf);
+            }
         }
+        Ok(joined.map_or(first, Bytes::from))
     }
 }
 
