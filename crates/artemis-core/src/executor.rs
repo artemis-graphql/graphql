@@ -30,7 +30,7 @@ use crate::resolver::{
 };
 use crate::types::{FieldDef, ObjectType, Schema, TypeDef, TypeRef, is_introspection_type};
 use crate::validation::validate_with_source;
-use crate::value::{Value, write_json_string};
+use crate::value::{JsonSink, Value};
 
 /// Shared static `Value::Null` for zero-allocation borrowed default field lookups.
 const NULL_VALUE: Value = Value::Null;
@@ -215,43 +215,44 @@ impl ExecutionResponse {
 
     /// Append this response as compact JSON directly into `out`.
     pub(crate) fn write_json(&self, out: &mut String) {
-        out.push('{');
+        let mut sink = JsonSink::new(out);
+        sink.push_ascii(b'{');
         let mut first = true;
         if !self.errors.is_empty() {
             first = false;
-            out.push_str("\"errors\":[");
+            sink.push_str("\"errors\":[");
             for (i, err) in self.errors.iter().enumerate() {
                 if i > 0 {
-                    out.push(',');
+                    sink.push_ascii(b',');
                 }
-                err.write_json(out);
+                err.write_json_into(&mut sink);
             }
-            out.push(']');
+            sink.push_ascii(b']');
         }
         if let Some(data) = &self.data {
             if !first {
-                out.push(',');
+                sink.push_ascii(b',');
             }
             first = false;
-            out.push_str("\"data\":");
-            data.write_json(out);
+            sink.push_str("\"data\":");
+            sink.write_value(data);
         }
         if !self.extensions.is_empty() {
             if !first {
-                out.push(',');
+                sink.push_ascii(b',');
             }
-            out.push_str("\"extensions\":{");
-            for (i, (k, v)) in self.extensions.iter().enumerate() {
+            sink.push_str("\"extensions\":{");
+            for (i, (k, v)) in self.extensions.as_slice().iter().enumerate() {
                 if i > 0 {
-                    out.push(',');
+                    sink.push_ascii(b',');
                 }
-                write_json_string(k, out);
-                out.push(':');
-                v.write_json(out);
+                sink.write_json_key_colon(k);
+                sink.write_value(v);
             }
-            out.push('}');
+            sink.push_ascii(b'}');
         }
-        out.push('}');
+        sink.push_ascii(b'}');
+        sink.finish();
     }
 }
 
