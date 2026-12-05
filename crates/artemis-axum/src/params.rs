@@ -1,0 +1,249 @@
+//! Decoding GraphQL-over-HTTP request parameters from a GET query string or
+//! a POST `application/json` body.
+
+use artemis_core::{OrderedMap, Value, json};
+use artemis_parser::{Definition, OperationType};
+use artemis_server::Request;
+use http::header::CONTENT_TYPE;
+use http::{HeaderMap, StatusCode};
+
+use crate::rejection::GraphQLRejection;
+
+/// The GraphQL-over-HTTP request parameters (`query`, `operationName`,
+/// `variables`, `extensions`), transport-decoded but not yet executed.
+#[derive(Debug, Default)]
+pub(crate) struct Params {
+    pub(crate) query: String,
+    pub(crate) operation_name: Option<String>,
+    pub(crate) variables: OrderedMap<String, Value>,
+    pub(crate) extensions: OrderedMap<String, Value>,
+}
+
+impl Params {
+    pub(crate) fn into_request(self) -> Request {
+        let mut request = Request::new(self.query)
+            .variables(self.variables)
+            .extensions(self.extensions);
+        request.operation_name = self.operation_name;
+        request
+    }
+}
+
+fn bad_request(message: impl Into<String>) -> GraphQLRejection {
+    GraphQLRejection::new(StatusCode::BAD_REQUEST, message)
+}
+
+/// Check that a POST body is `application/json` (optionally with
+/// `charset=utf-8`).
+pub(crate) fn check_content_type(headers: &HeaderMap) -> Result<(), GraphQLRejection> {
+    let unsupported =
+        |msg: &str| GraphQLRejection::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, msg.to_owned());
+    let Some(value) = headers.get(CONTENT_TYPE) else {
+        return Err(unsupported(
+            "missing Content-Type header; send the request as application/json",
+        ));
+    };
+    let text = value
+        .to_str()
+        .map_err(|_| unsupported("invalid Content-Type header"))?;
+    let mut parts = text.split(';');
+    let media_type = parts.next().unwrap_or_default().trim();
+    if !media_type.eq_ignore_ascii_case(crate::format::APPLICATION_JSON) {
+        return Err(unsupported(&format!(
+            "unsupported Content-Type \"{media_type}\"; send the request as application/json"
+        )));
+    }
+    for param in parts {
+        if let Some((name, value)) = param.split_once('=')
+            && name.trim().eq_ignore_ascii_case("charset")
+            && !value.trim().trim_matches('"').eq_ignore_ascii_case("utf-8")
+        {
+            return Err(unsupported("unsupported charset; only utf-8 is accepted"));
+        }
+    }
+    Ok(())
+}
+
+/// Decode a POST body.
+pub(crate) fn from_json_body(body: &[u8]) -> Result<Params, GraphQLRejection> {
+    let value = json::parse_slice(body)
+        .map_err(|e| bad_request(format!("request body is not valid JSON: {e}")))?;
+    let fields = match value {
+        Value::Object(fields) => fields,
+        Value::List(_) => {
+            return Err(bad_request(
+                "batched requests (a JSON array body) are not supported",
+            ));
+        }
+        _ => return Err(bad_request("request body must be a JSON object")),
+    };
+    let mut query = None;
+    let mut params = Params::default();
+    for (key, value) in fields {
+        match key.as_str() {
+            "query" => match value {
+                Value::String(q) => query = Some(q),
+                Value::Null => {}
+                _ => return Err(bad_request("\"query\" must be a string")),
+            },
+            "operationName" => {
+                params.operation_name = match value {
+                    Value::String(name) => Some(name),
+                    Value::Null => None,
+                    _ => return Err(bad_request("\"operationName\" must be a string or null")),
+                };
+            }
+            "variables" => params.variables = map_or_null(value, "variables")?,
+            "extensions" => params.extensions = map_or_null(value, "extensions")?,
+            _ => {}
+        }
+    }
+    params.query = query.ok_or_else(|| bad_request("missing \"query\""))?;
+    Ok(params)
+}
+
+fn map_or_null(value: Value, name: &str) -> Result<OrderedMap<String, Value>, GraphQLRejection> {
+    match value {
+        Value::Object(map) => Ok(map),
+        Value::Null => Ok(OrderedMap::new()),
+        _ => Err(bad_request(format!(
+            "\"{name}\" must be a JSON object or null"
+        ))),
+    }
+}
+
+/// Decode GET query-string parameters.
+pub(crate) fn from_query_string(query_string: &str) -> Result<Params, GraphQLRejection> {
+    let mut query = None;
+    let mut operation_name = None;
+    let mut variables = None;
+    let mut extensions = None;
+    for pair in query_string.split('&').filter(|p| !p.is_empty()) {
+        let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = percent_decode(raw_key)?;
+        let slot = match key.as_str() {
+            "query" => &mut query,
+            "operationName" => &mut operation_name,
+            "variables" => &mut variables,
+            "extensions" => &mut extensions,
+            _ => continue,
+        };
+        if slot.is_some() {
+            return Err(bad_request(format!(
+                "query parameter \"{key}\" must not be repeated"
+            )));
+        }
+        *slot = Some(percent_decode(raw_value)?);
+    }
+    let Some(query) = query else {
+        return Err(bad_request("missing \"query\" query parameter"));
+    };
+    Ok(Params {
+        query,
+        operation_name: operation_name.filter(|n| !n.is_empty()),
+        variables: decode_json_map(variables.as_deref(), "variables")?,
+        extensions: decode_json_map(extensions.as_deref(), "extensions")?,
+    })
+}
+
+fn decode_json_map(
+    text: Option<&str>,
+    name: &str,
+) -> Result<OrderedMap<String, Value>, GraphQLRejection> {
+    let Some(text) = text.filter(|t| !t.is_empty()) else {
+        return Ok(OrderedMap::new());
+    };
+    let value =
+        json::parse(text).map_err(|e| bad_request(format!("\"{name}\" is not valid JSON: {e}")))?;
+    map_or_null(value, name)
+}
+
+/// `application/x-www-form-urlencoded` component decoding: `+` is a space
+/// and `%XX` an escaped byte; the result must be UTF-8.
+fn percent_decode(input: &str) -> Result<String, GraphQLRejection> {
+    if !input.bytes().any(|b| b == b'%' || b == b'+') {
+        return Ok(input.to_owned());
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => out.push(b' '),
+            b'%' => {
+                let hex = bytes
+                    .get(i + 1..i + 3)
+                    .and_then(|h| std::str::from_utf8(h).ok())
+                    .and_then(|h| u8::from_str_radix(h, 16).ok())
+                    .ok_or_else(|| bad_request("malformed percent-encoding in query string"))?;
+                out.push(hex);
+                i += 2;
+            }
+            b => out.push(b),
+        }
+        i += 1;
+    }
+    String::from_utf8(out).map_err(|_| bad_request("query string is not valid UTF-8"))
+}
+
+/// `true` if `query` parses and the operation `operation_name` selects is
+/// a mutation. Unparsable documents and unknown operations return `false`:
+/// execution reports those errors itself.
+pub(crate) fn selects_mutation(query: &str, operation_name: Option<&str>) -> bool {
+    // Cheap pre-check: a mutation needs the keyword somewhere.
+    if !query.contains("mutation") {
+        return false;
+    }
+    let Ok(document) = artemis_parser::parse(query).into_result() else {
+        return false;
+    };
+    let mut operations = document.definitions.iter().filter_map(|d| {
+        if let Definition::Operation(op) = d {
+            Some(op)
+        } else {
+            None
+        }
+    });
+    let selected = if let Some(name) = operation_name {
+        operations.find(|op| op.name.as_ref().is_some_and(|n| n.as_str() == name))
+    } else {
+        let first = operations.next();
+        // Several operations without a name: execution reports the error.
+        operations.next().map_or(first, |_| None)
+    };
+    selected.is_some_and(|op| op.operation_type == OperationType::Mutation)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_decoding() {
+        assert_eq!(percent_decode("a+b%20c").unwrap(), "a b c");
+        assert_eq!(percent_decode("%7B%22x%22%3A1%7D").unwrap(), "{\"x\":1}");
+        assert_eq!(percent_decode("%C3%A9").unwrap(), "é");
+        assert_eq!(percent_decode("plain").unwrap(), "plain");
+        assert!(percent_decode("%").is_err());
+        assert!(percent_decode("%4").is_err());
+        assert!(percent_decode("%zz").is_err());
+        assert!(percent_decode("%FF").is_err());
+    }
+
+    #[test]
+    fn mutation_detection() {
+        assert!(selects_mutation("mutation { a }", None));
+        assert!(!selects_mutation("{ a }", None));
+        assert!(!selects_mutation("query { mutation }", None));
+        assert!(selects_mutation(
+            "query Q { a } mutation M { b }",
+            Some("M")
+        ));
+        assert!(!selects_mutation(
+            "query Q { a } mutation M { b }",
+            Some("Q")
+        ));
+        assert!(!selects_mutation("query Q { a } mutation M { b }", None));
+        assert!(!selects_mutation("mutation {", None));
+    }
+}
