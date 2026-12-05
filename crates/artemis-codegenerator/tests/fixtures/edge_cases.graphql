@@ -1,0 +1,153 @@
+# Edge cases for code generation: Rust keywords, name collisions (with each
+# other and with the runtime items generated code imports), recursive
+# types, interfaces implementing interfaces, unions, nested lists and
+# nullability, defaults, deprecations and descriptions with code.
+
+"""
+Root type. Its fields are all resolver methods.
+
+```
+let not_a_doctest = 1;
+```
+"""
+type Query {
+  type: Keywords
+  self(match: String, async: Int = 1): Int
+  search(term: String!): [SearchResult!]!
+  node(id: ID!): Node
+  named: [Named!]!
+  matrix: [[Int]!]
+  deep(filter: Filter): [[[Tree!]]]
+  defaults(input: Defaults = {}): Int
+  pick(choice: OneOf!): Int
+  legacy: String @deprecated(reason: "Use `modern`.")
+  modern: String
+  Value: Value
+  options: Option
+  errors: [Error!]!
+  profiles: [user_profile!]!
+  otherProfiles: [UserProfile!]!
+  selfType: Self
+  kind(kind: Kind = ALPHA, old: String @deprecated): Kind!
+}
+
+type Mutation {
+  mutate(input: Filter!): Boolean
+}
+
+"Fields named like Rust keywords, and two that collide in snake_case."
+type Keywords {
+  type: String
+  fn: Int
+  crate: Boolean
+  self: ID
+  Self: String
+  super: Float
+  gen: String
+  async: String
+  _private: String
+  fooBar: Int
+  foo_bar: Int
+}
+
+"Collides with `artemis_server::Value`."
+type Value {
+  value: Int
+}
+
+"Collides with the prelude's `Option`."
+type Option {
+  some: String
+}
+
+"Collides with `artemis_server::Error`."
+type Error {
+  message: String!
+}
+
+type user_profile {
+  id: ID!
+}
+
+"Collides with `user_profile` once in PascalCase."
+type UserProfile {
+  id: ID!
+}
+
+type Self {
+  s: Int
+}
+
+interface Node {
+  id: ID!
+}
+
+"An interface implementing an interface."
+interface Named implements Node {
+  id: ID!
+  name: String!
+}
+
+type Person implements Named & Node {
+  id: ID!
+  name: String!
+  friends: [Person!]!
+  bestFriend: Person
+  partner: Named
+  oldName: String @deprecated(reason: "Use `name`.")
+}
+
+type Robot implements Node {
+  id: ID!
+  model: String
+}
+
+union SearchResult = Person | Robot | Keywords
+
+"Recursive through a nullable field, a list and a non-null-free cycle."
+type Tree {
+  value: Int
+  children: [Tree!]!
+  parent: Tree
+}
+
+input Filter {
+  and: [Filter!]
+  not: Filter
+  name: String = "x"
+  kind: Kind = ALPHA
+  kinds: [Kind!] = [ALPHA, BETA]
+  range: Range = { from: 1, to: 2 }
+}
+
+input Range {
+  from: Int!
+  to: Int = 10
+}
+
+input Defaults {
+  int: Int = 1
+  float: Float = 1.5
+  bool: Boolean = true
+  str: String = "s\"q"
+  list: [Int] = [1, 2]
+  nullish: Int = null
+  enumValue: Kind = BETA
+  nested: Range = { from: 0 }
+  requiredWithDefault: Int! = 3
+}
+
+"A recursive `@oneOf` input object."
+input OneOf @oneOf {
+  a: Int
+  b: Filter
+  c: OneOf
+  type: String
+}
+
+enum Kind {
+  ALPHA
+  BETA
+  GAMMA_RAY @deprecated(reason: "Gone.")
+  type
+}

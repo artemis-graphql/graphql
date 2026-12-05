@@ -1,0 +1,42 @@
+[package]
+name = "artemis-codegenerator"
+description = "Build-script code generation for artemis-server: Rust types, resolver traits (a missing or mistyped resolver is a compile error) and one-call registration from GraphQL SDL"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# Generation reads SDL with the parser and evaluates default values with
+# core's `Value`; the generated code depends on `artemis-server`, the
+# generator does not. The emitter writes formatted text itself: no
+# proc-macro2/quote/prettyplease in users' build dependencies.
+artemis-core = { workspace = true }
+artemis-parser = { workspace = true }
+
+[dev-dependencies]
+artemis-bench = { workspace = true }
+artemis-dataloader = { workspace = true }
+artemis-server = { workspace = true }
+criterion = { workspace = true }
+tokio = { workspace = true }
+trybuild = { workspace = true }
+
+[[bench]]
+name = "generate"
+harness = false
+
+[[bench]]
+name = "generate_allocs"
+harness = false
+
+[[bench]]
+name = "runtime"
+harness = false
+
+[[bench]]
+name = "runtime_allocs"
+harness = false

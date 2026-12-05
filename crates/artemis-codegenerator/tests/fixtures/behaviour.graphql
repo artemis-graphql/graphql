@@ -1,0 +1,77 @@
+# Executed by tests/behaviour.rs through the generated traits.
+
+scalar Json
+
+type Query {
+  search(term: String!): [SearchResult!]!
+  nodes: [Node!]!
+  named: Named
+  echo(input: EchoInput = { tags: ["default"] }): Echo!
+  pick(choice: Choice!): String!
+  matrix(size: Int = 2): [[Int!]]!
+  tree(depth: Int!): Tree!
+  type(match: String = "m"): String!
+  raw(value: Json): Json
+  kind(kind: Kind = ALPHA): Kind!
+}
+
+type Mutation {
+  rename(id: ID!, name: String!): Person
+}
+
+interface Node {
+  id: ID!
+}
+
+interface Named implements Node {
+  id: ID!
+  name: String!
+}
+
+type Person implements Named & Node {
+  id: ID!
+  name: String!
+  greeting(polite: Boolean = false): String!
+  friend: Person
+}
+
+type Robot implements Node {
+  id: ID!
+  model: String!
+}
+
+union SearchResult = Person | Robot
+
+type Echo {
+  count: Int!
+  ratio: Float
+  tags: [String!]!
+  kind: Kind!
+  nested: Echo
+}
+
+input EchoInput {
+  count: Int = 3
+  ratio: Float = 0.5
+  tags: [String!]!
+  kind: Kind = BETA
+  child: EchoInput
+}
+
+input Choice @oneOf {
+  text: String
+  number: Int
+  nested: Choice
+}
+
+type Tree {
+  depth: Int!
+  children: [Tree!]!
+  parent: Tree
+}
+
+enum Kind {
+  ALPHA
+  BETA
+  type
+}
