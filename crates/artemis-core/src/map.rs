@@ -278,6 +278,20 @@ impl<K: Eq + Hash, V> OrderedMap<K, V> {
         }
     }
 
+    /// Construct an `OrderedMap` from a `Vec` whose keys are already known to
+    /// be unique, building the hash index once if `entries.len() > INDEX_THRESHOLD`.
+    #[inline]
+    pub(crate) fn from_unique_entries(entries: Vec<(K, V)>) -> Self {
+        let mut map = Self {
+            entries,
+            index: MapIndex::Linear,
+        };
+        if map.entries.len() > INDEX_THRESHOLD {
+            map.rebuild_index();
+        }
+        map
+    }
+
     /// Look up a value by key.
     #[inline]
     pub fn get<Q>(&self, key: &Q) -> Option<&V>

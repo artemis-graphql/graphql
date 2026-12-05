@@ -20,8 +20,8 @@ use crate::instrumentation::{
     ExecutionId, ExecutionInfo, FieldInstrumentationContext, Instrumentation,
 };
 use crate::introspection::{
-    IntrospectionResolved, IntrospectionTarget, resolve_introspection_field,
-    resolve_introspection_target,
+    IntroFieldOp, IntroObjKind, IntroSchemaObjs, IntrospectionTarget, format_input_default_value,
+    resolve_introspection_field,
 };
 use crate::map::OrderedMap;
 use crate::resolver::{
@@ -1584,21 +1584,24 @@ fn execute_field_step<'a>(
         }
         if parent_type.name == ctx.schema.query_type_name() {
             if field_name == "__schema" {
-                let Some(schema_obj) = ctx.schema.get_type("__Schema").and_then(TypeDef::as_object)
-                else {
+                let Some(objs) = IntroSchemaObjs::from_schema(ctx.schema) else {
                     return StepResult::Ready(FieldOutcome::Value(Value::Null));
                 };
-                let mut intro_cache = IntrospectionFieldCache::new();
-                let outcome = with_sub_selection_sets(cf.nodes.as_slice(), |sub_sets| {
-                    execute_introspection_object(
-                        ctx,
-                        IntrospectionTarget::Schema,
-                        schema_obj,
-                        sub_sets,
-                        path,
-                        &mut intro_cache,
-                    )
+                let mut plan = IntrospectionPlan::new(objs);
+                let root_set = with_sub_selection_sets(cf.nodes.as_slice(), |sub_sets| {
+                    plan.compile(ctx, IntroObjKind::Schema, sub_sets)
                 });
+                let path_node = match path {
+                    ExecPath::Lazy(node) => *node,
+                    ExecPath::Active(buf) => PathNode::Prefix(buf.as_slice()),
+                };
+                let outcome = execute_introspection_plan_node(
+                    ctx,
+                    &plan,
+                    root_set,
+                    IntrospectionTarget::Schema,
+                    path_node,
+                );
                 return StepResult::Ready(match outcome {
                     Ok(v) => FieldOutcome::Value(v),
                     Err(NullBubble) => FieldOutcome::NullBubble,
@@ -2435,21 +2438,25 @@ fn execute_root_type_introspection<'a>(
     let Some(td) = target_def else {
         return FieldOutcome::Value(Value::Null);
     };
-    let Some(type_obj) = ctx.schema.get_type("__Type").and_then(TypeDef::as_object) else {
+    let Some(objs) = IntroSchemaObjs::from_schema(ctx.schema) else {
         return FieldOutcome::Value(Value::Null);
     };
 
-    let mut intro_cache = IntrospectionFieldCache::new();
-    let res = with_sub_selection_sets(cf.nodes.as_slice(), |sub_sets| {
-        execute_introspection_object(
-            ctx,
-            IntrospectionTarget::NamedType(td),
-            type_obj,
-            sub_sets,
-            path,
-            &mut intro_cache,
-        )
+    let mut plan = IntrospectionPlan::new(objs);
+    let root_set = with_sub_selection_sets(cf.nodes.as_slice(), |sub_sets| {
+        plan.compile(ctx, IntroObjKind::Type, sub_sets)
     });
+    let path_node = match path {
+        ExecPath::Lazy(node) => *node,
+        ExecPath::Active(buf) => PathNode::Prefix(buf.as_slice()),
+    };
+    let res = execute_introspection_plan_node(
+        ctx,
+        &plan,
+        root_set,
+        IntrospectionTarget::NamedType(td),
+        path_node,
+    );
     match res {
         Ok(val) => FieldOutcome::Value(val),
         // `__type` is nullable, so a NullBubble inside `__Type` resolves `__type` to `null`.
@@ -2457,225 +2464,738 @@ fn execute_root_type_introspection<'a>(
     }
 }
 
-/// Per-execution cache of compiled introspection selection sets, keyed by
-/// `(SelectionSet address, ObjectType name)`. Eliminates repeated field
-/// collection across thousands of `__Type` / `TypeRef` / `__Field` / `__InputValue`
-/// nodes in a single introspection query.
-struct IntrospectionFieldCache<'a> {
-    entries: OrderedMap<(usize, &'a str), std::rc::Rc<Vec<CollectedField<'a>>>>,
+/// Pre-evaluated `includeDeprecated` argument for an introspection field.
+#[derive(Clone, Copy)]
+enum IncludeDeprecatedPlan<'a> {
+    Static(bool),
+    Dynamic(&'a FieldDef, &'a ast::Field),
 }
 
-impl<'a> IntrospectionFieldCache<'a> {
-    fn new() -> Self {
+/// Pre-compiled introspection field plan node (built once per unique
+/// `(SelectionSet, IntroObjKind)` pair in the query).
+struct CompiledIntroField<'a> {
+    response_name: &'a str,
+    field_name: &'a str,
+    op: IntroFieldOp,
+    is_non_null: bool,
+    span: ast::Span,
+    include_deprecated: IncludeDeprecatedPlan<'a>,
+    child_plan: Option<usize>,
+}
+
+/// Flat arena of pre-compiled introspection selection sets for one `__schema` or
+/// `__type` execution. Eliminates per-object field-cache lookups, `Rc` refcount
+/// traffic, `schema.get_type("__Type")` lookups, `CompactStr::as_str()` UTF-8
+/// checks, string-matched field dispatch, and temporary target list `Vec`s.
+struct IntrospectionPlan<'a> {
+    objs: IntroSchemaObjs<'a>,
+    sets: Vec<Vec<CompiledIntroField<'a>>>,
+    index: OrderedMap<(usize, u8), usize>,
+}
+
+impl<'a> IntrospectionPlan<'a> {
+    fn new(objs: IntroSchemaObjs<'a>) -> Self {
         Self {
-            entries: OrderedMap::with_capacity(12),
+            objs,
+            sets: Vec::with_capacity(12),
+            index: OrderedMap::with_capacity(12),
         }
     }
 
-    fn get_or_collect(
+    fn compile(
         &mut self,
         ctx: &'a ExecCtx<'a>,
-        obj_type: &'a ObjectType,
+        obj_kind: IntroObjKind,
         selection_sets: &[&'a ast::SelectionSet],
-    ) -> std::rc::Rc<Vec<CollectedField<'a>>> {
+    ) -> usize {
         if selection_sets.len() == 1 {
             let key = (
                 std::ptr::from_ref(selection_sets[0]) as usize,
-                obj_type.name.as_str(),
+                obj_kind as u8,
             );
-            if let Some(cached) = self.entries.get(&key) {
-                return std::rc::Rc::clone(cached);
+            if let Some(&cached_idx) = self.index.get(&key) {
+                return cached_idx;
             }
-            let collected =
-                std::rc::Rc::new(collect_compiled_fields(ctx, obj_type, selection_sets));
-            self.entries
-                .push_unique(key, std::rc::Rc::clone(&collected));
-            collected
+            let slot_idx = self.sets.len();
+            self.sets.push(Vec::new());
+            self.index.push_unique(key, slot_idx);
+            let fields = self.compile_fields(ctx, obj_kind, selection_sets);
+            self.sets[slot_idx] = fields;
+            slot_idx
         } else {
-            std::rc::Rc::new(collect_compiled_fields(ctx, obj_type, selection_sets))
+            let slot_idx = self.sets.len();
+            self.sets.push(Vec::new());
+            let fields = self.compile_fields(ctx, obj_kind, selection_sets);
+            self.sets[slot_idx] = fields;
+            slot_idx
+        }
+    }
+
+    fn compile_fields(
+        &mut self,
+        ctx: &'a ExecCtx<'a>,
+        obj_kind: IntroObjKind,
+        selection_sets: &[&'a ast::SelectionSet],
+    ) -> Vec<CompiledIntroField<'a>> {
+        let obj_type = self.objs.get(obj_kind);
+        let collected = collect_compiled_fields(ctx, obj_type, selection_sets);
+        let mut out = Vec::with_capacity(collected.len());
+        for cf in collected {
+            let Some(field_def) = cf.field_def else {
+                continue;
+            };
+            let field_node = cf.nodes.first();
+            let op = IntroFieldOp::resolve(obj_kind, cf.field_name);
+            let include_deprecated = precompile_include_deprecated(ctx, field_def, field_node);
+            let child_plan = op.child_obj_kind().map(|child_kind| {
+                with_sub_selection_sets(cf.nodes.as_slice(), |sub_sets| {
+                    self.compile(ctx, child_kind, sub_sets)
+                })
+            });
+            out.push(CompiledIntroField {
+                response_name: cf.response_name,
+                field_name: cf.field_name,
+                op,
+                is_non_null: field_def.ty.is_non_null(),
+                span: field_node.span,
+                include_deprecated,
+                child_plan,
+            });
+        }
+        out
+    }
+}
+
+fn precompile_include_deprecated<'a>(
+    ctx: &ExecCtx<'a>,
+    field_def: &'a FieldDef,
+    field_node: &'a ast::Field,
+) -> IncludeDeprecatedPlan<'a> {
+    if field_def.arguments.is_empty() || field_node.arguments.is_empty() {
+        return IncludeDeprecatedPlan::Static(false);
+    }
+    if field_node.arguments.len() == 1
+        && field_node.arguments[0].name.as_str() == "includeDeprecated"
+    {
+        match &field_node.arguments[0].value.kind {
+            ast::ValueKind::Boolean(b) => return IncludeDeprecatedPlan::Static(*b),
+            ast::ValueKind::Null => return IncludeDeprecatedPlan::Static(false),
+            ast::ValueKind::Variable(v) => match ctx.variables.get(v.as_str()) {
+                None | Some(Value::Null) => return IncludeDeprecatedPlan::Static(false),
+                Some(Value::Boolean(b)) => return IncludeDeprecatedPlan::Static(*b),
+                Some(_) => {}
+            },
+            _ => {}
+        }
+    }
+    IncludeDeprecatedPlan::Dynamic(field_def, field_node)
+}
+
+#[cold]
+#[inline(never)]
+fn eval_dynamic_include_deprecated(
+    ctx: &ExecCtx<'_>,
+    field_def: &FieldDef,
+    field_node: &ast::Field,
+    path: PathNode<'_>,
+) -> Result<bool, Option<NullBubble>> {
+    match coerce_argument_values(
+        ctx.schema,
+        &field_def.arguments,
+        &field_node.arguments,
+        &ctx.variables,
+        ctx.source,
+    ) {
+        Ok(args) => Ok(args
+            .get("includeDeprecated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)),
+        Err(mut err) => {
+            err.path = path.to_vec();
+            if err.locations.is_empty()
+                && let Some(loc) = ctx.location(field_node.span)
+            {
+                err.locations.push(loc);
+            }
+            ctx.push_error(*err);
+            if field_def.ty.is_non_null() {
+                Err(Some(NullBubble))
+            } else {
+                Err(None)
+            }
         }
     }
 }
 
-fn execute_introspection_object<'a>(
-    ctx: &'a ExecCtx<'a>,
-    target: IntrospectionTarget<'a>,
-    obj_type: &'a ObjectType,
-    selection_sets: &[&'a ast::SelectionSet],
-    path: &mut ExecPath<'_, '_>,
-    cache: &mut IntrospectionFieldCache<'a>,
+#[inline]
+fn finish_intro_child(
+    res: Result<Value, NullBubble>,
+    is_non_null: bool,
 ) -> Result<Value, NullBubble> {
-    let collected = cache.get_or_collect(ctx, obj_type, selection_sets);
-    execute_introspection_object_compiled(ctx, target, obj_type, &collected, path, cache)
+    match res {
+        Ok(v) => Ok(v),
+        Err(NullBubble) => {
+            if is_non_null {
+                Err(NullBubble)
+            } else {
+                Ok(Value::Null)
+            }
+        }
+    }
+}
+
+#[inline]
+fn exec_intro_list<'a, I>(
+    ctx: &'a ExecCtx<'a>,
+    plan: &IntrospectionPlan<'a>,
+    child_set: usize,
+    is_non_null: bool,
+    path: PathNode<'_>,
+    cap_hint: usize,
+    iter: I,
+) -> Result<Value, NullBubble>
+where
+    I: Iterator<Item = IntrospectionTarget<'a>>,
+{
+    let mut list_out = Vec::with_capacity(cap_hint);
+    let mut list_bubbled = false;
+    for (idx, child_target) in iter.enumerate() {
+        let elem_path = PathNode::Index(&path, idx);
+        match execute_introspection_plan_node(ctx, plan, child_set, child_target, elem_path) {
+            Ok(v) => list_out.push(v),
+            Err(NullBubble) => list_bubbled = true,
+        }
+    }
+    if list_bubbled {
+        if is_non_null {
+            Err(NullBubble)
+        } else {
+            Ok(Value::Null)
+        }
+    } else {
+        Ok(Value::List(list_out))
+    }
 }
 
 #[allow(clippy::too_many_lines)]
-fn execute_introspection_object_compiled<'a>(
+fn execute_introspection_plan_node<'a>(
     ctx: &'a ExecCtx<'a>,
+    plan: &IntrospectionPlan<'a>,
+    set_idx: usize,
     target: IntrospectionTarget<'a>,
-    obj_type: &'a ObjectType,
-    collected: &[CollectedField<'a>],
-    path: &mut ExecPath<'_, '_>,
-    cache: &mut IntrospectionFieldCache<'a>,
+    path: PathNode<'_>,
 ) -> Result<Value, NullBubble> {
-    let mut result_map = OrderedMap::with_capacity(collected.len());
+    let fields = &plan.sets[set_idx];
+    let mut entries: Vec<(String, Value)> = Vec::with_capacity(fields.len());
     let mut bubbled = false;
 
-    for cf in collected {
-        let Some(field_def) = cf.field_def else {
-            continue;
-        };
-        let field_node = cf.nodes.first();
-
-        let field_res = path.with_field(cf.response_name, |field_path| {
-            // Fast path for `includeDeprecated: Boolean = false` without allocating an args map.
-            let include_deprecated =
-                if field_def.arguments.is_empty() || field_node.arguments.is_empty() {
-                    false
-                } else if field_node.arguments.len() == 1
-                    && field_node.arguments[0].name.as_str() == "includeDeprecated"
-                {
-                    match &field_node.arguments[0].value.kind {
-                        ast::ValueKind::Boolean(b) => *b,
-                        ast::ValueKind::Null => false,
-                        _ => match coerce_argument_values(
-                            ctx.schema,
-                            &field_def.arguments,
-                            &field_node.arguments,
-                            &ctx.variables,
-                            ctx.source,
-                        ) {
-                            Ok(args) => args
-                                .get("includeDeprecated")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false),
-                            Err(mut err) => {
-                                err.path = field_path.to_vec();
-                                if err.locations.is_empty()
-                                    && let Some(loc) = ctx.location(field_node.span)
-                                {
-                                    err.locations.push(loc);
-                                }
-                                ctx.push_error(*err);
-                                return if field_def.ty.is_non_null() {
-                                    Err(NullBubble)
-                                } else {
-                                    Ok(Value::Null)
-                                };
-                            }
-                        },
+    for cf in fields {
+        let field_path = PathNode::Field(&path, cf.response_name);
+        let include_deprecated = match cf.include_deprecated {
+            IncludeDeprecatedPlan::Static(b) => b,
+            IncludeDeprecatedPlan::Dynamic(fdef, fnode) => {
+                match eval_dynamic_include_deprecated(ctx, fdef, fnode, field_path) {
+                    Ok(b) => b,
+                    Err(Some(NullBubble)) => {
+                        bubbled = true;
+                        continue;
                     }
-                } else {
-                    match coerce_argument_values(
-                        ctx.schema,
-                        &field_def.arguments,
-                        &field_node.arguments,
-                        &ctx.variables,
-                        ctx.source,
-                    ) {
-                        Ok(args) => args
-                            .get("includeDeprecated")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false),
-                        Err(mut err) => {
-                            err.path = field_path.to_vec();
-                            if err.locations.is_empty()
-                                && let Some(loc) = ctx.location(field_node.span)
-                            {
-                                err.locations.push(loc);
-                            }
-                            ctx.push_error(*err);
-                            return if field_def.ty.is_non_null() {
-                                Err(NullBubble)
-                            } else {
-                                Ok(Value::Null)
-                            };
-                        }
-                    }
-                };
-
-            match resolve_introspection_target(
-                ctx.schema,
-                target,
-                &obj_type.name,
-                cf.field_name,
-                include_deprecated,
-            ) {
-                IntrospectionResolved::Leaf(val) => {
-                    if val.is_null() && field_def.ty.is_non_null() {
-                        push_non_null_error(
-                            ctx,
-                            &obj_type.name,
-                            cf.field_name,
-                            field_node.span,
-                            field_path.to_vec(),
-                        );
-                        return Err(NullBubble);
-                    }
-                    Ok(val)
-                }
-                IntrospectionResolved::Target(child_target, child_obj) => {
-                    let res = with_sub_selection_sets(cf.nodes.as_slice(), |sub_sets| {
-                        execute_introspection_object(
-                            ctx,
-                            child_target,
-                            child_obj,
-                            sub_sets,
-                            field_path,
-                            cache,
-                        )
-                    });
-                    match res {
-                        Ok(val) => Ok(val),
-                        Err(NullBubble) => {
-                            if field_def.ty.is_non_null() {
-                                Err(NullBubble)
-                            } else {
-                                Ok(Value::Null)
-                            }
-                        }
-                    }
-                }
-                IntrospectionResolved::List(child_targets, elem_obj) => {
-                    if child_targets.is_empty() {
-                        return Ok(Value::List(Vec::new()));
-                    }
-                    let elem_collected = with_sub_selection_sets(cf.nodes.as_slice(), |sub_sets| {
-                        cache.get_or_collect(ctx, elem_obj, sub_sets)
-                    });
-                    let mut list_out = Vec::with_capacity(child_targets.len());
-                    let mut list_bubbled = false;
-                    for (idx, child_target) in child_targets.into_iter().enumerate() {
-                        let elem_res = field_path.with_index(idx, |elem_path| {
-                            execute_introspection_object_compiled(
-                                ctx,
-                                child_target,
-                                elem_obj,
-                                &elem_collected,
-                                elem_path,
-                                cache,
-                            )
-                        });
-                        match elem_res {
-                            Ok(v) => list_out.push(v),
-                            Err(NullBubble) => list_bubbled = true,
-                        }
-                    }
-                    if list_bubbled {
-                        if field_def.ty.is_non_null() {
-                            Err(NullBubble)
-                        } else {
-                            Ok(Value::Null)
-                        }
-                    } else {
-                        Ok(Value::List(list_out))
+                    Err(None) => {
+                        entries.push((cf.response_name.to_owned(), Value::Null));
+                        continue;
                     }
                 }
             }
-        });
+        };
+
+        let field_res: Result<Value, NullBubble> = match (target, cf.op) {
+            (_, IntroFieldOp::Typename(tname)) => Ok(Value::String(tname.to_owned())),
+
+            // ---- __Schema ----
+            (IntrospectionTarget::Schema, IntroFieldOp::SchemaDescription) => Ok(ctx
+                .schema
+                .description()
+                .map_or(Value::Null, |d| Value::String(d.to_owned()))),
+            (IntrospectionTarget::Schema, IntroFieldOp::SchemaTypes) => {
+                let Some(child_set) = cf.child_plan else {
+                    return Err(NullBubble);
+                };
+                exec_intro_list(
+                    ctx,
+                    plan,
+                    child_set,
+                    cf.is_non_null,
+                    field_path,
+                    ctx.schema.types().len(),
+                    ctx.schema
+                        .types()
+                        .values()
+                        .map(IntrospectionTarget::NamedType),
+                )
+            }
+            (IntrospectionTarget::Schema, IntroFieldOp::SchemaQueryType) => {
+                if let (Some(td), Some(child_set)) = (
+                    ctx.schema.get_type(ctx.schema.query_type_name()),
+                    cf.child_plan,
+                ) {
+                    finish_intro_child(
+                        execute_introspection_plan_node(
+                            ctx,
+                            plan,
+                            child_set,
+                            IntrospectionTarget::NamedType(td),
+                            field_path,
+                        ),
+                        cf.is_non_null,
+                    )
+                } else {
+                    Ok(Value::Null)
+                }
+            }
+            (IntrospectionTarget::Schema, IntroFieldOp::SchemaMutationType) => {
+                if let (Some(td), Some(child_set)) = (
+                    ctx.schema
+                        .mutation_type_name()
+                        .and_then(|n| ctx.schema.get_type(n)),
+                    cf.child_plan,
+                ) {
+                    finish_intro_child(
+                        execute_introspection_plan_node(
+                            ctx,
+                            plan,
+                            child_set,
+                            IntrospectionTarget::NamedType(td),
+                            field_path,
+                        ),
+                        cf.is_non_null,
+                    )
+                } else {
+                    Ok(Value::Null)
+                }
+            }
+            (IntrospectionTarget::Schema, IntroFieldOp::SchemaSubscriptionType) => {
+                if let (Some(td), Some(child_set)) = (
+                    ctx.schema
+                        .subscription_type_name()
+                        .and_then(|n| ctx.schema.get_type(n)),
+                    cf.child_plan,
+                ) {
+                    finish_intro_child(
+                        execute_introspection_plan_node(
+                            ctx,
+                            plan,
+                            child_set,
+                            IntrospectionTarget::NamedType(td),
+                            field_path,
+                        ),
+                        cf.is_non_null,
+                    )
+                } else {
+                    Ok(Value::Null)
+                }
+            }
+            (IntrospectionTarget::Schema, IntroFieldOp::SchemaDirectives) => {
+                let Some(child_set) = cf.child_plan else {
+                    return Err(NullBubble);
+                };
+                exec_intro_list(
+                    ctx,
+                    plan,
+                    child_set,
+                    cf.is_non_null,
+                    field_path,
+                    ctx.schema.directives().len(),
+                    ctx.schema
+                        .directives()
+                        .values()
+                        .map(IntrospectionTarget::Directive),
+                )
+            }
+
+            // ---- __Type (wrapper TypeRef: LIST / NON_NULL) ----
+            (IntrospectionTarget::TypeRef(ty), IntroFieldOp::TypeKind) => match ty {
+                TypeRef::List(_) => Ok(Value::Enum("LIST".to_owned())),
+                TypeRef::NonNull(_) => Ok(Value::Enum("NON_NULL".to_owned())),
+                TypeRef::Named(_) => Ok(Value::Null),
+            },
+            (IntrospectionTarget::TypeRef(ty), IntroFieldOp::TypeOfType) => {
+                if let (TypeRef::List(inner) | TypeRef::NonNull(inner), Some(child_set)) =
+                    (ty, cf.child_plan)
+                    && let Some(next) = IntrospectionTarget::from_type_ref(ctx.schema, inner)
+                {
+                    finish_intro_child(
+                        execute_introspection_plan_node(ctx, plan, child_set, next, field_path),
+                        cf.is_non_null,
+                    )
+                } else {
+                    Ok(Value::Null)
+                }
+            }
+
+            // ---- __Type (NamedType) ----
+            (IntrospectionTarget::NamedType(ty), IntroFieldOp::TypeKind) => {
+                Ok(Value::Enum(ty.kind_name().to_owned()))
+            }
+            (IntrospectionTarget::NamedType(ty), IntroFieldOp::TypeName) => {
+                Ok(Value::String(ty.name().to_owned()))
+            }
+            (IntrospectionTarget::NamedType(ty), IntroFieldOp::TypeDescription) => Ok(ty
+                .description()
+                .map_or(Value::Null, |d| Value::String(d.to_owned()))),
+            (IntrospectionTarget::NamedType(ty), IntroFieldOp::TypeSpecifiedByUrl) => {
+                Ok(match ty {
+                    TypeDef::Scalar(s) => s
+                        .specified_by_url
+                        .as_ref()
+                        .map_or(Value::Null, |u| Value::String(u.clone())),
+                    _ => Value::Null,
+                })
+            }
+            (IntrospectionTarget::NamedType(ty), IntroFieldOp::TypeIsOneOf) => Ok(match ty {
+                TypeDef::InputObject(io) => Value::Boolean(io.is_one_of),
+                _ => Value::Null,
+            }),
+            (IntrospectionTarget::NamedType(ty), IntroFieldOp::TypeFields) => {
+                match (ty, cf.child_plan) {
+                    (TypeDef::Object(o), Some(child_set)) => {
+                        let cap = if include_deprecated {
+                            o.fields.len()
+                        } else {
+                            o.fields
+                                .values()
+                                .filter(|f| f.deprecation.is_none())
+                                .count()
+                        };
+                        exec_intro_list(
+                            ctx,
+                            plan,
+                            child_set,
+                            cf.is_non_null,
+                            field_path,
+                            cap,
+                            o.fields
+                                .values()
+                                .filter(|f| include_deprecated || f.deprecation.is_none())
+                                .map(IntrospectionTarget::Field),
+                        )
+                    }
+                    (TypeDef::Interface(i), Some(child_set)) => {
+                        let cap = if include_deprecated {
+                            i.fields.len()
+                        } else {
+                            i.fields
+                                .values()
+                                .filter(|f| f.deprecation.is_none())
+                                .count()
+                        };
+                        exec_intro_list(
+                            ctx,
+                            plan,
+                            child_set,
+                            cf.is_non_null,
+                            field_path,
+                            cap,
+                            i.fields
+                                .values()
+                                .filter(|f| include_deprecated || f.deprecation.is_none())
+                                .map(IntrospectionTarget::Field),
+                        )
+                    }
+                    _ => Ok(Value::Null),
+                }
+            }
+            (IntrospectionTarget::NamedType(ty), IntroFieldOp::TypeInterfaces) => {
+                match (ty, cf.child_plan) {
+                    (TypeDef::Object(o), Some(child_set)) => exec_intro_list(
+                        ctx,
+                        plan,
+                        child_set,
+                        cf.is_non_null,
+                        field_path,
+                        o.interfaces.len(),
+                        o.interfaces
+                            .iter()
+                            .filter_map(|n| ctx.schema.get_type(n))
+                            .map(IntrospectionTarget::NamedType),
+                    ),
+                    (TypeDef::Interface(i), Some(child_set)) => exec_intro_list(
+                        ctx,
+                        plan,
+                        child_set,
+                        cf.is_non_null,
+                        field_path,
+                        i.interfaces.len(),
+                        i.interfaces
+                            .iter()
+                            .filter_map(|n| ctx.schema.get_type(n))
+                            .map(IntrospectionTarget::NamedType),
+                    ),
+                    _ => Ok(Value::Null),
+                }
+            }
+            (IntrospectionTarget::NamedType(ty), IntroFieldOp::TypePossibleTypes) => {
+                if ty.is_abstract_type()
+                    && let Some(child_set) = cf.child_plan
+                {
+                    let pts = ctx.schema.possible_types(ty.name());
+                    exec_intro_list(
+                        ctx,
+                        plan,
+                        child_set,
+                        cf.is_non_null,
+                        field_path,
+                        pts.len(),
+                        pts.iter()
+                            .filter_map(|n| ctx.schema.get_type(n))
+                            .map(IntrospectionTarget::NamedType),
+                    )
+                } else {
+                    Ok(Value::Null)
+                }
+            }
+            (IntrospectionTarget::NamedType(ty), IntroFieldOp::TypeEnumValues) => {
+                if let (TypeDef::Enum(e), Some(child_set)) = (ty, cf.child_plan) {
+                    let cap = if include_deprecated {
+                        e.values.len()
+                    } else {
+                        e.values
+                            .values()
+                            .filter(|v| v.deprecation.is_none())
+                            .count()
+                    };
+                    exec_intro_list(
+                        ctx,
+                        plan,
+                        child_set,
+                        cf.is_non_null,
+                        field_path,
+                        cap,
+                        e.values
+                            .values()
+                            .filter(|v| include_deprecated || v.deprecation.is_none())
+                            .map(IntrospectionTarget::EnumValue),
+                    )
+                } else {
+                    Ok(Value::Null)
+                }
+            }
+            (IntrospectionTarget::NamedType(ty), IntroFieldOp::TypeInputFields) => {
+                if let (TypeDef::InputObject(io), Some(child_set)) = (ty, cf.child_plan) {
+                    let cap = if include_deprecated {
+                        io.fields.len()
+                    } else {
+                        io.fields
+                            .values()
+                            .filter(|f| f.deprecation.is_none())
+                            .count()
+                    };
+                    exec_intro_list(
+                        ctx,
+                        plan,
+                        child_set,
+                        cf.is_non_null,
+                        field_path,
+                        cap,
+                        io.fields
+                            .values()
+                            .filter(|f| include_deprecated || f.deprecation.is_none())
+                            .map(IntrospectionTarget::InputValue),
+                    )
+                } else {
+                    Ok(Value::Null)
+                }
+            }
+
+            // ---- __Field ----
+            (IntrospectionTarget::Field(def), IntroFieldOp::FieldName) => {
+                Ok(Value::String(def.name.clone()))
+            }
+            (IntrospectionTarget::Field(def), IntroFieldOp::FieldDescription) => Ok(def
+                .description
+                .as_ref()
+                .map_or(Value::Null, |d| Value::String(d.clone()))),
+            (IntrospectionTarget::Field(def), IntroFieldOp::FieldArgs) => {
+                let Some(child_set) = cf.child_plan else {
+                    return Err(NullBubble);
+                };
+                if def.arguments.is_empty() {
+                    Ok(Value::List(Vec::new()))
+                } else {
+                    let cap = if include_deprecated {
+                        def.arguments.len()
+                    } else {
+                        def.arguments
+                            .values()
+                            .filter(|a| a.deprecation.is_none())
+                            .count()
+                    };
+                    exec_intro_list(
+                        ctx,
+                        plan,
+                        child_set,
+                        cf.is_non_null,
+                        field_path,
+                        cap,
+                        def.arguments
+                            .values()
+                            .filter(|a| include_deprecated || a.deprecation.is_none())
+                            .map(IntrospectionTarget::InputValue),
+                    )
+                }
+            }
+            (IntrospectionTarget::Field(def), IntroFieldOp::FieldType) => {
+                if let (Some(next), Some(child_set)) = (
+                    IntrospectionTarget::from_type_ref(ctx.schema, &def.ty),
+                    cf.child_plan,
+                ) {
+                    finish_intro_child(
+                        execute_introspection_plan_node(ctx, plan, child_set, next, field_path),
+                        cf.is_non_null,
+                    )
+                } else {
+                    Ok(Value::Null)
+                }
+            }
+            (IntrospectionTarget::Field(def), IntroFieldOp::FieldIsDeprecated) => {
+                Ok(Value::Boolean(def.deprecation.is_some()))
+            }
+            (IntrospectionTarget::Field(def), IntroFieldOp::FieldDeprecationReason) => Ok(def
+                .deprecation
+                .as_ref()
+                .and_then(|d| d.reason.as_ref())
+                .map_or(Value::Null, |r| Value::String(r.clone()))),
+
+            // ---- __InputValue ----
+            (IntrospectionTarget::InputValue(def), IntroFieldOp::InputValueName) => {
+                Ok(Value::String(def.name.clone()))
+            }
+            (IntrospectionTarget::InputValue(def), IntroFieldOp::InputValueDescription) => Ok(def
+                .description
+                .as_ref()
+                .map_or(Value::Null, |d| Value::String(d.clone()))),
+            (IntrospectionTarget::InputValue(def), IntroFieldOp::InputValueType) => {
+                if let (Some(next), Some(child_set)) = (
+                    IntrospectionTarget::from_type_ref(ctx.schema, &def.ty),
+                    cf.child_plan,
+                ) {
+                    finish_intro_child(
+                        execute_introspection_plan_node(ctx, plan, child_set, next, field_path),
+                        cf.is_non_null,
+                    )
+                } else {
+                    Ok(Value::Null)
+                }
+            }
+            (IntrospectionTarget::InputValue(def), IntroFieldOp::InputValueDefaultValue) => {
+                Ok(format_input_default_value(def))
+            }
+            (IntrospectionTarget::InputValue(def), IntroFieldOp::InputValueIsDeprecated) => {
+                Ok(Value::Boolean(def.deprecation.is_some()))
+            }
+            (IntrospectionTarget::InputValue(def), IntroFieldOp::InputValueDeprecationReason) => {
+                Ok(def
+                    .deprecation
+                    .as_ref()
+                    .and_then(|d| d.reason.as_ref())
+                    .map_or(Value::Null, |r| Value::String(r.clone())))
+            }
+
+            // ---- __EnumValue ----
+            (IntrospectionTarget::EnumValue(def), IntroFieldOp::EnumValueName) => {
+                Ok(Value::String(def.name.clone()))
+            }
+            (IntrospectionTarget::EnumValue(def), IntroFieldOp::EnumValueDescription) => Ok(def
+                .description
+                .as_ref()
+                .map_or(Value::Null, |d| Value::String(d.clone()))),
+            (IntrospectionTarget::EnumValue(def), IntroFieldOp::EnumValueIsDeprecated) => {
+                Ok(Value::Boolean(def.deprecation.is_some()))
+            }
+            (IntrospectionTarget::EnumValue(def), IntroFieldOp::EnumValueDeprecationReason) => {
+                Ok(def
+                    .deprecation
+                    .as_ref()
+                    .and_then(|d| d.reason.as_ref())
+                    .map_or(Value::Null, |r| Value::String(r.clone())))
+            }
+
+            // ---- __Directive ----
+            (IntrospectionTarget::Directive(def), IntroFieldOp::DirectiveName) => {
+                Ok(Value::String(def.name.clone()))
+            }
+            (IntrospectionTarget::Directive(def), IntroFieldOp::DirectiveDescription) => Ok(def
+                .description
+                .as_ref()
+                .map_or(Value::Null, |d| Value::String(d.clone()))),
+            (IntrospectionTarget::Directive(def), IntroFieldOp::DirectiveIsRepeatable) => {
+                Ok(Value::Boolean(def.is_repeatable))
+            }
+            (IntrospectionTarget::Directive(def), IntroFieldOp::DirectiveLocations) => {
+                Ok(Value::List(
+                    def.locations
+                        .iter()
+                        .map(|loc| Value::Enum(loc.as_str().to_owned()))
+                        .collect(),
+                ))
+            }
+            (IntrospectionTarget::Directive(def), IntroFieldOp::DirectiveArgs) => {
+                let Some(child_set) = cf.child_plan else {
+                    return Err(NullBubble);
+                };
+                if def.arguments.is_empty() {
+                    Ok(Value::List(Vec::new()))
+                } else {
+                    let cap = if include_deprecated {
+                        def.arguments.len()
+                    } else {
+                        def.arguments
+                            .values()
+                            .filter(|a| a.deprecation.is_none())
+                            .count()
+                    };
+                    exec_intro_list(
+                        ctx,
+                        plan,
+                        child_set,
+                        cf.is_non_null,
+                        field_path,
+                        cap,
+                        def.arguments
+                            .values()
+                            .filter(|a| include_deprecated || a.deprecation.is_none())
+                            .map(IntrospectionTarget::InputValue),
+                    )
+                }
+            }
+
+            _ => Ok(Value::Null),
+        };
 
         match field_res {
-            Ok(val) => result_map.push_unique(cf.response_name.to_owned(), val),
+            Ok(val) => {
+                if val.is_null() && cf.is_non_null {
+                    let parent_type_name = match target {
+                        IntrospectionTarget::Schema => "__Schema",
+                        IntrospectionTarget::NamedType(_) | IntrospectionTarget::TypeRef(_) => {
+                            "__Type"
+                        }
+                        IntrospectionTarget::Field(_) => "__Field",
+                        IntrospectionTarget::InputValue(_) => "__InputValue",
+                        IntrospectionTarget::EnumValue(_) => "__EnumValue",
+                        IntrospectionTarget::Directive(_) => "__Directive",
+                    };
+                    push_non_null_error(
+                        ctx,
+                        parent_type_name,
+                        cf.field_name,
+                        cf.span,
+                        field_path.to_vec(),
+                    );
+                    bubbled = true;
+                } else {
+                    entries.push((cf.response_name.to_owned(), val));
+                }
+            }
             Err(NullBubble) => bubbled = true,
         }
     }
@@ -2683,7 +3203,7 @@ fn execute_introspection_object_compiled<'a>(
     if bubbled {
         Err(NullBubble)
     } else {
-        Ok(Value::Object(result_map))
+        Ok(Value::Object(OrderedMap::from_unique_entries(entries)))
     }
 }
 
