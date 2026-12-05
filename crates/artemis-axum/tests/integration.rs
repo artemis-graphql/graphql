@@ -216,7 +216,9 @@ mod extractor {
         let app = app().layer(DefaultBodyLimit::max(16));
         let r = send(app, post(r#"{"query":"{ hello }"}"#, None)).await;
         r.assert_error(StatusCode::PAYLOAD_TOO_LARGE, "");
-        assert_eq!(r.content_type(), JSON);
+        // A non-2xx GraphQL response is application/graphql-response+json
+        // even for a legacy client (draft §5.1).
+        assert_eq!(r.content_type(), GQL);
     }
 
     #[tokio::test]
@@ -297,7 +299,7 @@ mod graphiql {
     async fn is_off_by_default() {
         let r = send(service(), browser_get("/graphql")).await;
         r.assert_error(StatusCode::BAD_REQUEST, "missing \"query\"");
-        assert_eq!(r.content_type(), JSON);
+        assert_eq!(r.content_type(), GQL);
     }
 
     #[tokio::test]

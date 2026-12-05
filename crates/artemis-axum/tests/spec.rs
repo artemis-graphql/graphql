@@ -63,10 +63,12 @@ mod post_requests {
                 r.assert_error(StatusCode::BAD_REQUEST, "not valid JSON");
             }
         }
-        let r = post_reply("{", ACCEPT_GQL).await;
-        assert_eq!(r.content_type(), GQL);
-        let r = post_reply("{", ACCEPT_JSON).await;
-        assert_eq!(r.content_type(), JSON);
+        // A rejection is a GraphQL request error result: labelled
+        // application/graphql-response+json for legacy clients too (§5.1).
+        for accept in [ACCEPT_GQL, ACCEPT_JSON, None] {
+            let r = post_reply("{", accept).await;
+            assert_eq!(r.content_type(), GQL);
+        }
     }
 
     #[tokio::test]
@@ -135,7 +137,7 @@ mod post_requests {
             )
             .await;
             r.assert_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "");
-            assert_eq!(r.content_type(), JSON, "{content_type:?}");
+            assert_eq!(r.content_type(), GQL, "{content_type:?}");
         }
         for content_type in [
             "application/json; charset=utf-8",
@@ -193,25 +195,21 @@ mod post_requests {
 }
 
 mod status_codes {
-    //! Request errors (no `data`) are 400 under
-    //! application/graphql-response+json and 200 under application/json;
-    //! responses with `data` are 200 under both.
+    //! Request errors (no `data`) are 400 in
+    //! application/graphql-response+json under every negotiated media type
+    //! (§5.4 "MUST reply with an appropriate 4xx or 5xx status code"; §5.1
+    //! legacy clients get application/json only for 2xx); responses with
+    //! `data` are 200 in the negotiated type.
 
     use super::*;
 
     async fn check(body: &str, needle: &str) {
-        let r = post_reply(body, ACCEPT_GQL).await;
-        assert_eq!(r.content_type(), GQL);
-        r.assert_error(StatusCode::BAD_REQUEST, needle);
-
-        let r = post_reply(body, ACCEPT_JSON).await;
-        assert_eq!(r.content_type(), JSON);
-        r.assert_error(StatusCode::OK, needle);
-
-        // No Accept header means application/json.
-        let r = post_reply(body, None).await;
-        assert_eq!(r.content_type(), JSON);
-        r.assert_error(StatusCode::OK, needle);
+        // No Accept header is treated as application/json.
+        for accept in [ACCEPT_GQL, ACCEPT_JSON, None] {
+            let r = post_reply(body, accept).await;
+            assert_eq!(r.content_type(), GQL, "{accept:?}");
+            r.assert_error(StatusCode::BAD_REQUEST, needle);
+        }
     }
 
     #[tokio::test]
@@ -431,7 +429,7 @@ mod get_requests {
             .assert_error(StatusCode::BAD_REQUEST, "nope");
         get_reply(&qs, ACCEPT_JSON)
             .await
-            .assert_error(StatusCode::OK, "nope");
+            .assert_error(StatusCode::BAD_REQUEST, "nope");
         let qs = format!("query={}", enc("{ hello"));
         get_reply(&qs, ACCEPT_GQL)
             .await
@@ -441,13 +439,7 @@ mod get_requests {
 
 #[tokio::test]
 async fn other_methods_are_405() {
-    for method in [
-        Method::PUT,
-        Method::DELETE,
-        Method::PATCH,
-        Method::HEAD,
-        Method::OPTIONS,
-    ] {
+    for method in [Method::PUT, Method::DELETE, Method::PATCH, Method::OPTIONS] {
         let req = Request::builder()
             .method(method.clone())
             .uri("/graphql")
@@ -456,6 +448,6 @@ async fn other_methods_are_405() {
             .unwrap();
         let r = send(service(), req).await;
         assert_eq!(r.status, StatusCode::METHOD_NOT_ALLOWED, "{method}");
-        assert_eq!(r.headers["allow"], "GET, POST");
+        assert_eq!(r.headers["allow"], "GET, HEAD, POST");
     }
 }

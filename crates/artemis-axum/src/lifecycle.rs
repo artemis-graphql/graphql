@@ -1,0 +1,805 @@
+//! The explicit lifecycle of one GraphQL-over-HTTP request: where it is
+//! ([`Stage`]), what each step observed ([`Event`]), the one transition
+//! table between them ([`transition`]), and what is sent at the end
+//! ([`Reply`]: status code, media type and `Allow`, decided in one place).
+//!
+//! [`crate::GraphQL::handle`] and the [`crate::GraphQLRequest`] extractor
+//! both drive this machine; the media type is decided once per request by
+//! [`negotiate`].
+//!
+//! The tables here are model-checked by `spec/HttpRequest.tla` and
+//! `spec/Negotiation.tla` and pinned to them row by row by the tests at the
+//! bottom of this file; change both together. "§" below is the
+//! GraphQL-over-HTTP draft (<https://graphql.github.io/graphql-over-http/draft/>).
+
+use http::header::ACCEPT;
+use http::{HeaderMap, StatusCode};
+
+use crate::format::ResponseFormat;
+
+/// The request methods the machine distinguishes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MethodKind {
+    /// `GET` or `HEAD`: parameters in the query string, no mutations
+    /// (§4.3). HEAD is answered as GET (RFC 9110 §9.3.2) without a body.
+    Safe,
+    /// `POST`: parameters in an `application/json` body (§4.4).
+    Post,
+    /// Anything else: `405` (§5.4).
+    Other,
+}
+
+impl MethodKind {
+    pub(crate) fn of(method: &http::Method) -> Self {
+        if *method == http::Method::GET || *method == http::Method::HEAD {
+            Self::Safe
+        } else if *method == http::Method::POST {
+            Self::Post
+        } else {
+            Self::Other
+        }
+    }
+}
+
+/// The outcome of content negotiation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Negotiation {
+    /// Serve the `GraphiQL` page (feature `graphiql`).
+    Page,
+    /// Answer as a GraphQL response in this media type.
+    Format(ResponseFormat),
+    /// Nothing supported is acceptable: `406`.
+    NotAcceptable,
+}
+
+/// Why a request was rejected before execution. Each kind has one status
+/// code ([`Failure::status`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Failure {
+    /// No acceptable response media type: `406` (§5.1, §5.4).
+    NotAcceptable,
+    /// A method other than GET, HEAD and POST: `405` with
+    /// `Allow: GET, HEAD, POST` (§5.4, RFC 9110 §15.5.6).
+    MethodNotAllowed,
+    /// A GET (or HEAD) selecting a mutation: `405` with `Allow: POST`
+    /// (§4.3).
+    MutationOverGet,
+    /// A POST body that is not `application/json`: `415` (§5.4).
+    UnsupportedMediaType,
+    /// A POST body over the limit: `413` (§5.4).
+    PayloadTooLarge,
+    /// Not a GraphQL-over-HTTP request the server can interpret: malformed
+    /// JSON or query string, a missing or ill-typed parameter, an
+    /// unreadable body: `400` (§5.4, see `spec/README.md` on `422`).
+    BadRequest,
+}
+
+impl Failure {
+    /// The status code (§5.4).
+    pub(crate) const fn status(self) -> StatusCode {
+        match self {
+            Self::NotAcceptable => StatusCode::NOT_ACCEPTABLE,
+            Self::MethodNotAllowed | Self::MutationOverGet => StatusCode::METHOD_NOT_ALLOWED,
+            Self::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::BadRequest => StatusCode::BAD_REQUEST,
+        }
+    }
+
+    /// The `Allow` header a `405` carries (§4.3 Note, RFC 9110 §15.5.6).
+    pub(crate) const fn allow(self) -> Option<&'static str> {
+        match self {
+            Self::MethodNotAllowed => Some("GET, HEAD, POST"),
+            Self::MutationOverGet => Some("POST"),
+            _ => None,
+        }
+    }
+
+    /// The media type its GraphQL error body is labelled with. A rejection
+    /// is a GraphQL request error result, so it is
+    /// `application/graphql-response+json` whatever was negotiated (§5.1:
+    /// a legacy client is answered "as if the request had specified Accept:
+    /// application/graphql-response+json, except any response that produces
+    /// a 2xx status code" gets `application/json`). A `406` cannot be in an
+    /// acceptable type; it says `application/json`, the type every client
+    /// reads.
+    pub(crate) const fn format(self) -> ResponseFormat {
+        match self {
+            Self::NotAcceptable => ResponseFormat::Json,
+            _ => ResponseFormat::GraphQLResponseJson,
+        }
+    }
+}
+
+/// What the parameter decoding of a GET (or HEAD) found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Selection {
+    /// Well-formed; `query` and `operationName` do not select a mutation.
+    Query,
+    /// Well-formed; they select a mutation.
+    Mutation,
+    /// Not well-formed.
+    Failed(Failure),
+}
+
+/// What is sent. Terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reply {
+    /// The `GraphiQL` page, `200 text/html`.
+    Page,
+    /// A rejection before execution (a GraphQL error body).
+    Rejected(Failure),
+    /// The context hook's own response, sent as is.
+    Hook,
+    /// The executed GraphQL response.
+    Executed {
+        format: ResponseFormat,
+        has_data: bool,
+    },
+}
+
+impl Reply {
+    /// The status code (§5.4): a result with `data` is `200` (it MUST be
+    /// 2xx; see `spec/README.md` on `294`), one without is a request error
+    /// and MUST be 4xx under every media type, `400` here.
+    /// `None` for [`Reply::Hook`] (the hook's own).
+    pub(crate) const fn status(self) -> Option<StatusCode> {
+        match self {
+            Self::Page | Self::Executed { has_data: true, .. } => Some(StatusCode::OK),
+            Self::Executed {
+                has_data: false, ..
+            } => Some(StatusCode::BAD_REQUEST),
+            Self::Rejected(failure) => Some(failure.status()),
+            Self::Hook => None,
+        }
+    }
+
+    /// The GraphQL media type of the body: the negotiated one for a 2xx,
+    /// `application/graphql-response+json` otherwise (§5.1, see
+    /// [`Failure::format`]). `None` for the page and the hook's response.
+    pub(crate) const fn format(self) -> Option<ResponseFormat> {
+        match self {
+            Self::Executed {
+                format,
+                has_data: true,
+            } => Some(format),
+            Self::Executed {
+                has_data: false, ..
+            } => Some(ResponseFormat::GraphQLResponseJson),
+            Self::Rejected(failure) => Some(failure.format()),
+            Self::Page | Self::Hook => None,
+        }
+    }
+
+    /// The `Allow` header.
+    pub(crate) const fn allow(self) -> Option<&'static str> {
+        match self {
+            Self::Rejected(failure) => failure.allow(),
+            _ => None,
+        }
+    }
+}
+
+/// Where a request is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stage {
+    /// Request line and headers in hand.
+    Received(MethodKind),
+    /// A GET or HEAD whose response type is decided; its query string is
+    /// decoded next.
+    DecodingQuery(ResponseFormat),
+    /// A POST whose response type is decided; its `Content-Type` is checked
+    /// next.
+    CheckingContentType(ResponseFormat),
+    /// A POST with an `application/json` body, being read and decoded.
+    ReadingBody(ResponseFormat),
+    /// A well-formed GraphQL request; the context hook runs next.
+    Decoded(ResponseFormat),
+    /// The hook accepted it; it is executed next.
+    Executing(ResponseFormat),
+    /// Finished. Terminal.
+    Done(Reply),
+}
+
+/// What a step observed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Event {
+    /// From `Received`: the result of [`negotiate`].
+    Negotiated(Negotiation),
+    /// From `DecodingQuery`.
+    QueryDecoded(Selection),
+    /// From `CheckingContentType`: whether it is `application/json`.
+    ContentType(bool),
+    /// From `ReadingBody`: the body read within the limit and decoded into
+    /// well-formed parameters, or why not.
+    BodyDecoded(Result<(), Failure>),
+    /// From `Decoded`: whether the context hook (if any) accepted it.
+    Context(bool),
+    /// From `Executing`: whether the response has `data`.
+    Executed { has_data: bool },
+}
+
+/// The request's transition table. `None` for pairs that cannot happen (the
+/// drivers never send them; they treat one as a bug).
+///
+/// The order of the checks is the precedence of failures: negotiation
+/// first (§5.1: 406 "and stop processing the request"), then the method,
+/// then the parameters (for GET the mutation check needs well-formed
+/// parameters; for POST `Content-Type` before the body is read, the size
+/// limit while it is read, the JSON after), then the hook, then execution.
+pub(crate) const fn transition(stage: Stage, event: Event) -> Option<Stage> {
+    use Event as E;
+    use Stage as S;
+    Some(match (stage, event) {
+        (S::Received(MethodKind::Safe), E::Negotiated(Negotiation::Page)) => S::Done(Reply::Page),
+        (S::Received(_), E::Negotiated(Negotiation::NotAcceptable)) => {
+            S::Done(Reply::Rejected(Failure::NotAcceptable))
+        }
+        (S::Received(method), E::Negotiated(Negotiation::Format(f))) => match method {
+            MethodKind::Safe => S::DecodingQuery(f),
+            MethodKind::Post => S::CheckingContentType(f),
+            MethodKind::Other => S::Done(Reply::Rejected(Failure::MethodNotAllowed)),
+        },
+        (S::DecodingQuery(f), E::QueryDecoded(Selection::Query))
+        | (S::ReadingBody(f), E::BodyDecoded(Ok(()))) => S::Decoded(f),
+        (S::DecodingQuery(_), E::QueryDecoded(Selection::Mutation)) => {
+            S::Done(Reply::Rejected(Failure::MutationOverGet))
+        }
+        (S::DecodingQuery(_), E::QueryDecoded(Selection::Failed(failure)))
+        | (S::ReadingBody(_), E::BodyDecoded(Err(failure))) => S::Done(Reply::Rejected(failure)),
+        (S::CheckingContentType(f), E::ContentType(true)) => S::ReadingBody(f),
+        (S::CheckingContentType(_), E::ContentType(false)) => {
+            S::Done(Reply::Rejected(Failure::UnsupportedMediaType))
+        }
+        (S::Decoded(f), E::Context(true)) => S::Executing(f),
+        (S::Decoded(_), E::Context(false)) => S::Done(Reply::Hook),
+        (S::Executing(format), E::Executed { has_data }) => {
+            S::Done(Reply::Executed { format, has_data })
+        }
+        _ => return None,
+    })
+}
+
+impl Stage {
+    /// Apply `event`; a pair outside the table is a bug in the driver.
+    #[track_caller]
+    pub(crate) fn on(self, event: Event) -> Self {
+        match transition(self, event) {
+            Some(next) => next,
+            None => unreachable!("no transition from {self:?} on {event:?}"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Content negotiation (spec/Negotiation.tla).
+
+const EXACT: u8 = 3;
+
+/// The match of one media type against an `Accept` header: the quality (in
+/// thousandths) and specificity (0 = no range matches, 1 = `*/*`,
+/// 2 = `type/*`, 3 = exact) of the most specific matching range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Match {
+    pub(crate) q: u16,
+    pub(crate) specificity: u8,
+}
+
+impl Match {
+    pub(crate) const NONE: Self = Self {
+        q: 0,
+        specificity: 0,
+    };
+
+    /// RFC 9110 §12.5.1: the most specific matching range decides the
+    /// quality; between two equally specific ranges the first is kept.
+    const fn more_specific(self, other: Self) -> Self {
+        if other.specificity > self.specificity {
+            other
+        } else {
+            self
+        }
+    }
+
+    /// `(q, specificity)`, compared lexicographically.
+    const fn weight(self) -> (u16, u8) {
+        (self.q, self.specificity)
+    }
+}
+
+/// The three matches of an `Accept` header, from one scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AcceptMatches {
+    /// At least one non-empty range was listed.
+    pub(crate) seen_any: bool,
+    pub(crate) gql: Match,
+    pub(crate) json: Match,
+    pub(crate) html: Match,
+}
+
+/// Scan every `Accept` header once.
+pub(crate) fn scan_accept(headers: &HeaderMap) -> AcceptMatches {
+    let mut m = AcceptMatches {
+        seen_any: false,
+        gql: Match::NONE,
+        json: Match::NONE,
+        html: Match::NONE,
+    };
+    for value in headers.get_all(ACCEPT) {
+        let Ok(text) = value.to_str() else { continue };
+        for range in text.split(',') {
+            let range = range.trim();
+            if range.is_empty() {
+                continue;
+            }
+            m.seen_any = true;
+            let Some(parsed) = MediaRange::parse(range) else {
+                continue;
+            };
+            m.gql = m
+                .gql
+                .more_specific(parsed.matches("application", "graphql-response+json"));
+            m.json = m.json.more_specific(parsed.matches("application", "json"));
+            m.html = m.html.more_specific(parsed.matches("text", "html"));
+        }
+    }
+    m
+}
+
+/// The GraphQL media type for `m`, `None` when neither is acceptable.
+/// No `Accept` at all is `application/json` (the draft lets the server
+/// choose, §4.2 Note; legacy clients send none). Otherwise the higher
+/// `(q, specificity)` wins; on a tie two exact ranges prefer
+/// `application/graphql-response+json` and two wildcards `application/json`
+/// (what legacy clients sending `*/*` expect).
+pub(crate) const fn decide_format(m: AcceptMatches) -> Option<ResponseFormat> {
+    if !m.seen_any {
+        return Some(ResponseFormat::Json);
+    }
+    let (gql, json) = (m.gql.weight(), m.json.weight());
+    if gql.0 == 0 && json.0 == 0 {
+        return None;
+    }
+    let gql_wins = gql.0 > json.0
+        || (gql.0 == json.0 && gql.1 > json.1)
+        || (gql.0 == json.0 && gql.1 == json.1 && gql.1 == EXACT);
+    Some(if gql_wins {
+        ResponseFormat::GraphQLResponseJson
+    } else {
+        ResponseFormat::Json
+    })
+}
+
+/// Decide the response: the page when it may be served (`page_candidate`:
+/// the page is on, the method is GET or HEAD and the query string has no
+/// `query`) and an explicit `text/html` is at least as acceptable as both
+/// GraphQL types (§5.1 "the highest priority media type listed that is
+/// supported"; ties go to the page, browsers list `text/html` first);
+/// otherwise [`decide_format`].
+pub(crate) const fn decide(m: AcceptMatches, page_candidate: bool) -> Negotiation {
+    let page = page_candidate
+        && m.html.specificity == EXACT
+        && m.html.q > 0
+        && m.html.q >= m.gql.q
+        && m.html.q >= m.json.q;
+    if page {
+        return Negotiation::Page;
+    }
+    match decide_format(m) {
+        Some(f) => Negotiation::Format(f),
+        None => Negotiation::NotAcceptable,
+    }
+}
+
+/// Negotiate the response for a request's headers.
+pub(crate) fn negotiate(headers: &HeaderMap, page_candidate: bool) -> Negotiation {
+    decide(scan_accept(headers), page_candidate)
+}
+
+struct MediaRange<'a> {
+    kind: &'a str,
+    subtype: &'a str,
+    q: u16,
+    charset_ok: bool,
+}
+
+impl<'a> MediaRange<'a> {
+    fn parse(range: &'a str) -> Option<Self> {
+        let mut parts = range.split(';');
+        let (kind, subtype) = parts.next()?.trim().split_once('/')?;
+        let mut q = 1000;
+        let mut charset_ok = true;
+        for param in parts {
+            let Some((name, value)) = param.split_once('=') else {
+                continue;
+            };
+            let name = name.trim();
+            let value = value.trim().trim_matches('"');
+            if name.eq_ignore_ascii_case("q") {
+                q = parse_q(value)?;
+            } else if name.eq_ignore_ascii_case("charset") {
+                charset_ok = value.eq_ignore_ascii_case("utf-8");
+            }
+        }
+        Some(Self {
+            kind: kind.trim(),
+            subtype: subtype.trim(),
+            q,
+            charset_ok,
+        })
+    }
+
+    fn matches(&self, kind: &str, subtype: &str) -> Match {
+        let specificity = if self.kind == "*" && self.subtype == "*" {
+            1
+        } else if !self.kind.eq_ignore_ascii_case(kind) {
+            0
+        } else if self.subtype == "*" {
+            2
+        } else if self.subtype.eq_ignore_ascii_case(subtype) {
+            EXACT
+        } else {
+            0
+        };
+        // A range with a non-UTF-8 charset still shadows less specific
+        // ranges, with an unusable quality.
+        Match {
+            specificity,
+            q: if specificity == 0 || !self.charset_ok {
+                0
+            } else {
+                self.q
+            },
+        }
+    }
+}
+
+/// Parse a `qvalue` (`0`, `0.5`, `1.000`) into thousandths.
+pub(crate) fn parse_q(value: &str) -> Option<u16> {
+    let (int, frac) = value.split_once('.').unwrap_or((value, ""));
+    if frac.len() > 3 || !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut thousandths: u16 = 0;
+    for (i, b) in frac.bytes().enumerate() {
+        thousandths += u16::from(b - b'0') * [100, 10, 1][i];
+    }
+    match int {
+        "0" => Some(thousandths),
+        "1" if thousandths == 0 => Some(1000),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ResponseFormat::{GraphQLResponseJson as Gql, Json};
+
+    fn methods() -> [MethodKind; 3] {
+        [MethodKind::Safe, MethodKind::Post, MethodKind::Other]
+    }
+
+    fn formats() -> [ResponseFormat; 2] {
+        [Gql, Json]
+    }
+
+    fn failures() -> [Failure; 6] {
+        [
+            Failure::NotAcceptable,
+            Failure::MethodNotAllowed,
+            Failure::MutationOverGet,
+            Failure::UnsupportedMediaType,
+            Failure::PayloadTooLarge,
+            Failure::BadRequest,
+        ]
+    }
+
+    fn replies() -> Vec<Reply> {
+        let mut r = vec![Reply::Page, Reply::Hook];
+        r.extend(failures().map(Reply::Rejected));
+        for format in formats() {
+            for has_data in [false, true] {
+                r.push(Reply::Executed { format, has_data });
+            }
+        }
+        r
+    }
+
+    fn stages() -> Vec<Stage> {
+        let mut s: Vec<Stage> = methods().map(Stage::Received).to_vec();
+        for f in formats() {
+            s.extend([
+                Stage::DecodingQuery(f),
+                Stage::CheckingContentType(f),
+                Stage::ReadingBody(f),
+                Stage::Decoded(f),
+                Stage::Executing(f),
+            ]);
+        }
+        s.extend(replies().into_iter().map(Stage::Done));
+        s
+    }
+
+    fn events() -> Vec<Event> {
+        let mut e = vec![
+            Event::Negotiated(Negotiation::Page),
+            Event::Negotiated(Negotiation::NotAcceptable),
+            Event::QueryDecoded(Selection::Query),
+            Event::QueryDecoded(Selection::Mutation),
+            Event::ContentType(true),
+            Event::ContentType(false),
+            Event::BodyDecoded(Ok(())),
+            Event::Context(true),
+            Event::Context(false),
+            Event::Executed { has_data: true },
+            Event::Executed { has_data: false },
+        ];
+        e.extend(formats().map(|f| Event::Negotiated(Negotiation::Format(f))));
+        e.extend(failures().map(|f| Event::QueryDecoded(Selection::Failed(f))));
+        e.extend(failures().map(|f| Event::BodyDecoded(Err(f))));
+        e
+    }
+
+    /// The actions of `spec/HttpRequest.tla` (`Receive`, `DecodeQuery`,
+    /// `CheckContentType`, `ReadBody`, `Context`, `Execute`), restated as a
+    /// table, for every `(Stage, Event)` pair.
+    #[test]
+    fn transition_agrees_with_the_model_on_every_pair() {
+        use Event as E;
+        use Stage as S;
+        let spec = |s: Stage, e: Event| -> Option<Stage> {
+            let done = |r| Some(S::Done(r));
+            let reject = |f| done(Reply::Rejected(f));
+            match (s, e) {
+                // Receive
+                (S::Received(m), E::Negotiated(n)) => match (n, m) {
+                    (Negotiation::Page, MethodKind::Safe) => done(Reply::Page),
+                    (Negotiation::Page, _) => None,
+                    (Negotiation::NotAcceptable, _) => reject(Failure::NotAcceptable),
+                    (Negotiation::Format(f), MethodKind::Safe) => Some(S::DecodingQuery(f)),
+                    (Negotiation::Format(f), MethodKind::Post) => Some(S::CheckingContentType(f)),
+                    (Negotiation::Format(_), MethodKind::Other) => {
+                        reject(Failure::MethodNotAllowed)
+                    }
+                },
+                // DecodeQuery
+                (S::DecodingQuery(f), E::QueryDecoded(sel)) => match sel {
+                    Selection::Query => Some(S::Decoded(f)),
+                    Selection::Mutation => reject(Failure::MutationOverGet),
+                    Selection::Failed(x) => reject(x),
+                },
+                // CheckContentType
+                (S::CheckingContentType(f), E::ContentType(ok)) => {
+                    if ok {
+                        Some(S::ReadingBody(f))
+                    } else {
+                        reject(Failure::UnsupportedMediaType)
+                    }
+                }
+                // ReadBody
+                (S::ReadingBody(f), E::BodyDecoded(r)) => match r {
+                    Ok(()) => Some(S::Decoded(f)),
+                    Err(x) => reject(x),
+                },
+                // Context
+                (S::Decoded(f), E::Context(ok)) => {
+                    if ok {
+                        Some(S::Executing(f))
+                    } else {
+                        done(Reply::Hook)
+                    }
+                }
+                // Execute
+                (S::Executing(format), E::Executed { has_data }) => {
+                    done(Reply::Executed { format, has_data })
+                }
+                _ => None,
+            }
+        };
+        let mut defined = 0;
+        for s in stages() {
+            for e in events() {
+                assert_eq!(transition(s, e), spec(s, e), "{s:?} {e:?}");
+                defined += usize::from(spec(s, e).is_some());
+            }
+        }
+        assert_eq!(stages().len(), 25);
+        assert_eq!(events().len(), 25);
+        assert_eq!(defined, 3 * 3 + 1 + 2 * (8 + 2 + 7 + 2 + 2));
+    }
+
+    /// `Respond` in `spec/HttpRequest.tla`: status, media type and `Allow`
+    /// for every reply.
+    #[test]
+    fn reply_table_agrees_with_the_model() {
+        use StatusCode as C;
+        type Row = (
+            Reply,
+            Option<C>,
+            Option<ResponseFormat>,
+            Option<&'static str>,
+        );
+        #[rustfmt::skip]
+        let rows: [Row; 14] = [
+            (Reply::Page,                                    Some(C::OK),                     None,      None),
+            (Reply::Hook,                                    None,                            None,      None),
+            (Reply::Rejected(Failure::NotAcceptable),        Some(C::NOT_ACCEPTABLE),         Some(Json), None),
+            (Reply::Rejected(Failure::MethodNotAllowed),     Some(C::METHOD_NOT_ALLOWED),     Some(Gql), Some("GET, HEAD, POST")),
+            (Reply::Rejected(Failure::MutationOverGet),      Some(C::METHOD_NOT_ALLOWED),     Some(Gql), Some("POST")),
+            (Reply::Rejected(Failure::UnsupportedMediaType), Some(C::UNSUPPORTED_MEDIA_TYPE), Some(Gql), None),
+            (Reply::Rejected(Failure::PayloadTooLarge),      Some(C::PAYLOAD_TOO_LARGE),      Some(Gql), None),
+            (Reply::Rejected(Failure::BadRequest),           Some(C::BAD_REQUEST),            Some(Gql), None),
+            (Reply::Executed { format: Gql,  has_data: true  }, Some(C::OK),          Some(Gql),  None),
+            (Reply::Executed { format: Gql,  has_data: false }, Some(C::BAD_REQUEST), Some(Gql),  None),
+            (Reply::Executed { format: Json, has_data: true  }, Some(C::OK),          Some(Json), None),
+            (Reply::Executed { format: Json, has_data: false }, Some(C::BAD_REQUEST), Some(Gql),  None),
+            // Every 2xx GraphQL body is in the negotiated type, every
+            // other one in application/graphql-response+json (but 406).
+            (Reply::Executed { format: Json, has_data: true  }, Some(C::OK),          Some(Json), None),
+            (Reply::Executed { format: Gql,  has_data: true  }, Some(C::OK),          Some(Gql),  None),
+        ];
+        for (reply, status, format, allow) in rows {
+            assert_eq!(reply.status(), status, "{reply:?}");
+            assert_eq!(reply.format(), format, "{reply:?}");
+            assert_eq!(reply.allow(), allow, "{reply:?}");
+        }
+        assert_eq!(replies().len(), 12);
+    }
+
+    /// `Decide` in `spec/Negotiation.tla` for every row: each of the five
+    /// ranges unlisted or listed with one of three qualities, an unrelated
+    /// range or not, page candidate or not. The header is built for real,
+    /// in two orders, and run through `negotiate`.
+    #[test]
+    fn negotiation_agrees_with_the_model() {
+        const Q: [i8; 4] = [-1, 0, 1, 2];
+        // The model's qualities 0 < 1 < 2 as real q-values.
+        let qv = |q: i8| ["0", "0.5", "1"][usize::try_from(q).unwrap()];
+        let spec = |r: [i8; 5], other: bool, candidate: bool| -> Negotiation {
+            let [gql_r, json_r, app_r, any_r, html_r] = r;
+            let m = |exact: i8, top: i8| -> (i8, u8) {
+                if exact >= 0 {
+                    (exact, 3)
+                } else if top >= 0 {
+                    (top, 2)
+                } else if any_r >= 0 {
+                    (any_r, 1)
+                } else {
+                    (0, 0)
+                }
+            };
+            let (gql, json) = (m(gql_r, app_r), m(json_r, app_r));
+            let seen_any = r.iter().any(|&q| q >= 0) || other;
+            let page = candidate && html_r > 0 && html_r >= gql.0 && html_r >= json.0;
+            let format = if !seen_any {
+                Some(Json)
+            } else if gql.0 == 0 && json.0 == 0 {
+                None
+            } else if gql > json {
+                Some(Gql)
+            } else if json > gql {
+                Some(Json)
+            } else if gql.1 == 3 {
+                Some(Gql)
+            } else {
+                Some(Json)
+            };
+            match (page, format) {
+                (true, _) => Negotiation::Page,
+                (false, Some(f)) => Negotiation::Format(f),
+                (false, None) => Negotiation::NotAcceptable,
+            }
+        };
+        let names = [
+            "application/graphql-response+json",
+            "application/json",
+            "application/*",
+            "*/*",
+            "text/html",
+        ];
+        let mut rows = 0;
+        for a in Q {
+            for b in Q {
+                for c in Q {
+                    for d in Q {
+                        for e in Q {
+                            for other in [false, true] {
+                                let r = [a, b, c, d, e];
+                                let mut ranges: Vec<String> = names
+                                    .iter()
+                                    .zip(r)
+                                    .filter(|(_, q)| *q >= 0)
+                                    .map(|(n, q)| format!("{n};q={}", qv(q)))
+                                    .collect();
+                                if other {
+                                    ranges.push("application/xml".to_owned());
+                                }
+                                for candidate in [false, true] {
+                                    let expected = spec(r, other, candidate);
+                                    for order in [false, true] {
+                                        if order {
+                                            ranges.reverse();
+                                        }
+                                        let mut headers = HeaderMap::new();
+                                        if !ranges.is_empty() {
+                                            headers
+                                                .insert(ACCEPT, ranges.join(", ").parse().unwrap());
+                                        }
+                                        assert_eq!(
+                                            negotiate(&headers, candidate),
+                                            expected,
+                                            "{ranges:?} candidate={candidate}"
+                                        );
+                                    }
+                                    rows += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(rows, 2 * 4usize.pow(5) * 2);
+    }
+
+    fn negotiate_strs(accept: &[&str], candidate: bool) -> Negotiation {
+        let mut headers = HeaderMap::new();
+        for a in accept {
+            headers.append(ACCEPT, a.parse().unwrap());
+        }
+        negotiate(&headers, candidate)
+    }
+
+    /// Header syntax the model abstracts away: several headers, parameters,
+    /// case, charsets, malformed ranges and q-values.
+    #[test]
+    fn negotiation_parses_headers() {
+        use Negotiation::{Format as F, NotAcceptable as No, Page};
+        for (accept, expected) in [
+            (&[][..], F(Json)),
+            (&[""], F(Json)),
+            (
+                &[
+                    "application/json",
+                    "application/graphql-response+json;q=0.5",
+                ],
+                F(Json),
+            ),
+            (&["APPLICATION/JSON; Charset=UTF-8"], F(Json)),
+            (&["application/json; charset=latin1"], No),
+            (&["application/json;charset=latin1, */*"], F(Gql)),
+            (&["application/json;q=2"], No),
+            (&["application/json;q=1.0"], F(Json)),
+            (&["application/json;q=0.0001"], No),
+            (&["garbage, application/json"], F(Json)),
+            (&["application/xml, text/*"], No),
+            (&["application/json; version=2"], F(Json)),
+            (&["application/json;q=0, application/json"], No),
+            (&["text/html"], Page),
+            (&["text/*"], No),
+            (&["text/html;q=0, application/json"], F(Json)),
+            (
+                &["text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"],
+                Page,
+            ),
+        ] {
+            assert_eq!(negotiate_strs(accept, true), expected, "{accept:?}");
+        }
+        assert_eq!(negotiate_strs(&["text/html"], false), No);
+    }
+
+    #[test]
+    fn qvalues() {
+        assert_eq!(parse_q("1"), Some(1000));
+        assert_eq!(parse_q("1.000"), Some(1000));
+        assert_eq!(parse_q("1."), Some(1000));
+        assert_eq!(parse_q("0.5"), Some(500));
+        assert_eq!(parse_q("0.123"), Some(123));
+        assert_eq!(parse_q("0"), Some(0));
+        assert_eq!(parse_q("1.5"), None);
+        assert_eq!(parse_q("0.1234"), None);
+        assert_eq!(parse_q(".5"), None);
+        assert_eq!(parse_q("x"), None);
+    }
+}
