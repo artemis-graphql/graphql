@@ -437,6 +437,12 @@ impl<'src> Lexer<'src> {
     /// [`RawToken`] in registers, skipping `&str` slice validation, updating
     /// `token_count`, enforcing `token_limit`, and recording any lexical errors
     /// directly into `errors`.
+    ///
+    /// Stream lifecycle (model-checked in `spec/TokenStream.tla`): the stream is
+    /// *live* while `pos < len` and *ended* once `pos >= len`. Every EOF this
+    /// returns — natural end, token-limit abort, or comment-limit abort — leaves
+    /// the lexer ended, so EOF is absorbing: later calls return EOF, count no
+    /// tokens, and record no errors. EOF is never counted in `token_count`.
     #[allow(clippy::cast_possible_truncation)]
     pub(crate) fn next_parser_token(
         &mut self,
@@ -546,15 +552,19 @@ impl<'src> Lexer<'src> {
         }
     }
 
+    /// Abort the stream: record `TokenLimitExceeded` once and move to the end
+    /// of input, so every later pull returns a natural EOF without re-lexing
+    /// (and re-reporting) the offending token. See `spec/TokenStream.tla`.
     #[cold]
     #[inline(never)]
     fn token_limit_exceeded(
-        &self,
+        &mut self,
         errors: &mut Vec<ParseError>,
         max_errors: usize,
         limit: usize,
         span: Span,
     ) -> RawToken {
+        self.pos = self.bytes.len();
         if errors.len() < max_errors {
             errors.push(ParseError::new(
                 ErrorKind::TokenLimitExceeded,
