@@ -531,6 +531,19 @@ impl Schema {
         }
     }
 
+    /// Return the root [`TypeDef`] for the given [`ast::OperationType`].
+    #[inline]
+    pub(crate) fn root_type_def(&self, op: ast::OperationType) -> Option<&TypeDef> {
+        let name = match op {
+            ast::OperationType::Query => self.query_type.as_str(),
+            ast::OperationType::Mutation => self.mutation_type.as_deref()?,
+            ast::OperationType::Subscription => self.subscription_type.as_deref()?,
+        };
+        self.types
+            .get(name)
+            .filter(|td| matches!(td, TypeDef::Object(_)))
+    }
+
     /// Look up any named type in the schema (including built-ins and introspection types).
     #[inline]
     pub fn get_type(&self, name: &str) -> Option<&TypeDef> {
@@ -636,6 +649,17 @@ impl Schema {
         let (Some(a), Some(b)) = (self.get_type(type_a), self.get_type(type_b)) else {
             return false;
         };
+        self.do_type_defs_overlap(a, b)
+    }
+
+    /// Fast variant of [`Schema::do_types_overlap`] when callers already hold `&TypeDef`.
+    #[inline]
+    pub(crate) fn do_type_defs_overlap(&self, a: &TypeDef, b: &TypeDef) -> bool {
+        let type_a = a.name();
+        let type_b = b.name();
+        if type_a == type_b {
+            return true;
+        }
         match (a.is_abstract_type(), b.is_abstract_type()) {
             (true, true) => self
                 .possible_types(type_a)
@@ -696,6 +720,34 @@ impl Schema {
         }
         let parent = self.get_type(parent_type_name)?;
         parent.fields().and_then(|fields| fields.get(field_name))
+    }
+
+    /// Fast field definition lookup when the caller already holds `&TypeDef`,
+    /// avoiding a redundant `self.get_type(parent_type_name)` lookup.
+    #[inline]
+    pub(crate) fn get_type_field_def<'a>(
+        &'a self,
+        parent_type: &'a TypeDef,
+        field_name: &str,
+    ) -> Option<&'a FieldDef> {
+        if field_name.starts_with("__") {
+            if field_name == "__typename" {
+                return parent_type
+                    .is_composite_type()
+                    .then(crate::introspection::typename_field_def);
+            }
+            if parent_type.name() == self.query_type {
+                if field_name == "__schema" {
+                    return Some(crate::introspection::schema_field_def());
+                }
+                if field_name == "__type" {
+                    return Some(crate::introspection::type_field_def());
+                }
+            }
+        }
+        parent_type
+            .fields()
+            .and_then(|fields| fields.get(field_name))
     }
 
     /// Fast field definition lookup when the caller already holds `&ObjectType`,

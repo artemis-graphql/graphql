@@ -183,6 +183,14 @@ impl<K, V> OrderedMap<K, V> {
         &self.entries
     }
 
+    /// Return the underlying mutable slice of `(K, V)` pairs in insertion order.
+    ///
+    /// Callers must not mutate keys in a way that invalidates the hash index.
+    #[inline]
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [(K, V)] {
+        &mut self.entries
+    }
+
     /// Replace the value at a known entry index without altering keys or index state.
     #[inline]
     pub(crate) fn set_value_at(&mut self, idx: usize, value: V) {
@@ -278,6 +286,16 @@ impl<K: Eq + Hash, V> OrderedMap<K, V> {
         Q: Hash + Eq + ?Sized,
     {
         self.find_index(key).map(|i| &self.entries[i].1)
+    }
+
+    /// Look up an entry's insertion index and value reference by key.
+    #[inline]
+    pub(crate) fn get_full<Q>(&self, key: &Q) -> Option<(usize, &V)>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.find_index(key).map(|i| (i, &self.entries[i].1))
     }
 
     /// Look up a mutable reference to a value by key.
