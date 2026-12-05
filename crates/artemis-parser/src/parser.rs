@@ -12,6 +12,7 @@ use crate::ast::{
     UnionTypeExtension, Value, ValueKind, VariableDefinition,
 };
 use crate::compact_str::CompactStr;
+use crate::diagnostics::Diagnostics;
 use crate::error::{ErrorKind, ParseError};
 use crate::lexer::{
     Lexer, RawToken, TokenKind, decode_block_string_cow, decode_single_line_string,
@@ -26,6 +27,12 @@ pub struct ParseOptions {
     /// Defaults to `256`.
     pub max_depth: usize,
     /// Maximum number of diagnostics recorded before stopping error collection.
+    ///
+    /// The first error is always recorded, so `0` behaves like `1`: a failed
+    /// parse (including a `max_tokens` or `max_comments` abort, which returns a
+    /// truncated document) is never reported as a success. Errors past the cap
+    /// are dropped without being built, so their cost does not grow with the
+    /// source size.
     ///
     /// Defaults to `100`.
     pub max_errors: usize,
@@ -308,8 +315,8 @@ pub fn parse_type(source: &str) -> Result<Type, Vec<ParseError>> {
         parser.error_unexpected(tok, "end of input");
     }
     match ty {
-        Some(t) if parser.errors.is_empty() => Ok(t),
-        _ => Err(parser.errors),
+        Some(t) if parser.diag.is_empty() => Ok(t),
+        _ => Err(parser.diag.into_vec()),
     }
 }
 
@@ -351,8 +358,8 @@ fn parse_single_value(
         parser.error_unexpected(tok, "end of input");
     }
     match value {
-        Some(v) if parser.errors.is_empty() => Ok(v),
-        _ => Err(parser.errors),
+        Some(v) if parser.diag.is_empty() => Ok(v),
+        _ => Err(parser.diag.into_vec()),
     }
 }
 
@@ -372,7 +379,7 @@ fn parse_document_in_mode(source: &str, options: ParseOptions, mode: DocumentMod
     let document = parser.parse_document(mode);
     ParseOutput {
         document,
-        errors: parser.errors,
+        errors: parser.diag.into_vec(),
         token_count: parser.token_count,
     }
 }
@@ -383,7 +390,8 @@ struct Parser<'src> {
     lexer: Lexer<'src>,
     current: RawToken,
     peeked: Option<RawToken>,
-    errors: Vec<ParseError>,
+    /// The error list: its only writer (`spec/Diagnostics.tla`).
+    diag: Diagnostics,
     options: ParseOptions,
     token_limit: usize,
     depth: usize,
@@ -394,21 +402,16 @@ struct Parser<'src> {
 impl<'src> Parser<'src> {
     fn new(source: &'src str, options: ParseOptions) -> Self {
         let mut lexer = Lexer::with_max_comments(source, options.max_comments);
-        let mut errors = Vec::new();
+        let mut diag = Diagnostics::new(options.max_errors);
         let mut token_count = 0usize;
         let token_limit = options.max_tokens.unwrap_or(usize::MAX);
-        let current = lexer.next_parser_token(
-            &mut errors,
-            options.max_errors,
-            &mut token_count,
-            token_limit,
-        );
+        let current = lexer.next_parser_token(&mut diag, &mut token_count, token_limit);
         Self {
             source,
             lexer,
             current,
             peeked: None,
-            errors,
+            diag,
             options,
             token_limit,
             depth: 0,
@@ -467,12 +470,9 @@ impl<'src> Parser<'src> {
         if self.current.kind == TokenKind::Eof {
             return self.current;
         }
-        let tok = self.lexer.next_parser_token(
-            &mut self.errors,
-            self.options.max_errors,
-            &mut self.token_count,
-            self.token_limit,
-        );
+        let tok =
+            self.lexer
+                .next_parser_token(&mut self.diag, &mut self.token_count, self.token_limit);
         self.peeked = Some(tok);
         tok
     }
@@ -486,8 +486,7 @@ impl<'src> Parser<'src> {
                 tok
             } else {
                 self.lexer.next_parser_token(
-                    &mut self.errors,
-                    self.options.max_errors,
+                    &mut self.diag,
                     &mut self.token_count,
                     self.token_limit,
                 )
@@ -554,18 +553,27 @@ impl<'src> Parser<'src> {
         self.error_unexpected(tok, &format!("'{kw}'"));
     }
 
+    /// Raise an error in the error list and keep the lexer's `report` flag in
+    /// step with its phase (the phase only changes on a raise).
+    #[inline]
+    fn raise(&mut self, build: impl FnOnce() -> ParseError) {
+        self.diag.raise(build);
+        self.lexer.sync_report(&self.diag);
+    }
+
     #[cold]
     #[inline(never)]
     fn push_error(&mut self, kind: ErrorKind, message: impl Into<String>, span: Span) {
-        if self.errors.len() < self.options.max_errors {
-            self.errors
-                .push(ParseError::new(kind, message, span, self.source));
-        }
+        let source = self.source;
+        self.raise(move || ParseError::new(kind, message, span, source));
     }
 
     #[cold]
     #[inline(never)]
     fn error_unexpected(&mut self, tok: RawToken, expected: &str) {
+        if !self.diag.wants() {
+            return; // Saturated: the error would be dropped; skip formatting it.
+        }
         let (kind, found) = if tok.kind == TokenKind::Eof {
             (ErrorKind::UnexpectedEof, "<EOF>".to_owned())
         } else {
@@ -586,16 +594,36 @@ impl<'src> Parser<'src> {
         );
     }
 
+    /// Enter the body of a nested construct opened by `open` (`{` of a
+    /// selection set or object value, `[` of a list value or list type).
+    ///
+    /// `enter_nested` / `leave_nested` are the only writers of `depth`
+    /// (`spec/Nesting.tla`, actions `Open` and `Close`). Below `max_depth` this
+    /// goes one level deeper and returns `true`; the caller parses the body and
+    /// then calls `leave_nested` on every path. At the limit it records
+    /// `RecursionLimitExceeded`, skips to the matching `close` without
+    /// recursing, leaves `depth` unchanged and returns `false`.
+    ///
+    /// A closure-taking `nested(open, close, body)` combinator encodes the
+    /// pairing in the type system but measured ~4% slower on small queries, so
+    /// the pairing is checked instead by `nesting_tests` and `leave_nested`'s
+    /// debug assertion.
     #[inline]
-    fn enter_recursion(&mut self, span: Span) -> bool {
+    fn enter_nested(&mut self, open: RawToken, close: TokenKind) -> bool {
         if self.depth >= self.options.max_depth {
-            self.recursion_limit_error(span);
+            self.refuse_nested(open, close);
             return false;
         }
         self.depth += 1;
         true
     }
 
+    #[cold]
+    #[inline(never)]
+    fn refuse_nested(&mut self, open: RawToken, close: TokenKind) {
+        self.recursion_limit_error(open.span);
+        self.skip_balanced(open.kind, close);
+    }
     #[cold]
     #[inline(never)]
     fn recursion_limit_error(&mut self, span: Span) {
@@ -609,18 +637,19 @@ impl<'src> Parser<'src> {
         );
     }
 
+    /// Leave a body entered with [`Self::enter_nested`].
     #[inline]
-    fn leave_recursion(&mut self) {
-        self.depth = self.depth.saturating_sub(1);
+    fn leave_nested(&mut self) {
+        debug_assert!(self.depth > 0, "leave_nested without enter_nested");
+        self.depth -= 1;
     }
-
     // -------------------------------------------------------------------------
     // Document & Top-level Definitions
     // -------------------------------------------------------------------------
 
     fn parse_document(&mut self, mode: DocumentMode) -> Document {
         if self.at(TokenKind::Eof) {
-            if self.errors.is_empty() {
+            if self.diag.is_empty() {
                 self.push_error(
                     ErrorKind::UnexpectedEof,
                     "expected a definition, found <EOF>",
@@ -971,8 +1000,7 @@ impl<'src> Parser<'src> {
 
     fn parse_selection_set(&mut self) -> Option<SelectionSet> {
         let open = self.expect(TokenKind::BraceL)?;
-        if !self.enter_recursion(open.span) {
-            self.skip_balanced(TokenKind::BraceL, TokenKind::BraceR);
+        if !self.enter_nested(open, TokenKind::BraceR) {
             return None;
         }
 
@@ -985,7 +1013,7 @@ impl<'src> Parser<'src> {
                     close.span,
                 );
             }
-            self.leave_recursion();
+            self.leave_nested();
             return Some(SelectionSet {
                 selections: Vec::new(),
                 span: open.span.merge(close.span),
@@ -1011,7 +1039,7 @@ impl<'src> Parser<'src> {
         let close_span = self
             .expect(TokenKind::BraceR)
             .map_or(self.current.span, |t| t.span);
-        self.leave_recursion();
+        self.leave_nested();
 
         Some(SelectionSet {
             selections,
@@ -1276,8 +1304,7 @@ impl<'src> Parser<'src> {
 
     fn parse_list_value(&mut self, const_only: bool) -> Option<Value> {
         let open = self.advance();
-        if !self.enter_recursion(open.span) {
-            self.skip_balanced(TokenKind::BracketL, TokenKind::BracketR);
+        if !self.enter_nested(open, TokenKind::BracketR) {
             return None;
         }
 
@@ -1298,7 +1325,7 @@ impl<'src> Parser<'src> {
         let close_span = self
             .expect(TokenKind::BracketR)
             .map_or(self.current.span, |t| t.span);
-        self.leave_recursion();
+        self.leave_nested();
 
         Some(Value::new(
             ValueKind::List(items),
@@ -1308,8 +1335,7 @@ impl<'src> Parser<'src> {
 
     fn parse_object_value(&mut self, const_only: bool) -> Option<Value> {
         let open = self.advance();
-        if !self.enter_recursion(open.span) {
-            self.skip_balanced(TokenKind::BraceL, TokenKind::BraceR);
+        if !self.enter_nested(open, TokenKind::BraceR) {
             return None;
         }
 
@@ -1328,7 +1354,7 @@ impl<'src> Parser<'src> {
         let close_span = self
             .expect(TokenKind::BraceR)
             .map_or(self.current.span, |t| t.span);
-        self.leave_recursion();
+        self.leave_nested();
 
         Some(Value::new(
             ValueKind::Object(fields),
@@ -1374,13 +1400,12 @@ impl<'src> Parser<'src> {
 
     fn parse_list_type(&mut self) -> Option<Type> {
         let open = self.advance();
-        if !self.enter_recursion(open.span) {
-            self.skip_balanced(TokenKind::BracketL, TokenKind::BracketR);
+        if !self.enter_nested(open, TokenKind::BracketR) {
             return None;
         }
         let inner = self.parse_type();
         let close = self.expect(TokenKind::BracketR);
-        self.leave_recursion();
+        self.leave_nested();
         let inner = inner?;
         let close_span = close.map_or(inner.span(), |t| t.span);
         Some(Type::List {
@@ -1461,9 +1486,7 @@ impl<'src> Parser<'src> {
             match decode_single_line_string(raw, tok.span, self.source) {
                 Ok(decoded) => Some(StringValue::new(decoded, false, tok.span)),
                 Err(err) => {
-                    if self.errors.len() < self.options.max_errors {
-                        self.errors.push(err);
-                    }
+                    self.raise(move || err);
                     None
                 }
             }
@@ -2523,17 +2546,17 @@ mod token_stream_tests {
     #[test]
     fn token_limit_abort_is_absorbing() {
         let mut lexer = Lexer::new("a b c");
-        let mut errors = Vec::new();
+        let mut errors = Diagnostics::new(100);
         let mut count = 0usize;
-        let first = lexer.next_parser_token(&mut errors, 100, &mut count, 1);
+        let first = lexer.next_parser_token(&mut errors, &mut count, 1);
         assert_eq!(first.kind, TokenKind::Name);
-        let abort = lexer.next_parser_token(&mut errors, 100, &mut count, 1);
+        let abort = lexer.next_parser_token(&mut errors, &mut count, 1);
         assert_eq!(abort.kind, TokenKind::Eof);
-        assert_eq!(errors.len(), 1);
-        let again = lexer.next_parser_token(&mut errors, 100, &mut count, 1);
+        assert_eq!(errors.as_slice().len(), 1);
+        let again = lexer.next_parser_token(&mut errors, &mut count, 1);
         assert_eq!(again.kind, TokenKind::Eof);
         assert_eq!(
-            errors.len(),
+            errors.as_slice().len(),
             1,
             "abort re-lexed and recorded a duplicate error"
         );
@@ -2545,10 +2568,10 @@ mod token_stream_tests {
         let mut p = Parser::new("a b c", opts(Some(1)));
         p.advance();
         assert!(p.at(TokenKind::Eof));
-        assert_eq!(p.errors.len(), 1);
+        assert_eq!(p.diag.as_slice().len(), 1);
         assert_eq!(p.peek().kind, TokenKind::Eof);
         assert_eq!(
-            p.errors.len(),
+            p.diag.as_slice().len(),
             1,
             "peek past abort recorded a duplicate error"
         );
@@ -2591,7 +2614,8 @@ mod token_stream_tests {
     fn token_stream_conforms_to_spec() {
         const LEXEMES: [&str; 4] = ["a ", "1 ", "#c\n", "' "]; // tok, lit, cmt, err
         fn limit_errors(p: &Parser<'_>) -> usize {
-            p.errors
+            p.diag
+                .as_slice()
                 .iter()
                 .filter(|e| {
                     matches!(
@@ -2603,7 +2627,7 @@ mod token_stream_tests {
         }
         fn explore(p: &Parser<'_>, consumed: usize, ended: bool, depth: usize, limit: usize) {
             // AtMostOneLimitError, TokenCountWithinLimit, TokenIndexIsPosition
-            assert!(limit_errors(p) <= 1, "{:?}", p.errors);
+            assert!(limit_errors(p) <= 1, "{:?}", p.diag);
             assert!(p.token_count <= limit);
             let at_tok = usize::from(p.current.kind != TokenKind::Eof);
             assert_eq!(p.token_index(), consumed + at_tok, "{:?}", p.source);
@@ -2613,7 +2637,7 @@ mod token_stream_tests {
             for op in 0..2 {
                 let mut q = Parser {
                     lexer: p.lexer.clone(),
-                    errors: p.errors.clone(),
+                    diag: p.diag.clone(),
                     ..*p
                 };
                 let was_eof = q.current.kind == TokenKind::Eof;
@@ -2660,6 +2684,126 @@ mod token_stream_tests {
                     let ended = p.current.kind == TokenKind::Eof;
                     explore(&p, 0, ended, 6, max_tokens);
                 }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod nesting_tests {
+    use super::*;
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Tok {
+        Open,
+        Close,
+        X,
+    }
+
+    /// `spec/Nesting.tla`, run deterministically over one source: returns the
+    /// number of `RecursionLimitExceeded` errors, and checks the spec's
+    /// invariants along the way.
+    fn spec_limit_errors(src: &[Tok], max_depth: usize) -> usize {
+        #[derive(PartialEq)]
+        enum Frame {
+            Set,
+            Skip,
+        }
+        let (mut i, mut depth, mut skip_n, mut limit_errs) = (0, 0usize, 0usize, 0);
+        let mut stack: Vec<Frame> = Vec::new();
+        loop {
+            let sets = stack.iter().filter(|f| **f == Frame::Set).count();
+            assert_eq!(depth, sets, "DepthIsNesting");
+            assert!(sets <= max_depth, "NativeStackBounded");
+            let cur = src.get(i).copied();
+            match (stack.last(), cur) {
+                (Some(Frame::Skip), None) => {
+                    stack.pop();
+                }
+                (Some(Frame::Skip), Some(t)) => {
+                    i += 1;
+                    match t {
+                        Tok::Open => skip_n += 1,
+                        Tok::Close => {
+                            skip_n -= 1;
+                            if skip_n == 0 {
+                                stack.pop();
+                            }
+                        }
+                        Tok::X => {}
+                    }
+                }
+                (Some(Frame::Set), None | Some(Tok::Close)) => {
+                    i += usize::from(cur.is_some());
+                    stack.pop();
+                    depth -= 1;
+                }
+                (None, None) => {
+                    assert_eq!(depth, 0, "DepthZeroBetweenDefinitions");
+                    return limit_errs;
+                }
+                (_, Some(Tok::Open)) => {
+                    i += 1;
+                    if depth >= max_depth {
+                        limit_errs += 1;
+                        stack.push(Frame::Skip);
+                        skip_n = 1;
+                    } else {
+                        depth += 1;
+                        stack.push(Frame::Set);
+                    }
+                }
+                (_, Some(_)) => i += 1,
+            }
+        }
+    }
+
+    /// Pins `enter_nested` / `leave_nested` to `spec/Nesting.tla`: every selection-set
+    /// document of up to 6 lexemes over `a {` (open), `}` (close) and `a`
+    /// (anything else), for `max_depth` 0..=3, parses to the spec's number of
+    /// `RecursionLimitExceeded` errors and leaves `depth` at 0.
+    #[test]
+    fn nesting_conforms_to_spec() {
+        const TOKS: [(Tok, &str); 3] = [(Tok::Open, "a {"), (Tok::Close, "}"), (Tok::X, "a")];
+        let mut sources: Vec<Vec<Tok>> = vec![vec![]];
+        let mut frontier: Vec<Vec<Tok>> = vec![vec![]];
+        for _ in 0..6 {
+            let mut next = Vec::new();
+            for prefix in &frontier {
+                for (t, _) in TOKS {
+                    let mut s = prefix.clone();
+                    s.push(t);
+                    next.push(s);
+                }
+            }
+            sources.extend(next.iter().cloned());
+            frontier = next;
+        }
+        for src in &sources {
+            let text: Vec<&str> = src
+                .iter()
+                .map(|t| TOKS.iter().find(|(k, _)| k == t).map_or("", |(_, s)| *s))
+                .collect();
+            let text = text.join(" ");
+            for max_depth in 0..=3 {
+                let options = ParseOptions {
+                    max_depth,
+                    ..ParseOptions::default()
+                };
+                let mut p = Parser::new(&text, options);
+                p.parse_document(DocumentMode::Any);
+                assert_eq!(p.depth, 0, "{text:?} max_depth={max_depth}");
+                let limit_errors = p
+                    .diag
+                    .as_slice()
+                    .iter()
+                    .filter(|e| e.kind == ErrorKind::RecursionLimitExceeded)
+                    .count();
+                assert_eq!(
+                    limit_errors,
+                    spec_limit_errors(src, max_depth),
+                    "{text:?} max_depth={max_depth}"
+                );
             }
         }
     }
