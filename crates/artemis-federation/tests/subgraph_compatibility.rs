@@ -9,9 +9,10 @@
 //! executed through `artemis-core`.
 //!
 //! What is *not* covered here: composing the SDL with the other two
-//! subgraphs and running the queries through a real router (see
-//! `scripts/compose-compat.sh` and the `#[ignore]`d `rover_composes` test),
-//! and the optional `ftv1` inline-tracing check.
+//! subgraphs and running the queries through a real router (the
+//! `#[ignore]`d `rover_composes` test composes this subgraph's SDL with
+//! `rover` when it is installed), and the optional `ftv1` inline-tracing
+//! check.
 
 mod common;
 

@@ -1,0 +1,84 @@
+//! Deterministic allocation-counting harness for `artemis-federation`.
+//!
+//! Reports allocation counts and bytes for subgraph transformation and
+//! build, `_service { sdl }`, and `_entities` routing / `_Any` coercion,
+//! with `_entities` rows normalised per representation.
+//!
+//! Run with:
+//! `cargo bench -p artemis-federation --bench allocs`
+
+mod support;
+
+use std::hint::black_box;
+
+use artemis_bench::alloc::{CountingAllocator, measure_allocs, print_alloc_table};
+use artemis_bench::corpora::federation::{ENTITIES_QUERY, EntityMix, PRODUCTS_SDL};
+use artemis_bench::corpora::graphql;
+use artemis_core::{ExecutionRequest, execute_document};
+use artemis_federation::{SubgraphBuilder, transform_sdl};
+use artemis_parser::parse;
+
+#[global_allocator]
+static ALLOC: CountingAllocator = CountingAllocator;
+
+fn main() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let medium_sdl = graphql::medium_sdl();
+    let subgraph = support::products_subgraph();
+    let entities_doc = parse(ENTITIES_QUERY).into_result().unwrap();
+    let service_doc = parse("{ _service { sdl } }").into_result().unwrap();
+    let plain = ExecutionRequest::new("").validate(false);
+
+    let mut rows: Vec<(String, u64, _)> = Vec::new();
+
+    let (_, r) = measure_allocs(|| black_box(transform_sdl(black_box(PRODUCTS_SDL)).unwrap()));
+    rows.push(("transform products".to_owned(), 1, r));
+    let (_, r) = measure_allocs(|| black_box(transform_sdl(black_box(&medium_sdl)).unwrap()));
+    rows.push(("transform medium_sdl".to_owned(), 1, r));
+    let (_, r) = measure_allocs(|| {
+        black_box(
+            SubgraphBuilder::new()
+                .add_sdl(PRODUCTS_SDL)
+                .build()
+                .unwrap(),
+        )
+    });
+    rows.push(("build products".to_owned(), 1, r));
+    let (_, r) =
+        measure_allocs(|| black_box(SubgraphBuilder::new().add_sdl(&medium_sdl).build().unwrap()));
+    rows.push(("build medium_sdl".to_owned(), 1, r));
+
+    let (_, r) = measure_allocs(|| {
+        rt.block_on(async {
+            black_box(execute_document(subgraph.schema(), &service_doc, &plain).await)
+        })
+    });
+    rows.push(("_service { sdl } products".to_owned(), 1, r));
+
+    for mix in [
+        EntityMix::SingleType,
+        EntityMix::MixedTypes,
+        EntityMix::Requires,
+    ] {
+        for n in [1_usize, 100, 1000] {
+            let req = support::entities_request(n, mix);
+            let (resp, r) = measure_allocs(|| {
+                rt.block_on(async {
+                    black_box(execute_document(subgraph.schema(), &entities_doc, &req).await)
+                })
+            });
+            assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+            rows.push((
+                format!("_entities {} x{n} (per rep)", mix.label()),
+                n as u64,
+                r,
+            ));
+        }
+    }
+
+    println!("\n=== artemis-federation deterministic allocation report ===");
+    let table: Vec<_> = rows.iter().map(|(n, o, r)| (n.as_str(), *o, *r)).collect();
+    print_alloc_table(&table);
+}
