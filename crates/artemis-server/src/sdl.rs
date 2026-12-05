@@ -5,10 +5,10 @@
 //! schema so that resolver problems are still reported when the schema
 //! itself has errors: one failed build lists everything.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
 
-use artemis_core::Value;
+use artemis_core::{OrderedMap, Value};
 use artemis_parser as ast;
 
 use crate::diagnostics::{Diagnostic, DiagnosticCode};
@@ -117,8 +117,8 @@ impl IndexedType {
 /// extensions merged across all sources).
 #[derive(Debug, Default)]
 pub(crate) struct SchemaIndex {
-    order: Vec<String>,
-    types: HashMap<String, IndexedType>,
+    /// Types in declaration order (one owned name per type).
+    types: OrderedMap<String, IndexedType>,
     roots: [Option<String>; 3],
     pub(crate) directive_definitions: HashSet<String>,
     pub(crate) federation_detected: bool,
@@ -168,7 +168,10 @@ fn has_key(directives: &[ast::Directive]) -> bool {
 
 impl SchemaIndex {
     pub(crate) fn new(docs: &[ast::Document]) -> Self {
-        let mut index = Self::default();
+        let mut index = Self {
+            types: OrderedMap::with_capacity(docs.iter().map(|d| d.definitions.len()).sum()),
+            ..Self::default()
+        };
         let mut explicit_roots = false;
         for doc in docs {
             for def in &doc.definitions {
@@ -215,15 +218,16 @@ impl SchemaIndex {
 
     fn entry(&mut self, name: &str, kind: Kind) -> &mut IndexedType {
         if !self.types.contains_key(name) {
-            self.order.push(name.to_owned());
+            self.types.insert(
+                name.to_owned(),
+                IndexedType {
+                    kind,
+                    fields: Vec::new(),
+                    implements: Vec::new(),
+                },
+            );
         }
-        self.types
-            .entry(name.to_owned())
-            .or_insert_with(|| IndexedType {
-                kind,
-                fields: Vec::new(),
-                implements: Vec::new(),
-            })
+        self.types.get_mut(name).expect("inserted above")
     }
 
     fn add_type(&mut self, def: &ast::TypeDefinition) {
@@ -292,13 +296,11 @@ impl SchemaIndex {
 
     /// Types in declaration order.
     pub(crate) fn types(&self) -> impl Iterator<Item = (&str, &IndexedType)> {
-        self.order
-            .iter()
-            .filter_map(|n| self.types.get(n).map(|t| (n.as_str(), t)))
+        self.types.iter().map(|(n, t)| (n.as_str(), t))
     }
 
     pub(crate) fn type_names(&self) -> impl Iterator<Item = &str> {
-        self.order.iter().map(String::as_str)
+        self.types.keys().map(String::as_str)
     }
 
     pub(crate) fn root(&self, op: ast::OperationType) -> Option<&str> {
