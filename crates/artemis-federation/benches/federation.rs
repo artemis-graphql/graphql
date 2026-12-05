@@ -96,7 +96,7 @@ fn bench_entities(c: &mut Criterion) {
                 b.iter(|| {
                     rt.block_on(async {
                         let resp = execute_document(subgraph.schema(), &doc, req).await;
-                        debug_assert!(resp.errors.is_empty());
+                        debug_assert!(resp.errors.is_empty(), "{:?}", resp.errors);
                         black_box(resp)
                     })
                 });

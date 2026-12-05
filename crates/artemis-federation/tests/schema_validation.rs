@@ -43,12 +43,12 @@ fn key_field_sets_are_validated() {
         [ErrorCode::KeyFieldsSelectInvalidType]
     );
     // Keys on extensions and nested keys work.
-    assert!(
-        codes(&format!(
+    {
+        let found = codes(&format!(
             "{FED} type Query {{ a: Int }} type T {{ id: ID! v: V }} type V {{ id: ID! }} extend type T @key(fields: \"v {{ id }}\")"
-        ))
-        .is_empty()
-    );
+        ));
+        assert!(found.is_empty(), "{found:?}");
+    }
 }
 
 #[test]
@@ -104,13 +104,13 @@ fn requires_and_provides_are_validated() {
         [ErrorCode::InvalidDirectiveArgument]
     );
     // A type-level @external makes its fields external.
-    assert!(
-        codes(&ok.replace(
+    {
+        let found = codes(&ok.replace(
             "name: String @external }",
-            "name: String }\nextend type U @external"
-        ))
-        .is_empty()
-    );
+            "name: String }\nextend type U @external",
+        ));
+        assert!(found.is_empty(), "{found:?}");
+    }
 }
 
 #[test]
@@ -133,14 +133,17 @@ fn unknown_directives_are_reported_with_import_hints() {
     assert!(err.diagnostics[1].message.contains("@bogus"));
 
     // Namespaced federation directives are defined without import.
-    assert!(
-        codes(&format!(
+    {
+        let found = codes(&format!(
             "{FED} type Query {{ a: Int @federation__tag(name: \"x\") @federation__inaccessible }}"
-        ))
-        .is_empty()
-    );
+        ));
+        assert!(found.is_empty(), "{found:?}");
+    }
     // Federation v1 does not check unknown directives (no @link, no definitions to check against).
-    assert!(codes("type Query { a: Int @whatever }").is_empty());
+    {
+        let found = codes("type Query { a: Int @whatever }");
+        assert!(found.is_empty(), "{found:?}");
+    }
 }
 
 #[test]
@@ -152,7 +155,10 @@ fn compose_directive_rules() {
       directive @custom on OBJECT
       directive @local on OBJECT
       type Query { a: Int }"#;
-    assert!(codes(&base.replace("NAME", "@custom")).is_empty());
+    {
+        let found = codes(&base.replace("NAME", "@custom"));
+        assert!(found.is_empty(), "{found:?}");
+    }
     for bad in ["custom", "@missing", "@local", "@key", "@deprecated"] {
         assert_eq!(
             codes(&base.replace("NAME", bad)),
