@@ -30,7 +30,10 @@ use artemis_server::{Ctx, EntityCtx, Error, Request, Server, ServerBuilder, Valu
 #[path = "../../tests/snapshots/bench_runtime.rs"]
 pub mod generated;
 
-use generated::{Author, Product, ProductKey, QueryProductArgs, QueryProductsArgs, ResolverFuture};
+use generated::{
+    Author, Listing, ListingStatus, Product, ProductKey, QueryListingsArgs, QueryProductArgs,
+    QueryProductsArgs, ResolverFuture,
+};
 
 pub const SDL: &str = include_str!("../../tests/fixtures/bench_runtime.graphql");
 
@@ -39,6 +42,20 @@ pub const SDL: &str = include_str!("../../tests/fixtures/bench_runtime.graphql")
 pub struct Record {
     id: String,
     name: String,
+    price: i64,
+    author_id: String,
+}
+
+/// A richer 9-field catalog listing for parent-heavy and conversion workloads.
+#[derive(Debug, Clone)]
+pub struct ListingRecord {
+    id: String,
+    sku: String,
+    title: String,
+    description: String,
+    category: String,
+    currency: String,
+    status: ListingStatus,
     price: i64,
     author_id: String,
 }
@@ -53,6 +70,7 @@ pub struct AuthorRecord {
 /// The in-memory store.
 pub struct Store {
     products: Vec<Record>,
+    listings: Vec<ListingRecord>,
 }
 
 impl Store {
@@ -65,7 +83,27 @@ impl Store {
                 author_id: format!("a{}", i % 8),
             })
             .collect();
-        Arc::new(Self { products })
+        let categories = ["books", "electronics", "home", "garden"];
+        let statuses = [
+            ListingStatus::Active,
+            ListingStatus::Active,
+            ListingStatus::Draft,
+            ListingStatus::Archived,
+        ];
+        let listings = (0..n)
+            .map(|i| ListingRecord {
+                id: format!("l{i}"),
+                sku: format!("SKU-{i:04}"),
+                title: format!("Listing Title {i}"),
+                description: format!("Detailed catalog description for listing number {i}"),
+                category: categories[i % categories.len()].to_owned(),
+                currency: "USD".to_owned(),
+                status: statuses[i % statuses.len()],
+                price: i64::try_from(10 + (i * 11 % 200)).unwrap(),
+                author_id: format!("a{}", i % 8),
+            })
+            .collect();
+        Arc::new(Self { products, listings })
     }
 
     fn get(&self, id: &str) -> Option<&Record> {
@@ -80,6 +118,24 @@ impl Store {
                     && contains.is_none_or(|c| p.name.contains(c))
             })
             .take(first)
+            .collect()
+    }
+
+    fn list_listings(
+        &self,
+        limit: usize,
+        status: Option<ListingStatus>,
+        min_price: Option<i64>,
+        search: Option<&str>,
+    ) -> Vec<&ListingRecord> {
+        self.listings
+            .iter()
+            .filter(|l| {
+                status.is_none_or(|s| l.status == s)
+                    && min_price.is_none_or(|m| l.price >= m)
+                    && search.is_none_or(|q| l.title.contains(q))
+            })
+            .take(limit)
             .collect()
     }
 }
@@ -135,6 +191,14 @@ fn label(name: &str, price: i64) -> String {
     format!("{name} (${price})")
 }
 
+fn summary(title: &str, category: &str) -> String {
+    format!("[{category}] {title}")
+}
+
+fn badge(currency: &str, price: i64) -> String {
+    format!("{currency} {price}")
+}
+
 fn base(store: &Arc<Store>) -> ServerBuilder {
     Server::builder()
         .app_data_arc(Arc::clone(store))
@@ -155,12 +219,27 @@ fn record_value(r: &Record) -> Value {
     ])
 }
 
+fn listing_value(r: &ListingRecord) -> Value {
+    Value::object([
+        ("id", Value::from(r.id.as_str())),
+        ("sku", Value::from(r.sku.as_str())),
+        ("title", Value::from(r.title.as_str())),
+        ("description", Value::from(r.description.as_str())),
+        ("category", Value::from(r.category.as_str())),
+        ("currency", Value::from(r.currency.as_str())),
+        ("status", Value::Enum(r.status.graphql_name().to_owned())),
+        ("price", Value::Int(r.price)),
+        ("authorId", Value::from(r.author_id.as_str())),
+    ])
+}
+
 fn author_value(a: AuthorRecord) -> Value {
     Value::object([("id", Value::from(a.id)), ("name", Value::from(a.name))])
 }
 
 /// The registrations written by hand against the dynamic API: values in,
 /// values out, parents read field by field.
+#[allow(clippy::too_many_lines)]
 pub fn dynamic(store: &Arc<Store>) -> Server {
     base(store)
         .sdl(SDL)
@@ -188,6 +267,38 @@ pub fn dynamic(store: &Arc<Store>) -> Server {
                     .collect(),
             ))
         })
+        .query("listings", |ctx| {
+            let filter = ctx.arg_value("filter").and_then(Value::as_object);
+            let status = match filter.and_then(|f| f.get("status")) {
+                Some(Value::Null) => None,
+                Some(v) => Some(match v.as_str() {
+                    Some("DRAFT") => ListingStatus::Draft,
+                    Some("ACTIVE") => ListingStatus::Active,
+                    Some("ARCHIVED") => ListingStatus::Archived,
+                    _ => return Err(Error::new("unknown ListingStatus")),
+                }),
+                None => Some(ListingStatus::Active),
+            };
+            let min_price = match filter.and_then(|f| f.get("minPrice")) {
+                Some(Value::Null) => None,
+                Some(v) => v.as_i64(),
+                None => Some(0),
+            };
+            let limit = match filter.and_then(|f| f.get("limit")) {
+                Some(Value::Null) | None => 50,
+                Some(v) => v.as_i64().unwrap_or(50),
+            };
+            let search = filter.and_then(|f| f.get("search")).and_then(Value::as_str);
+            let store = ctx.try_data::<Store>()?;
+            let limit = usize::try_from(limit).unwrap_or(0);
+            Ok(Value::List(
+                store
+                    .list_listings(limit, status, min_price, search)
+                    .into_iter()
+                    .map(listing_value)
+                    .collect(),
+            ))
+        })
         .query("viewer", |ctx| {
             Ok(ctx.data::<Viewer>().map(|v| v.0.clone()))
         })
@@ -197,6 +308,27 @@ pub fn dynamic(store: &Arc<Store>) -> Server {
             Ok(label(&name, price))
         })
         .resolver_async("Product", "author", |ctx| {
+            let loader = ctx.loader::<String, AuthorLoader>();
+            let id = ctx.parent_as::<String>("authorId");
+            async move {
+                let id = id?;
+                let author = loader?.load(id.clone()).await?;
+                author
+                    .map(author_value)
+                    .ok_or_else(|| Error::internal_message(format!("no author {id}")))
+            }
+        })
+        .resolver("Listing", "summary", |ctx| {
+            let title = ctx.parent_as::<String>("title")?;
+            let category = ctx.parent_as::<String>("category")?;
+            Ok(summary(&title, &category))
+        })
+        .resolver("Listing", "badge", |ctx| {
+            let currency = ctx.parent_as::<String>("currency")?;
+            let price = ctx.parent_as::<i64>("price")?;
+            Ok(badge(&currency, price))
+        })
+        .resolver_async("Listing", "author", |ctx| {
             let loader = ctx.loader::<String, AuthorLoader>();
             let id = ctx.parent_as::<String>("authorId");
             async move {
@@ -239,6 +371,20 @@ fn product(r: &Record) -> Product {
     }
 }
 
+fn listing(r: &ListingRecord) -> Listing {
+    Listing {
+        id: r.id.clone(),
+        sku: r.sku.clone(),
+        title: r.title.clone(),
+        description: r.description.clone(),
+        category: r.category.clone(),
+        currency: r.currency.clone(),
+        status: r.status,
+        price: i32::try_from(r.price).unwrap_or(i32::MAX),
+        author_id: r.author_id.clone(),
+    }
+}
+
 /// The same resolvers, implementing the generated traits.
 pub struct Generated;
 
@@ -261,6 +407,21 @@ impl generated::QueryResolvers for Generated {
             .collect())
     }
 
+    fn listings(&self, ctx: &Ctx<'_>, args: QueryListingsArgs) -> Result<Vec<Listing>, Error> {
+        let (status, min_price, limit, search) = args
+            .filter
+            .map_or((Some(ListingStatus::Active), Some(0), 50, None), |f| {
+                (f.status, f.min_price, f.limit.unwrap_or(50), f.search)
+            });
+        let store = ctx.try_data::<Store>()?;
+        let limit = usize::try_from(limit).unwrap_or(0);
+        Ok(store
+            .list_listings(limit, status, min_price.map(i64::from), search.as_deref())
+            .into_iter()
+            .map(listing)
+            .collect())
+    }
+
     fn viewer(&self, ctx: &Ctx<'_>) -> Result<Option<String>, Error> {
         Ok(ctx.data::<Viewer>().map(|v| v.0.clone()))
     }
@@ -272,6 +433,30 @@ impl generated::ProductResolvers for Generated {
     }
 
     fn author(&self, ctx: &Ctx<'_>, parent: Product) -> ResolverFuture<Author> {
+        let loader = ctx.loader::<String, AuthorLoader>();
+        Box::pin(async move {
+            let id = parent.author_id;
+            let author = loader?.load(id.clone()).await?;
+            author
+                .map(|a| Author {
+                    id: a.id,
+                    name: a.name,
+                })
+                .ok_or_else(|| Error::internal_message(format!("no author {id}")))
+        })
+    }
+}
+
+impl generated::ListingResolvers for Generated {
+    fn summary(&self, _: &Ctx<'_>, parent: Listing) -> Result<String, Error> {
+        Ok(summary(&parent.title, &parent.category))
+    }
+
+    fn badge(&self, _: &Ctx<'_>, parent: Listing) -> Result<String, Error> {
+        Ok(badge(&parent.currency, i64::from(parent.price)))
+    }
+
+    fn author(&self, ctx: &Ctx<'_>, parent: Listing) -> ResolverFuture<Author> {
         let loader = ctx.loader::<String, AuthorLoader>();
         Box::pin(async move {
             let id = parent.author_id;
@@ -345,6 +530,21 @@ impl Workload {
                     "{{ _entities(representations: [{}]) {{ ... on Product {{ id label }} }} }}",
                     reps.join(", ")
                 ),
+                viewer: false,
+            },
+            Self {
+                name: "parent-heavy list (sync)",
+                query: "{ listings(filter: {}) { summary badge } }".into(),
+                viewer: false,
+            },
+            Self {
+                name: "parent-heavy list (async)",
+                query: "{ listings(filter: {}) { author { name } } }".into(),
+                viewer: false,
+            },
+            Self {
+                name: "input defaults + enum",
+                query: "{ listings(filter: {}) { id status } }".into(),
                 viewer: false,
             },
         ]

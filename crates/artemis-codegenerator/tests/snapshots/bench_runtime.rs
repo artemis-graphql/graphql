@@ -23,12 +23,97 @@ use std::pin::Pin;
 use std::sync::Arc;
 use artemis_server::{
     Ctx, EntityCtx, Error, FromValue, IntoValue, OrderedMap, Registration, Representation,
-    ServerBuilder, Value, codes, input_field, input_object,
+    ServerBuilder, Value, codes, enum_value, input_field, input_object, unknown_enum_value,
 };
+
+// ----------------------------------------------------------------------
+// Enums
+// ----------------------------------------------------------------------
+
+/// The GraphQL enum `ListingStatus`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ListingStatus {
+    /// `DRAFT`
+    Draft,
+    /// `ACTIVE`
+    Active,
+    /// `ARCHIVED`
+    Archived,
+}
+
+impl ListingStatus {
+    /// The GraphQL name of this value.
+    pub const fn graphql_name(self) -> &'static str {
+        match self {
+            Self::Draft => "DRAFT",
+            Self::Active => "ACTIVE",
+            Self::Archived => "ARCHIVED",
+        }
+    }
+}
+
+impl FromValue for ListingStatus {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        match enum_value(value, "ListingStatus")? {
+            "DRAFT" => Ok(Self::Draft),
+            "ACTIVE" => Ok(Self::Active),
+            "ARCHIVED" => Ok(Self::Archived),
+            other => Err(unknown_enum_value("ListingStatus", other)),
+        }
+    }
+}
+
+impl IntoValue for ListingStatus {
+    fn into_value(self) -> Value {
+        Value::Enum(self.graphql_name().to_owned())
+    }
+}
 
 // ----------------------------------------------------------------------
 // Input objects
 // ----------------------------------------------------------------------
+
+/// The GraphQL input object `ListingFilter`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ListingFilter {
+    /// The field `status`.
+    ///
+    /// Default: `ACTIVE`.
+    pub status: Option<ListingStatus>,
+    /// The field `minPrice`.
+    ///
+    /// Default: `0`.
+    pub min_price: Option<i32>,
+    /// The field `limit`.
+    ///
+    /// Default: `50`.
+    pub limit: Option<i32>,
+    /// The field `search`.
+    pub search: Option<String>,
+}
+
+impl IntoValue for ListingFilter {
+    fn into_value(self) -> Value {
+        Value::object([
+            ("status", self.status.into_value()),
+            ("minPrice", self.min_price.into_value()),
+            ("limit", self.limit.into_value()),
+            ("search", self.search.into_value()),
+        ])
+    }
+}
+
+impl FromValue for ListingFilter {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        let object = input_object(value, "ListingFilter")?;
+        Ok(Self {
+            status: input_field_or_default(object, "ListingFilter", "status", || Value::Enum("ACTIVE".to_owned()))?,
+            min_price: input_field_or_default(object, "ListingFilter", "minPrice", || Value::Int(0))?,
+            limit: input_field_or_default(object, "ListingFilter", "limit", || Value::Int(50))?,
+            search: input_field(object, "ListingFilter", "search")?,
+        })
+    }
+}
 
 /// The GraphQL input object `ProductFilter`.
 #[derive(Debug, Clone, PartialEq)]
@@ -83,6 +168,62 @@ impl FromValue for Author {
         Ok(Self {
             id: input_field(object, "Author", "id")?,
             name: input_field(object, "Author", "name")?,
+        })
+    }
+}
+
+/// The GraphQL object type `Listing`. Resolved by [`ListingResolvers`]: `summary`, `badge`, `author`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Listing {
+    /// The field `id`.
+    pub id: String,
+    /// The field `sku`.
+    pub sku: String,
+    /// The field `title`.
+    pub title: String,
+    /// The field `description`.
+    pub description: String,
+    /// The field `category`.
+    pub category: String,
+    /// The field `currency`.
+    pub currency: String,
+    /// The field `status`.
+    pub status: ListingStatus,
+    /// The field `price`.
+    pub price: i32,
+    /// Not in the schema: carried in the object value as `authorId` for resolvers to read (`Config::extra_field`).
+    pub author_id: String,
+}
+
+impl IntoValue for Listing {
+    fn into_value(self) -> Value {
+        Value::object([
+            ("id", self.id.into_value()),
+            ("sku", self.sku.into_value()),
+            ("title", self.title.into_value()),
+            ("description", self.description.into_value()),
+            ("category", self.category.into_value()),
+            ("currency", self.currency.into_value()),
+            ("status", self.status.into_value()),
+            ("price", self.price.into_value()),
+            ("authorId", self.author_id.into_value()),
+        ])
+    }
+}
+
+impl FromValue for Listing {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        let object = input_object(value, "Listing")?;
+        Ok(Self {
+            id: input_field(object, "Listing", "id")?,
+            sku: input_field(object, "Listing", "sku")?,
+            title: input_field(object, "Listing", "title")?,
+            description: input_field(object, "Listing", "description")?,
+            category: input_field(object, "Listing", "category")?,
+            currency: input_field(object, "Listing", "currency")?,
+            status: input_field(object, "Listing", "status")?,
+            price: input_field(object, "Listing", "price")?,
+            author_id: input_field(object, "Listing", "authorId")?,
         })
     }
 }
@@ -186,12 +327,40 @@ impl QueryProductsArgs {
     }
 }
 
+/// The arguments of `Query.listings`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueryListingsArgs {
+    /// The argument `filter`.
+    pub filter: Option<ListingFilter>,
+}
+
+impl QueryListingsArgs {
+    /// Read the arguments from a resolver's context (the executor has already applied their defaults).
+    pub fn from_ctx(ctx: &Ctx<'_>) -> Result<Self, Error> {
+        Ok(Self {
+            filter: ctx.arg("filter")?,
+        })
+    }
+}
+
 // ----------------------------------------------------------------------
 // Resolver traits and registration
 // ----------------------------------------------------------------------
 
 /// The future an async resolver method returns: boxed, `Send` and `'static`, so it cannot borrow `self` or the context — take what it needs (arguments, `ctx.loader()`, `ctx.data_arc()`) before the `async move` block, and return `Box::pin(async move { .. })`.
 pub type ResolverFuture<T> = Pin<Box<dyn Future<Output = Result<T, Error>> + Send + 'static>>;
+
+/// Resolvers of `Listing`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
+pub trait ListingResolvers {
+    /// Resolves `Listing.summary: String!`.
+    fn summary(&self, ctx: &Ctx<'_>, parent: Listing) -> Result<String, Error>;
+
+    /// Resolves `Listing.badge: String!`.
+    fn badge(&self, ctx: &Ctx<'_>, parent: Listing) -> Result<String, Error>;
+
+    /// Resolves `Listing.author: Author!`.
+    fn author(&self, ctx: &Ctx<'_>, parent: Listing) -> ResolverFuture<Author>;
+}
 
 /// Resolvers of `Product`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait ProductResolvers {
@@ -220,15 +389,28 @@ pub trait QueryResolvers {
     /// Resolves `Query.products: [Product!]!`.
     fn products(&self, ctx: &Ctx<'_>, args: QueryProductsArgs) -> Result<Vec<Product>, Error>;
 
+    /// Resolves `Query.listings: [Listing!]!`.
+    fn listings(&self, ctx: &Ctx<'_>, args: QueryListingsArgs) -> Result<Vec<Listing>, Error>;
+
     /// Resolves `Query.viewer: String`.
     fn viewer(&self, ctx: &Ctx<'_>) -> Result<Option<String>, Error>;
 }
 
 /// Every resolver trait of the schema: [`register`] takes one value implementing all of them. A missing trait implementation is a compile error at the `register` call naming the trait.
-pub trait Resolvers: ProductResolvers + ProductEntity + QueryResolvers + Send + Sync + 'static {}
+pub trait Resolvers:
+    ListingResolvers
+    + ProductResolvers
+    + ProductEntity
+    + QueryResolvers
+    + Send
+    + Sync
+    + 'static
+{
+}
 
 impl<T> Resolvers for T where
-    T: ProductResolvers
+    T: ListingResolvers
+        + ProductResolvers
         + ProductEntity
         + QueryResolvers
         + Send
@@ -245,6 +427,7 @@ pub fn register_schema(builder: ServerBuilder) -> ServerBuilder {
 type Query {
   product(id: ID!): Product
   products(first: Int = 10, filter: ProductFilter): [Product!]!
+  listings(filter: ListingFilter): [Listing!]!
   viewer: String
 }
 
@@ -256,6 +439,26 @@ type Product @key(fields: "id") {
   author: Author!
 }
 
+type Listing {
+  id: ID!
+  sku: String!
+  title: String!
+  description: String!
+  category: String!
+  currency: String!
+  status: ListingStatus!
+  price: Int!
+  summary: String!
+  badge: String!
+  author: Author!
+}
+
+enum ListingStatus {
+  DRAFT
+  ACTIVE
+  ARCHIVED
+}
+
 type Author {
   id: ID!
   name: String!
@@ -265,7 +468,39 @@ input ProductFilter {
   minPrice: Int
   nameContains: String
 }
+
+input ListingFilter {
+  status: ListingStatus = ACTIVE
+  minPrice: Int = 0
+  limit: Int = 50
+  search: String
+}
 "#)
+}
+
+/// Register the resolvers of [`ListingResolvers`] with `builder`.
+pub fn register_listing<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+where
+    R: ListingResolvers + Send + Sync + 'static,
+{
+    let builder = builder.resolver("Listing", "summary", {
+        let resolvers = Arc::clone(&resolvers);
+        move |ctx| {
+            let parent = Listing::from_value(ctx.parent())?;
+            resolvers.summary(&ctx, parent)
+        }
+    });
+    let builder = builder.resolver("Listing", "badge", {
+        let resolvers = Arc::clone(&resolvers);
+        move |ctx| {
+            let parent = Listing::from_value(ctx.parent())?;
+            resolvers.badge(&ctx, parent)
+        }
+    });
+    builder.resolver_async("Listing", "author", move |ctx| {
+        let call = Listing::from_value(ctx.parent()).map(|parent| resolvers.author(&ctx, parent));
+        async move { call?.await }
+    })
 }
 
 /// Register the resolvers of [`ProductResolvers`] with `builder`.
@@ -317,6 +552,13 @@ where
             resolvers.products(&ctx, args)
         }
     });
+    let builder = builder.resolver("Query", "listings", {
+        let resolvers = Arc::clone(&resolvers);
+        move |ctx| {
+            let args = QueryListingsArgs::from_ctx(&ctx)?;
+            resolvers.listings(&ctx, args)
+        }
+    });
     builder.resolver("Query", "viewer", move |ctx| resolvers.viewer(&ctx))
 }
 
@@ -329,9 +571,24 @@ pub fn register<R: Resolvers>(resolvers: R) -> impl Registration {
     move |builder: ServerBuilder| {
         let resolvers = Arc::new(resolvers);
         let builder = register_schema(builder);
+        let builder = register_listing(Arc::clone(&resolvers), builder);
         let builder = register_product(Arc::clone(&resolvers), builder);
         let builder = register_product_entity(Arc::clone(&resolvers), builder);
         register_query(resolvers, builder)
+    }
+}
+
+/// Input field `field`, or `default` when it is absent.
+fn input_field_or_default<T: FromValue>(
+    object: &OrderedMap<String, Value>,
+    type_name: &str,
+    field: &str,
+    default: fn() -> Value,
+) -> Result<T, Error> {
+    if object.contains_key(field) {
+        input_field(object, type_name, field)
+    } else {
+        T::from_value(&default())
     }
 }
 
