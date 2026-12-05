@@ -77,6 +77,10 @@ fn item(i: i64) -> Value {
 }
 
 const LIST_QUERY: &str = "query Items($n: Int!) { items(first: $n) { id name price tags } }";
+/// A query (not a mutation) that contains the word "mutation", which made
+/// the GET path parse it to check what it selects.
+const MUTATION_WORD_QUERY: &str =
+    "query Items($n: Int!) { items(first: $n) { id mutationSafeName: name price tags } }";
 const INGEST_QUERY: &str = "query Ingest($input: [ItemInput!]!) { ingest(input: $input) }";
 
 pub const GQL_ACCEPT: &str = "application/graphql-response+json";
@@ -177,6 +181,21 @@ impl Workload {
                 accept: GQL_ACCEPT,
                 body: Bytes::new(),
                 query: LIST_QUERY,
+                operation_name: Some("Items"),
+                variables: vars(n10),
+                status: StatusCode::OK,
+            },
+            Self {
+                name: "get_query_params/mutation_word",
+                method: Method::GET,
+                path_and_query: format!(
+                    "/graphql?query={}&operationName=Items&variables={}",
+                    enc(MUTATION_WORD_QUERY),
+                    enc(n10)
+                ),
+                accept: GQL_ACCEPT,
+                body: Bytes::new(),
+                query: MUTATION_WORD_QUERY,
                 operation_name: Some("Items"),
                 variables: vars(n10),
                 status: StatusCode::OK,
