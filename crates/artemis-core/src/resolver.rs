@@ -188,6 +188,20 @@ pub trait FieldResolver: Send + Sync {
         None
     }
 
+    /// Like [`FieldResolver::resolve_detached`], but allows the returned
+    /// future to borrow from `&self` (which lives for the duration of
+    /// execution) instead of requiring `'static` (avoiding per-call `Arc`
+    /// clones for wrapper resolvers).
+    ///
+    /// Defaults to calling [`FieldResolver::resolve_detached`].
+    #[inline]
+    fn resolve_detached_borrowed<'a>(
+        &'a self,
+        ctx: ResolveContext<'_>,
+    ) -> Option<ResolveFuture<'a>> {
+        self.resolve_detached(ctx)
+    }
+
     /// Optional fast-path hook for resolvers that consume coerced field
     /// `arguments` by value (avoiding deep clones of large input lists/objects
     /// such as federation `_entities(representations:)`).
