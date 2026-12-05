@@ -8,12 +8,53 @@
 //! allocation overhead).
 
 use std::borrow::Borrow;
-use std::collections::HashMap;
 use std::fmt;
-use std::hash::{BuildHasher, Hash, Hasher};
+use std::hash::{Hash, Hasher};
 
 /// Small-map linear scan threshold before allocating a hash index.
 const INDEX_THRESHOLD: usize = 12;
+
+/// Sentinel value marking an empty slot in [`HashIndex`].
+const EMPTY_SLOT: usize = usize::MAX;
+
+/// Flat open-addressed linear-probing hash table mapping `hash -> entry_idx`.
+///
+/// Uses a single contiguous allocation (zero per-bucket `Vec` allocations and
+/// zero `SipHash` overhead) with power-of-two capacity and <= 70% load factor.
+#[derive(Clone)]
+struct HashIndex {
+    slots: Vec<(u64, usize)>,
+    mask: usize,
+}
+
+impl HashIndex {
+    fn with_capacity(entry_count: usize) -> Self {
+        let min_slots = ((entry_count.saturating_mul(10)) / 7).saturating_add(1);
+        let cap = min_slots.max(16).next_power_of_two();
+        Self {
+            slots: vec![(0, EMPTY_SLOT); cap],
+            mask: cap - 1,
+        }
+    }
+
+    #[inline]
+    fn needs_grow(&self, next_entry_count: usize) -> bool {
+        next_entry_count.saturating_mul(10) > self.slots.len().saturating_mul(7)
+    }
+
+    #[inline]
+    #[allow(clippy::cast_possible_truncation)]
+    fn insert_slot(&mut self, hash: u64, entry_idx: usize) {
+        let mut pos = (hash as usize) & self.mask;
+        loop {
+            if self.slots[pos].1 == EMPTY_SLOT {
+                self.slots[pos] = (hash, entry_idx);
+                return;
+            }
+            pos = (pos + 1) & self.mask;
+        }
+    }
+}
 
 /// Explicit lookup mode for [`OrderedMap`].
 ///
@@ -23,7 +64,7 @@ const INDEX_THRESHOLD: usize = 12;
 #[derive(Clone)]
 enum MapIndex {
     Linear,
-    Hashed(HashMap<u64, Vec<usize>>),
+    Hashed(HashIndex),
 }
 
 /// Insertion-ordered map preserving entry order with fast lookup.
@@ -82,10 +123,6 @@ impl Hasher for FnvHasher {
         }
     }
 }
-
-/// Dummy marker so we don't accidentally pull in unused traits.
-#[allow(dead_code)]
-fn _assert_hasher<S: BuildHasher>() {}
 
 impl<K, V> OrderedMap<K, V> {
     /// Create an empty `OrderedMap`.
@@ -146,6 +183,12 @@ impl<K, V> OrderedMap<K, V> {
         &self.entries
     }
 
+    /// Replace the value at a known entry index without altering keys or index state.
+    #[inline]
+    pub(crate) fn set_value_at(&mut self, idx: usize, value: V) {
+        self.entries[idx].1 = value;
+    }
+
     /// Remove all entries from the map.
     pub fn clear(&mut self) {
         self.entries.clear();
@@ -155,26 +198,33 @@ impl<K, V> OrderedMap<K, V> {
 
 impl<K: Eq + Hash, V> OrderedMap<K, V> {
     fn rebuild_index(&mut self) {
-        let mut map: HashMap<u64, Vec<usize>> = HashMap::with_capacity(self.entries.len());
+        let mut table = HashIndex::with_capacity(self.entries.len());
         for (i, (k, _)) in self.entries.iter().enumerate() {
-            map.entry(hash_key(k)).or_default().push(i);
+            table.insert_slot(hash_key(k), i);
         }
-        self.index = MapIndex::Hashed(map);
+        self.index = MapIndex::Hashed(table);
     }
 
+    #[allow(clippy::cast_possible_truncation)]
     fn find_index<Q>(&self, key: &Q) -> Option<usize>
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
         match &self.index {
-            MapIndex::Hashed(idx_map) => {
+            MapIndex::Hashed(table) => {
                 let h = hash_key(key);
-                let bucket = idx_map.get(&h)?;
-                bucket
-                    .iter()
-                    .copied()
-                    .find(|&i| self.entries[i].0.borrow() == key)
+                let mut pos = (h as usize) & table.mask;
+                loop {
+                    let (slot_h, idx) = table.slots[pos];
+                    if idx == EMPTY_SLOT {
+                        return None;
+                    }
+                    if slot_h == h && self.entries[idx].0.borrow() == key {
+                        return Some(idx);
+                    }
+                    pos = (pos + 1) & table.mask;
+                }
             }
             MapIndex::Linear => self.entries.iter().position(|(k, _)| k.borrow() == key),
         }
@@ -187,22 +237,37 @@ impl<K: Eq + Hash, V> OrderedMap<K, V> {
         if let Some(pos) = self.find_index(&key) {
             return Some(std::mem::replace(&mut self.entries[pos].1, value));
         }
+        self.push_unique(key, value);
+        None
+    }
+
+    /// Append a key-value pair when the caller already knows `key` is not
+    /// present in the map.
+    ///
+    /// Preserves the `Linear`/`Hashed` mode invariant while skipping duplicate
+    /// probing on small maps and avoiding double lookup after a miss.
+    pub(crate) fn push_unique(&mut self, key: K, value: V) {
         let pos = self.entries.len();
-        let h = match &self.index {
-            MapIndex::Hashed(_) => Some(hash_key(&key)),
-            MapIndex::Linear => None,
+        let needs_hash = matches!(self.index, MapIndex::Hashed(_));
+        let h = if needs_hash {
+            Some(hash_key(&key))
+        } else {
+            None
         };
         self.entries.push((key, value));
         match (&mut self.index, h) {
-            (MapIndex::Hashed(idx_map), Some(h)) => {
-                idx_map.entry(h).or_default().push(pos);
+            (MapIndex::Hashed(table), Some(h)) => {
+                if table.needs_grow(self.entries.len()) {
+                    self.rebuild_index();
+                } else {
+                    table.insert_slot(h, pos);
+                }
             }
             (MapIndex::Linear, _) if self.entries.len() > INDEX_THRESHOLD => {
                 self.rebuild_index();
             }
             _ => {}
         }
-        None
     }
 
     /// Look up a value by key.
@@ -296,18 +361,25 @@ mod tests {
                 "Linear mode must only hold <= {INDEX_THRESHOLD} entries, got {}",
                 map.entries.len()
             ),
-            MapIndex::Hashed(idx) => {
+            MapIndex::Hashed(table) => {
                 assert!(
                     map.entries.len() > INDEX_THRESHOLD,
                     "Hashed mode must only hold > {INDEX_THRESHOLD} entries, got {}",
                     map.entries.len()
                 );
-                let total_indexed: usize = idx.values().map(Vec::len).sum();
-                assert_eq!(total_indexed, map.entries.len());
+                let occupied: Vec<(u64, usize)> = table
+                    .slots
+                    .iter()
+                    .copied()
+                    .filter(|&(_, idx)| idx != EMPTY_SLOT)
+                    .collect();
+                assert_eq!(occupied.len(), map.entries.len());
                 for (i, (k, _)) in map.entries.iter().enumerate() {
                     let h = hash_key(k);
-                    let bucket = idx.get(&h).expect("key hash present in index");
-                    assert!(bucket.contains(&i), "entry index {i} missing from bucket");
+                    assert!(
+                        occupied.contains(&(h, i)),
+                        "entry index {i} missing from hash table"
+                    );
                 }
             }
         }

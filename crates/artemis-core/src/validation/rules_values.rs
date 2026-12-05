@@ -93,16 +93,19 @@ fn walk_selection_set(
 
                 let mut child_parent: Option<&str> = None;
                 if let Some(parent_name) = parent_type
-                    && let Some(fdef) = schema.get_field_def(parent_name, field.name.as_str())
+                    && let Some(fdef) =
+                        schema.get_field_def_borrowed(parent_name, field.name.as_str())
                 {
-                    check_arguments_against_defs(
-                        schema,
-                        &format!("field \"{parent_name}.{}\"", field.name.as_str()),
-                        &fdef.arguments,
-                        &field.arguments,
-                        field.span,
-                        errors,
-                    );
+                    if !field.arguments.is_empty() || !fdef.arguments.is_empty() {
+                        check_arguments_against_defs(
+                            schema,
+                            ArgOwner::Field(parent_name, field.name.as_str()),
+                            &fdef.arguments,
+                            &field.arguments,
+                            field.span,
+                            errors,
+                        );
+                    }
                     if let Some(t) = schema.get_type(fdef.ty.named_type())
                         && t.is_composite_type()
                     {
@@ -149,6 +152,9 @@ fn check_directives(
     location: ast::DirectiveLocationKind,
     errors: &mut Vec<(String, ast::Span)>,
 ) {
+    if directives.is_empty() {
+        return;
+    }
     let mut seen_non_repeatable: HashSet<&str> = HashSet::new();
     for dir in directives {
         let name = dir.name.as_str();
@@ -176,20 +182,25 @@ fn check_directives(
             ));
         }
 
-        check_arguments_against_defs(
-            schema,
-            &format!("directive \"@{name}\""),
-            &def.arguments,
-            &dir.arguments,
-            dir.span,
-            errors,
-        );
+        if !dir.arguments.is_empty() || !def.arguments.is_empty() {
+            check_arguments_against_defs(
+                schema,
+                ArgOwner::Directive(name),
+                &def.arguments,
+                &dir.arguments,
+                dir.span,
+                errors,
+            );
+        }
     }
 }
 
 /// 5.4.2 `UniqueArgumentNames`
 fn check_unique_argument_names(args: &[ast::Argument], errors: &mut Vec<(String, ast::Span)>) {
-    let mut seen: HashSet<&str> = HashSet::new();
+    if args.len() <= 1 {
+        return;
+    }
+    let mut seen: HashSet<&str> = HashSet::with_capacity(args.len());
     for arg in args {
         if !seen.insert(arg.name.as_str()) {
             errors.push((
@@ -203,10 +214,32 @@ fn check_unique_argument_names(args: &[ast::Argument], errors: &mut Vec<(String,
     }
 }
 
+#[derive(Clone, Copy)]
+enum ArgOwner<'a> {
+    Field(&'a str, &'a str),
+    Directive(&'a str),
+}
+
+impl ArgOwner<'_> {
+    fn lower_label(self) -> String {
+        match self {
+            Self::Field(parent, field) => format!("field \"{parent}.{field}\""),
+            Self::Directive(name) => format!("directive \"@{name}\""),
+        }
+    }
+
+    fn upper_label(self) -> String {
+        match self {
+            Self::Field(parent, field) => format!("Field \"{parent}.{field}\""),
+            Self::Directive(name) => format!("Directive \"@{name}\""),
+        }
+    }
+}
+
 /// 5.4.1 `KnownArgumentNames` + 5.4.2.1 `ProvidedRequiredArguments` + 5.6.1 `ValuesOfCorrectType`
 fn check_arguments_against_defs(
     schema: &Schema,
-    owner_label: &str,
+    owner: ArgOwner<'_>,
     arg_defs: &OrderedMap<String, InputValueDef>,
     args: &[ast::Argument],
     owner_span: ast::Span,
@@ -216,7 +249,7 @@ fn check_arguments_against_defs(
         let aname = arg.name.as_str();
         let Some(def) = arg_defs.get(aname) else {
             errors.push((
-                format!("Unknown argument \"{aname}\" on {owner_label}."),
+                format!("Unknown argument \"{aname}\" on {}.", owner.lower_label()),
                 arg.span,
             ));
             continue;
@@ -231,21 +264,13 @@ fn check_arguments_against_defs(
                 errors.push((
                     format!(
                         "{} argument \"{aname}\" of type \"{}\" is required, but it was not provided.",
-                        capitalize(owner_label),
+                        owner.upper_label(),
                         def.ty
                     ),
                     owner_span,
                 ));
             }
         }
-    }
-}
-
-fn capitalize(s: &str) -> String {
-    let mut chars = s.chars();
-    match chars.next() {
-        Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
-        None => String::new(),
     }
 }
 
@@ -258,7 +283,13 @@ fn check_unique_input_field_names(value: &ast::Value, errors: &mut Vec<(String, 
             }
         }
         ast::ValueKind::Object(fields) => {
-            let mut seen: HashSet<&str> = HashSet::new();
+            if fields.len() <= 1 {
+                if let Some(f) = fields.first() {
+                    check_unique_input_field_names(&f.value, errors);
+                }
+                return;
+            }
+            let mut seen: HashSet<&str> = HashSet::with_capacity(fields.len());
             for f in fields {
                 if !seen.insert(f.name.as_str()) {
                     errors.push((

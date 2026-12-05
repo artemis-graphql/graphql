@@ -123,7 +123,7 @@ pub fn coerce_argument_values(
         match arg_node {
             None => {
                 if let Some(default_val) = &arg_def.default_value {
-                    coerced.insert(arg_name.clone(), default_val.clone());
+                    coerced.push_unique(arg_name.clone(), default_val.clone());
                 } else if arg_def.ty.is_non_null() {
                     return Err(Box::new(GraphQLError::new(format!(
                         "Argument \"{arg_name}\" of required type \"{}\" was not provided.",
@@ -145,9 +145,9 @@ pub fn coerce_argument_values(
                             }
                             return Err(Box::new(err));
                         }
-                        coerced.insert(arg_name.clone(), val.clone());
+                        coerced.push_unique(arg_name.clone(), val.clone());
                     } else if let Some(default_val) = &arg_def.default_value {
-                        coerced.insert(arg_name.clone(), default_val.clone());
+                        coerced.push_unique(arg_name.clone(), default_val.clone());
                     } else if arg_def.ty.is_non_null() {
                         let mut err = GraphQLError::new(format!(
                             "Argument \"{arg_name}\" of required type \"{}\" was provided the variable \"${vname}\" which was not provided a runtime value.",
@@ -170,11 +170,11 @@ pub fn coerce_argument_values(
                         }
                         return Err(Box::new(err));
                     }
-                    coerced.insert(arg_name.clone(), Value::Null);
+                    coerced.push_unique(arg_name.clone(), Value::Null);
                 }
                 _ => match coerce_ast_value(schema, &node.value, &arg_def.ty, variables) {
                     Ok(val) => {
-                        coerced.insert(arg_name.clone(), val);
+                        coerced.push_unique(arg_name.clone(), val);
                     }
                     Err(msg) => {
                         let mut err = GraphQLError::new(format!(
@@ -814,6 +814,100 @@ pub fn serialize_leaf_value(type_def: &TypeDef, value: &Value) -> Result<Value, 
             }
             _ => Err(FieldError::new(format!(
                 "Enum \"{}\" cannot represent non-string value: {value}",
+                enum_ty.name
+            ))),
+        },
+        _ => Err(FieldError::new(format!(
+            "Type \"{}\" is not a leaf type",
+            type_def.name()
+        ))),
+    }
+}
+
+/// Owned variant of [`serialize_leaf_value`] that moves `String`/`Enum`/custom
+/// values directly without an extra allocation/clone.
+pub(crate) fn serialize_leaf_value_owned(
+    type_def: &TypeDef,
+    value: Value,
+) -> Result<Value, FieldError> {
+    match type_def {
+        TypeDef::Scalar(scalar) => {
+            if let Some(coercer) = &scalar.coercer {
+                return coercer.serialize(&value);
+            }
+            match scalar.name.as_str() {
+                "Int" => {
+                    match value {
+                        Value::Int(i) => i32::try_from(i)
+                            .map(|v| Value::Int(i64::from(v)))
+                            .map_err(|_| {
+                                FieldError::new(format!(
+                                    "Int cannot represent non 32-bit signed integer value: {i}"
+                                ))
+                            }),
+                        Value::Boolean(b) => Ok(Value::Int(i64::from(b))),
+                        #[allow(clippy::cast_possible_truncation)]
+                        Value::Float(f)
+                            if f.is_finite()
+                                && f.fract() == 0.0
+                                && f >= f64::from(i32::MIN)
+                                && f <= f64::from(i32::MAX) =>
+                        {
+                            Ok(Value::Int(f as i64))
+                        }
+                        other => Err(FieldError::new(format!(
+                            "Int cannot represent non-integer value: {other}"
+                        ))),
+                    }
+                }
+                "Float" => match value {
+                    Value::Float(f) if f.is_finite() => Ok(Value::Float(f)),
+                    #[allow(clippy::cast_precision_loss)]
+                    Value::Int(i) => Ok(Value::Float(i as f64)),
+                    Value::Boolean(b) => Ok(Value::Float(if b { 1.0 } else { 0.0 })),
+                    other => Err(FieldError::new(format!(
+                        "Float cannot represent non-numeric value: {other}"
+                    ))),
+                },
+                "String" => match value {
+                    Value::String(s) | Value::Enum(s) => Ok(Value::String(s)),
+                    Value::Boolean(b) => Ok(Value::String(b.to_string())),
+                    Value::Int(i) => Ok(Value::String(i.to_string())),
+                    Value::Float(f) if f.is_finite() => Ok(Value::String(f.to_string())),
+                    other => Err(FieldError::new(format!(
+                        "String cannot represent value: {other}"
+                    ))),
+                },
+                "Boolean" => match value {
+                    Value::Boolean(b) => Ok(Value::Boolean(b)),
+                    Value::Int(i) => Ok(Value::Boolean(i != 0)),
+                    other => Err(FieldError::new(format!(
+                        "Boolean cannot represent a non-boolean value: {other}"
+                    ))),
+                },
+                "ID" => match value {
+                    Value::String(s) | Value::Enum(s) => Ok(Value::String(s)),
+                    Value::Int(i) => Ok(Value::String(i.to_string())),
+                    other => Err(FieldError::new(format!(
+                        "ID cannot represent value: {other}"
+                    ))),
+                },
+                _ => Ok(value),
+            }
+        }
+        TypeDef::Enum(enum_ty) => match value {
+            Value::Enum(s) | Value::String(s) => {
+                if enum_ty.values.contains_key(&s) {
+                    Ok(Value::Enum(s))
+                } else {
+                    Err(FieldError::new(format!(
+                        "Enum \"{}\" cannot represent value: \"{s}\"",
+                        enum_ty.name
+                    )))
+                }
+            }
+            other => Err(FieldError::new(format!(
+                "Enum \"{}\" cannot represent non-string value: {other}",
                 enum_ty.name
             ))),
         },

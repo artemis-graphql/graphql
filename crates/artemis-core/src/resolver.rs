@@ -50,7 +50,7 @@ impl<'a> ResolveFuture<'a> {
 /// `LoaderRegistry`), indexed by concrete Rust [`TypeId`].
 #[derive(Default, Clone)]
 pub struct RequestData {
-    entries: HashMap<TypeId, Arc<dyn Any + Send + Sync>>,
+    entries: OrderedMap<TypeId, Arc<dyn Any + Send + Sync>>,
 }
 
 impl std::fmt::Debug for RequestData {
@@ -160,6 +160,17 @@ impl<'a> ResolveContext<'a> {
 pub trait FieldResolver: Send + Sync {
     /// Resolve a field value given the current [`ResolveContext`].
     fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a>;
+
+    /// Optional fast-path hook for resolvers whose result does not borrow from
+    /// [`ResolveContext`] (such as [`SyncResolver`] and [`AsyncResolver`]).
+    ///
+    /// Returning `Some(fut)` lets the executor avoid cloning the parent value
+    /// and boxing an extra wrapper future. Returning `None` falls back to
+    /// [`FieldResolver::resolve`].
+    #[inline]
+    fn resolve_detached(&self, _ctx: ResolveContext<'_>) -> Option<ResolveFuture<'static>> {
+        None
+    }
 }
 
 /// Adapter wrapping a synchronous closure as a [`FieldResolver`] with zero
@@ -174,6 +185,11 @@ where
     fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
         ResolveFuture::Ready((self.0)(ctx))
     }
+
+    #[inline]
+    fn resolve_detached(&self, ctx: ResolveContext<'_>) -> Option<ResolveFuture<'static>> {
+        Some(ResolveFuture::Ready((self.0)(ctx)))
+    }
 }
 
 /// Adapter wrapping an async closure as a [`FieldResolver`].
@@ -187,6 +203,11 @@ where
     #[inline]
     fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
         ResolveFuture::Pending(Box::pin((self.0)(ctx)))
+    }
+
+    #[inline]
+    fn resolve_detached(&self, ctx: ResolveContext<'_>) -> Option<ResolveFuture<'static>> {
+        Some(ResolveFuture::Pending(Box::pin((self.0)(ctx))))
     }
 }
 
@@ -243,14 +264,15 @@ pub fn default_type_resolver(value: &Value) -> Option<&str> {
 /// type names to [`TypeResolver`]s.
 #[derive(Default, Clone)]
 pub struct ResolverRegistry {
-    fields: HashMap<(String, String), Arc<dyn FieldResolver>>,
-    types: HashMap<String, Arc<dyn TypeResolver>>,
+    fields: OrderedMap<String, OrderedMap<String, Arc<dyn FieldResolver>>>,
+    types: OrderedMap<String, Arc<dyn TypeResolver>>,
 }
 
 impl std::fmt::Debug for ResolverRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let field_count: usize = self.fields.values().map(OrderedMap::len).sum();
         f.debug_struct("ResolverRegistry")
-            .field("field_resolvers", &self.fields.len())
+            .field("field_resolvers", &field_count)
             .field("type_resolvers", &self.types.len())
             .finish()
     }
@@ -269,9 +291,7 @@ impl ResolverRegistry {
         field_name: impl Into<String>,
         resolver: impl FieldResolver + 'static,
     ) -> &mut Self {
-        self.fields
-            .insert((type_name.into(), field_name.into()), Arc::new(resolver));
-        self
+        self.register_field_arc(type_name, field_name, Arc::new(resolver))
     }
 
     /// Register an `Arc<dyn FieldResolver>` for `type_name.field_name`.
@@ -281,8 +301,15 @@ impl ResolverRegistry {
         field_name: impl Into<String>,
         resolver: Arc<dyn FieldResolver>,
     ) -> &mut Self {
-        self.fields
-            .insert((type_name.into(), field_name.into()), resolver);
+        let type_name = type_name.into();
+        let field_name = field_name.into();
+        if let Some(by_field) = self.fields.get_mut(&type_name) {
+            by_field.insert(field_name, resolver);
+        } else {
+            let mut by_field = OrderedMap::with_capacity(1);
+            by_field.push_unique(field_name, resolver);
+            self.fields.push_unique(type_name, by_field);
+        }
         self
     }
 
@@ -323,17 +350,26 @@ impl ResolverRegistry {
         self
     }
 
-    /// Look up a registered [`FieldResolver`] by `(type_name, field_name)`.
-    pub fn get_field(&self, type_name: &str, field_name: &str) -> Option<&Arc<dyn FieldResolver>> {
-        // Avoid allocating a lookup key unless needed by checking empty fast path.
+    /// Look up all registered field resolvers for `type_name` without allocating.
+    #[inline]
+    pub(crate) fn get_type_fields(
+        &self,
+        type_name: &str,
+    ) -> Option<&OrderedMap<String, Arc<dyn FieldResolver>>> {
         if self.fields.is_empty() {
             return None;
         }
-        self.fields
-            .get(&(type_name.to_owned(), field_name.to_owned()))
+        self.fields.get(type_name)
+    }
+
+    /// Look up a registered [`FieldResolver`] by `(type_name, field_name)` without allocating.
+    #[inline]
+    pub fn get_field(&self, type_name: &str, field_name: &str) -> Option<&Arc<dyn FieldResolver>> {
+        self.get_type_fields(type_name)?.get(field_name)
     }
 
     /// Look up a registered [`TypeResolver`] for an abstract type.
+    #[inline]
     pub fn get_type_resolver(&self, abstract_type: &str) -> Option<&Arc<dyn TypeResolver>> {
         if self.types.is_empty() {
             return None;

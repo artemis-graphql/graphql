@@ -165,9 +165,35 @@ impl Value {
 
     /// Render this value as compact JSON text.
     pub fn to_json_string(&self) -> String {
-        let mut out = String::with_capacity(64);
+        let mut out = String::with_capacity(self.estimate_json_size());
         self.write_json(&mut out);
         out
+    }
+
+    /// Estimate the serialized compact JSON byte length so callers can
+    /// preallocate the output buffer in a single allocation.
+    pub(crate) fn estimate_json_size(&self) -> usize {
+        match self {
+            Self::Null | Self::Boolean(true) => 4,
+            Self::Boolean(false) => 5,
+            Self::Int(_) => 8,
+            Self::Float(_) => 12,
+            Self::String(s) | Self::Enum(s) => s.len() + 2,
+            Self::List(items) => {
+                let mut total = 2 + items.len().saturating_sub(1);
+                for item in items {
+                    total += item.estimate_json_size();
+                }
+                total
+            }
+            Self::Object(map) => {
+                let mut total = 2 + map.len().saturating_sub(1);
+                for (k, v) in map {
+                    total += k.len() + 3 + v.estimate_json_size();
+                }
+                total
+            }
+        }
     }
 
     /// Append this value as compact JSON into `out`.
@@ -178,9 +204,7 @@ impl Value {
             Self::Null => out.push_str("null"),
             Self::Boolean(true) => out.push_str("true"),
             Self::Boolean(false) => out.push_str("false"),
-            Self::Int(i) => {
-                let _ = write!(out, "{i}");
-            }
+            Self::Int(i) => write_i64(*i, out),
             Self::Float(f) => {
                 if f.is_finite() {
                     let _ = write!(out, "{f}");
@@ -272,34 +296,94 @@ impl fmt::Display for Value {
     }
 }
 
+/// Format an `i64` directly into `out` using a small stack buffer (avoiding `core::fmt` overhead).
+#[allow(clippy::cast_possible_truncation)]
+#[inline]
+pub(crate) fn write_i64(n: i64, out: &mut String) {
+    if n == 0 {
+        out.push('0');
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    let negative = n < 0;
+    let mut v = n.unsigned_abs();
+    while v > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    if negative {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    // Safe UTF-8: every byte in `buf[pos..]` is ASCII ('-' or '0'..='9').
+    if let Ok(s) = std::str::from_utf8(&buf[pos..]) {
+        out.push_str(s);
+    }
+}
+
+/// Format a `usize` directly into `out` using a small stack buffer.
+#[allow(clippy::cast_possible_truncation)]
+#[inline]
+pub(crate) fn write_usize(mut v: usize, out: &mut String) {
+    if v == 0 {
+        out.push('0');
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    while v > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    if let Ok(s) = std::str::from_utf8(&buf[pos..]) {
+        out.push_str(s);
+    }
+}
+
 /// Write a JSON-escaped quoted string into `out`.
+///
+/// Scans raw UTF-8 bytes directly (valid UTF-8 multi-byte sequences have bytes
+/// `>= 0x80`, so only ASCII bytes `< 0x20`, `"` and `\` need escaping).
+#[inline]
 pub(crate) fn write_json_string(s: &str, out: &mut String) {
-    use std::fmt::Write as _;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
 
     out.push('"');
+    let bytes = s.as_bytes();
     let mut last = 0;
-    for (idx, ch) in s.char_indices() {
-        let escaped = match ch {
-            '"' => Some("\\\""),
-            '\\' => Some("\\\\"),
-            '\u{0008}' => Some("\\b"),
-            '\u{000C}' => Some("\\f"),
-            '\n' => Some("\\n"),
-            '\r' => Some("\\r"),
-            '\t' => Some("\\t"),
-            c if (c as u32) < 0x20 => {
+    for (idx, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            0x08 => "\\b",
+            0x0C => "\\f",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            0x00..=0x1F => {
                 out.push_str(&s[last..idx]);
-                let _ = write!(out, "\\u{:04x}", c as u32);
-                last = idx + ch.len_utf8();
+                let unicode_esc = [
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[usize::from(b >> 4)],
+                    HEX[usize::from(b & 0x0f)],
+                ];
+                if let Ok(esc_str) = std::str::from_utf8(&unicode_esc) {
+                    out.push_str(esc_str);
+                }
+                last = idx + 1;
                 continue;
             }
-            _ => None,
+            _ => continue,
         };
-        if let Some(esc) = escaped {
-            out.push_str(&s[last..idx]);
-            out.push_str(esc);
-            last = idx + ch.len_utf8();
-        }
+        out.push_str(&s[last..idx]);
+        out.push_str(esc);
+        last = idx + 1;
     }
     out.push_str(&s[last..]);
     out.push('"');

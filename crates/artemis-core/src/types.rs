@@ -47,6 +47,17 @@ impl TypeRef {
         }
     }
 
+    /// Convert an owned AST [`ast::Type`] into a [`TypeRef`] without cloning type names.
+    pub(crate) fn from_ast_owned(ty: ast::Type) -> Self {
+        match ty {
+            ast::Type::Named(n) => Self::Named(String::from(n.value)),
+            ast::Type::List { inner, .. } => Self::List(Box::new(Self::from_ast_owned(*inner))),
+            ast::Type::NonNull { inner, .. } => {
+                Self::NonNull(Box::new(Self::from_ast_owned(*inner)))
+            }
+        }
+    }
+
     /// Return the innermost named type name.
     pub fn named_type(&self) -> &str {
         match self {
@@ -655,28 +666,60 @@ impl Schema {
         parent_type_name: &str,
         field_name: &str,
     ) -> Option<FieldDefRef<'_>> {
-        if field_name == "__typename" {
-            let parent = self.get_type(parent_type_name)?;
-            if parent.is_composite_type() {
-                return Some(FieldDefRef::Owned(
-                    crate::introspection::typename_field_def(),
-                ));
+        self.get_field_def_borrowed(parent_type_name, field_name)
+            .map(FieldDefRef::Borrowed)
+    }
+
+    /// Zero-allocation borrowed field definition lookup (including cached static
+    /// meta-fields `__typename`, `__schema`, and `__type`).
+    #[inline]
+    pub(crate) fn get_field_def_borrowed(
+        &self,
+        parent_type_name: &str,
+        field_name: &str,
+    ) -> Option<&FieldDef> {
+        if field_name.starts_with("__") {
+            if field_name == "__typename" {
+                let parent = self.get_type(parent_type_name)?;
+                return parent
+                    .is_composite_type()
+                    .then(crate::introspection::typename_field_def);
             }
-            return None;
-        }
-        if parent_type_name == self.query_type {
-            if field_name == "__schema" {
-                return Some(FieldDefRef::Owned(crate::introspection::schema_field_def()));
-            }
-            if field_name == "__type" {
-                return Some(FieldDefRef::Owned(crate::introspection::type_field_def()));
+            if parent_type_name == self.query_type {
+                if field_name == "__schema" {
+                    return Some(crate::introspection::schema_field_def());
+                }
+                if field_name == "__type" {
+                    return Some(crate::introspection::type_field_def());
+                }
             }
         }
         let parent = self.get_type(parent_type_name)?;
-        parent
-            .fields()
-            .and_then(|fields| fields.get(field_name))
-            .map(FieldDefRef::Borrowed)
+        parent.fields().and_then(|fields| fields.get(field_name))
+    }
+
+    /// Fast field definition lookup when the caller already holds `&ObjectType`,
+    /// avoiding a redundant `self.get_type(parent_type_name)` lookup.
+    #[inline]
+    pub(crate) fn get_object_field_def<'a>(
+        &'a self,
+        parent_type: &'a ObjectType,
+        field_name: &str,
+    ) -> Option<&'a FieldDef> {
+        if field_name.starts_with("__") {
+            if field_name == "__typename" {
+                return Some(crate::introspection::typename_field_def());
+            }
+            if parent_type.name == self.query_type {
+                if field_name == "__schema" {
+                    return Some(crate::introspection::schema_field_def());
+                }
+                if field_name == "__type" {
+                    return Some(crate::introspection::type_field_def());
+                }
+            }
+        }
+        parent_type.fields.get(field_name)
     }
 }
 

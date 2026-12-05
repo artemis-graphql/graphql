@@ -4,6 +4,7 @@
 //! - 5.3.3 Leaf Field Selections (`ScalarLeafs`)
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use artemis_parser as ast;
 
@@ -67,7 +68,9 @@ fn walk_fields(
             ast::Selection::Field(field) => {
                 let mut child_parent: Option<&str> = None;
                 if let Some(parent_name) = parent_type {
-                    if let Some(fdef) = schema.get_field_def(parent_name, field.name.as_str()) {
+                    if let Some(fdef) =
+                        schema.get_field_def_borrowed(parent_name, field.name.as_str())
+                    {
                         let named = fdef.ty.named_type();
                         if let Some(target_ty) = schema.get_type(named) {
                             if target_ty.is_leaf_type() {
@@ -129,13 +132,39 @@ fn walk_fields(
 // ---------------------------------------------------------------------------
 
 /// Response-name -> fields map, insertion-ordered so conflicts are reported deterministically.
-type FieldMap<'a> = OrderedMap<&'a str, Vec<FieldEntry<'a>>>;
+type FieldMap<'a> = OrderedMap<&'a str, FieldEntries<'a>>;
 
 #[derive(Clone)]
+enum FieldEntries<'a> {
+    One(FieldEntry<'a>),
+    Many(Vec<FieldEntry<'a>>),
+}
+
+impl<'a> FieldEntries<'a> {
+    #[inline]
+    fn as_slice(&self) -> &[FieldEntry<'a>] {
+        match self {
+            Self::One(e) => std::slice::from_ref(e),
+            Self::Many(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, entry: FieldEntry<'a>) {
+        match self {
+            Self::One(first) => {
+                *self = Self::Many(vec![*first, entry]);
+            }
+            Self::Many(v) => v.push(entry),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 struct FieldEntry<'a> {
     parent_type: Option<&'a str>,
     field: &'a ast::Field,
-    field_def: Option<FieldDef>,
+    field_def: Option<&'a FieldDef>,
 }
 
 /// Explicit comparison state for a canonical pair `(frag_a, frag_b)` in
@@ -147,10 +176,13 @@ enum PairComparisonState {
     Always,
 }
 
+type CachedFragmentFields<'a> = Rc<(FieldMap<'a>, Vec<&'a str>)>;
+
 struct MergeValidator<'a> {
     schema: &'a Schema,
     fragments: &'a HashMap<&'a str, &'a ast::FragmentDefinition>,
     compared_fragment_pairs: HashMap<(&'a str, &'a str), PairComparisonState>,
+    fragment_fields_cache: HashMap<&'a str, CachedFragmentFields<'a>>,
     errors: Vec<(String, ast::Span)>,
 }
 
@@ -159,6 +191,7 @@ fn overlapping_fields_can_be_merged(ctx: &mut ValidationContext<'_>) {
         schema: ctx.schema,
         fragments: &ctx.fragments,
         compared_fragment_pairs: HashMap::new(),
+        fragment_fields_cache: HashMap::new(),
         errors: Vec::new(),
     };
 
@@ -217,7 +250,7 @@ impl<'a> MergeValidator<'a> {
                 ast::Selection::Field(f) => {
                     if let Some(sub) = &f.selection_set {
                         let next_parent = parent_type
-                            .and_then(|p| self.schema.get_field_def(p, f.name.as_str()))
+                            .and_then(|p| self.schema.get_field_def_borrowed(p, f.name.as_str()))
                             .and_then(|fd| self.schema.get_type(fd.ty.named_type()))
                             .filter(|t| t.is_composite_type())
                             .map(TypeDef::name);
@@ -240,21 +273,34 @@ impl<'a> MergeValidator<'a> {
         }
     }
 
+    fn get_fragment_fields_and_names(
+        &mut self,
+        frag: &'a ast::FragmentDefinition,
+    ) -> CachedFragmentFields<'a> {
+        let fname = frag.name.as_str();
+        if let Some(cached) = self.fragment_fields_cache.get(fname) {
+            return Rc::clone(cached);
+        }
+        let parent = self
+            .schema
+            .get_type(frag.type_condition.as_str())
+            .filter(|t| t.is_composite_type())
+            .map(TypeDef::name);
+        let collected =
+            Rc::new(self.collect_fields_and_fragment_names(parent, &frag.selection_set));
+        self.fragment_fields_cache
+            .insert(fname, Rc::clone(&collected));
+        collected
+    }
+
     fn collect_fields_and_fragment_names(
         &self,
         parent_type: Option<&'a str>,
         ss: &'a ast::SelectionSet,
     ) -> (FieldMap<'a>, Vec<&'a str>) {
-        let mut fields: FieldMap<'a> = OrderedMap::new();
+        let mut fields: FieldMap<'a> = OrderedMap::with_capacity(ss.selections.len());
         let mut frag_names: Vec<&'a str> = Vec::new();
-        let mut seen_frags: HashSet<&'a str> = HashSet::new();
-        self.collect_fields_rec(
-            parent_type,
-            ss,
-            &mut fields,
-            &mut frag_names,
-            &mut seen_frags,
-        );
+        self.collect_fields_rec(parent_type, ss, &mut fields, &mut frag_names);
         (fields, frag_names)
     }
 
@@ -264,7 +310,6 @@ impl<'a> MergeValidator<'a> {
         ss: &'a ast::SelectionSet,
         fields: &mut FieldMap<'a>,
         frag_names: &mut Vec<&'a str>,
-        seen_frags: &mut HashSet<&'a str>,
     ) {
         for sel in &ss.selections {
             match sel {
@@ -274,8 +319,7 @@ impl<'a> MergeValidator<'a> {
                         .as_ref()
                         .map_or_else(|| field.name.as_str(), ast::Name::as_str);
                     let field_def = parent_type
-                        .and_then(|p| self.schema.get_field_def(p, field.name.as_str()))
-                        .map(|fdr| fdr.as_def().clone());
+                        .and_then(|p| self.schema.get_field_def_borrowed(p, field.name.as_str()));
                     let entry = FieldEntry {
                         parent_type,
                         field,
@@ -284,7 +328,7 @@ impl<'a> MergeValidator<'a> {
                     if let Some(list) = fields.get_mut(response_name) {
                         list.push(entry);
                     } else {
-                        fields.insert(response_name, vec![entry]);
+                        fields.push_unique(response_name, FieldEntries::One(entry));
                     }
                 }
                 ast::Selection::InlineFragment(inline) => {
@@ -296,19 +340,27 @@ impl<'a> MergeValidator<'a> {
                             .map(TypeDef::name),
                         None => parent_type,
                     };
-                    self.collect_fields_rec(
-                        next_parent,
-                        &inline.selection_set,
-                        fields,
-                        frag_names,
-                        seen_frags,
-                    );
+                    self.collect_fields_rec(next_parent, &inline.selection_set, fields, frag_names);
                 }
                 ast::Selection::FragmentSpread(spread) => {
                     let fname = spread.fragment_name.as_str();
-                    if seen_frags.insert(fname) {
+                    if !frag_names.contains(&fname) {
                         frag_names.push(fname);
                     }
+                }
+            }
+        }
+    }
+
+    fn collect_direct_fragment_names(ss: &'a ast::SelectionSet, out: &mut Vec<&'a str>) {
+        for sel in &ss.selections {
+            match sel {
+                ast::Selection::Field(_) => {}
+                ast::Selection::InlineFragment(inline) => {
+                    Self::collect_direct_fragment_names(&inline.selection_set, out);
+                }
+                ast::Selection::FragmentSpread(spread) => {
+                    out.push(spread.fragment_name.as_str());
                 }
             }
         }
@@ -318,16 +370,18 @@ impl<'a> MergeValidator<'a> {
         &self,
         initial: &[&'a str],
     ) -> Vec<&'a ast::FragmentDefinition> {
-        let mut visited: HashSet<&'a str> = HashSet::new();
+        if initial.is_empty() {
+            return Vec::new();
+        }
+        let mut visited: HashSet<&'a str> = HashSet::with_capacity(initial.len());
         let mut queue: Vec<&'a str> = initial.to_vec();
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(initial.len());
         while let Some(name) = queue.pop() {
             if visited.insert(name)
                 && let Some(&frag) = self.fragments.get(name)
             {
                 out.push(frag);
-                let (_, nested) = self.collect_fields_and_fragment_names(None, &frag.selection_set);
-                queue.extend(nested);
+                Self::collect_direct_fragment_names(&frag.selection_set, &mut queue);
             }
         }
         out
@@ -352,16 +406,10 @@ impl<'a> MergeValidator<'a> {
         let frags = self.collect_all_referenced_fragments(&direct_frags);
 
         for (i, frag_a) in frags.iter().enumerate() {
-            let parent_a = self
-                .schema
-                .get_type(frag_a.type_condition.as_str())
-                .filter(|t| t.is_composite_type())
-                .map(TypeDef::name);
-            let (frag_a_fields, _) =
-                self.collect_fields_and_fragment_names(parent_a, &frag_a.selection_set);
+            let cached_a = self.get_fragment_fields_and_names(frag_a);
 
             // (B) Conflicts between direct fields and fragment A.
-            self.collect_conflicts_between_maps(false, &field_map, &frag_a_fields, &mut conflicts);
+            self.collect_conflicts_between_maps(false, &field_map, &cached_a.0, &mut conflicts);
 
             // (C) Conflicts between fragment A and fragment B.
             for frag_b in &frags[(i + 1)..] {
@@ -418,30 +466,17 @@ impl<'a> MergeValidator<'a> {
             return;
         };
 
-        let parent_a = self
-            .schema
-            .get_type(frag_a.type_condition.as_str())
-            .filter(|t| t.is_composite_type())
-            .map(TypeDef::name);
-        let parent_b = self
-            .schema
-            .get_type(frag_b.type_condition.as_str())
-            .filter(|t| t.is_composite_type())
-            .map(TypeDef::name);
-
-        let (map_a, nested_a) =
-            self.collect_fields_and_fragment_names(parent_a, &frag_a.selection_set);
-        let (map_b, nested_b) =
-            self.collect_fields_and_fragment_names(parent_b, &frag_b.selection_set);
+        let cached_a = self.get_fragment_fields_and_names(frag_a);
+        let cached_b = self.get_fragment_fields_and_names(frag_b);
 
         self.collect_conflicts_between_maps(
             parent_fields_are_mutually_exclusive,
-            &map_a,
-            &map_b,
+            &cached_a.0,
+            &cached_b.0,
             conflicts,
         );
 
-        for nb in &nested_b {
+        for nb in &cached_b.1 {
             self.find_conflicts_between_fragments(
                 parent_fields_are_mutually_exclusive,
                 frag_name_a,
@@ -449,7 +484,7 @@ impl<'a> MergeValidator<'a> {
                 conflicts,
             );
         }
-        for na in &nested_a {
+        for na in &cached_a.1 {
             self.find_conflicts_between_fragments(
                 parent_fields_are_mutually_exclusive,
                 na,
@@ -465,12 +500,13 @@ impl<'a> MergeValidator<'a> {
         conflicts: &mut Vec<Conflict>,
     ) {
         for (response_name, entries) in field_map {
-            if entries.len() < 2 {
+            let slice = entries.as_slice();
+            if slice.len() < 2 {
                 continue;
             }
-            for i in 0..entries.len() {
-                for j in (i + 1)..entries.len() {
-                    self.find_conflicts(false, response_name, &entries[i], &entries[j], conflicts);
+            for i in 0..slice.len() {
+                for j in (i + 1)..slice.len() {
+                    self.find_conflicts(false, response_name, &slice[i], &slice[j], conflicts);
                 }
             }
         }
@@ -485,8 +521,8 @@ impl<'a> MergeValidator<'a> {
     ) {
         for (response_name, entries_a) in map_a {
             if let Some(entries_b) = map_b.get(response_name) {
-                for ea in entries_a {
-                    for eb in entries_b {
+                for ea in entries_a.as_slice() {
+                    for eb in entries_b.as_slice() {
                         self.find_conflicts(
                             parent_fields_are_mutually_exclusive,
                             response_name,
@@ -588,29 +624,19 @@ impl<'a> MergeValidator<'a> {
             let all_frags_b = self.collect_all_referenced_fragments(&sub_frags_b);
 
             for fb in &all_frags_b {
-                let pb = self
-                    .schema
-                    .get_type(fb.type_condition.as_str())
-                    .filter(|t| t.is_composite_type())
-                    .map(TypeDef::name);
-                let (mb, _) = self.collect_fields_and_fragment_names(pb, &fb.selection_set);
+                let cached_b = self.get_fragment_fields_and_names(fb);
                 self.collect_conflicts_between_maps(
                     are_mutually_exclusive,
                     &sub_map_a,
-                    &mb,
+                    &cached_b.0,
                     &mut sub_conflicts,
                 );
             }
             for fa in &all_frags_a {
-                let pa = self
-                    .schema
-                    .get_type(fa.type_condition.as_str())
-                    .filter(|t| t.is_composite_type())
-                    .map(TypeDef::name);
-                let (ma, _) = self.collect_fields_and_fragment_names(pa, &fa.selection_set);
+                let cached_a = self.get_fragment_fields_and_names(fa);
                 self.collect_conflicts_between_maps(
                     are_mutually_exclusive,
-                    &ma,
+                    &cached_a.0,
                     &sub_map_b,
                     &mut sub_conflicts,
                 );

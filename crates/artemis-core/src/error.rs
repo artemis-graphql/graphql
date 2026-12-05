@@ -161,6 +161,54 @@ impl GraphQLError {
         }
         Value::Object(obj)
     }
+
+    /// Append this error as compact JSON directly into `out` without cloning into a [`Value`].
+    pub(crate) fn write_json(&self, out: &mut String) {
+        use crate::value::{write_json_string, write_usize};
+
+        out.push_str("{\"message\":");
+        write_json_string(&self.message, out);
+        if !self.locations.is_empty() {
+            out.push_str(",\"locations\":[");
+            for (i, loc) in self.locations.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str("{\"line\":");
+                write_usize(loc.line, out);
+                out.push_str(",\"column\":");
+                write_usize(loc.column, out);
+                out.push('}');
+            }
+            out.push(']');
+        }
+        if !self.path.is_empty() {
+            out.push_str(",\"path\":[");
+            for (i, seg) in self.path.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                match seg {
+                    PathSegment::Field(name) => write_json_string(name, out),
+                    PathSegment::Index(idx) => write_usize(*idx, out),
+                }
+            }
+            out.push(']');
+        }
+        if !self.extensions.is_empty() {
+            out.push_str(",\"extensions\":{");
+            for (i, (k, v)) in self.extensions.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_json_string(k, out);
+                out.push(':');
+                v.write_json(out);
+            }
+            out.push('}');
+        }
+        out.push('}');
+    }
 }
 
 impl fmt::Display for GraphQLError {

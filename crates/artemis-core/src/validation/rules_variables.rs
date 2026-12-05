@@ -12,13 +12,20 @@ use artemis_parser as ast;
 use crate::types::{Schema, TypeDef, TypeRef};
 use crate::validation::ValidationContext;
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct VarUsage<'a> {
     name: &'a str,
     span: ast::Span,
-    expected_type: Option<TypeRef>,
+    expected_type: Option<&'a TypeRef>,
     has_location_default: bool,
     is_one_of_field: bool,
+}
+
+fn ast_named_type(ty: &ast::Type) -> &str {
+    match ty {
+        ast::Type::Named(n) => n.as_str(),
+        ast::Type::List { inner, .. } | ast::Type::NonNull { inner, .. } => ast_named_type(inner),
+    }
 }
 
 pub(crate) fn check(ctx: &mut ValidationContext<'_>) {
@@ -31,7 +38,10 @@ pub(crate) fn check(ctx: &mut ValidationContext<'_>) {
 fn unique_variable_names(ctx: &mut ValidationContext<'_>) {
     let mut errors = Vec::new();
     for op in &ctx.operations {
-        let mut seen: HashSet<&str> = HashSet::new();
+        if op.variable_definitions.len() <= 1 {
+            continue;
+        }
+        let mut seen: HashSet<&str> = HashSet::with_capacity(op.variable_definitions.len());
         for vd in &op.variable_definitions {
             if !seen.insert(vd.variable.as_str()) {
                 errors.push((
@@ -54,10 +64,10 @@ fn variables_are_input_types(ctx: &mut ValidationContext<'_>) {
     let mut errors = Vec::new();
     for op in &ctx.operations {
         for vd in &op.variable_definitions {
-            let ty = TypeRef::from_ast(&vd.ty);
-            if let Some(named_def) = ctx.schema.get_type(ty.named_type())
+            if let Some(named_def) = ctx.schema.get_type(ast_named_type(&vd.ty))
                 && !named_def.is_input_type()
             {
+                let ty = TypeRef::from_ast(&vd.ty);
                 errors.push((
                     format!(
                         "Variable \"${}\" cannot be non-input type \"{ty}\".",
@@ -74,29 +84,29 @@ fn variables_are_input_types(ctx: &mut ValidationContext<'_>) {
 }
 
 /// 5.8.3 `NoUndefinedVariables` + 5.8.4 `NoUnusedVariables` + 5.8.5 `VariablesInAllowedPosition`
+#[allow(clippy::too_many_lines)]
 fn variable_usages(ctx: &mut ValidationContext<'_>) {
     // Pre-collect variable usages inside each fragment definition.
     let mut frag_usages: HashMap<&str, Vec<VarUsage<'_>>> = HashMap::new();
-    for (&fname, &frag) in &ctx.fragments {
-        let mut usages = Vec::new();
-        let parent = ctx
-            .schema
-            .get_type(frag.type_condition.as_str())
-            .filter(|t| t.is_composite_type())
-            .map(TypeDef::name);
-        collect_directive_var_usages(ctx.schema, &frag.directives, &mut usages);
-        collect_ss_var_usages(ctx.schema, parent, &frag.selection_set, &mut usages);
-        frag_usages.insert(fname, usages);
+    if !ctx.fragments.is_empty() {
+        for (&fname, &frag) in &ctx.fragments {
+            let mut usages = Vec::new();
+            let parent = ctx
+                .schema
+                .get_type(frag.type_condition.as_str())
+                .filter(|t| t.is_composite_type())
+                .map(TypeDef::name);
+            collect_directive_var_usages(ctx.schema, &frag.directives, &mut usages);
+            collect_ss_var_usages(ctx.schema, parent, &frag.selection_set, &mut usages);
+            if !usages.is_empty() {
+                frag_usages.insert(fname, usages);
+            }
+        }
     }
 
     let mut errors = Vec::new();
 
     for op in &ctx.operations {
-        let mut var_defs: HashMap<&str, &ast::VariableDefinition> = HashMap::new();
-        for vd in &op.variable_definitions {
-            var_defs.entry(vd.variable.as_str()).or_insert(vd);
-        }
-
         let mut all_usages = Vec::new();
         collect_directive_var_usages(ctx.schema, &op.directives, &mut all_usages);
         let parent = ctx
@@ -105,13 +115,25 @@ fn variable_usages(ctx: &mut ValidationContext<'_>) {
             .map(|o| o.name.as_str());
         collect_ss_var_usages(ctx.schema, parent, &op.selection_set, &mut all_usages);
 
-        for frag in ctx.collect_referenced_fragments(&op.selection_set) {
-            if let Some(fu) = frag_usages.get(frag.name.as_str()) {
-                all_usages.extend(fu.iter().cloned());
+        if !frag_usages.is_empty() {
+            for frag in ctx.collect_referenced_fragments(&op.selection_set) {
+                if let Some(fu) = frag_usages.get(frag.name.as_str()) {
+                    all_usages.extend_from_slice(fu);
+                }
             }
         }
 
-        let mut used_names: HashSet<&str> = HashSet::new();
+        if op.variable_definitions.is_empty() && all_usages.is_empty() {
+            continue;
+        }
+
+        let mut var_defs: HashMap<&str, &ast::VariableDefinition> =
+            HashMap::with_capacity(op.variable_definitions.len());
+        for vd in &op.variable_definitions {
+            var_defs.entry(vd.variable.as_str()).or_insert(vd);
+        }
+
+        let mut used_names: HashSet<&str> = HashSet::with_capacity(all_usages.len());
         for usage in &all_usages {
             used_names.insert(usage.name);
             let Some(&var_def) = var_defs.get(usage.name) else {
@@ -127,7 +149,7 @@ fn variable_usages(ctx: &mut ValidationContext<'_>) {
             };
 
             // 5.8.5 VariablesInAllowedPosition
-            if let Some(location_ty) = &usage.expected_type {
+            if let Some(location_ty) = usage.expected_type {
                 let var_ty = TypeRef::from_ast(&var_def.ty);
                 if ctx.schema.is_input_type(&var_ty) {
                     if usage.is_one_of_field && !var_ty.is_non_null() {
@@ -201,7 +223,7 @@ fn is_variable_usage_allowed(
 }
 
 fn collect_ss_var_usages<'a>(
-    schema: &Schema,
+    schema: &'a Schema,
     parent_type: Option<&str>,
     ss: &'a ast::SelectionSet,
     out: &mut Vec<VarUsage<'a>>,
@@ -210,29 +232,48 @@ fn collect_ss_var_usages<'a>(
         match sel {
             ast::Selection::Field(field) => {
                 collect_directive_var_usages(schema, &field.directives, out);
-                let fdef = parent_type.and_then(|p| schema.get_field_def(p, field.name.as_str()));
+                let has_possible_var_arg = field.arguments.iter().any(|a| {
+                    matches!(
+                        a.value.kind,
+                        ast::ValueKind::Variable(_)
+                            | ast::ValueKind::List(_)
+                            | ast::ValueKind::Object(_)
+                    )
+                });
+                if !has_possible_var_arg && field.selection_set.is_none() {
+                    continue;
+                }
+                let fdef =
+                    parent_type.and_then(|p| schema.get_field_def_borrowed(p, field.name.as_str()));
 
-                for arg in &field.arguments {
-                    let arg_def = fdef
-                        .as_ref()
-                        .and_then(|fd| fd.arguments.get(arg.name.as_str()));
-                    let expected_ty = arg_def.map(|d| d.ty.clone());
-                    let has_default = arg_def.is_some_and(|d| {
-                        d.default_value.is_some() || d.default_value_ast.is_some()
-                    });
-                    collect_value_var_usages(
-                        schema,
-                        &arg.value,
-                        expected_ty.as_ref(),
-                        has_default,
-                        false,
-                        out,
-                    );
+                if has_possible_var_arg {
+                    for arg in &field.arguments {
+                        if !matches!(
+                            arg.value.kind,
+                            ast::ValueKind::Variable(_)
+                                | ast::ValueKind::List(_)
+                                | ast::ValueKind::Object(_)
+                        ) {
+                            continue;
+                        }
+                        let arg_def = fdef.and_then(|fd| fd.arguments.get(arg.name.as_str()));
+                        let expected_ty = arg_def.map(|d| &d.ty);
+                        let has_default = arg_def.is_some_and(|d| {
+                            d.default_value.is_some() || d.default_value_ast.is_some()
+                        });
+                        collect_value_var_usages(
+                            schema,
+                            &arg.value,
+                            expected_ty,
+                            has_default,
+                            false,
+                            out,
+                        );
+                    }
                 }
 
                 if let Some(sub) = &field.selection_set {
                     let child_parent = fdef
-                        .as_ref()
                         .and_then(|fd| schema.get_type(fd.ty.named_type()))
                         .filter(|t| t.is_composite_type())
                         .map(TypeDef::name);
@@ -258,33 +299,38 @@ fn collect_ss_var_usages<'a>(
 }
 
 fn collect_directive_var_usages<'a>(
-    schema: &Schema,
+    schema: &'a Schema,
     directives: &'a [ast::Directive],
     out: &mut Vec<VarUsage<'a>>,
 ) {
+    if directives.is_empty() {
+        return;
+    }
     for dir in directives {
+        if dir.arguments.is_empty() {
+            continue;
+        }
         let ddef = schema.get_directive(dir.name.as_str());
         for arg in &dir.arguments {
+            if !matches!(
+                arg.value.kind,
+                ast::ValueKind::Variable(_) | ast::ValueKind::List(_) | ast::ValueKind::Object(_)
+            ) {
+                continue;
+            }
             let arg_def = ddef.and_then(|dd| dd.arguments.get(arg.name.as_str()));
-            let expected_ty = arg_def.map(|d| d.ty.clone());
+            let expected_ty = arg_def.map(|d| &d.ty);
             let has_default =
                 arg_def.is_some_and(|d| d.default_value.is_some() || d.default_value_ast.is_some());
-            collect_value_var_usages(
-                schema,
-                &arg.value,
-                expected_ty.as_ref(),
-                has_default,
-                false,
-                out,
-            );
+            collect_value_var_usages(schema, &arg.value, expected_ty, has_default, false, out);
         }
     }
 }
 
 fn collect_value_var_usages<'a>(
-    schema: &Schema,
+    schema: &'a Schema,
     value: &'a ast::Value,
-    expected_ty: Option<&TypeRef>,
+    expected_ty: Option<&'a TypeRef>,
     has_location_default: bool,
     is_one_of_field: bool,
     out: &mut Vec<VarUsage<'a>>,
@@ -294,7 +340,7 @@ fn collect_value_var_usages<'a>(
             out.push(VarUsage {
                 name: name.as_str(),
                 span: value.span,
-                expected_type: expected_ty.cloned(),
+                expected_type: expected_ty,
                 has_location_default,
                 is_one_of_field,
             });

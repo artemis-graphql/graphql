@@ -38,7 +38,10 @@ fn executable_definitions(ctx: &mut ValidationContext<'_>) {
 
 /// 5.2.1.1 Operation Name Uniqueness
 fn unique_operation_names(ctx: &mut ValidationContext<'_>) {
-    let mut seen: HashSet<&str> = HashSet::new();
+    if ctx.operations.len() <= 1 {
+        return;
+    }
+    let mut seen: HashSet<&str> = HashSet::with_capacity(ctx.operations.len());
     let mut errors = Vec::new();
     for op in &ctx.operations {
         if let Some(name) = &op.name
@@ -182,7 +185,10 @@ fn collect_subscription_root_fields<'a>(
 
 /// 5.5.1.1 Fragment Name Uniqueness
 fn unique_fragment_names(ctx: &mut ValidationContext<'_>) {
-    let mut seen: HashSet<&str> = HashSet::new();
+    if ctx.fragments.is_empty() {
+        return;
+    }
+    let mut seen: HashSet<&str> = HashSet::with_capacity(ctx.fragments.len());
     let mut errors = Vec::new();
     for def in &ctx.document.definitions {
         if let ast::Definition::Fragment(frag) = def
@@ -386,7 +392,10 @@ enum FragmentVisitState {
 
 /// 5.5.2.2 Fragment Spreads Must Not Form Cycles (`NoFragmentCycles`)
 fn no_fragment_cycles(ctx: &mut ValidationContext<'_>) {
-    let mut state: HashMap<&str, FragmentVisitState> = HashMap::new();
+    if ctx.fragments.is_empty() {
+        return;
+    }
+    let mut state: HashMap<&str, FragmentVisitState> = HashMap::with_capacity(ctx.fragments.len());
     let mut spread_path: Vec<&ast::FragmentSpread> = Vec::new();
     let mut errors = Vec::new();
 
@@ -478,7 +487,10 @@ fn detect_fragment_cycle<'a>(
 
 /// 5.5.1.4 Fragments Must Be Used (`NoUnusedFragments`)
 fn no_unused_fragments(ctx: &mut ValidationContext<'_>) {
-    let mut used: HashSet<&str> = HashSet::new();
+    if ctx.fragments.is_empty() {
+        return;
+    }
+    let mut used: HashSet<&str> = HashSet::with_capacity(ctx.fragments.len());
     for op in &ctx.operations {
         for frag in ctx.collect_referenced_fragments(&op.selection_set) {
             used.insert(frag.name.as_str());
@@ -552,7 +564,7 @@ fn check_possible_spreads_ss(
         match sel {
             ast::Selection::Field(f) => {
                 if let Some(sub) = &f.selection_set
-                    && let Some(fdef) = schema.get_field_def(parent_type, f.name.as_str())
+                    && let Some(fdef) = schema.get_field_def_borrowed(parent_type, f.name.as_str())
                 {
                     let field_named = fdef.ty.named_type();
                     if schema
