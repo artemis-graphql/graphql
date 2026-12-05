@@ -13,6 +13,10 @@
 //! - `request/{server,core}`: per-request execution with context and DI,
 //!   dynamic resolver dispatch, per-request dataloaders, custom scalars,
 //!   error mapping, and `_entities`
+//! - `subscription_event/{server,core}`: one event of an established
+//!   subscription (small, list-heavy, and dataloader-backed with fresh
+//!   loaders per event), reported as events per second
+//! - `subscribe/{server,core}`: subscribe and execute the first event
 //!
 //! Run with:
 //! `cargo bench -p artemis-server --bench server`
@@ -23,7 +27,7 @@ mod support;
 use std::hint::black_box;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use support::{Startup, Workload};
+use support::{Startup, SubscriptionWorkload, Workload};
 
 fn bench_startup(c: &mut Criterion) {
     let mut group = c.benchmark_group("startup");
@@ -58,5 +62,37 @@ fn bench_requests(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_startup, bench_requests);
+fn bench_subscriptions(c: &mut Criterion) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let workloads = SubscriptionWorkload::all();
+    let mut group = c.benchmark_group("subscription_event");
+    group.throughput(Throughput::Elements(1));
+    for w in &workloads {
+        w.assert_equivalent(&rt);
+        let mut server = rt.block_on(w.subscribe_server());
+        let mut core = rt.block_on(w.subscribe_core());
+        group.bench_function(BenchmarkId::new("server", w.name), |b| {
+            b.iter(|| rt.block_on(async { black_box(server.next().await) }));
+        });
+        group.bench_function(BenchmarkId::new("core", w.name), |b| {
+            b.iter(|| rt.block_on(async { black_box(core.next().await) }));
+        });
+    }
+    group.finish();
+
+    let mut group = c.benchmark_group("subscribe");
+    for w in &workloads {
+        group.bench_function(BenchmarkId::new("server", w.name), |b| {
+            b.iter(|| rt.block_on(async { black_box(w.subscribe_server().await.next().await) }));
+        });
+        group.bench_function(BenchmarkId::new("core", w.name), |b| {
+            b.iter(|| rt.block_on(async { black_box(w.subscribe_core().await.next().await) }));
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, bench_startup, bench_requests, bench_subscriptions);
 criterion_main!(benches);

@@ -3,7 +3,8 @@
 //! For each workload (see `benches/support`), reports allocation counts and
 //! bytes for one operation through the server and through hand-wired
 //! `artemis-core`, then the per-operation delta: the framework's
-//! allocation tax.
+//! allocation tax. Subscription workloads report one event of an
+//! established subscription.
 //!
 //! Run with:
 //! `cargo bench -p artemis-server --bench allocs`
@@ -13,7 +14,7 @@ mod support;
 use std::hint::black_box;
 
 use artemis_bench::alloc::{AllocReport, CountingAllocator, measure_allocs, print_alloc_table};
-use support::{Startup, Workload};
+use support::{Startup, SubscriptionWorkload, Workload};
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
@@ -53,6 +54,21 @@ fn main() {
         rows.push((format!("{} (core)", w.name), 1, core));
         rows.push((format!("{} (server)", w.name), 1, server));
         deltas.push((w.name.to_owned(), server, core));
+    }
+
+    for w in SubscriptionWorkload::all() {
+        w.assert_equivalent(&rt);
+        let mut server = rt.block_on(w.subscribe_server());
+        let mut core = rt.block_on(w.subscribe_core());
+        for _ in 0..3 {
+            rt.block_on(server.next());
+            rt.block_on(core.next());
+        }
+        let (_, s) = measure_allocs(|| rt.block_on(async { black_box(server.next().await) }));
+        let (_, c) = measure_allocs(|| rt.block_on(async { black_box(core.next().await) }));
+        rows.push((format!("{} (core)", w.name), 1, c));
+        rows.push((format!("{} (server)", w.name), 1, s));
+        deltas.push((w.name.to_owned(), s, c));
     }
 
     println!("\n=== artemis-server deterministic allocation report ===");

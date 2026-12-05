@@ -30,6 +30,10 @@ name = "allocs"
 harness = false
 
 [[bench]]
+name = "subscription"
+harness = false
+
+[[bench]]
 name = "json"
 harness = false
 
