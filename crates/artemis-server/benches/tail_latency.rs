@@ -15,33 +15,50 @@ use std::time::Instant;
 
 use artemis_bench::latency::{LatencyRecorder, LatencySummary, format_ns, print_latency_table};
 use support::Workload;
+use tokio::sync::Barrier;
 
 /// Concurrent in-flight requests.
 const CONCURRENCY: usize = 64;
-/// Requests per concurrent task (after warm-up).
+/// Requests per concurrent task per measured round.
 const REQUESTS_PER_TASK: usize = 40;
-const WARMUP_PER_TASK: usize = 5;
+/// Warm-up requests per task before each workload starts measuring.
+const WARMUP_PER_TASK: usize = 10;
+/// Symmetric interleaved rounds (`Core, Server, Server, Core`) to cancel
+/// cold-start and ordering drift.
+const ROUNDS: [Path; 4] = [Path::Core, Path::Server, Path::Server, Path::Core];
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Path {
     Server,
     Core,
 }
 
-async fn run_load(workload: &Arc<Workload>, path: Path) -> LatencySummary {
+async fn run_round(
+    workload: &Arc<Workload>,
+    path: Path,
+    requests: usize,
+    record: bool,
+) -> Vec<u64> {
+    let barrier = Arc::new(Barrier::new(CONCURRENCY));
     let handles: Vec<_> = (0..CONCURRENCY)
         .map(|_| {
             let w = Arc::clone(workload);
+            let b = Arc::clone(&barrier);
             tokio::spawn(async move {
-                let mut samples = Vec::with_capacity(REQUESTS_PER_TASK);
-                for i in 0..WARMUP_PER_TASK + REQUESTS_PER_TASK {
+                b.wait().await;
+                let mut samples = if record {
+                    Vec::with_capacity(requests)
+                } else {
+                    Vec::new()
+                };
+                for _ in 0..requests {
                     let start = Instant::now();
                     let ok = match path {
                         Path::Server => w.run_server().await.data.is_some(),
                         Path::Core => w.run_core().await.data.is_some(),
                     };
                     assert!(ok, "{} produced no data", w.name);
-                    if i >= WARMUP_PER_TASK {
+                    if record {
                         samples.push(u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX));
                     }
                 }
@@ -49,13 +66,36 @@ async fn run_load(workload: &Arc<Workload>, path: Path) -> LatencySummary {
             })
         })
         .collect();
-    let mut recorder = LatencyRecorder::new();
+    let mut all = if record {
+        Vec::with_capacity(CONCURRENCY * requests)
+    } else {
+        Vec::new()
+    };
     for h in handles {
-        for ns in h.await.expect("load task") {
-            recorder.record_ns(ns);
+        all.extend(h.await.expect("load task"));
+    }
+    all
+}
+
+async fn measure_workload(workload: &Arc<Workload>) -> (LatencySummary, LatencySummary) {
+    // Warm both paths before measuring so neither pays cold-start or
+    // worker-thread wake-up costs.
+    let _ = run_round(workload, Path::Core, WARMUP_PER_TASK, false).await;
+    let _ = run_round(workload, Path::Server, WARMUP_PER_TASK, false).await;
+
+    let mut core_rec = LatencyRecorder::new();
+    let mut server_rec = LatencyRecorder::new();
+    for path in ROUNDS {
+        let samples = run_round(workload, path, REQUESTS_PER_TASK, true).await;
+        let rec = match path {
+            Path::Core => &mut core_rec,
+            Path::Server => &mut server_rec,
+        };
+        for ns in samples {
+            rec.record_ns(ns);
         }
     }
-    recorder.summary()
+    (core_rec.summary(), server_rec.summary())
 }
 
 #[allow(clippy::cast_possible_wrap)]
@@ -80,8 +120,7 @@ fn main() {
     let mut summaries = Vec::new();
     rt.block_on(async {
         for w in &workloads {
-            let core = run_load(w, Path::Core).await;
-            let server = run_load(w, Path::Server).await;
+            let (core, server) = measure_workload(w).await;
             names.push(w.name);
             summaries.push((core, server));
         }
@@ -97,9 +136,10 @@ fn main() {
         rows.push((server_label.as_str(), *server));
     }
 
+    let rounds_per_path = ROUNDS.iter().filter(|&&p| p == Path::Core).count();
     println!(
         "\n=== artemis-server tail latency ({CONCURRENCY} concurrent, {} requests each path) ===",
-        CONCURRENCY * REQUESTS_PER_TASK
+        CONCURRENCY * REQUESTS_PER_TASK * rounds_per_path
     );
     print_latency_table(&rows);
 
