@@ -76,18 +76,12 @@ fn resolvers_expand_to_builder_calls() {
                 __artemis_builder: ::artemis_server::ServerBuilder,
             ) -> ::artemis_server::ServerBuilder {
                 let _ = self;
-                let __artemis_builder = __artemis_builder.query_async(
+                let __artemis_builder = __artemis_builder.try_query_async(
                     "product",
                     move |__artemis_ctx: ::artemis_server::Ctx<'_>| {
-                        let __artemis_0 = __artemis_ctx.arg::<String>("sku");
-                        let __artemis_1 = __artemis_ctx.loader::<String, ProductLoader>();
-                        async move {
-                            let __artemis_0 = __artemis_0?;
-                            let __artemis_1 = __artemis_1?;
-                            Self::product(__artemis_0, __artemis_1)
-                                .await
-                                .map_err(::artemis_server::Error::from)
-                        }
+                        let __artemis_0 = __artemis_ctx.arg::<String>("sku")?;
+                        let __artemis_1 = __artemis_ctx.loader::<String, ProductLoader>()?;
+                        ::core::result::Result::Ok(Self::product(__artemis_0, __artemis_1))
                     },
                 );
                 let __artemis_builder = __artemis_builder.query(
@@ -98,19 +92,13 @@ fn resolvers_expand_to_builder_calls() {
                         ::core::result::Result::Ok(Self::products(__artemis_0, __artemis_1))
                     },
                 );
-                let __artemis_builder = __artemis_builder.resolver_async(
+                let __artemis_builder = __artemis_builder.try_resolver_async(
                     "Product",
                     "warehouse",
                     move |__artemis_ctx: ::artemis_server::Ctx<'_>| {
-                        let __artemis_0 = __artemis_ctx.parent_as::<String>("warehouseCode");
-                        let __artemis_1 = __artemis_ctx.loader::<String, WarehouseLoader>();
-                        async move {
-                            let __artemis_0 = __artemis_0?;
-                            let __artemis_1 = __artemis_1?;
-                            Self::warehouse(__artemis_0, __artemis_1)
-                                .await
-                                .map_err(::artemis_server::Error::from)
-                        }
+                        let __artemis_0 = __artemis_ctx.parent_as::<String>("warehouseCode")?;
+                        let __artemis_1 = __artemis_ctx.loader::<String, WarehouseLoader>()?;
+                        ::core::result::Result::Ok(Self::warehouse(__artemis_0, __artemis_1))
                     },
                 );
                 let __artemis_builder = __artemis_builder.entity_loader::<String, ProductLoader>(

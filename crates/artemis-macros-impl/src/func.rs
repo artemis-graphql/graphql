@@ -1067,8 +1067,50 @@ fn emit_wrapped_call(g: &Gen<'_>, f: &Func, ctx: &str, rep: &str, out: &mut Toke
     }
 }
 
+/// Emit the async body of a `try_*_async` closure (synchronous `?`
+/// extraction already happened in `emit_pre`).
+fn emit_try_async_body(g: &Gen<'_>, f: &Func, ctx: &str, rep: &str, out: &mut TokenStream) {
+    let cs = Span::call_site();
+    emit_this_clone(f, out);
+    emit::path(out, &["core", "result", "Result", "Ok"], cs);
+    emit::group(out, Delimiter::Parenthesis, cs, |ok| {
+        if !f.receiver && matches!(f.output, Output::Result(_)) {
+            // Return the async fn's future directly — no outer `async move`
+            // state machine and no nested future allocation overhead.
+            emit_call(g, f, ctx, rep, ok);
+        } else {
+            emit::ident(ok, "async", cs);
+            emit::ident(ok, "move", cs);
+            emit::group(ok, Delimiter::Brace, cs, |fut| {
+                if matches!(f.output, Output::Result(_)) {
+                    emit_call(g, f, ctx, rep, fut);
+                    emit::punct(fut, '.', Spacing::Alone, cs);
+                    emit::ident(fut, "await", cs);
+                } else {
+                    emit::path(fut, &["core", "result", "Result"], cs);
+                    emit::colon2(fut, cs);
+                    emit::punct(fut, '<', Spacing::Alone, cs);
+                    emit::ident(fut, "_", cs);
+                    emit::punct(fut, ',', Spacing::Alone, cs);
+                    g.krate.emit(fut, cs);
+                    emit::colon2(fut, cs);
+                    emit::ident(fut, "Error", cs);
+                    emit::punct(fut, '>', Spacing::Alone, cs);
+                    emit::colon2(fut, cs);
+                    emit::ident(fut, "Ok", cs);
+                    emit::group(fut, Delimiter::Parenthesis, cs, |a| {
+                        emit_call(g, f, ctx, rep, a);
+                        emit::punct(a, '.', Spacing::Alone, cs);
+                        emit::ident(a, "await", cs);
+                    });
+                }
+            });
+        }
+    });
+}
+
 /// Emit the resolver closure for `ServerBuilder::{resolver, query, mutation}`
-/// (sync) or their `_async` variants directly into `out`.
+/// (sync) or their `try_*_async` variants directly into `out`.
 pub(crate) fn emit_resolver_closure(g: &Gen<'_>, f: &Func, out: &mut TokenStream) {
     let cs = Span::call_site();
     let ctx = "__artemis_ctx";
@@ -1086,22 +1128,16 @@ pub(crate) fn emit_resolver_closure(g: &Gen<'_>, f: &Func, out: &mut TokenStream
     emit::punct(out, '>', Spacing::Alone, cs);
     emit::punct(out, '|', Spacing::Alone, cs);
     emit::group(out, Delimiter::Brace, cs, |body| {
-        emit_pre(g, f, ctx, rep, f.is_async, body);
+        emit_pre(g, f, ctx, rep, false, body);
         if f.is_async {
-            emit_this_clone(f, body);
-            emit::ident(body, "async", cs);
-            emit::ident(body, "move", cs);
-            emit::group(body, Delimiter::Brace, cs, |fut| {
-                emit_post(f, fut);
-                emit_wrapped_call(g, f, ctx, rep, fut);
-            });
+            emit_try_async_body(g, f, ctx, rep, body);
         } else {
             emit_wrapped_call(g, f, ctx, rep, body);
         }
     });
 }
 
-/// Emit the closure for `ServerBuilder::entity_fn` / `entity_fn_async`.
+/// Emit the closure for `ServerBuilder::entity_fn` / `try_entity_fn_async`.
 pub(crate) fn emit_entity_single_closure(g: &Gen<'_>, f: &Func, out: &mut TokenStream) {
     let cs = Span::call_site();
     let ctx = "__artemis_ctx";
@@ -1125,15 +1161,9 @@ pub(crate) fn emit_entity_single_closure(g: &Gen<'_>, f: &Func, out: &mut TokenS
     emit::ident(out, "Representation", cs);
     emit::punct(out, '|', Spacing::Alone, cs);
     emit::group(out, Delimiter::Brace, cs, |body| {
-        emit_pre(g, f, ctx, rep, f.is_async, body);
+        emit_pre(g, f, ctx, rep, false, body);
         if f.is_async {
-            emit_this_clone(f, body);
-            emit::ident(body, "async", cs);
-            emit::ident(body, "move", cs);
-            emit::group(body, Delimiter::Brace, cs, |fut| {
-                emit_post(f, fut);
-                emit_wrapped_call(g, f, ctx, rep, fut);
-            });
+            emit_try_async_body(g, f, ctx, rep, body);
         } else {
             emit_wrapped_call(g, f, ctx, rep, body);
         }

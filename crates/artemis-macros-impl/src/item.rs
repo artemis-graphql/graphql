@@ -664,9 +664,9 @@ fn emit_registration_call(
         Target::Root { root, field, .. } => {
             let method = match (root, f.is_async) {
                 (Root::Query, false) => "query",
-                (Root::Query, true) => "query_async",
+                (Root::Query, true) => "try_query_async",
                 (Root::Mutation, false) => "mutation",
-                (Root::Mutation, true) => "mutation_async",
+                (Root::Mutation, true) => "try_mutation_async",
             };
             emit::ident(out, method, cs);
             emit::group(out, Delimiter::Parenthesis, cs, |args| {
@@ -679,7 +679,7 @@ fn emit_registration_call(
             emit::ident(
                 out,
                 if f.is_async {
-                    "resolver_async"
+                    "try_resolver_async"
                 } else {
                     "resolver"
                 },
@@ -698,7 +698,7 @@ fn emit_registration_call(
                 emit::ident(
                     out,
                     if f.is_async {
-                        "entity_fn_async"
+                        "try_entity_fn_async"
                     } else {
                         "entity_fn"
                     },
