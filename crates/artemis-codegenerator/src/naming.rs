@@ -17,10 +17,10 @@ use std::collections::HashSet;
 /// name.
 const KEYWORDS: &[&str] = &[
     "abstract", "as", "async", "await", "become", "box", "break", "const", "continue", "crate",
-    "do", "dyn", "else", "enum", "extern", "false", "final", "fn", "for", "gen", "if", "impl", "in",
-    "let", "loop", "macro", "match", "mod", "move", "mut", "override", "priv", "pub", "ref",
-    "return", "self", "Self", "static", "struct", "super", "trait", "true", "try", "type", "typeof",
-    "unsafe", "unsized", "use", "virtual", "where", "while", "yield",
+    "do", "dyn", "else", "enum", "extern", "false", "final", "fn", "for", "gen", "if", "impl",
+    "in", "let", "loop", "macro", "match", "mod", "move", "mut", "override", "priv", "pub", "ref",
+    "return", "self", "Self", "static", "struct", "super", "trait", "true", "try", "type",
+    "typeof", "unsafe", "unsized", "use", "virtual", "where", "while", "yield",
 ];
 
 /// Keywords that cannot be raw identifiers; they get a trailing `_`.
@@ -96,25 +96,27 @@ pub fn pascal_case(name: &str) -> String {
 }
 
 /// `snake_case` for fields, arguments and methods. Leading underscores are
-/// kept (`_internal` stays `_internal`).
+/// dropped (`_internal` becomes `internal`): in Rust they mark an unused
+/// binding, and a [`Namer`] keeps the result distinct from an `internal`
+/// field.
 ///
 /// ```
 /// use artemis_codegenerator::naming::snake_case;
 /// assert_eq!(snake_case("updatedAt"), "updated_at");
 /// assert_eq!(snake_case("domain0List"), "domain0_list");
 /// assert_eq!(snake_case("HTTPStatus"), "http_status");
-/// assert_eq!(snake_case("_internal"), "_internal");
+/// assert_eq!(snake_case("_internal"), "internal");
 /// ```
 pub fn snake_case(name: &str) -> String {
-    let (leading, words) = words(name);
-    let mut out = "_".repeat(leading);
+    let (_, words) = words(name);
+    let mut out = String::with_capacity(name.len() + 4);
     for (i, word) in words.iter().enumerate() {
         if i > 0 {
             out.push('_');
         }
         out.extend(word.chars().flat_map(char::to_lowercase));
     }
-    if out.is_empty() || out.chars().all(|c| c == '_') {
+    if out.is_empty() {
         "value".clone_into(&mut out);
     } else if out.starts_with(|c: char| c.is_ascii_digit()) {
         out.insert(0, '_');

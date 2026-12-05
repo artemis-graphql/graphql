@@ -182,7 +182,11 @@ impl Config {
     /// `artemis_server::FromValue` where it is read (arguments, and parents
     /// of resolver methods); for an object returned through an interface
     /// or union, the generated enum adds `__typename`.
-    pub fn map_type(mut self, graphql_type: impl Into<String>, rust_type: impl Into<String>) -> Self {
+    pub fn map_type(
+        mut self,
+        graphql_type: impl Into<String>,
+        rust_type: impl Into<String>,
+    ) -> Self {
         self.type_map.insert(graphql_type.into(), rust_type.into());
         self
     }
@@ -190,7 +194,11 @@ impl Config {
     /// Name the Rust type generated for `graphql_type` `rust_name` instead
     /// of its `PascalCase` GraphQL name (for example to resolve a name
     /// collision differently from the default numeric suffix).
-    pub fn rename_type(mut self, graphql_type: impl Into<String>, rust_name: impl Into<String>) -> Self {
+    pub fn rename_type(
+        mut self,
+        graphql_type: impl Into<String>,
+        rust_name: impl Into<String>,
+    ) -> Self {
         self.renames.insert(graphql_type.into(), rust_name.into());
         self
     }
@@ -208,7 +216,8 @@ impl Config {
     /// 'static`). Also makes a field that has a method anyway (a root
     /// field, a field with arguments) async.
     pub fn resolve_async(mut self, coordinate: impl Into<String>) -> Self {
-        self.fields.insert(coordinate.into(), FieldMode::AsyncResolver);
+        self.fields
+            .insert(coordinate.into(), FieldMode::AsyncResolver);
         self
     }
 
@@ -273,8 +282,13 @@ impl Config {
     /// Add `attribute` (for example `#[derive(Hash)]` or
     /// `#[non_exhaustive]`) to the type generated for `graphql_type`, or
     /// to every generated type with `"*"`.
-    pub fn type_attribute(mut self, graphql_type: impl Into<String>, attribute: impl Into<String>) -> Self {
-        self.attributes.push((graphql_type.into(), attribute.into()));
+    pub fn type_attribute(
+        mut self,
+        graphql_type: impl Into<String>,
+        attribute: impl Into<String>,
+    ) -> Self {
+        self.attributes
+            .push((graphql_type.into(), attribute.into()));
         self
     }
 
@@ -302,7 +316,10 @@ impl Config {
     }
 
     /// Attributes for `graphql_type` (its own, then `"*"`).
-    pub(crate) fn attributes_for<'a>(&'a self, graphql_type: &'a str) -> impl Iterator<Item = &'a str> {
+    pub(crate) fn attributes_for<'a>(
+        &'a self,
+        graphql_type: &'a str,
+    ) -> impl Iterator<Item = &'a str> {
         self.attributes
             .iter()
             .filter(move |(t, _)| t == graphql_type || t == "*")

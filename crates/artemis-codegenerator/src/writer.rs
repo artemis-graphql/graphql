@@ -153,7 +153,11 @@ mod tests {
     #[test]
     fn doc_comments_fence_code_and_separate_paragraphs() {
         let mut c = Code::default();
-        c.doc(&["Line one\n\n```\nlet x = 1;\n```", "", "Second ```rust\nfn f() {}"]);
+        c.doc(&[
+            "Line one\n\n```\nlet x = 1;\n```",
+            "",
+            "Second ```rust\nfn f() {}",
+        ]);
         assert_eq!(
             c.finish(),
             "/// Line one\n///\n/// ```text\n/// let x = 1;\n/// ```\n///\n/// Second ```rust\n/// fn f() {}\n"
@@ -172,7 +176,9 @@ mod tests {
         let mut c = Code::default();
         c.open("trait T {");
         c.list("fn short(", &["&self".into()], ") -> u8;");
-        let long: Vec<String> = (0..6).map(|i| format!("argument_{i}: SomeLongTypeName")).collect();
+        let long: Vec<String> = (0..6)
+            .map(|i| format!("argument_{i}: SomeLongTypeName"))
+            .collect();
         c.list("fn long(", &long, ") -> u8;");
         c.close("}");
         let out = c.finish();

@@ -28,9 +28,7 @@
 use std::sync::Arc;
 
 use artemis_axum::GraphQL;
-use artemis_server::{
-    Ctx, EntityCtx, Error, FromValue, IntoValue, Request, Server, Value, codes,
-};
+use artemis_server::{Ctx, EntityCtx, Error, FromValue, IntoValue, Request, Server, Value, codes};
 use axum::Router;
 use axum::http::StatusCode;
 use axum::http::request::Parts;
@@ -44,8 +42,8 @@ pub use artemis_example_subgraph::{
 include!(concat!(env!("OUT_DIR"), "/artemis_schema.rs"));
 
 use schema::{
-    MutationRestockArgs, Product, ProductKey, QueryProductArgs, QueryProductsArgs,
-    ResolverFuture, Warehouse,
+    MutationRestockArgs, Product, ProductKey, QueryProductArgs, QueryProductsArgs, ResolverFuture,
+    Warehouse,
 };
 
 /// An instant, in seconds since the Unix epoch: the Rust type of the
@@ -90,11 +88,7 @@ pub struct InventoryResolvers;
 impl schema::QueryResolvers for InventoryResolvers {
     /// Through this request's product loader, so `_entities` and `product`
     /// share one batch and cache.
-    fn product(
-        &self,
-        ctx: &Ctx<'_>,
-        args: QueryProductArgs,
-    ) -> ResolverFuture<Option<Product>> {
+    fn product(&self, ctx: &Ctx<'_>, args: QueryProductArgs) -> ResolverFuture<Option<Product>> {
         let loader = ctx.loader::<String, ProductLoader>();
         Box::pin(async move { loaded_product(loader?.load(args.sku).await?.as_ref()) })
     }
@@ -140,11 +134,7 @@ impl schema::MutationResolvers for InventoryResolvers {
 impl schema::ProductResolvers for InventoryResolvers {
     /// A product's warehouse, batched per level by the warehouse loader;
     /// the parent carries the warehouse code (`Config::extra_field`).
-    fn warehouse(
-        &self,
-        ctx: &Ctx<'_>,
-        parent: Product,
-    ) -> ResolverFuture<Warehouse> {
+    fn warehouse(&self, ctx: &Ctx<'_>, parent: Product) -> ResolverFuture<Warehouse> {
         let loader = ctx.loader::<String, WarehouseLoader>();
         Box::pin(async move {
             let code = parent.warehouse_code;

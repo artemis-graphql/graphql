@@ -49,8 +49,17 @@ enum Input {
 /// ```
 ///
 /// To commit the generated code instead, write it to a module file in the
-/// crate with [`write_to`](Generator::write_to) (`mod schema;` then picks
-/// it up); it is rewritten only when its content changes.
+/// crate with [`write_to`](Generator::write_to); it is rewritten only when
+/// its content changes. Declare it with `#[rustfmt::skip]`, so `cargo fmt`
+/// leaves it as generated (the emitter's layout is close to, but not
+/// exactly, rustfmt's, and a reformatted file would be rewritten by the
+/// next build):
+///
+/// ```text
+/// // src/lib.rs
+/// #[rustfmt::skip]
+/// mod schema;
+/// ```
 ///
 /// `generate` prints `cargo:rerun-if-changed` for every schema file and
 /// directory it read — including directories, so adding a new SDL file to
@@ -87,6 +96,9 @@ pub struct Generated {
     /// `false` when the file already had this content and was not
     /// rewritten.
     pub written: bool,
+    /// Every schema file and directory read, in the order read: what
+    /// `generate` printed `cargo:rerun-if-changed` for.
+    pub tracked: Vec<PathBuf>,
 }
 
 impl Generator {
@@ -198,6 +210,7 @@ impl Generator {
             path,
             code,
             written: !unchanged,
+            tracked: tracked.paths,
         })
     }
 
@@ -216,16 +229,16 @@ impl Generator {
             }
         }
         if sources.is_empty() && diags.is_empty() {
-            diags.push(
-                Diagnostic::config("no schema was added")
-                    .help("add SDL with `Generator::schema(path)` or `Generator::schema_str(name, sdl)`"),
-            );
+            diags.push(Diagnostic::config("no schema was added").help(
+                "add SDL with `Generator::schema(path)` or `Generator::schema_str(name, sdl)`",
+            ));
         }
         if !diags.is_empty() {
             return (tracked, Err(CodegenError::new(diags)));
         }
-        let (model, diags) = Model::build(&sources);
+        let (model, mut diags) = Model::build(&sources);
         if !diags.is_empty() {
+            sort_by_source(&mut diags, &sources);
             return (tracked, Err(CodegenError::new(diags)));
         }
         let sdl = if self.config.embed_sdl {
@@ -235,7 +248,10 @@ impl Generator {
         };
         let plan = match plan(&model, &sources, &self.config, sdl) {
             Ok(plan) => plan,
-            Err(diags) => return (tracked, Err(CodegenError::new(diags))),
+            Err(mut diags) => {
+                sort_by_source(&mut diags, &sources);
+                return (tracked, Err(CodegenError::new(diags)));
+            }
         };
         let frame = Frame {
             module: self.module_name(),
@@ -267,6 +283,26 @@ impl Generator {
             include: include.to_string_lossy().replace('\\', "/"),
         }
     }
+}
+
+/// Order diagnostics as the sources were added, then by line and column;
+/// configuration problems (no position) keep their order, after those.
+fn sort_by_source(diags: &mut [Diagnostic], sources: &[Source]) {
+    diags.sort_by_key(|d| match &d.location {
+        Location::Sdl {
+            source,
+            line,
+            column,
+        } => (
+            sources
+                .iter()
+                .position(|s| &s.name == source)
+                .unwrap_or(usize::MAX),
+            *line,
+            *column,
+        ),
+        _ => (usize::MAX, usize::MAX, usize::MAX),
+    });
 }
 
 fn write_error(path: &Path, e: &std::io::Error) -> CodegenError {
@@ -345,7 +381,10 @@ mod tests {
     #[test]
     fn module_defaults() {
         assert_eq!(Generator::new().module_name().as_deref(), Some("schema"));
-        assert_eq!(Generator::new().write_to("src/schema.rs").module_name(), None);
+        assert_eq!(
+            Generator::new().write_to("src/schema.rs").module_name(),
+            None
+        );
         assert_eq!(
             Generator::new()
                 .write_to("x.rs")

@@ -52,7 +52,6 @@ impl TypeRef {
             Self::NonNull(inner) => inner.has_list(),
         }
     }
-
 }
 
 impl std::fmt::Display for TypeRef {
@@ -248,13 +247,14 @@ fn description(d: Option<&ast::StringValue>) -> Option<String> {
 /// Federation directive names: from a federation `@link` (imports,
 /// renames and the namespace prefix), or the unprefixed v1 names.
 fn federation_names(docs: &[ast::Document]) -> (FederationNames, bool) {
-    let schema_directives = docs.iter().flat_map(|d| &d.definitions).flat_map(|def| {
-        match def {
+    let schema_directives = docs
+        .iter()
+        .flat_map(|d| &d.definitions)
+        .flat_map(|def| match def {
             ast::Definition::Schema(s) => s.directives.as_slice(),
             ast::Definition::SchemaExtension(s) => s.directives.as_slice(),
             _ => &[],
-        }
-    });
+        });
     let mut names = FederationNames::default();
     let mut linked = false;
     for directive in schema_directives {
@@ -278,7 +278,11 @@ fn federation_names(docs: &[ast::Document]) -> (FederationNames, bool) {
             .iter()
             .find(|a| a.name.value.as_str() == "import")
             .and_then(|a| Value::from_const_ast(&a.value));
-        for import in imports.as_ref().and_then(Value::as_list).unwrap_or_default() {
+        for import in imports
+            .as_ref()
+            .and_then(Value::as_list)
+            .unwrap_or_default()
+        {
             let (name, alias) = match import {
                 Value::String(s) => (s.as_str(), s.as_str()),
                 Value::Object(o) => {
@@ -309,7 +313,13 @@ fn federation_names(docs: &[ast::Document]) -> (FederationNames, bool) {
 fn is_federation_type(name: &str) -> bool {
     matches!(
         name,
-        "_Any" | "_Service" | "_Entity" | "_FieldSet" | "FieldSet" | "link__Import" | "link__Purpose"
+        "_Any"
+            | "_Service"
+            | "_Entity"
+            | "_FieldSet"
+            | "FieldSet"
+            | "link__Import"
+            | "link__Purpose"
     ) || name.starts_with("link__")
         || name.starts_with("federation__")
 }
@@ -389,7 +399,10 @@ impl Model {
 
     /// Object types implementing `interface` (directly; object types list
     /// every interface they implement, transitively).
-    pub(crate) fn implementers<'a>(&'a self, interface: &'a str) -> impl Iterator<Item = &'a TypeDef> {
+    pub(crate) fn implementers<'a>(
+        &'a self,
+        interface: &'a str,
+    ) -> impl Iterator<Item = &'a TypeDef> {
         self.types.iter().filter(move |t| {
             t.kind == Kind::Object && t.implements.iter().any(|(i, _)| i == interface)
         })
@@ -489,7 +502,9 @@ impl Builder<'_> {
         }
         let mut t = TypeDef::new(key, kind, pos);
         t.defined = definition;
-        self.model.index.insert(key.to_owned(), self.model.types.len());
+        self.model
+            .index
+            .insert(key.to_owned(), self.model.types.len());
         self.model.types.push(t);
         Some(self.model.types.len() - 1)
     }
@@ -524,9 +539,10 @@ impl Builder<'_> {
             description: description(v.description.as_ref()),
             ty: TypeRef::from_ast(&v.ty),
             ty_pos: self.pos(v.ty.span()),
-            default: v.default_value.as_ref().and_then(|d| {
-                Value::from_const_ast(d).map(|value| (value, ast::print_value(d)))
-            }),
+            default: v
+                .default_value
+                .as_ref()
+                .and_then(|d| Value::from_const_ast(d).map(|value| (value, ast::print_value(d)))),
             deprecated: deprecation(&v.directives),
             pos: self.pos(v.name.span),
         }
@@ -609,7 +625,11 @@ impl Builder<'_> {
         let fields = self.fields(body.fields);
         let implements = self.names(body.implements);
         let members = self.names(body.members);
-        let input_fields: Vec<_> = body.input_fields.iter().map(|v| self.input_value(v)).collect();
+        let input_fields: Vec<_> = body
+            .input_fields
+            .iter()
+            .map(|v| self.input_value(v))
+            .collect();
         let one_of = body
             .directives
             .iter()
@@ -647,15 +667,27 @@ impl Builder<'_> {
     fn finish(&mut self) {
         for name in BUILTIN_SCALARS {
             if !self.model.index.contains_key(name) {
-                let mut t = TypeDef::new(name, Kind::Scalar, Pos { source: 0, offset: 0 });
+                let mut t = TypeDef::new(
+                    name,
+                    Kind::Scalar,
+                    Pos {
+                        source: 0,
+                        offset: 0,
+                    },
+                );
                 t.builtin = true;
                 t.defined = true;
-                self.model.index.insert(name.to_owned(), self.model.types.len());
+                self.model
+                    .index
+                    .insert(name.to_owned(), self.model.types.len());
                 self.model.types.push(t);
             }
         }
         if !self.explicit_roots {
-            for (i, name) in ["Query", "Mutation", "Subscription"].into_iter().enumerate() {
+            for (i, name) in ["Query", "Mutation", "Subscription"]
+                .into_iter()
+                .enumerate()
+            {
                 if self.model.get(name).is_some_and(|t| t.kind == Kind::Object) {
                     self.model.roots[i] = Some(name.to_owned());
                 }
@@ -695,12 +727,7 @@ impl Builder<'_> {
     }
 
     fn suggest(&self, name: &str) -> Option<String> {
-        let lower = name.to_lowercase();
-        self.model
-            .types
-            .iter()
-            .find(|t| t.name.to_lowercase() == lower)
-            .map(|t| format!("did you mean `{}`?", t.name))
+        crate::plan::did_you_mean(name, self.model.types.iter().map(|t| t.name.as_str()))
     }
 
     fn check_references(&mut self) {
@@ -711,11 +738,21 @@ impl Builder<'_> {
                 let owner = format!("{}.{}", t.name, f.name);
                 checks.push((f.ty.clone(), f.ty_pos, true, owner.clone()));
                 for a in &f.args {
-                    checks.push((a.ty.clone(), a.ty_pos, false, format!("{owner}({}:)", a.name)));
+                    checks.push((
+                        a.ty.clone(),
+                        a.ty_pos,
+                        false,
+                        format!("{owner}({}:)", a.name),
+                    ));
                 }
             }
             for v in &t.input_fields {
-                checks.push((v.ty.clone(), v.ty_pos, false, format!("{}.{}", t.name, v.name)));
+                checks.push((
+                    v.ty.clone(),
+                    v.ty_pos,
+                    false,
+                    format!("{}.{}", t.name, v.name),
+                ));
             }
             for (m, pos) in &t.members {
                 kinds.push((m.clone(), *pos, Kind::Object, t.name.clone()));
@@ -874,7 +911,7 @@ mod tests {
         assert_eq!(
             text,
             [
-                "test.graphql:2:6: `Query.a` refers to unknown type `Strin`",
+                "test.graphql:2:6: `Query.a` refers to unknown type `Strin`\n  help: did you mean `String`?",
                 "test.graphql:3:8: `Query.b(x:)` must have an input type, but `Query` is an object type",
                 "test.graphql:5:11: `U` refers to `Int` as an object type, but it is a scalar",
             ]
@@ -886,13 +923,20 @@ mod tests {
         let (_, d) = model("type Query { a: Int } type Query { b: Int } input Query { c: Int }");
         assert_eq!(d.len(), 2);
         assert!(d[0].message.contains("defined more than once"));
-        assert!(d[1].message.contains("declared as an input object type here"));
+        assert!(
+            d[1].message
+                .contains("declared as an input object type here")
+        );
     }
 
     #[test]
     fn syntax_errors_carry_line_and_column() {
         let (_, d) = model("type Query {\n  a: \n}");
         assert_ne!(d.len(), 0);
-        assert!(d[0].to_string().starts_with("test.graphql:3:1:"), "{}", d[0]);
+        assert!(
+            d[0].to_string().starts_with("test.graphql:3:1:"),
+            "{}",
+            d[0]
+        );
     }
 }

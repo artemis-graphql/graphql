@@ -180,7 +180,10 @@ mod tests {
         assert_eq!(p.get(Rt::Codes), "codes");
         assert_eq!(
             p.uses(),
-            ["use std::future::Future;", "use artemis_server::{Error, codes};"]
+            [
+                "use std::future::Future;",
+                "use artemis_server::{Error, codes};"
+            ]
         );
     }
 }

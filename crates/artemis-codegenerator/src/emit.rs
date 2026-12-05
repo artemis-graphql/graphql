@@ -41,7 +41,10 @@ pub(crate) struct Frame {
 
 pub(crate) fn emit(plan: &Plan, frame: &Frame) -> String {
     let mut body = Code::with_capacity(16 * 1024);
-    let e = Emitter { plan, p: &plan.paths };
+    let e = Emitter {
+        plan,
+        p: &plan.paths,
+    };
     e.body(&mut body);
     let body = body.finish();
 
@@ -105,53 +108,74 @@ struct Emitter<'a> {
     p: &'a Paths,
 }
 
-/// One section of the output: its module name in [`Layout::Split`] and
-/// its heading.
-struct Section {
-    module: &'static str,
-    title: &'static str,
-}
+/// The sections of the output, in order: (module name in
+/// [`Layout::Split`], heading).
+const SECTIONS: [(&str, &str); 8] = [
+    ("scalars", "Scalars and mapped types"),
+    ("enums", "Enums"),
+    ("inputs", "Input objects"),
+    ("objects", "Object types"),
+    ("abstracts", "Interfaces and unions"),
+    ("keys", "Federation entity keys"),
+    ("args", "Resolver arguments"),
+    ("resolvers", "Resolver traits and registration"),
+];
 
 impl Emitter<'_> {
     fn body(&self, c: &mut Code) {
         let split = self.plan.layout == Layout::Split;
-        let sections: [(Section, bool); 8] = [
-            (Section { module: "scalars", title: "Scalars and mapped types" }, !self.plan.scalars.is_empty()),
-            (Section { module: "enums", title: "Enums" }, !self.plan.enums.is_empty()),
-            (Section { module: "inputs", title: "Input objects" }, !self.plan.inputs.is_empty()),
-            (Section { module: "objects", title: "Object types" }, !self.plan.objects.is_empty()),
-            (Section { module: "abstracts", title: "Interfaces and unions" }, !self.plan.abstracts.is_empty()),
-            (Section { module: "keys", title: "Federation entity keys" }, !self.plan.keys.is_empty()),
-            (Section { module: "args", title: "Resolver arguments" }, !self.plan.args.is_empty()),
-            (Section { module: "resolvers", title: "Resolver traits and registration" }, true),
+        let p = self.plan;
+        let present = [
+            !p.scalars.is_empty(),
+            !p.enums.is_empty(),
+            !p.inputs.is_empty(),
+            !p.objects.is_empty(),
+            !p.abstracts.is_empty(),
+            !p.keys.is_empty(),
+            !p.args.is_empty(),
+            true,
         ];
+        let sections: Vec<_> = SECTIONS
+            .iter()
+            .zip(present)
+            .enumerate()
+            .filter(|(_, (_, present))| *present)
+            .map(|(i, (section, _))| (i, *section))
+            .collect();
         if split {
-            for (s, present) in &sections {
-                if *present {
-                    c.line(&format!("pub use self::{}::*;", s.module));
-                }
+            for (_, (module, _)) in &sections {
+                c.line(&format!("pub use self::{module}::*;"));
             }
         }
-        for (i, (section, present)) in sections.iter().enumerate() {
-            if !present {
-                continue;
-            }
+        for &(i, (module, title)) in &sections {
             c.blank();
             if split {
-                c.doc(&[section.title]);
-                c.open(&format!("pub mod {} {{", section.module));
+                c.doc(&[title]);
+                c.open(&format!("pub mod {module} {{"));
                 c.line("use super::*;");
             } else {
                 c.line(&format!("// {}", "-".repeat(70)));
-                c.line(&format!("// {}", section.title));
+                c.line(&format!("// {title}"));
                 c.line(&format!("// {}", "-".repeat(70)));
             }
             match i {
                 0 => self.plan.scalars.iter().for_each(|s| Self::scalar(c, s)),
                 1 => self.plan.enums.iter().for_each(|s| self.enumeration(c, s)),
-                2 => self.plan.inputs.iter().for_each(|s| self.structure(c, s, true)),
-                3 => self.plan.objects.iter().for_each(|s| self.structure(c, s, false)),
-                4 => self.plan.abstracts.iter().for_each(|s| self.abstract_enum(c, s)),
+                2 => self
+                    .plan
+                    .inputs
+                    .iter()
+                    .for_each(|s| self.structure(c, s, true)),
+                3 => self
+                    .plan
+                    .objects
+                    .iter()
+                    .for_each(|s| self.structure(c, s, false)),
+                4 => self
+                    .plan
+                    .abstracts
+                    .iter()
+                    .for_each(|s| self.abstract_enum(c, s)),
                 5 => self.plan.keys.iter().for_each(|s| self.key(c, s)),
                 6 => self.plan.args.iter().for_each(|s| self.args(c, s)),
                 _ => self.resolvers(c),
@@ -210,7 +234,11 @@ impl Emitter<'_> {
 
     fn enumeration(&self, c: &mut Code, e: &EnumItem) {
         let deprecated = e.values.iter().any(|v| v.deprecated.is_some());
-        let allow = if deprecated { "#[allow(deprecated)]" } else { "" };
+        let allow = if deprecated {
+            "#[allow(deprecated)]"
+        } else {
+            ""
+        };
         c.blank();
         c.doc(&e.docs);
         Self::derives(c, &self.plan.enum_derives, &e.attrs);
@@ -249,7 +277,11 @@ impl Emitter<'_> {
         if deprecated {
             c.line(allow);
         }
-        c.open(&format!("impl {} for {} {{", self.rt(Rt::FromValue), e.rust));
+        c.open(&format!(
+            "impl {} for {} {{",
+            self.rt(Rt::FromValue),
+            e.rust
+        ));
         c.open(&format!(
             "fn from_value(value: &{value}) -> {} {{",
             self.result("Self")
@@ -264,7 +296,10 @@ impl Emitter<'_> {
             for v in &e.values {
                 c.line(&format!("{} => Ok(Self::{}),", lit(&v.name), v.rust));
             }
-            c.line(&format!("other => Err({unknown}({}, other)),", lit(&e.name)));
+            c.line(&format!(
+                "other => Err({unknown}({}, other)),",
+                lit(&e.name)
+            ));
             c.close("}");
         }
         c.close("}");
@@ -272,7 +307,11 @@ impl Emitter<'_> {
         let _ = error;
 
         c.blank();
-        c.open(&format!("impl {} for {} {{", self.rt(Rt::IntoValue), e.rust));
+        c.open(&format!(
+            "impl {} for {} {{",
+            self.rt(Rt::IntoValue),
+            e.rust
+        ));
         c.open(&format!("fn into_value(self) -> {value} {{"));
         c.line(&format!("{value}::Enum(self.graphql_name().to_owned())"));
         c.close("}");
@@ -324,7 +363,11 @@ impl Emitter<'_> {
         if deprecated {
             c.line("#[allow(deprecated)]");
         }
-        c.open(&format!("impl {} for {} {{", self.rt(Rt::IntoValue), s.rust));
+        c.open(&format!(
+            "impl {} for {} {{",
+            self.rt(Rt::IntoValue),
+            s.rust
+        ));
         c.open(&format!("fn into_value(self) -> {value} {{"));
         if s.fields.is_empty() {
             c.line(&format!(
@@ -346,7 +389,11 @@ impl Emitter<'_> {
         if deprecated {
             c.line("#[allow(deprecated)]");
         }
-        c.open(&format!("impl {} for {} {{", self.rt(Rt::FromValue), s.rust));
+        c.open(&format!(
+            "impl {} for {} {{",
+            self.rt(Rt::FromValue),
+            s.rust
+        ));
         c.open(&format!(
             "fn from_value(value: &{value}) -> {} {{",
             self.result("Self")
@@ -388,7 +435,11 @@ impl Emitter<'_> {
         if deprecated {
             c.line("#[allow(deprecated)]");
         }
-        c.open(&format!("impl {} for {} {{", self.rt(Rt::IntoValue), s.rust));
+        c.open(&format!(
+            "impl {} for {} {{",
+            self.rt(Rt::IntoValue),
+            s.rust
+        ));
         c.open(&format!("fn into_value(self) -> {value} {{"));
         if s.fields.is_empty() {
             c.line("match self {}");
@@ -410,7 +461,11 @@ impl Emitter<'_> {
         if deprecated {
             c.line("#[allow(deprecated)]");
         }
-        c.open(&format!("impl {} for {} {{", self.rt(Rt::FromValue), s.rust));
+        c.open(&format!(
+            "impl {} for {} {{",
+            self.rt(Rt::FromValue),
+            s.rust
+        ));
         c.open(&format!(
             "fn from_value(value: &{value}) -> {} {{",
             self.result("Self")
@@ -420,11 +475,13 @@ impl Emitter<'_> {
             self.rt(Rt::InputObject),
             lit(&s.name)
         ));
-        c.line("let set = object.iter().find(|(_, v)| !v.is_null()).map(|(k, _)| k.as_str());");
-        c.open("match set {");
+        c.line(
+            "let mut set = object.iter().filter(|(_, v)| !v.is_null()).map(|(k, _)| k.as_str());",
+        );
+        c.open("match (set.next(), set.next()) {");
         for f in &s.fields {
             c.line(&format!(
-                "Some({key}) => {}(object, {}, {key}).map(Self::{}),",
+                "(Some({key}), None) => {}(object, {}, {key}).map(Self::{}),",
                 self.rt(Rt::InputField),
                 lit(&s.name),
                 f.rust,
@@ -504,7 +561,11 @@ impl Emitter<'_> {
         }
 
         c.blank();
-        c.open(&format!("impl {} for {} {{", self.rt(Rt::IntoValue), a.rust));
+        c.open(&format!(
+            "impl {} for {} {{",
+            self.rt(Rt::IntoValue),
+            a.rust
+        ));
         c.open(&format!("fn into_value(self) -> {value} {{"));
         if a.members.is_empty() {
             c.line("match self {}");
@@ -521,7 +582,11 @@ impl Emitter<'_> {
         c.close("}");
 
         c.blank();
-        c.open(&format!("impl {} for {} {{", self.rt(Rt::FromValue), a.rust));
+        c.open(&format!(
+            "impl {} for {} {{",
+            self.rt(Rt::FromValue),
+            a.rust
+        ));
         c.open(&format!(
             "fn from_value(value: &{value}) -> {} {{",
             self.result("Self")
@@ -548,10 +613,12 @@ impl Emitter<'_> {
         c.close("}");
         c.close("}");
         c.close("}");
+        if a.boxed {
+            self.box_conversions(c, &a.rust);
+        }
     }
 
     fn key(&self, c: &mut Code, k: &KeyItem) {
-        let (value, error) = (self.rt(Rt::Value), self.rt(Rt::Error));
         c.blank();
         c.doc(&k.docs);
         Self::derives(c, &k.derives, &[]);
@@ -566,9 +633,8 @@ impl Emitter<'_> {
             }
             KeyShape::Enum(variants) => {
                 c.open(&format!("pub enum {} {{", k.rust));
-                for (variant, fields) in variants {
-                    let names: Vec<_> = fields.iter().map(|f| f.key.as_str()).collect();
-                    c.doc(&[format!("`@key(fields: \"{}\")`", names.join(" "))]);
+                for (variant, selection, fields) in variants {
+                    c.doc(&[format!("`@key(fields: \"{selection}\")`")]);
                     c.open(&format!("{variant} {{"));
                     for f in fields {
                         Self::field_docs(c, f, "The key field");
@@ -579,73 +645,92 @@ impl Emitter<'_> {
                 c.close("}");
             }
         }
-        let read = |f: &FieldItem| format!("key_field(object, {}, {})", lit(&k.type_name), lit(&f.key));
         c.blank();
         if k.top_level {
-            c.open(&format!("impl {} {{", k.rust));
-            c.doc(&[
-                "Read the key from an `_entities` representation. A representation without the key fields fails with the error `artemis-server`'s entity resolvers report for it (`BAD_USER_INPUT`).",
-            ]);
-            c.open(&format!(
-                "pub fn from_representation(representation: &{}) -> {} {{",
-                self.rt(Rt::Representation),
-                self.result("Self")
-            ));
-            c.line("let object = representation.fields();");
-            let variants: Vec<(String, &Vec<FieldItem>)> = match &k.shape {
-                KeyShape::Struct(fields) => vec![("Self".to_owned(), fields)],
-                KeyShape::Enum(variants) => variants
-                    .iter()
-                    .map(|(v, f)| (format!("Self::{v}"), f))
-                    .collect(),
-            };
-            for (path, fields) in variants {
-                let bindings: Vec<_> = fields.iter().map(|f| f.rust.clone()).collect();
-                let reads: Vec<_> = fields.iter().map(|f| format!("Ok({})", f.rust)).collect();
-                let calls: Vec<_> = fields.iter().map(&read).collect();
-                let (pattern, scrutinee) = if fields.len() == 1 {
-                    (reads[0].clone(), calls[0].clone())
-                } else {
-                    (format!("({})", reads.join(", ")), format!("({})", calls.join(", ")))
-                };
-                let head = format!("if let {pattern} = {scrutinee} {{");
-                if c.fits(&head) {
-                    c.open(&head);
-                } else {
-                    c.line(&format!("if let {pattern} = ("));
-                    c.indent();
-                    for call in &calls {
-                        c.line(&format!("{call},"));
-                    }
-                    c.dedent();
-                    c.open(") {");
-                }
-                c.line(&format!("return Ok({path} {{ {} }});", bindings.join(", ")));
-                c.close("}");
-            }
-            c.line(&format!("Err(missing_key({}))", lit(&k.type_name)));
-            c.close("}");
-            c.close("}");
+            self.key_from_representation(c, k);
         } else if let KeyShape::Struct(fields) = &k.shape {
-            c.open(&format!("impl {} for {} {{", self.rt(Rt::FromValue), k.rust));
-            c.open(&format!(
-                "fn from_value(value: &{value}) -> {} {{",
-                self.result("Self")
-            ));
-            c.line(&format!(
-                "let object = {}(value, {})?;",
-                self.rt(Rt::InputObject),
-                lit(&k.type_name)
-            ));
-            c.open("Ok(Self {");
-            for f in fields {
-                c.line(&format!("{}: {}?,", f.rust, read(f)));
+            self.nested_key_from_value(c, k, fields);
+        }
+    }
+
+    /// `key_field(object, "Type", "field")`.
+    fn read_key_field(k: &KeyItem, f: &FieldItem) -> String {
+        format!("key_field(object, {}, {})", lit(&k.type_name), lit(&f.key))
+    }
+
+    fn key_from_representation(&self, c: &mut Code, k: &KeyItem) {
+        c.open(&format!("impl {} {{", k.rust));
+        c.doc(&[
+            "Read the key from an `_entities` representation. A representation without the key fields fails with the error `artemis-server`'s entity resolvers report for it (`BAD_USER_INPUT`).",
+        ]);
+        c.open(&format!(
+            "pub fn from_representation(representation: &{}) -> {} {{",
+            self.rt(Rt::Representation),
+            self.result("Self")
+        ));
+        c.line("let object = representation.fields();");
+        let variants: Vec<(String, &Vec<FieldItem>)> = match &k.shape {
+            KeyShape::Struct(fields) => vec![("Self".to_owned(), fields)],
+            KeyShape::Enum(variants) => variants
+                .iter()
+                .map(|(v, _, f)| (format!("Self::{v}"), f))
+                .collect(),
+        };
+        for (path, fields) in variants {
+            let bindings: Vec<_> = fields.iter().map(|f| f.rust.clone()).collect();
+            let reads: Vec<_> = fields.iter().map(|f| format!("Ok({})", f.rust)).collect();
+            let calls: Vec<_> = fields.iter().map(|f| Self::read_key_field(k, f)).collect();
+            let (pattern, scrutinee) = if fields.len() == 1 {
+                (reads[0].clone(), calls[0].clone())
+            } else {
+                (
+                    format!("({})", reads.join(", ")),
+                    format!("({})", calls.join(", ")),
+                )
+            };
+            let head = format!("if let {pattern} = {scrutinee} {{");
+            if c.fits(&head) {
+                c.open(&head);
+            } else {
+                c.line(&format!("if let {pattern} = ("));
+                c.indent();
+                for call in &calls {
+                    c.line(&format!("{call},"));
+                }
+                c.dedent();
+                c.open(") {");
             }
-            c.close("})");
-            c.close("}");
+            c.line(&format!("return Ok({path} {{ {} }});", bindings.join(", ")));
             c.close("}");
         }
-        let _ = error;
+        c.line(&format!("Err(missing_key({}))", lit(&k.type_name)));
+        c.close("}");
+        c.close("}");
+    }
+
+    fn nested_key_from_value(&self, c: &mut Code, k: &KeyItem, fields: &[FieldItem]) {
+        let value = self.rt(Rt::Value);
+        c.open(&format!(
+            "impl {} for {} {{",
+            self.rt(Rt::FromValue),
+            k.rust
+        ));
+        c.open(&format!(
+            "fn from_value(value: &{value}) -> {} {{",
+            self.result("Self")
+        ));
+        c.line(&format!(
+            "let object = {}(value, {})?;",
+            self.rt(Rt::InputObject),
+            lit(&k.type_name)
+        ));
+        c.open("Ok(Self {");
+        for f in fields {
+            c.line(&format!("{}: {}?,", f.rust, Self::read_key_field(k, f)));
+        }
+        c.close("})");
+        c.close("}");
+        c.close("}");
     }
 
     fn args(&self, c: &mut Code, a: &ArgsItem) {
@@ -714,7 +799,10 @@ impl Emitter<'_> {
     // ------------------------------------------------------------------
 
     fn method_signature(&self, c: &mut Code, m: &Method, parent: Option<&String>) {
-        let mut params = vec!["&self".to_owned(), format!("ctx: &{}<'_>", self.rt(Rt::Ctx))];
+        let mut params = vec![
+            "&self".to_owned(),
+            format!("ctx: &{}<'_>", self.rt(Rt::Ctx)),
+        ];
         if let Some(parent) = parent {
             params.push(format!("parent: {parent}"));
         }
@@ -779,13 +867,21 @@ impl Emitter<'_> {
                     self.method_signature(c, m, parent.as_ref());
                 }
             }
-            TraitKind::Entity { key, ret, is_async } => {
+            TraitKind::Entity {
+                key,
+                ret,
+                is_async,
+                representation,
+            } => {
                 c.doc(&["Resolve the entity with this key."]);
-                let params = [
+                let mut params = vec![
                     "&self".to_owned(),
                     format!("ctx: &{}<'_>", self.rt(Rt::EntityCtx)),
                     format!("key: {key}"),
                 ];
+                if *representation {
+                    params.push(format!("representation: {}", self.rt(Rt::Representation)));
+                }
                 c.list(
                     "fn resolve_reference(",
                     &params,
@@ -824,7 +920,10 @@ impl Emitter<'_> {
             c.line("}");
         }
         c.blank();
-        let one_line = format!("impl<T> Resolvers for T where T: {} {{}}", bounds.join(" + "));
+        let one_line = format!(
+            "impl<T> Resolvers for T where T: {} {{}}",
+            bounds.join(" + ")
+        );
         if c.fits(&one_line) {
             c.line(&one_line);
         } else {
@@ -849,14 +948,18 @@ impl Emitter<'_> {
         let builder = self.rt(Rt::ServerBuilder);
         c.blank();
         c.doc(&["Add the schema to `builder`: its SDL, the coercions of its custom scalars, and the fields with arguments served by the default property resolver (`Config::property`)."]);
-        c.open(&format!("pub fn register_schema(builder: {builder}) -> {builder} {{"));
+        c.open(&format!(
+            "pub fn register_schema(builder: {builder}) -> {builder} {{"
+        ));
         let mut calls = Vec::new();
         for sdl in &self.plan.sdl {
             calls.push(match sdl {
                 SdlEmbed::File { name, include } => {
                     format!(".sdl_named({}, include_str!({}))", lit(name), lit(include))
                 }
-                SdlEmbed::Text { name, text } => format!(".sdl_named({}, {})", lit(name), raw(text)),
+                SdlEmbed::Text { name, text } => {
+                    format!(".sdl_named({}, {})", lit(name), raw(text))
+                }
             });
         }
         for (name, ser, parse) in &self.plan.coercions {
@@ -883,14 +986,20 @@ impl Emitter<'_> {
     fn register_trait(&self, c: &mut Code, t: &TraitItem) {
         let (builder, arc) = (self.rt(Rt::ServerBuilder), self.rt(Rt::Arc));
         c.blank();
-        c.doc(&[format!("Register the resolvers of [`{}`] with `builder`.", t.rust)]);
+        c.doc(&[format!(
+            "Register the resolvers of [`{}`] with `builder`.",
+            t.rust
+        )]);
         let deprecated = matches!(&t.kind, TraitKind::Fields { methods, .. } if methods.iter().any(|m| m.deprecated.is_some()));
         if deprecated {
             c.line("#[allow(deprecated)]");
         }
         c.list(
             &format!("pub fn {}<R>(", t.register_fn),
-            &[format!("resolvers: {arc}<R>"), format!("builder: {builder}")],
+            &[
+                format!("resolvers: {arc}<R>"),
+                format!("builder: {builder}"),
+            ],
             &format!(") -> {builder}"),
         );
         c.line("where");
@@ -910,21 +1019,39 @@ impl Emitter<'_> {
                     self.register_method(c, &t.type_name, parent.as_ref(), m, last);
                 }
             }
-            TraitKind::Entity { key, is_async, .. } => {
-                let call = if *is_async { "entity_fn_async" } else { "entity_fn" };
+            TraitKind::Entity {
+                key,
+                is_async,
+                representation,
+                ..
+            } => {
+                let call = if *is_async {
+                    "entity_fn_async"
+                } else {
+                    "entity_fn"
+                };
+                let args = if *representation {
+                    "&ctx, key, representation"
+                } else {
+                    "&ctx, key"
+                };
                 c.open(&format!(
                     "builder.{call}({}, move |ctx, representation| {{",
                     lit(&t.type_name)
                 ));
                 if *is_async {
-                    c.line(&format!("let call = {key}::from_representation(&representation)"));
+                    c.line(&format!(
+                        "let call = {key}::from_representation(&representation)"
+                    ));
                     c.indent();
-                    c.line(".map(|key| resolvers.resolve_reference(&ctx, key));");
+                    c.line(&format!(".map(|key| resolvers.resolve_reference({args}));"));
                     c.dedent();
                     c.line("async move { call?.await }");
                 } else {
-                    c.line(&format!("let key = {key}::from_representation(&representation)?;"));
-                    c.line("resolvers.resolve_reference(&ctx, key)");
+                    c.line(&format!(
+                        "let key = {key}::from_representation(&representation)?;"
+                    ));
+                    c.line(&format!("resolvers.resolve_reference({args})"));
                 }
                 c.close("})");
             }
@@ -940,15 +1067,18 @@ impl Emitter<'_> {
         m: &Method,
         last: bool,
     ) {
-        let call = if m.is_async { "resolver_async" } else { "resolver" };
-        let head = format!(
-            "builder.{call}({}, {}, ",
-            lit(type_name),
-            lit(&m.field)
-        );
+        let call = if m.is_async {
+            "resolver_async"
+        } else {
+            "resolver"
+        };
+        let head = format!("builder.{call}({}, {}, ", lit(type_name), lit(&m.field));
         let mut inputs: Vec<(String, String)> = Vec::new();
         if let Some(parent) = parent {
-            inputs.push(("parent".into(), format!("{parent}::from_value(ctx.parent())")));
+            inputs.push((
+                "parent".into(),
+                format!("{parent}::from_value(ctx.parent())"),
+            ));
         }
         if let Some(args) = &m.args {
             inputs.push(("args".into(), format!("{args}::from_ctx(&ctx)")));
@@ -959,7 +1089,11 @@ impl Emitter<'_> {
             params.extend(names.iter().map(|n| (*n).to_owned()));
             format!("resolvers.{}({})", m.rust, params.join(", "))
         };
-        let prefix = if last { String::new() } else { "let builder = ".to_owned() };
+        let prefix = if last {
+            String::new()
+        } else {
+            "let builder = ".to_owned()
+        };
         let suffix = if last { ")" } else { ");" };
         let closure_body = |c: &mut Code| {
             if inputs.is_empty() {
@@ -982,8 +1116,14 @@ impl Emitter<'_> {
                 }
                 c.line("async move { call?.await }");
             } else {
-                c.open(&format!("let call = match ({}, {}) {{", inputs[0].1, inputs[1].1));
-                c.line(&format!("(Ok({}), Ok({})) => Ok({invoke}),", names[0], names[1]));
+                c.open(&format!(
+                    "let call = match ({}, {}) {{",
+                    inputs[0].1, inputs[1].1
+                ));
+                c.line(&format!(
+                    "(Ok({}), Ok({})) => Ok({invoke}),",
+                    names[0], names[1]
+                ));
                 c.line("(Err(error), _) | (_, Err(error)) => Err(error),");
                 c.close("};");
                 c.line("async move { call?.await }");
@@ -999,7 +1139,10 @@ impl Emitter<'_> {
             }
         } else {
             c.open(&format!("{prefix}{head}{{"));
-            c.line(&format!("let resolvers = {}::clone(&resolvers);", self.rt(Rt::Arc)));
+            c.line(&format!(
+                "let resolvers = {}::clone(&resolvers);",
+                self.rt(Rt::Arc)
+            ));
             if inputs.is_empty() {
                 c.line(&format!("move |ctx| {invoke}"));
             } else {
@@ -1050,15 +1193,23 @@ impl Emitter<'_> {
     // ------------------------------------------------------------------
 
     fn helpers(&self, c: &mut Code) {
-        let (value, error, map) = (self.rt(Rt::Value), self.rt(Rt::Error), self.rt(Rt::OrderedMap));
-        let string = self.rt(Rt::String);
-        let object = format!("&{map}<{string}, {value}>");
+        // Each helper names the runtime items it uses itself: naming one
+        // records it for import, and an unused import is a warning.
+        let object = || {
+            format!(
+                "&{}<{}, {}>",
+                self.rt(Rt::OrderedMap),
+                self.rt(Rt::String),
+                self.rt(Rt::Value)
+            )
+        };
         let any_default = self
             .plan
             .inputs
             .iter()
             .any(|s| !s.one_of && s.fields.iter().any(|f| f.default.is_some()));
         if any_default {
+            let (value, object) = (self.rt(Rt::Value), object());
             c.blank();
             c.doc(&["Input field `field`, or `default` when it is absent."]);
             c.list(
@@ -1072,7 +1223,10 @@ impl Emitter<'_> {
                 &format!(") -> {} {{", self.result("T")),
             );
             c.open("if object.contains_key(field) {");
-            c.line(&format!("{}(object, type_name, field)", self.rt(Rt::InputField)));
+            c.line(&format!(
+                "{}(object, type_name, field)",
+                self.rt(Rt::InputField)
+            ));
             c.close("} else {");
             c.indent();
             c.line("T::from_value(&default())");
@@ -1080,6 +1234,7 @@ impl Emitter<'_> {
             c.close("}");
         }
         if !self.plan.abstracts.is_empty() {
+            let value = self.rt(Rt::Value);
             c.blank();
             c.doc(&["An object value with `__typename` set (how the executor resolves an interface or union to its concrete type)."]);
             c.open(&format!(
@@ -1097,36 +1252,10 @@ impl Emitter<'_> {
             c.close("}");
         }
         if !self.plan.keys.is_empty() {
-            c.blank();
-            c.doc(&["Key field `field`: present (even when nullable) and of the right type."]);
-            c.list(
-                &format!("fn key_field<T: {}>(", self.rt(Rt::FromValue)),
-                &[
-                    format!("object: {object}"),
-                    "type_name: &str".into(),
-                    "field: &str".into(),
-                ],
-                &format!(") -> {} {{", self.result("T")),
-            );
-            c.open("if object.contains_key(field) {");
-            c.line(&format!("{}(object, type_name, field)", self.rt(Rt::InputField)));
-            c.close("} else {");
-            c.indent();
-            c.line("Err(missing_key(type_name))");
-            c.close("}");
-            c.close("}");
-            c.blank();
-            c.doc(&["The error for a representation without its key fields (as `artemis-server`'s dataloader-backed entity resolvers report it)."]);
-            c.open(&format!("fn missing_key(type_name: &str) -> {error} {{"));
-            c.line(&format!(
-                "{error}::new(format!(\"representation of {{type_name}} does not contain its key fields\"))"
-            ));
-            c.indent();
-            c.line(&format!(".with_code({}::BAD_USER_INPUT)", self.rt(Rt::Codes)));
-            c.dedent();
-            c.close("}");
+            self.key_helpers(c, &object());
         }
         if self.plan.inputs.iter().any(|s| s.one_of) {
+            let error = self.rt(Rt::Error);
             c.blank();
             c.doc(&["The error for a `@oneOf` input object without exactly one field set."]);
             c.open(&format!("fn one_of_error(type_name: &str) -> {error} {{"));
@@ -1134,10 +1263,52 @@ impl Emitter<'_> {
                 "{error}::new(format!(\"exactly one field of {{type_name}} must be set\"))"
             ));
             c.indent();
-            c.line(&format!(".with_code({}::BAD_USER_INPUT)", self.rt(Rt::Codes)));
+            c.line(&format!(
+                ".with_code({}::BAD_USER_INPUT)",
+                self.rt(Rt::Codes)
+            ));
             c.dedent();
             c.close("}");
         }
+    }
+
+    /// `key_field` and `missing_key`, for reading entity keys.
+    fn key_helpers(&self, c: &mut Code, object: &str) {
+        let error = self.rt(Rt::Error);
+        c.blank();
+        c.doc(&["Key field `field`: present (even when nullable) and of the right type."]);
+        c.list(
+            &format!("fn key_field<T: {}>(", self.rt(Rt::FromValue)),
+            &[
+                format!("object: {object}"),
+                "type_name: &str".into(),
+                "field: &str".into(),
+            ],
+            &format!(") -> {} {{", self.result("T")),
+        );
+        c.open("if object.contains_key(field) {");
+        c.line(&format!(
+            "{}(object, type_name, field)",
+            self.rt(Rt::InputField)
+        ));
+        c.close("} else {");
+        c.indent();
+        c.line("Err(missing_key(type_name))");
+        c.close("}");
+        c.close("}");
+        c.blank();
+        c.doc(&["The error for a representation without its key fields (as `artemis-server`'s dataloader-backed entity resolvers report it)."]);
+        c.open(&format!("fn missing_key(type_name: &str) -> {error} {{"));
+        c.line(&format!(
+            "{error}::new(format!(\"representation of {{type_name}} does not contain its key fields\"))"
+        ));
+        c.indent();
+        c.line(&format!(
+            ".with_code({}::BAD_USER_INPUT)",
+            self.rt(Rt::Codes)
+        ));
+        c.dedent();
+        c.close("}");
     }
 }
 
@@ -1171,9 +1342,10 @@ fn use_line(c: &mut Code, line: &str) {
     c.close("};");
 }
 
-/// A raw string literal for `text` with enough `#`s.
+/// A raw string literal for `text` with the fewest `#`s that delimit it
+/// (none unless it contains `"`).
 fn raw(text: &str) -> String {
-    let mut hashes = 1;
+    let mut hashes = 0;
     while text.contains(&format!("\"{}", "#".repeat(hashes))) {
         hashes += 1;
     }

@@ -76,13 +76,16 @@ pub(crate) struct AbstractItem {
     pub(crate) attrs: Vec<String>,
     /// (GraphQL type, variant, Rust type)
     pub(crate) members: Vec<(String, String, String)>,
+    /// `Box<Self>` appears in a recursive type (see [`StructItem::boxed`]).
+    pub(crate) boxed: bool,
 }
 
 #[derive(Debug)]
 pub(crate) enum KeyShape {
     Struct(Vec<FieldItem>),
-    /// One variant per resolvable `@key`.
-    Enum(Vec<(String, Vec<FieldItem>)>),
+    /// One variant per resolvable `@key`: (variant, the key's `fields`
+    /// selection, its fields).
+    Enum(Vec<(String, String, Vec<FieldItem>)>),
 }
 
 #[derive(Debug)]
@@ -129,6 +132,9 @@ pub(crate) enum TraitKind {
         key: String,
         ret: String,
         is_async: bool,
+        /// The type has `@external` fields: the method also gets the
+        /// representation, which carries the ones `@requires` asks for.
+        representation: bool,
     },
 }
 
@@ -187,7 +193,10 @@ fn distance(a: &str, b: &str) -> usize {
 }
 
 /// "did you mean `x`?" for the closest candidate within a small distance.
-pub(crate) fn did_you_mean<'a>(name: &str, candidates: impl Iterator<Item = &'a str>) -> Option<String> {
+pub(crate) fn did_you_mean<'a>(
+    name: &str,
+    candidates: impl Iterator<Item = &'a str>,
+) -> Option<String> {
     let lower = name.to_lowercase();
     candidates
         .map(|c| (distance(&lower, &c.to_lowercase()), c))
@@ -334,8 +343,13 @@ impl<'a> Planner<'a> {
                     }
                 }
                 Some(t) => self.config_error(
-                    format!("scalar(\"{name}\"): `{name}` is {}, not a scalar", t.kind.describe()),
-                    Some(format!("map it with `Config::map_type(\"{name}\", ..)` instead")),
+                    format!(
+                        "scalar(\"{name}\"): `{name}` is {}, not a scalar",
+                        t.kind.describe()
+                    ),
+                    Some(format!(
+                        "map it with `Config::map_type(\"{name}\", ..)` instead"
+                    )),
                 ),
                 None => self.unknown_type(&format!("scalar(\"{name}\")"), name),
             }
@@ -344,14 +358,19 @@ impl<'a> Planner<'a> {
             match self.model.get(name) {
                 Some(t) if t.kind == Kind::Scalar => self.config_error(
                     format!("map_type(\"{name}\"): `{name}` is a scalar"),
-                    Some(format!("map scalars with `Config::scalar(\"{name}\", ScalarType::new(..))`")),
+                    Some(format!(
+                        "map scalars with `Config::scalar(\"{name}\", ScalarType::new(..))`"
+                    )),
                 ),
                 Some(_) => {}
                 None => self.unknown_type(&format!("map_type(\"{name}\")"), name),
             }
         }
         for (name, rust) in &config.renames {
-            let valid = rust.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_')
+            let valid = rust
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphabetic() || c == '_')
                 && rust.chars().all(|c| c.is_alphanumeric() || c == '_');
             match self.model.get(name) {
                 Some(t) if t.builtin => self.config_error(
@@ -359,7 +378,9 @@ impl<'a> Planner<'a> {
                     None,
                 ),
                 Some(_) if !valid => self.config_error(
-                    format!("rename_type(\"{name}\", \"{rust}\"): `{rust}` is not a Rust identifier"),
+                    format!(
+                        "rename_type(\"{name}\", \"{rust}\"): `{rust}` is not a Rust identifier"
+                    ),
                     None,
                 ),
                 Some(_) => {}
@@ -386,14 +407,20 @@ impl<'a> Planner<'a> {
             };
             if t.kind != Kind::Object {
                 self.config_error(
-                    format!("{option}: `{type_name}` is {}; resolvers are registered on object types", t.kind.describe()),
+                    format!(
+                        "{option}: `{type_name}` is {}; resolvers are registered on object types",
+                        t.kind.describe()
+                    ),
                     None,
                 );
                 continue;
             }
             if field != "*" && t.field(field).is_none() {
                 let help = did_you_mean(field, t.fields.iter().map(|f| f.name.as_str()));
-                self.config_error(format!("{option}: type `{type_name}` has no field `{field}`"), help);
+                self.config_error(
+                    format!("{option}: type `{type_name}` has no field `{field}`"),
+                    help,
+                );
                 continue;
             }
             if *mode == FieldMode::Property && self.model.root_operation(type_name).is_some() {
@@ -407,7 +434,9 @@ impl<'a> Planner<'a> {
             match self.model.get(name) {
                 Some(t) if t.is_resolvable_entity() => {}
                 Some(_) => self.config_error(
-                    format!("entity_async(\"{name}\"): `{name}` is not an entity with a resolvable @key"),
+                    format!(
+                        "entity_async(\"{name}\"): `{name}` is not an entity with a resolvable @key"
+                    ),
                     None,
                 ),
                 None => self.unknown_type(&format!("entity_async(\"{name}\")"), name),
@@ -417,15 +446,25 @@ impl<'a> Planner<'a> {
             let option = format!("extra_field(\"{}\", \"{}\")", extra.type_name, extra.key);
             match self.model.get(&extra.type_name) {
                 Some(t) if t.kind != Kind::Object => self.config_error(
-                    format!("{option}: `{}` is {}, not an object type", t.name, t.kind.describe()),
+                    format!(
+                        "{option}: `{}` is {}, not an object type",
+                        t.name,
+                        t.kind.describe()
+                    ),
                     None,
                 ),
                 Some(_) if config.type_map.contains_key(&extra.type_name) => self.config_error(
-                    format!("{option}: `{}` is mapped to an existing Rust type", extra.type_name),
+                    format!(
+                        "{option}: `{}` is mapped to an existing Rust type",
+                        extra.type_name
+                    ),
                     Some("add the field to that type instead".into()),
                 ),
                 Some(t) if t.field(&extra.key).is_some() => self.config_error(
-                    format!("{option}: `{}` already has a field `{}` in the schema", t.name, extra.key),
+                    format!(
+                        "{option}: `{}` already has a field `{}` in the schema",
+                        t.name, extra.key
+                    ),
                     None,
                 ),
                 Some(_) => {}
@@ -508,6 +547,14 @@ impl<'a> Planner<'a> {
             .collect();
         for (name, base) in types {
             let rust = self.types.claim(&base);
+            if rust != base && self.config.renames.contains_key(&name) {
+                self.diags.push(
+                    Diagnostic::config(format!(
+                        "rename_type(\"{name}\", \"{base}\"): `{base}` is already the name of another generated item"
+                    ))
+                    .help("choose another name, or rename the other type too"),
+                );
+            }
             self.names.insert(name, rust);
         }
     }
@@ -537,13 +584,18 @@ impl<'a> Planner<'a> {
             .types
             .iter()
             .filter(|t| {
-                matches!(t.kind, Kind::Object | Kind::InputObject | Kind::Interface | Kind::Union)
-                    && !self.mapped(&t.name)
+                matches!(
+                    t.kind,
+                    Kind::Object | Kind::InputObject | Kind::Interface | Kind::Union
+                ) && !self.mapped(&t.name)
                     && !self.is_subscription(&t.name)
             })
             .collect();
-        let index: HashMap<&str, usize> =
-            nodes.iter().enumerate().map(|(i, t)| (t.name.as_str(), i)).collect();
+        let index: HashMap<&str, usize> = nodes
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.name.as_str(), i))
+            .collect();
         // (target, boxable field)
         let mut edges: Vec<Vec<(usize, Option<String>)>> = vec![Vec::new(); nodes.len()];
         for (i, t) in nodes.iter().enumerate() {
@@ -602,10 +654,16 @@ impl<'a> Planner<'a> {
             let rust = self.names[&t.name].clone();
             let entry = aux.entry(t.name.clone()).or_default();
             if t.kind == Kind::Object {
-                let methods: Vec<_> = t.fields.iter().filter(|f| !self.is_property(t, f)).collect();
+                let methods: Vec<_> = t
+                    .fields
+                    .iter()
+                    .filter(|f| !self.is_property(t, f))
+                    .collect();
                 for f in &methods {
                     if !f.args.is_empty() {
-                        let name = self.types.claim(&format!("{rust}{}Args", pascal_case(&f.name)));
+                        let name = self
+                            .types
+                            .claim(&format!("{rust}{}Args", pascal_case(&f.name)));
                         entry.args.insert(f.name.clone(), name);
                     }
                 }
@@ -618,7 +676,9 @@ impl<'a> Planner<'a> {
             if matches!(t.kind, Kind::Object | Kind::Interface) && t.is_resolvable_entity() {
                 entry.key = Some(self.types.claim(&format!("{rust}Key")));
                 let name = self.types.claim(&format!("{rust}Entity"));
-                let func = self.fns.claim(&format!("register_{}_entity", snake_case(&rust)));
+                let func = self
+                    .fns
+                    .claim(&format!("register_{}_entity", snake_case(&rust)));
                 entry.entity_trait = Some((name, func));
             }
         }
@@ -630,7 +690,9 @@ impl<'a> Planner<'a> {
     // ------------------------------------------------------------------
 
     fn paths(&self) -> &Paths {
-        self.paths.as_ref().expect("paths are set before types are written")
+        self.paths
+            .as_ref()
+            .expect("paths are set before types are written")
     }
 
     /// The Rust type of named type `name`.
@@ -682,7 +744,10 @@ impl<'a> Planner<'a> {
     // ------------------------------------------------------------------
 
     fn attrs(&self, name: &str) -> Vec<String> {
-        self.config.attributes_for(name).map(str::to_owned).collect()
+        self.config
+            .attributes_for(name)
+            .map(str::to_owned)
+            .collect()
     }
 
     fn type_docs(t: &TypeDef, note: String) -> Vec<String> {
@@ -692,8 +757,20 @@ impl<'a> Planner<'a> {
         docs
     }
 
-    fn input_fields(&self, t: &TypeDef, values: &[model::InputValue], one_of: bool) -> Vec<FieldItem> {
-        let mut namer = if one_of { Namer::pascal() } else { Namer::snake() };
+    /// The fields of an input object, or (`what` = `"argument"`) the
+    /// arguments of a field.
+    fn input_fields(
+        &self,
+        t: &TypeDef,
+        values: &[model::InputValue],
+        one_of: bool,
+        what: &str,
+    ) -> Vec<FieldItem> {
+        let mut namer = if one_of {
+            Namer::pascal()
+        } else {
+            Namer::snake()
+        };
         values
             .iter()
             .map(|v| {
@@ -713,7 +790,7 @@ impl<'a> Planner<'a> {
                 push_description(&mut docs, v.description.as_ref());
                 if let Some((_, text)) = &v.default {
                     if docs.is_empty() {
-                        docs.push(format!("`{}`.", v.name));
+                        docs.push(format!("The {what} `{}`.", v.name));
                     }
                     docs.push(format!("Default: `{text}`."));
                 }
@@ -746,7 +823,14 @@ impl<'a> Planner<'a> {
                 plan.scalars.push(ScalarItem {
                     rust,
                     target: target.clone(),
-                    docs: Self::type_docs(t, format!("The GraphQL {} `{}`, mapped to `{target}`.", kind_word(t.kind), t.name)),
+                    docs: Self::type_docs(
+                        t,
+                        format!(
+                            "The GraphQL {} `{}`, mapped to `{target}`.",
+                            kind_word(t.kind),
+                            t.name
+                        ),
+                    ),
                 });
             } else {
                 match t.kind {
@@ -755,10 +839,14 @@ impl<'a> Planner<'a> {
                             plan.scalars.push(ScalarItem {
                                 rust,
                                 target: scalar.rust_type.clone(),
-                                docs: Self::type_docs(t, format!("The GraphQL scalar `{}`.", t.name)),
+                                docs: Self::type_docs(
+                                    t,
+                                    format!("The GraphQL scalar `{}`.", t.name),
+                                ),
                             });
                             if let Some((ser, parse)) = &scalar.coercion {
-                                plan.coercions.push((t.name.clone(), ser.clone(), parse.clone()));
+                                plan.coercions
+                                    .push((t.name.clone(), ser.clone(), parse.clone()));
                             }
                         }
                     }
@@ -789,7 +877,10 @@ impl<'a> Planner<'a> {
                     }
                     Kind::InputObject => {
                         let note = if t.one_of {
-                            format!("The GraphQL `@oneOf` input object `{}`: exactly one field is set.", t.name)
+                            format!(
+                                "The GraphQL `@oneOf` input object `{}`: exactly one field is set.",
+                                t.name
+                            )
                         } else {
                             format!("The GraphQL input object `{}`.", t.name)
                         };
@@ -798,7 +889,7 @@ impl<'a> Planner<'a> {
                             rust,
                             docs: Self::type_docs(t, note),
                             attrs: self.attrs(&t.name),
-                            fields: self.input_fields(t, &t.input_fields, t.one_of),
+                            fields: self.input_fields(t, &t.input_fields, t.one_of, "field"),
                             one_of: t.one_of,
                             boxed: self.boxed_types.contains(&t.name),
                         });
@@ -813,7 +904,8 @@ impl<'a> Planner<'a> {
                             .map(|f| {
                                 let mut docs = Vec::new();
                                 push_description(&mut docs, f.description.as_ref());
-                                let boxed = self.boxed_edges.contains(&(t.name.clone(), f.name.clone()));
+                                let boxed =
+                                    self.boxed_edges.contains(&(t.name.clone(), f.name.clone()));
                                 FieldItem {
                                     key: f.name.clone(),
                                     rust: namer.claim(&rust_field_ident(&snake_case(&f.name))),
@@ -824,7 +916,12 @@ impl<'a> Planner<'a> {
                                 }
                             })
                             .collect();
-                        for extra in self.config.extra_fields.iter().filter(|e| e.type_name == t.name) {
+                        for extra in self
+                            .config
+                            .extra_fields
+                            .iter()
+                            .filter(|e| e.type_name == t.name)
+                        {
                             fields.push(FieldItem {
                                 key: extra.key.clone(),
                                 rust: namer.claim(&rust_field_ident(&snake_case(&extra.key))),
@@ -851,7 +948,8 @@ impl<'a> Planner<'a> {
                                 resolved.join(", ")
                             );
                         }
-                        if !(is_root && fields.is_empty() && !referenced.contains(t.name.as_str())) {
+                        if !(is_root && fields.is_empty() && !referenced.contains(t.name.as_str()))
+                        {
                             plan.objects.push(StructItem {
                                 name: t.name.clone(),
                                 rust,
@@ -865,7 +963,10 @@ impl<'a> Planner<'a> {
                     }
                     Kind::Interface | Kind::Union => {
                         let mut members: Vec<&TypeDef> = if t.kind == Kind::Union {
-                            t.members.iter().filter_map(|(m, _)| self.model.get(m)).collect()
+                            t.members
+                                .iter()
+                                .filter_map(|(m, _)| self.model.get(m))
+                                .collect()
                         } else {
                             let mut m: Vec<_> = self.model.implementers(&t.name).collect();
                             m.sort_by(|a, b| a.name.cmp(&b.name));
@@ -879,7 +980,11 @@ impl<'a> Planner<'a> {
                                 (m.name.clone(), r.clone(), r)
                             })
                             .collect();
-                        let what = if t.kind == Kind::Union { "union" } else { "interface" };
+                        let what = if t.kind == Kind::Union {
+                            "union"
+                        } else {
+                            "interface"
+                        };
                         plan.abstracts.push(AbstractItem {
                             name: t.name.clone(),
                             rust,
@@ -893,6 +998,7 @@ impl<'a> Planner<'a> {
                             ),
                             attrs: self.attrs(&t.name),
                             members,
+                            boxed: self.boxed_types.contains(&t.name),
                         });
                     }
                 }
@@ -932,7 +1038,7 @@ impl<'a> Planner<'a> {
                 if let Some(d) = &f.description {
                     docs.push(d.clone());
                 }
-                let fields = self.input_fields(t, &f.args, false);
+                let fields = self.input_fields(t, &f.args, false, "argument");
                 plan.args.push(ArgsItem {
                     rust: args_name.clone(),
                     docs,
@@ -950,7 +1056,8 @@ impl<'a> Planner<'a> {
                 deprecated: f.deprecated.clone(),
                 args,
                 ret: self.ty(&f.ty, false),
-                is_async: self.config.field_mode(&t.name, &f.name) == Some(FieldMode::AsyncResolver),
+                is_async: self.config.field_mode(&t.name, &f.name)
+                    == Some(FieldMode::AsyncResolver),
             });
         }
         let why = if is_root {
@@ -973,7 +1080,14 @@ impl<'a> Planner<'a> {
         });
     }
 
-    fn plan_entity(&mut self, plan: &mut Plan, t: &TypeDef, key: &str, trait_name: &str, func: &str) {
+    fn plan_entity(
+        &mut self,
+        plan: &mut Plan,
+        t: &TypeDef,
+        key: &str,
+        trait_name: &str,
+        func: &str,
+    ) {
         let keys: Vec<_> = t.keys.iter().filter(|k| k.resolvable).collect();
         let mut variants = Vec::new();
         let mut hashable = true;
@@ -985,13 +1099,20 @@ impl<'a> Planner<'a> {
             let mut fields = Vec::new();
             self.key_fields(plan, t, key, &selection, &mut fields, &mut hashable, k.pos);
             let variant = variant_names.claim(&rust_type_ident(&pascal_case(
-                &fields.iter().map(|f: &FieldItem| f.key.as_str()).collect::<Vec<_>>().join("_"),
+                &fields
+                    .iter()
+                    .map(|f: &FieldItem| f.key.as_str())
+                    .collect::<Vec<_>>()
+                    .join("_"),
             )));
-            variants.push((variant, fields));
+            variants.push((variant, k.fields.clone(), fields));
         }
-        let selections: Vec<String> = keys.iter().map(|k| format!("`@key(fields: \"{}\")`", k.fields)).collect();
+        let selections: Vec<String> = keys
+            .iter()
+            .map(|k| format!("`@key(fields: \"{}\")`", k.fields))
+            .collect();
         let shape = if variants.len() == 1 {
-            KeyShape::Struct(variants.pop().expect("one variant").1)
+            KeyShape::Struct(variants.pop().expect("one variant").2)
         } else {
             KeyShape::Enum(variants)
         };
@@ -1008,18 +1129,24 @@ impl<'a> Planner<'a> {
             top_level: true,
         });
         let ret = format!("{}<{}>", self.paths().get(Rt::Option), self.names[&t.name]);
+        let representation = t.fields.iter().any(|f| f.external);
+        let mut doc = format!(
+            "The reference resolver of entity `{}`: resolves `_entities` representations of it by key. Return `None` for an entity that does not exist.",
+            t.name
+        );
+        if representation {
+            doc.push_str(" The type has `@external` fields, so the method also gets the representation: it carries the external fields that `@requires` asks for (`representation.fields()`).");
+        }
         plan.traits.push(TraitItem {
             type_name: t.name.clone(),
             rust: trait_name.to_owned(),
             register_fn: func.to_owned(),
-            docs: vec![format!(
-                "The reference resolver of entity `{}`: resolves `_entities` representations of it by key. Return `None` for an entity that does not exist.",
-                t.name
-            )],
+            docs: vec![doc],
             kind: TraitKind::Entity {
                 key: key.to_owned(),
                 ret,
                 is_async: self.config.async_entities.contains(&t.name),
+                representation,
             },
         });
     }
@@ -1069,7 +1196,10 @@ impl<'a> Planner<'a> {
         let mut namer = Namer::snake();
         for s in &selection.selections {
             let ast::Selection::Field(f) = s else {
-                let message = format!("`@key` of `{}` uses a fragment, which code generation does not support", owner.name);
+                let message = format!(
+                    "`@key` of `{}` uses a fragment, which code generation does not support",
+                    owner.name
+                );
                 self.diags.push(Diagnostic::new(self.loc(pos), message));
                 continue;
             };
@@ -1081,7 +1211,10 @@ impl<'a> Planner<'a> {
                 let help = did_you_mean(name, owner.fields.iter().map(|f| f.name.as_str()));
                 let mut d = Diagnostic::new(
                     self.loc(pos),
-                    format!("`@key` selects `{}.{name}`, which does not exist", owner.name),
+                    format!(
+                        "`@key` selects `{}.{name}`, which does not exist",
+                        owner.name
+                    ),
                 );
                 d.help = help;
                 self.diags.push(d);
@@ -1092,15 +1225,28 @@ impl<'a> Planner<'a> {
             let ty = match (&f.selection_set, base_def.map(|d| d.kind)) {
                 (Some(sub), Some(Kind::Object | Kind::Interface)) => {
                     let nested_def = base_def.expect("checked").clone();
-                    let nested = self.types.claim(&format!("{entity_key}{}", pascal_case(name)));
+                    let nested = self
+                        .types
+                        .claim(&format!("{entity_key}{}", pascal_case(name)));
                     let mut fields = Vec::new();
                     let mut nested_hashable = true;
-                    self.key_fields(plan, &nested_def, entity_key, sub, &mut fields, &mut nested_hashable, pos);
+                    self.key_fields(
+                        plan,
+                        &nested_def,
+                        entity_key,
+                        sub,
+                        &mut fields,
+                        &mut nested_hashable,
+                        pos,
+                    );
                     *hashable &= nested_hashable;
                     plan.keys.push(KeyItem {
                         type_name: nested_def.name.clone(),
                         rust: nested.clone(),
-                        docs: vec![format!("The `{name}` selection of the key of `{}`.", owner.name)],
+                        docs: vec![format!(
+                            "The `{name}` selection of the key of `{}`.",
+                            owner.name
+                        )],
                         derives: self.key_derives(nested_hashable),
                         shape: KeyShape::Struct(fields),
                         top_level: false,
@@ -1110,7 +1256,8 @@ impl<'a> Planner<'a> {
                 (None, Some(Kind::Scalar | Kind::Enum)) => {
                     let leaf_hashable = matches!(base_name, "Int" | "String" | "ID" | "Boolean")
                         && !self.config.scalars.contains_key(base_name)
-                        || base_def.is_some_and(|d| d.kind == Kind::Enum && !self.mapped(base_name));
+                        || base_def
+                            .is_some_and(|d| d.kind == Kind::Enum && !self.mapped(base_name));
                     *hashable &= leaf_hashable;
                     self.ty(&field.ty, false)
                 }
@@ -1207,7 +1354,10 @@ fn tarjan(edges: &[Vec<(usize, Option<String>)>]) -> Vec<usize> {
 
 /// The boxed `(type, field)` edges of `model`, for tests.
 #[cfg(test)]
-fn boxed_edges_for_test(model: &Model, config: &Config) -> std::collections::BTreeSet<(String, String)> {
+fn boxed_edges_for_test(
+    model: &Model,
+    config: &Config,
+) -> std::collections::BTreeSet<(String, String)> {
     let mut p = Planner {
         model,
         sources: &[],
