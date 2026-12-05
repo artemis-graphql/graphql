@@ -2,7 +2,8 @@
 //! version defines, how they are named in a given subgraph (imported,
 //! renamed, or namespaced), and their SDL definitions.
 
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use crate::error::{Diagnostic, ErrorCode};
@@ -132,6 +133,52 @@ impl FederationDirective {
         )
     }
 
+    const fn index(self) -> usize {
+        match self {
+            Self::Key => 0,
+            Self::Requires => 1,
+            Self::Provides => 2,
+            Self::External => 3,
+            Self::Tag => 4,
+            Self::Extends => 5,
+            Self::Shareable => 6,
+            Self::Inaccessible => 7,
+            Self::Override => 8,
+            Self::ComposeDirective => 9,
+            Self::InterfaceObject => 10,
+            Self::Authenticated => 11,
+            Self::RequiresScopes => 12,
+            Self::Policy => 13,
+            Self::Context => 14,
+            Self::FromContext => 15,
+            Self::Cost => 16,
+            Self::ListSize => 17,
+        }
+    }
+
+    const fn default_namespaced_name(self) -> &'static str {
+        match self {
+            Self::Key => "federation__key",
+            Self::Requires => "federation__requires",
+            Self::Provides => "federation__provides",
+            Self::External => "federation__external",
+            Self::Tag => "federation__tag",
+            Self::Extends => "federation__extends",
+            Self::Shareable => "federation__shareable",
+            Self::Inaccessible => "federation__inaccessible",
+            Self::Override => "federation__override",
+            Self::ComposeDirective => "federation__composeDirective",
+            Self::InterfaceObject => "federation__interfaceObject",
+            Self::Authenticated => "federation__authenticated",
+            Self::RequiresScopes => "federation__requiresScopes",
+            Self::Policy => "federation__policy",
+            Self::Context => "federation__context",
+            Self::FromContext => "federation__fromContext",
+            Self::Cost => "federation__cost",
+            Self::ListSize => "federation__listSize",
+        }
+    }
+
     fn from_spec_name(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|d| d.spec_name() == name)
     }
@@ -180,6 +227,24 @@ impl FederationType {
         }
     }
 
+    const fn index(self) -> usize {
+        match self {
+            Self::FieldSet => 0,
+            Self::Scope => 1,
+            Self::Policy => 2,
+            Self::ContextFieldValue => 3,
+        }
+    }
+
+    const fn default_namespaced_name(self) -> &'static str {
+        match self {
+            Self::FieldSet => "federation__FieldSet",
+            Self::Scope => "federation__Scope",
+            Self::Policy => "federation__Policy",
+            Self::ContextFieldValue => "federation__ContextFieldValue",
+        }
+    }
+
     fn from_spec_name(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|t| t.spec_name() == name)
     }
@@ -204,8 +269,8 @@ pub struct FederationSpec {
     /// The local name of the link directive, which is also the link spec's
     /// namespace (`link__Import`): both come from the link spec's `as:`.
     link_directive: String,
-    directives: HashMap<FederationDirective, String>,
-    types: HashMap<FederationType, String>,
+    directives: [Option<Cow<'static, str>>; FederationDirective::ALL.len()],
+    types: [Option<Cow<'static, str>>; FederationType::ALL.len()],
 }
 
 impl FederationSpec {
@@ -226,12 +291,16 @@ impl FederationSpec {
             ));
         }
         let Some(link) = link else {
-            let directives = FederationDirective::ALL
-                .into_iter()
-                .filter(|d| d.in_fed1())
-                .map(|d| (d, d.spec_name().to_owned()))
-                .collect();
-            let types = HashMap::from([(FederationType::FieldSet, "_FieldSet".to_owned())]);
+            let mut directives: [Option<Cow<'static, str>>; FederationDirective::ALL.len()] =
+                std::array::from_fn(|_| None);
+            for d in FederationDirective::ALL {
+                if d.in_fed1() {
+                    directives[d.index()] = Some(Cow::Borrowed(d.spec_name()));
+                }
+            }
+            let mut types: [Option<Cow<'static, str>>; FederationType::ALL.len()] =
+                std::array::from_fn(|_| None);
+            types[FederationType::FieldSet.index()] = Some(Cow::Borrowed("_FieldSet"));
             return if diagnostics.is_empty() {
                 Ok(Self {
                     linkage: Linkage::V1,
@@ -265,53 +334,104 @@ impl FederationSpec {
             }
         };
 
+        let mut directives: [Option<Cow<'static, str>>; FederationDirective::ALL.len()] =
+            std::array::from_fn(|_| None);
+        let mut types: [Option<Cow<'static, str>>; FederationType::ALL.len()] =
+            std::array::from_fn(|_| None);
+
         for imp in &link.imports {
-            let known = if let Some(name) = imp.name.strip_prefix('@') {
-                FederationDirective::from_spec_name(name).map(FederationDirective::min_version)
+            if let Some(name) = imp.name.strip_prefix('@') {
+                match FederationDirective::from_spec_name(name) {
+                    Some(d) if d.min_version() <= version => {
+                        if directives[d.index()].is_none() {
+                            let local = match &imp.alias {
+                                Some(alias) => Cow::Owned(alias.trim_start_matches('@').to_owned()),
+                                None => Cow::Borrowed(d.spec_name()),
+                            };
+                            directives[d.index()] = Some(local);
+                        }
+                    }
+                    Some(d) => diagnostics.push(Diagnostic::new(
+                        ErrorCode::UnknownFederationImport,
+                        format!(
+                            "Cannot import \"{}\": it requires federation {} but the schema \
+                             links federation {version}",
+                            imp.name,
+                            d.min_version()
+                        ),
+                    )),
+                    None => diagnostics.push(Diagnostic::new(
+                        ErrorCode::UnknownFederationImport,
+                        format!(
+                            "Cannot import unknown element \"{}\" from federation {version}",
+                            imp.name
+                        ),
+                    )),
+                }
             } else {
-                FederationType::from_spec_name(&imp.name).map(FederationType::min_version)
-            };
-            match known {
-                Some(min) if min <= version => {}
-                Some(min) => diagnostics.push(Diagnostic::new(
-                    ErrorCode::UnknownFederationImport,
-                    format!(
-                        "Cannot import \"{}\": it requires federation {min} but the schema \
-                         links federation {version}",
-                        imp.name
-                    ),
-                )),
-                None => diagnostics.push(Diagnostic::new(
-                    ErrorCode::UnknownFederationImport,
-                    format!(
-                        "Cannot import unknown element \"{}\" from federation {version}",
-                        imp.name
-                    ),
-                )),
+                match FederationType::from_spec_name(&imp.name) {
+                    Some(t) if t.min_version() <= version => {
+                        if types[t.index()].is_none() {
+                            let local = match &imp.alias {
+                                Some(alias) => Cow::Owned(alias.clone()),
+                                None => Cow::Borrowed(t.spec_name()),
+                            };
+                            types[t.index()] = Some(local);
+                        }
+                    }
+                    Some(t) => diagnostics.push(Diagnostic::new(
+                        ErrorCode::UnknownFederationImport,
+                        format!(
+                            "Cannot import \"{}\": it requires federation {} but the schema \
+                             links federation {version}",
+                            imp.name,
+                            t.min_version()
+                        ),
+                    )),
+                    None => diagnostics.push(Diagnostic::new(
+                        ErrorCode::UnknownFederationImport,
+                        format!(
+                            "Cannot import unknown element \"{}\" from federation {version}",
+                            imp.name
+                        ),
+                    )),
+                }
             }
         }
 
-        let directives = FederationDirective::ALL
-            .into_iter()
-            .filter(|d| d.min_version() <= version)
-            .map(|d| (d, link.directive_name(d.spec_name())))
-            .collect();
-        let types = FederationType::ALL
-            .into_iter()
-            .filter(|t| t.min_version() <= version)
-            .map(|t| (t, link.type_name(t.spec_name())))
-            .collect();
-
-        if diagnostics.is_empty() {
-            Ok(Self {
-                linkage: Linkage::V2 { version, link },
-                link_directive: links.directive_name.clone(),
-                directives,
-                types,
-            })
-        } else {
-            Err(diagnostics)
+        if !diagnostics.is_empty() {
+            return Err(diagnostics);
         }
+
+        let ns = link.namespace();
+        let default_ns = ns == Some("federation");
+        for d in FederationDirective::ALL {
+            if d.min_version() <= version && directives[d.index()].is_none() {
+                let local = if default_ns {
+                    Cow::Borrowed(d.default_namespaced_name())
+                } else {
+                    Cow::Owned(link.directive_name(d.spec_name()))
+                };
+                directives[d.index()] = Some(local);
+            }
+        }
+        for t in FederationType::ALL {
+            if t.min_version() <= version && types[t.index()].is_none() {
+                let local = if default_ns {
+                    Cow::Borrowed(t.default_namespaced_name())
+                } else {
+                    Cow::Owned(link.type_name(t.spec_name()))
+                };
+                types[t.index()] = Some(local);
+            }
+        }
+
+        Ok(Self {
+            linkage: Linkage::V2 { version, link },
+            link_directive: links.directive_name.clone(),
+            directives,
+            types,
+        })
     }
 
     /// The linked federation version, or `None` for a federation v1 subgraph.
@@ -343,20 +463,20 @@ impl FederationSpec {
     /// The local name of federation directive `d`, or `None` if this
     /// version does not define it.
     pub fn directive_name(&self, d: FederationDirective) -> Option<&str> {
-        self.directives.get(&d).map(String::as_str)
+        self.directives[d.index()].as_deref()
     }
 
     /// The local name of federation type `t`, or `None` if this version
     /// does not define it.
     pub fn type_name(&self, t: FederationType) -> Option<&str> {
-        self.types.get(&t).map(String::as_str)
+        self.types[t.index()].as_deref()
     }
 
     /// The federation directive a local directive name refers to.
     pub fn directive_for_local_name(&self, local: &str) -> Option<FederationDirective> {
-        self.directives
-            .iter()
-            .find_map(|(d, n)| (n == local).then_some(*d))
+        FederationDirective::ALL
+            .into_iter()
+            .find(|&d| self.directives[d.index()].as_deref() == Some(local))
     }
 
     /// If `local` is the bare spec name of a federation directive this
@@ -373,115 +493,150 @@ impl FederationSpec {
     /// (elements the user defined themselves).
     pub fn definitions_sdl(&self, existing: &HashSet<String>) -> String {
         let mut out = String::with_capacity(2048);
-        let mut emit = |name: &str, sdl: String| {
-            if !existing.contains(name) {
-                out.push_str(&sdl);
-                out.push('\n');
-            }
-        };
+        let mut key_buf = String::with_capacity(32);
 
         if self.is_fed2() {
             let ns = &self.link_directive;
-            emit(&format!("{ns}__Import"), format!("scalar {ns}__Import"));
-            emit(
-                &format!("{ns}__Purpose"),
-                format!(
+            key_buf.clear();
+            let _ = write!(key_buf, "{ns}__Import");
+            if !existing.contains(&key_buf) {
+                let _ = writeln!(out, "scalar {ns}__Import");
+            }
+            key_buf.clear();
+            let _ = write!(key_buf, "{ns}__Purpose");
+            if !existing.contains(&key_buf) {
+                let _ = writeln!(
+                    out,
                     "enum {ns}__Purpose {{\n  \"\"\"`SECURITY` features provide metadata necessary to securely resolve fields.\"\"\"\n  SECURITY\n  \"\"\"`EXECUTION` features provide metadata necessary for operation execution.\"\"\"\n  EXECUTION\n}}"
-                ),
-            );
-            let link = &self.link_directive;
-            emit(
-                &format!("@{link}"),
-                format!(
-                    "directive @{link}(url: String, as: String, for: {ns}__Purpose, import: [{ns}__Import]) repeatable on SCHEMA"
-                ),
-            );
+                );
+            }
+            key_buf.clear();
+            let _ = write!(key_buf, "@{ns}");
+            if !existing.contains(&key_buf) {
+                let _ = writeln!(
+                    out,
+                    "directive @{ns}(url: String, as: String, for: {ns}__Purpose, import: [{ns}__Import]) repeatable on SCHEMA"
+                );
+            }
         }
 
         for t in FederationType::ALL {
-            if let Some(name) = self.type_name(t) {
-                emit(name, format!("scalar {name}"));
+            if let Some(name) = self.type_name(t)
+                && !existing.contains(name)
+            {
+                let _ = writeln!(out, "scalar {name}");
             }
         }
 
         let field_set = self
             .type_name(FederationType::FieldSet)
-            .unwrap_or("FieldSet")
-            .to_owned();
+            .unwrap_or("FieldSet");
         let version = self.version().unwrap_or(Version::new(1, 0));
         for d in FederationDirective::ALL {
             let Some(name) = self.directive_name(d) else {
                 continue;
             };
-            let mut sdl = String::with_capacity(128);
-            let _ = write!(sdl, "directive @{name}");
-            let body = self.directive_signature(d, &field_set, version);
-            sdl.push_str(&body);
-            emit(&format!("@{name}"), sdl);
+            key_buf.clear();
+            key_buf.push('@');
+            key_buf.push_str(name);
+            if existing.contains(&key_buf) {
+                continue;
+            }
+            let _ = write!(out, "directive @{name}");
+            self.write_directive_signature(&mut out, d, field_set, version);
+            out.push('\n');
         }
         out
     }
 
-    fn directive_signature(
+    fn write_directive_signature(
         &self,
+        out: &mut String,
         d: FederationDirective,
         field_set: &str,
         version: Version,
-    ) -> String {
+    ) {
         const TAG_LOCATIONS: &str = "FIELD_DEFINITION | OBJECT | INTERFACE | UNION | ARGUMENT_DEFINITION | SCALAR | ENUM | ENUM_VALUE | INPUT_OBJECT | INPUT_FIELD_DEFINITION";
         const AUTH_LOCATIONS: &str = "FIELD_DEFINITION | OBJECT | INTERFACE | SCALAR | ENUM";
         let fed2 = self.is_fed2();
-        let ty = |t: FederationType| self.type_name(t).unwrap_or(t.spec_name()).to_owned();
+        let ty = |t: FederationType| self.type_name(t).unwrap_or(t.spec_name());
         match d {
-            FederationDirective::Key if fed2 => format!(
-                "(fields: {field_set}!, resolvable: Boolean = true) repeatable on OBJECT | INTERFACE"
-            ),
+            FederationDirective::Key if fed2 => {
+                let _ = write!(
+                    out,
+                    "(fields: {field_set}!, resolvable: Boolean = true) repeatable on OBJECT | INTERFACE"
+                );
+            }
             FederationDirective::Key => {
-                format!("(fields: {field_set}!) repeatable on OBJECT | INTERFACE")
+                let _ = write!(
+                    out,
+                    "(fields: {field_set}!) repeatable on OBJECT | INTERFACE"
+                );
             }
             FederationDirective::Requires | FederationDirective::Provides => {
-                format!("(fields: {field_set}!) on FIELD_DEFINITION")
+                let _ = write!(out, "(fields: {field_set}!) on FIELD_DEFINITION");
             }
             FederationDirective::External if fed2 => {
-                "(reason: String) on OBJECT | FIELD_DEFINITION".to_owned()
+                out.push_str("(reason: String) on OBJECT | FIELD_DEFINITION");
             }
-            FederationDirective::External => " on FIELD_DEFINITION".to_owned(),
+            FederationDirective::External => out.push_str(" on FIELD_DEFINITION"),
             FederationDirective::Tag if fed2 && version >= Version::new(2, 6) => {
-                format!("(name: String!) repeatable on {TAG_LOCATIONS} | SCHEMA")
+                let _ = write!(out, "(name: String!) repeatable on {TAG_LOCATIONS} | SCHEMA");
             }
-            FederationDirective::Tag => format!("(name: String!) repeatable on {TAG_LOCATIONS}"),
-            FederationDirective::Extends => " on OBJECT | INTERFACE".to_owned(),
+            FederationDirective::Tag => {
+                let _ = write!(out, "(name: String!) repeatable on {TAG_LOCATIONS}");
+            }
+            FederationDirective::Extends => out.push_str(" on OBJECT | INTERFACE"),
             FederationDirective::Shareable if version >= Version::new(2, 2) => {
-                " repeatable on OBJECT | FIELD_DEFINITION".to_owned()
+                out.push_str(" repeatable on OBJECT | FIELD_DEFINITION");
             }
-            FederationDirective::Shareable => " on OBJECT | FIELD_DEFINITION".to_owned(),
-            FederationDirective::Inaccessible => format!(" on {TAG_LOCATIONS}"),
+            FederationDirective::Shareable => out.push_str(" on OBJECT | FIELD_DEFINITION"),
+            FederationDirective::Inaccessible => {
+                let _ = write!(out, " on {TAG_LOCATIONS}");
+            }
             FederationDirective::Override if version >= Version::new(2, 7) => {
-                "(from: String!, label: String) on FIELD_DEFINITION".to_owned()
+                out.push_str("(from: String!, label: String) on FIELD_DEFINITION");
             }
-            FederationDirective::Override => "(from: String!) on FIELD_DEFINITION".to_owned(),
+            FederationDirective::Override => {
+                out.push_str("(from: String!) on FIELD_DEFINITION");
+            }
             FederationDirective::ComposeDirective => {
-                "(name: String!) repeatable on SCHEMA".to_owned()
+                out.push_str("(name: String!) repeatable on SCHEMA");
             }
-            FederationDirective::InterfaceObject => " on OBJECT".to_owned(),
-            FederationDirective::Authenticated => format!(" on {AUTH_LOCATIONS}"),
-            FederationDirective::RequiresScopes => format!(
-                "(scopes: [[{}!]!]!) on {AUTH_LOCATIONS}",
-                ty(FederationType::Scope)
-            ),
-            FederationDirective::Policy => format!(
-                "(policies: [[{}!]!]!) on {AUTH_LOCATIONS}",
-                ty(FederationType::Policy)
-            ),
+            FederationDirective::InterfaceObject => out.push_str(" on OBJECT"),
+            FederationDirective::Authenticated => {
+                let _ = write!(out, " on {AUTH_LOCATIONS}");
+            }
+            FederationDirective::RequiresScopes => {
+                let _ = write!(
+                    out,
+                    "(scopes: [[{}!]!]!) on {AUTH_LOCATIONS}",
+                    ty(FederationType::Scope)
+                );
+            }
+            FederationDirective::Policy => {
+                let _ = write!(
+                    out,
+                    "(policies: [[{}!]!]!) on {AUTH_LOCATIONS}",
+                    ty(FederationType::Policy)
+                );
+            }
             FederationDirective::Context => {
-                "(name: String!) repeatable on INTERFACE | OBJECT | UNION".to_owned()
+                out.push_str("(name: String!) repeatable on INTERFACE | OBJECT | UNION");
             }
-            FederationDirective::FromContext => format!(
-                "(field: {}) on ARGUMENT_DEFINITION",
-                ty(FederationType::ContextFieldValue)
+            FederationDirective::FromContext => {
+                let _ = write!(
+                    out,
+                    "(field: {}) on ARGUMENT_DEFINITION",
+                    ty(FederationType::ContextFieldValue)
+                );
+            }
+            FederationDirective::Cost => out.push_str(
+                "(weight: Int!) on ARGUMENT_DEFINITION | ENUM | FIELD_DEFINITION | INPUT_FIELD_DEFINITION | OBJECT | SCALAR",
             ),
-            FederationDirective::Cost => "(weight: Int!) on ARGUMENT_DEFINITION | ENUM | FIELD_DEFINITION | INPUT_FIELD_DEFINITION | OBJECT | SCALAR".to_owned(),
-            FederationDirective::ListSize => "(assumedSize: Int, slicingArguments: [String!], sizedFields: [String!], requireOneSlicingArgument: Boolean = true) on FIELD_DEFINITION".to_owned(),
+            FederationDirective::ListSize => out.push_str(
+                "(assumedSize: Int, slicingArguments: [String!], sizedFields: [String!], requireOneSlicingArgument: Boolean = true) on FIELD_DEFINITION",
+            ),
         }
     }
 }
