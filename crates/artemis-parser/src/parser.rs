@@ -17,7 +17,7 @@ use crate::error::{ErrorKind, ParseError};
 use crate::lexer::{
     Lexer, RawToken, TokenKind, decode_block_string_cow, decode_single_line_string,
 };
-use crate::span::Span;
+use crate::span::{Location, Span};
 
 /// Configuration options for the GraphQL parser.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -397,6 +397,10 @@ struct Parser<'src> {
     depth: usize,
     /// Total non-EOF lexical tokens produced by the lexer.
     token_count: usize,
+    /// Cached line boundary from the most recent parser error so subsequent
+    /// errors in source order compute their `Location` incrementally.
+    last_err_line: usize,
+    last_err_line_start: usize,
 }
 
 impl<'src> Parser<'src> {
@@ -416,6 +420,8 @@ impl<'src> Parser<'src> {
             token_limit,
             depth: 0,
             token_count,
+            last_err_line: 1,
+            last_err_line_start: 0,
         }
     }
 
@@ -566,7 +572,23 @@ impl<'src> Parser<'src> {
     #[inline(never)]
     fn push_error(&mut self, kind: ErrorKind, message: impl Into<String>, span: Span) {
         let source = self.source;
-        self.raise(move || ParseError::new(kind, message, span, source));
+        let mut last_line = self.last_err_line;
+        let mut last_line_start = self.last_err_line_start;
+        self.diag.raise(|| {
+            let (location, line_start) =
+                Location::from_offset_since(source, span.start_usize(), last_line, last_line_start);
+            last_line = location.line;
+            last_line_start = line_start;
+            ParseError {
+                kind,
+                message: message.into(),
+                span,
+                location,
+            }
+        });
+        self.last_err_line = last_line;
+        self.last_err_line_start = last_line_start;
+        self.lexer.sync_report(&self.diag);
     }
 
     #[cold]
@@ -575,24 +597,37 @@ impl<'src> Parser<'src> {
         if !self.diag.wants() {
             return; // Saturated: the error would be dropped; skip formatting it.
         }
-        let (kind, found) = if tok.kind == TokenKind::Eof {
-            (ErrorKind::UnexpectedEof, "<EOF>".to_owned())
+        let mut message = String::with_capacity(expected.len() + 32);
+        message.push_str("expected ");
+        message.push_str(expected);
+        message.push_str(", found ");
+        let kind = if tok.kind == TokenKind::Eof {
+            message.push_str("<EOF>");
+            ErrorKind::UnexpectedEof
         } else {
-            let desc = match tok.kind {
-                TokenKind::Name => format!("Name '{}'", self.text(tok)),
-                TokenKind::Int => format!("Int '{}'", self.text(tok)),
-                TokenKind::Float => format!("Float '{}'", self.text(tok)),
-                TokenKind::String => "String".to_owned(),
-                TokenKind::BlockString => "BlockString".to_owned(),
-                other => other.description().to_owned(),
-            };
-            (ErrorKind::UnexpectedToken, desc)
+            match tok.kind {
+                TokenKind::Name => {
+                    message.push_str("Name '");
+                    message.push_str(self.text(tok));
+                    message.push('\'');
+                }
+                TokenKind::Int => {
+                    message.push_str("Int '");
+                    message.push_str(self.text(tok));
+                    message.push('\'');
+                }
+                TokenKind::Float => {
+                    message.push_str("Float '");
+                    message.push_str(self.text(tok));
+                    message.push('\'');
+                }
+                TokenKind::String => message.push_str("String"),
+                TokenKind::BlockString => message.push_str("BlockString"),
+                other => message.push_str(other.description()),
+            }
+            ErrorKind::UnexpectedToken
         };
-        self.push_error(
-            kind,
-            format!("expected {expected}, found {found}"),
-            tok.span(),
-        );
+        self.push_error(kind, message, tok.span());
     }
 
     /// Enter the body of a nested construct opened by `open` (`{` of a

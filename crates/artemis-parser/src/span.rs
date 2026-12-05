@@ -124,17 +124,61 @@ impl Location {
     /// `source.len()`. If `byte_offset` lands inside a multi-byte UTF-8
     /// sequence, it backs up to the start of that character.
     pub fn from_offset(source: &str, byte_offset: usize) -> Self {
+        Self::from_offset_since(source, byte_offset, 1, 0).0
+    }
+
+    /// Compute the 1-based [`Location`] of `byte_offset` starting from a known
+    /// line boundary `(start_line, start_line_offset)` at or before `byte_offset`,
+    /// returning `(location, line_start_offset)` so subsequent errors in source
+    /// order can resume without rescanning from byte 0.
+    pub(crate) fn from_offset_since(
+        source: &str,
+        byte_offset: usize,
+        start_line: usize,
+        start_line_offset: usize,
+    ) -> (Self, usize) {
+        const LO: u64 = 0x0101_0101_0101_0101;
+        const HI: u64 = 0x8080_8080_8080_8080;
+        const LF_MASK: u64 = 0x0A0A_0A0A_0A0A_0A0A;
+        const CR_MASK: u64 = 0x0D0D_0D0D_0D0D_0D0D;
+
         let mut target = byte_offset.min(source.len());
         while target > 0 && !source.is_char_boundary(target) {
             target -= 1;
         }
 
         let bytes = source.as_bytes();
-        let mut line = 1usize;
-        let mut line_start = 0usize;
-        let mut i = 0usize;
+        let (mut line, mut line_start, mut i) = if target >= start_line_offset {
+            (start_line, start_line_offset, start_line_offset)
+        } else {
+            (1usize, 0usize, 0usize)
+        };
 
         while i < target {
+            while i + 8 <= target {
+                let chunk = u64::from_ne_bytes([
+                    bytes[i],
+                    bytes[i + 1],
+                    bytes[i + 2],
+                    bytes[i + 3],
+                    bytes[i + 4],
+                    bytes[i + 5],
+                    bytes[i + 6],
+                    bytes[i + 7],
+                ]);
+                let x_lf = chunk ^ LF_MASK;
+                let x_cr = chunk ^ CR_MASK;
+                let has_lf = x_lf.wrapping_sub(LO) & !x_lf & HI;
+                let has_cr = x_cr.wrapping_sub(LO) & !x_cr & HI;
+                if (has_lf | has_cr) == 0 {
+                    i += 8;
+                } else {
+                    break;
+                }
+            }
+            if i >= target {
+                break;
+            }
             match bytes[i] {
                 b'\n' => {
                     line += 1;
@@ -159,8 +203,13 @@ impl Location {
             }
         }
 
-        let column = source[line_start..target].chars().count() + 1;
-        Self { line, column }
+        let line_slice = &source[line_start..target];
+        let column = if line_slice.is_ascii() {
+            line_slice.len() + 1
+        } else {
+            line_slice.chars().count() + 1
+        };
+        (Self { line, column }, line_start)
     }
 }
 
