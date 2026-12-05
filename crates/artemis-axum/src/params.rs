@@ -1,6 +1,8 @@
 //! Decoding GraphQL-over-HTTP request parameters from a GET query string or
 //! a POST `application/json` body.
 
+use std::borrow::Cow;
+
 use artemis_core::{OrderedMap, Value, json};
 use artemis_parser::{Definition, OperationType};
 use artemis_server::Request;
@@ -122,7 +124,7 @@ pub(crate) fn from_query_string(query_string: &str) -> Result<Params, GraphQLRej
     for pair in query_string.split('&').filter(|p| !p.is_empty()) {
         let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
         let key = percent_decode(raw_key)?;
-        let slot = match key.as_str() {
+        let slot = match &*key {
             "query" => &mut query,
             "operationName" => &mut operation_name,
             "variables" => &mut variables,
@@ -140,8 +142,10 @@ pub(crate) fn from_query_string(query_string: &str) -> Result<Params, GraphQLRej
         return Err(bad_request("missing \"query\" query parameter"));
     };
     Ok(Params {
-        query,
-        operation_name: operation_name.filter(|n| !n.is_empty()),
+        query: query.into_owned(),
+        operation_name: operation_name
+            .filter(|n| !n.is_empty())
+            .map(Cow::into_owned),
         variables: decode_json_map(variables.as_deref(), "variables")?,
         extensions: decode_json_map(extensions.as_deref(), "extensions")?,
     })
@@ -173,10 +177,11 @@ fn decode_json_map(
 }
 
 /// `application/x-www-form-urlencoded` component decoding: `+` is a space
-/// and `%XX` an escaped byte; the result must be UTF-8.
-fn percent_decode(input: &str) -> Result<String, GraphQLRejection> {
+/// and `%XX` an escaped byte; the result must be UTF-8. Borrowed when there
+/// is nothing to decode (parameter names, usually `operationName`).
+fn percent_decode(input: &str) -> Result<Cow<'_, str>, GraphQLRejection> {
     if !input.bytes().any(|b| b == b'%' || b == b'+') {
-        return Ok(input.to_owned());
+        return Ok(Cow::Borrowed(input));
     }
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -197,7 +202,9 @@ fn percent_decode(input: &str) -> Result<String, GraphQLRejection> {
         }
         i += 1;
     }
-    String::from_utf8(out).map_err(|_| bad_request("query string is not valid UTF-8"))
+    String::from_utf8(out)
+        .map(Cow::Owned)
+        .map_err(|_| bad_request("query string is not valid UTF-8"))
 }
 
 /// `true` if `query` parses and the operation `operation_name` selects is
