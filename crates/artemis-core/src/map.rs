@@ -212,6 +212,21 @@ impl<K, V> OrderedMap<K, V> {
 }
 
 impl<K: Eq + Hash, V> OrderedMap<K, V> {
+    /// Truncate the map to its first `new_len` entries while preserving the
+    /// [`MapIndex`] mode invariant.
+    #[inline]
+    pub(crate) fn truncate(&mut self, new_len: usize) {
+        if new_len >= self.entries.len() {
+            return;
+        }
+        self.entries.truncate(new_len);
+        if self.entries.len() <= INDEX_THRESHOLD {
+            self.index = MapIndex::Linear;
+        } else {
+            self.rebuild_index();
+        }
+    }
+
     fn rebuild_index(&mut self) {
         let mut table = HashIndex::with_capacity(self.entries.len());
         for (i, (k, _)) in self.entries.iter().enumerate() {
