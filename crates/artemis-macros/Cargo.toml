@@ -19,9 +19,23 @@ artemis-macros-impl = { workspace = true }
 artemis-bench = { workspace = true }
 artemis-core = { workspace = true }
 artemis-dataloader = { workspace = true }
+artemis-macros-impl = { workspace = true }
 artemis-server = { workspace = true }
 criterion = { workspace = true }
 proc-macro2 = { workspace = true }
+quote = { workspace = true }
 tokio = { workspace = true }
 trybuild = { workspace = true }
 
+
+[[bench]]
+name = "expand"
+harness = false
+
+[[bench]]
+name = "runtime"
+harness = false
+
+[[bench]]
+name = "runtime_allocs"
+harness = false
