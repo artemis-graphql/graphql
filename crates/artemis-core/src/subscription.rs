@@ -335,7 +335,8 @@ pub type SubscribeResult<'s> = Result<ResponseStream<'s>, ExecutionResponse>;
 pub(crate) enum SubscriptionPhase {
     /// The source stream exists; the response stream was not polled yet.
     Created,
-    /// Waiting for the next source event.
+    /// Waiting for the next source event (driving the request's batch
+    /// dispatcher, if any, while the source waits).
     Streaming,
     /// Executing the selection set for one event (the source is not polled
     /// meanwhile: events are processed one at a time, in order).
@@ -390,7 +391,7 @@ enum SubscriptionState<'s> {
         source: EventStream,
     },
     Streaming {
-        source: EventStream,
+        next: NextEvent,
     },
     Executing {
         source: EventStream,
@@ -399,6 +400,78 @@ enum SubscriptionState<'s> {
     Completed,
     Errored,
     Cancelled,
+}
+
+/// Pulling the next event from the source (the `Streaming` phase).
+///
+/// The source may await loads on the subscription's own dataloaders (a
+/// loader taken from the subscribe resolver's context and moved into the
+/// stream). They are queued on the request's [`BatchDispatcher`], which
+/// nothing else drives once the subscribe step has returned, so the pull is
+/// driven by a [`DispatchDriver`] exactly as an execution is: whenever the
+/// source is pending with keys queued, a wave is dispatched
+/// (`spec/SubscriptionStream.tla`, `NextResolves`). Without a dispatcher the
+/// source is polled directly.
+enum NextEvent {
+    /// The source, polled directly (no request dispatcher, or an event was
+    /// just pulled).
+    Direct(EventStream),
+    /// The source's next pull, driven with the request's dispatcher.
+    Driven(DispatchDriver<PullEvent>),
+}
+
+impl NextEvent {
+    fn new(source: EventStream, dispatcher: Option<Arc<dyn BatchDispatcher>>) -> Self {
+        match dispatcher {
+            Some(dispatcher) => Self::Driven(DispatchDriver::new(
+                PullEvent {
+                    source: Some(source),
+                },
+                dispatcher,
+            )),
+            None => Self::Direct(source),
+        }
+    }
+
+    /// Poll for the next item; once it is ready the source is held
+    /// directly again ([`NextEvent::into_source`]).
+    fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Value, FieldError>>> {
+        match self {
+            Self::Direct(source) => source.as_mut().poll_next(cx),
+            Self::Driven(driver) => {
+                let (source, item) = std::task::ready!(Pin::new(driver).poll(cx));
+                *self = Self::Direct(source);
+                Poll::Ready(item)
+            }
+        }
+    }
+
+    fn into_source(self) -> EventStream {
+        match self {
+            Self::Direct(source) => source,
+            Self::Driven(_) => unreachable!("the source is handed back with the pulled item"),
+        }
+    }
+}
+
+/// One pull of the source as a future (what [`DispatchDriver`] drives): it
+/// owns the source and hands it back with the item.
+struct PullEvent {
+    source: Option<EventStream>,
+}
+
+impl Future for PullEvent {
+    type Output = (EventStream, Option<Result<Value, FieldError>>);
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let source = self
+            .source
+            .as_mut()
+            .expect("PullEvent polled after completion");
+        let item = std::task::ready!(source.as_mut().poll_next(cx));
+        let source = self.source.take().expect("checked above");
+        Poll::Ready((source, item))
+    }
 }
 
 impl SubscriptionState<'_> {
@@ -531,9 +604,10 @@ impl<'s, S> SourceEventMapper<'s, S> {
 /// The source stream a `Created`, `Streaming` or `Executing` state owns.
 fn into_source(state: SubscriptionState<'_>) -> EventStream {
     match state {
-        SubscriptionState::Created { source }
-        | SubscriptionState::Streaming { source }
-        | SubscriptionState::Executing { source, .. } => source,
+        SubscriptionState::Created { source } | SubscriptionState::Executing { source, .. } => {
+            source
+        }
+        SubscriptionState::Streaming { next } => next.into_source(),
         SubscriptionState::Completed
         | SubscriptionState::Errored
         | SubscriptionState::Cancelled => unreachable!("a terminal state owns no source"),
@@ -554,13 +628,14 @@ where
         loop {
             match &mut this.state {
                 SubscriptionState::Created { .. } => {
+                    let dispatcher = this.subscription.request.dispatcher.clone();
                     this.advance(SubscriptionEvent::Polled, |s| {
                         SubscriptionState::Streaming {
-                            source: into_source(s),
+                            next: NextEvent::new(into_source(s), dispatcher),
                         }
                     });
                 }
-                SubscriptionState::Streaming { source } => match source.as_mut().poll_next(cx) {
+                SubscriptionState::Streaming { next } => match next.poll_event(cx) {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(Some(Ok(event))) => {
                         let subscription = Arc::clone(&this.subscription);
@@ -591,9 +666,10 @@ where
                     match execution.as_mut().poll(cx) {
                         Poll::Pending => return Poll::Pending,
                         Poll::Ready(response) => {
+                            let dispatcher = this.subscription.request.dispatcher.clone();
                             this.advance(SubscriptionEvent::ResponseReady, |s| {
                                 SubscriptionState::Streaming {
-                                    source: into_source(s),
+                                    next: NextEvent::new(into_source(s), dispatcher),
                                 }
                             });
                             return Poll::Ready(Some(response));

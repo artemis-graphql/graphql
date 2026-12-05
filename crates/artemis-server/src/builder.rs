@@ -649,11 +649,21 @@ impl ServerBuilder {
     /// masking.
     ///
     /// The [`Ctx`] is the subscription's: arguments, application and request
-    /// data, and a dataloader scope for loads made while subscribing. Each
-    /// event is then executed with fresh dataloaders (see
-    /// [`Server::subscribe`]). Every root subscription field needs one of
-    /// these (checked at startup); a field resolver on a root subscription
-    /// field is a startup error.
+    /// data, and a dataloader scope for loads made while subscribing. A
+    /// loader taken from it may be moved into the returned stream: its loads
+    /// are dispatched while the stream waits for its next event, and cached
+    /// for the whole subscription. Each event is then executed with fresh
+    /// dataloaders (see [`Server::subscribe`]): load per-event data in the
+    /// selection's resolvers or in
+    /// [`subscription_event`](Self::subscription_event). Errors reported
+    /// through [`Ctx::report_error_at`] while subscribing are discarded when
+    /// the closure returns a stream (a subscription either starts or fails
+    /// with a request error; return `Err` to refuse it).
+    ///
+    /// Every root subscription field needs one of these (checked at startup
+    /// unless [`ResolverRequirements::root_fields`] is turned off; without
+    /// one a subscription to the field is a request error); a field resolver
+    /// on a root subscription field is a startup error.
     ///
     /// ```
     /// use artemis_server::{Server, stream};

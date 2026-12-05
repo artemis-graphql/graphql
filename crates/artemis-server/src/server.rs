@@ -188,7 +188,9 @@ impl Server {
     ///   any resolver error) is `Err`: no stream is created.
     ///
     /// The request's data and extensions, and a request scope for the
-    /// subscribe resolver's own loads, live as long as the stream. Every
+    /// subscribe resolver's own loads, live as long as the stream (loads the
+    /// source stream makes through a loader from that scope are dispatched
+    /// while the stream waits for the source). Every
     /// event is executed in a fresh request scope: new dataloaders (so loads
     /// batch within the event and nothing is served from an earlier event's
     /// cache), the subscription's data and extensions. A source item that is

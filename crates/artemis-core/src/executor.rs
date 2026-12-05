@@ -54,6 +54,12 @@ pub struct ExecutionRequest {
     /// Optional per-request resolver overrides (falls back to `schema.resolvers()`).
     pub resolvers: Option<Arc<ResolverRegistry>>,
     /// Optional batch dispatcher hook (e.g. wrapping `artemis_dataloader::LoaderRegistry`).
+    ///
+    /// It is driven whenever the execution is pending with keys queued. For a
+    /// subscription it also drives the subscribe resolver and the source
+    /// stream while the response stream waits for its next event; each
+    /// event's execution uses the [`EventScope`]'s dispatcher instead, when
+    /// one is attached.
     pub dispatcher: Option<Arc<dyn BatchDispatcher>>,
     /// Optional instrumentation hooks (empty = zero-overhead fast path).
     pub instrumentations: Vec<Arc<dyn Instrumentation>>,
