@@ -14,41 +14,105 @@ use std::sync::Arc;
 use artemis_bench::alloc::{CountingAllocator, measure_allocs, print_alloc_table};
 use artemis_bench::corpora::graphql;
 use artemis_core::{
-    ExecutionRequest, FieldTimingInstrumentation, Instrumentation, OrderedMap, Schema,
-    SchemaBuilder, Value, collect_fields, execute_document, validate,
+    BatchDispatcher, BoxFuture, ExecutionRequest, FieldError, FieldTimingInstrumentation,
+    Instrumentation, OrderedMap, Schema, SchemaBuilder, Value, collect_fields, execute_document,
+    validate,
 };
+use artemis_dataloader::{BatchLoader, DataLoader, LoaderRegistry};
 use artemis_parser::{Definition, parse};
+
+struct RegistryDispatcher(Arc<LoaderRegistry>);
+
+impl BatchDispatcher for RegistryDispatcher {
+    fn has_pending(&self) -> bool {
+        self.0.has_pending()
+    }
+
+    fn dispatch(&self) -> BoxFuture<'_, usize> {
+        Box::pin(self.0.dispatch_all())
+    }
+}
+
+struct FastBatchLoader;
+
+impl BatchLoader<i64> for FastBatchLoader {
+    type Value = String;
+    type Error = String;
+
+    fn load(
+        &self,
+        keys: &[i64],
+    ) -> impl std::future::Future<Output = Result<HashMap<i64, Self::Value>, Self::Error>> + Send
+    {
+        std::future::ready(Ok(keys.iter().map(|&k| (k, format!("item-{k}"))).collect()))
+    }
+}
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
 
-fn build_list_schema(list_len: usize) -> Schema {
+fn build_list_schema(list_len: usize, with_detail: bool) -> Schema {
     let items: Vec<Value> = (0..i64::try_from(list_len).unwrap())
         .map(|i| {
-            Value::object([
-                ("id", Value::Int(i)),
-                ("title", Value::String(format!("Item {i}"))),
-                ("score", Value::Int(i * 10)),
-                ("active", Value::Boolean(i % 2 == 0)),
-            ])
+            if with_detail {
+                Value::object([
+                    ("id", Value::Int(i)),
+                    ("title", Value::String(format!("Item {i}"))),
+                    ("score", Value::Int(i * 10)),
+                    ("active", Value::Boolean(i % 2 == 0)),
+                    (
+                        "detail",
+                        Value::object([("label", Value::String(format!("detail-{i}")))]),
+                    ),
+                ])
+            } else {
+                Value::object([
+                    ("id", Value::Int(i)),
+                    ("title", Value::String(format!("Item {i}"))),
+                    ("score", Value::Int(i * 10)),
+                    ("active", Value::Boolean(i % 2 == 0)),
+                ])
+            }
         })
         .collect();
     let items_arc = Arc::new(items);
 
-    SchemaBuilder::new()
-        .add_sdl(
+    let mut builder = SchemaBuilder::new()
+        .add_sdl(if with_detail {
+            r"
+            type Query { items: [Item!]! }
+            type Item { id: Int! title: String! score: Int! active: Boolean! detail: Detail! }
+            type Detail { label: String! }
+            "
+        } else {
             r"
             type Query { items: [Item!]! }
             type Item { id: Int! title: String! score: Int! active: Boolean! }
-            ",
-        )
+            "
+        })
         .sync_resolver("Query", "items", move |_| {
             Ok(Value::List((*items_arc).clone()))
-        })
-        .build()
-        .expect("valid list schema")
+        });
+    if with_detail {
+        builder = builder.async_resolver("Item", "detail", |ctx| {
+            let id = ctx
+                .parent
+                .as_object()
+                .and_then(|o| o.get("id"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            async move {
+                Ok(Value::object([(
+                    "label",
+                    Value::String(format!("async-{id}")),
+                )]))
+            }
+        });
+    }
+    builder.build().expect("valid list schema")
 }
 
+#[allow(clippy::too_many_lines)]
 fn main() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -57,12 +121,52 @@ fn main() {
 
     let medium_sdl = graphql::medium_sdl();
     let medium_schema = Schema::from_sdl(&medium_sdl).expect("valid medium schema");
-    let list_schema = build_list_schema(100);
+    let list_schema = build_list_schema(100, false);
+    let async_list_schema = build_list_schema(100, true);
+
+    let dl_schema = SchemaBuilder::new()
+        .add_sdl(
+            r"
+            type Query { items: [Item!]! }
+            type Item { id: Int! label: String! }
+            ",
+        )
+        .sync_resolver("Query", "items", |_| {
+            Ok(Value::List(
+                (0..100_i64)
+                    .map(|i| Value::object([("id", Value::Int(i))]))
+                    .collect(),
+            ))
+        })
+        .async_resolver("Item", "label", |ctx| {
+            let id = ctx
+                .parent
+                .as_object()
+                .and_then(|o| o.get("id"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let reg = ctx.data_arc::<LoaderRegistry>().unwrap();
+            async move {
+                let loader = reg.get::<i64, FastBatchLoader>().unwrap();
+                let v = loader
+                    .load(id)
+                    .await
+                    .map_err(FieldError::new)?
+                    .unwrap_or_default();
+                Ok(Value::String(v))
+            }
+        })
+        .build()
+        .unwrap();
 
     let intro_doc = parse(graphql::INTROSPECTION_QUERY).into_result().unwrap();
     let list_doc = parse("{ items { id title score active } }")
         .into_result()
         .unwrap();
+    let async_list_doc = parse("{ items { id title score active detail { label } } }")
+        .into_result()
+        .unwrap();
+    let dl_doc = parse("{ items { id label } }").into_result().unwrap();
 
     let mut rows = Vec::new();
 
@@ -103,6 +207,25 @@ fn main() {
         rt.block_on(async { black_box(execute_document(&list_schema, &list_doc, &req).await) })
     });
     rows.push(("execute list_100 sync (401 fields)", 401, r));
+
+    // 1 root field + 100 * (5 item + 1 detail) = 601 resolved fields
+    let (_, r) = measure_allocs(|| {
+        rt.block_on(async {
+            black_box(execute_document(&async_list_schema, &async_list_doc, &req).await)
+        })
+    });
+    rows.push(("execute list_100 async (601 fields)", 601, r));
+
+    // 1 root field + 100 * 2 item fields = 201 resolved fields
+    let (_, r) = measure_allocs(|| {
+        let reg = Arc::new(LoaderRegistry::new().with(DataLoader::new(FastBatchLoader)));
+        let dl_req = ExecutionRequest::new("")
+            .validate(false)
+            .with_data_arc(Arc::clone(&reg))
+            .with_dispatcher(Arc::new(RegistryDispatcher(reg)));
+        rt.block_on(async { black_box(execute_document(&dl_schema, &dl_doc, &dl_req).await) })
+    });
+    rows.push(("execute list_100 dl_batched (201 fields)", 201, r));
 
     let (intro_resp, r) = measure_allocs(|| {
         rt.block_on(async { black_box(execute_document(&medium_schema, &intro_doc, &req).await) })

@@ -162,52 +162,49 @@ impl GraphQLError {
         Value::Object(obj)
     }
 
-    /// Append this error as compact JSON directly into `out` without cloning into a [`Value`].
-    pub(crate) fn write_json(&self, out: &mut String) {
-        use crate::value::{write_json_string, write_usize};
-
-        out.push_str("{\"message\":");
-        write_json_string(&self.message, out);
+    /// Append this error as compact JSON directly into `sink` without cloning into a [`Value`].
+    pub(crate) fn write_json_into(&self, sink: &mut crate::value::JsonSink<'_>) {
+        sink.push_str("{\"message\":");
+        sink.write_json_string(&self.message);
         if !self.locations.is_empty() {
-            out.push_str(",\"locations\":[");
+            sink.push_str(",\"locations\":[");
             for (i, loc) in self.locations.iter().enumerate() {
                 if i > 0 {
-                    out.push(',');
+                    sink.push_ascii(b',');
                 }
-                out.push_str("{\"line\":");
-                write_usize(loc.line, out);
-                out.push_str(",\"column\":");
-                write_usize(loc.column, out);
-                out.push('}');
+                sink.push_str("{\"line\":");
+                sink.write_usize(loc.line);
+                sink.push_str(",\"column\":");
+                sink.write_usize(loc.column);
+                sink.push_ascii(b'}');
             }
-            out.push(']');
+            sink.push_ascii(b']');
         }
         if !self.path.is_empty() {
-            out.push_str(",\"path\":[");
+            sink.push_str(",\"path\":[");
             for (i, seg) in self.path.iter().enumerate() {
                 if i > 0 {
-                    out.push(',');
+                    sink.push_ascii(b',');
                 }
                 match seg {
-                    PathSegment::Field(name) => write_json_string(name, out),
-                    PathSegment::Index(idx) => write_usize(*idx, out),
+                    PathSegment::Field(name) => sink.write_json_string(name),
+                    PathSegment::Index(idx) => sink.write_usize(*idx),
                 }
             }
-            out.push(']');
+            sink.push_ascii(b']');
         }
         if !self.extensions.is_empty() {
-            out.push_str(",\"extensions\":{");
-            for (i, (k, v)) in self.extensions.iter().enumerate() {
+            sink.push_str(",\"extensions\":{");
+            for (i, (k, v)) in self.extensions.as_slice().iter().enumerate() {
                 if i > 0 {
-                    out.push(',');
+                    sink.push_ascii(b',');
                 }
-                write_json_string(k, out);
-                out.push(':');
-                v.write_json(out);
+                sink.write_json_key_colon(k);
+                sink.write_value(v);
             }
-            out.push('}');
+            sink.push_ascii(b'}');
         }
-        out.push('}');
+        sink.push_ascii(b'}');
     }
 }
 

@@ -183,10 +183,25 @@ impl<K, V> OrderedMap<K, V> {
         &self.entries
     }
 
+    /// Return the underlying mutable slice of `(K, V)` pairs in insertion order.
+    ///
+    /// Callers must not mutate keys in a way that invalidates the hash index.
+    #[inline]
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [(K, V)] {
+        &mut self.entries
+    }
+
     /// Replace the value at a known entry index without altering keys or index state.
     #[inline]
     pub(crate) fn set_value_at(&mut self, idx: usize, value: V) {
         self.entries[idx].1 = value;
+    }
+
+    /// Take the value at a known entry index, leaving `replacement` in its place
+    /// without altering keys or index state.
+    #[inline]
+    pub(crate) fn replace_value_at(&mut self, idx: usize, replacement: V) -> V {
+        std::mem::replace(&mut self.entries[idx].1, replacement)
     }
 
     /// Remove all entries from the map.
@@ -197,8 +212,23 @@ impl<K, V> OrderedMap<K, V> {
 }
 
 impl<K: Eq + Hash, V> OrderedMap<K, V> {
+    /// Truncate the map to its first `new_len` entries while preserving the
+    /// [`MapIndex`] mode invariant.
+    #[inline]
+    pub(crate) fn truncate(&mut self, new_len: usize) {
+        if new_len >= self.entries.len() {
+            return;
+        }
+        self.entries.truncate(new_len);
+        if self.entries.len() <= INDEX_THRESHOLD {
+            self.index = MapIndex::Linear;
+        } else {
+            self.rebuild_index();
+        }
+    }
+
     fn rebuild_index(&mut self) {
-        let mut table = HashIndex::with_capacity(self.entries.len());
+        let mut table = HashIndex::with_capacity(self.entries.capacity().max(self.entries.len()));
         for (i, (k, _)) in self.entries.iter().enumerate() {
             table.insert_slot(hash_key(k), i);
         }
@@ -270,6 +300,20 @@ impl<K: Eq + Hash, V> OrderedMap<K, V> {
         }
     }
 
+    /// Construct an `OrderedMap` from a `Vec` whose keys are already known to
+    /// be unique, building the hash index once if `entries.len() > INDEX_THRESHOLD`.
+    #[inline]
+    pub(crate) fn from_unique_entries(entries: Vec<(K, V)>) -> Self {
+        let mut map = Self {
+            entries,
+            index: MapIndex::Linear,
+        };
+        if map.entries.len() > INDEX_THRESHOLD {
+            map.rebuild_index();
+        }
+        map
+    }
+
     /// Look up a value by key.
     #[inline]
     pub fn get<Q>(&self, key: &Q) -> Option<&V>
@@ -278,6 +322,43 @@ impl<K: Eq + Hash, V> OrderedMap<K, V> {
         Q: Hash + Eq + ?Sized,
     {
         self.find_index(key).map(|i| &self.entries[i].1)
+    }
+
+    /// Look up an entry's insertion index and value reference by key.
+    #[inline]
+    pub(crate) fn get_full<Q>(&self, key: &Q) -> Option<(usize, &V)>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.find_index(key).map(|i| (i, &self.entries[i].1))
+    }
+
+    /// Take `(key, value)` out of an owned map that is being consumed and
+    /// immediately dropped (never looked up for the same key twice).
+    ///
+    /// Checks `hint_idx` first so fields matching insertion order resolve in O(1)
+    /// without scanning or hashing. Leaves `(K::default(), replacement)` in the
+    /// slot; callers must only query non-empty keys and must drop the map once
+    /// draining finishes.
+    #[inline]
+    pub(crate) fn take_entry_draining(
+        &mut self,
+        key: &str,
+        hint_idx: usize,
+        replacement: V,
+    ) -> Option<(K, V)>
+    where
+        K: Borrow<str> + Default,
+    {
+        let pos = if hint_idx < self.entries.len() && self.entries[hint_idx].0.borrow() == key {
+            hint_idx
+        } else {
+            self.find_index(key)?
+        };
+        let owned_key = std::mem::take(&mut self.entries[pos].0);
+        let owned_val = std::mem::replace(&mut self.entries[pos].1, replacement);
+        Some((owned_key, owned_val))
     }
 
     /// Look up a mutable reference to a value by key.

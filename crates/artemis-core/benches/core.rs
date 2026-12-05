@@ -146,6 +146,9 @@ fn build_exec_schema(list_len: usize, async_resolvers: bool) -> Schema {
 fn bench_schema_build(c: &mut Criterion) {
     let medium_sdl = graphql::medium_sdl();
     let large_sdl = graphql::large_sdl();
+    let medium_ast = artemis_parser::parse_type_system(&medium_sdl)
+        .into_result()
+        .expect("valid medium SDL AST");
 
     let mut group = c.benchmark_group("schema_build");
     for (name, sdl) in [
@@ -158,6 +161,10 @@ fn bench_schema_build(c: &mut Criterion) {
             b.iter(|| black_box(Schema::from_sdl(black_box(src)).expect("valid schema")));
         });
     }
+    group.throughput(Throughput::Bytes(medium_sdl.len() as u64));
+    group.bench_function("medium_from_ast", |b| {
+        b.iter(|| black_box(Schema::from_ast(black_box(&medium_ast)).expect("valid schema")));
+    });
     group.finish();
 }
 
@@ -343,10 +350,43 @@ fn bench_execution(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_serialize(c: &mut Criterion) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let sync_schema = build_exec_schema(100, false);
+    let medium_schema = Schema::from_sdl(&graphql::medium_sdl()).unwrap();
+    let list_doc = parse("{ items { id title score active detail { label } } }")
+        .into_result()
+        .unwrap();
+    let intro_doc = parse(graphql::INTROSPECTION_QUERY).into_result().unwrap();
+    let req_no_val = ExecutionRequest::new("").validate(false);
+
+    let list_resp = rt.block_on(execute_document(&sync_schema, &list_doc, &req_no_val));
+    let intro_resp = rt.block_on(execute_document(&medium_schema, &intro_doc, &req_no_val));
+
+    let list_json_len = list_resp.to_json_string().len() as u64;
+    let intro_json_len = intro_resp.to_json_string().len() as u64;
+
+    let mut group = c.benchmark_group("serialize");
+    group.throughput(Throughput::Bytes(list_json_len));
+    group.bench_function("list_100", |b| {
+        b.iter(|| black_box(black_box(&list_resp).to_json_string()));
+    });
+    group.throughput(Throughput::Bytes(intro_json_len));
+    group.bench_function("introspection_medium_schema", |b| {
+        b.iter(|| black_box(black_box(&intro_resp).to_json_string()));
+    });
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_schema_build,
     bench_validation,
-    bench_execution
+    bench_execution,
+    bench_serialize
 );
 criterion_main!(benches);

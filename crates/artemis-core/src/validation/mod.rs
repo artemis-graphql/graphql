@@ -6,12 +6,12 @@ mod rules_structure;
 mod rules_values;
 mod rules_variables;
 
-use std::collections::{HashMap, HashSet};
-
 use artemis_parser as ast;
 
 use crate::error::GraphQLError;
-use crate::types::Schema;
+use crate::map::OrderedMap;
+use crate::types::{Schema, TypeDef};
+use crate::validation::rules_variables::VarUsage;
 
 /// Validate an executable GraphQL [`ast::Document`] against a [`Schema`].
 ///
@@ -30,19 +30,70 @@ pub fn validate_with_source(
 ) -> Vec<GraphQLError> {
     let mut ctx = ValidationContext::new(schema, document, source);
 
-    // Structural, fragment, and operation rules
-    rules_structure::check(&mut ctx);
+    // Operation-level structural rules (unique names, lone anonymous, subscriptions).
+    rules_structure::check_operations(&mut ctx);
 
-    // Field selection, leaf, and merging rules
-    rules_fields::check(&mut ctx);
+    // Fused single-pass AST traversal for fragments + operations:
+    // KnownTypeNames, FragmentsOnCompositeTypes, KnownFragmentNames,
+    // PossibleFragmentSpreads, FieldsOnCorrectType, ScalarLeafs, Directives,
+    // Arguments, ValuesOfCorrectType, UniqueInputFieldNames, Variable usages,
+    // plus recording fragment spread edges for cycle & unused checks.
+    walk_document_fused(&mut ctx);
 
-    // Argument, literal value, and directive rules
-    rules_values::check(&mut ctx);
+    // Graph-only fragment cycle & unused fragment checks (no AST re-walk).
+    if !ctx.fragments.is_empty() {
+        rules_structure::check_fragment_cycles_and_unused(&mut ctx);
+    }
 
-    // Variable definition, usage, and type compatibility rules
-    rules_variables::check(&mut ctx);
+    // 5.3.2 OverlappingFieldsCanBeMerged (fast-paths simple selection sets).
+    rules_fields::overlapping_fields_can_be_merged(&mut ctx);
 
     ctx.errors
+}
+
+/// Zero-allocation operation list for the common 0–1 operation documents.
+pub(crate) enum OpsList<'a> {
+    Empty,
+    One(&'a ast::OperationDefinition),
+    Many(Vec<&'a ast::OperationDefinition>),
+}
+
+impl<'a> OpsList<'a> {
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One(_) => 1,
+            Self::Many(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[&'a ast::OperationDefinition] {
+        match self {
+            Self::Empty => &[],
+            Self::One(op) => std::slice::from_ref(op),
+            Self::Many(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, op: &'a ast::OperationDefinition) {
+        match self {
+            Self::Empty => *self = Self::One(op),
+            Self::One(first) => *self = Self::Many(vec![*first, op]),
+            Self::Many(v) => v.push(op),
+        }
+    }
+}
+
+/// Indexed fragment metadata populated once and reused across validation rules.
+pub(crate) struct FragmentEntry<'a> {
+    pub(crate) def: &'a ast::FragmentDefinition,
+    pub(crate) type_def: Option<&'a TypeDef>,
+    pub(crate) composite_type: Option<&'a TypeDef>,
+    pub(crate) spreads: Vec<(usize, &'a ast::FragmentSpread)>,
+    pub(crate) var_usages: Vec<VarUsage<'a>>,
 }
 
 /// Shared validation context passed to every validation rule module.
@@ -50,31 +101,66 @@ pub(crate) struct ValidationContext<'a> {
     pub(crate) schema: &'a Schema,
     pub(crate) document: &'a ast::Document,
     pub(crate) source: Option<&'a str>,
-    pub(crate) fragments: HashMap<&'a str, &'a ast::FragmentDefinition>,
-    pub(crate) operations: Vec<&'a ast::OperationDefinition>,
+    pub(crate) fragments: OrderedMap<&'a str, FragmentEntry<'a>>,
+    pub(crate) operations: OpsList<'a>,
+    pub(crate) used_fragments: Vec<bool>,
+    pub(crate) any_frag_var_usages: bool,
     pub(crate) errors: Vec<GraphQLError>,
 }
 
 impl<'a> ValidationContext<'a> {
     fn new(schema: &'a Schema, document: &'a ast::Document, source: Option<&'a str>) -> Self {
-        let mut fragments = HashMap::new();
-        let mut operations = Vec::new();
+        let mut fragments: OrderedMap<&'a str, FragmentEntry<'a>> = OrderedMap::new();
+        let mut operations = OpsList::Empty;
+        let mut errors = Vec::new();
+
         for def in &document.definitions {
             match def {
                 ast::Definition::Operation(op) => operations.push(op),
                 ast::Definition::Fragment(frag) => {
-                    fragments.entry(frag.name.as_str()).or_insert(frag);
+                    let fname = frag.name.as_str();
+                    if fragments.contains_key(fname) {
+                        // 5.5.1.1 UniqueFragmentNames
+                        errors.push(
+                            GraphQLError::new(format!(
+                                "There can be only one fragment named \"{fname}\"."
+                            ))
+                            .with_span(source, frag.name.span),
+                        );
+                    } else {
+                        let type_def = schema.get_type(frag.type_condition.as_str());
+                        let composite_type = type_def.filter(|t| t.is_composite_type());
+                        fragments.push_unique(
+                            fname,
+                            FragmentEntry {
+                                def: frag,
+                                type_def,
+                                composite_type,
+                                spreads: Vec::new(),
+                                var_usages: Vec::new(),
+                            },
+                        );
+                    }
                 }
-                _ => {}
+                non_exec => {
+                    // 5.1.1 ExecutableDefinitions
+                    errors.push(
+                        GraphQLError::new("The document contains a non-executable definition.")
+                            .with_span(source, non_exec.span()),
+                    );
+                }
             }
         }
+
         Self {
             schema,
             document,
             source,
             fragments,
             operations,
-            errors: Vec::new(),
+            used_fragments: Vec::new(),
+            any_frag_var_usages: false,
+            errors,
         }
     }
 
@@ -82,42 +168,366 @@ impl<'a> ValidationContext<'a> {
         self.errors
             .push(GraphQLError::new(message).with_span(self.source, span));
     }
+}
 
-    /// Collect all named fragments transitively referenced by `selection_set`.
-    pub(crate) fn collect_referenced_fragments(
-        &self,
-        selection_set: &'a ast::SelectionSet,
-    ) -> Vec<&'a ast::FragmentDefinition> {
-        let mut visited: HashSet<&'a str> = HashSet::new();
-        let mut result = Vec::new();
-        self.collect_fragments_rec(selection_set, &mut visited, &mut result);
-        result
+/// Single-pass traversal of all fragment and operation selection sets.
+#[allow(clippy::too_many_lines)]
+fn walk_document_fused(ctx: &mut ValidationContext<'_>) {
+    let mut errors: Vec<(String, ast::Span)> = Vec::new();
+    let has_fragments = !ctx.fragments.is_empty();
+
+    // 1. Walk all fragment definitions first so `spreads` and `var_usages` are
+    //    available when validating operations.
+    if has_fragments {
+        struct FragWalkResult<'a> {
+            idx: usize,
+            spreads: Vec<(usize, &'a ast::FragmentSpread)>,
+            usages: Vec<VarUsage<'a>>,
+        }
+        let frag_count = ctx.fragments.len();
+        let mut frag_results: Vec<FragWalkResult<'_>> = Vec::new();
+
+        for def in &ctx.document.definitions {
+            let ast::Definition::Fragment(frag) = def else {
+                continue;
+            };
+            let fname = frag.name.as_str();
+            let tc_str = frag.type_condition.as_str();
+            let (canonical_idx, type_def, composite_type) = if let Some((idx, entry)) =
+                ctx.fragments.get_full(fname)
+                && std::ptr::eq(entry.def, frag)
+            {
+                (Some(idx), entry.type_def, entry.composite_type)
+            } else {
+                let td = ctx.schema.get_type(tc_str);
+                (None, td, td.filter(|t| t.is_composite_type()))
+            };
+
+            match type_def {
+                None => {
+                    errors.push((
+                        format!("Unknown type \"{tc_str}\"."),
+                        frag.type_condition.span,
+                    ));
+                }
+                Some(ty) if !ty.is_composite_type() => {
+                    errors.push((
+                        format!(
+                            "Fragment \"{fname}\" cannot condition on non composite type \"{tc_str}\"."
+                        ),
+                        frag.type_condition.span,
+                    ));
+                }
+                Some(_) => {}
+            }
+
+            let mut spreads = Vec::new();
+            let mut usages = Vec::new();
+            rules_values::check_directives_and_vars(
+                ctx.schema,
+                &frag.directives,
+                ast::DirectiveLocationKind::FragmentDefinition,
+                &mut usages,
+                &mut errors,
+            );
+            walk_selection_set_fused(
+                ctx.schema,
+                &ctx.fragments,
+                composite_type,
+                composite_type,
+                &frag.selection_set,
+                &mut spreads,
+                &mut usages,
+                &mut errors,
+            );
+            if let Some(idx) = canonical_idx
+                && (!spreads.is_empty() || !usages.is_empty())
+            {
+                frag_results.push(FragWalkResult {
+                    idx,
+                    spreads,
+                    usages,
+                });
+            }
+        }
+
+        for res in frag_results {
+            if !res.usages.is_empty() {
+                ctx.any_frag_var_usages = true;
+            }
+            let entry = &mut ctx.fragments.as_mut_slice()[res.idx].1;
+            entry.spreads = res.spreads;
+            entry.var_usages = res.usages;
+        }
+        ctx.used_fragments = vec![false; frag_count];
     }
 
-    fn collect_fragments_rec(
-        &self,
-        selection_set: &'a ast::SelectionSet,
-        visited: &mut HashSet<&'a str>,
-        result: &mut Vec<&'a ast::FragmentDefinition>,
-    ) {
-        for sel in &selection_set.selections {
-            match sel {
-                ast::Selection::Field(f) => {
-                    if let Some(sub) = &f.selection_set {
-                        self.collect_fragments_rec(sub, visited, result);
+    // 2. Walk all operation definitions.
+    let ops = ctx.operations.as_slice();
+    for &op in ops {
+        let op_loc = match op.operation_type {
+            ast::OperationType::Query => ast::DirectiveLocationKind::Query,
+            ast::OperationType::Mutation => ast::DirectiveLocationKind::Mutation,
+            ast::OperationType::Subscription => ast::DirectiveLocationKind::Subscription,
+        };
+
+        let mut op_usages: Vec<VarUsage<'_>> = Vec::new();
+        let mut op_spreads: Vec<(usize, &ast::FragmentSpread)> = Vec::new();
+
+        rules_values::check_directives_and_vars(
+            ctx.schema,
+            &op.directives,
+            op_loc,
+            &mut op_usages,
+            &mut errors,
+        );
+
+        // Validate variable definitions (5.5.1.2, 5.6.1, 5.6.3, 5.7.*, 5.8.1, 5.8.2).
+        if !op.variable_definitions.is_empty() {
+            rules_variables::check_operation_var_defs(ctx.schema, op, &mut errors);
+        }
+
+        let root_type = ctx.schema.root_type_def(op.operation_type);
+        if root_type.is_none() {
+            errors.push((
+                format!(
+                    "Schema is not configured for {} operations.",
+                    op.operation_type.as_str()
+                ),
+                op.span,
+            ));
+        }
+
+        walk_selection_set_fused(
+            ctx.schema,
+            &ctx.fragments,
+            root_type,
+            root_type,
+            &op.selection_set,
+            &mut op_spreads,
+            &mut op_usages,
+            &mut errors,
+        );
+
+        // Mark transitively referenced fragments as used (for 5.5.1.4 NoUnusedFragments)
+        // and gather any fragment variable usages if needed.
+        if has_fragments && !op_spreads.is_empty() {
+            let mut visited = vec![false; ctx.fragments.len()];
+            let mut stack: Vec<usize> = Vec::with_capacity(op_spreads.len());
+            for (idx, _) in &op_spreads {
+                if !visited[*idx] {
+                    visited[*idx] = true;
+                    ctx.used_fragments[*idx] = true;
+                    stack.push(*idx);
+                }
+            }
+            let frags_slice = ctx.fragments.as_slice();
+            while let Some(fidx) = stack.pop() {
+                let entry = &frags_slice[fidx].1;
+                if ctx.any_frag_var_usages && !entry.var_usages.is_empty() {
+                    op_usages.extend_from_slice(&entry.var_usages);
+                }
+                for &(next_idx, _) in &entry.spreads {
+                    if !visited[next_idx] {
+                        visited[next_idx] = true;
+                        ctx.used_fragments[next_idx] = true;
+                        stack.push(next_idx);
                     }
                 }
-                ast::Selection::InlineFragment(inline) => {
-                    self.collect_fragments_rec(&inline.selection_set, visited, result);
+            }
+        }
+
+        // Validate variable usages (5.8.3, 5.8.4, 5.8.5).
+        if !op.variable_definitions.is_empty() || !op_usages.is_empty() {
+            rules_variables::check_operation_var_usages(ctx.schema, op, &op_usages, &mut errors);
+        }
+    }
+
+    for (msg, span) in errors {
+        ctx.report(msg, span);
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn walk_selection_set_fused<'a>(
+    schema: &'a Schema,
+    fragments: &OrderedMap<&'a str, FragmentEntry<'a>>,
+    field_parent: Option<&'a TypeDef>,
+    spread_parent: Option<&'a TypeDef>,
+    ss: &'a ast::SelectionSet,
+    spreads: &mut Vec<(usize, &'a ast::FragmentSpread)>,
+    var_usages: &mut Vec<VarUsage<'a>>,
+    errors: &mut Vec<(String, ast::Span)>,
+) {
+    for sel in &ss.selections {
+        match sel {
+            ast::Selection::Field(field) => {
+                if !field.directives.is_empty() {
+                    rules_values::check_directives_and_vars(
+                        schema,
+                        &field.directives,
+                        ast::DirectiveLocationKind::Field,
+                        var_usages,
+                        errors,
+                    );
                 }
-                ast::Selection::FragmentSpread(spread) => {
-                    let name = spread.fragment_name.as_str();
-                    if visited.insert(name)
-                        && let Some(&frag) = self.fragments.get(name)
+
+                let fname = field.name.as_str();
+                let mut child_parent: Option<&'a TypeDef> = None;
+                let fdef = if let Some(parent_def) = field_parent {
+                    let fdef = schema.get_type_field_def(parent_def, fname);
+                    if let Some(fd) = fdef {
+                        let named = fd.ty.named_type();
+                        if let Some(target_ty) = schema.get_type(named) {
+                            if target_ty.is_leaf_type() {
+                                if let Some(sub) = &field.selection_set {
+                                    errors.push((
+                                        format!(
+                                            "Field \"{fname}\" must not have a selection since type \"{}\" has no subfields.",
+                                            fd.ty
+                                        ),
+                                        sub.span,
+                                    ));
+                                }
+                            } else {
+                                if field.selection_set.is_none() {
+                                    errors.push((
+                                        format!(
+                                            "Field \"{fname}\" of type \"{}\" must have a selection of subfields.",
+                                            fd.ty
+                                        ),
+                                        field.span,
+                                    ));
+                                }
+                                child_parent = Some(target_ty);
+                            }
+                        }
+                    } else {
+                        errors.push((
+                            format!(
+                                "Cannot query field \"{fname}\" on type \"{}\".",
+                                parent_def.name()
+                            ),
+                            field.span,
+                        ));
+                    }
+                    fdef
+                } else {
+                    None
+                };
+
+                if !field.arguments.is_empty() || fdef.is_some_and(|fd| !fd.arguments.is_empty()) {
+                    rules_values::check_field_arguments_and_vars(
+                        schema,
+                        field_parent.map(TypeDef::name),
+                        fname,
+                        fdef,
+                        &field.arguments,
+                        field.span,
+                        var_usages,
+                        errors,
+                    );
+                }
+
+                if let Some(sub) = &field.selection_set {
+                    walk_selection_set_fused(
+                        schema,
+                        fragments,
+                        child_parent,
+                        child_parent,
+                        sub,
+                        spreads,
+                        var_usages,
+                        errors,
+                    );
+                }
+            }
+            ast::Selection::InlineFragment(inline) => {
+                if !inline.directives.is_empty() {
+                    rules_values::check_directives_and_vars(
+                        schema,
+                        &inline.directives,
+                        ast::DirectiveLocationKind::InlineFragment,
+                        var_usages,
+                        errors,
+                    );
+                }
+                let (next_field_parent, next_spread_parent) = match &inline.type_condition {
+                    Some(tc) => {
+                        let tc_name = tc.as_str();
+                        match schema.get_type(tc_name) {
+                            None => {
+                                errors.push((format!("Unknown type \"{tc_name}\"."), tc.span));
+                                (None, spread_parent)
+                            }
+                            Some(ty) if !ty.is_composite_type() => {
+                                errors.push((
+                                    format!(
+                                        "Fragment cannot condition on non composite type \"{tc_name}\"."
+                                    ),
+                                    tc.span,
+                                ));
+                                (None, spread_parent)
+                            }
+                            Some(ty) => {
+                                if let Some(p) = spread_parent
+                                    && !schema.do_type_defs_overlap(p, ty)
+                                {
+                                    errors.push((
+                                        format!(
+                                            "Fragment cannot be spread here as objects of type \"{}\" can never be of type \"{tc_name}\".",
+                                            p.name()
+                                        ),
+                                        inline.span,
+                                    ));
+                                }
+                                (Some(ty), Some(ty))
+                            }
+                        }
+                    }
+                    None => (field_parent, spread_parent),
+                };
+                walk_selection_set_fused(
+                    schema,
+                    fragments,
+                    next_field_parent,
+                    next_spread_parent,
+                    &inline.selection_set,
+                    spreads,
+                    var_usages,
+                    errors,
+                );
+            }
+            ast::Selection::FragmentSpread(spread) => {
+                if !spread.directives.is_empty() {
+                    rules_values::check_directives_and_vars(
+                        schema,
+                        &spread.directives,
+                        ast::DirectiveLocationKind::FragmentSpread,
+                        var_usages,
+                        errors,
+                    );
+                }
+                let sname = spread.fragment_name.as_str();
+                if let Some((frag_idx, entry)) = fragments.get_full(sname) {
+                    spreads.push((frag_idx, spread));
+                    if let (Some(p), Some(frag_ty)) = (spread_parent, entry.composite_type)
+                        && !schema.do_type_defs_overlap(p, frag_ty)
                     {
-                        result.push(frag);
-                        self.collect_fragments_rec(&frag.selection_set, visited, result);
+                        errors.push((
+                            format!(
+                                "Fragment \"{sname}\" cannot be spread here as objects of type \"{}\" can never be of type \"{}\".",
+                                p.name(),
+                                frag_ty.name()
+                            ),
+                            spread.span,
+                        ));
                     }
+                } else {
+                    errors.push((
+                        format!("Unknown fragment \"{sname}\"."),
+                        spread.fragment_name.span,
+                    ));
                 }
             }
         }
