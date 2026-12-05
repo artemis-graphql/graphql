@@ -256,6 +256,67 @@ enum SubPlanKind {
     },
 }
 
+/// Incremental 1-based line/column locator for AST spans visited in source
+/// order, avoiding O(N * `query_len`) rescans from byte 0 during plan
+/// compilation. Falls back to [`ErrorLocation::from_span`] for out-of-order
+/// fragments or non-ASCII slices.
+pub(crate) struct SourceLocator<'a> {
+    source: &'a str,
+    offset: usize,
+    line: usize,
+    col: usize,
+}
+
+impl<'a> SourceLocator<'a> {
+    #[inline]
+    pub(crate) const fn new(source: &'a str) -> Self {
+        Self {
+            source,
+            offset: 0,
+            line: 1,
+            col: 1,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn locate(&mut self, span: ast::Span) -> ErrorLocation {
+        let target = (span.start as usize).min(self.source.len());
+        if target < self.offset || !self.source.is_char_boundary(target) {
+            return ErrorLocation::from_span(self.source, span);
+        }
+        let bytes = self.source.as_bytes();
+        let mut i = self.offset;
+        let mut line = self.line;
+        let mut col = self.col;
+        while i < target {
+            let b = bytes[i];
+            if b >= 0x80 {
+                return ErrorLocation::from_span(self.source, span);
+            }
+            if b == b'\n' {
+                line += 1;
+                col = 1;
+            } else if b == b'\r' {
+                if i + 1 == target && bytes.get(target) == Some(&b'\n') {
+                    return ErrorLocation::from_span(self.source, span);
+                }
+                line += 1;
+                col = 1;
+                if i + 1 < target && bytes[i + 1] == b'\n' {
+                    i += 1;
+                }
+            } else {
+                col += 1;
+            }
+            i += 1;
+        }
+        self.offset = target;
+        self.line = line;
+        self.col = col;
+        ErrorLocation { line, column: col }
+    }
+}
+
 /// Complete precompiled execution plan for a resolver-free, uninstrumented
 /// subscription selection set.
 pub(crate) struct CompiledSubPlan {
@@ -277,7 +338,7 @@ impl CompiledSubPlan {
     pub(crate) fn try_compile<'d>(
         schema: &Schema,
         request_resolvers: Option<&ResolverRegistry>,
-        source: Option<&str>,
+        locator: Option<&mut SourceLocator<'_>>,
         fragments: &HashMap<String, &'d ast::FragmentDefinition>,
         variables: &OrderedMap<String, Value>,
         root_type: &ObjectType,
@@ -298,7 +359,7 @@ impl CompiledSubPlan {
         let root_kind = compile_type_ref(
             schema,
             request_resolvers,
-            source,
+            locator,
             fragments,
             variables,
             &field_def.ty,
@@ -387,7 +448,7 @@ impl CompiledSubPlan {
 fn compile_type_ref<'d>(
     schema: &Schema,
     request_resolvers: Option<&ResolverRegistry>,
-    source: Option<&str>,
+    locator: Option<&mut SourceLocator<'_>>,
     fragments: &HashMap<String, &'d ast::FragmentDefinition>,
     variables: &OrderedMap<String, Value>,
     ty: &TypeRef,
@@ -401,7 +462,7 @@ fn compile_type_ref<'d>(
         TypeRef::NonNull(inner) => compile_type_ref(
             schema,
             request_resolvers,
-            source,
+            locator,
             fragments,
             variables,
             inner,
@@ -417,7 +478,7 @@ fn compile_type_ref<'d>(
                 TypeDef::Object(obj) => Some(SubPlanKind::Object(compile_object(
                     schema,
                     request_resolvers,
-                    source,
+                    locator,
                     fragments,
                     variables,
                     type_idx,
@@ -445,7 +506,7 @@ fn compile_type_ref<'d>(
                     object: compile_object(
                         schema,
                         request_resolvers,
-                        source,
+                        locator,
                         fragments,
                         variables,
                         item_type_idx,
@@ -460,11 +521,134 @@ fn compile_type_ref<'d>(
     }
 }
 
+/// Compile one field (represented by `nodes`) into a [`SubPlanField`].
+#[allow(clippy::too_many_arguments)]
+fn compile_field_entry<'d>(
+    schema: &Schema,
+    request_resolvers: Option<&ResolverRegistry>,
+    locator: Option<&mut SourceLocator<'_>>,
+    fragments: &HashMap<String, &'d ast::FragmentDefinition>,
+    variables: &OrderedMap<String, Value>,
+    obj: &ObjectType,
+    req_type_resolvers: Option<&OrderedMap<String, std::sync::Arc<dyn crate::FieldResolver>>>,
+    schema_type_resolvers: Option<&OrderedMap<String, std::sync::Arc<dyn crate::FieldResolver>>>,
+    response_name: &str,
+    nodes: &[&'d ast::Field],
+    existing: &[SubPlanField],
+    unique_fields: &mut bool,
+    any_alias: &mut bool,
+    has_typename: &mut bool,
+    depth: usize,
+) -> Option<SubPlanField> {
+    let first = nodes[0];
+    let field_name = first.name.as_str();
+    let location = locator.as_ref().map(|_| first.span);
+    let mut locator = locator;
+    let location = match (locator.as_deref_mut(), location) {
+        (Some(loc), Some(span)) => Some(loc.locate(span)),
+        _ => None,
+    };
+
+    if field_name == "__typename" {
+        *has_typename = true;
+        let alias = if response_name == "__typename" {
+            None
+        } else {
+            *any_alias = true;
+            Some(response_name.into())
+        };
+        return Some(SubPlanField {
+            alias,
+            field_idx: 0,
+            location,
+            non_null: true,
+            kind: SubPlanKind::Typename,
+        });
+    }
+
+    if req_type_resolvers.is_some_and(|m| m.contains_key(field_name))
+        || schema_type_resolvers.is_some_and(|m| m.contains_key(field_name))
+    {
+        return None;
+    }
+
+    let (field_idx_usize, field_def) = obj.fields.get_full(field_name)?;
+    if !field_def.arguments.is_empty() {
+        return None;
+    }
+    let field_idx = u32::try_from(field_idx_usize).ok()?;
+
+    if *unique_fields
+        && existing.iter().any(|prev: &SubPlanField| {
+            !matches!(prev.kind, SubPlanKind::Typename) && prev.field_idx == field_idx
+        })
+    {
+        *unique_fields = false;
+    }
+
+    let alias = if response_name == field_name {
+        None
+    } else {
+        *any_alias = true;
+        Some(response_name.into())
+    };
+    let non_null = field_def.ty.is_non_null();
+    let kind = compile_type_ref(
+        schema,
+        request_resolvers,
+        locator,
+        fragments,
+        variables,
+        &field_def.ty,
+        nodes,
+        depth,
+    )?;
+
+    Some(SubPlanField {
+        alias,
+        field_idx,
+        location,
+        non_null,
+        kind,
+    })
+}
+
+/// Fast-path check: `true` when `ss` contains only plain `Field` selections
+/// without directives and with distinct response names (no `collect_fields`
+/// map/Vec allocations needed).
+fn is_simple_selection_set(ss: &ast::SelectionSet) -> bool {
+    let sels = &ss.selections;
+    if sels.len() > 16 {
+        return false;
+    }
+    for (i, sel) in sels.iter().enumerate() {
+        let ast::Selection::Field(f) = sel else {
+            return false;
+        };
+        if !f.directives.is_empty() {
+            return false;
+        }
+        let rname = f.alias.as_ref().map_or(f.name.as_str(), ast::Name::as_str);
+        for prev in &sels[..i] {
+            if let ast::Selection::Field(pf) = prev {
+                let prname = pf
+                    .alias
+                    .as_ref()
+                    .map_or(pf.name.as_str(), ast::Name::as_str);
+                if prname == rname {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compile_object<'d>(
     schema: &Schema,
     request_resolvers: Option<&ResolverRegistry>,
-    source: Option<&str>,
+    mut locator: Option<&mut SourceLocator<'_>>,
     fragments: &HashMap<String, &'d ast::FragmentDefinition>,
     variables: &OrderedMap<String, Value>,
     type_idx: u32,
@@ -475,14 +659,61 @@ fn compile_object<'d>(
     if is_introspection_type(&obj.name) {
         return None;
     }
+
+    let req_type_resolvers = request_resolvers.and_then(|r| r.get_type_fields(&obj.name));
+    let schema_type_resolvers = schema.resolvers().get_type_fields(&obj.name);
+
+    // Zero-temporary-allocation fast path for the common single-selection-set
+    // case (plain fields without fragments, directives, or duplicate keys).
+    if parent_field_nodes.len() == 1
+        && let Some(ss) = parent_field_nodes[0].selection_set.as_ref()
+        && is_simple_selection_set(ss)
+    {
+        let mut fields = Vec::with_capacity(ss.selections.len());
+        let mut unique_fields = true;
+        let mut any_alias = false;
+        let mut has_typename = false;
+        for sel in &ss.selections {
+            let ast::Selection::Field(field) = sel else {
+                unreachable!("is_simple_selection_set checked every selection is Field");
+            };
+            let response_name = field
+                .alias
+                .as_ref()
+                .map_or(field.name.as_str(), ast::Name::as_str);
+            let entry = compile_field_entry(
+                schema,
+                request_resolvers,
+                locator.as_deref_mut(),
+                fragments,
+                variables,
+                obj,
+                req_type_resolvers,
+                schema_type_resolvers,
+                response_name,
+                std::slice::from_ref(&field),
+                &fields,
+                &mut unique_fields,
+                &mut any_alias,
+                &mut has_typename,
+                depth,
+            )?;
+            fields.push(entry);
+        }
+        return Some(SubPlanObject {
+            type_idx,
+            fields: fields.into_boxed_slice(),
+            unique_fields,
+            any_alias,
+            has_typename,
+        });
+    }
+
     let sub_sets: Vec<&'d ast::SelectionSet> = parent_field_nodes
         .iter()
         .filter_map(|n| n.selection_set.as_ref())
         .collect();
     let grouped = collect_fields(schema, fragments, variables, obj, &sub_sets);
-
-    let req_type_resolvers = request_resolvers.and_then(|r| r.get_type_fields(&obj.name));
-    let schema_type_resolvers = schema.resolvers().get_type_fields(&obj.name);
 
     let mut fields = Vec::with_capacity(grouped.len());
     let mut unique_fields = true;
@@ -490,74 +721,24 @@ fn compile_object<'d>(
     let mut has_typename = false;
 
     for (response_name, nodes) in &grouped {
-        let first = nodes[0];
-        let field_name = first.name.as_str();
-        let location = source.map(|s| ErrorLocation::from_span(s, first.span));
-
-        if field_name == "__typename" {
-            has_typename = true;
-            let alias = if *response_name == "__typename" {
-                None
-            } else {
-                any_alias = true;
-                Some((*response_name).into())
-            };
-            fields.push(SubPlanField {
-                alias,
-                field_idx: 0,
-                location,
-                non_null: true,
-                kind: SubPlanKind::Typename,
-            });
-            continue;
-        }
-
-        // Fall back for any custom field resolver.
-        if req_type_resolvers.is_some_and(|m| m.contains_key(field_name))
-            || schema_type_resolvers.is_some_and(|m| m.contains_key(field_name))
-        {
-            return None;
-        }
-
-        let (field_idx_usize, field_def) = obj.fields.get_full(field_name)?;
-        if !field_def.arguments.is_empty() {
-            return None;
-        }
-        let field_idx = u32::try_from(field_idx_usize).ok()?;
-
-        if unique_fields
-            && fields.iter().any(|prev: &SubPlanField| {
-                !matches!(prev.kind, SubPlanKind::Typename) && prev.field_idx == field_idx
-            })
-        {
-            unique_fields = false;
-        }
-
-        let alias = if *response_name == field_name {
-            None
-        } else {
-            any_alias = true;
-            Some((*response_name).into())
-        };
-        let non_null = field_def.ty.is_non_null();
-        let kind = compile_type_ref(
+        let entry = compile_field_entry(
             schema,
             request_resolvers,
-            source,
+            locator.as_deref_mut(),
             fragments,
             variables,
-            &field_def.ty,
+            obj,
+            req_type_resolvers,
+            schema_type_resolvers,
+            response_name,
             nodes,
+            &fields,
+            &mut unique_fields,
+            &mut any_alias,
+            &mut has_typename,
             depth,
         )?;
-
-        fields.push(SubPlanField {
-            alias,
-            field_idx,
-            location,
-            non_null,
-            kind,
-        });
+        fields.push(entry);
     }
 
     Some(SubPlanObject {

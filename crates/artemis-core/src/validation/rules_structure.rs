@@ -77,6 +77,15 @@ fn single_field_subscription(ctx: &mut ValidationContext<'_>) {
         let Some(sub_root) = ctx.schema.subscription_type() else {
             continue;
         };
+        // Fast path: single plain non-introspection root field with no
+        // directives is always valid (zero allocations).
+        if op.selection_set.selections.len() == 1
+            && let ast::Selection::Field(field) = &op.selection_set.selections[0]
+            && field.directives.is_empty()
+            && !field.name.as_str().starts_with("__")
+        {
+            continue;
+        }
         let mut collected = SubscriptionRootFields::default();
         collect_subscription_root_fields(
             ctx,
@@ -85,15 +94,18 @@ fn single_field_subscription(ctx: &mut ValidationContext<'_>) {
             &mut collected,
         );
 
-        let op_label = op.name.as_ref().map_or_else(
-            || "Anonymous Subscription".to_owned(),
-            |n| format!("Subscription \"{}\"", n.as_str()),
-        );
+        let op_label = || {
+            op.name.as_ref().map_or_else(
+                || "Anonymous Subscription".to_owned(),
+                |n| format!("Subscription \"{}\"", n.as_str()),
+            )
+        };
 
         if !collected.conditional.is_empty() {
             let mut err = GraphQLError::new(format!(
-                "{op_label} must not use `@skip` or `@include` directives in the top level \
-                 selection."
+                "{} must not use `@skip` or `@include` directives in the top level \
+                 selection.",
+                op_label()
             ));
             for span in &collected.conditional {
                 err = err.with_span(ctx.source, *span);
@@ -101,8 +113,10 @@ fn single_field_subscription(ctx: &mut ValidationContext<'_>) {
             errors.push(err);
         }
         if collected.fields.len() > 1 {
-            let mut err =
-                GraphQLError::new(format!("{op_label} must select only one top level field."));
+            let mut err = GraphQLError::new(format!(
+                "{} must select only one top level field.",
+                op_label()
+            ));
             for (_, field) in &collected.fields[1..] {
                 err = err.with_span(ctx.source, field.span);
             }
@@ -112,7 +126,8 @@ fn single_field_subscription(ctx: &mut ValidationContext<'_>) {
             if field.name.as_str().starts_with("__") {
                 errors.push(
                     GraphQLError::new(format!(
-                        "{op_label} must not select an introspection top level field."
+                        "{} must not select an introspection top level field.",
+                        op_label()
                     ))
                     .with_span(ctx.source, field.span),
                 );

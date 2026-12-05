@@ -90,7 +90,7 @@ use crate::executor::{
 use crate::instrumentation::Instrumentation;
 use crate::map::OrderedMap;
 use crate::resolver::{BoxFuture, RequestData, ResolveContext, ResolverRegistry};
-use crate::sub_plan::CompiledSubPlan;
+use crate::sub_plan::{CompiledSubPlan, SourceLocator};
 use crate::types::Schema;
 use crate::value::Value;
 
@@ -973,25 +973,43 @@ async fn create_source_event_stream<'d>(
             "Schema is not configured to execute subscription operation.",
         )]));
     };
-    let grouped = collect_fields(
-        schema,
-        fragments,
-        variables,
-        root_type,
-        &[&operation.selection_set],
-    );
-    let Some((response_name, field_nodes)) = grouped.iter().next() else {
-        return Err(request_error(vec![
-            GraphQLError::new("The subscription operation selects no root field.")
-                .with_span(source, operation.selection_set.span),
-        ]));
-    };
-    let response_name: &str = response_name;
+    // Fast path for the common single plain root field (avoids allocating
+    // `OrderedMap` and `Vec<&ast::Field>` inside `collect_fields`).
+    let single_field_storage;
+    let grouped_storage;
+    let (response_name, field_nodes, single_root_field): (&str, &[&ast::Field], bool) =
+        if operation.selection_set.selections.len() == 1
+            && let ast::Selection::Field(field) = &operation.selection_set.selections[0]
+            && field.directives.is_empty()
+        {
+            let rname = field
+                .alias
+                .as_ref()
+                .map_or_else(|| field.name.as_str(), ast::Name::as_str);
+            single_field_storage = [field];
+            (rname, &single_field_storage, true)
+        } else {
+            grouped_storage = collect_fields(
+                schema,
+                fragments,
+                variables,
+                root_type,
+                &[&operation.selection_set],
+            );
+            let Some((rname, nodes)) = grouped_storage.iter().next() else {
+                return Err(request_error(vec![
+                    GraphQLError::new("The subscription operation selects no root field.")
+                        .with_span(source, operation.selection_set.span),
+                ]));
+            };
+            (*rname, nodes.as_slice(), grouped_storage.len() == 1)
+        };
     let field_node = field_nodes[0];
     let field_name = field_node.name.as_str();
-    let location = source.map(|s| ErrorLocation::from_span(s, field_node.span));
-    let path = vec![PathSegment::Field(response_name.to_owned())];
-    let located = |error: FieldError| error.into_graphql_error(location, path.clone());
+    let mut locator = source.map(SourceLocator::new);
+    let location = locator.as_mut().map(|loc| loc.locate(field_node.span));
+    let path = [PathSegment::Field(response_name.to_owned())];
+    let located = |error: FieldError| error.into_graphql_error(location, path.to_vec());
 
     let Some(field_def) = schema.get_object_field_def(root_type, field_name) else {
         return Err(request_error(vec![
@@ -1002,20 +1020,24 @@ async fn create_source_event_stream<'d>(
         ]));
     };
 
-    let arguments = match coerce_argument_values(
-        schema,
-        &field_def.arguments,
-        &field_node.arguments,
-        variables,
-        source,
-    ) {
-        Ok(arguments) => arguments,
-        Err(mut error) => {
-            if error.locations.is_empty() {
-                error.locations.extend(location);
+    let arguments = if field_def.arguments.is_empty() {
+        OrderedMap::new()
+    } else {
+        match coerce_argument_values(
+            schema,
+            &field_def.arguments,
+            &field_node.arguments,
+            variables,
+            source,
+        ) {
+            Ok(arguments) => arguments,
+            Err(mut error) => {
+                if error.locations.is_empty() {
+                    error.locations.extend(location);
+                }
+                error.path = path.to_vec();
+                return Err(request_error(vec![*error]));
             }
-            error.path.clone_from(&path);
-            return Err(request_error(vec![*error]));
         }
     };
 
@@ -1077,11 +1099,11 @@ async fn create_source_event_stream<'d>(
     };
 
     let compiled_plan =
-        if event_is_value && request.instrumentations.is_empty() && grouped.len() == 1 {
+        if event_is_value && request.instrumentations.is_empty() && single_root_field {
             CompiledSubPlan::try_compile(
                 schema,
                 request.resolvers.as_deref(),
-                source,
+                locator.as_mut(),
                 fragments,
                 variables,
                 root_type,
