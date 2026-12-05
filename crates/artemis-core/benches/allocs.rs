@@ -275,14 +275,70 @@ fn main() {
             Box::leak(format!("subscription event {name} ({fields} fields)").into_boxed_str());
         rows.push((label, fields, r));
     }
-    let (_, r) = measure_allocs(|| {
-        rt.block_on(async {
-            let mut s = subscribe(
+    // Subscription with variables, named fragment, and @skip directive.
+    {
+        let doc = parse(support::VARS_FRAG_QUERY).into_result().unwrap();
+        let vreq = ExecutionRequest::new("")
+            .operation_name("Watch")
+            .variables(support::vars_frag_variables())
+            .validate(false);
+        let (_, r) = measure_allocs(|| {
+            rt.block_on(async { black_box(execute_document(&sub_schema, &doc, &vreq).await) })
+        });
+        rows.push(("query vars_frags (4 fields)", 4, r));
+
+        let mut stream = rt
+            .block_on(subscribe(
+                &sub_schema,
+                ExecutionRequest::new(support::VARS_FRAG_SUBSCRIPTION)
+                    .operation_name("Watch")
+                    .variables(support::vars_frag_variables()),
+            ))
+            .unwrap();
+        rt.block_on(stream.next()).unwrap();
+        let (_, r) = measure_allocs(|| rt.block_on(async { black_box(stream.next().await) }));
+        rows.push(("subscription event vars_frags (4 fields)", 4, r));
+    }
+    // Amortized per-event allocations over 1,000 events.
+    {
+        let mut stream = rt
+            .block_on(subscribe(
                 &sub_schema,
                 ExecutionRequest::new("subscription { small { id title score } }"),
-            )
-            .await
+            ))
             .unwrap();
+        rt.block_on(stream.next()).unwrap();
+        let ((), r) = measure_allocs(|| {
+            rt.block_on(async {
+                for _ in 0..1000 {
+                    black_box(stream.next().await);
+                }
+            });
+        });
+        rows.push(("subscription 1000 events small", 1000, r));
+    }
+    // Stream setup breakdown (parse / validate / subscribe only / subscribe + first event).
+    let small_sub_query = "subscription { small { id title score } }";
+    let (small_sub_doc, r) =
+        measure_allocs(|| black_box(parse(small_sub_query).into_result().unwrap()));
+    rows.push(("subscribe phase: parse small", 1, r));
+    let (_, r) = measure_allocs(|| black_box(validate(&sub_schema, &small_sub_doc)));
+    rows.push(("subscribe phase: validate small", 1, r));
+    let (_, r) = measure_allocs(|| {
+        rt.block_on(async {
+            black_box(
+                subscribe(&sub_schema, ExecutionRequest::new(small_sub_query))
+                    .await
+                    .unwrap(),
+            )
+        })
+    });
+    rows.push(("subscribe setup only small", 1, r));
+    let (_, r) = measure_allocs(|| {
+        rt.block_on(async {
+            let mut s = subscribe(&sub_schema, ExecutionRequest::new(small_sub_query))
+                .await
+                .unwrap();
             black_box(s.next().await)
         })
     });
@@ -296,4 +352,39 @@ fn main() {
 
     println!("\n=== artemis-core deterministic allocation report ===");
     print_alloc_table(&rows);
+
+    // Per-subscriber retained memory for 1,000 idle subscriptions.
+    println!("\n=== artemis-core per-subscriber retained heap (1,000 idle subscriptions) ===");
+    for (label, make_req) in [
+        (
+            "fanout small",
+            Box::new(|| ExecutionRequest::new("subscription { fanout { id title score } }"))
+                as Box<dyn Fn() -> ExecutionRequest>,
+        ),
+        (
+            "vars_frags",
+            Box::new(|| {
+                ExecutionRequest::new(support::VARS_FRAG_SUBSCRIPTION)
+                    .operation_name("Watch")
+                    .variables(support::vars_frag_variables())
+            }),
+        ),
+    ] {
+        let count: usize = 1000;
+        let (streams, report) = measure_allocs(|| {
+            let mut v = Vec::with_capacity(count);
+            for _ in 0..count {
+                v.push(rt.block_on(subscribe(&sub_schema, make_req())).unwrap());
+            }
+            v
+        });
+        let per_sub = report.net_live_bytes / i64::try_from(count).unwrap();
+        println!(
+            "  {label:<24} net_live = {:>10} B  ({:>6} B / subscriber, allocs/sub = {:.1})",
+            report.net_live_bytes,
+            per_sub,
+            report.allocs_per_op(count as u64),
+        );
+        drop(streams);
+    }
 }

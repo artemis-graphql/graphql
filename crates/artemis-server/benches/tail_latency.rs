@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use artemis_bench::latency::{LatencyRecorder, LatencySummary, format_ns, print_latency_table};
-use support::Workload;
+use support::{SubscriptionWorkload, Workload};
 use tokio::sync::Barrier;
 
 /// Concurrent in-flight requests.
@@ -159,4 +159,118 @@ fn main() {
             signed_delta(server.p999_ns, core.p999_ns),
         );
     }
+
+    // Subscription event tail latency under concurrency.
+    let sub_workloads: Vec<Arc<SubscriptionWorkload>> = SubscriptionWorkload::all()
+        .into_iter()
+        .map(Arc::new)
+        .collect();
+    let mut sub_names = Vec::new();
+    let mut sub_summaries = Vec::new();
+    rt.block_on(async {
+        for w in &sub_workloads {
+            let (core, server) = measure_subscription_workload(w).await;
+            sub_names.push(w.name);
+            sub_summaries.push((core, server));
+        }
+    });
+
+    let sub_labels: Vec<(String, String)> = sub_names
+        .iter()
+        .map(|n| (format!("{n} (core)"), format!("{n} (server)")))
+        .collect();
+    let mut sub_rows = Vec::new();
+    for ((core_label, server_label), (core, server)) in sub_labels.iter().zip(&sub_summaries) {
+        sub_rows.push((core_label.as_str(), *core));
+        sub_rows.push((server_label.as_str(), *server));
+    }
+
+    println!(
+        "\n=== artemis-server subscription tail latency ({CONCURRENCY} concurrent, {} events each path) ===",
+        CONCURRENCY * REQUESTS_PER_TASK * rounds_per_path
+    );
+    print_latency_table(&sub_rows);
+
+    println!("\n=== subscription abstraction tax: server minus core ===");
+    println!(
+        "{:<42} {:>12} {:>12} {:>12} {:>12}",
+        "Workload", "Δ p50", "Δ p95", "Δ p99", "Δ p99.9"
+    );
+    println!("{}", "-".repeat(94));
+    for (name, (core, server)) in sub_names.iter().zip(&sub_summaries) {
+        println!(
+            "{:<42} {:>12} {:>12} {:>12} {:>12}",
+            name,
+            signed_delta(server.p50_ns, core.p50_ns),
+            signed_delta(server.p95_ns, core.p95_ns),
+            signed_delta(server.p99_ns, core.p99_ns),
+            signed_delta(server.p999_ns, core.p999_ns),
+        );
+    }
+}
+
+async fn run_subscription_round(
+    workload: &Arc<SubscriptionWorkload>,
+    path: Path,
+    events: usize,
+    record: bool,
+) -> Vec<u64> {
+    let barrier = Arc::new(Barrier::new(CONCURRENCY));
+    let handles: Vec<_> = (0..CONCURRENCY)
+        .map(|_| {
+            let w = Arc::clone(workload);
+            let b = Arc::clone(&barrier);
+            tokio::spawn(async move {
+                let mut stream = match path {
+                    Path::Server => w.subscribe_server().await,
+                    Path::Core => w.subscribe_core().await,
+                };
+                for _ in 0..WARMUP_PER_TASK {
+                    let _ = stream.next().await;
+                }
+                b.wait().await;
+                let mut samples = if record {
+                    Vec::with_capacity(events)
+                } else {
+                    Vec::new()
+                };
+                for _ in 0..events {
+                    let start = Instant::now();
+                    let resp = stream.next().await.expect("subscription event");
+                    assert!(resp.data.is_some(), "{} produced no data", w.name);
+                    if record {
+                        samples.push(u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                    }
+                }
+                samples
+            })
+        })
+        .collect();
+    let mut all = if record {
+        Vec::with_capacity(CONCURRENCY * events)
+    } else {
+        Vec::new()
+    };
+    for h in handles {
+        all.extend(h.await.expect("sub load task"));
+    }
+    all
+}
+
+async fn measure_subscription_workload(
+    workload: &Arc<SubscriptionWorkload>,
+) -> (LatencySummary, LatencySummary) {
+    let mut core_rec = LatencyRecorder::new();
+    let mut server_rec = LatencyRecorder::new();
+    for path in ROUNDS {
+        let samples = run_subscription_round(workload, path, REQUESTS_PER_TASK, true).await;
+        let rec = match path {
+            Path::Core => &mut core_rec,
+            Path::Server => &mut server_rec,
+        };
+        for ns in samples {
+            rec.record_ns(ns);
+        }
+    }
+    (core_rec.summary(), server_rec.summary())
 }
