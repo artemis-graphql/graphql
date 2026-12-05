@@ -126,12 +126,35 @@ impl FieldSet {
         context: &str,
     ) -> Vec<Diagnostic> {
         let mut out = Vec::new();
+        self.validate_into(
+            schema,
+            parent_type,
+            usage,
+            require_external,
+            is_external,
+            &context,
+            &mut out,
+        );
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn validate_into(
+        &self,
+        schema: &Schema,
+        parent_type: &str,
+        usage: FieldSetUsage,
+        require_external: bool,
+        is_external: &dyn Fn(&TypeDef, &FieldDef) -> bool,
+        context: &dyn fmt::Display,
+        out: &mut Vec<Diagnostic>,
+    ) {
         let Some(parent) = schema.get_type(parent_type) else {
             out.push(Diagnostic::new(
                 usage.invalid_code(),
                 format!("{context}: unknown type \"{parent_type}\""),
             ));
-            return out;
+            return;
         };
         let v = Validator {
             schema,
@@ -141,8 +164,7 @@ impl FieldSet {
             context,
             source: &self.source,
         };
-        v.selections(parent, &self.selections, 0, &mut out);
-        out
+        v.selections(parent, &self.selections, 0, out);
     }
 
     /// Project `value` (typically an entity representation) onto this field
@@ -273,7 +295,7 @@ struct Validator<'a> {
     usage: FieldSetUsage,
     require_external: bool,
     is_external: &'a dyn Fn(&TypeDef, &FieldDef) -> bool,
-    context: &'a str,
+    context: &'a dyn fmt::Display,
     source: &'a str,
 }
 
