@@ -391,7 +391,7 @@ pub(crate) struct Loaded {
     pub(crate) schema: Option<Schema>,
     /// The crate's Cargo.toml, when the expansion consulted its
     /// `[package.metadata.artemis]` (found or not).
-    manifest: Option<PathBuf>,
+    manifest: Option<Arc<PathBuf>>,
 }
 
 impl Loaded {
@@ -404,6 +404,7 @@ impl Loaded {
         let files = self
             .manifest
             .iter()
+            .map(Arc::as_ref)
             .chain(self.schema.iter().flat_map(|s| s.files.iter()))
             .filter_map(|f| f.to_str());
         quote! { #( const _: &str = ::core::include_str!(#files); )* }
@@ -530,21 +531,28 @@ impl SchemaSource {
             Self::Explicit(_, span) => (Origin::Explicit, *span),
             Self::Crate(span) => (Origin::Crate, *span),
         };
-        let mut config = Ok(None);
+        let mut config: Result<CrateConfig, String> = Err(String::new());
         let resolution = decide_source(origin, manifest_dir.is_some(), || {
             config = crate_schema(manifest_dir.expect("consulted with a directory"));
             match &config {
-                Ok(None) => Config::Absent,
-                Ok(Some(_)) => Config::Present,
+                Ok((None, _)) => Config::Absent,
+                Ok((Some(_), _)) => Config::Present,
                 Err(_) => Config::Invalid,
             }
         });
-        let manifest = |track: bool| manifest_dir.filter(|_| track).map(|d| d.join("Cargo.toml"));
         let (origin, track_manifest) = match resolution {
             Resolution::Unchecked { track_manifest } => {
+                let manifest = if track_manifest {
+                    config
+                        .ok()
+                        .map(|(_, path)| path)
+                        .or_else(|| manifest_dir.map(|d| Arc::new(d.join("Cargo.toml"))))
+                } else {
+                    None
+                };
                 return Ok(Loaded {
                     schema: None,
-                    manifest: manifest(track_manifest),
+                    manifest,
                 });
             }
             Resolution::Error(ResolveError::NoManifestDir) => {
@@ -564,18 +572,27 @@ impl SchemaSource {
             } => (origin, track_manifest),
         };
         let manifest_dir = manifest_dir.expect("decided with a directory");
-        let (paths, what) = match (origin, self) {
-            (Origin::Explicit, Self::Explicit(paths, _)) => (paths.clone(), "`schema`"),
+        let (crate_paths, cached_manifest) = match config {
+            Ok((paths, manifest_path)) => (paths, Some(manifest_path)),
+            Err(_) => (None, None),
+        };
+        let (paths, what): (&[String], &str) = match (origin, self) {
+            (Origin::Explicit, Self::Explicit(paths, _)) => (paths.as_slice(), "`schema`"),
             _ => (
-                config.ok().flatten().unwrap_or_default(),
+                crate_paths.as_deref().unwrap_or(&[]),
                 "[package.metadata.artemis] schema",
             ),
         };
-        let schema = load_cached(manifest_dir, &paths)
+        let schema = load_cached(manifest_dir, paths)
             .map_err(|e| syn::Error::new(span, format!("{what}: {e}")))?;
+        let manifest = if track_manifest {
+            cached_manifest.or_else(|| Some(Arc::new(manifest_dir.join("Cargo.toml"))))
+        } else {
+            None
+        };
         Ok(Loaded {
             schema: Some(schema),
-            manifest: manifest(track_manifest),
+            manifest,
         })
     }
 }
@@ -584,38 +601,74 @@ impl SchemaSource {
 /// fingerprints.
 type FileStamp = (Option<SystemTime>, u64);
 
-fn file_stamp(path: &Path) -> FileStamp {
-    let meta = std::fs::metadata(path).ok();
-    (
-        meta.as_ref().and_then(|m| m.modified().ok()),
-        meta.map_or(0, |m| m.len()),
-    )
+fn stamp_of(meta: &std::fs::Metadata) -> FileStamp {
+    (meta.modified().ok(), meta.len())
 }
 
-type ConfigCache = Mutex<HashMap<PathBuf, (FileStamp, Option<Vec<String>>)>>;
+fn file_stamp(path: &Path) -> FileStamp {
+    std::fs::metadata(path).map_or((None, 0), |m| stamp_of(&m))
+}
+
+/// `Some(stamp)` if `path` exists and is a regular (non-directory) file.
+fn regular_file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    (!meta.is_dir()).then(|| stamp_of(&meta))
+}
+
+struct ConfigEntry {
+    manifest_dir: PathBuf,
+    manifest_path: Arc<PathBuf>,
+    stamp: FileStamp,
+    found: Option<Arc<[String]>>,
+}
+
+type ConfigCache = Mutex<Vec<ConfigEntry>>;
+
+type CrateConfig = (Option<Arc<[String]>>, Arc<PathBuf>);
 
 /// `schema` from `[package.metadata.artemis]` in `<dir>/Cargo.toml`: a
 /// string or a single-line array of strings. Cached per process while
 /// Cargo.toml's stamp is unchanged (a long-lived proc-macro server, such
 /// as rust-analyzer's, sees edits).
-fn crate_schema(manifest_dir: &Path) -> Result<Option<Vec<String>>, String> {
+fn crate_schema(manifest_dir: &Path) -> Result<CrateConfig, String> {
     static CONFIG: OnceLock<ConfigCache> = OnceLock::new();
     let cache = CONFIG.get_or_init(Mutex::default);
-    let path = manifest_dir.join("Cargo.toml");
-    let stamp = file_stamp(&path);
-    if let Ok(cache) = cache.lock()
-        && let Some((cached, found)) = cache.get(manifest_dir)
-        && *cached == stamp
-    {
-        return Ok(found.clone());
+    // Fast path: reuse the cached `<dir>/Cargo.toml` PathBuf and check its
+    // stamp with a single `stat` and zero path allocations.
+    let cached = cache.lock().ok().and_then(|entries| {
+        entries
+            .iter()
+            .find(|e| e.manifest_dir == manifest_dir)
+            .map(|e| (Arc::clone(&e.manifest_path), e.stamp, e.found.clone()))
+    });
+    let (manifest_path, stamp) = if let Some((path, cached_stamp, found)) = cached {
+        let stamp = file_stamp(&path);
+        if stamp == cached_stamp {
+            return Ok((found, path));
+        }
+        (path, stamp)
+    } else {
+        let path = Arc::new(manifest_dir.join("Cargo.toml"));
+        let stamp = file_stamp(&path);
+        (path, stamp)
+    };
+    let text = std::fs::read_to_string(&*manifest_path)
+        .map_err(|e| format!("cannot read {}: {e}", manifest_path.display()))?;
+    let found: Option<Arc<[String]>> = parse_crate_config(&text)?.map(Arc::from);
+    if let Ok(mut entries) = cache.lock() {
+        if let Some(entry) = entries.iter_mut().find(|e| e.manifest_dir == manifest_dir) {
+            entry.stamp = stamp;
+            entry.found.clone_from(&found);
+        } else {
+            entries.push(ConfigEntry {
+                manifest_dir: manifest_dir.to_owned(),
+                manifest_path: Arc::clone(&manifest_path),
+                stamp,
+                found: found.clone(),
+            });
+        }
     }
-    let text = std::fs::read_to_string(&path)
-        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let found = parse_crate_config(&text)?;
-    if let Ok(mut cache) = cache.lock() {
-        cache.insert(manifest_dir.to_owned(), (stamp, found.clone()));
-    }
-    Ok(found)
+    Ok((found, manifest_path))
 }
 
 /// The `schema` key of the `[package.metadata.artemis]` table of a
@@ -686,9 +739,30 @@ pub fn parse_crate_config(toml: &str) -> Result<Option<Vec<String>>, String> {
 
 /// Files of `path`: itself, or every `.graphql` / `.graphqls` / `.gql`
 /// file under a directory (recursively, in path order), like
-/// `ServerBuilder::sdl_file`.
-fn collect_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    if path.is_dir() {
+/// `ServerBuilder::sdl_file`, collecting each file's `(mtime, size)` stamp
+/// from the same `metadata` call.
+fn collect_files(
+    path: &Path,
+    out: &mut Vec<(PathBuf, FileStamp)>,
+    saw_dir: &mut bool,
+) -> Result<(), String> {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return Err(format!(
+            "schema file {} does not exist (paths are relative to the crate's Cargo.toml)",
+            path.display()
+        ));
+    };
+    collect_with_meta(path, &meta, out, saw_dir)
+}
+
+fn collect_with_meta(
+    path: &Path,
+    meta: &std::fs::Metadata,
+    out: &mut Vec<(PathBuf, FileStamp)>,
+    saw_dir: &mut bool,
+) -> Result<(), String> {
+    if meta.is_dir() {
+        *saw_dir = true;
         let mut entries: Vec<PathBuf> = std::fs::read_dir(path)
             .map_err(|e| format!("cannot read directory {}: {e}", path.display()))?
             .filter_map(Result::ok)
@@ -700,51 +774,67 @@ fn collect_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| matches!(e, "graphql" | "graphqls" | "gql"));
-            if entry.is_dir() || is_sdl {
-                collect_files(&entry, out)?;
+            if let Ok(entry_meta) = std::fs::metadata(&entry)
+                && (entry_meta.is_dir() || is_sdl)
+            {
+                collect_with_meta(&entry, &entry_meta, out, saw_dir)?;
             }
         }
         Ok(())
-    } else if path.exists() {
-        out.push(path.to_owned());
-        Ok(())
     } else {
-        Err(format!(
-            "schema file {} does not exist (paths are relative to the crate's Cargo.toml)",
-            path.display()
-        ))
+        out.push((path.to_owned(), stamp_of(meta)));
+        Ok(())
     }
 }
 
-type Stamp = Vec<(PathBuf, FileStamp)>;
-type SchemaCache = Mutex<HashMap<Vec<PathBuf>, (Stamp, Schema)>>;
+type Stamp = Arc<[(PathBuf, FileStamp)]>;
+
+struct SchemaCacheEntry {
+    manifest_dir: PathBuf,
+    paths: Vec<String>,
+    has_dir: bool,
+    stamp: Stamp,
+    schema: Schema,
+}
+
+type SchemaCache = Mutex<Vec<SchemaCacheEntry>>;
 
 /// Load and index `paths` (relative to `manifest_dir`), reusing the index
 /// of an earlier expansion in the same compilation while no file changed.
 fn load_cached(manifest_dir: &Path, paths: &[String]) -> Result<Schema, String> {
     static CACHE: OnceLock<SchemaCache> = OnceLock::new();
+    let cache = CACHE.get_or_init(Mutex::default);
+
+    // Fast path: for file-only entries, verify each cached file's stamp
+    // with one `metadata` call and zero path/Vec/String allocations.
+    let cached = cache.lock().ok().and_then(|entries| {
+        entries
+            .iter()
+            .find(|e| e.manifest_dir == manifest_dir && e.paths.as_slice() == paths)
+            .map(|e| (e.has_dir, Arc::clone(&e.stamp), e.schema.clone()))
+    });
+    if let Some((false, ref stamp, ref schema)) = cached
+        && stamp.iter().all(|(p, s)| regular_file_stamp(p) == Some(*s))
+    {
+        return Ok(schema.clone());
+    }
+
     let roots: Vec<PathBuf> = paths.iter().map(|p| manifest_dir.join(p)).collect();
-    let mut files = Vec::new();
+    let mut stamped = Vec::new();
+    let mut saw_dir = false;
     // Errors name files the way the user wrote their paths.
-    let mut names = Vec::new();
+    let mut root_ranges = Vec::with_capacity(roots.len());
     for (given, root) in paths.iter().zip(&roots) {
-        let before = files.len();
-        collect_files(root, &mut files).map_err(|e| {
+        let before = stamped.len();
+        collect_files(root, &mut stamped, &mut saw_dir).map_err(|e| {
             e.replace(
                 &root.display().to_string(),
                 &format!("`{given}` ({})", root.display()),
             )
         })?;
-        for f in &files[before..] {
-            names.push(match f.strip_prefix(root) {
-                Ok(rest) if !rest.as_os_str().is_empty() => {
-                    format!("{}/{}", given.trim_end_matches('/'), rest.display())
-                }
-                _ => given.clone(),
-            });
-        }
+        root_ranges.push(before..stamped.len());
     }
-    if files.is_empty() {
+    if stamped.is_empty() {
         return Err(format!(
             "no .graphql files found in {}",
             roots
@@ -754,31 +844,53 @@ fn load_cached(manifest_dir: &Path, paths: &[String]) -> Result<Schema, String> 
                 .join(", ")
         ));
     }
-    let stamp: Stamp = files.iter().map(|f| (f.clone(), file_stamp(f))).collect();
-    let cache = CACHE.get_or_init(Mutex::default);
-    if let Ok(cache) = cache.lock()
-        && let Some((cached_stamp, schema)) = cache.get(&roots)
-        && *cached_stamp == stamp
+    if let Some((_, ref cached_stamp, ref schema)) = cached
+        && cached_stamp.as_ref() == stamped.as_slice()
     {
         return Ok(schema.clone());
     }
-    let mut texts = Vec::with_capacity(files.len());
-    for (f, name) in files.iter().zip(names) {
-        let text = std::fs::read_to_string(f)
-            .map_err(|e| format!("cannot read schema file {name}: {e}"))?;
-        texts.push((name, text));
+    let mut texts = Vec::with_capacity(stamped.len());
+    for ((given, root), range) in paths.iter().zip(&roots).zip(root_ranges) {
+        for (f, _) in &stamped[range] {
+            let name = match f.strip_prefix(root) {
+                Ok(rest) if !rest.as_os_str().is_empty() => {
+                    format!("{}/{}", given.trim_end_matches('/'), rest.display())
+                }
+                _ => given.clone(),
+            };
+            let text = std::fs::read_to_string(f)
+                .map_err(|e| format!("cannot read schema file {name}: {e}"))?;
+            texts.push((name, text));
+        }
     }
     let sources: Vec<(&str, &str)> = texts
         .iter()
         .map(|(n, t)| (n.as_str(), t.as_str()))
         .collect();
     let index = SchemaIndex::parse(&sources).map_err(|e| format!("invalid SDL: {e}"))?;
+    let files: Vec<PathBuf> = stamped.iter().map(|(p, _)| p.clone()).collect();
+    let stamp: Stamp = Arc::from(stamped);
     let schema = Schema {
         index: Arc::new(index),
         files: Arc::new(files),
     };
-    if let Ok(mut cache) = cache.lock() {
-        cache.insert(roots, (stamp, schema.clone()));
+    if let Ok(mut entries) = cache.lock() {
+        if let Some(entry) = entries
+            .iter_mut()
+            .find(|e| e.manifest_dir == manifest_dir && e.paths.as_slice() == paths)
+        {
+            entry.has_dir = saw_dir;
+            entry.stamp = stamp;
+            entry.schema = schema.clone();
+        } else {
+            entries.push(SchemaCacheEntry {
+                manifest_dir: manifest_dir.to_owned(),
+                paths: paths.to_vec(),
+                has_dir: saw_dir,
+                stamp,
+                schema: schema.clone(),
+            });
+        }
     }
     Ok(schema)
 }
