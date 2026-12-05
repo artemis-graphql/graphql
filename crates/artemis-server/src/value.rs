@@ -25,6 +25,8 @@ pub trait FromValue: Sized {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn mismatch(expected: &str, value: &Value) -> Error {
     let got = match value {
         Value::Null => "null",
@@ -40,28 +42,33 @@ fn mismatch(expected: &str, value: &Value) -> Error {
 }
 
 impl FromValue for Value {
+    #[inline]
     fn from_value(value: &Value) -> Result<Self, Error> {
         Ok(value.clone())
     }
 
+    #[inline]
     fn absent() -> Option<Self> {
         Some(Self::Null)
     }
 }
 
 impl FromValue for bool {
+    #[inline]
     fn from_value(value: &Value) -> Result<Self, Error> {
         value.as_bool().ok_or_else(|| mismatch("Boolean", value))
     }
 }
 
 impl FromValue for i64 {
+    #[inline]
     fn from_value(value: &Value) -> Result<Self, Error> {
         value.as_i64().ok_or_else(|| mismatch("Int", value))
     }
 }
 
 impl FromValue for i32 {
+    #[inline]
     fn from_value(value: &Value) -> Result<Self, Error> {
         value
             .as_i32()
@@ -70,6 +77,7 @@ impl FromValue for i32 {
 }
 
 impl FromValue for u64 {
+    #[inline]
     fn from_value(value: &Value) -> Result<Self, Error> {
         value
             .as_i64()
@@ -79,6 +87,7 @@ impl FromValue for u64 {
 }
 
 impl FromValue for usize {
+    #[inline]
     fn from_value(value: &Value) -> Result<Self, Error> {
         value
             .as_i64()
@@ -88,12 +97,14 @@ impl FromValue for usize {
 }
 
 impl FromValue for f64 {
+    #[inline]
     fn from_value(value: &Value) -> Result<Self, Error> {
         value.as_f64().ok_or_else(|| mismatch("Float", value))
     }
 }
 
 impl FromValue for String {
+    #[inline]
     fn from_value(value: &Value) -> Result<Self, Error> {
         match value {
             Value::String(s) | Value::Enum(s) => Ok(s.clone()),
@@ -103,6 +114,7 @@ impl FromValue for String {
 }
 
 impl<T: FromValue> FromValue for Option<T> {
+    #[inline]
     fn from_value(value: &Value) -> Result<Self, Error> {
         if value.is_null() {
             Ok(None)
@@ -111,12 +123,14 @@ impl<T: FromValue> FromValue for Option<T> {
         }
     }
 
+    #[inline]
     fn absent() -> Option<Self> {
         Some(None)
     }
 }
 
 impl<T: FromValue> FromValue for Vec<T> {
+    #[inline]
     fn from_value(value: &Value) -> Result<Self, Error> {
         match value {
             Value::List(items) => items.iter().map(T::from_value).collect(),
@@ -129,6 +143,7 @@ impl<T: FromValue> FromValue for Vec<T> {
 }
 
 impl FromValue for OrderedMap<String, Value> {
+    #[inline]
     fn from_value(value: &Value) -> Result<Self, Error> {
         value
             .as_object()
@@ -151,30 +166,35 @@ impl IntoValue for Value {
 }
 
 impl IntoValue for () {
+    #[inline]
     fn into_value(self) -> Value {
         Value::Null
     }
 }
 
 impl IntoValue for bool {
+    #[inline]
     fn into_value(self) -> Value {
         Value::Boolean(self)
     }
 }
 
 impl IntoValue for i32 {
+    #[inline]
     fn into_value(self) -> Value {
         Value::Int(i64::from(self))
     }
 }
 
 impl IntoValue for i64 {
+    #[inline]
     fn into_value(self) -> Value {
         Value::Int(self)
     }
 }
 
 impl IntoValue for u32 {
+    #[inline]
     fn into_value(self) -> Value {
         Value::Int(i64::from(self))
     }
@@ -182,6 +202,7 @@ impl IntoValue for u32 {
 
 /// Values above `i64::MAX` saturate (and then fail `Int` range checks).
 impl IntoValue for u64 {
+    #[inline]
     fn into_value(self) -> Value {
         Value::Int(i64::try_from(self).unwrap_or(i64::MAX))
     }
@@ -189,42 +210,49 @@ impl IntoValue for u64 {
 
 /// Values above `i64::MAX` saturate (and then fail `Int` range checks).
 impl IntoValue for usize {
+    #[inline]
     fn into_value(self) -> Value {
         Value::Int(i64::try_from(self).unwrap_or(i64::MAX))
     }
 }
 
 impl IntoValue for f64 {
+    #[inline]
     fn into_value(self) -> Value {
         Value::Float(self)
     }
 }
 
 impl IntoValue for String {
+    #[inline]
     fn into_value(self) -> Value {
         Value::String(self)
     }
 }
 
 impl IntoValue for &str {
+    #[inline]
     fn into_value(self) -> Value {
         Value::String(self.to_owned())
     }
 }
 
 impl<T: IntoValue> IntoValue for Option<T> {
+    #[inline]
     fn into_value(self) -> Value {
         self.map_or(Value::Null, IntoValue::into_value)
     }
 }
 
 impl<T: IntoValue> IntoValue for Vec<T> {
+    #[inline]
     fn into_value(self) -> Value {
         Value::List(self.into_iter().map(IntoValue::into_value).collect())
     }
 }
 
 impl IntoValue for OrderedMap<String, Value> {
+    #[inline]
     fn into_value(self) -> Value {
         Value::Object(self)
     }

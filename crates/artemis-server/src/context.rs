@@ -78,16 +78,20 @@ fn scope(data: &RequestData) -> Option<&RequestScope> {
     data.get::<RequestScope>()
 }
 
+#[inline]
 fn lookup<T: Send + Sync + 'static>(data: &RequestData) -> Option<&T> {
     data.get::<T>()
         .or_else(|| scope(data).and_then(|s| s.shared.app.get::<T>()))
 }
 
+#[inline]
 fn lookup_arc<T: Send + Sync + 'static>(data: &RequestData) -> Option<Arc<T>> {
     data.get_arc::<T>()
         .or_else(|| scope(data).and_then(|s| s.shared.app.get_arc::<T>()))
 }
 
+#[cold]
+#[inline(never)]
 fn missing_data<T>() -> Error {
     Error::internal_message(format!(
         "no context value of type `{}` was provided (register it with \
@@ -96,6 +100,46 @@ fn missing_data<T>() -> Error {
     ))
 }
 
+#[cold]
+#[inline(never)]
+fn missing_loader<L>() -> Error {
+    Error::internal_message(format!(
+        "no dataloader `{}` is registered (register it with ServerBuilder::loader)",
+        type_name::<L>()
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn missing_named_loader<L>(name: &str) -> Error {
+    Error::internal_message(format!(
+        "no dataloader named \"{name}\" of type `{}` is registered",
+        type_name::<L>()
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn missing_parent_field(parent_type: &str, field: &str, name: &str) -> Error {
+    Error::internal_message(format!(
+        "parent of {parent_type}.{field} has no field \"{name}\""
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn bad_arg_value(name: &str, e: &Error) -> Error {
+    Error::new(format!("argument \"{name}\": {e}")).with_code(crate::error::codes::BAD_USER_INPUT)
+}
+
+#[cold]
+#[inline(never)]
+fn missing_arg(name: &str) -> Error {
+    Error::new(format!("missing argument \"{name}\""))
+        .with_code(crate::error::codes::BAD_USER_INPUT)
+}
+
+#[inline]
 fn loader_of<K, L>(data: &RequestData) -> Result<DataLoader<K, L>, Error>
 where
     K: Eq + Hash + Clone + Send + Sync + 'static,
@@ -104,14 +148,10 @@ where
     scope(data)
         .and_then(|s| s.loaders.get::<K, L>())
         .cloned()
-        .ok_or_else(|| {
-            Error::internal_message(format!(
-                "no dataloader `{}` is registered (register it with ServerBuilder::loader)",
-                type_name::<L>()
-            ))
-        })
+        .ok_or_else(missing_loader::<L>)
 }
 
+#[inline]
 fn named_loader_of<K, L>(data: &RequestData, name: &str) -> Result<DataLoader<K, L>, Error>
 where
     K: Eq + Hash + Clone + Send + Sync + 'static,
@@ -120,12 +160,7 @@ where
     scope(data)
         .and_then(|s| s.loaders.get_named::<K, L>(name))
         .cloned()
-        .ok_or_else(|| {
-            Error::internal_message(format!(
-                "no dataloader named \"{name}\" of type `{}` is registered",
-                type_name::<L>()
-            ))
-        })
+        .ok_or_else(|| missing_named_loader::<L>(name))
 }
 
 /// The context a resolver registered on [`crate::ServerBuilder`] receives.
@@ -156,14 +191,16 @@ impl<'a> Ctx<'a> {
     }
 
     /// A field of the parent object value converted to `T`.
+    #[inline]
     pub fn parent_as<T: FromValue>(&self, name: &str) -> Result<T, Error> {
         match self.parent_field(name) {
             Some(v) => T::from_value(v),
             None => T::absent().ok_or_else(|| {
-                Error::internal_message(format!(
-                    "parent of {}.{} has no field \"{name}\"",
-                    self.inner.parent_type.name, self.inner.field_def.name
-                ))
+                missing_parent_field(
+                    &self.inner.parent_type.name,
+                    &self.inner.field_def.name,
+                    name,
+                )
             }),
         }
     }
@@ -176,16 +213,11 @@ impl<'a> Ctx<'a> {
 
     /// A coerced argument converted to `T`. An absent nullable argument
     /// converts to `None` for `Option<T>`.
+    #[inline]
     pub fn arg<T: FromValue>(&self, name: &str) -> Result<T, Error> {
         match self.inner.arg(name) {
-            Some(v) => T::from_value(v).map_err(|e| {
-                Error::new(format!("argument \"{name}\": {e}"))
-                    .with_code(crate::error::codes::BAD_USER_INPUT)
-            }),
-            None => T::absent().ok_or_else(|| {
-                Error::new(format!("missing argument \"{name}\""))
-                    .with_code(crate::error::codes::BAD_USER_INPUT)
-            }),
+            Some(v) => T::from_value(v).map_err(|e| bad_arg_value(name, &e)),
+            None => T::absent().ok_or_else(|| missing_arg(name)),
         }
     }
 
@@ -203,12 +235,14 @@ impl<'a> Ctx<'a> {
     }
 
     /// Like [`Ctx::data`], failing with an internal error when absent.
+    #[inline]
     pub fn try_data<T: Send + Sync + 'static>(&self) -> Result<&'a T, Error> {
         self.data::<T>().ok_or_else(missing_data::<T>)
     }
 
     /// An injected value as a shared `Arc<T>` (for moving into an async
     /// block).
+    #[inline]
     pub fn data_arc<T: Send + Sync + 'static>(&self) -> Result<Arc<T>, Error> {
         lookup_arc::<T>(self.inner.data).ok_or_else(missing_data::<T>)
     }
@@ -222,6 +256,7 @@ impl<'a> Ctx<'a> {
     /// request data, kept from another request, or used by a spawned task
     /// after this request finished) is not, and its loads wait until
     /// something calls its `dispatch()` (see `spec/RequestScope.tla`).
+    #[inline]
     pub fn loader<K, L>(&self) -> Result<DataLoader<K, L>, Error>
     where
         K: Eq + Hash + Clone + Send + Sync + 'static,
@@ -231,6 +266,7 @@ impl<'a> Ctx<'a> {
     }
 
     /// This request's dataloader registered under `name`.
+    #[inline]
     pub fn loader_named<K, L>(&self, name: &str) -> Result<DataLoader<K, L>, Error>
     where
         K: Eq + Hash + Clone + Send + Sync + 'static,
@@ -240,6 +276,7 @@ impl<'a> Ctx<'a> {
     }
 
     /// The request's `extensions` map (from the GraphQL-over-HTTP body).
+    #[inline]
     pub fn request_extensions(&self) -> Option<&'a OrderedMap<String, Value>> {
         scope(self.inner.data).map(|s| &s.extensions)
     }
@@ -308,16 +345,19 @@ impl<'a> EntityCtx<'a> {
     }
 
     /// Like [`EntityCtx::data`], failing with an internal error when absent.
+    #[inline]
     pub fn try_data<T: Send + Sync + 'static>(&self) -> Result<&'a T, Error> {
         self.data::<T>().ok_or_else(missing_data::<T>)
     }
 
     /// An injected value as a shared `Arc<T>`.
+    #[inline]
     pub fn data_arc<T: Send + Sync + 'static>(&self) -> Result<Arc<T>, Error> {
         lookup_arc::<T>(self.inner.data).ok_or_else(missing_data::<T>)
     }
 
     /// This request's dataloader for `L`.
+    #[inline]
     pub fn loader<K, L>(&self) -> Result<DataLoader<K, L>, Error>
     where
         K: Eq + Hash + Clone + Send + Sync + 'static,
@@ -327,6 +367,7 @@ impl<'a> EntityCtx<'a> {
     }
 
     /// This request's dataloader registered under `name`.
+    #[inline]
     pub fn loader_named<K, L>(&self, name: &str) -> Result<DataLoader<K, L>, Error>
     where
         K: Eq + Hash + Clone + Send + Sync + 'static,
