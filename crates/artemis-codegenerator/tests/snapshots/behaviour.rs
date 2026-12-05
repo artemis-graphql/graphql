@@ -22,8 +22,9 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use artemis_server::{
-    Ctx, Error, FromValue, IntoValue, OrderedMap, Registration, ServerBuilder, Value, codes,
-    enum_value, input_field, input_object, unknown_enum_value,
+    Ctx, Error, FromValue, FromValueRef, IntoValue, OrderedMap, Registration, ServerBuilder, Value,
+    codes, enum_value, input_field, input_field_or_else, input_field_ref, input_object,
+    unknown_enum_value,
 };
 
 // ----------------------------------------------------------------------
@@ -94,9 +95,9 @@ pub enum Choice {
 impl IntoValue for Choice {
     fn into_value(self) -> Value {
         match self {
-            Self::Text(v) => Value::object([("text", v.into_value())]),
-            Self::Number(v) => Value::object([("number", v.into_value())]),
-            Self::Nested(v) => Value::object([("nested", v.into_value())]),
+            Self::Text(v) => Value::object_unique([("text", v.into_value())]),
+            Self::Number(v) => Value::object_unique([("number", v.into_value())]),
+            Self::Nested(v) => Value::object_unique([("nested", v.into_value())]),
         }
     }
 }
@@ -149,7 +150,7 @@ pub struct EchoInput {
 
 impl IntoValue for EchoInput {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("count", self.count.into_value()),
             ("ratio", self.ratio.into_value()),
             ("tags", self.tags.into_value()),
@@ -163,10 +164,10 @@ impl FromValue for EchoInput {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "EchoInput")?;
         Ok(Self {
-            count: input_field_or_default(object, "EchoInput", "count", || Value::Int(3))?,
-            ratio: input_field_or_default(object, "EchoInput", "ratio", || Value::Float(0.5))?,
+            count: input_field_or_else(object, "EchoInput", "count", || Some(3))?,
+            ratio: input_field_or_else(object, "EchoInput", "ratio", || Some(0.5))?,
             tags: input_field(object, "EchoInput", "tags")?,
-            kind: input_field_or_default(object, "EchoInput", "kind", || Value::Enum("BETA".to_owned()))?,
+            kind: input_field_or_else(object, "EchoInput", "kind", || Some(Kind::Beta))?,
             child: input_field(object, "EchoInput", "child")?,
         })
     }
@@ -205,7 +206,7 @@ pub struct EchoOutput {
 
 impl IntoValue for EchoOutput {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("count", self.count.into_value()),
             ("ratio", self.ratio.into_value()),
             ("tags", self.tags.into_value()),
@@ -253,7 +254,7 @@ pub struct Person {
 
 impl IntoValue for Person {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("name", self.name.into_value()),
             ("greeting", self.greeting.into_value()),
@@ -263,7 +264,50 @@ impl IntoValue for Person {
 
 impl FromValue for Person {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Person")?;
+        Self::try_from(PersonRef::from_value_ref(value)?)
+    }
+}
+
+/// A borrowed view of a [`Person`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct PersonRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> PersonRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Person", "id")
+    }
+
+    /// Read the field `name`.
+    pub fn name(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Person", "name")
+    }
+
+    /// Read the field `greeting`.
+    pub fn greeting(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Person", "greeting")
+    }
+}
+
+impl<'a> FromValueRef<'a> for PersonRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Person")? })
+    }
+}
+
+impl<'a> From<PersonRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: PersonRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl TryFrom<PersonRef<'_>> for Person {
+    type Error = Error;
+
+    fn try_from(value: PersonRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
         Ok(Self {
             id: input_field(object, "Person", "id")?,
             name: input_field(object, "Person", "name")?,
@@ -283,7 +327,7 @@ pub struct Robot {
 
 impl IntoValue for Robot {
     fn into_value(self) -> Value {
-        Value::object([("id", self.id.into_value()), ("model", self.model.into_value())])
+        Value::object_unique([("id", self.id.into_value()), ("model", self.model.into_value())])
     }
 }
 
@@ -310,7 +354,7 @@ pub struct Tree {
 
 impl IntoValue for Tree {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("depth", self.depth.into_value()),
             ("children", self.children.into_value()),
             ("parent", self.parent.into_value()),
@@ -382,7 +426,7 @@ impl FromValue for Named {
         let object = input_object(value, "Named")?;
         match object.get("__typename").and_then(Value::as_str) {
             Some("Person") => Person::from_value(value).map(Self::Person),
-            other => Err(Error::internal_message(format!("{other:?} is not a type of Named"))),
+            other => Err(unknown_abstract_type("Named", other)),
         }
     }
 }
@@ -435,7 +479,7 @@ impl FromValue for Node {
         match object.get("__typename").and_then(Value::as_str) {
             Some("Person") => Person::from_value(value).map(Self::Person),
             Some("Robot") => Robot::from_value(value).map(Self::Robot),
-            other => Err(Error::internal_message(format!("{other:?} is not a type of Node"))),
+            other => Err(unknown_abstract_type("Node", other)),
         }
     }
 }
@@ -488,7 +532,7 @@ impl FromValue for SearchResult {
         match object.get("__typename").and_then(Value::as_str) {
             Some("Person") => Person::from_value(value).map(Self::Person),
             Some("Robot") => Robot::from_value(value).map(Self::Robot),
-            other => Err(Error::internal_message(format!("{other:?} is not a type of SearchResult"))),
+            other => Err(unknown_abstract_type("SearchResult", other)),
         }
     }
 }
@@ -684,7 +728,7 @@ pub trait MutationResolvers {
 /// Resolvers of `Person`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait PersonResolvers {
     /// Resolves `Person.friend: Person`.
-    fn friend(&self, ctx: &Ctx<'_>, parent: Person) -> Result<Option<Person>, Error>;
+    fn friend(&self, ctx: &Ctx<'_>, parent: PersonRef<'_>) -> Result<Option<Person>, Error>;
 }
 
 /// Resolvers of `Query`: every root field. A method missing from the implementation, or with the wrong signature, is a compile error.
@@ -844,8 +888,7 @@ where
     R: MutationResolvers + Send + Sync + 'static,
 {
     builder.resolver("Mutation", "rename", move |ctx| {
-        let args = MutationRenameArgs::from_ctx(&ctx)?;
-        resolvers.rename(&ctx, args)
+        resolvers.rename(&ctx, MutationRenameArgs::from_ctx(&ctx)?)
     })
 }
 
@@ -855,8 +898,7 @@ where
     R: PersonResolvers + Send + Sync + 'static,
 {
     builder.resolver("Person", "friend", move |ctx| {
-        let parent = Person::from_value(ctx.parent())?;
-        resolvers.friend(&ctx, parent)
+        resolvers.friend(&ctx, PersonRef::from_value_ref(ctx.parent())?)
     })
 }
 
@@ -865,67 +907,44 @@ pub fn register_query<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBui
 where
     R: QueryResolvers + Send + Sync + 'static,
 {
-    let builder = builder.resolver("Query", "search", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QuerySearchArgs::from_ctx(&ctx)?;
-            resolvers.search(&ctx, args)
-        }
-    });
-    let builder = builder.resolver_async("Query", "nodes", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| resolvers.nodes(&ctx)
-    });
-    let builder = builder.resolver("Query", "named", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| resolvers.named(&ctx)
-    });
-    let builder = builder.resolver("Query", "echo", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryEchoArgs::from_ctx(&ctx)?;
-            resolvers.echo(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "pick", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryPickArgs::from_ctx(&ctx)?;
-            resolvers.pick(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "matrix", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryMatrixArgs::from_ctx(&ctx)?;
-            resolvers.matrix(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "tree", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryTreeArgs::from_ctx(&ctx)?;
-            resolvers.tree(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "type", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryTypeArgs::from_ctx(&ctx)?;
-            resolvers.r#type(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "raw", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryRawArgs::from_ctx(&ctx)?;
-            resolvers.raw(&ctx, args)
-        }
-    });
-    builder.resolver("Query", "kind", move |ctx| {
-        let args = QueryKindArgs::from_ctx(&ctx)?;
-        resolvers.kind(&ctx, args)
-    })
+    builder
+        .resolver("Query", "search", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.search(&ctx, QuerySearchArgs::from_ctx(&ctx)?)
+        })
+        .resolver_async("Query", "nodes", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.nodes(&ctx)
+        })
+        .resolver("Query", "named", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.named(&ctx)
+        })
+        .resolver("Query", "echo", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.echo(&ctx, QueryEchoArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "pick", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.pick(&ctx, QueryPickArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "matrix", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.matrix(&ctx, QueryMatrixArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "tree", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.tree(&ctx, QueryTreeArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "type", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.r#type(&ctx, QueryTypeArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "raw", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.raw(&ctx, QueryRawArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "kind", move |ctx| resolvers.kind(&ctx, QueryKindArgs::from_ctx(&ctx)?))
 }
 
 /// Register the resolvers of [`SubscriptionResolvers`] with `builder`.
@@ -934,8 +953,7 @@ where
     R: SubscriptionResolvers + Send + Sync + 'static,
 {
     builder.resolver("Subscription", "person", move |ctx| {
-        let args = SubscriptionPersonArgs::from_ctx(&ctx)?;
-        resolvers.person(&ctx, args)
+        resolvers.person(&ctx, SubscriptionPersonArgs::from_ctx(&ctx)?)
     })
 }
 
@@ -955,20 +973,6 @@ pub fn register<R: Resolvers>(resolvers: R) -> impl Registration {
     }
 }
 
-/// Input field `field`, or `default` when it is absent.
-fn input_field_or_default<T: FromValue>(
-    object: &OrderedMap<String, Value>,
-    type_name: &str,
-    field: &str,
-    default: fn() -> Value,
-) -> Result<T, Error> {
-    if object.contains_key(field) {
-        input_field(object, type_name, field)
-    } else {
-        T::from_value(&default())
-    }
-}
-
 /// An object value with `__typename` set (how the executor resolves an interface or union to its concrete type).
 fn with_typename(value: Value, typename: &str) -> Value {
     match value {
@@ -978,6 +982,12 @@ fn with_typename(value: Value, typename: &str) -> Value {
         }
         other => other,
     }
+}
+
+/// The error for an interface or union value whose `__typename` is not a member.
+#[cold]
+fn unknown_abstract_type(type_name: &str, found: Option<&str>) -> Error {
+    Error::internal_message(format!("{found:?} is not a type of {type_name}"))
 }
 
 /// The error for a `@oneOf` input object without exactly one field set.

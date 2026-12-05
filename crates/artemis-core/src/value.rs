@@ -55,6 +55,42 @@ impl Value {
         Self::Object(iter.into_iter().map(|(k, v)| (k.into(), v)).collect())
     }
 
+    /// Construct a [`Value::Object`] from an array of `(key, value)` pairs
+    /// whose keys are distinct (for example, struct fields in an `IntoValue`
+    /// implementation).
+    ///
+    /// Preallocates the underlying map once, skips per-field duplicate-key
+    /// scans, and delegates to a single non-generic helper rather than
+    /// monomorphizing `OrderedMap::from_iter` for every arity `N`.
+    ///
+    /// In debug builds, asserts that all keys are distinct.
+    ///
+    /// ```
+    /// use artemis_core::Value;
+    ///
+    /// let obj = Value::object_unique([
+    ///     ("id", Value::from("p1")),
+    ///     ("price", Value::Int(42)),
+    /// ]);
+    /// assert_eq!(obj.as_object().unwrap().get("price"), Some(&Value::Int(42)));
+    /// ```
+    #[inline]
+    pub fn object_unique<const N: usize>(mut pairs: [(&str, Self); N]) -> Self {
+        Self::object_unique_slice(&mut pairs)
+    }
+
+    fn object_unique_slice(pairs: &mut [(&str, Self)]) -> Self {
+        let mut entries = Vec::with_capacity(pairs.len());
+        for (key, value) in pairs.iter_mut() {
+            debug_assert!(
+                !entries.iter().any(|(k, _): &(String, Self)| k == key),
+                "duplicate key {key:?} passed to Value::object_unique"
+            );
+            entries.push(((*key).to_owned(), std::mem::replace(value, Self::Null)));
+        }
+        Self::Object(OrderedMap::from_unique_entries(entries))
+    }
+
     /// Return `true` if this value is [`Value::Null`].
     #[inline]
     pub const fn is_null(&self) -> bool {
@@ -701,5 +737,43 @@ mod tests {
             i64::MAX
         );
         assert_eq!(rendered, expected);
+    }
+
+    #[test]
+    fn object_unique_matches_object_in_linear_and_hashed_modes() {
+        let small_unique = Value::object_unique([
+            ("id", Value::from("p1")),
+            ("name", Value::from("Widget")),
+            ("price", Value::Int(10)),
+        ]);
+        let small = Value::object([
+            ("id", Value::from("p1")),
+            ("name", Value::from("Widget")),
+            ("price", Value::Int(10)),
+        ]);
+        assert_eq!(small_unique, small);
+
+        // > 12 fields exercises OrderedMap's hashed index mode.
+        let large_unique = Value::object_unique([
+            ("f0", Value::Int(0)),
+            ("f1", Value::Int(1)),
+            ("f2", Value::Int(2)),
+            ("f3", Value::Int(3)),
+            ("f4", Value::Int(4)),
+            ("f5", Value::Int(5)),
+            ("f6", Value::Int(6)),
+            ("f7", Value::Int(7)),
+            ("f8", Value::Int(8)),
+            ("f9", Value::Int(9)),
+            ("f10", Value::Int(10)),
+            ("f11", Value::Int(11)),
+            ("f12", Value::Int(12)),
+            ("f13", Value::Int(13)),
+        ]);
+        let map = large_unique.as_object().unwrap();
+        assert_eq!(map.len(), 14);
+        for i in 0..14_i64 {
+            assert_eq!(map.get(&format!("f{i}")), Some(&Value::Int(i)));
+        }
     }
 }

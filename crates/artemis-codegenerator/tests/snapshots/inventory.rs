@@ -22,8 +22,8 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use artemis_server::{
-    Ctx, EntityCtx, Error, FromValue, IntoValue, OrderedMap, Registration, Representation,
-    ServerBuilder, Value, codes, input_field, input_object,
+    Ctx, EntityCtx, Error, FromValue, FromValueRef, IntoValue, OrderedMap, Registration,
+    Representation, ServerBuilder, Value, codes, input_field, input_field_ref, input_object,
 };
 
 // ----------------------------------------------------------------------
@@ -58,7 +58,7 @@ pub struct Product {
 
 impl IntoValue for Product {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("sku", self.sku.into_value()),
             ("name", self.name.into_value()),
             ("stock", self.stock.into_value()),
@@ -70,7 +70,60 @@ impl IntoValue for Product {
 
 impl FromValue for Product {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Product")?;
+        Self::try_from(ProductRef::from_value_ref(value)?)
+    }
+}
+
+/// A borrowed view of a [`Product`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct ProductRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> ProductRef<'a> {
+    /// Read the field `sku`.
+    pub fn sku(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Product", "sku")
+    }
+
+    /// Read the field `name`.
+    pub fn name(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Product", "name")
+    }
+
+    /// Read the field `stock`.
+    pub fn stock(self) -> Result<i32, Error> {
+        input_field(self.object, "Product", "stock")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Product", "updatedAt")
+    }
+
+    /// Not in the schema: carried in the object value as `warehouseCode` for resolvers to read (`Config::extra_field`).
+    pub fn warehouse_code(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Product", "warehouseCode")
+    }
+}
+
+impl<'a> FromValueRef<'a> for ProductRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Product")? })
+    }
+}
+
+impl<'a> From<ProductRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: ProductRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl TryFrom<ProductRef<'_>> for Product {
+    type Error = Error;
+
+    fn try_from(value: ProductRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
         Ok(Self {
             sku: input_field(object, "Product", "sku")?,
             name: input_field(object, "Product", "name")?,
@@ -90,7 +143,7 @@ pub struct Viewer {
 
 impl IntoValue for Viewer {
     fn into_value(self) -> Value {
-        Value::object([("id", self.id.into_value())])
+        Value::object_unique([("id", self.id.into_value())])
     }
 }
 
@@ -114,7 +167,7 @@ pub struct Warehouse {
 
 impl IntoValue for Warehouse {
     fn into_value(self) -> Value {
-        Value::object([("code", self.code.into_value()), ("city", self.city.into_value())])
+        Value::object_unique([("code", self.code.into_value()), ("city", self.city.into_value())])
     }
 }
 
@@ -234,7 +287,7 @@ pub trait MutationResolvers {
 /// Resolvers of `Product`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait ProductResolvers {
     /// Resolves `Product.warehouse: Warehouse!`.
-    fn warehouse(&self, ctx: &Ctx<'_>, parent: Product) -> ResolverFuture<Warehouse>;
+    fn warehouse(&self, ctx: &Ctx<'_>, parent: ProductRef<'_>) -> ResolverFuture<Warehouse>;
 }
 
 /// The reference resolver of entity `Product`: resolves `_entities` representations of it by key. Return `None` for an entity that does not exist.
@@ -338,8 +391,7 @@ where
     R: MutationResolvers + Send + Sync + 'static,
 {
     builder.resolver("Mutation", "restock", move |ctx| {
-        let args = MutationRestockArgs::from_ctx(&ctx)?;
-        resolvers.restock(&ctx, args)
+        resolvers.restock(&ctx, MutationRestockArgs::from_ctx(&ctx)?)
     })
 }
 
@@ -348,10 +400,8 @@ pub fn register_product<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerB
 where
     R: ProductResolvers + Send + Sync + 'static,
 {
-    builder.resolver_async("Product", "warehouse", move |ctx| {
-        let call = Product::from_value(ctx.parent())
-            .map(|parent| resolvers.warehouse(&ctx, parent));
-        async move { call?.await }
+    builder.try_resolver_async("Product", "warehouse", move |ctx| {
+        Ok(resolvers.warehouse(&ctx, ProductRef::from_value_ref(ctx.parent())?))
     })
 }
 
@@ -360,10 +410,8 @@ pub fn register_product_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> 
 where
     R: ProductEntity + Send + Sync + 'static,
 {
-    builder.entity_fn_async("Product", move |ctx, representation| {
-        let call = ProductKey::from_representation(&representation)
-            .map(|key| resolvers.resolve_reference(&ctx, key));
-        async move { call?.await }
+    builder.try_entity_fn_async("Product", move |ctx, representation| {
+        Ok(resolvers.resolve_reference(&ctx, ProductKey::from_representation(&representation)?))
     })
 }
 
@@ -372,21 +420,16 @@ pub fn register_query<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBui
 where
     R: QueryResolvers + Send + Sync + 'static,
 {
-    let builder = builder.resolver_async("Query", "product", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let call = QueryProductArgs::from_ctx(&ctx).map(|args| resolvers.product(&ctx, args));
-            async move { call?.await }
-        }
-    });
-    let builder = builder.resolver("Query", "products", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryProductsArgs::from_ctx(&ctx)?;
-            resolvers.products(&ctx, args)
-        }
-    });
-    builder.resolver("Query", "me", move |ctx| resolvers.me(&ctx))
+    builder
+        .try_resolver_async("Query", "product", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| Ok(resolvers.product(&ctx, QueryProductArgs::from_ctx(&ctx)?))
+        })
+        .resolver("Query", "products", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.products(&ctx, QueryProductsArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "me", move |ctx| resolvers.me(&ctx))
 }
 
 /// Everything as one [`Registration`]: the schema ([`register_schema`]) and every resolver of `resolvers`.
@@ -411,10 +454,11 @@ fn key_field<T: FromValue>(
     type_name: &str,
     field: &str,
 ) -> Result<T, Error> {
-    if object.contains_key(field) {
-        input_field(object, type_name, field)
-    } else {
-        Err(missing_key(type_name))
+    match object.get(field) {
+        Some(v) => T::from_value(v).map_err(|e| {
+            Error::new(format!("{type_name}.{field}: {e}")).with_code(codes::BAD_USER_INPUT)
+        }),
+        None => Err(missing_key(type_name)),
     }
 }
 

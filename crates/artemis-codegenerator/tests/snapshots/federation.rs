@@ -22,8 +22,8 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use artemis_server::{
-    Ctx, EntityCtx, Error, FromValue, IntoValue, OrderedMap, Registration, Representation,
-    ServerBuilder, Value, codes, input_field, input_object,
+    Ctx, EntityCtx, Error, FromValue, FromValueRef, IntoValue, OrderedMap, Registration,
+    Representation, ServerBuilder, Value, codes, input_field, input_object,
 };
 
 // ----------------------------------------------------------------------
@@ -41,13 +41,54 @@ pub struct Account {
 
 impl IntoValue for Account {
     fn into_value(self) -> Value {
-        Value::object([("uid", self.uid.into_value()), ("balance", self.balance.into_value())])
+        Value::object_unique([
+            ("uid", self.uid.into_value()),
+            ("balance", self.balance.into_value()),
+        ])
     }
 }
 
 impl FromValue for Account {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Account")?;
+        Self::try_from(AccountRef::from_value_ref(value)?)
+    }
+}
+
+/// A borrowed view of a [`Account`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct AccountRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl AccountRef<'_> {
+    /// Read the field `uid`.
+    pub fn uid(self) -> Result<i32, Error> {
+        input_field(self.object, "Account", "uid")
+    }
+
+    /// Read the field `balance`.
+    pub fn balance(self) -> Result<Option<f64>, Error> {
+        input_field(self.object, "Account", "balance")
+    }
+}
+
+impl<'a> FromValueRef<'a> for AccountRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Account")? })
+    }
+}
+
+impl<'a> From<AccountRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: AccountRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl TryFrom<AccountRef<'_>> for Account {
+    type Error = Error;
+
+    fn try_from(value: AccountRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
         Ok(Self {
             uid: input_field(object, "Account", "uid")?,
             balance: input_field(object, "Account", "balance")?,
@@ -68,7 +109,7 @@ pub struct Book {
 
 impl IntoValue for Book {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("title", self.title.into_value()),
             ("pages", self.pages.into_value()),
@@ -98,7 +139,7 @@ pub struct Org {
 
 impl IntoValue for Org {
     fn into_value(self) -> Value {
-        Value::object([("id", self.id.into_value()), ("name", self.name.into_value())])
+        Value::object_unique([("id", self.id.into_value()), ("name", self.name.into_value())])
     }
 }
 
@@ -125,7 +166,7 @@ pub struct Review {
 
 impl IntoValue for Review {
     fn into_value(self) -> Value {
-        Value::object([("id", self.id.into_value()), ("body", self.body.into_value())])
+        Value::object_unique([("id", self.id.into_value()), ("body", self.body.into_value())])
     }
 }
 
@@ -154,7 +195,7 @@ pub struct User {
 
 impl IntoValue for User {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("email", self.email.into_value()),
             ("org", self.org.into_value()),
@@ -216,7 +257,7 @@ impl FromValue for Media {
         let object = input_object(value, "Media")?;
         match object.get("__typename").and_then(Value::as_str) {
             Some("Book") => Book::from_value(value).map(Self::Book),
-            other => Err(Error::internal_message(format!("{other:?} is not a type of Media"))),
+            other => Err(unknown_abstract_type("Media", other)),
         }
     }
 }
@@ -380,7 +421,7 @@ pub trait AccountResolvers {
     fn score(
         &self,
         ctx: &Ctx<'_>,
-        parent: Account,
+        parent: AccountRef<'_>,
         args: AccountScoreArgs,
     ) -> Result<Option<i32>, Error>;
 }
@@ -512,7 +553,7 @@ where
     R: AccountResolvers + Send + Sync + 'static,
 {
     builder.resolver("Account", "score", move |ctx| {
-        let parent = Account::from_value(ctx.parent())?;
+        let parent = AccountRef::from_value_ref(ctx.parent())?;
         let args = AccountScoreArgs::from_ctx(&ctx)?;
         resolvers.score(&ctx, parent, args)
     })
@@ -534,10 +575,8 @@ pub fn register_book_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> Ser
 where
     R: BookEntity + Send + Sync + 'static,
 {
-    builder.entity_fn_async("Book", move |ctx, representation| {
-        let call = BookKey::from_representation(&representation)
-            .map(|key| resolvers.resolve_reference(&ctx, key));
-        async move { call?.await }
+    builder.try_entity_fn_async("Book", move |ctx, representation| {
+        Ok(resolvers.resolve_reference(&ctx, BookKey::from_representation(&representation)?))
     })
 }
 
@@ -547,8 +586,7 @@ where
     R: MediaEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Media", move |ctx, representation| {
-        let key = MediaKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, MediaKey::from_representation(&representation)?)
     })
 }
 
@@ -557,14 +595,14 @@ pub fn register_query<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBui
 where
     R: QueryResolvers + Send + Sync + 'static,
 {
-    let builder = builder.resolver("Query", "me", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| resolvers.me(&ctx)
-    });
-    builder.resolver("Query", "media", move |ctx| {
-        let args = QueryMediaArgs::from_ctx(&ctx)?;
-        resolvers.media(&ctx, args)
-    })
+    builder
+        .resolver("Query", "me", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.me(&ctx)
+        })
+        .resolver("Query", "media", move |ctx| {
+            resolvers.media(&ctx, QueryMediaArgs::from_ctx(&ctx)?)
+        })
 }
 
 /// Register the resolvers of [`UserEntity`] with `builder`.
@@ -573,8 +611,7 @@ where
     R: UserEntity + Send + Sync + 'static,
 {
     builder.entity_fn("User", move |ctx, representation| {
-        let key = UserKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, UserKey::from_representation(&representation)?)
     })
 }
 
@@ -607,16 +644,23 @@ fn with_typename(value: Value, typename: &str) -> Value {
     }
 }
 
+/// The error for an interface or union value whose `__typename` is not a member.
+#[cold]
+fn unknown_abstract_type(type_name: &str, found: Option<&str>) -> Error {
+    Error::internal_message(format!("{found:?} is not a type of {type_name}"))
+}
+
 /// Key field `field`: present (even when nullable) and of the right type.
 fn key_field<T: FromValue>(
     object: &OrderedMap<String, Value>,
     type_name: &str,
     field: &str,
 ) -> Result<T, Error> {
-    if object.contains_key(field) {
-        input_field(object, type_name, field)
-    } else {
-        Err(missing_key(type_name))
+    match object.get(field) {
+        Some(v) => T::from_value(v).map_err(|e| {
+            Error::new(format!("{type_name}.{field}: {e}")).with_code(codes::BAD_USER_INPUT)
+        }),
+        None => Err(missing_key(type_name)),
     }
 }
 

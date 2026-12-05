@@ -20,8 +20,8 @@
 
 use std::sync::Arc;
 use artemis_server::{
-    Ctx, FromValue, IntoValue, OrderedMap, Registration, ServerBuilder, codes, enum_value,
-    input_field, input_object, unknown_enum_value,
+    Ctx, FromValue, IntoValue, Registration, ServerBuilder, codes, enum_value, input_field,
+    input_field_or_else, input_object, unknown_enum_value,
 };
 
 pub use self::enums::*;
@@ -130,7 +130,7 @@ pub mod inputs {
 
     impl IntoValue for Defaults {
         fn into_value(self) -> ::artemis_server::Value {
-            ::artemis_server::Value::object([
+            ::artemis_server::Value::object_unique([
                 ("int", self.int.into_value()),
                 ("float", self.float.into_value()),
                 ("bool", self.bool.into_value()),
@@ -148,15 +148,15 @@ pub mod inputs {
         fn from_value(value: &::artemis_server::Value) -> Result<Self, ::artemis_server::Error> {
             let object = input_object(value, "Defaults")?;
             Ok(Self {
-                int: input_field_or_default(object, "Defaults", "int", || ::artemis_server::Value::Int(1))?,
-                float: input_field_or_default(object, "Defaults", "float", || ::artemis_server::Value::Float(1.5))?,
-                bool: input_field_or_default(object, "Defaults", "bool", || ::artemis_server::Value::Boolean(true))?,
-                str: input_field_or_default(object, "Defaults", "str", || ::artemis_server::Value::String("s\"q".to_owned()))?,
-                list: input_field_or_default(object, "Defaults", "list", || ::artemis_server::Value::List(vec![::artemis_server::Value::Int(1), ::artemis_server::Value::Int(2)]))?,
-                nullish: input_field_or_default(object, "Defaults", "nullish", || ::artemis_server::Value::Null)?,
-                enum_value: input_field_or_default(object, "Defaults", "enumValue", || ::artemis_server::Value::Enum("BETA".to_owned()))?,
-                nested: input_field_or_default(object, "Defaults", "nested", || ::artemis_server::Value::object([("from", ::artemis_server::Value::Int(0))]))?,
-                required_with_default: input_field_or_default(object, "Defaults", "requiredWithDefault", || ::artemis_server::Value::Int(3))?,
+                int: input_field_or_else(object, "Defaults", "int", || Some(1))?,
+                float: input_field_or_else(object, "Defaults", "float", || Some(1.5))?,
+                bool: input_field_or_else(object, "Defaults", "bool", || Some(true))?,
+                str: input_field_or_else(object, "Defaults", "str", || Some("s\"q".to_owned()))?,
+                list: input_field_or_else(object, "Defaults", "list", || Some(vec![Some(1), Some(2)]))?,
+                nullish: input_field_or_else(object, "Defaults", "nullish", || None)?,
+                enum_value: input_field_or_else(object, "Defaults", "enumValue", || Some(Kind::Beta))?,
+                nested: input_field_or_else(object, "Defaults", "nested", || Some(Range { from: 0, to: Some(10) }))?,
+                required_with_default: input_field_or_else(object, "Defaults", "requiredWithDefault", || 3)?,
             })
         }
     }
@@ -188,7 +188,7 @@ pub mod inputs {
 
     impl IntoValue for Filter {
         fn into_value(self) -> ::artemis_server::Value {
-            ::artemis_server::Value::object([
+            ::artemis_server::Value::object_unique([
                 ("and", self.and.into_value()),
                 ("not", self.not.into_value()),
                 ("name", self.name.into_value()),
@@ -205,10 +205,10 @@ pub mod inputs {
             Ok(Self {
                 and: input_field(object, "Filter", "and")?,
                 not: input_field(object, "Filter", "not")?,
-                name: input_field_or_default(object, "Filter", "name", || ::artemis_server::Value::String("x".to_owned()))?,
-                kind: input_field_or_default(object, "Filter", "kind", || ::artemis_server::Value::Enum("ALPHA".to_owned()))?,
-                kinds: input_field_or_default(object, "Filter", "kinds", || ::artemis_server::Value::List(vec![::artemis_server::Value::Enum("ALPHA".to_owned()), ::artemis_server::Value::Enum("BETA".to_owned())]))?,
-                range: input_field_or_default(object, "Filter", "range", || ::artemis_server::Value::object([("from", ::artemis_server::Value::Int(1)), ("to", ::artemis_server::Value::Int(2))]))?,
+                name: input_field_or_else(object, "Filter", "name", || Some("x".to_owned()))?,
+                kind: input_field_or_else(object, "Filter", "kind", || Some(Kind::Alpha))?,
+                kinds: input_field_or_else(object, "Filter", "kinds", || Some(vec![Kind::Alpha, Kind::Beta]))?,
+                range: input_field_or_else(object, "Filter", "range", || Some(Range { from: 1, to: Some(2) }))?,
             })
         }
     }
@@ -243,10 +243,10 @@ pub mod inputs {
     impl IntoValue for OneOf {
         fn into_value(self) -> ::artemis_server::Value {
             match self {
-                Self::A(v) => ::artemis_server::Value::object([("a", v.into_value())]),
-                Self::B(v) => ::artemis_server::Value::object([("b", v.into_value())]),
-                Self::C(v) => ::artemis_server::Value::object([("c", v.into_value())]),
-                Self::Type(v) => ::artemis_server::Value::object([("type", v.into_value())]),
+                Self::A(v) => ::artemis_server::Value::object_unique([("a", v.into_value())]),
+                Self::B(v) => ::artemis_server::Value::object_unique([("b", v.into_value())]),
+                Self::C(v) => ::artemis_server::Value::object_unique([("c", v.into_value())]),
+                Self::Type(v) => ::artemis_server::Value::object_unique([("type", v.into_value())]),
             }
         }
     }
@@ -290,7 +290,7 @@ pub mod inputs {
 
     impl IntoValue for Range {
         fn into_value(self) -> ::artemis_server::Value {
-            ::artemis_server::Value::object([
+            ::artemis_server::Value::object_unique([
                 ("from", self.from.into_value()),
                 ("to", self.to.into_value()),
             ])
@@ -302,7 +302,7 @@ pub mod inputs {
             let object = input_object(value, "Range")?;
             Ok(Self {
                 from: input_field(object, "Range", "from")?,
-                to: input_field_or_default(object, "Range", "to", || ::artemis_server::Value::Int(10))?,
+                to: input_field_or_else(object, "Range", "to", || Some(10))?,
             })
         }
     }
@@ -323,7 +323,7 @@ pub mod objects {
 
     impl IntoValue for Error {
         fn into_value(self) -> ::artemis_server::Value {
-            ::artemis_server::Value::object([("message", self.message.into_value())])
+            ::artemis_server::Value::object_unique([("message", self.message.into_value())])
         }
     }
 
@@ -367,7 +367,7 @@ pub mod objects {
 
     impl IntoValue for Keywords {
         fn into_value(self) -> ::artemis_server::Value {
-            ::artemis_server::Value::object([
+            ::artemis_server::Value::object_unique([
                 ("type", self.r#type.into_value()),
                 ("fn", self.r#fn.into_value()),
                 ("crate", self.crate_.into_value()),
@@ -413,7 +413,7 @@ pub mod objects {
 
     impl IntoValue for Option {
         fn into_value(self) -> ::artemis_server::Value {
-            ::artemis_server::Value::object([("some", self.some.into_value())])
+            ::artemis_server::Value::object_unique([("some", self.some.into_value())])
         }
     }
 
@@ -448,7 +448,7 @@ pub mod objects {
     #[allow(deprecated)]
     impl IntoValue for Person {
         fn into_value(self) -> ::artemis_server::Value {
-            ::artemis_server::Value::object([
+            ::artemis_server::Value::object_unique([
                 ("id", self.id.into_value()),
                 ("name", self.name.into_value()),
                 ("friends", self.friends.into_value()),
@@ -497,7 +497,7 @@ pub mod objects {
 
     impl IntoValue for Robot {
         fn into_value(self) -> ::artemis_server::Value {
-            ::artemis_server::Value::object([
+            ::artemis_server::Value::object_unique([
                 ("id", self.id.into_value()),
                 ("model", self.model.into_value()),
             ])
@@ -523,7 +523,7 @@ pub mod objects {
 
     impl IntoValue for Self_ {
         fn into_value(self) -> ::artemis_server::Value {
-            ::artemis_server::Value::object([("s", self.s.into_value())])
+            ::artemis_server::Value::object_unique([("s", self.s.into_value())])
         }
     }
 
@@ -551,7 +551,7 @@ pub mod objects {
 
     impl IntoValue for Tree {
         fn into_value(self) -> ::artemis_server::Value {
-            ::artemis_server::Value::object([
+            ::artemis_server::Value::object_unique([
                 ("value", self.value.into_value()),
                 ("children", self.children.into_value()),
                 ("parent", self.parent.into_value()),
@@ -593,7 +593,7 @@ pub mod objects {
 
     impl IntoValue for UserProfile {
         fn into_value(self) -> ::artemis_server::Value {
-            ::artemis_server::Value::object([("id", self.id.into_value())])
+            ::artemis_server::Value::object_unique([("id", self.id.into_value())])
         }
     }
 
@@ -617,7 +617,7 @@ pub mod objects {
 
     impl IntoValue for Value {
         fn into_value(self) -> ::artemis_server::Value {
-            ::artemis_server::Value::object([("value", self.value.into_value())])
+            ::artemis_server::Value::object_unique([("value", self.value.into_value())])
         }
     }
 
@@ -639,7 +639,7 @@ pub mod objects {
 
     impl IntoValue for UserProfile2 {
         fn into_value(self) -> ::artemis_server::Value {
-            ::artemis_server::Value::object([("id", self.id.into_value())])
+            ::artemis_server::Value::object_unique([("id", self.id.into_value())])
         }
     }
 
@@ -696,7 +696,7 @@ pub mod abstracts {
             let object = input_object(value, "Named")?;
             match object.get("__typename").and_then(::artemis_server::Value::as_str) {
                 Some("Person") => Person::from_value(value).map(Self::Person),
-                other => Err(::artemis_server::Error::internal_message(format!("{other:?} is not a type of Named"))),
+                other => Err(unknown_abstract_type("Named", other)),
             }
         }
     }
@@ -761,7 +761,7 @@ pub mod abstracts {
             match object.get("__typename").and_then(::artemis_server::Value::as_str) {
                 Some("Person") => Person::from_value(value).map(Self::Person),
                 Some("Robot") => Robot::from_value(value).map(Self::Robot),
-                other => Err(::artemis_server::Error::internal_message(format!("{other:?} is not a type of Node"))),
+                other => Err(unknown_abstract_type("Node", other)),
             }
         }
     }
@@ -825,7 +825,7 @@ pub mod abstracts {
                 Some("Person") => Person::from_value(value).map(Self::Person),
                 Some("Robot") => Robot::from_value(value).map(Self::Robot),
                 Some("Keywords") => Keywords::from_value(value).map(Self::Keywords),
-                other => Err(::artemis_server::Error::internal_message(format!("{other:?} is not a type of SearchResult"))),
+                other => Err(unknown_abstract_type("SearchResult", other)),
             }
         }
     }
@@ -1268,8 +1268,7 @@ enum Kind {
         R: MutationResolvers + Send + Sync + 'static,
     {
         builder.resolver("Mutation", "mutate", move |ctx| {
-            let args = MutationMutateArgs::from_ctx(&ctx)?;
-            resolvers.mutate(&ctx, args)
+            resolvers.mutate(&ctx, MutationMutateArgs::from_ctx(&ctx)?)
         })
     }
 
@@ -1279,96 +1278,78 @@ enum Kind {
     where
         R: QueryResolvers + Send + Sync + 'static,
     {
-        let builder = builder.resolver("Query", "type", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.r#type(&ctx)
-        });
-        let builder = builder.resolver("Query", "self", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| {
-                let args = QuerySelfArgs::from_ctx(&ctx)?;
-                resolvers.self_(&ctx, args)
-            }
-        });
-        let builder = builder.resolver("Query", "search", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| {
-                let args = QuerySearchArgs::from_ctx(&ctx)?;
-                resolvers.search(&ctx, args)
-            }
-        });
-        let builder = builder.resolver("Query", "node", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| {
-                let args = QueryNodeArgs::from_ctx(&ctx)?;
-                resolvers.node(&ctx, args)
-            }
-        });
-        let builder = builder.resolver("Query", "named", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.named(&ctx)
-        });
-        let builder = builder.resolver("Query", "matrix", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.matrix(&ctx)
-        });
-        let builder = builder.resolver("Query", "deep", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| {
-                let args = QueryDeepArgs::from_ctx(&ctx)?;
-                resolvers.deep(&ctx, args)
-            }
-        });
-        let builder = builder.resolver("Query", "defaults", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| {
-                let args = QueryDefaultsArgs::from_ctx(&ctx)?;
-                resolvers.defaults(&ctx, args)
-            }
-        });
-        let builder = builder.resolver("Query", "pick", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| {
-                let args = QueryPickArgs::from_ctx(&ctx)?;
-                resolvers.pick(&ctx, args)
-            }
-        });
-        let builder = builder.resolver("Query", "legacy", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.legacy(&ctx)
-        });
-        let builder = builder.resolver("Query", "modern", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.modern(&ctx)
-        });
-        let builder = builder.resolver("Query", "Value", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.value(&ctx)
-        });
-        let builder = builder.resolver("Query", "options", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.options(&ctx)
-        });
-        let builder = builder.resolver("Query", "errors", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.errors(&ctx)
-        });
-        let builder = builder.resolver("Query", "profiles", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.profiles(&ctx)
-        });
-        let builder = builder.resolver("Query", "otherProfiles", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.other_profiles(&ctx)
-        });
-        let builder = builder.resolver("Query", "selfType", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.self_type(&ctx)
-        });
-        builder.resolver("Query", "kind", move |ctx| {
-            let args = QueryKindArgs::from_ctx(&ctx)?;
-            resolvers.kind(&ctx, args)
-        })
+        builder
+            .resolver("Query", "type", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.r#type(&ctx)
+            })
+            .resolver("Query", "self", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.self_(&ctx, QuerySelfArgs::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "search", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.search(&ctx, QuerySearchArgs::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "node", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.node(&ctx, QueryNodeArgs::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "named", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.named(&ctx)
+            })
+            .resolver("Query", "matrix", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.matrix(&ctx)
+            })
+            .resolver("Query", "deep", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.deep(&ctx, QueryDeepArgs::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "defaults", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.defaults(&ctx, QueryDefaultsArgs::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "pick", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.pick(&ctx, QueryPickArgs::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "legacy", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.legacy(&ctx)
+            })
+            .resolver("Query", "modern", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.modern(&ctx)
+            })
+            .resolver("Query", "Value", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.value(&ctx)
+            })
+            .resolver("Query", "options", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.options(&ctx)
+            })
+            .resolver("Query", "errors", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.errors(&ctx)
+            })
+            .resolver("Query", "profiles", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.profiles(&ctx)
+            })
+            .resolver("Query", "otherProfiles", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.other_profiles(&ctx)
+            })
+            .resolver("Query", "selfType", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.self_type(&ctx)
+            })
+            .resolver("Query", "kind", move |ctx| {
+                resolvers.kind(&ctx, QueryKindArgs::from_ctx(&ctx)?)
+            })
     }
 
     /// Everything as one [`Registration`]: the schema ([`register_schema`]) and every resolver of `resolvers`.
@@ -1386,20 +1367,6 @@ enum Kind {
     }
 }
 
-/// Input field `field`, or `default` when it is absent.
-fn input_field_or_default<T: FromValue>(
-    object: &OrderedMap<String, ::artemis_server::Value>,
-    type_name: &str,
-    field: &str,
-    default: fn() -> ::artemis_server::Value,
-) -> Result<T, ::artemis_server::Error> {
-    if object.contains_key(field) {
-        input_field(object, type_name, field)
-    } else {
-        T::from_value(&default())
-    }
-}
-
 /// An object value with `__typename` set (how the executor resolves an interface or union to its concrete type).
 fn with_typename(value: ::artemis_server::Value, typename: &str) -> ::artemis_server::Value {
     match value {
@@ -1409,6 +1376,12 @@ fn with_typename(value: ::artemis_server::Value, typename: &str) -> ::artemis_se
         }
         other => other,
     }
+}
+
+/// The error for an interface or union value whose `__typename` is not a member.
+#[cold]
+fn unknown_abstract_type(type_name: &str, found: ::core::option::Option<&str>) -> ::artemis_server::Error {
+    ::artemis_server::Error::internal_message(format!("{found:?} is not a type of {type_name}"))
 }
 
 /// The error for a `@oneOf` input object without exactly one field set.

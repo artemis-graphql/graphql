@@ -141,9 +141,13 @@ fn cases() -> Vec<(&'static str, Generator)> {
                     Config::new()
                         .resolve("Product.label")
                         .resolve_async("Product.author")
+                        .resolve("Listing.summary")
+                        .resolve("Listing.badge")
+                        .resolve_async("Listing.author")
                         .resolve_async("Query.product")
                         .entity_async("Product")
-                        .extra_field("Product", "authorId", "String"),
+                        .extra_field("Product", "authorId", "String")
+                        .extra_field("Listing", "authorId", "String"),
                 ),
         ),
         (

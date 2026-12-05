@@ -21,6 +21,17 @@ use crate::naming::{
 use crate::paths::{Paths, Rt};
 use crate::source::Source;
 
+/// How an input field's default value is emitted in `FromValue`.
+#[derive(Debug, Clone)]
+pub(crate) enum DefaultExpr {
+    /// Direct Rust expression of the field's type, passed to
+    /// `artemis_server::input_field_or_else` with zero `Value` round-trip.
+    Typed(String),
+    /// Fallback GraphQL `Value` decoded through `FromValue` (for custom
+    /// scalars or mapped types whose Rust constructor is unknown).
+    Value(Value),
+}
+
 /// A struct field (or a `oneOf` variant): its GraphQL name, Rust name and
 /// type, docs and default.
 #[derive(Debug, Clone)]
@@ -28,9 +39,13 @@ pub(crate) struct FieldItem {
     pub(crate) key: String,
     pub(crate) rust: String,
     pub(crate) ty: String,
+    /// Borrowed return type for `{Type}Ref<'a>` accessors (e.g. `&'a str` or
+    /// `Option<&'a str>`) when the field can be read via `input_field_ref`
+    /// without allocating.
+    pub(crate) ref_ty: Option<String>,
     pub(crate) docs: Vec<String>,
     pub(crate) deprecated: Option<String>,
-    pub(crate) default: Option<Value>,
+    pub(crate) default: Option<DefaultExpr>,
 }
 
 #[derive(Debug)]
@@ -70,6 +85,9 @@ pub(crate) struct StructItem {
     /// `Box<Self>` appears in a recursive type: implement the conversions
     /// for it.
     pub(crate) boxed: bool,
+    /// Name of the borrowed parent view `{Type}Ref<'a>` generated alongside
+    /// this struct when it has a `{Type}Resolvers` trait.
+    pub(crate) parent_ref: Option<String>,
 }
 
 #[derive(Debug)]
@@ -124,11 +142,20 @@ pub(crate) struct Method {
     pub(crate) is_async: bool,
 }
 
+/// How a field-resolver trait receives its parent value.
+#[derive(Debug)]
+pub(crate) enum ParentParam {
+    /// Generated borrowed view `{Type}Ref<'_>` over the parent `Value`.
+    Borrowed(String),
+    /// Owned type (for `Config::map_type`) decoded via `FromValue`.
+    Owned(String),
+}
+
 #[derive(Debug)]
 pub(crate) enum TraitKind {
-    /// Field resolvers; `parent` is the parent type (`None` for roots).
+    /// Field resolvers; `parent` is `None` for roots.
     Fields {
-        parent: Option<String>,
+        parent: Option<ParentParam>,
         methods: Vec<Method>,
     },
     /// The reference resolver of an entity.
@@ -295,6 +322,7 @@ pub(crate) fn plan(
 struct Aux {
     args: HashMap<String, String>,
     fields_trait: Option<(String, String)>,
+    parent_ref: Option<String>,
     entity_trait: Option<(String, String)>,
     key: Option<String>,
 }
@@ -570,6 +598,7 @@ impl<'a> Planner<'a> {
             "register_schema",
             "input_field_or_default",
             "with_typename",
+            "unknown_abstract_type",
             "key_field",
             "missing_key",
             "one_of_error",
@@ -740,6 +769,9 @@ impl<'a> Planner<'a> {
                     let name = self.types.claim(&format!("{rust}Resolvers"));
                     let func = self.fns.claim(&format!("register_{}", snake_case(&rust)));
                     entry.fields_trait = Some((name, func));
+                    if self.model.root_operation(&t.name).is_none() && !self.mapped(&t.name) {
+                        entry.parent_ref = Some(self.types.claim(&format!("{rust}Ref")));
+                    }
                 }
             }
             if matches!(t.kind, Kind::Object | Kind::Interface) && t.is_resolvable_entity() {
@@ -808,6 +840,56 @@ impl<'a> Planner<'a> {
         }
     }
 
+    /// Borrowed return type for a `{Type}Ref<'a>` accessor when the GraphQL
+    /// field can be read zero-copy via `input_field_ref`.
+    fn ref_ty_for_graphql(&self, ty: &TypeRef) -> Option<String> {
+        let (non_null, inner) = match ty {
+            TypeRef::NonNull(inner) => (true, inner.as_ref()),
+            other => (false, other),
+        };
+        let TypeRef::Named(name) = inner else {
+            return None;
+        };
+        let borrowed = if matches!(name.as_str(), "String" | "ID")
+            && !self.config.scalars.contains_key(name)
+        {
+            "&'a str".to_owned()
+        } else {
+            let scalar = self.config.scalars.get(name)?;
+            match scalar.rust_type.trim() {
+                "String" | "::std::string::String" => "&'a str".to_owned(),
+                "Value" | "artemis_server::Value" | "::artemis_server::Value" => {
+                    format!("&'a {}", self.paths().get(Rt::Value))
+                }
+                _ => return None,
+            }
+        };
+        Some(if non_null {
+            borrowed
+        } else {
+            format!("{}<{borrowed}>", self.paths().get(Rt::Option))
+        })
+    }
+
+    /// Borrowed return type for a `Config::extra_field` on `{Type}Ref<'a>`.
+    fn ref_ty_for_extra(&self, rust_type: &str) -> Option<String> {
+        match rust_type.trim() {
+            "String" | "::std::string::String" => Some("&'a str".to_owned()),
+            "Option<String>" | "Option<::std::string::String>" => {
+                Some(format!("{}<&'a str>", self.paths().get(Rt::Option)))
+            }
+            "Value" | "artemis_server::Value" | "::artemis_server::Value" => {
+                Some(format!("&'a {}", self.paths().get(Rt::Value)))
+            }
+            "Option<Value>" | "Option<artemis_server::Value>" => Some(format!(
+                "{}<&'a {}>",
+                self.paths().get(Rt::Option),
+                self.paths().get(Rt::Value)
+            )),
+            _ => None,
+        }
+    }
+
     // ------------------------------------------------------------------
     // Items
     // ------------------------------------------------------------------
@@ -824,6 +906,130 @@ impl<'a> Planner<'a> {
         push_description(&mut docs, t.description.as_ref());
         docs.push(note);
         docs
+    }
+
+    /// Build a direct Rust expression for `value` of GraphQL type `ty` (for
+    /// `input_field_or_else`), avoiding a temporary `Value` + `FromValue`
+    /// round-trip. Returns `None` for custom scalars, mapped types, `@oneOf`
+    /// inputs, or deprecated enum variants / fields (which fall back to
+    /// `input_field_or_default`).
+    #[allow(clippy::too_many_lines)]
+    fn typed_default(&self, ty: &TypeRef, boxed: bool, value: &Value) -> Option<String> {
+        let (non_null, inner) = match ty {
+            TypeRef::NonNull(inner) => (true, inner.as_ref()),
+            other => (false, other),
+        };
+        if matches!(value, Value::Null) {
+            return (!non_null).then(|| "None".to_owned());
+        }
+        let expr = match inner {
+            TypeRef::NonNull(_) => unreachable!("nested NonNull"),
+            TypeRef::List(elem) => {
+                let items: &[Value] = match value {
+                    Value::List(items) => items.as_slice(),
+                    other => std::slice::from_ref(other),
+                };
+                if items.is_empty() {
+                    format!("{}::new()", self.paths().get(Rt::Vec))
+                } else {
+                    let rendered: Option<Vec<String>> = items
+                        .iter()
+                        .map(|item| self.typed_default(elem, false, item))
+                        .collect();
+                    format!("vec![{}]", rendered?.join(", "))
+                }
+            }
+            TypeRef::Named(name) => {
+                let raw = match name.as_str() {
+                    "Int" if !self.config.scalars.contains_key(name) => {
+                        let i = i32::try_from(value.as_i64()?).ok()?;
+                        i.to_string()
+                    }
+                    "Float" if !self.config.scalars.contains_key(name) => {
+                        let f = value.as_f64()?;
+                        format!("{f:?}")
+                    }
+                    "Boolean" if !self.config.scalars.contains_key(name) => {
+                        value.as_bool()?.to_string()
+                    }
+                    "String" | "ID" if !self.config.scalars.contains_key(name) => {
+                        let Value::String(s) = value else {
+                            return None;
+                        };
+                        format!("{s:?}.to_owned()")
+                    }
+                    _ => {
+                        if self.mapped(name) {
+                            return None;
+                        }
+                        let def = self.model.get(name)?;
+                        match def.kind {
+                            Kind::Enum => {
+                                let Value::Enum(vname) = value else {
+                                    return None;
+                                };
+                                let mut namer = Namer::pascal();
+                                let mut variant = None;
+                                for v in &def.values {
+                                    let rust = namer.claim(&rust_type_ident(&pascal_case(&v.name)));
+                                    if v.name == *vname {
+                                        if v.deprecated.is_some() {
+                                            return None;
+                                        }
+                                        variant = Some(rust);
+                                        break;
+                                    }
+                                }
+                                format!("{}::{}", self.names[name], variant?)
+                            }
+                            Kind::InputObject if !def.one_of => {
+                                let Value::Object(map) = value else {
+                                    return None;
+                                };
+                                let mut namer = Namer::snake();
+                                let mut fields = Vec::with_capacity(def.input_fields.len());
+                                for f in &def.input_fields {
+                                    if f.deprecated.is_some() {
+                                        return None;
+                                    }
+                                    let rust = namer.claim(&rust_field_ident(&snake_case(&f.name)));
+                                    let f_boxed = !self.boxed_edges.is_empty()
+                                        && self
+                                            .boxed_edges
+                                            .contains(&(def.name.clone(), f.name.clone()));
+                                    let f_expr = if let Some(v) = map.get(&f.name) {
+                                        self.typed_default(&f.ty, f_boxed, v)?
+                                    } else if let Some((def_val, _)) = &f.default {
+                                        self.typed_default(&f.ty, f_boxed, def_val)?
+                                    } else if !matches!(f.ty, TypeRef::NonNull(_)) {
+                                        "None".to_owned()
+                                    } else {
+                                        return None;
+                                    };
+                                    fields.push(format!("{rust}: {f_expr}"));
+                                }
+                                if fields.is_empty() {
+                                    format!("{} {{}}", self.names[name])
+                                } else {
+                                    format!("{} {{ {} }}", self.names[name], fields.join(", "))
+                                }
+                            }
+                            _ => return None,
+                        }
+                    }
+                };
+                if boxed {
+                    format!("{}::new({raw})", self.paths().get(Rt::Box))
+                } else {
+                    raw
+                }
+            }
+        };
+        Some(if non_null {
+            expr
+        } else {
+            format!("Some({expr})")
+        })
     }
 
     /// The fields of an input object, or (`what` = `"argument"`) the
@@ -848,7 +1054,8 @@ impl<'a> Planner<'a> {
                 } else {
                     namer.claim(&rust_field_ident(&snake_case(&v.name)))
                 };
-                let boxed = self.boxed_edges.contains(&(t.name.clone(), v.name.clone()));
+                let boxed = !self.boxed_edges.is_empty()
+                    && self.boxed_edges.contains(&(t.name.clone(), v.name.clone()));
                 // A `oneOf` variant holds the value of its (nullable) field.
                 let ty = match &v.ty {
                     TypeRef::NonNull(_) => v.ty.clone(),
@@ -863,13 +1070,22 @@ impl<'a> Planner<'a> {
                     }
                     docs.push(format!("Default: `{text}`."));
                 }
+                let default = v.default.as_ref().map(|(value, _)| {
+                    if what == "field" && !one_of {
+                        self.typed_default(&ty, boxed, value)
+                            .map_or_else(|| DefaultExpr::Value(value.clone()), DefaultExpr::Typed)
+                    } else {
+                        DefaultExpr::Value(value.clone())
+                    }
+                });
                 FieldItem {
                     key: v.name.clone(),
                     rust,
                     ty: self.ty(&ty, boxed),
+                    ref_ty: None,
                     docs,
                     deprecated: v.deprecated.clone(),
-                    default: v.default.as_ref().map(|(value, _)| value.clone()),
+                    default,
                 }
             })
             .collect()
@@ -958,10 +1174,12 @@ impl<'a> Planner<'a> {
                             fields: self.input_fields(t, &t.input_fields, t.one_of, "field"),
                             one_of: t.one_of,
                             boxed: self.boxed_types.contains(&t.name),
+                            parent_ref: None,
                         });
                     }
                     Kind::Object => {
                         let is_root = self.model.root_operation(&t.name).is_some();
+                        let has_ref = aux[&t.name].parent_ref.is_some();
                         let mut namer = Namer::snake();
                         let mut fields: Vec<FieldItem> = t
                             .fields
@@ -970,12 +1188,15 @@ impl<'a> Planner<'a> {
                             .map(|f| {
                                 let mut docs = Vec::new();
                                 push_description(&mut docs, f.description.as_ref());
-                                let boxed =
-                                    self.boxed_edges.contains(&(t.name.clone(), f.name.clone()));
+                                let boxed = !self.boxed_edges.is_empty()
+                                    && self.boxed_edges.contains(&(t.name.clone(), f.name.clone()));
                                 FieldItem {
                                     key: f.name.clone(),
                                     rust: namer.claim(&rust_field_ident(&snake_case(&f.name))),
                                     ty: self.ty(&f.ty, boxed),
+                                    ref_ty: has_ref
+                                        .then(|| self.ref_ty_for_graphql(&f.ty))
+                                        .flatten(),
                                     docs,
                                     deprecated: f.deprecated.clone(),
                                     default: None,
@@ -992,6 +1213,9 @@ impl<'a> Planner<'a> {
                                 key: extra.key.clone(),
                                 rust: namer.claim(&rust_field_ident(&snake_case(&extra.key))),
                                 ty: extra.rust_type.clone(),
+                                ref_ty: has_ref
+                                    .then(|| self.ref_ty_for_extra(&extra.rust_type))
+                                    .flatten(),
                                 docs: vec![format!(
                                     "Not in the schema: carried in the object value as `{}` for resolvers to read (`Config::extra_field`).",
                                     extra.key
@@ -1024,6 +1248,7 @@ impl<'a> Planner<'a> {
                                 fields,
                                 one_of: false,
                                 boxed: self.boxed_types.contains(&t.name),
+                                parent_ref: aux[&t.name].parent_ref.clone(),
                             });
                         }
                     }
@@ -1144,7 +1369,13 @@ impl<'a> Planner<'a> {
                 t.name
             )],
             kind: TraitKind::Fields {
-                parent: (!is_root).then(|| rust.clone()),
+                parent: if is_root {
+                    None
+                } else if let Some(ref_name) = &aux.parent_ref {
+                    Some(ParentParam::Borrowed(ref_name.clone()))
+                } else {
+                    Some(ParentParam::Owned(rust.clone()))
+                },
                 methods,
             },
         });
@@ -1344,6 +1575,7 @@ impl<'a> Planner<'a> {
                 key: name.to_owned(),
                 rust: namer.claim(&rust_field_ident(&snake_case(name))),
                 ty,
+                ref_ty: None,
                 docs: Vec::new(),
                 deprecated: None,
                 default: None,
