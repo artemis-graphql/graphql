@@ -43,7 +43,7 @@ pub mod validation;
 pub mod value;
 
 pub use dispatch::BatchDispatcher;
-pub use error::{ErrorLocation, FieldError, GraphQLError, PathSegment, SchemaError};
+pub use error::{ErrorLocation, ErrorSink, FieldError, GraphQLError, PathSegment, SchemaError};
 pub use executor::{
     ExecutionRequest, ExecutionResponse, collect_fields, execute, execute_document,
 };
