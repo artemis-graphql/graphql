@@ -22,3 +22,14 @@ artemis-bench = { workspace = true }
 criterion = { workspace = true }
 tokio = { workspace = true }
 
+[[bench]]
+name = "server"
+harness = false
+
+[[bench]]
+name = "allocs"
+harness = false
+
+[[bench]]
+name = "tail_latency"
+harness = false
