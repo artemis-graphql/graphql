@@ -97,6 +97,11 @@ impl BatchDispatcher for RequestScope {
             None => Box::pin(std::future::ready(0)),
         }
     }
+
+    #[inline]
+    fn is_active(&self) -> bool {
+        self.loaders.get().is_some()
+    }
 }
 
 #[inline]

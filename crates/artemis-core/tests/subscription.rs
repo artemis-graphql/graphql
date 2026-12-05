@@ -943,3 +943,72 @@ fn compiled_plan_panic_in_scalar_coercer_leaves_stream_finished() {
     assert!(stream.is_finished());
     assert!(matches!(support::poll_once(&mut stream), Poll::Ready(None)));
 }
+
+#[tokio::test]
+async fn resolver_only_event_scope_and_inactive_dispatcher_are_skipped_for_compiled_plan() {
+    struct ResolverOnlyScope(Arc<AtomicUsize>);
+    impl EventScope for ResolverOnlyScope {
+        fn event_context(&self, subscription_data: &RequestData) -> EventContext {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            EventContext {
+                data: subscription_data.clone(),
+                dispatcher: None,
+            }
+        }
+        fn resolver_only(&self) -> bool {
+            true
+        }
+    }
+
+    struct InactiveDispatcher(Arc<AtomicUsize>);
+    impl BatchDispatcher for InactiveDispatcher {
+        fn has_pending(&self) -> bool {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            false
+        }
+        fn dispatch(&self) -> artemis_core::BoxFuture<'_, usize> {
+            Box::pin(std::future::ready(0))
+        }
+        fn is_active(&self) -> bool {
+            false
+        }
+    }
+
+    let (tx, rx) = channel();
+    let rx = Arc::new(Mutex::new(Some(rx)));
+    let schema = SchemaBuilder::new()
+        .add_sdl("type Query { ok: Boolean } type Subscription { n: Int! }")
+        .sync_subscription("Subscription", "n", move |_| {
+            Ok(subscription::event_stream(
+                rx.lock().unwrap().take().unwrap(),
+            ))
+        })
+        .build()
+        .unwrap();
+    let scope_calls = Arc::new(AtomicUsize::new(0));
+    let pending_checks = Arc::new(AtomicUsize::new(0));
+    let mut stream = subscribe(
+        &schema,
+        ExecutionRequest::new("subscription { n }")
+            .with_event_scope(Arc::new(ResolverOnlyScope(Arc::clone(&scope_calls))))
+            .with_dispatcher(Arc::new(InactiveDispatcher(Arc::clone(&pending_checks)))),
+    )
+    .await
+    .unwrap();
+    tx.send(Value::Int(1));
+    tx.send(Value::Int(2));
+    tx.close();
+    assert_eq!(json(&stream.next().await.unwrap()), r#"{"data":{"n":1}}"#);
+    assert_eq!(json(&stream.next().await.unwrap()), r#"{"data":{"n":2}}"#);
+    assert!(stream.next().await.is_none());
+    assert_eq!(
+        scope_calls.load(Ordering::SeqCst),
+        0,
+        "resolver-only scope skipped when selection has no resolvers"
+    );
+    assert_eq!(
+        pending_checks.load(Ordering::SeqCst),
+        0,
+        "inactive subscribe-time dispatcher not driven on source polls"
+    );
+}

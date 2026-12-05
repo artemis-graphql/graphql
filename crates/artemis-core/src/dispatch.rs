@@ -22,6 +22,19 @@ pub trait BatchDispatcher: Send + Sync {
     /// Dispatch a single wave across all pending loaders, returning the total
     /// number of keys dispatched.
     fn dispatch(&self) -> BoxFuture<'_, usize>;
+
+    /// Return `true` if this dispatcher may still receive batches.
+    ///
+    /// Defaults to `true`. After `CreateSourceEventStream` completes, a
+    /// subscription's response stream only drives the request's dispatcher
+    /// while waiting on the source if `is_active()` is `true`; returning
+    /// `false` lets lazy loader scopes avoid wrapping every source poll in a
+    /// `DispatchDriver` and release unused subscription-level scope state when
+    /// the subscribe resolver took no loader.
+    #[inline]
+    fn is_active(&self) -> bool {
+        true
+    }
 }
 
 // ---------------------------------------------------------------------------

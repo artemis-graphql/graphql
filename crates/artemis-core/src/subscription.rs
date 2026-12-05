@@ -232,6 +232,17 @@ pub trait EventScope: Send + Sync {
     /// Create the context of the next event's execution from the
     /// subscription's request data.
     fn event_context(&self, subscription_data: &RequestData) -> EventContext;
+
+    /// Return `true` if this scope only supplies context for resolvers (such
+    /// as per-event dataloaders) and has no observable side effects when an
+    /// event's selection set invokes no field or type resolvers and no
+    /// instrumentation.
+    ///
+    /// Defaults to `false`, so custom scopes are always called once per event.
+    #[inline]
+    fn resolver_only(&self) -> bool {
+        false
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -911,10 +922,20 @@ where
         event_scope,
         ..
     } = request;
+    // Drop an inactive subscribe-time dispatcher (e.g. a lazy loader scope
+    // from which the subscribe resolver took no loader) so source polls need
+    // no DispatchDriver wrapper.
+    let dispatcher = dispatcher.filter(|d| d.is_active());
     let runner = if let Some(plan) = root_info.compiled_plan {
-        // The compiled plan carries all schema indices and error locations:
-        // drop `document`, `query`, `operation_name`, `variables`, `resolvers`,
-        // and `instrumentations` so idle subscribers retain minimal memory.
+        // The compiled plan carries all schema indices and error locations and
+        // invokes no resolvers or instrumentation: skip resolver-only event
+        // scopes and drop `data` when no custom event scope needs it.
+        let event_scope = event_scope.filter(|scope| !scope.resolver_only());
+        let data = if event_scope.is_some() {
+            data
+        } else {
+            RequestData::new()
+        };
         SubscriptionRunner::Compiled {
             schema,
             plan,

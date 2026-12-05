@@ -175,6 +175,11 @@ impl EventScope for EventLoaders {
             dispatcher: Some(scope),
         }
     }
+
+    #[inline]
+    fn resolver_only(&self) -> bool {
+        true
+    }
 }
 
 /// The server's schema as an owned handle (keeps the server alive while a
