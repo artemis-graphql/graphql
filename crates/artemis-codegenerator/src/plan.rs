@@ -1081,7 +1081,8 @@ impl<'a> Planner<'a> {
             if t.kind != Kind::Object {
                 continue;
             }
-            for f in &t.fields {
+            // Only a field with arguments can need `default_resolver`.
+            for f in t.fields.iter().filter(|f| !f.args.is_empty()) {
                 if self.role(t, f)
                     == (FieldRole::Property {
                         default_resolver: true,

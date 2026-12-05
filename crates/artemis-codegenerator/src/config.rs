@@ -513,6 +513,9 @@ impl Config {
     /// The configured mode of `type_name.field`: an exact coordinate wins
     /// over `type_name.*`.
     pub(crate) fn field_mode(&self, type_name: &str, field: &str) -> Option<FieldMode> {
+        if self.fields.is_empty() {
+            return None; // no coordinates to build
+        }
         self.fields
             .get(&format!("{type_name}.{field}"))
             .or_else(|| self.fields.get(&format!("{type_name}.*")))
