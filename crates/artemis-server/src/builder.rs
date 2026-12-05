@@ -706,7 +706,8 @@ impl ServerBuilder {
         self.app_data_arc(Arc::new(value))
     }
 
-    /// Register an already shared application-level value.
+    /// Register an already shared application-level value. It is looked
+    /// up as `T` (`ctx.data::<T>()`), not as `Arc<T>`.
     pub fn app_data_arc<T: Send + Sync + 'static>(mut self, value: Arc<T>) -> Self {
         self.app_types.push((TypeId::of::<T>(), type_name::<T>()));
         self.app.insert_arc(value);

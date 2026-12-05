@@ -180,6 +180,20 @@ impl IntoValue for u32 {
     }
 }
 
+/// Values above `i64::MAX` saturate (and then fail `Int` range checks).
+impl IntoValue for u64 {
+    fn into_value(self) -> Value {
+        Value::Int(i64::try_from(self).unwrap_or(i64::MAX))
+    }
+}
+
+/// Values above `i64::MAX` saturate (and then fail `Int` range checks).
+impl IntoValue for usize {
+    fn into_value(self) -> Value {
+        Value::Int(i64::try_from(self).unwrap_or(i64::MAX))
+    }
+}
+
 impl IntoValue for f64 {
     fn into_value(self) -> Value {
         Value::Float(self)
