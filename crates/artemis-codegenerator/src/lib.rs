@@ -232,6 +232,7 @@
 //! # Ok::<(), artemis_codegenerator::CodegenError>(())
 //! ```
 
+mod classify;
 mod config;
 mod emit;
 mod error;

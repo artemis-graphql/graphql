@@ -10,6 +10,7 @@ use std::fmt::Write as _;
 use artemis_core::Value;
 use artemis_parser::{self as ast, OperationType};
 
+use crate::classify::{FieldFacts, FieldRole, classify};
 use crate::config::{Config, FieldMode, Layout};
 use crate::error::Diagnostic;
 use crate::model::{self, Kind, Model, Pos, TypeDef, TypeRef};
@@ -563,16 +564,21 @@ impl<'a> Planner<'a> {
         self.config.type_map.contains_key(name)
     }
 
+    /// What `t.field` becomes (see [`classify`]).
+    fn role(&self, t: &TypeDef, field: &model::Field) -> FieldRole {
+        classify(
+            FieldFacts {
+                root: self.model.root_operation(&t.name).is_some(),
+                args: !field.args.is_empty(),
+                external: field.external,
+            },
+            self.config.field_mode(&t.name, &field.name),
+        )
+    }
+
     /// Is `t.field` a struct field (not a resolver method)?
     fn is_property(&self, t: &TypeDef, field: &model::Field) -> bool {
-        if self.model.root_operation(&t.name).is_some() {
-            return false;
-        }
-        match self.config.field_mode(&t.name, &field.name) {
-            Some(FieldMode::Resolver | FieldMode::AsyncResolver) => false,
-            Some(FieldMode::Property) => true,
-            None => field.args.is_empty() || field.external,
-        }
+        self.role(t, field).is_property()
     }
 
     /// Strongly connected components over by-value containment (struct
@@ -1016,7 +1022,11 @@ impl<'a> Planner<'a> {
                 continue;
             }
             for f in &t.fields {
-                if !f.args.is_empty() && self.is_property(t, f) && !f.external {
+                if self.role(t, f)
+                    == (FieldRole::Property {
+                        default_resolver: true,
+                    })
+                {
                     plan.properties.push((t.name.clone(), f.name.clone()));
                 }
             }
@@ -1056,8 +1066,7 @@ impl<'a> Planner<'a> {
                 deprecated: f.deprecated.clone(),
                 args,
                 ret: self.ty(&f.ty, false),
-                is_async: self.config.field_mode(&t.name, &f.name)
-                    == Some(FieldMode::AsyncResolver),
+                is_async: self.role(t, f) == (FieldRole::Method { is_async: true }),
             });
         }
         let why = if is_root {
