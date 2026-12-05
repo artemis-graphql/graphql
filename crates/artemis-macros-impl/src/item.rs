@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use proc_macro2::{Delimiter, Group, Span, TokenStream, TokenTree};
+use proc_macro2::{Delimiter, Group, Spacing, Span, TokenStream, TokenTree};
 use quote::{ToTokens, TokenStreamExt, format_ident, quote};
 use syn::parse::{Parse, ParseStream};
 use syn::spanned::Spanned;
@@ -13,6 +13,7 @@ use syn::{Attribute, Generics, Ident, ImplItem, LitStr, Path, Signature, Token, 
 use crate::args::{Args, Positional};
 use crate::check;
 use crate::diag::Errors;
+use crate::emit::{self, Callee, CratePath, lazy};
 use crate::forms::{
     EntityError, EntityKind, EntitySym, EntityType, NameRule, Naming, NamingError, Pos1,
     decide_entity, decide_naming,
@@ -130,16 +131,11 @@ impl Target {
 }
 
 /// Settings shared by every function of an expansion.
-struct Context {
-    krate: TokenStream,
+struct Context<'a> {
+    krate: CratePath<'a>,
     schema: Option<Schema>,
     /// `#[resolvers(Type)]`.
     default_type: Option<Ident>,
-}
-
-fn krate(args: &Args) -> TokenStream {
-    args.ty("crate")
-        .map_or_else(|| quote!(::artemis_server), ToTokens::to_token_stream)
 }
 
 fn load_schema(args: &Args, span: Span, errors: &mut Errors) -> Loaded {
@@ -154,7 +150,7 @@ fn target(
     marker: Marker,
     args: &Args,
     func_ident: &Ident,
-    cx: &Context,
+    cx: &Context<'_>,
     free: bool,
 ) -> syn::Result<Target> {
     let what = marker.attr();
@@ -536,86 +532,29 @@ fn check_entity(
     }
 }
 
-/// One function to register: its generated builder call.
-fn registration(
-    target: &Target,
-    f: &Func,
-    cx: &Context,
-    callee: TokenStream,
-    errors: &mut Errors,
-    ret_span: Span,
-) -> TokenStream {
-    let call = registration_call(target, f, cx, callee, errors, ret_span);
-    if f.receiver {
-        // Each closure owns its handle on the shared `self`.
-        quote! {
-            let __artemis_builder = {
-                let __artemis_this = ::std::sync::Arc::clone(&__artemis_this);
-                #call
-                __artemis_builder
-            };
-        }
-    } else {
-        call
-    }
+/// Extra validated metadata needed to emit a registration without
+/// re-validating or building intermediate `TokenStream`s.
+enum RegistrationPlan {
+    Standard,
+    Batch(func::BatchOutput),
+    Loader {
+        key: Box<Type>,
+        returns_option: bool,
+    },
 }
 
-fn registration_call(
+/// Validate registration-specific constraints for `target` and `f` before
+/// emitting tokens.
+fn plan_registration(
     target: &Target,
     f: &Func,
-    cx: &Context,
-    callee: TokenStream,
     errors: &mut Errors,
     ret_span: Span,
-) -> TokenStream {
-    let krate = &cx.krate;
-    let type_name: &str = match target {
-        Target::Root { .. } => "",
-        Target::Field { ty, .. } | Target::Entity { ty, .. } => ty.as_str(),
-    };
-    let g = Gen {
-        krate,
-        callee,
-        type_name,
-        site: target.site(),
-    };
+) -> Option<RegistrationPlan> {
     match target {
-        Target::Root { root, field, .. } => {
-            let method_name = match (root, f.is_async) {
-                (Root::Query, false) => "query",
-                (Root::Query, true) => "query_async",
-                (Root::Mutation, false) => "mutation",
-                (Root::Mutation, true) => "mutation_async",
-            };
-            let method = Ident::new(method_name, Span::call_site());
-            let closure = func::resolver_closure(&g, f);
-            quote!(let __artemis_builder = __artemis_builder.#method(#field, #closure);)
-        }
-        Target::Field { ty, field, .. } => {
-            let method = Ident::new(
-                if f.is_async {
-                    "resolver_async"
-                } else {
-                    "resolver"
-                },
-                Span::call_site(),
-            );
-            let closure = func::resolver_closure(&g, f);
-            quote!(let __artemis_builder = __artemis_builder.#method(#ty, #field, #closure);)
-        }
-        Target::Entity { ty, mode, .. } => match mode {
-            EntityMode::Single => {
-                let method = Ident::new(
-                    if f.is_async {
-                        "entity_fn_async"
-                    } else {
-                        "entity_fn"
-                    },
-                    Span::call_site(),
-                );
-                let closure = func::entity_single_closure(&g, f);
-                quote!(let __artemis_builder = __artemis_builder.#method(#ty, #closure);)
-            }
+        Target::Root { .. } | Target::Field { .. } => Some(RegistrationPlan::Standard),
+        Target::Entity { mode, .. } => match mode {
+            EntityMode::Single => Some(RegistrationPlan::Standard),
             EntityMode::Batch => {
                 let inputs = f
                     .params
@@ -627,16 +566,15 @@ fn registration_call(
                         f.ident.span(),
                         "a batch #[entity] function takes exactly one keys parameter (`Vec<K>` or `Vec<Representation>`)",
                     );
-                    return TokenStream::new();
+                    return None;
                 }
                 let Some(out) = func::batch_output(f) else {
                     errors.at(ret_span, "a batch #[entity] function returns one value per key, in order: `Vec<T>` or `Result<Vec<T>, E>`");
-                    return TokenStream::new();
+                    return None;
                 };
-                let closure = func::entity_batch_closure(&g, f, out);
-                quote!(let __artemis_builder = __artemis_builder.entity_batch(#ty, #closure);)
+                Some(RegistrationPlan::Batch(out))
             }
-            EntityMode::Loader { loader, name } => {
+            EntityMode::Loader { .. } => {
                 let (key, returns_option) = match &f.output {
                     func::Output::Plain(t) => match unwrap_named(t, "Option") {
                         Some(inner) => (inner.clone(), true),
@@ -647,25 +585,175 @@ fn registration_call(
                             ret_span,
                             "a dataloader-backed #[entity] function returns the loader key built from the key fields (or `Option<K>`)",
                         );
-                        return TokenStream::new();
+                        return None;
                     }
                 };
                 if f.is_async {
                     errors.at(f.ident.span(), "a dataloader-backed #[entity] function maps key fields to a loader key; it cannot be async");
-                    return TokenStream::new();
+                    return None;
                 }
-                let closure = func::entity_loader_closure(&g, f, returns_option);
-                match name {
-                    None => {
-                        quote!(let __artemis_builder = __artemis_builder.entity_loader::<#key, #loader>(#ty, #closure);)
-                    }
-                    Some(n) => {
-                        quote!(let __artemis_builder = __artemis_builder.entity_loader_named::<#key, #loader>(#ty, #n, #closure);)
-                    }
-                }
+                Some(RegistrationPlan::Loader {
+                    key: Box::new(key),
+                    returns_option,
+                })
             }
         },
     }
+}
+
+/// Emit one function's builder registration statement directly into `out`.
+fn emit_registration(
+    target: &Target,
+    f: &Func,
+    plan: &RegistrationPlan,
+    cx: &Context<'_>,
+    callee: Callee<'_>,
+    out: &mut TokenStream,
+) {
+    let cs = Span::call_site();
+    if f.receiver {
+        // Each closure owns its handle on the shared `self`.
+        emit::ident(out, "let", cs);
+        emit::ident(out, "__artemis_builder", cs);
+        emit::punct(out, '=', Spacing::Alone, cs);
+        emit::group(out, Delimiter::Brace, cs, |blk| {
+            emit::ident(blk, "let", cs);
+            emit::ident(blk, "__artemis_this", cs);
+            emit::punct(blk, '=', Spacing::Alone, cs);
+            emit::path(blk, &["std", "sync", "Arc", "clone"], cs);
+            emit::group(blk, Delimiter::Parenthesis, cs, |a| {
+                emit::punct(a, '&', Spacing::Alone, cs);
+                emit::ident(a, "__artemis_this", cs);
+            });
+            emit::punct(blk, ';', Spacing::Alone, cs);
+            emit_registration_call(target, f, plan, cx, callee, blk);
+            emit::ident(blk, "__artemis_builder", cs);
+        });
+        emit::punct(out, ';', Spacing::Alone, cs);
+    } else {
+        emit_registration_call(target, f, plan, cx, callee, out);
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn emit_registration_call(
+    target: &Target,
+    f: &Func,
+    plan: &RegistrationPlan,
+    cx: &Context<'_>,
+    callee: Callee<'_>,
+    out: &mut TokenStream,
+) {
+    let cs = Span::call_site();
+    let type_name: &str = match target {
+        Target::Root { .. } => "",
+        Target::Field { ty, .. } | Target::Entity { ty, .. } => ty.as_str(),
+    };
+    let g = Gen {
+        krate: cx.krate,
+        callee,
+        type_name,
+        site: target.site(),
+    };
+    emit::ident(out, "let", cs);
+    emit::ident(out, "__artemis_builder", cs);
+    emit::punct(out, '=', Spacing::Alone, cs);
+    emit::ident(out, "__artemis_builder", cs);
+    emit::punct(out, '.', Spacing::Alone, cs);
+    match target {
+        Target::Root { root, field, .. } => {
+            let method = match (root, f.is_async) {
+                (Root::Query, false) => "query",
+                (Root::Query, true) => "query_async",
+                (Root::Mutation, false) => "mutation",
+                (Root::Mutation, true) => "mutation_async",
+            };
+            emit::ident(out, method, cs);
+            emit::group(out, Delimiter::Parenthesis, cs, |args| {
+                emit::str_lit(args, field, cs);
+                emit::punct(args, ',', Spacing::Alone, cs);
+                func::emit_resolver_closure(&g, f, args);
+            });
+        }
+        Target::Field { ty, field, .. } => {
+            emit::ident(
+                out,
+                if f.is_async {
+                    "resolver_async"
+                } else {
+                    "resolver"
+                },
+                cs,
+            );
+            emit::group(out, Delimiter::Parenthesis, cs, |args| {
+                emit::str_lit(args, ty, cs);
+                emit::punct(args, ',', Spacing::Alone, cs);
+                emit::str_lit(args, field, cs);
+                emit::punct(args, ',', Spacing::Alone, cs);
+                func::emit_resolver_closure(&g, f, args);
+            });
+        }
+        Target::Entity { ty, mode, .. } => match (mode, plan) {
+            (EntityMode::Single, _) => {
+                emit::ident(
+                    out,
+                    if f.is_async {
+                        "entity_fn_async"
+                    } else {
+                        "entity_fn"
+                    },
+                    cs,
+                );
+                emit::group(out, Delimiter::Parenthesis, cs, |args| {
+                    emit::str_lit(args, ty, cs);
+                    emit::punct(args, ',', Spacing::Alone, cs);
+                    func::emit_entity_single_closure(&g, f, args);
+                });
+            }
+            (EntityMode::Batch, RegistrationPlan::Batch(batch_out)) => {
+                emit::ident(out, "entity_batch", cs);
+                emit::group(out, Delimiter::Parenthesis, cs, |args| {
+                    emit::str_lit(args, ty, cs);
+                    emit::punct(args, ',', Spacing::Alone, cs);
+                    func::emit_entity_batch_closure(&g, f, *batch_out, args);
+                });
+            }
+            (
+                EntityMode::Loader { loader, name },
+                RegistrationPlan::Loader {
+                    key,
+                    returns_option,
+                },
+            ) => {
+                emit::ident(
+                    out,
+                    if name.is_some() {
+                        "entity_loader_named"
+                    } else {
+                        "entity_loader"
+                    },
+                    cs,
+                );
+                emit::colon2(out, cs);
+                emit::punct(out, '<', Spacing::Alone, cs);
+                key.to_tokens(out);
+                emit::punct(out, ',', Spacing::Alone, cs);
+                loader.to_tokens(out);
+                emit::punct(out, '>', Spacing::Alone, cs);
+                emit::group(out, Delimiter::Parenthesis, cs, |args| {
+                    emit::str_lit(args, ty, cs);
+                    emit::punct(args, ',', Spacing::Alone, cs);
+                    if let Some(n) = name {
+                        n.to_tokens(args);
+                        emit::punct(args, ',', Spacing::Alone, cs);
+                    }
+                    func::emit_entity_loader_closure(&g, f, *returns_option, args);
+                });
+            }
+            _ => unreachable!("mismatched entity plan"),
+        },
+    }
+    emit::punct(out, ';', Spacing::Alone, cs);
 }
 
 /// The span of an item's first token (its keyword, visibility or first
@@ -734,7 +822,7 @@ impl ToTokens for RawItemFn {
             attr.to_tokens(tokens);
         }
         if self.add_allow_lint {
-            tokens.extend(quote!(#[allow(clippy::needless_pass_by_value)]));
+            emit::allow_needless_pass_by_value(tokens);
         }
         self.vis.to_tokens(tokens);
         self.sig.to_tokens(tokens);
@@ -758,7 +846,7 @@ impl ToTokens for RawImplFn {
             attr.to_tokens(tokens);
         }
         if self.add_allow_lint {
-            tokens.extend(quote!(#[allow(clippy::needless_pass_by_value)]));
+            emit::allow_needless_pass_by_value(tokens);
         }
         self.vis.to_tokens(tokens);
         self.defaultness.to_tokens(tokens);
@@ -963,13 +1051,12 @@ pub(crate) fn resolvers(attr: TokenStream, item: TokenStream) -> TokenStream {
         errors.spanned(&imp.generics, "#[resolvers] impl blocks cannot be generic");
     }
     let loaded = load_schema(&args, imp.self_ty.span(), &mut errors);
-    let tracking = loaded.tracking();
     let cx = Context {
-        krate: krate(&args),
-        schema: loaded.schema,
+        krate: CratePath::from_args(&args),
+        schema: loaded.schema.clone(),
         default_type,
     };
-    let mut stmts = Vec::with_capacity(imp.items.len());
+    let mut registered: Vec<(Target, Func, RegistrationPlan)> = Vec::with_capacity(imp.items.len());
     let mut uses_self = false;
     let mut seen: HashMap<String, Ident> = HashMap::with_capacity(imp.items.len());
     for item in &mut imp.items {
@@ -977,20 +1064,22 @@ pub(crate) fn resolvers(attr: TokenStream, item: TokenStream) -> TokenStream {
             continue;
         };
         let mut found = None;
-        let mut keep = Vec::with_capacity(method.attrs.len());
-        for attr in method.attrs.drain(..) {
-            match marker_of(&attr) {
-                Some(m) if found.is_some() => {
-                    errors.spanned(
-                        &attr,
-                        format!("{}: a method takes one registration attribute", m.attr()),
-                    );
+        if !method.attrs.is_empty() {
+            let mut keep = Vec::with_capacity(method.attrs.len());
+            for attr in method.attrs.drain(..) {
+                match marker_of(&attr) {
+                    Some(m) if found.is_some() => {
+                        errors.spanned(
+                            &attr,
+                            format!("{}: a method takes one registration attribute", m.attr()),
+                        );
+                    }
+                    Some(m) => found = Some((m, attr)),
+                    None => keep.push(attr),
                 }
-                Some(m) => found = Some((m, attr)),
-                None => keep.push(attr),
             }
+            method.attrs = keep;
         }
-        method.attrs = keep;
         let Some((marker, attr)) = found else {
             continue;
         };
@@ -1029,40 +1118,54 @@ pub(crate) fn resolvers(attr: TokenStream, item: TokenStream) -> TokenStream {
             seen.insert(coord, method.sig.ident.clone());
         }
         uses_self |= f.receiver;
-        let ident = &f.ident;
-        let stmt = registration(
-            &target,
-            &f,
-            &cx,
-            quote!(Self::#ident),
-            &mut local,
-            ret_span(&method.sig),
-        );
+        let plan = plan_registration(&target, &f, &mut local, ret_span(&method.sig));
         let ok = local.is_empty();
         if let Err(e) = local.finish() {
             errors.push(e);
         }
-        if ok && before {
-            stmts.push(stmt);
+        if ok
+            && before
+            && let Some(plan) = plan
+        {
+            registered.push((target, f, plan));
         }
     }
     let self_ty = &imp.self_ty;
-    let krate = &cx.krate;
-    let body = if errors.is_empty() {
-        let this = if uses_self {
-            quote!(let __artemis_this = ::std::sync::Arc::new(self);)
+    let krate = cx.krate;
+    let body = lazy(|out| {
+        let cs = Span::call_site();
+        if errors.is_empty() {
+            if uses_self {
+                emit::ident(out, "let", cs);
+                emit::ident(out, "__artemis_this", cs);
+                emit::punct(out, '=', Spacing::Alone, cs);
+                emit::path(out, &["std", "sync", "Arc", "new"], cs);
+                emit::group(out, Delimiter::Parenthesis, cs, |a| {
+                    emit::ident(a, "self", cs);
+                });
+                emit::punct(out, ';', Spacing::Alone, cs);
+            } else {
+                emit::ident(out, "let", cs);
+                emit::ident(out, "_", cs);
+                emit::punct(out, '=', Spacing::Alone, cs);
+                emit::ident(out, "self", cs);
+                emit::punct(out, ';', Spacing::Alone, cs);
+            }
+            for (target, f, plan) in &registered {
+                emit_registration(target, f, plan, &cx, Callee::Method(&f.ident), out);
+            }
+            emit::ident(out, "__artemis_builder", cs);
         } else {
-            quote!(let _ = self;)
-        };
-        quote! {
-            #this
-            #(#stmts)*
-            __artemis_builder
+            // Keep `register` callable so the only errors are ours.
+            emit::ident(out, "let", cs);
+            emit::ident(out, "_", cs);
+            emit::punct(out, '=', Spacing::Alone, cs);
+            emit::ident(out, "self", cs);
+            emit::punct(out, ';', Spacing::Alone, cs);
+            emit::ident(out, "__artemis_builder", cs);
         }
-    } else {
-        // Keep `register` callable so the only errors are ours.
-        quote!(let _ = self; __artemis_builder)
-    };
+    });
+    let tracking = lazy(|out| loaded.emit_tracking(out));
     let errs = errors.to_compile_errors();
     quote! {
         #imp
@@ -1103,10 +1206,9 @@ pub(crate) fn function(marker: Marker, attr: TokenStream, item: TokenStream) -> 
     // Arguments and data arrive as owned values by design.
     item_fn.add_allow_lint = true;
     let loaded = load_schema(&args, item_fn.sig.ident.span(), &mut errors);
-    let tracking = loaded.tracking();
     let cx = Context {
-        krate: krate(&args),
-        schema: loaded.schema,
+        krate: CratePath::from_args(&args),
+        schema: loaded.schema.clone(),
         default_type: None,
     };
     let target = if args_ok {
@@ -1115,7 +1217,7 @@ pub(crate) fn function(marker: Marker, attr: TokenStream, item: TokenStream) -> 
         None
     };
     let ret = ret_span(&item_fn.sig);
-    let mut stmt = TokenStream::new();
+    let mut registered: Option<(Target, Func, RegistrationPlan)> = None;
     if let Some(target) = target {
         let f = func::parse(&mut item_fn.sig, target.site(), &mut errors);
         if f.receiver {
@@ -1127,14 +1229,15 @@ pub(crate) fn function(marker: Marker, attr: TokenStream, item: TokenStream) -> 
         if let Some(schema) = &cx.schema {
             check_sdl(&target, &f, schema, &item_fn.sig.ident, &mut errors);
         }
-        let ident = &f.ident;
-        stmt = registration(&target, &f, &cx, quote!(#ident), &mut errors, ret);
+        if let Some(plan) = plan_registration(&target, &f, &mut errors, ret) {
+            registered = Some((target, f, plan));
+        }
     } else {
         // Still check (and strip) the parameters, so every problem is
         // reported at once and the function itself compiles.
         func::parse(&mut item_fn.sig, marker.fallback_site(), &mut errors);
     }
-    let krate = &cx.krate;
+    let krate = cx.krate;
     let vis = &item_fn.vis;
     let ident = &item_fn.sig.ident;
     let register = format_ident!("register_{}", ident.to_string().trim_start_matches("r#"));
@@ -1142,11 +1245,14 @@ pub(crate) fn function(marker: Marker, attr: TokenStream, item: TokenStream) -> 
         "Registers [`{ident}`] on a `ServerBuilder` (generated by `{}`): pass it to `ServerBuilder::register`.",
         marker.attr()
     );
-    let body = if errors.is_empty() {
-        stmt
-    } else {
-        TokenStream::new()
-    };
+    let body = lazy(|out| {
+        if errors.is_empty()
+            && let Some((target, f, plan)) = &registered
+        {
+            emit_registration(target, f, plan, &cx, Callee::Free(&f.ident), out);
+        }
+    });
+    let tracking = lazy(|out| loaded.emit_tracking(out));
     let errs = errors.to_compile_errors();
     quote! {
         #item_fn

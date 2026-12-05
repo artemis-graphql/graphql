@@ -11,10 +11,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
 use artemis_parser as ast;
-use proc_macro2::{Span, TokenStream};
-use quote::quote;
+use proc_macro2::{Delimiter, Spacing, Span, TokenStream};
 
 use crate::args::{Args, Value};
+use crate::emit;
 
 /// The kind of a named type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -404,19 +404,41 @@ pub(crate) struct Loaded {
 }
 
 impl Loaded {
-    /// `const _: &str = include_str!("...");` for every file the expansion
-    /// depends on, so that changing one re-runs the macros (proc macros
-    /// have no other way to declare file dependencies on stable Rust, and
-    /// Cargo does not rebuild a crate when only its `[package.metadata]`
-    /// changes).
-    pub(crate) fn tracking(&self) -> TokenStream {
+    /// Emit `const _: &str = ::core::include_str!("...");` directly into `out`
+    /// for every file the expansion depends on, so that changing one re-runs
+    /// the macros (proc macros have no other way to declare file dependencies
+    /// on stable Rust, and Cargo does not rebuild a crate when only its
+    /// `[package.metadata]` changes).
+    pub(crate) fn emit_tracking(&self, out: &mut TokenStream) {
+        let span = Span::call_site();
         let files = self
             .manifest
             .iter()
             .map(Arc::as_ref)
             .chain(self.schema.iter().flat_map(|s| s.files.iter()))
             .filter_map(|f| f.to_str());
-        quote! { #( const _: &str = ::core::include_str!(#files); )* }
+        for file in files {
+            emit::ident(out, "const", span);
+            emit::ident(out, "_", span);
+            emit::punct(out, ':', Spacing::Alone, span);
+            emit::punct(out, '&', Spacing::Alone, span);
+            emit::ident(out, "str", span);
+            emit::punct(out, '=', Spacing::Alone, span);
+            emit::path(out, &["core", "include_str"], span);
+            emit::punct(out, '!', Spacing::Alone, span);
+            emit::group(out, Delimiter::Parenthesis, span, |g| {
+                emit::str_lit(g, file, span);
+            });
+            emit::punct(out, ';', Spacing::Alone, span);
+        }
+    }
+
+    /// [`emit_tracking`](Self::emit_tracking) as a standalone `TokenStream`.
+    #[cfg(test)]
+    pub(crate) fn tracking(&self) -> TokenStream {
+        let mut out = TokenStream::new();
+        self.emit_tracking(&mut out);
+        out
     }
 }
 
