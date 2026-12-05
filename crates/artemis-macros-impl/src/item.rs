@@ -410,6 +410,18 @@ fn check_sdl(target: &Target, f: &Func, schema: &Schema, sig_ident: &Ident, erro
                 );
                 return;
             }
+            if index.subscription_root() == Some(ty.as_str()) {
+                errors.at(
+                    *ty_span,
+                    format!(
+                        "`{ty}` is the subscription root: its fields take a subscribe resolver \
+                         returning a stream of events, which these macros do not generate; \
+                         register it with `ServerBuilder::subscription` (and map events with \
+                         `ServerBuilder::subscription_event`)"
+                    ),
+                );
+                return;
+            }
             let found = info.field(field);
             if found.is_none() {
                 errors.at(
