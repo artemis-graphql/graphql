@@ -35,3 +35,15 @@ hyper = { workspace = true, features = ["client", "http1"] }
 hyper-util = { workspace = true, features = ["client-legacy", "http1", "tokio"] }
 tokio = { workspace = true, features = ["net"] }
 tower = { workspace = true, features = ["util"] }
+
+[[bench]]
+name = "axum"
+harness = false
+
+[[bench]]
+name = "allocs"
+harness = false
+
+[[bench]]
+name = "tail_latency"
+harness = false

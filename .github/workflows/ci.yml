@@ -29,11 +29,20 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      # Optional features are off in the workspace build above.
+      - name: Run Clippy with optional features
+        run: |
+          cargo clippy -p artemis-axum --all-targets --features graphiql -- -D warnings
+          cargo clippy -p artemis-example-subgraph --all-targets --features graphiql -- -D warnings
+
       - name: Run unit and integration tests
         run: cargo test --workspace
 
       - name: Run doc tests
         run: cargo test --workspace --doc
+
+      - name: Run tests with optional features
+        run: cargo test -p artemis-axum --features graphiql
 
       - name: Verify benchmarks compile in profiling profile
         run: cargo check --workspace --benches --profile profiling
