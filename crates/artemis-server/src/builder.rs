@@ -11,8 +11,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use artemis_core::{
-    FieldResolver, FnTypeResolver, Instrumentation, RequestData, ResolverRegistry, ScalarCoercer,
-    Schema, SchemaBuilder, TypeDef, TypeResolver, Value, is_builtin_scalar, is_introspection_type,
+    FieldResolver, FnTypeResolver, Instrumentation, RequestData, ResolveContext, ResolveFuture,
+    ResolverRegistry, ScalarCoercer, Schema, SchemaBuilder, Stream, SubscriptionResolver, TypeDef,
+    TypeResolver, Value, is_builtin_scalar, is_introspection_type,
 };
 use artemis_dataloader::{BatchLoader, DataLoader, LoaderConfig};
 use artemis_federation::{
@@ -39,6 +40,7 @@ use crate::resolver::{AsyncFn, PropertyResolver, SyncFn, TryAsyncFn};
 use crate::scalar::FnScalar;
 use crate::sdl::{Kind, SchemaIndex, SdlSource, read_path};
 use crate::server::{FederationInfo, Server, ServerInner};
+use crate::subscription::{IntoEvent, SubscribeAsyncFn, SubscribeFn};
 use crate::value::IntoValue;
 
 /// Whether the server builds a federation subgraph.
@@ -137,13 +139,32 @@ impl Target {
 }
 
 type MakeResolver = Box<dyn FnOnce(&Arc<Shared>) -> Arc<dyn FieldResolver>>;
+type MakeSubscriber = Box<dyn FnOnce(&Arc<Shared>) -> Arc<dyn SubscriptionResolver>>;
 type InstallScalar = Box<dyn FnOnce(&Arc<Shared>, SchemaBuilder) -> SchemaBuilder>;
 type InstallTypeResolver = Box<dyn FnOnce(&mut ResolverRegistry)>;
+
+/// What a field registration is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FieldKind {
+    /// A field resolver (not allowed on root subscription fields).
+    Resolver,
+    /// The per-event step of a root subscription field
+    /// ([`ServerBuilder::subscription_event`]).
+    SubscriptionEvent,
+}
 
 struct FieldRegistration {
     target: Target,
     field: String,
+    kind: FieldKind,
     make: MakeResolver,
+}
+
+/// A subscribe resolver registration.
+struct SubscriberRegistration {
+    target: Target,
+    field: String,
+    make: MakeSubscriber,
 }
 
 struct EntityRegistration {
@@ -227,6 +248,7 @@ pub struct ServerBuilder {
     federation: FederationMode,
     requirements: ResolverRequirements,
     fields: Vec<FieldRegistration>,
+    subscribers: Vec<SubscriberRegistration>,
     defaults: Vec<(Target, String)>,
     type_resolvers: Vec<(String, InstallTypeResolver)>,
     scalars: Vec<(String, InstallScalar)>,
@@ -325,10 +347,21 @@ impl ServerBuilder {
     // Field resolvers
     // ------------------------------------------------------------------
 
-    fn push_field(mut self, target: Target, field: impl Into<String>, make: MakeResolver) -> Self {
+    fn push_field(self, target: Target, field: impl Into<String>, make: MakeResolver) -> Self {
+        self.push_field_kind(target, field, FieldKind::Resolver, make)
+    }
+
+    fn push_field_kind(
+        mut self,
+        target: Target,
+        field: impl Into<String>,
+        kind: FieldKind,
+        make: MakeResolver,
+    ) -> Self {
         self.fields.push(FieldRegistration {
             target,
             field: field.into(),
+            kind,
             make,
         });
         self
@@ -575,6 +608,201 @@ impl ServerBuilder {
             field_name,
             Box::new(move |shared| {
                 Arc::new(TryAsyncFn {
+                    f,
+                    shared: Arc::clone(shared),
+                })
+            }),
+        )
+    }
+
+    // ------------------------------------------------------------------
+    // Subscriptions
+    // ------------------------------------------------------------------
+
+    fn push_subscriber(
+        mut self,
+        target: Target,
+        field: impl Into<String>,
+        make: MakeSubscriber,
+    ) -> Self {
+        self.subscribers.push(SubscriberRegistration {
+            target,
+            field: field.into(),
+            make,
+        });
+        self
+    }
+
+    /// Register the subscribe resolver of root subscription field
+    /// `field_name`: it creates the field's source stream for each
+    /// subscription (the graphql-java `DataFetcher` returning a
+    /// `Publisher`). Every item the stream yields is one event: by default
+    /// the event is the field's value, executed with the operation's
+    /// selection set like a query result (register
+    /// [`subscription_event`](Self::subscription_event) to map it first).
+    ///
+    /// The stream is any `Stream` whose items are values ([`IntoValue`]) or
+    /// `Result<T, E>` with `E: Into<Error>`: an `Err` item ends the
+    /// subscription with one response carrying the (mapped) error. An `Err`
+    /// from the closure is a request error: the subscription does not start.
+    /// Errors in both places go through the server's error mapping and
+    /// masking.
+    ///
+    /// The [`Ctx`] is the subscription's: arguments, application and request
+    /// data, and a dataloader scope for loads made while subscribing. Each
+    /// event is then executed with fresh dataloaders (see
+    /// [`Server::subscribe`]). Every root subscription field needs one of
+    /// these (checked at startup); a field resolver on a root subscription
+    /// field is a startup error.
+    ///
+    /// ```
+    /// use artemis_server::{Server, stream};
+    ///
+    /// let server = Server::builder()
+    ///     .sdl("type Query { ok: Boolean } type Subscription { ticks(count: Int!): Int! }")
+    ///     .query("ok", |_| Ok(true))
+    ///     .subscription("ticks", |ctx| {
+    ///         let count: i64 = ctx.arg("count")?;
+    ///         Ok(stream::iter(0..count))
+    ///     })
+    ///     .build()
+    ///     .unwrap();
+    /// ```
+    pub fn subscription<F, S>(self, field_name: impl Into<String>, f: F) -> Self
+    where
+        F: Fn(Ctx<'_>) -> Result<S, Error> + Send + Sync + 'static,
+        S: Stream + Send + 'static,
+        S::Item: IntoEvent,
+    {
+        self.push_subscriber(
+            Target::Root(OperationType::Subscription),
+            field_name,
+            Box::new(move |shared| {
+                Arc::new(SubscribeFn {
+                    f,
+                    shared: Arc::clone(shared),
+                    _stream: PhantomData,
+                })
+            }),
+        )
+    }
+
+    /// Register an async subscribe resolver for root subscription field
+    /// `field_name` (a setup that awaits, such as connecting to a message
+    /// broker). Take what the future needs from the [`Ctx`] before the
+    /// `async move` block. See [`subscription`](Self::subscription).
+    pub fn subscription_async<F, Fut, S>(self, field_name: impl Into<String>, f: F) -> Self
+    where
+        F: Fn(Ctx<'_>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<S, Error>> + Send + 'static,
+        S: Stream + Send + 'static,
+        S::Item: IntoEvent,
+    {
+        self.push_subscriber(
+            Target::Root(OperationType::Subscription),
+            field_name,
+            Box::new(move |shared| {
+                Arc::new(SubscribeAsyncFn {
+                    f,
+                    shared: Arc::clone(shared),
+                    _stream: PhantomData,
+                })
+            }),
+        )
+    }
+
+    /// Register an async subscribe resolver whose synchronous setup (reading
+    /// arguments, data and loaders from [`Ctx`]) may fail before creating
+    /// the future (see [`try_resolver_async`](Self::try_resolver_async)).
+    pub fn try_subscription_async<F, Fut, S, E>(self, field_name: impl Into<String>, f: F) -> Self
+    where
+        F: Fn(Ctx<'_>) -> Result<Fut, Error> + Send + Sync + 'static,
+        Fut: Future<Output = Result<S, E>> + Send + 'static,
+        S: Stream + Send + 'static,
+        S::Item: IntoEvent,
+        E: Into<Error> + 'static,
+    {
+        self.subscription_async(field_name, move |ctx| {
+            let fut = f(ctx);
+            async move {
+                match fut {
+                    Ok(fut) => fut.await.map_err(Into::into),
+                    Err(e) => Err(e),
+                }
+            }
+        })
+    }
+
+    /// Register any `artemis-core` [`SubscriptionResolver`] for
+    /// `type_name.field_name`, which must be a root subscription field (the
+    /// escape hatch, like [`field_resolver`](Self::field_resolver)).
+    pub fn subscription_resolver(
+        self,
+        type_name: impl Into<String>,
+        field_name: impl Into<String>,
+        resolver: impl SubscriptionResolver + 'static,
+    ) -> Self {
+        let resolver: Arc<dyn SubscriptionResolver> = Arc::new(resolver);
+        self.push_subscriber(
+            Target::Type(type_name.into()),
+            field_name,
+            Box::new(move |_| resolver),
+        )
+    }
+
+    /// Register the optional per-event step of root subscription field
+    /// `field_name`: it maps each source event (its [`Ctx::parent`]) to the
+    /// field's value, with the field's arguments and the event's
+    /// dataloaders. Errors are field errors of that event's response (the
+    /// subscription goes on). Requires a subscribe resolver for the field
+    /// ([`subscription`](Self::subscription)).
+    ///
+    /// ```
+    /// use artemis_server::{Server, Value, stream};
+    ///
+    /// let server = Server::builder()
+    ///     .sdl("type Query { ok: Boolean } type Subscription { greetings: String! }")
+    ///     .query("ok", |_| Ok(true))
+    ///     .subscription("greetings", |_| Ok(stream::iter(["Ada", "Grace"])))
+    ///     .subscription_event("greetings", |ctx| {
+    ///         let name = ctx.parent().as_str().unwrap_or_default();
+    ///         Ok(format!("Hello, {name}!"))
+    ///     })
+    ///     .build()
+    ///     .unwrap();
+    /// ```
+    pub fn subscription_event<F, T>(self, field_name: impl Into<String>, f: F) -> Self
+    where
+        F: Fn(Ctx<'_>) -> Result<T, Error> + Send + Sync + 'static,
+        T: IntoValue + 'static,
+    {
+        self.push_field_kind(
+            Target::Root(OperationType::Subscription),
+            field_name,
+            FieldKind::SubscriptionEvent,
+            Box::new(move |shared| {
+                Arc::new(SyncFn {
+                    f,
+                    shared: Arc::clone(shared),
+                })
+            }),
+        )
+    }
+
+    /// Register an async per-event step for root subscription field
+    /// `field_name` (see [`subscription_event`](Self::subscription_event)).
+    pub fn subscription_event_async<F, Fut, T>(self, field_name: impl Into<String>, f: F) -> Self
+    where
+        F: Fn(Ctx<'_>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<T, Error>> + Send + 'static,
+        T: IntoValue + 'static,
+    {
+        self.push_field_kind(
+            Target::Root(OperationType::Subscription),
+            field_name,
+            FieldKind::SubscriptionEvent,
+            Box::new(move |shared| {
+                Arc::new(AsyncFn {
                     f,
                     shared: Arc::clone(shared),
                 })
@@ -1098,7 +1326,65 @@ impl ServerBuilder {
                     .at(format!("{type_name}.{}", reg.field)),
                 );
             }
-            keep.push(count == 1 && v.check_field(type_name, &reg.field));
+            keep.push(
+                count == 1
+                    && v.check_field(type_name, &reg.field)
+                    && v.check_field_kind(type_name, &reg.field, reg.kind),
+            );
+        }
+
+        // Subscribe resolvers: on root subscription fields only, one each.
+        let mut keep_subscribers = Vec::with_capacity(self.subscribers.len());
+        let mut subscribed: HashMap<(&str, &str), usize> = HashMap::new();
+        for reg in &self.subscribers {
+            let Some(type_name) = v.resolve_target(&reg.target, &reg.field) else {
+                keep_subscribers.push(false);
+                continue;
+            };
+            let count = {
+                let count = subscribed
+                    .entry((type_name, reg.field.as_str()))
+                    .or_insert(0);
+                *count += 1;
+                *count
+            };
+            if count == 2 {
+                v.diags.push(
+                    Diagnostic::new(
+                        DiagnosticCode::DuplicateResolver,
+                        "more than one subscribe resolver is registered for this field; register \
+                         exactly one",
+                    )
+                    .at(format!("{type_name}.{}", reg.field)),
+                );
+            }
+            keep_subscribers.push(
+                count == 1
+                    && v.check_field(type_name, &reg.field)
+                    && v.check_subscription_root(type_name, &reg.field),
+            );
+        }
+        // An event resolver needs the field's subscribe resolver.
+        if schema_known {
+            for (reg, kept) in self.fields.iter().zip(&keep) {
+                if !*kept || reg.kind != FieldKind::SubscriptionEvent {
+                    continue;
+                }
+                let Some(type_name) = index.root(OperationType::Subscription) else {
+                    continue;
+                };
+                if !subscribed.contains_key(&(type_name, reg.field.as_str())) {
+                    v.diags.push(
+                        Diagnostic::new(
+                            DiagnosticCode::MissingSubscribeResolver,
+                            "an event resolver is registered but no subscribe resolver creates \
+                             the field's source stream (register one with \
+                             ServerBuilder::subscription)",
+                        )
+                        .at(format!("{type_name}.{}", reg.field)),
+                    );
+                }
+            }
         }
 
         let mut defaulted: HashSet<(&str, &str)> = HashSet::new();
@@ -1117,16 +1403,41 @@ impl ServerBuilder {
                 );
                 continue;
             }
-            if v.check_field(type_name, field) {
+            if v.check_field(type_name, field)
+                && v.check_field_kind(type_name, field, FieldKind::Resolver)
+            {
                 defaulted.insert((type_name, field.as_str()));
             }
         }
         if schema_known {
             let has_resolver = |t: &str, f: &str| seen.contains_key(&(t, f));
-            v.check_required(self.requirements, &has_resolver, &defaulted);
+            let has_subscriber = |t: &str, f: &str| subscribed.contains_key(&(t, f));
+            v.check_required(
+                self.requirements,
+                &has_resolver,
+                &has_subscriber,
+                &defaulted,
+            );
         }
         drop(defaulted);
         drop(seen);
+        drop(subscribed);
+        let resolved_subscribers: Vec<_> = self
+            .subscribers
+            .into_iter()
+            .zip(keep_subscribers)
+            .filter(|(_, keep)| *keep)
+            .map(|(reg, _)| {
+                let type_name = match reg.target {
+                    Target::Type(t) => t,
+                    Target::Root(op) => index
+                        .root(op)
+                        .expect("a kept registration's root type exists")
+                        .to_owned(),
+                };
+                (type_name, reg.field, reg.make)
+            })
+            .collect();
         let resolved_fields: Vec<_> = self
             .fields
             .into_iter()
@@ -1301,6 +1612,9 @@ impl ServerBuilder {
         for (t, f, make) in resolved_fields {
             registry.register_field_arc(t, f, make(&shared));
         }
+        for (t, f, make) in resolved_subscribers {
+            registry.register_subscription_arc(t, f, make(&shared));
+        }
         for install in type_resolvers {
             install(&mut registry);
         }
@@ -1435,6 +1749,7 @@ fn apply_wirings(
 ) {
     let wiring_for = |name: &str| wirings.iter().find(|(n, _)| n == name).map(|(_, w)| w);
     let query = schema.query_type_name().to_owned();
+    let subscription = schema.subscription_type_name().map(str::to_owned);
     let mut updates = Vec::new();
     for (type_name, def) in schema.types().iter() {
         let TypeDef::Object(object) = def else {
@@ -1468,7 +1783,15 @@ fn apply_wirings(
                         .resolvers()
                         .get_field(type_name, &field.name)
                         .cloned()
-                        .unwrap_or_else(|| Arc::new(PropertyResolver))
+                        .unwrap_or_else(|| {
+                            if subscription.as_deref() == Some(type_name.as_str()) {
+                                // Without an event resolver the event is the
+                                // root subscription field's value.
+                                Arc::new(EventValue)
+                            } else {
+                                Arc::new(PropertyResolver)
+                            }
+                        })
                 });
                 let site = DirectiveSite {
                     schema,
@@ -1496,6 +1819,17 @@ fn apply_wirings(
     let registry = schema.resolvers_mut();
     for (t, f, r) in updates {
         registry.register_field_arc(t, f, r);
+    }
+}
+
+/// The per-event step a root subscription field has without an event
+/// resolver: the event (the parent value) is the field's value. Directive
+/// wirings on root subscription fields wrap it.
+struct EventValue;
+
+impl FieldResolver for EventValue {
+    fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+        ResolveFuture::Ready(Ok(ctx.parent.clone()))
     }
 }
 
@@ -1600,6 +1934,54 @@ impl<'a> Verifier<'a> {
         true
     }
 
+    /// `true` unless a field registration of `kind` contradicts whether
+    /// `type_name` is the subscription root.
+    fn check_field_kind(&mut self, type_name: &str, field: &str, kind: FieldKind) -> bool {
+        if !self.known {
+            return true;
+        }
+        let on_subscription_root = self.index.root(OperationType::Subscription) == Some(type_name);
+        let (code, message) = match (kind, on_subscription_root) {
+            (FieldKind::Resolver, true) => (
+                DiagnosticCode::SubscriptionFieldResolver,
+                "this is a root subscription field, whose values come from a source stream: \
+                 register a subscribe resolver with ServerBuilder::subscription (and, to map each \
+                 event, ServerBuilder::subscription_event) instead of a field resolver",
+            ),
+            (FieldKind::SubscriptionEvent, false) => (
+                DiagnosticCode::NotASubscriptionField,
+                "event resolvers are registered on root subscription fields; this field is not \
+                 one (register a field resolver instead)",
+            ),
+            _ => return true,
+        };
+        self.diags
+            .push(Diagnostic::new(code, message).at(format!("{type_name}.{field}")));
+        false
+    }
+
+    /// `true` if `type_name` is the subscription root (where subscribe
+    /// resolvers belong).
+    fn check_subscription_root(&mut self, type_name: &str, field: &str) -> bool {
+        if !self.known || self.index.root(OperationType::Subscription) == Some(type_name) {
+            return true;
+        }
+        let message = match self.index.root(OperationType::Subscription) {
+            Some(root) => format!(
+                "subscribe resolvers are registered on root subscription fields (type \
+                 \"{root}\"); this field is not one (register a field resolver instead)"
+            ),
+            None => "subscribe resolvers are registered on root subscription fields, and the \
+                     schema has no subscription root type (register a field resolver instead)"
+                .to_owned(),
+        };
+        self.diags.push(
+            Diagnostic::new(DiagnosticCode::NotASubscriptionField, message)
+                .at(format!("{type_name}.{field}")),
+        );
+        false
+    }
+
     fn is_external(&self, directives: &[String]) -> bool {
         if !self.federated {
             return false;
@@ -1614,10 +1996,34 @@ impl<'a> Verifier<'a> {
         &mut self,
         req: ResolverRequirements,
         has_resolver: &dyn Fn(&str, &str) -> bool,
+        has_subscriber: &dyn Fn(&str, &str) -> bool,
         defaulted: &HashSet<(&str, &str)>,
     ) {
+        let subscription_root = self.index.root(OperationType::Subscription);
         for (type_name, t) in self.index.types() {
             if t.kind != Kind::Object {
+                continue;
+            }
+            if subscription_root == Some(type_name) {
+                // Root subscription fields need a subscribe resolver, not a
+                // field resolver (a field resolver there is reported by
+                // `check_field_kind`).
+                if !req.root_fields {
+                    continue;
+                }
+                for f in &t.fields {
+                    if !has_subscriber(type_name, &f.name) {
+                        self.diags.push(
+                            Diagnostic::new(
+                                DiagnosticCode::MissingSubscribeResolver,
+                                "no subscribe resolver is registered: a subscription field's \
+                                 events come from a source stream (register one with \
+                                 ServerBuilder::subscription)",
+                            )
+                            .at(format!("{type_name}.{}", f.name)),
+                        );
+                    }
+                }
                 continue;
             }
             let is_root = self.index.is_root(type_name);

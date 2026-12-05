@@ -1,0 +1,193 @@
+//! Subscriptions: adapters from server-style subscribe closures to
+//! `artemis-core`'s [`SubscriptionResolver`], and the per-event scope.
+//!
+//! What lives how long:
+//!
+//! - **Per subscription:** the [`crate::Request`]'s data and extensions, the
+//!   application data, and the request scope the subscribe resolver runs in
+//!   (with its own dataloaders, for loads made while setting up the
+//!   stream). They are created once by [`crate::Server::subscribe`] and live
+//!   until the response stream is dropped.
+//! - **Per event:** each source event is executed with a fresh request scope
+//!   ([`EventLoaders`]): a new dataloader registry, so loads are batched
+//!   within the event and nothing is served from an earlier event's cache
+//!   (entities do not go stale over a long subscription, and loaded values
+//!   are released after each event: the graphql-java / DGS rule). The
+//!   request data and extensions are the subscription's.
+
+use std::marker::PhantomData;
+use std::ops::Deref;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+
+use artemis_core::{
+    EventContext, EventScope, FieldError, RequestData, ResolveContext, Schema, Stream,
+    SubscribeFuture, SubscriptionResolver, Value,
+};
+
+use crate::context::{Ctx, RequestScope, Shared};
+use crate::error::Error;
+use crate::server::ServerInner;
+use crate::value::IntoValue;
+
+/// A boxed source stream of `T` events, the return type for subscribe
+/// functions that name their stream type (for example generated resolver
+/// traits): `Send`, `'static`, each item an event or an [`Error`] that ends
+/// the subscription. Any `Stream` of [`IntoEvent`] items works with
+/// [`crate::ServerBuilder::subscription`]; this alias is one of them.
+pub type EventStream<T> = Pin<Box<dyn Stream<Item = Result<T, Error>> + Send + 'static>>;
+
+/// The response stream of a subscription (see [`crate::Server::subscribe`]):
+/// `artemis-core`'s [`artemis_core::ResponseStream`], owning everything it
+/// needs (`'static`, `Send`), so a transport can move it to its own task.
+pub type ResponseStream = artemis_core::ResponseStream<'static>;
+
+/// An item of a subscription's source stream: an event value, or a
+/// `Result` whose error ends the subscription.
+///
+/// Implemented for every [`IntoValue`] type (an infallible source) and for
+/// `Result<T, E>` with `T: IntoValue` and `E: Into<Error>`.
+pub trait IntoEvent {
+    /// The event's value, or the error that ends the stream.
+    fn into_event(self) -> Result<Value, Error>;
+}
+
+impl<T: IntoValue> IntoEvent for T {
+    #[inline]
+    fn into_event(self) -> Result<Value, Error> {
+        Ok(self.into_value())
+    }
+}
+
+impl<T: IntoValue, E: Into<Error>> IntoEvent for Result<T, E> {
+    #[inline]
+    fn into_event(self) -> Result<Value, Error> {
+        self.map(IntoValue::into_value).map_err(Into::into)
+    }
+}
+
+/// A user source stream mapped to `artemis-core`'s event items, with errors
+/// through the server's error policy (mapping and masking).
+struct MapEvents<S> {
+    inner: Pin<Box<S>>,
+    shared: Arc<Shared>,
+}
+
+impl<S> Stream for MapEvents<S>
+where
+    S: Stream,
+    S::Item: IntoEvent,
+{
+    type Item = Result<Value, FieldError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match self.inner.as_mut().poll_next(cx) {
+            Poll::Ready(Some(item)) => Poll::Ready(Some(
+                item.into_event().map_err(|e| self.shared.policy.map(e)),
+            )),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+fn map_events<S>(stream: S, shared: &Arc<Shared>) -> artemis_core::EventStream
+where
+    S: Stream + Send + 'static,
+    S::Item: IntoEvent,
+{
+    Box::pin(MapEvents {
+        inner: Box::pin(stream),
+        shared: Arc::clone(shared),
+    })
+}
+
+/// A synchronous subscribe closure: `Fn(Ctx) -> Result<S, Error>`.
+pub(crate) struct SubscribeFn<F, S> {
+    pub(crate) f: F,
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) _stream: PhantomData<fn() -> S>,
+}
+
+impl<F, S> SubscriptionResolver for SubscribeFn<F, S>
+where
+    F: Fn(Ctx<'_>) -> Result<S, Error> + Send + Sync,
+    S: Stream + Send + 'static,
+    S::Item: IntoEvent,
+{
+    fn subscribe<'a>(&'a self, ctx: ResolveContext<'a>) -> SubscribeFuture<'a> {
+        SubscribeFuture::Ready(match (self.f)(Ctx::new(ctx, &self.shared)) {
+            Ok(stream) => Ok(map_events(stream, &self.shared)),
+            Err(e) => Err(self.shared.policy.map(e)),
+        })
+    }
+}
+
+/// An async subscribe closure: `Fn(Ctx) -> impl Future<Output =
+/// Result<S, Error>> + Send + 'static`.
+pub(crate) struct SubscribeAsyncFn<F, S> {
+    pub(crate) f: F,
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) _stream: PhantomData<fn() -> S>,
+}
+
+impl<F, Fut, S> SubscriptionResolver for SubscribeAsyncFn<F, S>
+where
+    F: Fn(Ctx<'_>) -> Fut + Send + Sync,
+    Fut: Future<Output = Result<S, Error>> + Send + 'static,
+    S: Stream + Send + 'static,
+    S::Item: IntoEvent,
+{
+    fn subscribe<'a>(&'a self, ctx: ResolveContext<'a>) -> SubscribeFuture<'a> {
+        let fut = (self.f)(Ctx::new(ctx, &self.shared));
+        let shared = &self.shared;
+        SubscribeFuture::pending(async move {
+            match fut.await {
+                Ok(stream) => Ok(map_events(stream, shared)),
+                Err(e) => Err(shared.policy.map(e)),
+            }
+        })
+    }
+}
+
+/// The per-event scope of a server with dataloaders: a fresh registry (and
+/// batch dispatcher) for every event.
+pub(crate) struct EventLoaders {
+    pub(crate) shared: Arc<Shared>,
+}
+
+impl EventScope for EventLoaders {
+    fn event_context(&self, subscription_data: &RequestData) -> EventContext {
+        let mut data = subscription_data.clone();
+        let extensions = data
+            .get::<RequestScope>()
+            .map(|s| s.extensions.clone())
+            .unwrap_or_default();
+        let scope = Arc::new(RequestScope {
+            loaders: self.shared.new_loader_registry(&data),
+            extensions,
+        });
+        data.insert_arc(Arc::clone(&scope));
+        EventContext {
+            data,
+            dispatcher: Some(scope),
+        }
+    }
+}
+
+/// The server's schema as an owned handle (keeps the server alive while a
+/// subscription streams).
+pub(crate) struct ServerSchema(pub(crate) Arc<ServerInner>);
+
+impl Deref for ServerSchema {
+    type Target = Schema;
+
+    fn deref(&self) -> &Schema {
+        &self.0.schema
+    }
+}

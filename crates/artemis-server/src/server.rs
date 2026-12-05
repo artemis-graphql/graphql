@@ -11,6 +11,7 @@ use artemis_federation::SubgraphMetadata;
 use crate::builder::ServerBuilder;
 use crate::context::{RequestScope, Shared};
 use crate::error::{Error, ErrorPolicy};
+use crate::subscription::{EventLoaders, ResponseStream, ServerSchema};
 
 /// The response to a [`Request`]: `artemis-core`'s spec-shaped execution
 /// response (`data`, `errors`, `extensions`), serialisable with
@@ -152,7 +153,7 @@ impl Server {
         }
     }
 
-    /// Execute `request`.
+    /// Execute `request`: a query or a mutation, answered with one response.
     ///
     /// Each call gets its own request scope: a fresh dataloader registry
     /// (so concurrent requests never share caches or batches), the
@@ -160,9 +161,84 @@ impl Server {
     /// the executor's batch dispatcher, which fires one wave of batches
     /// whenever the current level of resolvers has yielded.
     ///
+    /// A **subscription** operation is not executed: it returns a stream of
+    /// responses, so the response is a request error (no `data`, message
+    /// [`artemis_core::SUBSCRIPTION_NEEDS_STREAM`]) telling the caller to use
+    /// [`Server::subscribe`]. No subscribe resolver runs.
+    ///
     /// The returned future is `Send` and does not depend on any async
     /// runtime.
     pub async fn execute(&self, request: Request) -> Response {
+        let exec = self.execution_request(request);
+        execute(&self.inner.schema, exec).await
+    }
+
+    /// Run `request` as a stream of responses: the entry point for
+    /// streaming transports (WebSocket, SSE).
+    ///
+    /// - A **subscription** subscribes now: its subscribe resolver (see
+    ///   [`crate::ServerBuilder::subscription`]) creates the source stream,
+    ///   and the returned [`ResponseStream`] yields one response per source
+    ///   event (mapped by the field's event resolver, if any), executed
+    ///   like a query: field errors and null propagation per event.
+    /// - A **query** or **mutation** executes now; its response is the only
+    ///   item of the stream.
+    /// - A request error (parse, validation, variables, arguments, or the
+    ///   subscribe resolver failing, with its error mapped and masked like
+    ///   any resolver error) is `Err`: no stream is created.
+    ///
+    /// The request's data and extensions, and a request scope for the
+    /// subscribe resolver's own loads, live as long as the stream. Every
+    /// event is executed in a fresh request scope: new dataloaders (so loads
+    /// batch within the event and nothing is served from an earlier event's
+    /// cache), the subscription's data and extensions. A source item that is
+    /// an error ends the stream with one response carrying it.
+    ///
+    /// Dropping (or [closing](artemis_core::ResponseStream::close)) the
+    /// stream cancels the subscription: the source stream, any event in
+    /// flight and the subscription's scope are dropped at once. The stream
+    /// is `'static` and `Send` and keeps the server alive; it does not depend
+    /// on any async runtime.
+    ///
+    /// ```
+    /// use artemis_server::{Request, Server, stream};
+    ///
+    /// let server = Server::builder()
+    ///     .sdl("type Query { ok: Boolean } type Subscription { countdown(from: Int!): Int! }")
+    ///     .query("ok", |_| Ok(true))
+    ///     .subscription("countdown", |ctx| {
+    ///         let from: i64 = ctx.arg("from")?;
+    ///         Ok(stream::iter((0..=from).rev()))
+    ///     })
+    ///     .build()
+    ///     .expect("valid server");
+    ///
+    /// let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    /// rt.block_on(async {
+    ///     let mut events = server
+    ///         .subscribe(Request::new("subscription { countdown(from: 1) }"))
+    ///         .await
+    ///         .expect("subscribed");
+    ///     assert_eq!(events.next().await.unwrap().to_json_string(), r#"{"data":{"countdown":1}}"#);
+    ///     assert_eq!(events.next().await.unwrap().to_json_string(), r#"{"data":{"countdown":0}}"#);
+    ///     assert!(events.next().await.is_none());
+    /// });
+    /// ```
+    #[allow(clippy::result_large_err)] // the request error is the response itself
+    pub async fn subscribe(&self, request: Request) -> Result<ResponseStream, Response> {
+        let mut exec = self.execution_request(request);
+        if !self.inner.shared.loaders.is_empty() {
+            exec.event_scope = Some(Arc::new(EventLoaders {
+                shared: Arc::clone(&self.inner.shared),
+            }));
+        }
+        artemis_core::subscribe(ServerSchema(Arc::clone(&self.inner)), exec).await
+    }
+
+    /// Turn `request` into `artemis-core`'s request with its request scope
+    /// (`spec/RequestScope.tla`): skipped when there is nothing to put in it
+    /// (no loaders, no extensions).
+    fn execution_request(&self, request: Request) -> ExecutionRequest {
         let Request {
             query,
             operation_name,
@@ -195,7 +271,7 @@ impl Server {
             exec.instrumentations
                 .clone_from(&self.inner.instrumentations);
         }
-        execute(&self.inner.schema, exec).await
+        exec
     }
 
     /// The executable schema.
