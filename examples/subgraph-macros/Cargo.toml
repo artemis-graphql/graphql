@@ -1,0 +1,31 @@
+[package]
+name = "artemis-example-subgraph-macros"
+description = "The example inventory subgraph written with artemis-macros instead of hand-written registrations; tested for equivalence with artemis-example-subgraph"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+# The schema every macro of this crate is checked against at compile time.
+[package.metadata.artemis]
+schema = "../subgraph/schema/inventory.graphql"
+
+[dependencies]
+artemis-axum = { workspace = true }
+artemis-dataloader = { workspace = true }
+# The store, dataloaders, domain error and `DateTime` coercion are shared
+# with the hand-written example; only the registrations differ.
+artemis-example-subgraph = { path = "../subgraph" }
+artemis-server = { workspace = true, features = ["macros"] }
+axum = { workspace = true, features = ["http1", "tokio"] }
+tokio = { workspace = true, features = ["net", "signal"] }
+
+[dev-dependencies]
+artemis-core = { workspace = true }
+bytes = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, features = ["client-legacy", "http1", "tokio"] }
