@@ -1,0 +1,1501 @@
+//! [`ServerBuilder`]: SDL, registrations, and startup verification.
+
+use std::any::{TypeId, type_name};
+use std::collections::{HashMap, HashSet};
+use std::error::Error as StdError;
+use std::fmt::Write as _;
+use std::future::Future;
+use std::hash::Hash;
+use std::marker::PhantomData;
+use std::path::Path;
+use std::sync::Arc;
+
+use artemis_core::{
+    FieldResolver, FnTypeResolver, Instrumentation, RequestData, ResolverRegistry, ScalarCoercer,
+    Schema, SchemaBuilder, TypeDef, TypeResolver, Value, is_builtin_scalar, is_introspection_type,
+};
+use artemis_dataloader::{BatchLoader, DataLoader, LoaderConfig};
+use artemis_federation::{
+    EntityResolver, FederationDirective, FederationError, Representation,
+    RepresentationEntityResolver, SubgraphBuilder, SubgraphMetadata, transform,
+};
+use artemis_parser::{self as ast, OperationType};
+
+use crate::context::{Ctx, EntityCtx, Shared};
+use crate::diagnostics::{BuildError, Diagnostic, DiagnosticCode, hint};
+use crate::directive::{DirectiveLocation, DirectiveSite, DirectiveWiring};
+use crate::entity::{EntityBatchFn, EntityFn, LoaderEntity};
+use crate::error::{Error, ErrorPolicy, InternalErrorHook, MapperFn, ToFieldError, mapper_for};
+use crate::loaders::{LoaderFactory, LoaderKey};
+use crate::resolver::{AsyncFn, PropertyResolver, SyncFn};
+use crate::scalar::FnScalar;
+use crate::sdl::{Kind, SchemaIndex, SdlSource, read_path};
+use crate::server::{FederationInfo, Server, ServerInner};
+use crate::value::IntoValue;
+
+/// Whether the server builds a federation subgraph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FederationMode {
+    /// A subgraph if the SDL links the federation spec
+    /// (`@link(url: "https://specs.apollo.dev/federation/v2.x")`) or uses
+    /// `@key` / `@extends` (federation v1); a plain GraphQL schema otherwise.
+    #[default]
+    Auto,
+    /// Always a federation subgraph (a schema without a federation `@link`
+    /// is a federation v1 subgraph).
+    Enabled,
+    /// Always a plain GraphQL schema.
+    Disabled,
+}
+
+/// Which fields must have a resolver, checked at startup.
+///
+/// A field without a registered resolver is served by the default property
+/// resolver, which reads the field's name from the parent object value
+/// (graphql-java's `PropertyDataFetcher`). That cannot work for:
+///
+/// - **root fields** (`Query`, `Mutation`, `Subscription`): there is no
+///   parent object, so a missing resolver always returns `null`;
+/// - **fields with arguments**: the property resolver ignores arguments,
+///   so a field declaring them almost certainly needs code.
+///
+/// These are required by default (as Spring GraphQL's schema inspection
+/// and DGS's root-field checks report them). Federation `@external` fields
+/// are never required — their values come from the representation. Mark a
+/// field that really is served by its parent's property with
+/// [`ServerBuilder::default_resolver`].
+///
+/// In a federation subgraph every entity type with a resolvable `@key`
+/// needs an entity resolver ([`ResolverRequirements::entity_resolvers`]);
+/// use [`ServerBuilder::entity_from_representation`] for entities whose
+/// fields all come from the representation or from field resolvers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct ResolverRequirements {
+    /// Every root operation field needs a resolver (default `true`).
+    pub root_fields: bool,
+    /// Every object field declaring arguments needs a resolver (default
+    /// `true`).
+    pub fields_with_arguments: bool,
+    /// Every resolvable entity type needs an entity resolver (default
+    /// `true`).
+    pub entity_resolvers: bool,
+    /// Every custom scalar declared in the SDL needs an implementation
+    /// (default `false`: a custom scalar without one passes values through
+    /// unchanged, which suits JSON-like scalars).
+    pub scalar_coercers: bool,
+}
+
+impl Default for ResolverRequirements {
+    fn default() -> Self {
+        Self {
+            root_fields: true,
+            fields_with_arguments: true,
+            entity_resolvers: true,
+            scalar_coercers: false,
+        }
+    }
+}
+
+impl ResolverRequirements {
+    /// No requirements: only registrations that do not match the schema fail
+    /// the build.
+    pub const fn none() -> Self {
+        Self {
+            root_fields: false,
+            fields_with_arguments: false,
+            entity_resolvers: false,
+            scalar_coercers: false,
+        }
+    }
+}
+
+/// Which type a field registration targets.
+enum Target {
+    Type(String),
+    Root(OperationType),
+}
+
+impl Target {
+    fn describe(&self) -> String {
+        match self {
+            Self::Type(t) => t.clone(),
+            Self::Root(op) => format!("<{} root>", op.as_str()),
+        }
+    }
+}
+
+type MakeResolver = Box<dyn FnOnce(&Arc<ErrorPolicy>) -> Arc<dyn FieldResolver>>;
+type MakeEntity = Box<dyn FnOnce(&Arc<ErrorPolicy>) -> Arc<dyn EntityResolver>>;
+type InstallScalar = Box<dyn FnOnce(&Arc<ErrorPolicy>, SchemaBuilder) -> SchemaBuilder>;
+type InstallTypeResolver = Box<dyn FnOnce(&mut ResolverRegistry)>;
+
+struct FieldRegistration {
+    target: Target,
+    field: String,
+    make: MakeResolver,
+}
+
+struct EntityRegistration {
+    type_name: String,
+    needs_loader: Option<LoaderKey>,
+    make: MakeEntity,
+}
+
+/// Builds a [`Server`]: load SDL, register resolvers and everything else
+/// against type and field names, then [`build`](ServerBuilder::build),
+/// which verifies every registration against the schema and fails with all
+/// problems at once.
+///
+/// Registration calls are plain, explicit method calls taking type and
+/// field names; `artemis-macros` and `artemis-codegenerator` generate the
+/// same calls.
+#[derive(Default)]
+#[must_use]
+pub struct ServerBuilder {
+    sources: Vec<SdlSource>,
+    read_errors: Vec<Diagnostic>,
+    federation: FederationMode,
+    requirements: ResolverRequirements,
+    fields: Vec<FieldRegistration>,
+    defaults: Vec<(Target, String)>,
+    type_resolvers: Vec<(String, InstallTypeResolver)>,
+    scalars: Vec<(String, InstallScalar)>,
+    directives: Vec<(String, Arc<dyn DirectiveWiring>)>,
+    entities: Vec<EntityRegistration>,
+    loaders: Vec<LoaderFactory>,
+    app: RequestData,
+    app_types: Vec<(TypeId, &'static str)>,
+    mappers: Vec<(TypeId, &'static str, Arc<MapperFn>)>,
+    expose_internal: bool,
+    internal_hook: Option<Arc<InternalErrorHook>>,
+    instrumentations: Vec<Arc<dyn Instrumentation>>,
+}
+
+impl ServerBuilder {
+    /// An empty builder.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    // ------------------------------------------------------------------
+    // SDL
+    // ------------------------------------------------------------------
+
+    /// Add an SDL document. Call it several times for multi-file schemas;
+    /// all documents are merged (types may be extended across documents).
+    pub fn sdl(mut self, sdl: impl Into<String>) -> Self {
+        let name = format!("sdl #{}", self.sources.len() + 1);
+        self.sources.push(SdlSource {
+            name,
+            text: sdl.into(),
+        });
+        self
+    }
+
+    /// Add an SDL document with a name used in diagnostics.
+    pub fn sdl_named(mut self, name: impl Into<String>, sdl: impl Into<String>) -> Self {
+        self.sources.push(SdlSource {
+            name: name.into(),
+            text: sdl.into(),
+        });
+        self
+    }
+
+    /// Add an SDL file, or every `.graphql` / `.graphqls` / `.gql` file
+    /// under a directory (recursively, in path order). Read errors are
+    /// reported by [`ServerBuilder::build`].
+    pub fn sdl_file(mut self, path: impl AsRef<Path>) -> Self {
+        read_path(path.as_ref(), &mut self.sources, &mut self.read_errors);
+        self
+    }
+
+    /// Add several SDL files or directories.
+    pub fn sdl_files<P: AsRef<Path>>(mut self, paths: impl IntoIterator<Item = P>) -> Self {
+        for p in paths {
+            read_path(p.as_ref(), &mut self.sources, &mut self.read_errors);
+        }
+        self
+    }
+
+    /// Choose whether the schema is a federation subgraph (default:
+    /// [`FederationMode::Auto`]).
+    pub fn federation(mut self, mode: FederationMode) -> Self {
+        self.federation = mode;
+        self
+    }
+
+    /// Choose which fields must have resolvers (see
+    /// [`ResolverRequirements`]).
+    pub fn requirements(mut self, requirements: ResolverRequirements) -> Self {
+        self.requirements = requirements;
+        self
+    }
+
+    // ------------------------------------------------------------------
+    // Field resolvers
+    // ------------------------------------------------------------------
+
+    fn push_field(mut self, target: Target, field: impl Into<String>, make: MakeResolver) -> Self {
+        self.fields.push(FieldRegistration {
+            target,
+            field: field.into(),
+            make,
+        });
+        self
+    }
+
+    /// Register a synchronous resolver for `type_name.field_name`.
+    ///
+    /// ```
+    /// # use artemis_server::{Server, Value};
+    /// let server = Server::builder()
+    ///     .sdl("type Query { greeting(name: String!): String! }")
+    ///     .resolver("Query", "greeting", |ctx| {
+    ///         let name: String = ctx.arg("name")?;
+    ///         Ok(format!("Hello, {name}!"))
+    ///     })
+    ///     .build()
+    ///     .unwrap();
+    /// ```
+    pub fn resolver<F, T>(
+        self,
+        type_name: impl Into<String>,
+        field_name: impl Into<String>,
+        f: F,
+    ) -> Self
+    where
+        F: Fn(Ctx<'_>) -> Result<T, Error> + Send + Sync + 'static,
+        T: IntoValue + 'static,
+    {
+        self.push_field(
+            Target::Type(type_name.into()),
+            field_name,
+            Box::new(move |policy| {
+                Arc::new(SyncFn {
+                    f,
+                    policy: Arc::clone(policy),
+                })
+            }),
+        )
+    }
+
+    /// Register an async resolver for `type_name.field_name`. Take what the
+    /// future needs from the [`Ctx`] (arguments, [`Ctx::data_arc`],
+    /// [`Ctx::loader`]) before the `async move` block.
+    pub fn resolver_async<F, Fut, T>(
+        self,
+        type_name: impl Into<String>,
+        field_name: impl Into<String>,
+        f: F,
+    ) -> Self
+    where
+        F: Fn(Ctx<'_>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<T, Error>> + Send + 'static,
+        T: IntoValue + 'static,
+    {
+        self.push_field(
+            Target::Type(type_name.into()),
+            field_name,
+            Box::new(move |policy| {
+                Arc::new(AsyncFn {
+                    f,
+                    policy: Arc::clone(policy),
+                })
+            }),
+        )
+    }
+
+    /// Register any `artemis-core` [`FieldResolver`] for
+    /// `type_name.field_name` (the escape hatch for resolvers that borrow
+    /// from the context across an await).
+    pub fn field_resolver(
+        self,
+        type_name: impl Into<String>,
+        field_name: impl Into<String>,
+        resolver: impl FieldResolver + 'static,
+    ) -> Self {
+        let resolver: Arc<dyn FieldResolver> = Arc::new(resolver);
+        self.push_field(
+            Target::Type(type_name.into()),
+            field_name,
+            Box::new(move |_| resolver),
+        )
+    }
+
+    /// Register a synchronous resolver on the query root type (whatever it
+    /// is named).
+    pub fn query<F, T>(self, field_name: impl Into<String>, f: F) -> Self
+    where
+        F: Fn(Ctx<'_>) -> Result<T, Error> + Send + Sync + 'static,
+        T: IntoValue + 'static,
+    {
+        self.root_sync(OperationType::Query, field_name, f)
+    }
+
+    /// Register an async resolver on the query root type.
+    pub fn query_async<F, Fut, T>(self, field_name: impl Into<String>, f: F) -> Self
+    where
+        F: Fn(Ctx<'_>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<T, Error>> + Send + 'static,
+        T: IntoValue + 'static,
+    {
+        self.root_async(OperationType::Query, field_name, f)
+    }
+
+    /// Register a synchronous resolver on the mutation root type. Mutation
+    /// root fields run one after another, in document order.
+    pub fn mutation<F, T>(self, field_name: impl Into<String>, f: F) -> Self
+    where
+        F: Fn(Ctx<'_>) -> Result<T, Error> + Send + Sync + 'static,
+        T: IntoValue + 'static,
+    {
+        self.root_sync(OperationType::Mutation, field_name, f)
+    }
+
+    /// Register an async resolver on the mutation root type.
+    pub fn mutation_async<F, Fut, T>(self, field_name: impl Into<String>, f: F) -> Self
+    where
+        F: Fn(Ctx<'_>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<T, Error>> + Send + 'static,
+        T: IntoValue + 'static,
+    {
+        self.root_async(OperationType::Mutation, field_name, f)
+    }
+
+    fn root_sync<F, T>(self, op: OperationType, field_name: impl Into<String>, f: F) -> Self
+    where
+        F: Fn(Ctx<'_>) -> Result<T, Error> + Send + Sync + 'static,
+        T: IntoValue + 'static,
+    {
+        self.push_field(
+            Target::Root(op),
+            field_name,
+            Box::new(move |policy| {
+                Arc::new(SyncFn {
+                    f,
+                    policy: Arc::clone(policy),
+                })
+            }),
+        )
+    }
+
+    fn root_async<F, Fut, T>(self, op: OperationType, field_name: impl Into<String>, f: F) -> Self
+    where
+        F: Fn(Ctx<'_>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<T, Error>> + Send + 'static,
+        T: IntoValue + 'static,
+    {
+        self.push_field(
+            Target::Root(op),
+            field_name,
+            Box::new(move |policy| {
+                Arc::new(AsyncFn {
+                    f,
+                    policy: Arc::clone(policy),
+                })
+            }),
+        )
+    }
+
+    /// Declare that `type_name.field_name` is served by the default
+    /// property resolver, satisfying [`ResolverRequirements`] for it.
+    pub fn default_resolver(
+        mut self,
+        type_name: impl Into<String>,
+        field_name: impl Into<String>,
+    ) -> Self {
+        self.defaults
+            .push((Target::Type(type_name.into()), field_name.into()));
+        self
+    }
+
+    /// Register a [`TypeResolver`] for an interface or union. Without one,
+    /// the concrete type is read from the value's `__typename` field.
+    pub fn type_resolver(
+        mut self,
+        abstract_type: impl Into<String>,
+        resolver: impl TypeResolver + 'static,
+    ) -> Self {
+        let name = abstract_type.into();
+        let registered = name.clone();
+        self.type_resolvers.push((
+            name,
+            Box::new(move |registry: &mut ResolverRegistry| {
+                registry.register_type_resolver(registered, resolver);
+            }),
+        ));
+        self
+    }
+
+    /// Register a closure `(value, abstract_type, request_data) ->
+    /// Option<concrete type name>` as a type resolver.
+    pub fn type_resolver_fn<F>(self, abstract_type: impl Into<String>, f: F) -> Self
+    where
+        F: Fn(&Value, &str, &RequestData) -> Option<String> + Send + Sync + 'static,
+    {
+        self.type_resolver(abstract_type, FnTypeResolver(f))
+    }
+
+    // ------------------------------------------------------------------
+    // Scalars and directives
+    // ------------------------------------------------------------------
+
+    /// Register the implementation of custom scalar `name`.
+    pub fn scalar(
+        mut self,
+        name: impl Into<String>,
+        coercer: impl ScalarCoercer + 'static,
+    ) -> Self {
+        let name = name.into();
+        let registered = name.clone();
+        self.scalars.push((
+            name,
+            Box::new(move |_, builder: SchemaBuilder| builder.scalar_coercer(registered, coercer)),
+        ));
+        self
+    }
+
+    /// Register custom scalar `name` from two closures: `serialize` turns
+    /// a resolver's value into the wire value; `parse` validates and
+    /// converts client input. Return [`Error::new`] for invalid input — the
+    /// message reaches the client.
+    pub fn scalar_fn<S, P>(mut self, name: impl Into<String>, serialize: S, parse: P) -> Self
+    where
+        S: Fn(&Value) -> Result<Value, Error> + Send + Sync + 'static,
+        P: Fn(&Value) -> Result<Value, Error> + Send + Sync + 'static,
+    {
+        let name = name.into();
+        let registered = name.clone();
+        self.scalars.push((
+            name,
+            Box::new(move |policy, builder: SchemaBuilder| {
+                builder.scalar_coercer(
+                    registered,
+                    FnScalar {
+                        serialize,
+                        parse,
+                        policy: Arc::clone(policy),
+                    },
+                )
+            }),
+        ));
+        self
+    }
+
+    /// Register a [`DirectiveWiring`] for schema directive `@name` (without
+    /// the `@`). The directive must be declared in the SDL.
+    pub fn directive(mut self, name: impl Into<String>, wiring: impl DirectiveWiring) -> Self {
+        self.directives.push((name.into(), Arc::new(wiring)));
+        self
+    }
+
+    // ------------------------------------------------------------------
+    // Federation entities
+    // ------------------------------------------------------------------
+
+    fn push_entity(
+        mut self,
+        type_name: impl Into<String>,
+        needs_loader: Option<LoaderKey>,
+        make: MakeEntity,
+    ) -> Self {
+        self.entities.push(EntityRegistration {
+            type_name: type_name.into(),
+            needs_loader,
+            make,
+        });
+        self
+    }
+
+    /// Register any `artemis-federation` [`EntityResolver`] for entity
+    /// type `type_name`; it receives every representation of the type in a
+    /// request as one batch.
+    pub fn entity(
+        self,
+        type_name: impl Into<String>,
+        resolver: impl EntityResolver + 'static,
+    ) -> Self {
+        let resolver: Arc<dyn EntityResolver> = Arc::new(resolver);
+        self.push_entity(type_name, None, Box::new(move |_| resolver))
+    }
+
+    /// Register a synchronous per-representation entity resolver. Return
+    /// `Ok(Value::Null)` (or `Ok(None)`) for an entity that does not exist.
+    pub fn entity_fn<F, T>(self, type_name: impl Into<String>, f: F) -> Self
+    where
+        F: Fn(EntityCtx<'_>, Representation) -> Result<T, Error> + Send + Sync + 'static,
+        T: IntoValue + 'static,
+    {
+        self.push_entity(
+            type_name,
+            None,
+            Box::new(move |policy| {
+                Arc::new(EntityFn {
+                    f,
+                    policy: Arc::clone(policy),
+                })
+            }),
+        )
+    }
+
+    /// Register an async batch entity resolver: one call per request with
+    /// every representation of the type, returning one result per
+    /// representation in the same order.
+    pub fn entity_batch<F, Fut, T>(self, type_name: impl Into<String>, f: F) -> Self
+    where
+        F: Fn(EntityCtx<'_>, Vec<Representation>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Vec<Result<T, Error>>, Error>> + Send + 'static,
+        T: IntoValue + 'static,
+    {
+        self.push_entity(
+            type_name,
+            None,
+            Box::new(move |policy| {
+                Arc::new(EntityBatchFn {
+                    f,
+                    policy: Arc::clone(policy),
+                })
+            }),
+        )
+    }
+
+    /// Back entity type `type_name` with this request's `DataLoader<K, L>`
+    /// (which must be registered with [`ServerBuilder::loader`]): `key`
+    /// projects a representation to a loader key, the batch goes through
+    /// one `load_many`, and keys the loader does not return resolve to
+    /// `null`. A representation `key` returns `None` for fails with
+    /// `BAD_USER_INPUT`.
+    ///
+    /// ```ignore
+    /// builder.entity_loader::<String, ProductLoader>("Product", |rep| {
+    ///     rep.get("id").and_then(Value::as_str).map(str::to_owned)
+    /// })
+    /// ```
+    pub fn entity_loader<K, L>(
+        self,
+        type_name: impl Into<String>,
+        key: impl Fn(&Representation) -> Option<K> + Send + Sync + 'static,
+    ) -> Self
+    where
+        K: Eq + Hash + Clone + Send + Sync + 'static,
+        L: BatchLoader<K> + 'static,
+        L::Value: IntoValue,
+        L::Error: Into<Error>,
+    {
+        self.push_entity(
+            type_name,
+            Some(LoaderKey::of::<K, L>()),
+            Box::new(move |policy| {
+                Arc::new(LoaderEntity::<K, L, _> {
+                    key,
+                    name: None,
+                    policy: Arc::clone(policy),
+                    _types: PhantomData,
+                })
+            }),
+        )
+    }
+
+    /// Like [`ServerBuilder::entity_loader`], with the loader registered
+    /// under `loader_name`.
+    pub fn entity_loader_named<K, L>(
+        self,
+        type_name: impl Into<String>,
+        loader_name: impl Into<String>,
+        key: impl Fn(&Representation) -> Option<K> + Send + Sync + 'static,
+    ) -> Self
+    where
+        K: Eq + Hash + Clone + Send + Sync + 'static,
+        L: BatchLoader<K> + 'static,
+        L::Value: IntoValue,
+        L::Error: Into<Error>,
+    {
+        let loader_name = loader_name.into();
+        self.push_entity(
+            type_name,
+            Some(LoaderKey::Named(loader_name.clone())),
+            Box::new(move |policy| {
+                Arc::new(LoaderEntity::<K, L, _> {
+                    key,
+                    name: Some(loader_name),
+                    policy: Arc::clone(policy),
+                    _types: PhantomData,
+                })
+            }),
+        )
+    }
+
+    /// Resolve entity type `type_name` to its representation itself: for
+    /// entities whose fields all come from the representation or from field
+    /// resolvers on the type (which receive the representation as parent).
+    pub fn entity_from_representation(self, type_name: impl Into<String>) -> Self {
+        self.entity(type_name, RepresentationEntityResolver)
+    }
+
+    // ------------------------------------------------------------------
+    // Dataloaders
+    // ------------------------------------------------------------------
+
+    /// Register a dataloader: `factory` runs once per request and its
+    /// loader is reached with [`Ctx::loader::<K, L>`](Ctx::loader). Batches
+    /// are dispatched by the executor whenever the current level of
+    /// resolvers has yielded, never by a timer.
+    pub fn loader<K, L, F>(self, factory: F) -> Self
+    where
+        K: Eq + Hash + Clone + Send + Sync + 'static,
+        L: BatchLoader<K> + 'static,
+        F: Fn() -> DataLoader<K, L> + Send + Sync + 'static,
+    {
+        self.loader_with_context(move |_| factory())
+    }
+
+    /// Register a dataloader whose factory sees the request's data (for
+    /// loaders scoped to the caller, e.g. per tenant or per user).
+    pub fn loader_with_context<K, L, F>(mut self, factory: F) -> Self
+    where
+        K: Eq + Hash + Clone + Send + Sync + 'static,
+        L: BatchLoader<K> + 'static,
+        F: Fn(&RequestData) -> DataLoader<K, L> + Send + Sync + 'static,
+    {
+        self.loaders.push(LoaderFactory::typed(factory));
+        self
+    }
+
+    /// Register a dataloader under `name` (for several loaders of the same
+    /// type), reached with [`Ctx::loader_named`].
+    pub fn loader_named<K, L, F>(mut self, name: impl Into<String>, factory: F) -> Self
+    where
+        K: Eq + Hash + Clone + Send + Sync + 'static,
+        L: BatchLoader<K> + 'static,
+        F: Fn() -> DataLoader<K, L> + Send + Sync + 'static,
+    {
+        self.loaders
+            .push(LoaderFactory::named(name.into(), move |_: &RequestData| {
+                factory()
+            }));
+        self
+    }
+
+    /// Register a cloneable [`BatchLoader`] with the default
+    /// [`LoaderConfig`]: each request gets `DataLoader::new(loader.clone())`.
+    pub fn batch_loader<K, L>(self, loader: L) -> Self
+    where
+        K: Eq + Hash + Clone + Send + Sync + 'static,
+        L: BatchLoader<K> + Clone + 'static,
+    {
+        self.loader(move || DataLoader::new(loader.clone()))
+    }
+
+    /// Register a cloneable [`BatchLoader`] with `config`.
+    pub fn batch_loader_with_config<K, L>(self, loader: L, config: LoaderConfig) -> Self
+    where
+        K: Eq + Hash + Clone + Send + Sync + 'static,
+        L: BatchLoader<K> + Clone + 'static,
+    {
+        self.loader(move || DataLoader::with_config(loader.clone(), config.clone()))
+    }
+
+    // ------------------------------------------------------------------
+    // Application data and errors
+    // ------------------------------------------------------------------
+
+    /// Register an application-level value shared by every request,
+    /// reached with [`Ctx::data`] / [`Ctx::data_arc`].
+    pub fn app_data<T: Send + Sync + 'static>(self, value: T) -> Self {
+        self.app_data_arc(Arc::new(value))
+    }
+
+    /// Register an already shared application-level value.
+    pub fn app_data_arc<T: Send + Sync + 'static>(mut self, value: Arc<T>) -> Self {
+        self.app_types.push((TypeId::of::<T>(), type_name::<T>()));
+        self.app.insert_arc(value);
+        self
+    }
+
+    /// Map error type `E` (anywhere in a returned error's source chain)
+    /// with its [`ToFieldError`] implementation.
+    pub fn map_error<E: ToFieldError>(self) -> Self {
+        self.error_mapper(|e: &E| e.to_field_error())
+    }
+
+    /// Map error type `E` with `f` (for error types you do not own).
+    pub fn error_mapper<E, F>(mut self, f: F) -> Self
+    where
+        E: StdError + 'static,
+        F: Fn(&E) -> artemis_core::FieldError + Send + Sync + 'static,
+    {
+        self.mappers
+            .push((TypeId::of::<E>(), type_name::<E>(), mapper_for(f)));
+        self
+    }
+
+    /// Send internal error messages to clients instead of the generic
+    /// `"Internal server error"` (default `false`; enable in development).
+    pub fn expose_internal_errors(mut self, expose: bool) -> Self {
+        self.expose_internal = expose;
+        self
+    }
+
+    /// Called with every internal error no mapper claimed (e.g. to log it).
+    pub fn on_internal_error(
+        mut self,
+        hook: impl Fn(&(dyn StdError + 'static)) + Send + Sync + 'static,
+    ) -> Self {
+        self.internal_hook = Some(Arc::new(hook));
+        self
+    }
+
+    /// Add an `artemis-core` [`Instrumentation`] to every request.
+    pub fn instrumentation(mut self, instrumentation: impl Instrumentation + 'static) -> Self {
+        self.instrumentations.push(Arc::new(instrumentation));
+        self
+    }
+
+    // ------------------------------------------------------------------
+    // Build
+    // ------------------------------------------------------------------
+
+    /// Build the schema, verify every registration against it, and return
+    /// the [`Server`] — or a [`BuildError`] listing every problem found.
+    #[allow(clippy::too_many_lines)]
+    pub fn build(self) -> Result<Server, BuildError> {
+        let mut diags = self.read_errors;
+        if self.sources.is_empty() && diags.is_empty() {
+            diags.push(Diagnostic::new(
+                DiagnosticCode::NoSchema,
+                "no SDL was added (use ServerBuilder::sdl or ServerBuilder::sdl_file)",
+            ));
+        }
+
+        // 1. Parse every source; report every syntax error.
+        let mut docs = Vec::with_capacity(self.sources.len());
+        let mut syntax_ok = true;
+        for src in &self.sources {
+            match ast::parse_type_system(&src.text).into_result() {
+                Ok(doc) => docs.push(doc),
+                Err(errors) => {
+                    syntax_ok = false;
+                    for e in errors {
+                        diags.push(
+                            Diagnostic::new(
+                                DiagnosticCode::SdlSyntax,
+                                format!(
+                                    "{} ({}:{})",
+                                    e.message, e.location.line, e.location.column
+                                ),
+                            )
+                            .at(src.name.clone()),
+                        );
+                    }
+                }
+            }
+        }
+        // Checking registrations against a partially parsed schema would
+        // only produce noise; they are checked once the SDL parses.
+        let schema_known = syntax_ok && !docs.is_empty();
+        let index = SchemaIndex::new(&docs);
+
+        // 2. Federation.
+        let federated = match self.federation {
+            FederationMode::Auto => index.federation_detected,
+            FederationMode::Enabled => true,
+            FederationMode::Disabled => false,
+        };
+        let mut transform_ok = true;
+        let metadata: Option<SubgraphMetadata> = if federated && schema_known {
+            match transform(docs.clone()) {
+                Ok(t) => Some(t.metadata),
+                Err(e) => {
+                    transform_ok = false;
+                    push_federation_diags(&mut diags, e);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        // 3. Verify registrations.
+        let mut v = Verifier {
+            index: &index,
+            known: schema_known,
+            federated,
+            metadata: metadata.as_ref(),
+            diags: &mut diags,
+        };
+
+        let mut resolved_fields = Vec::with_capacity(self.fields.len());
+        let mut seen: HashMap<(String, String), usize> = HashMap::new();
+        for reg in self.fields {
+            let Some(type_name) = v.resolve_target(&reg.target, &reg.field) else {
+                continue;
+            };
+            let count = seen
+                .entry((type_name.clone(), reg.field.clone()))
+                .or_insert(0);
+            *count += 1;
+            if *count == 2 {
+                v.diags.push(
+                    Diagnostic::new(
+                        DiagnosticCode::DuplicateResolver,
+                        "more than one resolver is registered for this field; register exactly one",
+                    )
+                    .at(format!("{type_name}.{}", reg.field)),
+                );
+            }
+            if *count > 1 || !v.check_field(&type_name, &reg.field) {
+                continue;
+            }
+            resolved_fields.push((type_name, reg.field, reg.make));
+        }
+
+        let mut defaulted: HashSet<(String, String)> = HashSet::new();
+        for (target, field) in &self.defaults {
+            let Some(type_name) = v.resolve_target(target, field) else {
+                continue;
+            };
+            if seen.contains_key(&(type_name.clone(), field.clone())) {
+                v.diags.push(
+                    Diagnostic::new(
+                        DiagnosticCode::DuplicateResolver,
+                        "the field has a resolver and is also declared as served by the default \
+                         property resolver",
+                    )
+                    .at(format!("{type_name}.{field}")),
+                );
+                continue;
+            }
+            if v.check_field(&type_name, field) {
+                defaulted.insert((type_name, field.clone()));
+            }
+        }
+        let has_resolver = |t: &str, f: &str| seen.contains_key(&(t.to_owned(), f.to_owned()));
+        if schema_known {
+            v.check_required(self.requirements, &has_resolver, &defaulted);
+        }
+
+        let mut seen_type_resolvers = HashSet::new();
+        let mut type_resolvers = Vec::new();
+        for (name, install) in self.type_resolvers {
+            if !seen_type_resolvers.insert(name.clone()) {
+                v.diags.push(
+                    Diagnostic::new(
+                        DiagnosticCode::DuplicateTypeResolver,
+                        "more than one type resolver is registered for this type",
+                    )
+                    .at(name),
+                );
+                continue;
+            }
+            if v.check_abstract(&name) {
+                type_resolvers.push(install);
+            }
+        }
+
+        let mut seen_scalars = HashSet::new();
+        let mut scalars = Vec::new();
+        for (name, install) in self.scalars {
+            if !seen_scalars.insert(name.clone()) {
+                v.diags.push(
+                    Diagnostic::new(
+                        DiagnosticCode::DuplicateScalar,
+                        "more than one implementation is registered for this scalar",
+                    )
+                    .at(name),
+                );
+                continue;
+            }
+            if v.check_scalar(&name) {
+                scalars.push(install);
+            }
+        }
+        if schema_known && self.requirements.scalar_coercers {
+            v.check_scalars_implemented(&seen_scalars);
+        }
+
+        let mut seen_loaders = HashSet::new();
+        for factory in &self.loaders {
+            if !seen_loaders.insert(factory.key.clone()) {
+                v.diags.push(Diagnostic::new(
+                    DiagnosticCode::DuplicateLoader,
+                    format!("dataloader {} is registered more than once", factory.key),
+                ));
+            }
+        }
+
+        let mut entities = Vec::new();
+        let mut seen_entities = HashSet::new();
+        if !federated && !self.entities.is_empty() {
+            let names: Vec<_> = self.entities.iter().map(|e| e.type_name.as_str()).collect();
+            v.diags.push(Diagnostic::new(
+                DiagnosticCode::FederationDisabled,
+                format!(
+                    "entity resolvers are registered ({}) but the schema is not a federation \
+                     subgraph (link the federation spec with @link, or use FederationMode::Enabled)",
+                    names.join(", ")
+                ),
+            ));
+        } else {
+            for reg in self.entities {
+                if !seen_entities.insert(reg.type_name.clone()) {
+                    v.diags.push(
+                        Diagnostic::new(
+                            DiagnosticCode::DuplicateEntityResolver,
+                            "more than one entity resolver is registered for this type",
+                        )
+                        .at(reg.type_name),
+                    );
+                    continue;
+                }
+                if let Some(key) = &reg.needs_loader
+                    && !seen_loaders.contains(key)
+                {
+                    v.diags.push(
+                        Diagnostic::new(
+                            DiagnosticCode::MissingLoader,
+                            format!(
+                                "the entity resolver uses dataloader {key}, which is not \
+                                 registered (register it with ServerBuilder::loader)"
+                            ),
+                        )
+                        .at(reg.type_name.clone()),
+                    );
+                }
+                if v.check_entity(&reg.type_name) {
+                    entities.push((reg.type_name, reg.make));
+                }
+            }
+            if self.requirements.entity_resolvers {
+                v.check_entities_resolved(&seen_entities);
+            }
+        }
+
+        let mut seen_wirings = HashSet::new();
+        let mut wirings: Vec<(String, Arc<dyn DirectiveWiring>)> = Vec::new();
+        for (name, wiring) in self.directives {
+            if seen_wirings.insert(name.clone()) {
+                wirings.push((name, wiring));
+            } else {
+                v.diags.push(
+                    Diagnostic::new(
+                        DiagnosticCode::DuplicateDirectiveWiring,
+                        "more than one wiring is registered for this directive",
+                    )
+                    .at(format!("@{name}")),
+                );
+            }
+        }
+
+        let mut seen_app = HashSet::new();
+        for (id, name) in &self.app_types {
+            if !seen_app.insert(*id) {
+                v.diags.push(Diagnostic::new(
+                    DiagnosticCode::DuplicateAppData,
+                    format!("application data of type `{name}` is registered more than once"),
+                ));
+            }
+        }
+        let mut seen_mappers = HashSet::new();
+        let mut mappers = Vec::with_capacity(self.mappers.len());
+        for (id, name, mapper) in self.mappers {
+            if seen_mappers.insert(id) {
+                mappers.push(mapper);
+            } else {
+                v.diags.push(Diagnostic::new(
+                    DiagnosticCode::DuplicateErrorMapper,
+                    format!("more than one error mapper is registered for `{name}`"),
+                ));
+            }
+        }
+
+        // 4. Build the executable schema with the valid registrations, so
+        // schema errors are reported alongside registration errors.
+        let policy = Arc::new(ErrorPolicy::new(
+            mappers,
+            self.expose_internal,
+            self.internal_hook,
+        ));
+        let mut registry = ResolverRegistry::new();
+        for (t, f, make) in resolved_fields {
+            registry.register_field_arc(t, f, make(&policy));
+        }
+        for install in type_resolvers {
+            install(&mut registry);
+        }
+
+        let mut built: Option<(Schema, Option<FederationInfo>)> = None;
+        if schema_known && transform_ok {
+            if federated {
+                let mut sb = SubgraphBuilder::new();
+                for doc in docs {
+                    sb = sb.add_ast(doc);
+                }
+                let scalar_policy = Arc::clone(&policy);
+                sb = sb.resolvers(registry).map_schema_builder(move |mut b| {
+                    for install in scalars {
+                        b = install(&scalar_policy, b);
+                    }
+                    b
+                });
+                for (t, make) in entities {
+                    sb = sb.entity_resolver_arc(t, make(&policy));
+                }
+                match sb.build() {
+                    Ok(subgraph) => {
+                        let info = FederationInfo {
+                            sdl: subgraph.sdl().to_owned(),
+                            metadata: subgraph.metadata().clone(),
+                        };
+                        built = Some((subgraph.into_schema(), Some(info)));
+                    }
+                    Err(e) => push_federation_diags(&mut diags, e),
+                }
+            } else {
+                let mut sb = SchemaBuilder::new();
+                for doc in docs {
+                    sb = sb.add_ast_owned(doc);
+                }
+                for install in scalars {
+                    sb = install(&policy, sb);
+                }
+                match sb.resolvers(registry).build() {
+                    Ok(schema) => built = Some((schema, None)),
+                    Err(e) => diags.extend(
+                        e.errors
+                            .into_iter()
+                            .map(|e| Diagnostic::new(DiagnosticCode::InvalidSchema, e.message)),
+                    ),
+                }
+            }
+        }
+
+        // 5. Directive wiring.
+        let mut known_directives: HashSet<&str> = index
+            .directive_definitions
+            .iter()
+            .map(String::as_str)
+            .collect();
+        if let Some((schema, _)) = &built {
+            known_directives.extend(schema.directives().keys().map(String::as_str));
+        }
+        let mut valid_wirings = Vec::new();
+        for (name, wiring) in wirings {
+            if schema_known && !known_directives.contains(name.as_str()) {
+                diags.push(
+                    Diagnostic::new(
+                        DiagnosticCode::UnknownDirective,
+                        format!(
+                            "the schema does not declare this directive.{}",
+                            hint(&name, known_directives.iter().copied())
+                        ),
+                    )
+                    .at(format!("@{name}")),
+                );
+            } else {
+                valid_wirings.push((name, wiring));
+            }
+        }
+        if let Some((schema, _)) = &mut built
+            && !valid_wirings.is_empty()
+        {
+            apply_wirings(schema, federated, &valid_wirings, &mut diags);
+        }
+
+        if !diags.is_empty() {
+            return Err(BuildError { diagnostics: diags });
+        }
+        let (schema, federation) = built.expect("schema built when there are no diagnostics");
+        Ok(Server::from_inner(ServerInner {
+            schema,
+            shared: Arc::new(Shared {
+                app: self.app,
+                policy,
+                loaders: self.loaders,
+            }),
+            federation,
+            instrumentations: self.instrumentations,
+        }))
+    }
+}
+
+fn push_federation_diags(diags: &mut Vec<Diagnostic>, e: FederationError) {
+    for d in e.diagnostics {
+        if d.code == artemis_federation::ErrorCode::Schema {
+            diags.push(Diagnostic::new(DiagnosticCode::InvalidSchema, d.message));
+        } else {
+            diags.push(Diagnostic::new(
+                DiagnosticCode::Federation,
+                format!("[{}] {}", d.code.as_str(), d.message),
+            ));
+        }
+    }
+}
+
+fn apply_wirings(
+    schema: &mut Schema,
+    federated: bool,
+    wirings: &[(String, Arc<dyn DirectiveWiring>)],
+    diags: &mut Vec<Diagnostic>,
+) {
+    let wiring_for = |name: &str| wirings.iter().find(|(n, _)| n == name).map(|(_, w)| w);
+    let query = schema.query_type_name().to_owned();
+    let mut updates = Vec::new();
+    for (type_name, def) in schema.types().iter() {
+        let TypeDef::Object(object) = def else {
+            continue;
+        };
+        if is_introspection_type(type_name) {
+            continue;
+        }
+        for field in object.fields.values() {
+            if federated
+                && *type_name == query
+                && matches!(field.name.as_str(), "_service" | "_entities")
+            {
+                continue;
+            }
+            let sites = field
+                .directives
+                .iter()
+                .map(|d| (d, DirectiveLocation::FieldDefinition))
+                .chain(
+                    object
+                        .directives
+                        .iter()
+                        .map(|d| (d, DirectiveLocation::Object)),
+                )
+                .filter_map(|(d, loc)| wiring_for(&d.name).map(|w| (d, loc, w)));
+            let mut resolver: Option<Arc<dyn FieldResolver>> = None;
+            for (directive, location, wiring) in sites {
+                let current = resolver.take().unwrap_or_else(|| {
+                    schema
+                        .resolvers()
+                        .get_field(type_name, &field.name)
+                        .cloned()
+                        .unwrap_or_else(|| Arc::new(PropertyResolver))
+                });
+                let site = DirectiveSite {
+                    schema,
+                    type_name,
+                    field,
+                    directive,
+                    location,
+                };
+                match wiring.wire_field(&site, current) {
+                    Ok(r) => resolver = Some(r),
+                    Err(message) => {
+                        diags.push(
+                            Diagnostic::new(DiagnosticCode::DirectiveWiringFailed, message)
+                                .at(format!("@{} on {}", directive.name, site.coordinate())),
+                        );
+                        break;
+                    }
+                }
+            }
+            if let Some(r) = resolver {
+                updates.push((type_name.clone(), field.name.clone(), r));
+            }
+        }
+    }
+    let registry = schema.resolvers_mut();
+    for (t, f, r) in updates {
+        registry.register_field_arc(t, f, r);
+    }
+}
+
+/// Registration checks against the SDL index and federation metadata.
+struct Verifier<'a> {
+    index: &'a SchemaIndex,
+    known: bool,
+    federated: bool,
+    metadata: Option<&'a SubgraphMetadata>,
+    diags: &'a mut Vec<Diagnostic>,
+}
+
+impl Verifier<'_> {
+    fn resolve_target(&mut self, target: &Target, field: &str) -> Option<String> {
+        match target {
+            Target::Type(t) => Some(t.clone()),
+            Target::Root(op) => {
+                if let Some(t) = self.index.root(*op) {
+                    Some(t.to_owned())
+                } else {
+                    if self.known {
+                        self.diags.push(
+                            Diagnostic::new(
+                                DiagnosticCode::UnknownType,
+                                format!("the schema has no {} root type", op.as_str()),
+                            )
+                            .at(format!("{}.{field}", target.describe())),
+                        );
+                    }
+                    None
+                }
+            }
+        }
+    }
+
+    /// `true` if `type_name.field` is an object field resolvers may target.
+    fn check_field(&mut self, type_name: &str, field: &str) -> bool {
+        if !self.known {
+            return true;
+        }
+        let coordinate = format!("{type_name}.{field}");
+        let is_query = self.index.root(OperationType::Query) == Some(type_name);
+        if self.federated && is_query && matches!(field, "_service" | "_entities") {
+            self.diags.push(
+                Diagnostic::new(
+                    DiagnosticCode::ReservedField,
+                    "this field is provided by the federation support; register entity \
+                     resolvers with ServerBuilder::entity* instead",
+                )
+                .at(coordinate),
+            );
+            return false;
+        }
+        let Some(t) = self.index.get(type_name) else {
+            self.diags.push(
+                Diagnostic::new(
+                    DiagnosticCode::UnknownType,
+                    format!(
+                        "the schema has no type \"{type_name}\".{}",
+                        hint(type_name, self.index.type_names())
+                    ),
+                )
+                .at(coordinate),
+            );
+            return false;
+        };
+        if t.kind != Kind::Object {
+            let mut message = format!(
+                "\"{type_name}\" is {}; field resolvers are registered on object types",
+                t.kind.describe()
+            );
+            if t.kind == Kind::Interface {
+                let implementers: Vec<_> = self.index.implementers(type_name).collect();
+                if !implementers.is_empty() {
+                    let _ = write!(
+                        message,
+                        " (register it on the implementing types: {})",
+                        implementers.join(", ")
+                    );
+                }
+            }
+            self.diags
+                .push(Diagnostic::new(DiagnosticCode::NotAnObjectType, message).at(coordinate));
+            return false;
+        }
+        if t.field(field).is_none() {
+            self.diags.push(
+                Diagnostic::new(
+                    DiagnosticCode::UnknownField,
+                    format!(
+                        "type \"{type_name}\" has no field \"{field}\".{}",
+                        hint(field, t.fields.iter().map(|f| f.name.as_str()))
+                    ),
+                )
+                .at(coordinate),
+            );
+            return false;
+        }
+        true
+    }
+
+    fn is_external(&self, directives: &[String]) -> bool {
+        if !self.federated {
+            return false;
+        }
+        directives.iter().any(|d| match self.metadata {
+            Some(m) => m.spec.directive_for_local_name(d) == Some(FederationDirective::External),
+            None => d == "external",
+        })
+    }
+
+    fn check_required(
+        &mut self,
+        req: ResolverRequirements,
+        has_resolver: &dyn Fn(&str, &str) -> bool,
+        defaulted: &HashSet<(String, String)>,
+    ) {
+        for (type_name, t) in self.index.types() {
+            if t.kind != Kind::Object {
+                continue;
+            }
+            let is_root = self.index.is_root(type_name);
+            for f in &t.fields {
+                if has_resolver(type_name, &f.name)
+                    || defaulted.contains(&(type_name.to_owned(), f.name.clone()))
+                    || self.is_external(&f.directives)
+                {
+                    continue;
+                }
+                let reason = if is_root && req.root_fields {
+                    "root fields have no parent object for the default property resolver to read"
+                } else if f.has_arguments && req.fields_with_arguments {
+                    "the field declares arguments, which the default property resolver ignores"
+                } else {
+                    continue;
+                };
+                self.diags.push(
+                    Diagnostic::new(
+                        DiagnosticCode::MissingResolver,
+                        format!(
+                            "no resolver is registered: {reason} (register one, or declare the \
+                             field with ServerBuilder::default_resolver)"
+                        ),
+                    )
+                    .at(format!("{type_name}.{}", f.name)),
+                );
+            }
+        }
+    }
+
+    fn check_abstract(&mut self, name: &str) -> bool {
+        if !self.known {
+            return true;
+        }
+        match self.index.get(name) {
+            Some(t) if matches!(t.kind, Kind::Interface | Kind::Union) => true,
+            Some(t) => {
+                self.diags.push(
+                    Diagnostic::new(
+                        DiagnosticCode::NotAnAbstractType,
+                        format!(
+                            "\"{name}\" is {}; type resolvers are registered on interfaces and unions",
+                            t.kind.describe()
+                        ),
+                    )
+                    .at(name),
+                );
+                false
+            }
+            None => {
+                self.diags.push(
+                    Diagnostic::new(
+                        DiagnosticCode::UnknownType,
+                        format!(
+                            "the schema has no type \"{name}\".{}",
+                            hint(name, self.index.type_names())
+                        ),
+                    )
+                    .at(name),
+                );
+                false
+            }
+        }
+    }
+
+    fn check_scalar(&mut self, name: &str) -> bool {
+        if !self.known {
+            return true;
+        }
+        let problem = if is_builtin_scalar(name) {
+            Some(format!(
+                "\"{name}\" is a built-in scalar and cannot be replaced"
+            ))
+        } else {
+            match self.index.get(name) {
+                Some(t) if t.kind == Kind::Scalar => None,
+                Some(t) => Some(format!("\"{name}\" is {}, not a scalar", t.kind.describe())),
+                None => Some(format!(
+                    "the schema declares no scalar \"{name}\".{}",
+                    hint(
+                        name,
+                        self.index
+                            .types()
+                            .filter(|(_, t)| t.kind == Kind::Scalar)
+                            .map(|(n, _)| n)
+                    )
+                )),
+            }
+        };
+        if let Some(message) = problem {
+            self.diags
+                .push(Diagnostic::new(DiagnosticCode::NotACustomScalar, message).at(name));
+            false
+        } else {
+            true
+        }
+    }
+
+    fn check_scalars_implemented(&mut self, implemented: &HashSet<String>) {
+        for (name, t) in self.index.types() {
+            let federation_scalar = self.federated
+                && (name.starts_with('_')
+                    || name.starts_with("link__")
+                    || name.starts_with("federation__")
+                    || name == "FieldSet");
+            if t.kind == Kind::Scalar
+                && !is_builtin_scalar(name)
+                && !federation_scalar
+                && !implemented.contains(name)
+            {
+                self.diags.push(
+                    Diagnostic::new(
+                        DiagnosticCode::MissingScalar,
+                        "no implementation is registered for this custom scalar (register one \
+                         with ServerBuilder::scalar)",
+                    )
+                    .at(name),
+                );
+            }
+        }
+    }
+
+    fn check_entity(&mut self, name: &str) -> bool {
+        let Some(metadata) = self.metadata else {
+            return true;
+        };
+        match metadata.entity(name) {
+            Some(e) if e.is_resolvable() => true,
+            Some(_) => {
+                self.diags.push(
+                    Diagnostic::new(
+                        DiagnosticCode::NotAnEntityType,
+                        "all of this entity's keys are resolvable: false, so the router never \
+                         sends its representations to this subgraph",
+                    )
+                    .at(name),
+                );
+                false
+            }
+            None => {
+                let what = match self.index.get(name) {
+                    Some(_) => format!("\"{name}\" is not an entity type (it has no @key)"),
+                    None => format!("the schema has no type \"{name}\""),
+                };
+                self.diags.push(
+                    Diagnostic::new(
+                        DiagnosticCode::NotAnEntityType,
+                        format!(
+                            "{what}.{}",
+                            hint(name, metadata.entities.keys().map(String::as_str))
+                        ),
+                    )
+                    .at(name),
+                );
+                false
+            }
+        }
+    }
+
+    fn check_entities_resolved(&mut self, registered: &HashSet<String>) {
+        let Some(metadata) = self.metadata else {
+            return;
+        };
+        for e in metadata.entities.values() {
+            if e.is_resolvable() && !registered.contains(&e.name) {
+                self.diags.push(
+                    Diagnostic::new(
+                        DiagnosticCode::MissingEntityResolver,
+                        "this entity type has a resolvable @key but no entity resolver (register \
+                         one with ServerBuilder::entity_fn / entity_batch / entity_loader, or \
+                         entity_from_representation if its fields come from the representation)",
+                    )
+                    .at(e.name.clone()),
+                );
+            }
+        }
+    }
+}

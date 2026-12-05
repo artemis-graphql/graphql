@@ -1,0 +1,24 @@
+[package]
+name = "artemis-server"
+description = "Schema-first GraphQL server framework for Artemis: SDL loading, resolver registration with startup verification, context and DI, per-request dataloaders, federation entities, scalars, directives and error mapping"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# Runtime-agnostic: no async runtime and no HTTP types. The transport crate
+# (`artemis-axum`) brings tokio.
+artemis-core = { workspace = true }
+artemis-dataloader = { workspace = true }
+artemis-federation = { workspace = true }
+artemis-parser = { workspace = true }
+
+[dev-dependencies]
+artemis-bench = { workspace = true }
+criterion = { workspace = true }
+tokio = { workspace = true }
+

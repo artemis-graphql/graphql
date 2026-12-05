@@ -1,0 +1,256 @@
+//! Startup diagnostics: everything [`crate::ServerBuilder::build`] found
+//! wrong, reported together.
+
+use std::fmt;
+
+/// What kind of problem a [`Diagnostic`] reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DiagnosticCode {
+    /// No SDL was added.
+    NoSchema,
+    /// An SDL file or directory could not be read.
+    SdlRead,
+    /// An SDL source has a syntax error.
+    SdlSyntax,
+    /// The SDL does not form a valid schema (reported by `artemis-core`).
+    InvalidSchema,
+    /// The federation transform or subgraph validation failed (reported by
+    /// `artemis-federation`; the federation code is part of the message).
+    Federation,
+    /// A registration names a type the schema does not define.
+    UnknownType,
+    /// A field resolver is registered on a type that is not an object type
+    /// (resolvers belong on object types; interfaces and unions use type
+    /// resolvers).
+    NotAnObjectType,
+    /// A registration names a field the type does not define.
+    UnknownField,
+    /// A resolver is registered for a field the server provides itself
+    /// (`_service`, `_entities`).
+    ReservedField,
+    /// Two resolvers are registered for the same field.
+    DuplicateResolver,
+    /// A field that needs a resolver (see
+    /// [`crate::ResolverRequirements`]) has none.
+    MissingResolver,
+    /// A type resolver is registered on a type that is not an interface or
+    /// union.
+    NotAnAbstractType,
+    /// Two type resolvers are registered for the same abstract type.
+    DuplicateTypeResolver,
+    /// A scalar implementation names a type that is not a custom scalar.
+    NotACustomScalar,
+    /// Two implementations are registered for the same scalar.
+    DuplicateScalar,
+    /// A custom scalar has no implementation while
+    /// [`crate::ResolverRequirements::scalar_coercers`] is on.
+    MissingScalar,
+    /// A directive wiring names a directive the schema does not declare.
+    UnknownDirective,
+    /// Two wirings are registered for the same directive.
+    DuplicateDirectiveWiring,
+    /// A directive wiring rejected a site it was applied to.
+    DirectiveWiringFailed,
+    /// An entity resolver names a type that is not a resolvable entity
+    /// (no `@key`, or only `resolvable: false` keys).
+    NotAnEntityType,
+    /// Two entity resolvers are registered for the same type.
+    DuplicateEntityResolver,
+    /// An entity type with a resolvable `@key` has no entity resolver.
+    MissingEntityResolver,
+    /// Entity resolvers are registered but the schema is not a federation
+    /// subgraph.
+    FederationDisabled,
+    /// Two dataloaders are registered under the same type or name.
+    DuplicateLoader,
+    /// A registration needs a dataloader that is not registered.
+    MissingLoader,
+    /// Two values of the same type are registered as application data.
+    DuplicateAppData,
+    /// Two error mappers are registered for the same error type.
+    DuplicateErrorMapper,
+}
+
+impl DiagnosticCode {
+    /// A stable `SCREAMING_SNAKE_CASE` name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NoSchema => "NO_SCHEMA",
+            Self::SdlRead => "SDL_READ",
+            Self::SdlSyntax => "SDL_SYNTAX",
+            Self::InvalidSchema => "INVALID_SCHEMA",
+            Self::Federation => "FEDERATION",
+            Self::UnknownType => "UNKNOWN_TYPE",
+            Self::NotAnObjectType => "NOT_AN_OBJECT_TYPE",
+            Self::UnknownField => "UNKNOWN_FIELD",
+            Self::ReservedField => "RESERVED_FIELD",
+            Self::DuplicateResolver => "DUPLICATE_RESOLVER",
+            Self::MissingResolver => "MISSING_RESOLVER",
+            Self::NotAnAbstractType => "NOT_AN_ABSTRACT_TYPE",
+            Self::DuplicateTypeResolver => "DUPLICATE_TYPE_RESOLVER",
+            Self::NotACustomScalar => "NOT_A_CUSTOM_SCALAR",
+            Self::DuplicateScalar => "DUPLICATE_SCALAR",
+            Self::MissingScalar => "MISSING_SCALAR",
+            Self::UnknownDirective => "UNKNOWN_DIRECTIVE",
+            Self::DuplicateDirectiveWiring => "DUPLICATE_DIRECTIVE_WIRING",
+            Self::DirectiveWiringFailed => "DIRECTIVE_WIRING_FAILED",
+            Self::NotAnEntityType => "NOT_AN_ENTITY_TYPE",
+            Self::DuplicateEntityResolver => "DUPLICATE_ENTITY_RESOLVER",
+            Self::MissingEntityResolver => "MISSING_ENTITY_RESOLVER",
+            Self::FederationDisabled => "FEDERATION_DISABLED",
+            Self::DuplicateLoader => "DUPLICATE_LOADER",
+            Self::MissingLoader => "MISSING_LOADER",
+            Self::DuplicateAppData => "DUPLICATE_APP_DATA",
+            Self::DuplicateErrorMapper => "DUPLICATE_ERROR_MAPPER",
+        }
+    }
+}
+
+impl fmt::Display for DiagnosticCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One startup problem.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Diagnostic {
+    /// What kind of problem this is.
+    pub code: DiagnosticCode,
+    /// Human-readable explanation, including a hint where one helps.
+    pub message: String,
+    /// The schema coordinate (`Type.field`, `Type`, `@directive`) or SDL
+    /// source the problem is about, when there is one.
+    pub coordinate: Option<String>,
+}
+
+impl Diagnostic {
+    /// A diagnostic without a coordinate.
+    pub fn new(code: DiagnosticCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            coordinate: None,
+        }
+    }
+
+    /// Attach the coordinate the problem is about.
+    pub fn at(mut self, coordinate: impl Into<String>) -> Self {
+        self.coordinate = Some(coordinate.into());
+        self
+    }
+}
+
+impl fmt::Display for Diagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "[{}] ", self.code)?;
+        if let Some(c) = &self.coordinate {
+            write!(f, "{c}: ")?;
+        }
+        f.write_str(&self.message)
+    }
+}
+
+/// [`crate::ServerBuilder::build`] failed. Holds every problem found, not
+/// just the first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildError {
+    /// All problems, grouped by stage (SDL, schema, registrations).
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+impl BuildError {
+    /// `true` if any diagnostic has `code`.
+    pub fn has(&self, code: DiagnosticCode) -> bool {
+        self.diagnostics.iter().any(|d| d.code == code)
+    }
+
+    /// Diagnostics with `code`.
+    pub fn with_code(&self, code: DiagnosticCode) -> impl Iterator<Item = &Diagnostic> {
+        self.diagnostics.iter().filter(move |d| d.code == code)
+    }
+}
+
+impl fmt::Display for BuildError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let n = self.diagnostics.len();
+        write!(
+            f,
+            "server build failed with {n} problem{}:",
+            if n == 1 { "" } else { "s" }
+        )?;
+        for d in &self.diagnostics {
+            write!(f, "\n  {d}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for BuildError {}
+
+/// The closest of `candidates` to `name` by edit distance, if close enough
+/// to be a plausible typo.
+pub(crate) fn did_you_mean<'a>(
+    name: &str,
+    candidates: impl IntoIterator<Item = &'a str>,
+) -> Option<&'a str> {
+    let threshold = (name.chars().count() / 3).max(1);
+    candidates
+        .into_iter()
+        .map(|c| (edit_distance(&name.to_lowercase(), &c.to_lowercase()), c))
+        .filter(|(d, _)| *d <= threshold)
+        .min_by_key(|(d, _)| *d)
+        .map(|(_, c)| c)
+}
+
+/// Format a "did you mean" suffix.
+pub(crate) fn hint<'a>(name: &str, candidates: impl IntoIterator<Item = &'a str>) -> String {
+    did_you_mean(name, candidates).map_or_else(String::new, |c| format!(" Did you mean \"{c}\"?"))
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur = vec![0; b.len() + 1];
+    for (i, ca) in a.chars().enumerate() {
+        cur[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let sub = prev[j] + usize::from(ca != *cb);
+            cur[j + 1] = sub.min(prev[j + 1] + 1).min(cur[j] + 1);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suggestions() {
+        assert_eq!(
+            did_you_mean("prodcut", ["product", "user"]),
+            Some("product")
+        );
+        assert_eq!(did_you_mean("Usr", ["User", "Query"]), Some("User"));
+        assert_eq!(did_you_mean("zzz", ["product", "user"]), None);
+        assert_eq!(edit_distance("kitten", "sitting"), 3);
+    }
+
+    #[test]
+    fn display_lists_every_problem() {
+        let err = BuildError {
+            diagnostics: vec![
+                Diagnostic::new(DiagnosticCode::UnknownField, "no such field").at("Query.x"),
+                Diagnostic::new(DiagnosticCode::NoSchema, "no SDL"),
+            ],
+        };
+        assert_eq!(
+            err.to_string(),
+            "server build failed with 2 problems:\n  [UNKNOWN_FIELD] Query.x: no such field\n  [NO_SCHEMA] no SDL"
+        );
+        assert!(err.has(DiagnosticCode::NoSchema));
+    }
+}

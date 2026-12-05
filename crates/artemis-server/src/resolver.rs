@@ -1,0 +1,151 @@
+//! Adapters from server-style resolver closures to `artemis-core`'s dynamic
+//! [`FieldResolver`] interface, plus small resolver building blocks.
+
+use std::future::Future;
+use std::sync::Arc;
+
+use artemis_core::{
+    FieldError, FieldResolver, ResolveContext, ResolveFuture, Value, default_field_resolver,
+};
+
+use crate::context::Ctx;
+use crate::error::{Error, ErrorPolicy};
+use crate::value::IntoValue;
+
+/// A synchronous resolver closure: `Fn(Ctx) -> Result<T, Error>`.
+pub(crate) struct SyncFn<F> {
+    pub(crate) f: F,
+    pub(crate) policy: Arc<ErrorPolicy>,
+}
+
+impl<F, T> FieldResolver for SyncFn<F>
+where
+    F: Fn(Ctx<'_>) -> Result<T, Error> + Send + Sync,
+    T: IntoValue,
+{
+    #[inline]
+    fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+        ResolveFuture::Ready(self.call(ctx))
+    }
+
+    #[inline]
+    fn resolve_detached(&self, ctx: ResolveContext<'_>) -> Option<ResolveFuture<'static>> {
+        Some(ResolveFuture::Ready(self.call(ctx)))
+    }
+}
+
+impl<F, T> SyncFn<F>
+where
+    F: Fn(Ctx<'_>) -> Result<T, Error> + Send + Sync,
+    T: IntoValue,
+{
+    #[inline]
+    fn call(&self, ctx: ResolveContext<'_>) -> Result<Value, FieldError> {
+        match (self.f)(Ctx::new(ctx, &self.policy)) {
+            Ok(v) => Ok(v.into_value()),
+            Err(e) => Err(self.policy.map(e)),
+        }
+    }
+}
+
+/// An async resolver closure: `Fn(Ctx) -> impl Future<Output = Result<T,
+/// Error>> + Send + 'static`.
+pub(crate) struct AsyncFn<F> {
+    pub(crate) f: F,
+    pub(crate) policy: Arc<ErrorPolicy>,
+}
+
+impl<F, Fut, T> FieldResolver for AsyncFn<F>
+where
+    F: Fn(Ctx<'_>) -> Fut + Send + Sync,
+    Fut: Future<Output = Result<T, Error>> + Send + 'static,
+    T: IntoValue,
+{
+    fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+        let fut = (self.f)(Ctx::new(ctx, &self.policy));
+        let policy = &*self.policy;
+        ResolveFuture::pending(async move {
+            match fut.await {
+                Ok(v) => Ok(v.into_value()),
+                Err(e) => Err(policy.map(e)),
+            }
+        })
+    }
+
+    fn resolve_detached(&self, ctx: ResolveContext<'_>) -> Option<ResolveFuture<'static>> {
+        let fut = (self.f)(Ctx::new(ctx, &self.policy));
+        let policy = Arc::clone(&self.policy);
+        Some(ResolveFuture::pending(async move {
+            match fut.await {
+                Ok(v) => Ok(v.into_value()),
+                Err(e) => Err(policy.map(e)),
+            }
+        }))
+    }
+}
+
+/// The default property resolver as a [`FieldResolver`]: reads the field's
+/// name from the parent object (what the executor does for fields without a
+/// resolver). Directive wirings receive it for such fields.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PropertyResolver;
+
+impl FieldResolver for PropertyResolver {
+    #[inline]
+    fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+        ResolveFuture::Ready(default_field_resolver(ctx.parent, &ctx.field_def.name))
+    }
+
+    #[inline]
+    fn resolve_detached(&self, ctx: ResolveContext<'_>) -> Option<ResolveFuture<'static>> {
+        Some(ResolveFuture::Ready(default_field_resolver(
+            ctx.parent,
+            &ctx.field_def.name,
+        )))
+    }
+}
+
+/// Wraps a resolver and post-processes its result (sync or async). The
+/// building block for directive wirings such as `@uppercase` or `@mask`.
+///
+/// ```
+/// use std::sync::Arc;
+/// use artemis_core::{FieldResolver, Value};
+/// use artemis_server::{MapResult, PropertyResolver};
+///
+/// let upper: Arc<dyn FieldResolver> = Arc::new(MapResult::new(
+///     Arc::new(PropertyResolver),
+///     |result| result.map(|v| match v {
+///         Value::String(s) => Value::String(s.to_uppercase()),
+///         other => other,
+///     }),
+/// ));
+/// ```
+pub struct MapResult<F> {
+    inner: Arc<dyn FieldResolver>,
+    f: F,
+}
+
+impl<F> MapResult<F>
+where
+    F: Fn(Result<Value, FieldError>) -> Result<Value, FieldError> + Send + Sync,
+{
+    /// Apply `f` to every result of `inner`.
+    pub fn new(inner: Arc<dyn FieldResolver>, f: F) -> Self {
+        Self { inner, f }
+    }
+}
+
+impl<F> FieldResolver for MapResult<F>
+where
+    F: Fn(Result<Value, FieldError>) -> Result<Value, FieldError> + Send + Sync,
+{
+    fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+        match self.inner.resolve(ctx) {
+            ResolveFuture::Ready(r) => ResolveFuture::Ready((self.f)(r)),
+            ResolveFuture::Pending(fut) => {
+                ResolveFuture::pending(async move { (self.f)(fut.await) })
+            }
+        }
+    }
+}
