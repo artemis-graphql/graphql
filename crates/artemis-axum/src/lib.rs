@@ -5,20 +5,27 @@
 //!
 //! - **POST** with an `application/json` body
 //!   (`{"query", "operationName", "variables", "extensions"}`) and **GET**
-//!   with the same parameters in the query string (`variables` and
-//!   `extensions` JSON-encoded). Mutations over GET are refused with
+//!   (or **HEAD**, answered as GET without content) with the same
+//!   parameters in the query string (`variables` and `extensions`
+//!   JSON-encoded). Mutations over GET are refused with
 //!   `405 Method Not Allowed`.
 //! - **Content negotiation** between `application/graphql-response+json`
-//!   and legacy `application/json` ([`ResponseFormat`]), with the status
-//!   codes each requires: a request error (unparsable or invalid document,
-//!   unknown operation, variables that fail coercion — the response has no
-//!   `data`) is `400` under `application/graphql-response+json` and `200`
-//!   under `application/json`.
+//!   and legacy `application/json` ([`ResponseFormat`]). A response with
+//!   `data` is `200` in the negotiated type; a request error (unparsable or
+//!   invalid document, unknown operation, variables that fail coercion —
+//!   the response has no `data`) is `400` under both, labelled
+//!   `application/graphql-response+json` (the draft answers legacy clients
+//!   in `application/json` only for 2xx responses).
 //! - **Well-formed errors** for requests that never reach execution
 //!   ([`GraphQLRejection`]): malformed JSON, a missing `query`, ill-typed
 //!   parameters (`400`), unsupported methods (`405`), unacceptable `Accept`
 //!   (`406`), oversized bodies (`413`, configurable), unsupported
 //!   `Content-Type` (`415`).
+//!
+//! Each request goes through one explicit lifecycle (negotiation, method,
+//! parameters, context hook, execution), whose transition and reply tables
+//! are model-checked (`spec/` in this crate's sources); the order of those
+//! steps decides which failure is reported when several apply.
 //!
 //! Request bodies are decoded with `artemis-core`'s JSON decoder
 //! ([`artemis_core::json`]) and responses encoded with its serializer; there
@@ -100,6 +107,7 @@ mod extract;
 mod format;
 #[cfg(feature = "graphiql")]
 pub mod graphiql;
+mod lifecycle;
 mod params;
 mod rejection;
 mod response;

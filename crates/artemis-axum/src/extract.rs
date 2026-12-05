@@ -6,30 +6,68 @@ use bytes::Bytes;
 use http::{Method, StatusCode};
 
 use crate::format::ResponseFormat;
+use crate::lifecycle::{Event, Failure, MethodKind, Reply, Selection, Stage, negotiate};
 use crate::params::{self, Params};
 use crate::rejection::GraphQLRejection;
 use crate::response::GraphQLResponse;
 
-/// The methods a GraphQL-over-HTTP endpoint accepts.
-pub(crate) const ALLOW_GET_POST: &str = "GET, POST";
-
-/// Decode a GET request's parameters, rejecting mutations (`405`).
+/// Decode a GET (or HEAD) request's parameters, rejecting mutations
+/// (`405`).
 pub(crate) fn decode_get(query_string: Option<&str>) -> Result<Params, GraphQLRejection> {
     let params = params::from_query_string(query_string.unwrap_or_default())?;
     if params::selects_mutation(&params.query, params.operation_name.as_deref()) {
-        return Err(GraphQLRejection::method_not_allowed(
+        return Err(GraphQLRejection::new(
+            Failure::MutationOverGet,
             "mutations cannot be executed over GET; use POST",
-            "POST",
         ));
     }
     Ok(params)
 }
 
-pub(crate) fn unsupported_method(method: &Method) -> GraphQLRejection {
-    GraphQLRejection::method_not_allowed(
-        format!("method {method} is not supported; use GET or POST"),
-        ALLOW_GET_POST,
-    )
+/// The [`Event::QueryDecoded`] for a [`decode_get`] result.
+pub(crate) fn query_event(decoded: &Result<Params, GraphQLRejection>) -> Event {
+    Event::QueryDecoded(match decoded {
+        Ok(_) => Selection::Query,
+        Err(r) if r.failure() == Failure::MutationOverGet => Selection::Mutation,
+        Err(r) => Selection::Failed(r.failure()),
+    })
+}
+
+/// The [`Event::BodyDecoded`] for a read-and-decoded POST body.
+pub(crate) fn body_event(decoded: &Result<Params, GraphQLRejection>) -> Event {
+    Event::BodyDecoded(match decoded {
+        Ok(_) => Ok(()),
+        Err(r) => Err(r.failure()),
+    })
+}
+
+/// The rejection for a request the machine finished right after
+/// negotiation (`406`, or `405` for its method).
+pub(crate) fn early_rejection(reply: Reply, method: &Method) -> GraphQLRejection {
+    match reply {
+        Reply::Rejected(Failure::NotAcceptable) => GraphQLRejection::not_acceptable(),
+        Reply::Rejected(Failure::MethodNotAllowed) => GraphQLRejection::new(
+            Failure::MethodNotAllowed,
+            format!("method {method} is not supported; use GET, HEAD or POST"),
+        ),
+        other => unreachable!("not an early rejection: {other:?}"),
+    }
+}
+
+/// After decoding: the parameters, or the rejection the machine finished
+/// with.
+pub(crate) fn finish_decoding(
+    stage: Stage,
+    decoded: Result<Params, GraphQLRejection>,
+) -> Result<(ResponseFormat, Params), GraphQLRejection> {
+    match (stage, decoded) {
+        (Stage::Decoded(format), Ok(params)) => Ok((format, params)),
+        (Stage::Done(Reply::Rejected(failure)), Err(rejection)) => {
+            debug_assert_eq!(failure, rejection.failure());
+            Err(rejection)
+        }
+        (stage, _) => unreachable!("not decoded: {stage:?}"),
+    }
 }
 
 /// An axum extractor that decodes a GraphQL-over-HTTP request (GET query
@@ -112,27 +150,42 @@ impl GraphQLRequest {
 impl<S: Send + Sync> FromRequest<S> for GraphQLRequest {
     type Rejection = GraphQLRejection;
 
-    async fn from_request(req: axum::extract::Request, state: &S) -> Result<Self, Self::Rejection> {
-        let format = ResponseFormat::negotiate(req.headers())
-            .ok_or_else(GraphQLRejection::not_acceptable)?;
-        let params = match *req.method() {
-            Method::GET => decode_get(req.uri().query()),
-            Method::POST => match params::check_content_type(req.headers()) {
-                Ok(()) => match Bytes::from_request(req, state).await {
-                    Ok(body) => params::from_json_body(&body),
-                    Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => Err(
-                        GraphQLRejection::new(StatusCode::PAYLOAD_TOO_LARGE, e.body_text()),
-                    ),
-                    Err(e) => Err(GraphQLRejection::new(
-                        StatusCode::BAD_REQUEST,
-                        format!("failed to read the request body: {}", e.body_text()),
-                    )),
-                },
-                Err(e) => Err(e),
-            },
-            ref method => Err(unsupported_method(method)),
-        }
-        .map_err(|r| r.with_format(format))?;
+    /// Drives the same request lifecycle as [`crate::GraphQL`]
+    /// (`src/lifecycle.rs`), without the page and the context hook.
+    async fn from_request(
+        req: axum::extract::Request,
+        app_state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        let method = MethodKind::of(req.method());
+        let stage = Stage::Received(method).on(Event::Negotiated(negotiate(req.headers(), false)));
+        let (stage, decoded) = match stage {
+            Stage::DecodingQuery(_) => {
+                let decoded = decode_get(req.uri().query());
+                (stage.on(query_event(&decoded)), decoded)
+            }
+            Stage::CheckingContentType(_) => {
+                let checked = params::check_content_type(req.headers());
+                let stage = stage.on(Event::ContentType(checked.is_ok()));
+                if let Err(rejection) = checked {
+                    (stage, Err(rejection))
+                } else {
+                    let decoded = match Bytes::from_request(req, app_state).await {
+                        Ok(body) => params::from_json_body(&body),
+                        Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => Err(
+                            GraphQLRejection::new(Failure::PayloadTooLarge, e.body_text()),
+                        ),
+                        Err(e) => Err(GraphQLRejection::new(
+                            Failure::BadRequest,
+                            format!("failed to read the request body: {}", e.body_text()),
+                        )),
+                    };
+                    (stage.on(body_event(&decoded)), decoded)
+                }
+            }
+            Stage::Done(reply) => return Err(early_rejection(reply, req.method())),
+            stage => unreachable!("after negotiation: {stage:?}"),
+        };
+        let (format, params) = finish_decoding(stage, decoded)?;
         Ok(Self {
             request: params.into_request(),
             format,
