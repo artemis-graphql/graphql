@@ -1507,12 +1507,8 @@ impl<'a> Verifier<'a> {
             }
             let is_root = self.index.is_root(type_name);
             for f in &t.fields {
-                if has_resolver(type_name, &f.name)
-                    || defaulted.contains(&(type_name, f.name.as_str()))
-                    || self.is_external(&f.directives)
-                {
-                    continue;
-                }
+                // Most fields can never be required: decide that before
+                // looking the field up.
                 let reason = if is_root && req.root_fields {
                     "root fields have no parent object for the default property resolver to read"
                 } else if f.has_arguments && req.fields_with_arguments {
@@ -1520,6 +1516,12 @@ impl<'a> Verifier<'a> {
                 } else {
                     continue;
                 };
+                if has_resolver(type_name, &f.name)
+                    || defaulted.contains(&(type_name, f.name.as_str()))
+                    || self.is_external(&f.directives)
+                {
+                    continue;
+                }
                 self.diags.push(
                     Diagnostic::new(
                         DiagnosticCode::MissingResolver,
