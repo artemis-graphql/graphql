@@ -122,18 +122,15 @@ impl Row {
         } else {
             ""
         };
-        match self.root {
-            Root::None => {
-                sdl.push_str(&format!(
-                    "type Query {{ p: P }}\ntype P{key} {{ id: ID! {field} }}\n"
-                ));
-            }
-            Root::Query => sdl.push_str(&format!("type Query {{ {field} }}\n")),
-            Root::Mutation | Root::Subscription => sdl.push_str(&format!(
+        let types = match self.root {
+            Root::None => format!("type Query {{ p: P }}\ntype P{key} {{ id: ID! {field} }}\n"),
+            Root::Query => format!("type Query {{ {field} }}\n"),
+            Root::Mutation | Root::Subscription => format!(
                 "type Query {{ x: Int }}\ntype {} {{ {field} }}\n",
                 self.parent()
-            )),
-        }
+            ),
+        };
+        sdl.push_str(&types);
         sdl
     }
 
@@ -173,7 +170,7 @@ fn generated_registrations_pass_the_server_startup_check() {
             for ext in [false, true] {
                 for federated in [false, true] {
                     for mode in [Mode::None, Mode::Resolve, Mode::Async, Mode::Property] {
-                        for shape in 0..SHAPES.len() {
+                        for (shape, (graphql, _)) in SHAPES.iter().enumerate() {
                             rows += 1;
                             let row = Row {
                                 root,
@@ -186,8 +183,7 @@ fn generated_registrations_pass_the_server_startup_check() {
                             if let Some(problem) = check(&row) {
                                 failures.push(format!(
                                     "root {root:?}, args {args}, ext {ext}, federated {federated}, \
-                                     mode {mode:?}, shape {}: {problem}",
-                                    SHAPES[shape].0
+                                     mode {mode:?}, shape {graphql}: {problem}"
                                 ));
                             }
                         }

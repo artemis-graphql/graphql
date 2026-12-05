@@ -61,14 +61,14 @@ pub(crate) const fn classify(facts: FieldFacts, mode: Option<FieldMode>) -> Fiel
         return method;
     }
     match mode {
-        Some(FieldMode::Resolver | FieldMode::AsyncResolver) => method,
         Some(FieldMode::Property) => FieldRole::Property {
             default_resolver: facts.args && !facts.external,
         },
         None if !facts.args || facts.external => FieldRole::Property {
             default_resolver: false,
         },
-        None => method,
+        // Configured as a resolver, or a field with arguments.
+        Some(FieldMode::Resolver | FieldMode::AsyncResolver) | None => method,
     }
 }
 
@@ -89,7 +89,7 @@ mod tests {
             match mode {
                 Some(FieldMode::Resolver | FieldMode::AsyncResolver) => true,
                 Some(FieldMode::Property) => false,
-                None => !(!args || external),
+                None => args && !external,
             }
         };
         Some(if role_is_method {

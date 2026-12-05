@@ -435,13 +435,12 @@ mod tests {
             taken.extend(rename.iter().flatten().map(|r| (*r).to_owned()));
             let mut out: [String; TYPES] = Default::default();
             for t in order {
-                out[t] = match rename[t] {
-                    Some(r) => r.to_owned(),
-                    None => {
-                        let n = claim(&taken, base[t]);
-                        taken.push(n.clone());
-                        n
-                    }
+                out[t] = if let Some(r) = rename[t] {
+                    r.to_owned()
+                } else {
+                    let n = claim(&taken, base[t]);
+                    taken.push(n.clone());
+                    n
                 };
             }
             out
@@ -450,7 +449,7 @@ mod tests {
 
     #[test]
     fn type_names_agree_with_the_model() {
-        use model::{BASES, RENAMES, TYPES};
+        use model::{BASES, RENAMES};
         // The model's "kw" and "R", as the generator sees them.
         let real = |n: &str| match n {
             "kw" => "type".to_owned(),
@@ -485,12 +484,12 @@ mod tests {
                     let mut namer = Namer::pascal();
                     namer.reserve("Resolvers");
                     match decide_type_names(&mut namer, &types) {
-                        Ok(names) => {
+                        Ok(decided) => {
                             assert!(expected_errors.is_empty(), "{base:?} {rename:?} {order:?}");
                             let expected = model::names(base, rename, order);
                             for (k, &t) in order.iter().enumerate() {
                                 assert_eq!(
-                                    names[k],
+                                    decided[k],
                                     real(&expected[t]),
                                     "{base:?} {rename:?} {order:?}"
                                 );
