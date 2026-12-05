@@ -1,0 +1,905 @@
+//! Subscriptions as streams (GraphQL spec §6.2.3 "Subscription").
+//!
+//! [`subscribe`] is the subscription entry point next to [`crate::execute`]:
+//!
+//! 1. **`CreateSourceEventStream`.** The document is parsed, validated
+//!    (including the single-root-field rule, with the validation hooks such as
+//!    depth and complexity limits) and its variables and the root field's
+//!    arguments are coerced. The root field's [`SubscriptionResolver`] is
+//!    called to obtain the *source event stream* ([`EventStream`]). Every
+//!    failure up to here is a **request error**: `subscribe` returns
+//!    `Err(ExecutionResponse)` (no `data`), never a stream.
+//! 2. **`MapSourceToResponseEvent`.** The returned [`ResponseStream`] pulls
+//!    one event at a time from the source and runs the normal executor over
+//!    the operation's selection set for it (`ExecuteSubscriptionEvent`): one
+//!    [`ExecutionResponse`] per event, with field errors and null propagation
+//!    exactly as for a query. Each event's execution is a separate execution:
+//!    its own [`crate::ExecutionId`] and execute/field instrumentation hooks,
+//!    its own error list, and its own executor-driven batch dispatch (with a
+//!    fresh context per event when an [`EventScope`] is attached).
+//! 3. **Completion.** When the source completes, the response stream
+//!    completes. When the source yields an error, the response stream yields
+//!    one final response carrying that error (no `data`, located at the root
+//!    field) and completes: per spec the response stream "completes with that
+//!    error".
+//! 4. **Cancellation.** Dropping (or [closing](ResponseStream::close)) the
+//!    response stream drops the source stream and any in-flight event
+//!    execution at once, releasing everything they hold (an in-flight
+//!    execution runs its `on_execute_cancelled` hooks).
+//!
+//! The root field's value for an event is the event itself, unless a
+//! [`crate::FieldResolver`] is registered for the root field as well: then that
+//! resolver runs per event with the event as its parent value (the
+//! graphql-java `DataFetcher` returning a `Publisher`, plus graphql-js'
+//! optional `resolve`).
+//!
+//! The stream abstraction is [`futures_core::Stream`] (re-exported as
+//! [`Stream`]): the smallest crate defining the ecosystem's stream trait, with
+//! no dependencies and no runtime, so transports can drive a
+//! [`ResponseStream`] with any executor and any stream combinator library.
+//!
+//! The lifecycle of a response stream is one explicit state
+//! (`SubscriptionPhase`, transition table `subscription_transition`):
+//! created → streaming ⇄ executing → completed / errored / cancelled.
+//!
+//! # Example
+//!
+//! ```
+//! use artemis_core::{ExecutionRequest, SchemaBuilder, Value, subscribe, subscription};
+//!
+//! let schema = SchemaBuilder::new()
+//!     .add_sdl("type Query { ok: Boolean } type Subscription { count(to: Int!): Int! }")
+//!     .sync_subscription("Subscription", "count", |ctx| {
+//!         let to = ctx.arg("to").and_then(Value::as_i64).unwrap_or(0);
+//!         Ok(subscription::event_stream(subscription::iter((1..=to).map(|i| Ok(Value::Int(i))))))
+//!     })
+//!     .build()
+//!     .expect("valid schema");
+//!
+//! let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+//! rt.block_on(async {
+//!     let mut stream = subscribe(&schema, ExecutionRequest::new("subscription { count(to: 2) }"))
+//!         .await
+//!         .expect("a stream, not a request error");
+//!     assert_eq!(stream.next().await.unwrap().to_json_string(), r#"{"data":{"count":1}}"#);
+//!     assert_eq!(stream.next().await.unwrap().to_json_string(), r#"{"data":{"count":2}}"#);
+//!     assert!(stream.next().await.is_none());
+//! });
+//! ```
+
+use std::future::Future;
+use std::ops::Deref;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+
+use artemis_parser as ast;
+
+pub use futures_core::Stream;
+
+use crate::coerce::coerce_argument_values;
+use crate::dispatch::{BatchDispatcher, DispatchDriver};
+use crate::error::{ErrorLocation, ErrorSink, FieldError, GraphQLError, PathSegment};
+use crate::executor::{
+    ExecutionRequest, ExecutionResponse, OperationEnv, PreparedOperation, ValueInput,
+    collect_fields, execute_operation, index_fragments, parse_request, prepare_operation,
+};
+use crate::map::OrderedMap;
+use crate::resolver::{BoxFuture, RequestData, ResolveContext};
+use crate::types::Schema;
+use crate::value::Value;
+
+// ---------------------------------------------------------------------------
+// Source event streams and the subscribe resolver interface
+// ---------------------------------------------------------------------------
+
+/// A root subscription field's source event stream: boxed, `Send` and
+/// `'static` (it outlives the subscribe call). Each item is one event, or an
+/// error that ends the subscription.
+pub type EventStream = Pin<Box<dyn Stream<Item = Result<Value, FieldError>> + Send + 'static>>;
+
+/// Box any suitable stream as an [`EventStream`].
+pub fn event_stream<S>(stream: S) -> EventStream
+where
+    S: Stream<Item = Result<Value, FieldError>> + Send + 'static,
+{
+    Box::pin(stream)
+}
+
+/// A stream yielding the items of an iterator, then completing (a minimal
+/// `futures::stream::iter`, so tests and simple sources need no stream
+/// library).
+///
+/// ```
+/// use artemis_core::{Value, subscription};
+/// let events = subscription::event_stream(subscription::iter([Ok(Value::Int(1))]));
+/// # drop(events);
+/// ```
+pub fn iter<I: IntoIterator>(items: I) -> Iter<I::IntoIter> {
+    Iter {
+        items: items.into_iter(),
+    }
+}
+
+/// The stream returned by [`iter`].
+#[derive(Debug, Clone)]
+#[must_use = "streams do nothing unless polled"]
+pub struct Iter<I> {
+    items: I,
+}
+
+impl<I> Unpin for Iter<I> {}
+
+impl<I: Iterator> Stream for Iter<I> {
+    type Item = I::Item;
+
+    fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<I::Item>> {
+        Poll::Ready(self.items.next())
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.items.size_hint()
+    }
+}
+
+/// Return value of [`SubscriptionResolver::subscribe`]: the source event
+/// stream, created synchronously ([`SubscribeFuture::Ready`], no boxing) or
+/// by an async setup ([`SubscribeFuture::Pending`]).
+pub enum SubscribeFuture<'a> {
+    /// The source stream (or the error) is available immediately.
+    Ready(Result<EventStream, FieldError>),
+    /// An async setup producing the source stream (or the error).
+    Pending(BoxFuture<'a, Result<EventStream, FieldError>>),
+}
+
+impl<'a> SubscribeFuture<'a> {
+    /// Wrap an async setup future.
+    pub fn pending<F>(fut: F) -> Self
+    where
+        F: Future<Output = Result<EventStream, FieldError>> + Send + 'a,
+    {
+        Self::Pending(Box::pin(fut))
+    }
+}
+
+/// Creates the source event stream of a root subscription field (spec
+/// `ResolveFieldEventStream`): the subscription counterpart of
+/// [`crate::FieldResolver`], like graphql-java's `DataFetcher` returning a
+/// `Publisher` or graphql-js' `subscribe` field function.
+///
+/// It receives the same [`ResolveContext`] a field resolver would: the
+/// request's root value as `parent`, the coerced arguments, variables,
+/// request data and the root field's AST. An error is a request error: the
+/// subscription does not start.
+pub trait SubscriptionResolver: Send + Sync {
+    /// Create the source event stream for one subscription.
+    fn subscribe<'a>(&'a self, ctx: ResolveContext<'a>) -> SubscribeFuture<'a>;
+}
+
+/// Adapter wrapping a synchronous closure as a [`SubscriptionResolver`].
+pub struct SyncSubscriber<F>(pub F);
+
+impl<F> SubscriptionResolver for SyncSubscriber<F>
+where
+    F: Fn(ResolveContext<'_>) -> Result<EventStream, FieldError> + Send + Sync,
+{
+    fn subscribe<'a>(&'a self, ctx: ResolveContext<'a>) -> SubscribeFuture<'a> {
+        SubscribeFuture::Ready((self.0)(ctx))
+    }
+}
+
+/// Adapter wrapping an async closure as a [`SubscriptionResolver`].
+pub struct AsyncSubscriber<F>(pub F);
+
+impl<F, Fut> SubscriptionResolver for AsyncSubscriber<F>
+where
+    F: Fn(ResolveContext<'_>) -> Fut + Send + Sync,
+    Fut: Future<Output = Result<EventStream, FieldError>> + Send + 'static,
+{
+    fn subscribe<'a>(&'a self, ctx: ResolveContext<'a>) -> SubscribeFuture<'a> {
+        SubscribeFuture::Pending(Box::pin((self.0)(ctx)))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-event scope
+// ---------------------------------------------------------------------------
+
+/// What one subscription event's execution runs with (see [`EventScope`]).
+pub struct EventContext {
+    /// The context data resolvers see while this event executes.
+    pub data: RequestData,
+    /// The batch dispatcher driven while this event executes.
+    pub dispatcher: Option<Arc<dyn BatchDispatcher>>,
+}
+
+/// Gives each subscription event its own execution context.
+///
+/// The subscription's request data lives as long as the subscription (it
+/// is what the subscribe resolver saw). Some context must not: a
+/// dataloader's cache, for example, would serve stale entities for the
+/// whole life of a long subscription and keep every loaded value alive. An
+/// `EventScope` attached to the request ([`ExecutionRequest::with_event_scope`])
+/// is called before every event's execution to create that execution's
+/// data and dispatcher (the graphql-java / DGS rule: dataloaders are per
+/// event). It is not used by single-response execution.
+pub trait EventScope: Send + Sync {
+    /// Create the context of the next event's execution from the
+    /// subscription's request data.
+    fn event_context(&self, subscription_data: &RequestData) -> EventContext;
+}
+
+// ---------------------------------------------------------------------------
+// Response streams
+// ---------------------------------------------------------------------------
+
+/// A stream of GraphQL responses for one request: what a streaming transport
+/// (WebSocket, SSE, multipart) drives, and the one type every multi-response
+/// operation produces — a subscription's per-event responses today, and the
+/// payloads of `@defer` / `@stream` later.
+///
+/// Drive it with [`ResponseStream::next`] or as a [`Stream`]. Cancel it by
+/// dropping it or calling [`ResponseStream::close`], which drops the
+/// underlying source (and any work in flight) immediately. Once it has
+/// returned `None` it stays finished and holds nothing.
+#[must_use = "streams do nothing unless polled"]
+pub struct ResponseStream<'s> {
+    inner: Option<Pin<Box<dyn Stream<Item = ExecutionResponse> + Send + 's>>>,
+}
+
+impl std::fmt::Debug for ResponseStream<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResponseStream")
+            .field("finished", &self.is_finished())
+            .finish()
+    }
+}
+
+impl<'s> ResponseStream<'s> {
+    /// Wrap a stream of responses.
+    pub fn new<S>(stream: S) -> Self
+    where
+        S: Stream<Item = ExecutionResponse> + Send + 's,
+    {
+        Self {
+            inner: Some(Box::pin(stream)),
+        }
+    }
+
+    /// A stream yielding `response` once, then completing (a query or
+    /// mutation answered through a streaming entry point).
+    pub fn once(response: ExecutionResponse) -> Self {
+        Self::new(iter(Some(response)))
+    }
+
+    /// A stream that is already finished.
+    pub const fn finished() -> Self {
+        Self { inner: None }
+    }
+
+    /// The next response, or `None` once the stream has completed or been
+    /// closed.
+    pub async fn next(&mut self) -> Option<ExecutionResponse> {
+        std::future::poll_fn(|cx| Pin::new(&mut *self).poll_next(cx)).await
+    }
+
+    /// Cancel the stream now: drop its source and any work in flight. Later
+    /// calls to [`ResponseStream::next`] return `None`.
+    pub fn close(&mut self) {
+        self.inner = None;
+    }
+
+    /// `true` once the stream has completed or been closed.
+    pub const fn is_finished(&self) -> bool {
+        self.inner.is_none()
+    }
+}
+
+impl Stream for ResponseStream<'_> {
+    type Item = ExecutionResponse;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<ExecutionResponse>> {
+        let Some(inner) = self.inner.as_mut() else {
+            return Poll::Ready(None);
+        };
+        match inner.as_mut().poll_next(cx) {
+            Poll::Ready(None) => {
+                // Release the source as soon as it is done.
+                self.inner = None;
+                Poll::Ready(None)
+            }
+            other => other,
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner
+            .as_ref()
+            .map_or((0, Some(0)), |inner| (0, inner.size_hint().1))
+    }
+}
+
+/// What [`subscribe`] returns: a response stream, or a request error (the
+/// subscription never started; the response has no `data`).
+pub type SubscribeResult<'s> = Result<ResponseStream<'s>, ExecutionResponse>;
+
+// ---------------------------------------------------------------------------
+// The subscription lifecycle (one explicit state machine)
+// ---------------------------------------------------------------------------
+
+/// Where a subscription's response stream is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum SubscriptionPhase {
+    /// The source stream exists; the response stream was not polled yet.
+    Created,
+    /// Waiting for the next source event.
+    Streaming,
+    /// Executing the selection set for one event (the source is not polled
+    /// meanwhile: events are processed one at a time, in order).
+    Executing,
+    /// The source completed. Terminal.
+    Completed,
+    /// The source failed; its error was the last response. Terminal.
+    Errored,
+    /// Dropped or closed before finishing. Terminal.
+    Cancelled,
+}
+
+/// What a step of the response stream observed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum SubscriptionEvent {
+    /// The response stream was polled for the first time.
+    Polled,
+    /// The source yielded an event; its execution starts.
+    EventReceived,
+    /// The event's execution finished; its response is yielded.
+    ResponseReady,
+    /// The source completed.
+    SourceCompleted,
+    /// The source yielded an error.
+    SourceFailed,
+    /// The consumer dropped or closed the stream.
+    Cancel,
+}
+
+/// The response stream's transition table. `None` for pairs that cannot
+/// happen. Cancelling a finished stream leaves it where it is.
+pub(crate) const fn subscription_transition(
+    phase: SubscriptionPhase,
+    event: SubscriptionEvent,
+) -> Option<SubscriptionPhase> {
+    use SubscriptionEvent as E;
+    use SubscriptionPhase as P;
+    Some(match (phase, event) {
+        (P::Created, E::Polled) | (P::Executing, E::ResponseReady) => P::Streaming,
+        (P::Streaming, E::EventReceived) => P::Executing,
+        (P::Streaming, E::SourceCompleted) => P::Completed,
+        (P::Streaming, E::SourceFailed) => P::Errored,
+        (P::Created | P::Streaming | P::Executing, E::Cancel) => P::Cancelled,
+        (P::Completed | P::Errored | P::Cancelled, E::Cancel) => phase,
+        _ => return None,
+    })
+}
+
+/// The response stream's state, holding exactly what each phase owns.
+enum SubscriptionState<'s> {
+    Created {
+        source: EventStream,
+    },
+    Streaming {
+        source: EventStream,
+    },
+    Executing {
+        source: EventStream,
+        execution: BoxFuture<'s, ExecutionResponse>,
+    },
+    Completed,
+    Errored,
+    Cancelled,
+}
+
+impl SubscriptionState<'_> {
+    const fn phase(&self) -> SubscriptionPhase {
+        match self {
+            Self::Created { .. } => SubscriptionPhase::Created,
+            Self::Streaming { .. } => SubscriptionPhase::Streaming,
+            Self::Executing { .. } => SubscriptionPhase::Executing,
+            Self::Completed => SubscriptionPhase::Completed,
+            Self::Errored => SubscriptionPhase::Errored,
+            Self::Cancelled => SubscriptionPhase::Cancelled,
+        }
+    }
+}
+
+/// Everything one subscription keeps for the life of its stream: the schema,
+/// the parsed document, the selected operation, coerced variables, and the
+/// request's context (per subscription).
+struct Subscription<S> {
+    schema: S,
+    document: ast::Document,
+    request: ExecutionRequest,
+    op_index: usize,
+    variables: OrderedMap<String, Value>,
+    /// The root field's name: the event is wrapped as `{name: event}` when
+    /// no resolver maps it, so the default property resolver yields it.
+    root_field: String,
+    root_response_name: String,
+    root_location: Option<ErrorLocation>,
+    /// `true` when no field resolver is registered for the root field.
+    event_is_value: bool,
+}
+
+impl<S: Deref<Target = Schema>> Subscription<S> {
+    fn operation(&self) -> &ast::OperationDefinition {
+        match &self.document.definitions[self.op_index] {
+            ast::Definition::Operation(op) => op,
+            _ => unreachable!("op_index points at the selected operation"),
+        }
+    }
+
+    /// The request's document text (for error locations).
+    fn source(&self) -> &str {
+        &self.request.query
+    }
+
+    /// `MapSourceToResponseEvent` for one event: `ExecuteSubscriptionEvent`
+    /// with the event as root value, through the normal executor.
+    async fn execute_event(&self, event: Value) -> ExecutionResponse {
+        let root_value = if self.event_is_value {
+            let mut root = OrderedMap::with_capacity(1);
+            root.push_unique(self.root_field.clone(), event);
+            Value::Object(root)
+        } else {
+            event
+        };
+        let scoped = self
+            .request
+            .event_scope
+            .as_ref()
+            .map(|scope| scope.event_context(&self.request.data));
+        let env = OperationEnv {
+            data: scoped.as_ref().map_or(&self.request.data, |c| &c.data),
+            resolvers: self.request.resolvers.as_deref(),
+            dispatcher: match &scoped {
+                Some(c) => c.dispatcher.as_ref(),
+                None => self.request.dispatcher.as_ref(),
+            },
+            instrumentations: &self.request.instrumentations,
+            operation_name: self.request.operation_name.as_deref(),
+        };
+        let prepared = PreparedOperation {
+            index: self.op_index,
+            operation: self.operation(),
+            fragments: index_fragments(&self.document),
+            variables: self.variables.clone(),
+        };
+        execute_operation(
+            &self.schema,
+            &self.document,
+            Some(self.source()),
+            prepared,
+            &env,
+            ValueInput::Owned(root_value),
+        )
+        .await
+    }
+
+    /// The response a source error ends the stream with.
+    fn source_error(&self, error: FieldError) -> ExecutionResponse {
+        ExecutionResponse::from_errors(vec![error.into_graphql_error(
+            self.root_location,
+            vec![PathSegment::Field(self.root_response_name.clone())],
+        )])
+    }
+}
+
+/// The response stream of a subscription (`MapSourceToResponseEvent`).
+struct SourceEventMapper<'s, S> {
+    subscription: Arc<Subscription<S>>,
+    state: SubscriptionState<'s>,
+}
+
+impl<S> Unpin for SourceEventMapper<'_, S> {}
+
+impl<'s, S> SourceEventMapper<'s, S> {
+    /// Take one step of the lifecycle: `next` turns the current state (taken
+    /// by value) into the next one, which must be what the transition table
+    /// says. Every state change goes through here.
+    #[track_caller]
+    fn advance(
+        &mut self,
+        event: SubscriptionEvent,
+        next: impl FnOnce(SubscriptionState<'s>) -> SubscriptionState<'s>,
+    ) {
+        let from = self.state.phase();
+        let next = next(std::mem::replace(
+            &mut self.state,
+            SubscriptionState::Cancelled,
+        ));
+        assert_eq!(
+            subscription_transition(from, event),
+            Some(next.phase()),
+            "no transition from {from:?} on {event:?}"
+        );
+        self.state = next;
+    }
+}
+
+/// The source stream a `Created`, `Streaming` or `Executing` state owns.
+fn into_source(state: SubscriptionState<'_>) -> EventStream {
+    match state {
+        SubscriptionState::Created { source }
+        | SubscriptionState::Streaming { source }
+        | SubscriptionState::Executing { source, .. } => source,
+        SubscriptionState::Completed
+        | SubscriptionState::Errored
+        | SubscriptionState::Cancelled => unreachable!("a terminal state owns no source"),
+    }
+}
+
+impl<'s, S> Stream for SourceEventMapper<'s, S>
+where
+    S: Deref<Target = Schema> + Send + Sync + 's,
+{
+    type Item = ExecutionResponse;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<ExecutionResponse>> {
+        let this = &mut *self;
+        loop {
+            match &mut this.state {
+                SubscriptionState::Created { .. } => {
+                    this.advance(SubscriptionEvent::Polled, |s| {
+                        SubscriptionState::Streaming {
+                            source: into_source(s),
+                        }
+                    });
+                }
+                SubscriptionState::Streaming { source } => match source.as_mut().poll_next(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Some(Ok(event))) => {
+                        let subscription = Arc::clone(&this.subscription);
+                        let execution: BoxFuture<'s, ExecutionResponse> =
+                            Box::pin(async move { subscription.execute_event(event).await });
+                        this.advance(SubscriptionEvent::EventReceived, |s| {
+                            SubscriptionState::Executing {
+                                source: into_source(s),
+                                execution,
+                            }
+                        });
+                    }
+                    Poll::Ready(Some(Err(error))) => {
+                        let response = this.subscription.source_error(error);
+                        this.advance(SubscriptionEvent::SourceFailed, |_| {
+                            SubscriptionState::Errored
+                        });
+                        return Poll::Ready(Some(response));
+                    }
+                    Poll::Ready(None) => {
+                        this.advance(SubscriptionEvent::SourceCompleted, |_| {
+                            SubscriptionState::Completed
+                        });
+                        return Poll::Ready(None);
+                    }
+                },
+                SubscriptionState::Executing { execution, .. } => {
+                    match execution.as_mut().poll(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(response) => {
+                            this.advance(SubscriptionEvent::ResponseReady, |s| {
+                                SubscriptionState::Streaming {
+                                    source: into_source(s),
+                                }
+                            });
+                            return Poll::Ready(Some(response));
+                        }
+                    }
+                }
+                SubscriptionState::Completed
+                | SubscriptionState::Errored
+                | SubscriptionState::Cancelled => return Poll::Ready(None),
+            }
+        }
+    }
+}
+
+impl<S> Drop for SourceEventMapper<'_, S> {
+    fn drop(&mut self) {
+        // Cancellation: dropping the response stream drops the source stream
+        // and any in-flight event execution here, before anything else the
+        // subscription holds.
+        self.advance(SubscriptionEvent::Cancel, |s| match s {
+            SubscriptionState::Completed => SubscriptionState::Completed,
+            SubscriptionState::Errored => SubscriptionState::Errored,
+            _ => SubscriptionState::Cancelled,
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Subscribe
+// ---------------------------------------------------------------------------
+
+/// Parse, validate and run a GraphQL request as a stream of responses
+/// (spec §6.2.3 `Subscribe`; see the [module documentation](self)).
+///
+/// - A **subscription** operation runs `CreateSourceEventStream` now and
+///   returns the response stream: one response per source event.
+/// - A **query** or **mutation** executes now; its response is the single
+///   item of the returned stream (convenient for transports that accept any
+///   operation on a streaming connection).
+/// - Any request error (parse, validation, operation selection, variable
+///   or argument coercion, an unknown root field, a missing or failing
+///   subscribe resolver, a query or mutation without `data`) is returned as
+///   `Err` with a response without `data`.
+///
+/// The request error is returned unboxed, like every [`ExecutionResponse`]:
+/// it is the response a transport sends as is.
+///
+/// `schema` is anything that dereferences to a [`Schema`]: `&Schema` (the
+/// stream borrows it) or a shared handle such as `Arc<Schema>` (the stream
+/// is `'static` and can be moved to another task).
+#[allow(clippy::result_large_err)]
+pub async fn subscribe<'s, S>(schema: S, request: ExecutionRequest) -> SubscribeResult<'s>
+where
+    S: Deref<Target = Schema> + Send + Sync + 's,
+{
+    let document = parse_request(&request)?;
+    let (op_index, variables) = {
+        let prepared = prepare_operation(&schema, &document, Some(&request.query), &request)?;
+        if prepared.operation.operation_type != ast::OperationType::Subscription {
+            let env = OperationEnv::of(&request);
+            let response = execute_operation(
+                &schema,
+                &document,
+                Some(&request.query),
+                prepared,
+                &env,
+                ValueInput::Borrowed(&request.root_value),
+            )
+            .await;
+            return if response.data.is_some() {
+                Ok(ResponseStream::once(response))
+            } else {
+                Err(response)
+            };
+        }
+        (prepared.index, prepared.variables)
+    };
+    let mut subscription = Subscription {
+        schema,
+        document,
+        request,
+        op_index,
+        variables,
+        root_field: String::new(),
+        root_response_name: String::new(),
+        root_location: None,
+        event_is_value: true,
+    };
+    let source = create_source_event_stream(&mut subscription).await?;
+    Ok(ResponseStream::new(SourceEventMapper {
+        subscription: Arc::new(subscription),
+        state: SubscriptionState::Created { source },
+    }))
+}
+
+/// Spec `CreateSourceEventStream`: find the root field, coerce its
+/// arguments and call its subscribe resolver. Records the root field on
+/// `subscription` for the per-event steps.
+#[allow(clippy::result_large_err, clippy::too_many_lines)]
+async fn create_source_event_stream<S>(
+    subscription: &mut Subscription<S>,
+) -> Result<EventStream, ExecutionResponse>
+where
+    S: Deref<Target = Schema>,
+{
+    let request_error = |errors: Vec<GraphQLError>| ExecutionResponse::from_errors(errors);
+    let sub = &*subscription;
+    let schema: &Schema = &sub.schema;
+    let source = Some(sub.source());
+    let operation = sub.operation();
+    let Some(root_type) = schema.subscription_type() else {
+        return Err(request_error(vec![GraphQLError::new(
+            "Schema is not configured to execute subscription operation.",
+        )]));
+    };
+    let fragments = index_fragments(&sub.document);
+    let grouped = collect_fields(
+        schema,
+        &fragments,
+        &sub.variables,
+        root_type,
+        &[&operation.selection_set],
+    );
+    let Some((response_name, field_nodes)) = grouped.iter().next() else {
+        return Err(request_error(vec![
+            GraphQLError::new("The subscription operation selects no root field.")
+                .with_span(source, operation.selection_set.span),
+        ]));
+    };
+    let response_name: &str = response_name;
+    let field_node = field_nodes[0];
+    let field_name = field_node.name.as_str();
+    let location = source.map(|s| ErrorLocation::from_span(s, field_node.span));
+    let path = vec![PathSegment::Field(response_name.to_owned())];
+    let located = |error: FieldError| error.into_graphql_error(location, path.clone());
+
+    let Some(field_def) = schema.get_object_field_def(root_type, field_name) else {
+        return Err(request_error(vec![
+            GraphQLError::new(format!(
+                "The subscription field \"{field_name}\" is not defined."
+            ))
+            .with_span(source, field_node.span),
+        ]));
+    };
+
+    let arguments = match coerce_argument_values(
+        schema,
+        &field_def.arguments,
+        &field_node.arguments,
+        &sub.variables,
+        source,
+    ) {
+        Ok(arguments) => arguments,
+        Err(mut error) => {
+            if error.locations.is_empty() {
+                error.locations.extend(location);
+            }
+            error.path.clone_from(&path);
+            return Err(request_error(vec![*error]));
+        }
+    };
+
+    let registered = |registry: &crate::ResolverRegistry| {
+        registry
+            .get_subscription(&root_type.name, field_name)
+            .cloned()
+    };
+    let resolver = sub
+        .request
+        .resolvers
+        .as_deref()
+        .and_then(registered)
+        .or_else(|| registered(schema.resolvers()));
+    let Some(resolver) = resolver else {
+        return Err(request_error(vec![located(FieldError::new(format!(
+            "Subscription field \"{}.{field_name}\" has no subscribe resolver.",
+            root_type.name
+        )))]));
+    };
+    let has_field_resolver = |registry: &crate::ResolverRegistry| {
+        registry.get_field(&root_type.name, field_name).is_some()
+    };
+    let event_is_value = !(sub
+        .request
+        .resolvers
+        .as_deref()
+        .is_some_and(has_field_resolver)
+        || has_field_resolver(schema.resolvers()));
+
+    let errors = ErrorSink::new(source);
+    let result = {
+        let ctx = ResolveContext {
+            schema,
+            parent: &sub.request.root_value,
+            parent_type: root_type,
+            field_def,
+            field_node,
+            field_nodes,
+            arguments: &arguments,
+            variables: &sub.variables,
+            path: &path,
+            data: &sub.request.data,
+            operation,
+            fragments: &fragments,
+            errors: &errors,
+        };
+        match resolver.subscribe(ctx) {
+            SubscribeFuture::Ready(result) => result,
+            SubscribeFuture::Pending(fut) => match &sub.request.dispatcher {
+                Some(dispatcher) => DispatchDriver::new(fut, Arc::clone(dispatcher)).await,
+                None => fut.await,
+            },
+        }
+    };
+    let stream = match result {
+        Ok(stream) => stream,
+        Err(error) => {
+            // Errors the resolver reported through the context, then its own.
+            let mut all = errors.into_errors();
+            all.push(located(error));
+            return Err(request_error(all));
+        }
+    };
+
+    let root_field = field_name.to_owned();
+    let root_response_name = response_name.to_owned();
+    subscription.root_field = root_field;
+    subscription.root_response_name = root_response_name;
+    subscription.root_location = location;
+    subscription.event_is_value = event_is_value;
+    Ok(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PHASES: [SubscriptionPhase; 6] = [
+        SubscriptionPhase::Created,
+        SubscriptionPhase::Streaming,
+        SubscriptionPhase::Executing,
+        SubscriptionPhase::Completed,
+        SubscriptionPhase::Errored,
+        SubscriptionPhase::Cancelled,
+    ];
+    const EVENTS: [SubscriptionEvent; 6] = [
+        SubscriptionEvent::Polled,
+        SubscriptionEvent::EventReceived,
+        SubscriptionEvent::ResponseReady,
+        SubscriptionEvent::SourceCompleted,
+        SubscriptionEvent::SourceFailed,
+        SubscriptionEvent::Cancel,
+    ];
+
+    /// The transition table, written out row by row (the reference the
+    /// model-checking pass will transcribe): all 36 pairs.
+    #[test]
+    fn transition_table_is_exactly_the_lifecycle() {
+        use SubscriptionEvent as E;
+        use SubscriptionPhase as P;
+        #[rustfmt::skip]
+        let defined: [(P, E, P); 11] = [
+            (P::Created,   E::Polled,          P::Streaming),
+            (P::Created,   E::Cancel,          P::Cancelled),
+            (P::Streaming, E::EventReceived,   P::Executing),
+            (P::Streaming, E::SourceCompleted, P::Completed),
+            (P::Streaming, E::SourceFailed,    P::Errored),
+            (P::Streaming, E::Cancel,          P::Cancelled),
+            (P::Executing, E::ResponseReady,   P::Streaming),
+            (P::Executing, E::Cancel,          P::Cancelled),
+            (P::Completed, E::Cancel,          P::Completed),
+            (P::Errored,   E::Cancel,          P::Errored),
+            (P::Cancelled, E::Cancel,          P::Cancelled),
+        ];
+        let mut count = 0;
+        for p in PHASES {
+            for e in EVENTS {
+                let expected = defined
+                    .iter()
+                    .find(|(from, ev, _)| *from == p && *ev == e)
+                    .map(|(_, _, to)| *to);
+                assert_eq!(subscription_transition(p, e), expected, "{p:?} {e:?}");
+                count += usize::from(expected.is_some());
+            }
+        }
+        assert_eq!(count, defined.len());
+    }
+
+    /// Terminal phases are absorbing and every non-terminal phase can be
+    /// cancelled.
+    #[test]
+    fn terminal_phases_absorb_and_everything_can_be_cancelled() {
+        for p in PHASES {
+            let terminal = matches!(
+                p,
+                SubscriptionPhase::Completed
+                    | SubscriptionPhase::Errored
+                    | SubscriptionPhase::Cancelled
+            );
+            for e in EVENTS {
+                if terminal {
+                    let next = subscription_transition(p, e);
+                    assert!(next.is_none() || next == Some(p), "{p:?} {e:?}");
+                }
+            }
+            assert!(subscription_transition(p, SubscriptionEvent::Cancel).is_some());
+        }
+    }
+}

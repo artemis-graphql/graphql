@@ -28,6 +28,7 @@ use crate::resolver::{
     BoxFuture, FieldResolver, RequestData, ResolveContext, ResolveFuture, ResolverRegistry,
     default_type_resolver,
 };
+use crate::subscription::EventScope;
 use crate::types::{FieldDef, ObjectType, Schema, TypeDef, TypeRef, is_introspection_type};
 use crate::validation::validate_with_source;
 use crate::value::{JsonSink, Value};
@@ -58,6 +59,11 @@ pub struct ExecutionRequest {
     pub instrumentations: Vec<Arc<dyn Instrumentation>>,
     /// Whether to validate the document before execution (default `true`).
     pub validate: bool,
+    /// Optional per-event scope for subscriptions: called before each source
+    /// event is executed to give that execution its own context data and
+    /// batch dispatcher (see [`EventScope`]). Without one, every event
+    /// execution shares the request's `data` and `dispatcher`.
+    pub event_scope: Option<Arc<dyn EventScope>>,
 }
 
 impl ExecutionRequest {
@@ -73,6 +79,7 @@ impl ExecutionRequest {
             dispatcher: None,
             instrumentations: Vec::new(),
             validate: true,
+            event_scope: None,
         }
     }
 
@@ -127,6 +134,13 @@ impl ExecutionRequest {
     /// Attach an [`Instrumentation`] hook.
     pub fn with_instrumentation(mut self, inst: Arc<dyn Instrumentation>) -> Self {
         self.instrumentations.push(inst);
+        self
+    }
+
+    /// Attach a per-event [`EventScope`] for subscriptions (see
+    /// [`ExecutionRequest::event_scope`]).
+    pub fn with_event_scope(mut self, scope: Arc<dyn EventScope>) -> Self {
+        self.event_scope = Some(scope);
         self
     }
 
@@ -331,7 +345,7 @@ enum StepResult<'a, T> {
 
 /// Borrowed or owned runtime value passed into `CompleteValue`, avoiding
 /// intermediate cloning of subtrees and leaf strings on default property reads.
-enum ValueInput<'v> {
+pub(crate) enum ValueInput<'v> {
     Borrowed(&'v Value),
     Owned(Value),
 }
@@ -888,6 +902,20 @@ impl<'a> ExecCtx<'a> {
 
 /// Parse, validate, and execute a GraphQL [`ExecutionRequest`] against a [`Schema`].
 pub async fn execute(schema: &Schema, request: ExecutionRequest) -> ExecutionResponse {
+    let doc = match parse_request(&request) {
+        Ok(doc) => doc,
+        Err(response) => return response,
+    };
+    execute_document_with_source(schema, &doc, Some(&request.query), &request).await
+}
+
+/// Parse `request.query`, running the parse hooks; a syntax error is a
+/// request error.
+// A request error is the response itself, returned once per request.
+#[allow(clippy::result_large_err)]
+pub(crate) fn parse_request(
+    request: &ExecutionRequest,
+) -> Result<ast::Document, ExecutionResponse> {
     let has_inst = !request.instrumentations.is_empty();
     if has_inst {
         for inst in &request.instrumentations {
@@ -895,14 +923,14 @@ pub async fn execute(schema: &Schema, request: ExecutionRequest) -> ExecutionRes
         }
     }
 
-    let doc = match ast::parse(&request.query).into_result() {
+    match ast::parse(&request.query).into_result() {
         Ok(doc) => {
             if has_inst {
                 for inst in &request.instrumentations {
                     inst.on_parse_end(&[]);
                 }
             }
-            doc
+            Ok(doc)
         }
         Err(parse_errs) => {
             let errors: Vec<GraphQLError> = parse_errs
@@ -914,11 +942,9 @@ pub async fn execute(schema: &Schema, request: ExecutionRequest) -> ExecutionRes
                     inst.on_parse_end(&errors);
                 }
             }
-            return ExecutionResponse::from_errors(errors);
+            Err(ExecutionResponse::from_errors(errors))
         }
-    };
-
-    execute_document_with_source(schema, &doc, Some(&request.query), &request).await
+    }
 }
 
 /// Execute an already-parsed [`ast::Document`] against a [`Schema`].
@@ -933,13 +959,62 @@ pub async fn execute_document(
     execute_document_with_source(schema, document, None, request).await
 }
 
-#[allow(clippy::too_many_lines)]
 async fn execute_document_with_source(
     schema: &Schema,
     document: &ast::Document,
     source: Option<&str>,
     request: &ExecutionRequest,
 ) -> ExecutionResponse {
+    let prepared = match prepare_operation(schema, document, source, request) {
+        Ok(prepared) => prepared,
+        Err(response) => return response,
+    };
+    if prepared.operation.operation_type == ast::OperationType::Subscription {
+        // Spec §6.1 `ExecuteRequest`: a subscription operation is answered
+        // by `Subscribe`, with a stream of responses. A single-response
+        // entry point cannot return one, so it is a request error rather
+        // than one execution of the selection set against the root value.
+        return ExecutionResponse::from_errors(vec![GraphQLError::new(SUBSCRIPTION_NEEDS_STREAM)]);
+    }
+    let env = OperationEnv::of(request);
+    execute_operation(
+        schema,
+        document,
+        source,
+        prepared,
+        &env,
+        ValueInput::Borrowed(&request.root_value),
+    )
+    .await
+}
+
+/// The request error [`execute`] and [`execute_document`] return for a
+/// subscription operation.
+pub const SUBSCRIPTION_NEEDS_STREAM: &str = "The operation is a subscription, which returns a \
+     stream of results: execute it with a subscription entry point (`subscribe`), not as a \
+     single request.";
+
+/// An operation selected from a document, with its fragments indexed and its
+/// variables coerced: the steps of spec §6.1 `ExecuteRequest` before
+/// `ExecuteQuery`, `ExecuteMutation` or `Subscribe`.
+pub(crate) struct PreparedOperation<'d> {
+    /// Index of the operation in `document.definitions`.
+    pub(crate) index: usize,
+    pub(crate) operation: &'d ast::OperationDefinition,
+    pub(crate) fragments: HashMap<String, &'d ast::FragmentDefinition>,
+    pub(crate) variables: OrderedMap<String, Value>,
+}
+
+/// Validate `document` (if enabled, with the validation hooks), select the
+/// operation, check the schema has its root type and coerce the variables.
+/// Every failure is a request error: a response without `data`.
+#[allow(clippy::result_large_err)]
+pub(crate) fn prepare_operation<'d>(
+    schema: &Schema,
+    document: &'d ast::Document,
+    source: Option<&str>,
+    request: &ExecutionRequest,
+) -> Result<PreparedOperation<'d>, ExecutionResponse> {
     let has_inst = !request.instrumentations.is_empty();
 
     // 1. Validate document (if enabled).
@@ -956,23 +1031,23 @@ async fn execute_document_with_source(
             }
         }
         if !val_errors.is_empty() {
-            return ExecutionResponse::from_errors(val_errors);
+            return Err(ExecutionResponse::from_errors(val_errors));
         }
     }
 
     // 2. Select operation & index fragments (fast path for single-operation documents).
     let mut fragments: HashMap<String, &ast::FragmentDefinition> = HashMap::new();
-    let mut single_op: Option<&ast::OperationDefinition> = None;
-    let mut multi_ops: Option<Vec<&ast::OperationDefinition>> = None;
-    for def in &document.definitions {
+    let mut single_op: Option<(usize, &ast::OperationDefinition)> = None;
+    let mut multi_ops: Option<Vec<(usize, &ast::OperationDefinition)>> = None;
+    for (index, def) in document.definitions.iter().enumerate() {
         match def {
             ast::Definition::Operation(op) => {
                 if let Some(ops) = &mut multi_ops {
-                    ops.push(op);
+                    ops.push((index, op));
                 } else if let Some(first) = single_op {
-                    multi_ops = Some(vec![first, op]);
+                    multi_ops = Some(vec![first, (index, op)]);
                 } else {
-                    single_op = Some(op);
+                    single_op = Some((index, op));
                 }
             }
             ast::Definition::Fragment(frag) => {
@@ -989,17 +1064,19 @@ async fn execute_document_with_source(
     } else {
         select_operation(&[], request.operation_name.as_deref())
     };
-    let operation = match op_res {
+    let (index, operation) = match op_res {
         Ok(op) => op,
-        Err(err) => return ExecutionResponse::from_errors(vec![*err]),
+        Err(err) => return Err(ExecutionResponse::from_errors(vec![*err])),
     };
 
-    let Some(root_type) = schema.root_type(operation.operation_type) else {
-        return ExecutionResponse::from_errors(vec![GraphQLError::new(format!(
-            "Schema is not configured for {} operations.",
-            operation.operation_type.as_str()
-        ))]);
-    };
+    if schema.root_type(operation.operation_type).is_none() {
+        return Err(ExecutionResponse::from_errors(vec![GraphQLError::new(
+            format!(
+                "Schema is not configured for {} operations.",
+                operation.operation_type.as_str()
+            ),
+        )]));
+    }
 
     // 3. Coerce operation variables.
     let variables = if operation.variable_definitions.is_empty() {
@@ -1007,20 +1084,87 @@ async fn execute_document_with_source(
     } else {
         match coerce_variable_values(schema, operation, &request.variables, source) {
             Ok(vars) => vars,
-            Err(errs) => return ExecutionResponse::from_errors(errs),
+            Err(errs) => return Err(ExecutionResponse::from_errors(errs)),
         }
     };
+
+    Ok(PreparedOperation {
+        index,
+        operation,
+        fragments,
+        variables,
+    })
+}
+
+/// Index the fragment definitions of `document` by name.
+pub(crate) fn index_fragments(
+    document: &ast::Document,
+) -> HashMap<String, &ast::FragmentDefinition> {
+    let mut fragments = HashMap::new();
+    for def in &document.definitions {
+        if let ast::Definition::Fragment(frag) = def {
+            fragments.insert(frag.name.as_str().to_owned(), frag);
+        }
+    }
+    fragments
+}
+
+/// What one execution of an operation runs with besides the operation
+/// itself: the request's context data, resolver overrides, batch dispatcher
+/// and instrumentation.
+pub(crate) struct OperationEnv<'a> {
+    pub(crate) data: &'a RequestData,
+    pub(crate) resolvers: Option<&'a ResolverRegistry>,
+    pub(crate) dispatcher: Option<&'a Arc<dyn BatchDispatcher>>,
+    pub(crate) instrumentations: &'a [Arc<dyn Instrumentation>],
+    pub(crate) operation_name: Option<&'a str>,
+}
+
+impl<'a> OperationEnv<'a> {
+    pub(crate) fn of(request: &'a ExecutionRequest) -> Self {
+        Self {
+            data: &request.data,
+            resolvers: request.resolvers.as_deref(),
+            dispatcher: request.dispatcher.as_ref(),
+            instrumentations: &request.instrumentations,
+            operation_name: request.operation_name.as_deref(),
+        }
+    }
+}
+
+/// Execute a prepared operation's root selection set against `root_value`
+/// (spec §6.2.1 `ExecuteQuery`, §6.2.2 `ExecuteMutation`, and
+/// `ExecuteSubscriptionEvent` with the event as root value): one execution,
+/// with its own execute hooks, `ExecutionId`, error sink and dispatch.
+pub(crate) async fn execute_operation(
+    schema: &Schema,
+    document: &ast::Document,
+    source: Option<&str>,
+    prepared: PreparedOperation<'_>,
+    env: &OperationEnv<'_>,
+    root_value: ValueInput<'_>,
+) -> ExecutionResponse {
+    let PreparedOperation {
+        operation,
+        fragments,
+        variables,
+        ..
+    } = prepared;
+    let root_type = schema
+        .root_type(operation.operation_type)
+        .expect("prepare_operation checked the root type");
+    let has_inst = !env.instrumentations.is_empty();
 
     let execution_id = ExecutionId::next();
     let exec_info = ExecutionInfo {
         execution_id,
         schema,
         document,
-        operation_name: request.operation_name.as_deref(),
+        operation_name: env.operation_name,
         operation_type: operation.operation_type,
     };
 
-    let hooks = has_inst.then(|| ExecuteHooks::start(&exec_info, &request.instrumentations));
+    let hooks = has_inst.then(|| ExecuteHooks::start(&exec_info, env.instrumentations));
 
     let ctx = ExecCtx {
         schema,
@@ -1028,14 +1172,14 @@ async fn execute_document_with_source(
         operation,
         fragments,
         variables,
-        data: &request.data,
-        request_resolvers: request.resolvers.as_deref(),
-        instrumentations: &request.instrumentations,
+        data: env.data,
+        request_resolvers: env.resolvers,
+        instrumentations: env.instrumentations,
         execution_id,
         errors: ErrorSink::new(source),
     };
 
-    // 4. Execute root selection set (serial for mutations, concurrent for queries).
+    // Execute the root selection set (serial for mutations, concurrent otherwise).
     let serial = operation.operation_type == ast::OperationType::Mutation;
     let data_result = {
         let step = if has_inst {
@@ -1044,7 +1188,7 @@ async fn execute_document_with_source(
             execute_selection_set_step(
                 &ctx,
                 root_type,
-                ValueInput::Borrowed(&request.root_value),
+                root_value,
                 &[&operation.selection_set],
                 &mut path,
                 serial,
@@ -1054,7 +1198,7 @@ async fn execute_document_with_source(
             execute_selection_set_step(
                 &ctx,
                 root_type,
-                ValueInput::Borrowed(&request.root_value),
+                root_value,
                 &[&operation.selection_set],
                 &mut path,
                 serial,
@@ -1064,7 +1208,7 @@ async fn execute_document_with_source(
         match step {
             StepResult::Ready(res) => res,
             StepResult::Pending(exec_fut) => {
-                if let Some(dispatcher) = &request.dispatcher {
+                if let Some(dispatcher) = env.dispatcher {
                     DispatchDriver::new(exec_fut, Arc::clone(dispatcher)).await
                 } else {
                     exec_fut.await
@@ -1094,9 +1238,9 @@ async fn execute_document_with_source(
 }
 
 fn select_operation<'a>(
-    operations: &[&'a ast::OperationDefinition],
+    operations: &[(usize, &'a ast::OperationDefinition)],
     operation_name: Option<&str>,
-) -> Result<&'a ast::OperationDefinition, Box<GraphQLError>> {
+) -> Result<(usize, &'a ast::OperationDefinition), Box<GraphQLError>> {
     match operation_name {
         None => match operations.len() {
             0 => Err(Box::new(GraphQLError::new("Must provide an operation."))),
@@ -1108,7 +1252,7 @@ fn select_operation<'a>(
         Some(name) => operations
             .iter()
             .copied()
-            .find(|op| op.name.as_ref().is_some_and(|n| n.as_str() == name))
+            .find(|(_, op)| op.name.as_ref().is_some_and(|n| n.as_str() == name))
             .ok_or_else(|| {
                 Box::new(GraphQLError::new(format!(
                     "Unknown operation named \"{name}\"."

@@ -6,6 +6,10 @@
 //! dynamic [`FieldResolver`] interface and an explicit [`BatchDispatcher`] hook
 //! for `artemis-dataloader`.
 //!
+//! [`execute`] answers queries and mutations with one response;
+//! [`subscribe`] answers subscriptions with a [`ResponseStream`] of responses,
+//! one per source event (see the [`subscription`] module).
+//!
 //! # Example
 //!
 //! ```
@@ -39,6 +43,7 @@ pub mod json;
 pub mod map;
 pub mod resolver;
 pub mod schema_builder;
+pub mod subscription;
 pub mod types;
 pub mod validation;
 pub mod value;
@@ -46,7 +51,8 @@ pub mod value;
 pub use dispatch::BatchDispatcher;
 pub use error::{ErrorLocation, ErrorSink, FieldError, GraphQLError, PathSegment, SchemaError};
 pub use executor::{
-    ExecutionRequest, ExecutionResponse, collect_fields, execute, execute_document,
+    ExecutionRequest, ExecutionResponse, SUBSCRIPTION_NEEDS_STREAM, collect_fields, execute,
+    execute_document,
 };
 pub use instrumentation::{
     ExecutionId, ExecutionInfo, FieldInstrumentationContext, FieldTiming,
@@ -61,6 +67,10 @@ pub use resolver::{
     default_type_resolver,
 };
 pub use schema_builder::{SchemaBuilder, build_schema_from_ast, build_schema_from_sdl};
+pub use subscription::{
+    AsyncSubscriber, EventContext, EventScope, EventStream, ResponseStream, Stream,
+    SubscribeFuture, SubscribeResult, SubscriptionResolver, SyncSubscriber, subscribe,
+};
 pub use types::{
     AppliedDirective, BUILTIN_SCALARS, Deprecation, DirectiveDef, EnumType, EnumValueDef, FieldDef,
     FieldDefRef, InputObjectType, InputValueDef, InterfaceType, ObjectType, ScalarCoercer,

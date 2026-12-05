@@ -5,6 +5,7 @@ use std::collections::HashSet;
 
 use artemis_parser as ast;
 
+use crate::error::GraphQLError;
 use crate::validation::ValidationContext;
 
 pub(crate) fn check_operations(ctx: &mut ValidationContext<'_>) {
@@ -62,9 +63,13 @@ fn lone_anonymous_operation(ctx: &mut ValidationContext<'_>) {
     }
 }
 
-/// 5.2.3.1 Single Root Field for Subscriptions
+/// 5.2.3.1 Single Root Field for Subscriptions (`CollectSubscriptionFields`):
+/// a subscription selects exactly one root field (counted by response name,
+/// through fragments), which is not an introspection field, and its root
+/// selection uses no `@skip` / `@include` (whether the subscription has a
+/// field must not depend on variables).
 fn single_field_subscription(ctx: &mut ValidationContext<'_>) {
-    let mut errors = Vec::new();
+    let mut errors: Vec<GraphQLError> = Vec::new();
     for &op in ctx.operations.as_slice() {
         if op.operation_type != ast::OperationType::Subscription {
             continue;
@@ -72,16 +77,12 @@ fn single_field_subscription(ctx: &mut ValidationContext<'_>) {
         let Some(sub_root) = ctx.schema.subscription_type() else {
             continue;
         };
-        let mut response_names: Vec<(&str, &ast::Field)> = Vec::new();
-        let mut seen_names: HashSet<&str> = HashSet::new();
-        let mut visited_frags: HashSet<&str> = HashSet::new();
+        let mut collected = SubscriptionRootFields::default();
         collect_subscription_root_fields(
             ctx,
             sub_root.name.as_str(),
             &op.selection_set,
-            &mut visited_frags,
-            &mut seen_names,
-            &mut response_names,
+            &mut collected,
         );
 
         let op_label = op.name.as_ref().map_or_else(
@@ -89,77 +90,96 @@ fn single_field_subscription(ctx: &mut ValidationContext<'_>) {
             |n| format!("Subscription \"{}\"", n.as_str()),
         );
 
-        if response_names.len() > 1 {
-            errors.push((
-                format!("{op_label} must select only one top level field."),
-                response_names[1].1.span,
+        if !collected.conditional.is_empty() {
+            let mut err = GraphQLError::new(format!(
+                "{op_label} must not use `@skip` or `@include` directives in the top level \
+                 selection."
             ));
+            for span in &collected.conditional {
+                err = err.with_span(ctx.source, *span);
+            }
+            errors.push(err);
         }
-        for (_, field) in &response_names {
+        if collected.fields.len() > 1 {
+            let mut err =
+                GraphQLError::new(format!("{op_label} must select only one top level field."));
+            for (_, field) in &collected.fields[1..] {
+                err = err.with_span(ctx.source, field.span);
+            }
+            errors.push(err);
+        }
+        for (_, field) in &collected.fields {
             if field.name.as_str().starts_with("__") {
-                errors.push((
-                    format!("{op_label} must not select an introspection top level field."),
-                    field.span,
-                ));
+                errors.push(
+                    GraphQLError::new(format!(
+                        "{op_label} must not select an introspection top level field."
+                    ))
+                    .with_span(ctx.source, field.span),
+                );
             }
         }
     }
-    for (msg, span) in errors {
-        ctx.report(msg, span);
-    }
+    ctx.errors.extend(errors);
+}
+
+/// The root selection of one subscription operation.
+#[derive(Default)]
+struct SubscriptionRootFields<'a> {
+    /// One entry per response name, first field node, in document order.
+    fields: Vec<(&'a str, &'a ast::Field)>,
+    seen_names: HashSet<&'a str>,
+    visited_frags: HashSet<&'a str>,
+    /// Spans of `@skip` / `@include` directives in the root selection.
+    conditional: Vec<ast::Span>,
+}
+
+fn note_conditional(directives: &[ast::Directive], out: &mut Vec<ast::Span>) {
+    out.extend(
+        directives
+            .iter()
+            .filter(|d| matches!(d.name.as_str(), "skip" | "include"))
+            .map(|d| d.span),
+    );
 }
 
 fn collect_subscription_root_fields<'a>(
     ctx: &ValidationContext<'a>,
     root_type: &str,
     selection_set: &'a ast::SelectionSet,
-    visited_frags: &mut HashSet<&'a str>,
-    seen_names: &mut HashSet<&'a str>,
-    out: &mut Vec<(&'a str, &'a ast::Field)>,
+    out: &mut SubscriptionRootFields<'a>,
 ) {
     for sel in &selection_set.selections {
         match sel {
             ast::Selection::Field(field) => {
+                note_conditional(&field.directives, &mut out.conditional);
                 let response_name = field
                     .alias
                     .as_ref()
                     .map_or_else(|| field.name.as_str(), ast::Name::as_str);
-                if seen_names.insert(response_name) {
-                    out.push((response_name, field));
+                if out.seen_names.insert(response_name) {
+                    out.fields.push((response_name, field));
                 }
             }
             ast::Selection::InlineFragment(inline) => {
+                note_conditional(&inline.directives, &mut out.conditional);
                 let applies = inline
                     .type_condition
                     .as_ref()
                     .is_none_or(|tc| ctx.schema.do_types_overlap(root_type, tc.as_str()));
                 if applies {
-                    collect_subscription_root_fields(
-                        ctx,
-                        root_type,
-                        &inline.selection_set,
-                        visited_frags,
-                        seen_names,
-                        out,
-                    );
+                    collect_subscription_root_fields(ctx, root_type, &inline.selection_set, out);
                 }
             }
             ast::Selection::FragmentSpread(spread) => {
+                note_conditional(&spread.directives, &mut out.conditional);
                 let fname = spread.fragment_name.as_str();
-                if visited_frags.insert(fname)
+                if out.visited_frags.insert(fname)
                     && let Some(entry) = ctx.fragments.get(fname)
                     && ctx
                         .schema
                         .do_types_overlap(root_type, entry.def.type_condition.as_str())
                 {
-                    collect_subscription_root_fields(
-                        ctx,
-                        root_type,
-                        &entry.def.selection_set,
-                        visited_frags,
-                        seen_names,
-                        out,
-                    );
+                    collect_subscription_root_fields(ctx, root_type, &entry.def.selection_set, out);
                 }
             }
         }
