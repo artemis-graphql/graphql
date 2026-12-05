@@ -25,7 +25,7 @@ use artemis_parser::{self as ast, OperationType};
 use crate::context::{Ctx, EntityCtx, Shared};
 use crate::diagnostics::{BuildError, Diagnostic, DiagnosticCode, hint};
 use crate::directive::{DirectiveLocation, DirectiveSite, DirectiveWiring};
-use crate::entity::{EntityAsyncFn, EntityBatchFn, EntityFn, LoaderEntity};
+use crate::entity::{EntityAsyncFn, EntityBatchFn, EntityFn, EntityTryAsyncFn, LoaderEntity};
 use crate::error::{
     Error, ErrorPolicy, InternalErrorHook, RegisteredMapper, ToFieldError, mapper_for,
 };
@@ -35,7 +35,7 @@ use crate::lifecycle::{
 };
 use crate::loaders::{LoaderFactory, LoaderKey, LoaderLookup, LoaderType};
 use crate::registration::Registration;
-use crate::resolver::{AsyncFn, PropertyResolver, SyncFn};
+use crate::resolver::{AsyncFn, PropertyResolver, SyncFn, TryAsyncFn};
 use crate::scalar::FnScalar;
 use crate::sdl::{Kind, SchemaIndex, SdlSource, read_path};
 use crate::server::{FederationInfo, Server, ServerInner};
@@ -395,6 +395,38 @@ impl ServerBuilder {
         )
     }
 
+    /// Register an async resolver for `type_name.field_name` whose synchronous
+    /// setup (reading arguments, data and loaders from [`Ctx`]) may fail
+    /// before creating the future.
+    ///
+    /// Compared to [`resolver_async`](Self::resolver_async), `?` works
+    /// directly in the setup closure so setup errors short-circuit without
+    /// boxing a future and the returned future can be an `async fn` directly
+    /// without an outer `async move` wrapper.
+    pub fn try_resolver_async<F, Fut, T, E>(
+        self,
+        type_name: impl Into<String>,
+        field_name: impl Into<String>,
+        f: F,
+    ) -> Self
+    where
+        F: Fn(Ctx<'_>) -> Result<Fut, Error> + Send + Sync + 'static,
+        Fut: Future<Output = Result<T, E>> + Send + 'static,
+        T: IntoValue + 'static,
+        E: Into<Error> + 'static,
+    {
+        self.push_field(
+            Target::Type(type_name.into()),
+            field_name,
+            Box::new(move |shared| {
+                Arc::new(TryAsyncFn {
+                    f,
+                    shared: Arc::clone(shared),
+                })
+            }),
+        )
+    }
+
     /// Register any `artemis-core` [`FieldResolver`] for
     /// `type_name.field_name` (the escape hatch for resolvers that borrow
     /// from the context across an await).
@@ -432,6 +464,32 @@ impl ServerBuilder {
         self.root_async(OperationType::Query, field_name, f)
     }
 
+    /// Register an async resolver on the query root type whose synchronous
+    /// setup may fail before creating the future (see
+    /// [`try_resolver_async`](Self::try_resolver_async)).
+    ///
+    /// ```
+    /// # use artemis_server::{Error, Server};
+    /// async fn double(n: i32) -> Result<i32, Error> {
+    ///     Ok(n * 2)
+    /// }
+    ///
+    /// let server = Server::builder()
+    ///     .sdl("type Query { double(n: Int!): Int! }")
+    ///     .try_query_async("double", |ctx| Ok(double(ctx.arg::<i32>("n")?)))
+    ///     .build()
+    ///     .unwrap();
+    /// ```
+    pub fn try_query_async<F, Fut, T, E>(self, field_name: impl Into<String>, f: F) -> Self
+    where
+        F: Fn(Ctx<'_>) -> Result<Fut, Error> + Send + Sync + 'static,
+        Fut: Future<Output = Result<T, E>> + Send + 'static,
+        T: IntoValue + 'static,
+        E: Into<Error> + 'static,
+    {
+        self.root_try_async(OperationType::Query, field_name, f)
+    }
+
     /// Register a synchronous resolver on the mutation root type. Mutation
     /// root fields run one after another, in document order.
     pub fn mutation<F, T>(self, field_name: impl Into<String>, f: F) -> Self
@@ -450,6 +508,19 @@ impl ServerBuilder {
         T: IntoValue + 'static,
     {
         self.root_async(OperationType::Mutation, field_name, f)
+    }
+
+    /// Register an async resolver on the mutation root type whose synchronous
+    /// setup may fail before creating the future (see
+    /// [`try_resolver_async`](Self::try_resolver_async)).
+    pub fn try_mutation_async<F, Fut, T, E>(self, field_name: impl Into<String>, f: F) -> Self
+    where
+        F: Fn(Ctx<'_>) -> Result<Fut, Error> + Send + Sync + 'static,
+        Fut: Future<Output = Result<T, E>> + Send + 'static,
+        T: IntoValue + 'static,
+        E: Into<Error> + 'static,
+    {
+        self.root_try_async(OperationType::Mutation, field_name, f)
     }
 
     fn root_sync<F, T>(self, op: OperationType, field_name: impl Into<String>, f: F) -> Self
@@ -480,6 +551,30 @@ impl ServerBuilder {
             field_name,
             Box::new(move |shared| {
                 Arc::new(AsyncFn {
+                    f,
+                    shared: Arc::clone(shared),
+                })
+            }),
+        )
+    }
+
+    fn root_try_async<F, Fut, T, E>(
+        self,
+        op: OperationType,
+        field_name: impl Into<String>,
+        f: F,
+    ) -> Self
+    where
+        F: Fn(Ctx<'_>) -> Result<Fut, Error> + Send + Sync + 'static,
+        Fut: Future<Output = Result<T, E>> + Send + 'static,
+        T: IntoValue + 'static,
+        E: Into<Error> + 'static,
+    {
+        self.push_field(
+            Target::Root(op),
+            field_name,
+            Box::new(move |shared| {
+                Arc::new(TryAsyncFn {
                     f,
                     shared: Arc::clone(shared),
                 })
@@ -657,6 +752,26 @@ impl ServerBuilder {
     {
         self.push_plain_entity(type_name, move |shared| {
             Arc::new(EntityAsyncFn {
+                f,
+                shared: Arc::clone(shared),
+            })
+        })
+    }
+
+    /// Register an async per-representation entity resolver whose synchronous
+    /// setup (reading key fields, data and loaders from [`EntityCtx`] /
+    /// [`Representation`]) may fail before creating the future. Setup errors
+    /// resolve immediately without boxing a future, while valid
+    /// representations still run concurrently in one batch wave.
+    pub fn try_entity_fn_async<F, Fut, T, E>(self, type_name: impl Into<String>, f: F) -> Self
+    where
+        F: Fn(EntityCtx<'_>, Representation) -> Result<Fut, Error> + Send + Sync + 'static,
+        Fut: Future<Output = Result<T, E>> + Send + 'static,
+        T: IntoValue + Send + 'static,
+        E: Into<Error> + 'static,
+    {
+        self.push_plain_entity(type_name, move |shared| {
+            Arc::new(EntityTryAsyncFn {
                 f,
                 shared: Arc::clone(shared),
             })

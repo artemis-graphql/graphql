@@ -62,8 +62,14 @@ impl RenameRule {
     /// ```
     pub fn apply(self, ident: &str) -> String {
         let ident = strip_raw(ident);
+        if self == Self::Verbatim {
+            return ident.to_owned();
+        }
+        if ident.is_ascii() {
+            return apply_ascii(self, ident);
+        }
         match self {
-            Self::Verbatim => ident.to_owned(),
+            Self::Verbatim => unreachable!(),
             Self::LowerCase => words(ident).concat().to_lowercase(),
             Self::UpperCase => words(ident).concat().to_uppercase(),
             Self::SnakeCase => join(ident, "_", str::to_lowercase),
@@ -82,6 +88,121 @@ impl RenameRule {
                 out
             }
         }
+    }
+}
+
+/// Single-pass ASCII fast path for [`RenameRule::apply`] (one allocation,
+/// no intermediate word or char vectors).
+fn apply_ascii(rule: RenameRule, ident: &str) -> String {
+    let bytes = ident.as_bytes();
+    let leading = bytes.iter().take_while(|&&b| b == b'_').count();
+    let keep_leading = matches!(
+        rule,
+        RenameRule::CamelCase | RenameRule::SnakeCase | RenameRule::ScreamingSnakeCase
+    );
+    // Common case for camelCase: already lowercase ASCII with no inner `_`.
+    if rule == RenameRule::CamelCase
+        && !bytes[leading..]
+            .iter()
+            .any(|&b| b == b'_' || b.is_ascii_uppercase())
+    {
+        return ident.to_owned();
+    }
+    let extra = if matches!(rule, RenameRule::SnakeCase | RenameRule::ScreamingSnakeCase) {
+        4
+    } else {
+        0
+    };
+    let mut out = String::with_capacity(ident.len() + extra);
+    if keep_leading && leading > 0 {
+        out.push_str(&ident[..leading]);
+    }
+    let mut word_idx = 0usize;
+    let rest = &bytes[leading..];
+    let mut i = 0;
+    while i < rest.len() {
+        while i < rest.len() && rest[i] == b'_' {
+            i += 1;
+        }
+        if i >= rest.len() {
+            break;
+        }
+        let part_start = i;
+        while i < rest.len() && rest[i] != b'_' {
+            i += 1;
+        }
+        let part = &rest[part_start..i];
+        let mut start = 0;
+        for j in 1..part.len() {
+            let b = part[j];
+            let prev = part[j - 1];
+            let next_lower = part.get(j + 1).is_some_and(u8::is_ascii_lowercase);
+            let boundary = b.is_ascii_uppercase()
+                && (prev.is_ascii_lowercase()
+                    || prev.is_ascii_digit()
+                    || (prev.is_ascii_uppercase() && next_lower));
+            if boundary {
+                push_ascii_word(&mut out, rule, word_idx, &part[start..j]);
+                word_idx += 1;
+                start = j;
+            }
+        }
+        push_ascii_word(&mut out, rule, word_idx, &part[start..]);
+        word_idx += 1;
+    }
+    out
+}
+
+fn push_ascii_word(out: &mut String, rule: RenameRule, word_idx: usize, word: &[u8]) {
+    if word.is_empty() {
+        return;
+    }
+    match rule {
+        RenameRule::LowerCase => {
+            for &b in word {
+                out.push(b.to_ascii_lowercase() as char);
+            }
+        }
+        RenameRule::UpperCase => {
+            for &b in word {
+                out.push(b.to_ascii_uppercase() as char);
+            }
+        }
+        RenameRule::SnakeCase => {
+            if word_idx > 0 {
+                out.push('_');
+            }
+            for &b in word {
+                out.push(b.to_ascii_lowercase() as char);
+            }
+        }
+        RenameRule::ScreamingSnakeCase => {
+            if word_idx > 0 {
+                out.push('_');
+            }
+            for &b in word {
+                out.push(b.to_ascii_uppercase() as char);
+            }
+        }
+        RenameRule::PascalCase => {
+            out.push(word[0].to_ascii_uppercase() as char);
+            for &b in &word[1..] {
+                out.push(b.to_ascii_lowercase() as char);
+            }
+        }
+        RenameRule::CamelCase => {
+            if word_idx == 0 {
+                for &b in word {
+                    out.push(b.to_ascii_lowercase() as char);
+                }
+            } else {
+                out.push(word[0].to_ascii_uppercase() as char);
+                for &b in &word[1..] {
+                    out.push(b.to_ascii_lowercase() as char);
+                }
+            }
+        }
+        RenameRule::Verbatim => unreachable!(),
     }
 }
 
@@ -270,6 +391,57 @@ mod tests {
         assert_eq!(RenameRule::CamelCase.apply("InStock"), "inStock");
         for (name, rule) in RenameRule::ALL {
             assert_eq!(RenameRule::parse(name), Some(rule));
+        }
+        // Verify the ASCII fast path matches the general Unicode path on every rule.
+        for sample in [
+            "sku",
+            "updated_since",
+            "a_b_c",
+            "already_camelCase",
+            "fooBar",
+            "_private",
+            "__typename",
+            "_",
+            "r#type",
+            "r#Type",
+            "x2_y",
+            "double__underscore",
+            "trailing_",
+            "HTTPServer2Go",
+            "IOError2",
+            "V2",
+            "Already_Snake",
+            "ABC",
+            "Red",
+            "InStock",
+        ] {
+            let stripped = strip_raw(sample);
+            for (_, rule) in RenameRule::ALL {
+                let got = rule.apply(sample);
+                let unicode = match rule {
+                    RenameRule::Verbatim => stripped.to_owned(),
+                    RenameRule::LowerCase => words(stripped).concat().to_lowercase(),
+                    RenameRule::UpperCase => words(stripped).concat().to_uppercase(),
+                    RenameRule::SnakeCase => join(stripped, "_", str::to_lowercase),
+                    RenameRule::ScreamingSnakeCase => join(stripped, "_", str::to_uppercase),
+                    RenameRule::PascalCase => {
+                        words(stripped).iter().map(|w| capitalize(w)).collect()
+                    }
+                    RenameRule::CamelCase => {
+                        let (prefix, rest) = split_leading_underscores(stripped);
+                        let mut out = prefix.to_owned();
+                        for (i, w) in words(rest).iter().enumerate() {
+                            if i == 0 {
+                                out.push_str(&w.to_lowercase());
+                            } else {
+                                out.push_str(&capitalize(w));
+                            }
+                        }
+                        out
+                    }
+                };
+                assert_eq!(got, unicode, "{rule:?}({sample:?})");
+            }
         }
     }
 

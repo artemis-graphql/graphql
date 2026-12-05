@@ -76,56 +76,48 @@ fn resolvers_expand_to_builder_calls() {
                 __artemis_builder: ::artemis_server::ServerBuilder,
             ) -> ::artemis_server::ServerBuilder {
                 let _ = self;
-                let __artemis_builder = __artemis_builder.query_async(
-                    "product",
-                    move |__artemis_ctx: ::artemis_server::Ctx<'_>| {
-                        let __artemis_0 = __artemis_ctx.arg::<String>("sku");
-                        let __artemis_1 = __artemis_ctx.loader::<String, ProductLoader>();
-                        async move {
-                            let __artemis_0 = __artemis_0?;
-                            let __artemis_1 = __artemis_1?;
-                            Self::product(__artemis_0, __artemis_1)
-                                .await
-                                .map_err(::artemis_server::Error::from)
-                        }
-                    },
-                );
-                let __artemis_builder = __artemis_builder.query(
-                    "products",
-                    move |__artemis_ctx: ::artemis_server::Ctx<'_>| {
-                        let __artemis_0 = __artemis_ctx.arg::<Option<usize>>("first")?;
-                        let __artemis_1 = __artemis_ctx.try_data::<Inventory>()?;
-                        ::core::result::Result::Ok(Self::products(__artemis_0, __artemis_1))
-                    },
-                );
-                let __artemis_builder = __artemis_builder.resolver_async(
-                    "Product",
-                    "warehouse",
-                    move |__artemis_ctx: ::artemis_server::Ctx<'_>| {
-                        let __artemis_0 = __artemis_ctx.parent_as::<String>("warehouseCode");
-                        let __artemis_1 = __artemis_ctx.loader::<String, WarehouseLoader>();
-                        async move {
-                            let __artemis_0 = __artemis_0?;
-                            let __artemis_1 = __artemis_1?;
-                            Self::warehouse(__artemis_0, __artemis_1)
-                                .await
-                                .map_err(::artemis_server::Error::from)
-                        }
-                    },
-                );
-                let __artemis_builder = __artemis_builder.entity_loader::<String, ProductLoader>(
-                    "Product",
-                    move |__artemis_rep: &::artemis_server::Representation| {
-                        let __artemis_0 = ::artemis_server::input_field::<String>(
-                            __artemis_rep.fields(),
-                            "Product",
-                            "sku",
-                        )
-                        .ok()?;
-                        ::core::option::Option::Some(Self::product_reference(__artemis_0))
-                    },
-                );
                 __artemis_builder
+                    .try_query_async(
+                        "product",
+                        move |__artemis_ctx: ::artemis_server::Ctx<'_>| {
+                            ::core::result::Result::Ok(Self::product(
+                                __artemis_ctx.arg::<String>("sku")?,
+                                __artemis_ctx.loader::<String, ProductLoader>()?,
+                            ))
+                        },
+                    )
+                    .query(
+                        "products",
+                        move |__artemis_ctx: ::artemis_server::Ctx<'_>| {
+                            ::core::result::Result::Ok(Self::products(
+                                __artemis_ctx.arg::<Option<usize>>("first")?,
+                                __artemis_ctx.try_data::<Inventory>()?,
+                            ))
+                        },
+                    )
+                    .try_resolver_async(
+                        "Product",
+                        "warehouse",
+                        move |__artemis_ctx: ::artemis_server::Ctx<'_>| {
+                            ::core::result::Result::Ok(Self::warehouse(
+                                __artemis_ctx.parent_as::<String>("warehouseCode")?,
+                                __artemis_ctx.loader::<String, WarehouseLoader>()?,
+                            ))
+                        },
+                    )
+                    .entity_loader::<String, ProductLoader>(
+                        "Product",
+                        move |__artemis_rep: &::artemis_server::Representation| {
+                            ::core::option::Option::Some(Self::product_reference(
+                                ::artemis_server::input_field::<String>(
+                                    __artemis_rep.fields(),
+                                    "Product",
+                                    "sku",
+                                )
+                                .ok()?,
+                            ))
+                        },
+                    )
             }
         }
         #tracking
@@ -145,12 +137,12 @@ fn free_functions_get_a_register_companion() {
         pub fn add_one(n: i32, step: Option<&Step>) -> i32 { n + 1 }
         #[doc = "Registers [`add_one`] on a `ServerBuilder` (generated by `#[mutation]`): pass it to `ServerBuilder::register`."]
         pub fn register_add_one(__artemis_builder: ::artemis_server::ServerBuilder) -> ::artemis_server::ServerBuilder {
-            let __artemis_builder = __artemis_builder.mutation("addOne", move |__artemis_ctx: ::artemis_server::Ctx<'_>| {
-                let __artemis_0 = __artemis_ctx.arg::<i32>("n")?;
-                let __artemis_1 = __artemis_ctx.data::<Step>();
-                ::core::result::Result::Ok(add_one(__artemis_0, __artemis_1))
-            });
-            __artemis_builder
+            __artemis_builder.mutation("addOne", move |__artemis_ctx: ::artemis_server::Ctx<'_>| {
+                ::core::result::Result::Ok(add_one(
+                    __artemis_ctx.arg::<i32>("n")?,
+                    __artemis_ctx.data::<Step>(),
+                ))
+            })
         }
         #tracking
     };

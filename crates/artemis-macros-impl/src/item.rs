@@ -4,14 +4,16 @@
 
 use std::collections::HashMap;
 
-use proc_macro2::{Span, TokenStream};
-use quote::{ToTokens, format_ident, quote};
+use proc_macro2::{Delimiter, Group, Spacing, Span, TokenStream, TokenTree};
+use quote::{ToTokens, TokenStreamExt, format_ident, quote};
+use syn::parse::{Parse, ParseStream};
 use syn::spanned::Spanned;
-use syn::{Ident, ImplItem, ItemFn, ItemImpl, LitStr, Type};
+use syn::{Attribute, Generics, Ident, ImplItem, LitStr, Path, Signature, Token, Type, Visibility};
 
 use crate::args::{Args, Positional};
 use crate::check;
 use crate::diag::Errors;
+use crate::emit::{self, Callee, CratePath, lazy};
 use crate::forms::{
     EntityError, EntityKind, EntitySym, EntityType, NameRule, Naming, NamingError, Pos1,
     decide_entity, decide_naming,
@@ -35,13 +37,17 @@ pub enum Marker {
 }
 
 impl Marker {
-    fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "query" => Some(Self::Query),
-            "mutation" => Some(Self::Mutation),
-            "resolver" => Some(Self::Resolver),
-            "entity" => Some(Self::Entity),
-            _ => None,
+    fn from_ident(ident: &Ident) -> Option<Self> {
+        if ident == "query" {
+            Some(Self::Query)
+        } else if ident == "mutation" {
+            Some(Self::Mutation)
+        } else if ident == "resolver" {
+            Some(Self::Resolver)
+        } else if ident == "entity" {
+            Some(Self::Entity)
+        } else {
+            None
         }
     }
 
@@ -125,16 +131,11 @@ impl Target {
 }
 
 /// Settings shared by every function of an expansion.
-struct Context {
-    krate: TokenStream,
+struct Context<'a> {
+    krate: CratePath<'a>,
     schema: Option<Schema>,
     /// `#[resolvers(Type)]`.
     default_type: Option<Ident>,
-}
-
-fn krate(args: &Args) -> TokenStream {
-    args.ty("crate")
-        .map_or_else(|| quote!(::artemis_server), ToTokens::to_token_stream)
 }
 
 fn load_schema(args: &Args, span: Span, errors: &mut Errors) -> Loaded {
@@ -149,18 +150,10 @@ fn target(
     marker: Marker,
     args: &Args,
     func_ident: &Ident,
-    cx: &Context,
+    cx: &Context<'_>,
     free: bool,
 ) -> syn::Result<Target> {
     let what = marker.attr();
-    let common: &[&str] = if free { &["schema", "crate"] } else { &[] };
-    let allowed = |extra: &[&'static str]| -> Vec<&str> {
-        extra
-            .iter()
-            .copied()
-            .chain(common.iter().copied())
-            .collect()
-    };
     if !free
         && let Some(n) = args
             .named
@@ -177,7 +170,12 @@ fn target(
     let key_span = |key: &str| args.get(key).map_or_else(Span::call_site, |n| n.key.span());
     match marker {
         Marker::Query | Marker::Mutation => {
-            args.check(what, &allowed(&["name"]), 1)?;
+            let allowed: &[&str] = if free {
+                &["name", "schema", "crate"]
+            } else {
+                &["name"]
+            };
+            args.check(what, allowed, 1)?;
             let name = args.str("name")?;
             let (field, span) = match decide_naming(
                 NameRule::RootField,
@@ -216,7 +214,12 @@ fn target(
             Ok(Target::Root { root, field, span })
         }
         Marker::Resolver => {
-            args.check(what, &allowed(&["name"]), 1)?;
+            let allowed: &[&str] = if free {
+                &["name", "schema", "crate"]
+            } else {
+                &["name"]
+            };
+            args.check(what, allowed, 1)?;
             let name = args.str("name")?;
             let rule = NameRule::Resolver {
                 default_type: cx.default_type.is_some(),
@@ -268,12 +271,22 @@ fn target(
             })
         }
         Marker::Entity => {
-            args.check(what, &allowed(&["loader", "loader_name"]), 2)?;
+            let allowed: &[&str] = if free {
+                &["loader", "loader_name", "schema", "crate"]
+            } else {
+                &["loader", "loader_name"]
+            };
+            args.check(what, allowed, 2)?;
             let loader = args.ty("loader").cloned().map(Box::new);
             let loader_name = args.str("loader_name")?;
-            let syms: Vec<EntitySym> = args.positional.iter().map(EntitySym::of).collect();
+            let mut sym_buf = [EntitySym::Other; 2];
+            let sym_len = args.positional.len().min(2);
+            for (slot, p) in sym_buf[..sym_len].iter_mut().zip(&args.positional) {
+                *slot = EntitySym::of(p);
+            }
+            let syms = &sym_buf[..sym_len];
             let decided = decide_entity(
-                &syms,
+                syms,
                 loader.is_some(),
                 loader_name.is_some(),
                 cx.default_type.is_some(),
@@ -347,7 +360,6 @@ fn target(
 #[allow(clippy::too_many_lines)]
 fn check_sdl(target: &Target, f: &Func, schema: &Schema, sig_ident: &Ident, errors: &mut Errors) {
     let index = &schema.index;
-    let coord = target.coordinate(Some(schema));
     let field: Option<&FieldInfo> = match target {
         Target::Root { root, field, span } => {
             let Some(root_name) = index.root(*root) else {
@@ -417,10 +429,9 @@ fn check_sdl(target: &Target, f: &Func, schema: &Schema, sig_ident: &Ident, erro
     };
     let Some(field) = field else { return };
     // Arguments.
-    let mut seen = Vec::new();
     for (p, name, span) in f.inputs() {
-        seen.push(name);
         let Some(arg) = field.args.iter().find(|a| a.name == name) else {
+            let coord = target.coordinate(Some(schema));
             let known = field.args.iter().map(|a| a.name.as_str());
             let list = if field.args.is_empty() {
                 " (it takes no arguments)".to_owned()
@@ -431,6 +442,7 @@ fn check_sdl(target: &Target, f: &Func, schema: &Schema, sig_ident: &Ident, erro
             continue;
         };
         if let Err(e) = check::input(index, &arg.ty, &Shape::of(&p.ty), arg.has_default) {
+            let coord = target.coordinate(Some(schema));
             errors.spanned(&p.ty, format!("argument `{name}` of `{coord}`: {e}"));
         }
     }
@@ -438,8 +450,9 @@ fn check_sdl(target: &Target, f: &Func, schema: &Schema, sig_ident: &Ident, erro
         for arg in field
             .args
             .iter()
-            .filter(|a| a.is_required() && !seen.contains(&a.name.as_str()))
+            .filter(|a| a.is_required() && !f.inputs().any(|(_, n, _)| n == a.name))
         {
+            let coord = target.coordinate(Some(schema));
             errors.at(
                 sig_ident.span(),
                 format!(
@@ -454,6 +467,7 @@ fn check_sdl(target: &Target, f: &Func, schema: &Schema, sig_ident: &Ident, erro
     if let Some(ty) = f.output.value_type()
         && let Err(e) = check::output(index, &field.ty, &Shape::of(ty))
     {
+        let coord = target.coordinate(Some(schema));
         errors.spanned(ty, format!("`{coord}` returns `{}`: {e}", field.ty));
     }
 }
@@ -518,79 +532,29 @@ fn check_entity(
     }
 }
 
-/// One function to register: its generated builder call.
-fn registration(
-    target: &Target,
-    f: &Func,
-    cx: &Context,
-    callee: TokenStream,
-    errors: &mut Errors,
-    ret_span: Span,
-) -> TokenStream {
-    let call = registration_call(target, f, cx, callee, errors, ret_span);
-    if f.receiver {
-        // Each closure owns its handle on the shared `self`.
-        quote! {
-            let __artemis_builder = {
-                let __artemis_this = ::std::sync::Arc::clone(&__artemis_this);
-                #call
-                __artemis_builder
-            };
-        }
-    } else {
-        call
-    }
+/// Extra validated metadata needed to emit a registration without
+/// re-validating or building intermediate `TokenStream`s.
+enum RegistrationPlan {
+    Standard,
+    Batch(func::BatchOutput),
+    Loader {
+        key: Box<Type>,
+        returns_option: bool,
+    },
 }
 
-fn registration_call(
+/// Validate registration-specific constraints for `target` and `f` before
+/// emitting tokens.
+fn plan_registration(
     target: &Target,
     f: &Func,
-    cx: &Context,
-    callee: TokenStream,
     errors: &mut Errors,
     ret_span: Span,
-) -> TokenStream {
-    let krate = &cx.krate;
-    let type_name = match target {
-        Target::Root { .. } => String::new(),
-        Target::Field { ty, .. } | Target::Entity { ty, .. } => ty.clone(),
-    };
-    let g = Gen {
-        krate,
-        callee,
-        type_name: &type_name,
-        site: target.site(),
-    };
+) -> Option<RegistrationPlan> {
     match target {
-        Target::Root { root, field, .. } => {
-            let method = match (root, f.is_async) {
-                (Root::Query, false) => format_ident!("query"),
-                (Root::Query, true) => format_ident!("query_async"),
-                (Root::Mutation, false) => format_ident!("mutation"),
-                (Root::Mutation, true) => format_ident!("mutation_async"),
-            };
-            let closure = func::resolver_closure(&g, f);
-            quote!(let __artemis_builder = __artemis_builder.#method(#field, #closure);)
-        }
-        Target::Field { ty, field, .. } => {
-            let method = if f.is_async {
-                format_ident!("resolver_async")
-            } else {
-                format_ident!("resolver")
-            };
-            let closure = func::resolver_closure(&g, f);
-            quote!(let __artemis_builder = __artemis_builder.#method(#ty, #field, #closure);)
-        }
-        Target::Entity { ty, mode, .. } => match mode {
-            EntityMode::Single => {
-                let method = if f.is_async {
-                    format_ident!("entity_fn_async")
-                } else {
-                    format_ident!("entity_fn")
-                };
-                let closure = func::entity_single_closure(&g, f);
-                quote!(let __artemis_builder = __artemis_builder.#method(#ty, #closure);)
-            }
+        Target::Root { .. } | Target::Field { .. } => Some(RegistrationPlan::Standard),
+        Target::Entity { mode, .. } => match mode {
+            EntityMode::Single => Some(RegistrationPlan::Standard),
             EntityMode::Batch => {
                 let inputs = f
                     .params
@@ -602,16 +566,15 @@ fn registration_call(
                         f.ident.span(),
                         "a batch #[entity] function takes exactly one keys parameter (`Vec<K>` or `Vec<Representation>`)",
                     );
-                    return TokenStream::new();
+                    return None;
                 }
                 let Some(out) = func::batch_output(f) else {
                     errors.at(ret_span, "a batch #[entity] function returns one value per key, in order: `Vec<T>` or `Result<Vec<T>, E>`");
-                    return TokenStream::new();
+                    return None;
                 };
-                let closure = func::entity_batch_closure(&g, f, out);
-                quote!(let __artemis_builder = __artemis_builder.entity_batch(#ty, #closure);)
+                Some(RegistrationPlan::Batch(out))
             }
-            EntityMode::Loader { loader, name } => {
+            EntityMode::Loader { .. } => {
                 let (key, returns_option) = match &f.output {
                     func::Output::Plain(t) => match unwrap_named(t, "Option") {
                         Some(inner) => (inner.clone(), true),
@@ -622,23 +585,158 @@ fn registration_call(
                             ret_span,
                             "a dataloader-backed #[entity] function returns the loader key built from the key fields (or `Option<K>`)",
                         );
-                        return TokenStream::new();
+                        return None;
                     }
                 };
                 if f.is_async {
                     errors.at(f.ident.span(), "a dataloader-backed #[entity] function maps key fields to a loader key; it cannot be async");
-                    return TokenStream::new();
+                    return None;
                 }
-                let closure = func::entity_loader_closure(&g, f, returns_option);
-                match name {
-                    None => {
-                        quote!(let __artemis_builder = __artemis_builder.entity_loader::<#key, #loader>(#ty, #closure);)
-                    }
-                    Some(n) => {
-                        quote!(let __artemis_builder = __artemis_builder.entity_loader_named::<#key, #loader>(#ty, #n, #closure);)
-                    }
-                }
+                Some(RegistrationPlan::Loader {
+                    key: Box::new(key),
+                    returns_option,
+                })
             }
+        },
+    }
+}
+
+/// Emit `.method(...)` chained onto the builder expression directly into `out`.
+/// When `f.receiver` is true, the closure argument is wrapped in
+/// `{ let __artemis_this = Arc::clone(&__artemis_this); <closure> }` so every
+/// registration chains cleanly without per-method `let __artemis_builder` bindings.
+#[allow(clippy::too_many_lines)]
+fn emit_registration_chain(
+    target: &Target,
+    f: &Func,
+    plan: &RegistrationPlan,
+    cx: &Context<'_>,
+    callee: Callee<'_>,
+    out: &mut TokenStream,
+) {
+    let cs = Span::call_site();
+    let type_name: &str = match target {
+        Target::Root { .. } => "",
+        Target::Field { ty, .. } | Target::Entity { ty, .. } => ty.as_str(),
+    };
+    let g = Gen {
+        krate: cx.krate,
+        callee,
+        type_name,
+        site: target.site(),
+    };
+    let emit_closure = |args: &mut TokenStream, emit_inner: &dyn Fn(&mut TokenStream)| {
+        if f.receiver {
+            emit::group(args, Delimiter::Brace, cs, |blk| {
+                emit::ident(blk, "let", cs);
+                emit::ident(blk, "__artemis_this", cs);
+                emit::punct(blk, '=', Spacing::Alone, cs);
+                emit::path(blk, &["std", "sync", "Arc", "clone"], cs);
+                emit::group(blk, Delimiter::Parenthesis, cs, |a| {
+                    emit::punct(a, '&', Spacing::Alone, cs);
+                    emit::ident(a, "__artemis_this", cs);
+                });
+                emit::punct(blk, ';', Spacing::Alone, cs);
+                emit_inner(blk);
+            });
+        } else {
+            emit_inner(args);
+        }
+    };
+    emit::punct(out, '.', Spacing::Alone, cs);
+    match target {
+        Target::Root { root, field, .. } => {
+            let method = match (root, f.is_async) {
+                (Root::Query, false) => "query",
+                (Root::Query, true) => "try_query_async",
+                (Root::Mutation, false) => "mutation",
+                (Root::Mutation, true) => "try_mutation_async",
+            };
+            emit::ident(out, method, cs);
+            emit::group(out, Delimiter::Parenthesis, cs, |args| {
+                emit::str_lit(args, field, cs);
+                emit::punct(args, ',', Spacing::Alone, cs);
+                emit_closure(args, &|a| func::emit_resolver_closure(&g, f, a));
+            });
+        }
+        Target::Field { ty, field, .. } => {
+            emit::ident(
+                out,
+                if f.is_async {
+                    "try_resolver_async"
+                } else {
+                    "resolver"
+                },
+                cs,
+            );
+            emit::group(out, Delimiter::Parenthesis, cs, |args| {
+                emit::str_lit(args, ty, cs);
+                emit::punct(args, ',', Spacing::Alone, cs);
+                emit::str_lit(args, field, cs);
+                emit::punct(args, ',', Spacing::Alone, cs);
+                emit_closure(args, &|a| func::emit_resolver_closure(&g, f, a));
+            });
+        }
+        Target::Entity { ty, mode, .. } => match (mode, plan) {
+            (EntityMode::Single, _) => {
+                emit::ident(
+                    out,
+                    if f.is_async {
+                        "try_entity_fn_async"
+                    } else {
+                        "entity_fn"
+                    },
+                    cs,
+                );
+                emit::group(out, Delimiter::Parenthesis, cs, |args| {
+                    emit::str_lit(args, ty, cs);
+                    emit::punct(args, ',', Spacing::Alone, cs);
+                    emit_closure(args, &|a| func::emit_entity_single_closure(&g, f, a));
+                });
+            }
+            (EntityMode::Batch, RegistrationPlan::Batch(batch_out)) => {
+                emit::ident(out, "entity_batch", cs);
+                emit::group(out, Delimiter::Parenthesis, cs, |args| {
+                    emit::str_lit(args, ty, cs);
+                    emit::punct(args, ',', Spacing::Alone, cs);
+                    emit_closure(args, &|a| {
+                        func::emit_entity_batch_closure(&g, f, *batch_out, a);
+                    });
+                });
+            }
+            (
+                EntityMode::Loader { loader, name },
+                RegistrationPlan::Loader {
+                    key,
+                    returns_option,
+                },
+            ) => {
+                emit::ident(
+                    out,
+                    if name.is_some() {
+                        "entity_loader_named"
+                    } else {
+                        "entity_loader"
+                    },
+                    cs,
+                );
+                emit::colon2(out, cs);
+                emit::punct(out, '<', Spacing::Alone, cs);
+                key.to_tokens(out);
+                emit::punct(out, ',', Spacing::Alone, cs);
+                loader.to_tokens(out);
+                emit::punct(out, '>', Spacing::Alone, cs);
+                emit::group(out, Delimiter::Parenthesis, cs, |args| {
+                    emit::str_lit(args, ty, cs);
+                    emit::punct(args, ',', Spacing::Alone, cs);
+                    if let Some(n) = name {
+                        n.to_tokens(args);
+                        emit::punct(args, ',', Spacing::Alone, cs);
+                    }
+                    func::emit_entity_loader_closure(&g, f, *returns_option, args);
+                });
+            }
+            _ => unreachable!("mismatched entity plan"),
         },
     }
 }
@@ -656,7 +754,7 @@ fn marker_of(attr: &syn::Attribute) -> Option<Marker> {
     attr.path()
         .segments
         .last()
-        .and_then(|s| Marker::from_name(&s.ident.to_string()))
+        .and_then(|s| Marker::from_ident(&s.ident))
 }
 
 fn ret_span(sig: &syn::Signature) -> Span {
@@ -666,11 +764,239 @@ fn ret_span(sig: &syn::Signature) -> Span {
     }
 }
 
+/// Grab a `{ ... }` block as an unparsed `proc_macro2::Group` so the macro
+/// never parses or re-tokenizes function bodies it only emits verbatim.
+fn parse_braced_group(input: ParseStream<'_>) -> syn::Result<Group> {
+    if !input.peek(syn::token::Brace) {
+        return Err(input.error("expected `{`"));
+    }
+    input.step(|cursor| match cursor.token_tree() {
+        Some((TokenTree::Group(g), rest)) if g.delimiter() == Delimiter::Brace => Ok((g, rest)),
+        _ => Err(cursor.error("expected `{`")),
+    })
+}
+
+/// Lightweight `ItemFn` that keeps the function body as a raw `{ ... }` group.
+struct RawItemFn {
+    attrs: Vec<Attribute>,
+    vis: Visibility,
+    sig: Signature,
+    body: Group,
+    add_allow_lint: bool,
+}
+
+impl Parse for RawItemFn {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        let attrs = input.call(Attribute::parse_outer)?;
+        let vis: Visibility = input.parse()?;
+        let sig: Signature = input.parse()?;
+        let body = parse_braced_group(input)?;
+        Ok(Self {
+            attrs,
+            vis,
+            sig,
+            body,
+            add_allow_lint: false,
+        })
+    }
+}
+
+impl ToTokens for RawItemFn {
+    fn to_tokens(&self, tokens: &mut TokenStream) {
+        for attr in &self.attrs {
+            attr.to_tokens(tokens);
+        }
+        if self.add_allow_lint {
+            emit::allow_needless_pass_by_value(tokens);
+        }
+        self.vis.to_tokens(tokens);
+        self.sig.to_tokens(tokens);
+        tokens.append(TokenTree::Group(self.body.clone()));
+    }
+}
+
+/// A method inside a `#[resolvers]` impl block whose body is kept unparsed.
+struct RawImplFn {
+    attrs: Vec<Attribute>,
+    vis: Visibility,
+    defaultness: Option<Token![default]>,
+    sig: Signature,
+    body: Group,
+    add_allow_lint: bool,
+}
+
+impl ToTokens for RawImplFn {
+    fn to_tokens(&self, tokens: &mut TokenStream) {
+        for attr in &self.attrs {
+            attr.to_tokens(tokens);
+        }
+        if self.add_allow_lint {
+            emit::allow_needless_pass_by_value(tokens);
+        }
+        self.vis.to_tokens(tokens);
+        self.defaultness.to_tokens(tokens);
+        self.sig.to_tokens(tokens);
+        tokens.append(TokenTree::Group(self.body.clone()));
+    }
+}
+
+// Nearly every item in a `#[resolvers]` block is a method; keeping `Fn` inline
+// avoids a Box allocation per method while still boxing the rare `Other` case.
+#[allow(clippy::large_enum_variant)]
+enum RawImplItem {
+    Fn(RawImplFn),
+    Other(Box<ImplItem>),
+}
+
+impl ToTokens for RawImplItem {
+    fn to_tokens(&self, tokens: &mut TokenStream) {
+        match self {
+            Self::Fn(f) => f.to_tokens(tokens),
+            Self::Other(item) => item.to_tokens(tokens),
+        }
+    }
+}
+
+/// Peek without allocating whether the next item in an `impl` block is a
+/// method (`[attrs] [vis] [default] [const] [async] [unsafe] [extern ...] fn`).
+fn peek_impl_fn(input: ParseStream<'_>) -> bool {
+    let fork = input.fork();
+    while fork.peek(Token![#]) {
+        if fork.parse::<Token![#]>().is_err() || fork.parse::<TokenTree>().is_err() {
+            return false;
+        }
+    }
+    if fork.peek(Token![pub]) {
+        let _ = fork.parse::<Token![pub]>();
+        if fork.peek(syn::token::Paren) {
+            let _ = fork.parse::<TokenTree>();
+        }
+    }
+    let _ = fork.parse::<Option<Token![default]>>();
+    let _ = fork.parse::<Option<Token![const]>>();
+    let _ = fork.parse::<Option<Token![async]>>();
+    let _ = fork.parse::<Option<Token![unsafe]>>();
+    if fork.peek(Token![extern]) {
+        let _ = fork.parse::<Token![extern]>();
+        let _ = fork.parse::<Option<LitStr>>();
+    }
+    fork.peek(Token![fn])
+}
+
+/// Lightweight `ItemImpl` that keeps every method body as a raw `{ ... }` group.
+struct RawItemImpl {
+    attrs: Vec<Attribute>,
+    defaultness: Option<Token![default]>,
+    unsafety: Option<Token![unsafe]>,
+    impl_token: Token![impl],
+    generics: Generics,
+    trait_: Option<(Option<Token![!]>, Path, Token![for])>,
+    self_ty: Box<Type>,
+    brace_token: syn::token::Brace,
+    inner_attrs: Vec<Attribute>,
+    items: Vec<RawImplItem>,
+}
+
+impl Parse for RawItemImpl {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        let attrs = input.call(Attribute::parse_outer)?;
+        let defaultness: Option<Token![default]> = input.parse()?;
+        let unsafety: Option<Token![unsafe]> = input.parse()?;
+        let impl_token: Token![impl] = input.parse()?;
+        let mut generics: Generics = input.parse()?;
+        let polarity = if input.peek(Token![!]) && !input.peek2(syn::token::Brace) {
+            Some(input.parse::<Token![!]>()?)
+        } else {
+            None
+        };
+        let mut first_ty: Type = input.parse()?;
+        let trait_ = if input.peek(Token![for]) {
+            let for_token: Token![for] = input.parse()?;
+            let Type::Path(tp) = first_ty else {
+                return Err(syn::Error::new_spanned(first_ty, "expected trait path"));
+            };
+            if tp.qself.is_some() {
+                return Err(syn::Error::new_spanned(tp, "expected trait path"));
+            }
+            first_ty = input.parse()?;
+            Some((polarity, tp.path, for_token))
+        } else {
+            if let Some(bang) = polarity {
+                return Err(syn::Error::new_spanned(bang, "expected `for` after `!`"));
+            }
+            None
+        };
+        generics.where_clause = input.parse()?;
+        let content;
+        let brace_token = syn::braced!(content in input);
+        let inner_attrs = content.call(Attribute::parse_inner)?;
+        let mut items = Vec::new();
+        while !content.is_empty() {
+            if peek_impl_fn(&content) {
+                let fn_attrs = content.call(Attribute::parse_outer)?;
+                let vis: Visibility = content.parse()?;
+                let fn_default: Option<Token![default]> = content.parse()?;
+                let sig: Signature = content.parse()?;
+                let body = parse_braced_group(&content)?;
+                items.push(RawImplItem::Fn(RawImplFn {
+                    attrs: fn_attrs,
+                    vis,
+                    defaultness: fn_default,
+                    sig,
+                    body,
+                    add_allow_lint: false,
+                }));
+            } else {
+                items.push(RawImplItem::Other(Box::new(content.parse()?)));
+            }
+        }
+        Ok(Self {
+            attrs,
+            defaultness,
+            unsafety,
+            impl_token,
+            generics,
+            trait_,
+            self_ty: Box::new(first_ty),
+            brace_token,
+            inner_attrs,
+            items,
+        })
+    }
+}
+
+impl ToTokens for RawItemImpl {
+    fn to_tokens(&self, tokens: &mut TokenStream) {
+        for attr in &self.attrs {
+            attr.to_tokens(tokens);
+        }
+        self.defaultness.to_tokens(tokens);
+        self.unsafety.to_tokens(tokens);
+        self.impl_token.to_tokens(tokens);
+        self.generics.to_tokens(tokens);
+        if let Some((polarity, path, for_token)) = &self.trait_ {
+            polarity.to_tokens(tokens);
+            path.to_tokens(tokens);
+            for_token.to_tokens(tokens);
+        }
+        self.self_ty.to_tokens(tokens);
+        self.generics.where_clause.to_tokens(tokens);
+        self.brace_token.surround(tokens, |tokens| {
+            for attr in &self.inner_attrs {
+                attr.to_tokens(tokens);
+            }
+            for item in &self.items {
+                item.to_tokens(tokens);
+            }
+        });
+    }
+}
+
 /// `#[resolvers]` on an inherent impl block.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn resolvers(attr: TokenStream, item: TokenStream) -> TokenStream {
     let mut errors = Errors::default();
-    let Ok(mut imp) = syn::parse2::<ItemImpl>(item.clone()) else {
+    let Ok(mut imp) = syn::parse2::<RawItemImpl>(item.clone()) else {
         let e = syn::Error::new(
             first_span(&item),
             "#[resolvers] goes on an inherent `impl` block: `#[resolvers] impl MyResolvers { ... }`",
@@ -710,39 +1036,40 @@ pub(crate) fn resolvers(attr: TokenStream, item: TokenStream) -> TokenStream {
         errors.spanned(&imp.generics, "#[resolvers] impl blocks cannot be generic");
     }
     let loaded = load_schema(&args, imp.self_ty.span(), &mut errors);
-    let tracking = loaded.tracking();
     let cx = Context {
-        krate: krate(&args),
-        schema: loaded.schema,
+        krate: CratePath::from_args(&args),
+        schema: loaded.schema.clone(),
         default_type,
     };
-    let mut stmts = Vec::new();
+    let mut registered: Vec<(Target, Func, RegistrationPlan)> = Vec::with_capacity(imp.items.len());
     let mut uses_self = false;
-    let mut seen: HashMap<String, Ident> = HashMap::new();
+    let mut seen: HashMap<String, Ident> = HashMap::with_capacity(imp.items.len());
     for item in &mut imp.items {
-        let ImplItem::Fn(method) = item else { continue };
+        let RawImplItem::Fn(method) = item else {
+            continue;
+        };
         let mut found = None;
-        let mut keep = Vec::with_capacity(method.attrs.len());
-        for attr in method.attrs.drain(..) {
-            match marker_of(&attr) {
-                Some(m) if found.is_some() => {
-                    errors.spanned(
-                        &attr,
-                        format!("{}: a method takes one registration attribute", m.attr()),
-                    );
+        if !method.attrs.is_empty() {
+            let mut keep = Vec::with_capacity(method.attrs.len());
+            for attr in method.attrs.drain(..) {
+                match marker_of(&attr) {
+                    Some(m) if found.is_some() => {
+                        errors.spanned(
+                            &attr,
+                            format!("{}: a method takes one registration attribute", m.attr()),
+                        );
+                    }
+                    Some(m) => found = Some((m, attr)),
+                    None => keep.push(attr),
                 }
-                Some(m) => found = Some((m, attr)),
-                None => keep.push(attr),
             }
+            method.attrs = keep;
         }
-        method.attrs = keep;
         let Some((marker, attr)) = found else {
             continue;
         };
         // Arguments and data arrive as owned values by design.
-        method
-            .attrs
-            .push(syn::parse_quote!(#[allow(clippy::needless_pass_by_value)]));
+        method.add_allow_lint = true;
         let margs = errors.take(match &attr.meta {
             syn::Meta::Path(_) => Ok(Args::default()),
             _ => Args::from_attr(&attr),
@@ -776,40 +1103,54 @@ pub(crate) fn resolvers(attr: TokenStream, item: TokenStream) -> TokenStream {
             seen.insert(coord, method.sig.ident.clone());
         }
         uses_self |= f.receiver;
-        let ident = &f.ident;
-        let stmt = registration(
-            &target,
-            &f,
-            &cx,
-            quote!(Self::#ident),
-            &mut local,
-            ret_span(&method.sig),
-        );
+        let plan = plan_registration(&target, &f, &mut local, ret_span(&method.sig));
         let ok = local.is_empty();
         if let Err(e) = local.finish() {
             errors.push(e);
         }
-        if ok && before {
-            stmts.push(stmt);
+        if ok
+            && before
+            && let Some(plan) = plan
+        {
+            registered.push((target, f, plan));
         }
     }
     let self_ty = &imp.self_ty;
-    let krate = &cx.krate;
-    let body = if errors.is_empty() {
-        let this = if uses_self {
-            quote!(let __artemis_this = ::std::sync::Arc::new(self);)
+    let krate = cx.krate;
+    let body = lazy(|out| {
+        let cs = Span::call_site();
+        if errors.is_empty() {
+            if uses_self {
+                emit::ident(out, "let", cs);
+                emit::ident(out, "__artemis_this", cs);
+                emit::punct(out, '=', Spacing::Alone, cs);
+                emit::path(out, &["std", "sync", "Arc", "new"], cs);
+                emit::group(out, Delimiter::Parenthesis, cs, |a| {
+                    emit::ident(a, "self", cs);
+                });
+                emit::punct(out, ';', Spacing::Alone, cs);
+            } else {
+                emit::ident(out, "let", cs);
+                emit::ident(out, "_", cs);
+                emit::punct(out, '=', Spacing::Alone, cs);
+                emit::ident(out, "self", cs);
+                emit::punct(out, ';', Spacing::Alone, cs);
+            }
+            emit::ident(out, "__artemis_builder", cs);
+            for (target, f, plan) in &registered {
+                emit_registration_chain(target, f, plan, &cx, Callee::Method(&f.ident), out);
+            }
         } else {
-            quote!(let _ = self;)
-        };
-        quote! {
-            #this
-            #(#stmts)*
-            __artemis_builder
+            // Keep `register` callable so the only errors are ours.
+            emit::ident(out, "let", cs);
+            emit::ident(out, "_", cs);
+            emit::punct(out, '=', Spacing::Alone, cs);
+            emit::ident(out, "self", cs);
+            emit::punct(out, ';', Spacing::Alone, cs);
+            emit::ident(out, "__artemis_builder", cs);
         }
-    } else {
-        // Keep `register` callable so the only errors are ours.
-        quote!(let _ = self; __artemis_builder)
-    };
+    });
+    let tracking = lazy(|out| loaded.emit_tracking(out));
     let errs = errors.to_compile_errors();
     quote! {
         #imp
@@ -828,7 +1169,7 @@ pub(crate) fn resolvers(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// function: the function plus `register_<name>(builder) -> builder`.
 pub(crate) fn function(marker: Marker, attr: TokenStream, item: TokenStream) -> TokenStream {
     let mut errors = Errors::default();
-    let Ok(mut item_fn) = syn::parse2::<ItemFn>(item.clone()) else {
+    let Ok(mut item_fn) = syn::parse2::<RawItemFn>(item.clone()) else {
         let e = syn::Error::new(
             first_span(&item),
             format!(
@@ -848,14 +1189,11 @@ pub(crate) fn function(marker: Marker, attr: TokenStream, item: TokenStream) -> 
         }
     };
     // Arguments and data arrive as owned values by design.
-    item_fn
-        .attrs
-        .push(syn::parse_quote!(#[allow(clippy::needless_pass_by_value)]));
+    item_fn.add_allow_lint = true;
     let loaded = load_schema(&args, item_fn.sig.ident.span(), &mut errors);
-    let tracking = loaded.tracking();
     let cx = Context {
-        krate: krate(&args),
-        schema: loaded.schema,
+        krate: CratePath::from_args(&args),
+        schema: loaded.schema.clone(),
         default_type: None,
     };
     let target = if args_ok {
@@ -864,7 +1202,7 @@ pub(crate) fn function(marker: Marker, attr: TokenStream, item: TokenStream) -> 
         None
     };
     let ret = ret_span(&item_fn.sig);
-    let mut stmt = TokenStream::new();
+    let mut registered: Option<(Target, Func, RegistrationPlan)> = None;
     if let Some(target) = target {
         let f = func::parse(&mut item_fn.sig, target.site(), &mut errors);
         if f.receiver {
@@ -876,14 +1214,15 @@ pub(crate) fn function(marker: Marker, attr: TokenStream, item: TokenStream) -> 
         if let Some(schema) = &cx.schema {
             check_sdl(&target, &f, schema, &item_fn.sig.ident, &mut errors);
         }
-        let ident = &f.ident;
-        stmt = registration(&target, &f, &cx, quote!(#ident), &mut errors, ret);
+        if let Some(plan) = plan_registration(&target, &f, &mut errors, ret) {
+            registered = Some((target, f, plan));
+        }
     } else {
         // Still check (and strip) the parameters, so every problem is
         // reported at once and the function itself compiles.
         func::parse(&mut item_fn.sig, marker.fallback_site(), &mut errors);
     }
-    let krate = &cx.krate;
+    let krate = cx.krate;
     let vis = &item_fn.vis;
     let ident = &item_fn.sig.ident;
     let register = format_ident!("register_{}", ident.to_string().trim_start_matches("r#"));
@@ -891,18 +1230,22 @@ pub(crate) fn function(marker: Marker, attr: TokenStream, item: TokenStream) -> 
         "Registers [`{ident}`] on a `ServerBuilder` (generated by `{}`): pass it to `ServerBuilder::register`.",
         marker.attr()
     );
-    let body = if errors.is_empty() {
-        stmt
-    } else {
-        TokenStream::new()
-    };
+    let body = lazy(|out| {
+        let cs = Span::call_site();
+        emit::ident(out, "__artemis_builder", cs);
+        if errors.is_empty()
+            && let Some((target, f, plan)) = &registered
+        {
+            emit_registration_chain(target, f, plan, &cx, Callee::Free(&f.ident), out);
+        }
+    });
+    let tracking = lazy(|out| loaded.emit_tracking(out));
     let errs = errors.to_compile_errors();
     quote! {
         #item_fn
         #[doc = #doc]
         #vis fn #register(__artemis_builder: #krate::ServerBuilder) -> #krate::ServerBuilder {
             #body
-            __artemis_builder
         }
         #tracking
         #errs
