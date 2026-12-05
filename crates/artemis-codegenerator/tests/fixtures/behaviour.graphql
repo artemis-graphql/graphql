@@ -19,6 +19,11 @@ type Mutation {
   rename(id: ID!, name: String!): Person
 }
 
+"artemis-server executes a subscription operation like a query: one result."
+type Subscription {
+  person(id: ID!): Person
+}
+
 interface Node {
   id: ID!
 }

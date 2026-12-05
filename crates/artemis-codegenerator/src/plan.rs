@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use artemis_core::Value;
-use artemis_parser::{self as ast, OperationType};
+use artemis_parser as ast;
 
 use crate::classify::{FieldFacts, FieldRole, classify};
 use crate::config::{Config, FieldMode, Layout};
@@ -175,7 +175,6 @@ pub(crate) struct Plan {
     pub(crate) coercions: Vec<(String, String, String)>,
     pub(crate) properties: Vec<(String, String)>,
     pub(crate) sdl: Vec<SdlEmbed>,
-    pub(crate) subscription: Option<String>,
 }
 
 /// Edit distance, for "did you mean" hints.
@@ -253,7 +252,6 @@ pub(crate) fn plan(
     }
     p.name_types();
     p.find_boxes();
-    let subscription = model.root(OperationType::Subscription).map(str::to_owned);
     // Aux names: argument structs, keys and traits, claimed after every
     // schema type so schema names never get suffixes because of them.
     let mut plan = Plan {
@@ -272,7 +270,6 @@ pub(crate) fn plan(
         coercions: Vec::new(),
         properties: Vec::new(),
         sdl,
-        subscription,
     };
     let aux = p.claim_aux_names();
     let types = &p.types;
@@ -305,10 +302,6 @@ impl<'a> Planner<'a> {
         let mut types: Vec<&'a TypeDef> = model.types.iter().filter(|t| !t.builtin).collect();
         types.sort_by(|a, b| a.name.cmp(&b.name));
         types
-    }
-
-    fn is_subscription(&self, name: &str) -> bool {
-        self.model.root(OperationType::Subscription) == Some(name)
     }
 
     fn type_names(&self) -> impl Iterator<Item = &str> {
@@ -479,9 +472,6 @@ impl<'a> Planner<'a> {
     fn check_scalars(&mut self) {
         let mut used = HashSet::new();
         for t in &self.model.types {
-            if self.is_subscription(&t.name) {
-                continue;
-            }
             for f in &t.fields {
                 used.insert(f.ty.base());
                 used.extend(f.args.iter().map(|a| a.ty.base()));
@@ -535,7 +525,6 @@ impl<'a> Planner<'a> {
         let types: Vec<(String, String)> = self
             .sorted_types()
             .into_iter()
-            .filter(|t| !self.is_subscription(&t.name))
             .map(|t| {
                 let base = self
                     .config
@@ -594,7 +583,6 @@ impl<'a> Planner<'a> {
                     t.kind,
                     Kind::Object | Kind::InputObject | Kind::Interface | Kind::Union
                 ) && !self.mapped(&t.name)
-                    && !self.is_subscription(&t.name)
             })
             .collect();
         let index: HashMap<&str, usize> = nodes
@@ -654,9 +642,6 @@ impl<'a> Planner<'a> {
         let mut aux: HashMap<String, Aux> = HashMap::new();
         let types: Vec<&TypeDef> = self.sorted_types();
         for t in types {
-            if self.is_subscription(&t.name) {
-                continue;
-            }
             let rust = self.names[&t.name].clone();
             let entry = aux.entry(t.name.clone()).or_default();
             if t.kind == Kind::Object {
@@ -821,9 +806,6 @@ impl<'a> Planner<'a> {
             .flat_map(|t| t.fields.iter().map(|f| f.ty.base()))
             .collect();
         for t in self.sorted_types() {
-            if self.is_subscription(&t.name) {
-                continue;
-            }
             let rust = self.names[&t.name].clone();
             if let Some(target) = self.config.type_map.get(&t.name) {
                 plan.scalars.push(ScalarItem {
@@ -1018,7 +1000,7 @@ impl<'a> Planner<'a> {
             }
         }
         for t in self.sorted_types() {
-            if t.kind != Kind::Object || self.is_subscription(&t.name) {
+            if t.kind != Kind::Object {
                 continue;
             }
             for f in &t.fields {

@@ -652,6 +652,22 @@ impl QueryKindArgs {
     }
 }
 
+/// The arguments of `Subscription.person`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubscriptionPersonArgs {
+    /// The argument `id`.
+    pub id: String,
+}
+
+impl SubscriptionPersonArgs {
+    /// Read the arguments from a resolver's context (the executor has already applied their defaults).
+    pub fn from_ctx(ctx: &Ctx<'_>) -> Result<Self, Error> {
+        Ok(Self {
+            id: ctx.arg("id")?,
+        })
+    }
+}
+
 // ----------------------------------------------------------------------
 // Resolver traits and registration
 // ----------------------------------------------------------------------
@@ -704,13 +720,29 @@ pub trait QueryResolvers {
     fn kind(&self, ctx: &Ctx<'_>, args: QueryKindArgs) -> Result<Kind, Error>;
 }
 
+/// Resolvers of `Subscription`: every root field. A method missing from the implementation, or with the wrong signature, is a compile error.
+pub trait SubscriptionResolvers {
+    /// Resolves `Subscription.person: Person`.
+    fn person(&self, ctx: &Ctx<'_>, args: SubscriptionPersonArgs) -> Result<Option<Person>, Error>;
+}
+
 /// Every resolver trait of the schema: [`register`] takes one value implementing all of them. A missing trait implementation is a compile error at the `register` call naming the trait.
-pub trait Resolvers: MutationResolvers + PersonResolvers + QueryResolvers + Send + Sync + 'static {}
+pub trait Resolvers:
+    MutationResolvers
+    + PersonResolvers
+    + QueryResolvers
+    + SubscriptionResolvers
+    + Send
+    + Sync
+    + 'static
+{
+}
 
 impl<T> Resolvers for T where
     T: MutationResolvers
         + PersonResolvers
         + QueryResolvers
+        + SubscriptionResolvers
         + Send
         + Sync
         + 'static
@@ -739,6 +771,11 @@ type Query {
 
 type Mutation {
   rename(id: ID!, name: String!): Person
+}
+
+"artemis-server executes a subscription operation like a query: one result."
+type Subscription {
+  person(id: ID!): Person
 }
 
 interface Node {
@@ -891,6 +928,17 @@ where
     })
 }
 
+/// Register the resolvers of [`SubscriptionResolvers`] with `builder`.
+pub fn register_subscription<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+where
+    R: SubscriptionResolvers + Send + Sync + 'static,
+{
+    builder.resolver("Subscription", "person", move |ctx| {
+        let args = SubscriptionPersonArgs::from_ctx(&ctx)?;
+        resolvers.person(&ctx, args)
+    })
+}
+
 /// Everything as one [`Registration`]: the schema ([`register_schema`]) and every resolver of `resolvers`.
 ///
 /// ```text
@@ -902,7 +950,8 @@ pub fn register<R: Resolvers>(resolvers: R) -> impl Registration {
         let builder = register_schema(builder);
         let builder = register_mutation(Arc::clone(&resolvers), builder);
         let builder = register_person(Arc::clone(&resolvers), builder);
-        register_query(resolvers, builder)
+        let builder = register_query(Arc::clone(&resolvers), builder);
+        register_subscription(resolvers, builder)
     }
 }
 

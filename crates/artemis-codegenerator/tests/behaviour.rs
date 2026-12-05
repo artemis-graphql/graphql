@@ -21,7 +21,7 @@ mod federation;
 use behaviour::{
     Choice, EchoInput, EchoOutput, Kind, MutationRenameArgs, Named, Node, Person, QueryEchoArgs,
     QueryKindArgs, QueryMatrixArgs, QueryPickArgs, QueryRawArgs, QuerySearchArgs, QueryTreeArgs,
-    QueryTypeArgs, ResolverFuture, Robot, SearchResult, Tree,
+    QueryTypeArgs, ResolverFuture, Robot, SearchResult, SubscriptionPersonArgs, Tree,
 };
 
 fn run(server: &Server, request: Request) -> String {
@@ -159,6 +159,12 @@ impl behaviour::MutationResolvers for App {
     }
 }
 
+impl behaviour::SubscriptionResolvers for App {
+    fn person(&self, _: &Ctx<'_>, args: SubscriptionPersonArgs) -> Result<Option<Person>, Error> {
+        Ok((args.id == "p1").then(ada))
+    }
+}
+
 impl behaviour::PersonResolvers for App {
     /// The typed parent: the `Person` the parent resolver returned.
     fn friend(&self, _: &Ctx<'_>, parent: Person) -> Result<Option<Person>, Error> {
@@ -224,6 +230,12 @@ impl behaviour::MutationResolvers for Shared {
     }
 }
 
+impl behaviour::SubscriptionResolvers for Shared {
+    fn person(&self, ctx: &Ctx<'_>, args: SubscriptionPersonArgs) -> Result<Option<Person>, Error> {
+        self.0.person(ctx, args)
+    }
+}
+
 impl behaviour::PersonResolvers for Shared {
     fn friend(&self, ctx: &Ctx<'_>, parent: Person) -> Result<Option<Person>, Error> {
         self.0.friend(ctx, parent)
@@ -272,6 +284,13 @@ fn parents_are_typed_and_property_fields_need_no_resolver() {
             r#"mutation { rename(id: "p1", name: "Grace") { name } }"#
         ),
         r#"{"data":{"rename":{"name":"Grace"}}}"#
+    );
+    // The subscription root is generated like the others (PR #26 skipped
+    // it, so the server refused to start: "no resolver is registered" for
+    // every subscription field).
+    assert_eq!(
+        query(&server, r#"subscription { person(id: "p1") { name } }"#),
+        r#"{"data":{"person":{"name":"Ada"}}}"#
     );
 }
 
