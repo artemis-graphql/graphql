@@ -46,13 +46,15 @@ impl CompactStr {
         let bytes = s.as_bytes();
         let len = bytes.len();
         if len <= INLINE_CAP {
-            let mut buf = [0u8; INLINE_CAP];
-            copy_short(&mut buf, bytes);
             #[allow(clippy::cast_possible_truncation)]
-            Self(Repr::Inline {
+            let mut out = Self(Repr::Inline {
                 len: len as u8,
-                buf,
-            })
+                buf: [0u8; INLINE_CAP],
+            });
+            if let Repr::Inline { buf, .. } = &mut out.0 {
+                copy_short(buf, bytes);
+            }
+            out
         } else {
             Self::new_heap(s)
         }
@@ -66,15 +68,17 @@ impl CompactStr {
         let len = end - start;
         if len <= INLINE_CAP {
             let bytes = &source.as_bytes()[start..end];
-            let mut buf = [0u8; INLINE_CAP];
-            copy_short(&mut buf, bytes);
             #[allow(clippy::cast_possible_truncation)]
-            Self(Repr::Inline {
+            let mut out = Self(Repr::Inline {
                 len: len as u8,
-                buf,
-            })
+                buf: [0u8; INLINE_CAP],
+            });
+            if let Repr::Inline { buf, .. } = &mut out.0 {
+                copy_short(buf, bytes);
+            }
+            out
         } else {
-            Self::new_heap(&source[start..end])
+            Self::new_heap_slice(source, start, end)
         }
     }
 
@@ -82,6 +86,12 @@ impl CompactStr {
     #[inline(never)]
     fn new_heap(s: &str) -> Self {
         Self(Repr::Heap(Box::<str>::from(s)))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn new_heap_slice(source: &str, start: usize, end: usize) -> Self {
+        Self(Repr::Heap(Box::<str>::from(&source[start..end])))
     }
 
     /// Return the string contents as a `&str`.
