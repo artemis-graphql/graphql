@@ -4,6 +4,12 @@
 //! and aliases, instrumentation and limits, per-event dataloader dispatch,
 //! and how `execute` and `subscribe` treat each operation type.
 
+/// `false`: `subscribe` chooses the compiled plan where it can.
+/// `tests/subscription_on_executor.rs` re-runs this file with `true` (its
+/// own crate-root constant; this one is then unused).
+#[allow(dead_code)]
+const FORCE_EXECUTOR: bool = false;
+
 mod support;
 
 use std::any::Any;
@@ -15,9 +21,10 @@ use artemis_core::{
     BatchDispatcher, BoxFuture, EventContext, EventScope, ExecutionId, ExecutionInfo,
     ExecutionRequest, ExecutionResponse, FieldError, FieldInstrumentationContext, GraphQLError,
     Instrumentation, MaxComplexityInstrumentation, MaxDepthInstrumentation, RequestData,
-    SUBSCRIPTION_NEEDS_STREAM, Schema, SchemaBuilder, Value, execute, subscribe, subscription,
+    SUBSCRIPTION_NEEDS_STREAM, Schema, SchemaBuilder, Value, execute, subscription,
 };
 use artemis_dataloader::{BatchLoader, DataLoader, LoaderRegistry};
+use support::subscribe;
 use support::{Sender, channel};
 
 const SDL: &str = r##"
@@ -1001,9 +1008,11 @@ async fn resolver_only_event_scope_and_inactive_dispatcher_are_skipped_for_compi
     assert_eq!(json(&stream.next().await.unwrap()), r#"{"data":{"n":1}}"#);
     assert_eq!(json(&stream.next().await.unwrap()), r#"{"data":{"n":2}}"#);
     assert!(stream.next().await.is_none());
+    // The executor (forced by `subscription_on_executor.rs`) calls every
+    // event scope once per event; only the compiled plan skips it.
     assert_eq!(
         scope_calls.load(Ordering::SeqCst),
-        0,
+        if crate::FORCE_EXECUTOR { 2 } else { 0 },
         "resolver-only scope skipped when selection has no resolvers"
     );
     assert_eq!(

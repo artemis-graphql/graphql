@@ -3,6 +3,12 @@
 //! the stream contract transports rely on (`spec/SubscriptionStream.tla`).
 //! See `spec/README.md`.
 
+/// `false`: `subscribe` chooses the compiled plan where it can.
+/// `tests/subscription_on_executor.rs` re-runs this file with `true` (its
+/// own crate-root constant; this one is then unused).
+#[allow(dead_code)]
+const FORCE_EXECUTOR: bool = false;
+
 mod support;
 
 use std::future::Future as _;
@@ -13,8 +19,9 @@ use std::task::Poll;
 
 use artemis_core::{
     ExecutionInfo, ExecutionRequest, ExecutionResponse, Instrumentation, ResponseStream,
-    SchemaBuilder, Value, subscribe, subscription,
+    SchemaBuilder, Value, subscription,
 };
+use support::subscribe;
 use support::{channel, poll_once};
 
 /// Counts execute-level hooks.

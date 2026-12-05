@@ -10,7 +10,28 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
-use artemis_core::{EventStream, FieldError, Stream, Value};
+use std::ops::Deref;
+
+use artemis_core::subscription::__private::SubscriptionPlanProbe;
+use artemis_core::{
+    EventStream, ExecutionRequest, FieldError, Schema, Stream, SubscribeResult, Value,
+};
+
+/// [`artemis_core::subscribe`], with every event forced through the general
+/// executor when the including test crate sets `FORCE_EXECUTOR` (the
+/// `subscription_on_executor` target re-runs the subscription suites that
+/// way, so their pinned responses check both the compiled plan and the
+/// executor).
+#[allow(clippy::result_large_err)] // mirrors `artemis_core::subscribe`
+pub async fn subscribe<'s, S>(schema: S, mut request: ExecutionRequest) -> SubscribeResult<'s>
+where
+    S: Deref<Target = Schema> + Send + Sync + 's,
+{
+    if crate::FORCE_EXECUTOR {
+        request.data.insert(SubscriptionPlanProbe::force_dynamic());
+    }
+    artemis_core::subscribe(schema, request).await
+}
 
 #[derive(Default)]
 struct ChannelState {
