@@ -152,6 +152,79 @@ impl FromValue for OrderedMap<String, Value> {
     }
 }
 
+static NULL_VALUE: Value = Value::Null;
+
+/// Borrow a typed value from a GraphQL [`Value`] without allocating.
+///
+/// Mirrors [`FromValue`] for borrowed types (`&'a str`, `&'a Value`,
+/// `&'a [Value]`, `&'a OrderedMap<String, Value>`, and `Option<T>` wrapping
+/// any of them), used by [`input_field_ref`], [`crate::Ctx::parent_ref`] and
+/// [`crate::Ctx::arg_ref`].
+pub trait FromValueRef<'a>: Sized {
+    /// Borrow `Self` from `value` (possibly `Value::Null`).
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error>;
+
+    /// The value used when the argument or field is absent entirely
+    /// (`None` means "absent is an error").
+    fn absent() -> Option<Self> {
+        None
+    }
+}
+
+impl<'a> FromValueRef<'a> for &'a Value {
+    #[inline]
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(value)
+    }
+
+    #[inline]
+    fn absent() -> Option<Self> {
+        Some(&NULL_VALUE)
+    }
+}
+
+impl<'a> FromValueRef<'a> for &'a str {
+    #[inline]
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        match value {
+            Value::String(s) | Value::Enum(s) => Ok(s.as_str()),
+            _ => Err(mismatch("String", value)),
+        }
+    }
+}
+
+impl<'a> FromValueRef<'a> for &'a [Value] {
+    #[inline]
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        value.as_list().ok_or_else(|| mismatch("list", value))
+    }
+}
+
+impl<'a> FromValueRef<'a> for &'a OrderedMap<String, Value> {
+    #[inline]
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        value
+            .as_object()
+            .ok_or_else(|| mismatch("input object", value))
+    }
+}
+
+impl<'a, T: FromValueRef<'a>> FromValueRef<'a> for Option<T> {
+    #[inline]
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        if value.is_null() {
+            Ok(None)
+        } else {
+            T::from_value_ref(value).map(Some)
+        }
+    }
+
+    #[inline]
+    fn absent() -> Option<Self> {
+        Some(None)
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn field_error(type_name: &str, field: &str, e: &Error) -> Error {
@@ -217,6 +290,29 @@ pub fn input_field<T: FromValue>(
 ) -> Result<T, Error> {
     match object.get(field) {
         Some(v) => T::from_value(v).map_err(|e| field_error(type_name, field, &e)),
+        None => T::absent().ok_or_else(|| missing_field(type_name, field)),
+    }
+}
+
+/// Like [`input_field`], borrowing `T` directly from `object` without
+/// allocating (see [`FromValueRef`]).
+///
+/// ```
+/// use artemis_server::{Value, input_field_ref, input_object};
+///
+/// let value = Value::object([("name", Value::from("Ada"))]);
+/// let object = input_object(&value, "User").unwrap();
+/// assert_eq!(input_field_ref::<&str>(object, "User", "name").unwrap(), "Ada");
+/// assert_eq!(input_field_ref::<Option<&str>>(object, "User", "nick").unwrap(), None);
+/// ```
+#[inline]
+pub fn input_field_ref<'a, T: FromValueRef<'a>>(
+    object: &'a OrderedMap<String, Value>,
+    type_name: &str,
+    field: &str,
+) -> Result<T, Error> {
+    match object.get(field) {
+        Some(v) => T::from_value_ref(v).map_err(|e| field_error(type_name, field, &e)),
         None => T::absent().ok_or_else(|| missing_field(type_name, field)),
     }
 }
@@ -434,6 +530,54 @@ mod tests {
         assert_eq!(
             enum_value(&Value::Int(1), "E").unwrap_err().to_string(),
             "expected enum E, found Int"
+        );
+    }
+
+    #[test]
+    fn borrowed_ref_helpers() {
+        let value = Value::object([
+            ("s", Value::from("hello")),
+            ("e", Value::Enum("ACTIVE".into())),
+            ("n", Value::Null),
+            ("l", Value::List(vec![Value::Int(1)])),
+            ("o", Value::object([("k", Value::Int(2))])),
+        ]);
+        let object = input_object(&value, "T").unwrap();
+        assert_eq!(input_field_ref::<&str>(object, "T", "s").unwrap(), "hello");
+        assert_eq!(input_field_ref::<&str>(object, "T", "e").unwrap(), "ACTIVE");
+        assert_eq!(
+            input_field_ref::<Option<&str>>(object, "T", "n").unwrap(),
+            None
+        );
+        assert_eq!(
+            input_field_ref::<Option<&str>>(object, "T", "absent").unwrap(),
+            None
+        );
+        assert_eq!(
+            input_field_ref::<&[Value]>(object, "T", "l").unwrap(),
+            &[Value::Int(1)]
+        );
+        assert_eq!(
+            input_field_ref::<&OrderedMap<String, Value>>(object, "T", "o")
+                .unwrap()
+                .get("k"),
+            Some(&Value::Int(2))
+        );
+        assert_eq!(
+            input_field_ref::<&Value>(object, "T", "absent").unwrap(),
+            &Value::Null
+        );
+        assert_eq!(
+            input_field_ref::<&str>(object, "T", "absent")
+                .unwrap_err()
+                .to_string(),
+            "T.absent is missing"
+        );
+        assert_eq!(
+            input_field_ref::<&str>(object, "T", "l")
+                .unwrap_err()
+                .to_string(),
+            "T.l: expected String, found list"
         );
     }
 }

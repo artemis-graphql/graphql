@@ -31,7 +31,7 @@ use artemis_federation::EntityContext;
 
 use crate::error::{Error, ErrorPolicy};
 use crate::loaders::LoaderFactory;
-use crate::value::FromValue;
+use crate::value::{FromValue, FromValueRef};
 
 /// State shared by all requests of a server.
 pub(crate) struct Shared {
@@ -207,6 +207,21 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// A field of the parent object value borrowed as `T` without allocating.
+    #[inline]
+    pub fn parent_ref<T: FromValueRef<'a>>(&self, name: &str) -> Result<T, Error> {
+        match self.parent_field(name) {
+            Some(v) => T::from_value_ref(v),
+            None => T::absent().ok_or_else(|| {
+                missing_parent_field(
+                    &self.inner.parent_type.name,
+                    &self.inner.field_def.name,
+                    name,
+                )
+            }),
+        }
+    }
+
     /// A coerced argument (defaults applied) as a raw [`Value`].
     #[inline]
     pub fn arg_value(&self, name: &str) -> Option<&'a Value> {
@@ -219,6 +234,15 @@ impl<'a> Ctx<'a> {
     pub fn arg<T: FromValue>(&self, name: &str) -> Result<T, Error> {
         match self.inner.arg(name) {
             Some(v) => T::from_value(v).map_err(|e| bad_arg_value(name, &e)),
+            None => T::absent().ok_or_else(|| missing_arg(name)),
+        }
+    }
+
+    /// A coerced argument borrowed as `T` without allocating.
+    #[inline]
+    pub fn arg_ref<T: FromValueRef<'a>>(&self, name: &str) -> Result<T, Error> {
+        match self.inner.arg(name) {
+            Some(v) => T::from_value_ref(v).map_err(|e| bad_arg_value(name, &e)),
             None => T::absent().ok_or_else(|| missing_arg(name)),
         }
     }
