@@ -816,8 +816,8 @@ struct ExecCtx<'a> {
     schema: &'a Schema,
     source: Option<&'a str>,
     operation: &'a ast::OperationDefinition,
-    fragments: HashMap<String, &'a ast::FragmentDefinition>,
-    variables: OrderedMap<String, Value>,
+    fragments: &'a HashMap<String, &'a ast::FragmentDefinition>,
+    variables: &'a OrderedMap<String, Value>,
     data: &'a RequestData,
     request_resolvers: Option<&'a ResolverRegistry>,
     instrumentations: &'a [Arc<dyn Instrumentation>],
@@ -987,7 +987,9 @@ async fn execute_document_with_source(
         schema,
         document,
         source,
-        prepared,
+        prepared.operation,
+        &prepared.fragments,
+        &prepared.variables,
         &env,
         ValueInput::Borrowed(&request.root_value),
     )
@@ -1142,20 +1144,17 @@ impl<'a> OperationEnv<'a> {
 /// (spec §6.2.1 `ExecuteQuery`, §6.2.2 `ExecuteMutation`, and
 /// `ExecuteSubscriptionEvent` with the event as root value): one execution,
 /// with its own execute hooks, `ExecutionId`, error sink and dispatch.
-pub(crate) async fn execute_operation(
-    schema: &Schema,
-    document: &ast::Document,
-    source: Option<&str>,
-    prepared: PreparedOperation<'_>,
-    env: &OperationEnv<'_>,
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_operation<'a>(
+    schema: &'a Schema,
+    document: &'a ast::Document,
+    source: Option<&'a str>,
+    operation: &'a ast::OperationDefinition,
+    fragments: &'a HashMap<String, &'a ast::FragmentDefinition>,
+    variables: &'a OrderedMap<String, Value>,
+    env: &'a OperationEnv<'a>,
     root_value: ValueInput<'_>,
 ) -> ExecutionResponse {
-    let PreparedOperation {
-        operation,
-        fragments,
-        variables,
-        ..
-    } = prepared;
     let root_type = schema
         .root_type(operation.operation_type)
         .expect("prepare_operation checked the root type");
@@ -1656,7 +1655,7 @@ fn collect_compiled_fields_inner<'a>(
             ast::Selection::Field(field) => {
                 if !should_include_directives(
                     ctx.schema,
-                    &ctx.variables,
+                    ctx.variables,
                     ctx.source,
                     &field.directives,
                 ) {
@@ -1700,7 +1699,7 @@ fn collect_compiled_fields_inner<'a>(
             ast::Selection::InlineFragment(inline) => {
                 if !should_include_directives(
                     ctx.schema,
-                    &ctx.variables,
+                    ctx.variables,
                     ctx.source,
                     &inline.directives,
                 ) {
@@ -1726,7 +1725,7 @@ fn collect_compiled_fields_inner<'a>(
             ast::Selection::FragmentSpread(spread) => {
                 if !should_include_directives(
                     ctx.schema,
-                    &ctx.variables,
+                    ctx.variables,
                     ctx.source,
                     &spread.directives,
                 ) {
@@ -2644,7 +2643,7 @@ fn execute_compiled_fields_hybrid_owned<'a>(
                     ctx.schema,
                     &field_def.arguments,
                     &field_node.arguments,
-                    &ctx.variables,
+                    ctx.variables,
                     ctx.source,
                 ) {
                     Ok(args) => args,
@@ -2675,11 +2674,11 @@ fn execute_compiled_fields_hybrid_owned<'a>(
                 field_node,
                 field_nodes: cf.nodes.as_slice(),
                 arguments: &arguments,
-                variables: &ctx.variables,
+                variables: ctx.variables,
                 path: p_cow.as_ref(),
                 data: ctx.data,
                 operation: ctx.operation,
-                fragments: &ctx.fragments,
+                fragments: ctx.fragments,
                 errors: &ctx.errors,
             };
 
@@ -2738,11 +2737,11 @@ fn execute_compiled_fields_hybrid_owned<'a>(
                         field_node: owned_nodes.first(),
                         field_nodes: owned_nodes.as_slice(),
                         arguments: &EMPTY_ARGS,
-                        variables: &ctx.variables,
+                        variables: ctx.variables,
                         path: &owned_path,
                         data: ctx.data,
                         operation: ctx.operation,
-                        fragments: &ctx.fragments,
+                        fragments: ctx.fragments,
                         errors: &ctx.errors,
                     };
                     let outcome_res = match resolver.resolve_taking_args(rctx, arguments) {
@@ -2757,11 +2756,11 @@ fn execute_compiled_fields_hybrid_owned<'a>(
                                 field_node: owned_nodes.first(),
                                 field_nodes: owned_nodes.as_slice(),
                                 arguments: &arguments,
-                                variables: &ctx.variables,
+                                variables: ctx.variables,
                                 path: &owned_path,
                                 data: ctx.data,
                                 operation: ctx.operation,
-                                fragments: &ctx.fragments,
+                                fragments: ctx.fragments,
                                 errors: &ctx.errors,
                             };
                             match resolver.resolve(rctx) {
@@ -3225,7 +3224,7 @@ fn execute_field_step<'a>(
             ctx.schema,
             &field_def.arguments,
             &field_node.arguments,
-            &ctx.variables,
+            ctx.variables,
             ctx.source,
         ) {
             Ok(args) => args,
@@ -3296,11 +3295,11 @@ fn execute_field_step<'a>(
             field_node,
             field_nodes: cf.nodes.as_slice(),
             arguments: &arguments,
-            variables: &ctx.variables,
+            variables: ctx.variables,
             path: p_cow.as_ref(),
             data: ctx.data,
             operation: ctx.operation,
-            fragments: &ctx.fragments,
+            fragments: ctx.fragments,
             errors: &ctx.errors,
         };
 
@@ -3352,11 +3351,11 @@ fn execute_field_step<'a>(
                 field_node: owned_nodes.first(),
                 field_nodes: owned_nodes.as_slice(),
                 arguments: &EMPTY_ARGS,
-                variables: &ctx.variables,
+                variables: ctx.variables,
                 path: &owned_path,
                 data: ctx.data,
                 operation: ctx.operation,
-                fragments: &ctx.fragments,
+                fragments: ctx.fragments,
                 errors: &ctx.errors,
             };
             let resolved = match resolver.resolve_taking_args(rctx, arguments) {
@@ -3371,11 +3370,11 @@ fn execute_field_step<'a>(
                         field_node: owned_nodes.first(),
                         field_nodes: owned_nodes.as_slice(),
                         arguments: &arguments,
-                        variables: &ctx.variables,
+                        variables: ctx.variables,
                         path: &owned_path,
                         data: ctx.data,
                         operation: ctx.operation,
-                        fragments: &ctx.fragments,
+                        fragments: ctx.fragments,
                         errors: &ctx.errors,
                     };
                     match resolver.resolve(rctx) {
@@ -4534,7 +4533,7 @@ fn execute_root_type_introspection<'a>(
             ctx.schema,
             &field_def.arguments,
             &field_node.arguments,
-            &ctx.variables,
+            ctx.variables,
             ctx.source,
         ) {
             Ok(args) => args,
@@ -4722,7 +4721,7 @@ fn eval_dynamic_include_deprecated(
         ctx.schema,
         &field_def.arguments,
         &field_node.arguments,
-        &ctx.variables,
+        ctx.variables,
         ctx.source,
     ) {
         Ok(args) => Ok(args
