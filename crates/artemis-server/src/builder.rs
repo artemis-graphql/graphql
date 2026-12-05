@@ -17,7 +17,8 @@ use artemis_core::{
 use artemis_dataloader::{BatchLoader, DataLoader, LoaderConfig};
 use artemis_federation::{
     EntityResolver, FederationDirective, FederationError, Representation,
-    RepresentationEntityResolver, SubgraphBuilder, SubgraphMetadata, transform,
+    RepresentationEntityResolver, SubgraphBuilder, SubgraphMetadata, TransformedSubgraph,
+    transform,
 };
 use artemis_parser::{self as ast, OperationType};
 
@@ -926,11 +927,13 @@ impl ServerBuilder {
         );
 
         // 2. Federation transform.
-        let metadata: Option<SubgraphMetadata> = if stage == Stage::Subgraph {
-            match transform(docs.clone()) {
+        // The transform consumes the documents: a subgraph that transforms
+        // is built from its result, and one that does not builds nothing.
+        let transformed: Option<TransformedSubgraph> = if stage == Stage::Subgraph {
+            match transform(std::mem::take(&mut docs)) {
                 Ok(t) => {
                     stage = advance(stage, BuildEvent::TransformSucceeded);
-                    Some(t.metadata)
+                    Some(t)
                 }
                 Err(e) => {
                     stage = advance(stage, BuildEvent::TransformFailed);
@@ -949,7 +952,10 @@ impl ServerBuilder {
             index: &index,
             known: schema_known,
             federated,
-            metadata: metadata.as_ref().filter(|_| stage.entities_known()),
+            metadata: transformed
+                .as_ref()
+                .map(|t| &t.metadata)
+                .filter(|_| stage.entities_known()),
             diags: &mut diags,
         };
 
@@ -1187,10 +1193,8 @@ impl ServerBuilder {
         let mut built: Option<(Schema, Option<FederationInfo>)> = None;
         if stage.builds_schema() {
             if stage == Stage::Linked {
-                let mut sb = SubgraphBuilder::new();
-                for doc in docs {
-                    sb = sb.add_ast(doc);
-                }
+                let mut sb = SubgraphBuilder::new()
+                    .add_transformed(transformed.expect("a linked subgraph has its transform"));
                 let scalar_shared = Arc::clone(&shared);
                 sb = sb.resolvers(registry).map_schema_builder(move |mut b| {
                     for install in scalars {
