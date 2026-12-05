@@ -246,33 +246,27 @@ impl Parser<'_> {
     fn string(&mut self) -> Result<String, JsonError> {
         self.pos += 1; // opening quote
         let start = self.pos;
-        // Fast path: no escapes.
-        loop {
-            match self.peek() {
-                None => return Err(self.err("unterminated string")),
-                Some(b'"') => {
-                    let s = self.src[start..self.pos].to_owned();
-                    self.pos += 1;
-                    return Ok(s);
-                }
-                Some(b'\\') => break,
-                Some(0x00..=0x1F) => return Err(self.err("unescaped control character in string")),
-                Some(_) => self.pos += 1,
+        // Fast path: no escapes, one scan to the closing quote.
+        self.pos = scan_string(self.bytes, self.pos);
+        match self.peek() {
+            None => return Err(self.err("unterminated string")),
+            Some(b'"') => {
+                let s = self.src[start..self.pos].to_owned();
+                self.pos += 1;
+                return Ok(s);
             }
+            Some(b'\\') => {}
+            Some(_) => return Err(self.err("unescaped control character in string")),
         }
         let mut out = String::with_capacity(self.pos - start + 16);
         out.push_str(&self.src[start..self.pos]);
         loop {
             let run = self.pos;
-            loop {
-                match self.peek() {
-                    None => return Err(self.err("unterminated string")),
-                    Some(b'"' | b'\\') => break,
-                    Some(0x00..=0x1F) => {
-                        return Err(self.err("unescaped control character in string"));
-                    }
-                    Some(_) => self.pos += 1,
-                }
+            self.pos = scan_string(self.bytes, self.pos);
+            match self.peek() {
+                None => return Err(self.err("unterminated string")),
+                Some(b'"' | b'\\') => {}
+                Some(_) => return Err(self.err("unescaped control character in string")),
             }
             out.push_str(&self.src[run..self.pos]);
             if self.bytes[self.pos] == b'"' {
@@ -399,6 +393,47 @@ impl Parser<'_> {
     }
 }
 
+/// The bytes a string scan stops at: `"`, `\\` and the control
+/// characters (which must be escaped).
+const fn stops_string(b: u8) -> bool {
+    b == b'"' || b == b'\\' || b < 0x20
+}
+
+/// One high bit per byte of the little-endian word `w` that is `"`, `\\`
+/// or below `0x20`. Above the lowest set bit there can be false positives
+/// (borrows propagate upwards), so only the lowest one is meaningful.
+#[inline]
+const fn string_stops(w: u64) -> u64 {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let ctrl = w.wrapping_sub(LO * 0x20) & !w;
+    let q = w ^ (LO * b'"' as u64);
+    let quote = q.wrapping_sub(LO) & !q;
+    let bs = w ^ (LO * b'\\' as u64);
+    let backslash = bs.wrapping_sub(LO) & !bs;
+    (ctrl | quote | backslash) & HI
+}
+
+/// The index of the first byte at or after `i` that ends a run of plain
+/// string content ([`stops_string`]), or `bytes.len()`. Scans eight bytes
+/// at a time.
+#[inline]
+fn scan_string(bytes: &[u8], mut i: usize) -> usize {
+    while let Some(chunk) = bytes.get(i..i + 8) {
+        let mut word = [0u8; 8];
+        word.copy_from_slice(chunk);
+        let stops = string_stops(u64::from_le_bytes(word));
+        if stops != 0 {
+            return i + (stops.trailing_zeros() / 8) as usize;
+        }
+        i += 8;
+    }
+    while i < bytes.len() && !stops_string(bytes[i]) {
+        i += 1;
+    }
+    i
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -523,6 +558,38 @@ mod tests {
         assert!(parse_with_max_depth("{}", 0).is_err());
         // Hostile input fails cleanly instead of overflowing the stack.
         assert!(parse(&"[".repeat(1_000_000)).is_err());
+    }
+
+    #[test]
+    fn string_scan_finds_the_first_stop() {
+        // Every stop byte at every offset of buffers spanning several words,
+        // after plain ASCII and after bytes >= 0x80 (which never stop).
+        let fillers = [b'a', 0x7F, 0x80, 0xC3, 0xFF, b' ', b'!', b'#', b'[', b']'];
+        let stops = [b'"', b'\\', 0x00, 0x01, 0x1F];
+        for len in 0..24 {
+            for &fill in &fillers {
+                let plain = vec![fill; len];
+                assert_eq!(scan_string(&plain, 0), len);
+                for at in 0..len {
+                    for &stop in &stops {
+                        let mut bytes = plain.clone();
+                        bytes[at] = stop;
+                        // A later stop must not be reported first.
+                        if at + 1 < len {
+                            bytes[len - 1] = b'"';
+                        }
+                        for from in 0..=at {
+                            assert_eq!(scan_string(&bytes, from), at, "{bytes:?} from {from}");
+                        }
+                    }
+                }
+            }
+        }
+        // Bytes just outside the stop set.
+        for b in 0x20..=0xFF_u8 {
+            let stop = b == b'"' || b == b'\\';
+            assert_eq!(scan_string(&[b; 9], 0) == 0, stop, "{b:#x}");
+        }
     }
 
     #[test]
