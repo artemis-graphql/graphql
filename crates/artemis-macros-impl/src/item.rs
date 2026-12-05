@@ -601,42 +601,12 @@ fn plan_registration(
     }
 }
 
-/// Emit one function's builder registration statement directly into `out`.
-fn emit_registration(
-    target: &Target,
-    f: &Func,
-    plan: &RegistrationPlan,
-    cx: &Context<'_>,
-    callee: Callee<'_>,
-    out: &mut TokenStream,
-) {
-    let cs = Span::call_site();
-    if f.receiver {
-        // Each closure owns its handle on the shared `self`.
-        emit::ident(out, "let", cs);
-        emit::ident(out, "__artemis_builder", cs);
-        emit::punct(out, '=', Spacing::Alone, cs);
-        emit::group(out, Delimiter::Brace, cs, |blk| {
-            emit::ident(blk, "let", cs);
-            emit::ident(blk, "__artemis_this", cs);
-            emit::punct(blk, '=', Spacing::Alone, cs);
-            emit::path(blk, &["std", "sync", "Arc", "clone"], cs);
-            emit::group(blk, Delimiter::Parenthesis, cs, |a| {
-                emit::punct(a, '&', Spacing::Alone, cs);
-                emit::ident(a, "__artemis_this", cs);
-            });
-            emit::punct(blk, ';', Spacing::Alone, cs);
-            emit_registration_call(target, f, plan, cx, callee, blk);
-            emit::ident(blk, "__artemis_builder", cs);
-        });
-        emit::punct(out, ';', Spacing::Alone, cs);
-    } else {
-        emit_registration_call(target, f, plan, cx, callee, out);
-    }
-}
-
+/// Emit `.method(...)` chained onto the builder expression directly into `out`.
+/// When `f.receiver` is true, the closure argument is wrapped in
+/// `{ let __artemis_this = Arc::clone(&__artemis_this); <closure> }` so every
+/// registration chains cleanly without per-method `let __artemis_builder` bindings.
 #[allow(clippy::too_many_lines)]
-fn emit_registration_call(
+fn emit_registration_chain(
     target: &Target,
     f: &Func,
     plan: &RegistrationPlan,
@@ -655,10 +625,24 @@ fn emit_registration_call(
         type_name,
         site: target.site(),
     };
-    emit::ident(out, "let", cs);
-    emit::ident(out, "__artemis_builder", cs);
-    emit::punct(out, '=', Spacing::Alone, cs);
-    emit::ident(out, "__artemis_builder", cs);
+    let emit_closure = |args: &mut TokenStream, emit_inner: &dyn Fn(&mut TokenStream)| {
+        if f.receiver {
+            emit::group(args, Delimiter::Brace, cs, |blk| {
+                emit::ident(blk, "let", cs);
+                emit::ident(blk, "__artemis_this", cs);
+                emit::punct(blk, '=', Spacing::Alone, cs);
+                emit::path(blk, &["std", "sync", "Arc", "clone"], cs);
+                emit::group(blk, Delimiter::Parenthesis, cs, |a| {
+                    emit::punct(a, '&', Spacing::Alone, cs);
+                    emit::ident(a, "__artemis_this", cs);
+                });
+                emit::punct(blk, ';', Spacing::Alone, cs);
+                emit_inner(blk);
+            });
+        } else {
+            emit_inner(args);
+        }
+    };
     emit::punct(out, '.', Spacing::Alone, cs);
     match target {
         Target::Root { root, field, .. } => {
@@ -672,7 +656,7 @@ fn emit_registration_call(
             emit::group(out, Delimiter::Parenthesis, cs, |args| {
                 emit::str_lit(args, field, cs);
                 emit::punct(args, ',', Spacing::Alone, cs);
-                func::emit_resolver_closure(&g, f, args);
+                emit_closure(args, &|a| func::emit_resolver_closure(&g, f, a));
             });
         }
         Target::Field { ty, field, .. } => {
@@ -690,7 +674,7 @@ fn emit_registration_call(
                 emit::punct(args, ',', Spacing::Alone, cs);
                 emit::str_lit(args, field, cs);
                 emit::punct(args, ',', Spacing::Alone, cs);
-                func::emit_resolver_closure(&g, f, args);
+                emit_closure(args, &|a| func::emit_resolver_closure(&g, f, a));
             });
         }
         Target::Entity { ty, mode, .. } => match (mode, plan) {
@@ -707,7 +691,7 @@ fn emit_registration_call(
                 emit::group(out, Delimiter::Parenthesis, cs, |args| {
                     emit::str_lit(args, ty, cs);
                     emit::punct(args, ',', Spacing::Alone, cs);
-                    func::emit_entity_single_closure(&g, f, args);
+                    emit_closure(args, &|a| func::emit_entity_single_closure(&g, f, a));
                 });
             }
             (EntityMode::Batch, RegistrationPlan::Batch(batch_out)) => {
@@ -715,7 +699,9 @@ fn emit_registration_call(
                 emit::group(out, Delimiter::Parenthesis, cs, |args| {
                     emit::str_lit(args, ty, cs);
                     emit::punct(args, ',', Spacing::Alone, cs);
-                    func::emit_entity_batch_closure(&g, f, *batch_out, args);
+                    emit_closure(args, &|a| {
+                        func::emit_entity_batch_closure(&g, f, *batch_out, a);
+                    });
                 });
             }
             (
@@ -753,7 +739,6 @@ fn emit_registration_call(
             _ => unreachable!("mismatched entity plan"),
         },
     }
-    emit::punct(out, ';', Spacing::Alone, cs);
 }
 
 /// The span of an item's first token (its keyword, visibility or first
@@ -1151,10 +1136,10 @@ pub(crate) fn resolvers(attr: TokenStream, item: TokenStream) -> TokenStream {
                 emit::ident(out, "self", cs);
                 emit::punct(out, ';', Spacing::Alone, cs);
             }
-            for (target, f, plan) in &registered {
-                emit_registration(target, f, plan, &cx, Callee::Method(&f.ident), out);
-            }
             emit::ident(out, "__artemis_builder", cs);
+            for (target, f, plan) in &registered {
+                emit_registration_chain(target, f, plan, &cx, Callee::Method(&f.ident), out);
+            }
         } else {
             // Keep `register` callable so the only errors are ours.
             emit::ident(out, "let", cs);
@@ -1246,10 +1231,12 @@ pub(crate) fn function(marker: Marker, attr: TokenStream, item: TokenStream) -> 
         marker.attr()
     );
     let body = lazy(|out| {
+        let cs = Span::call_site();
+        emit::ident(out, "__artemis_builder", cs);
         if errors.is_empty()
             && let Some((target, f, plan)) = &registered
         {
-            emit_registration(target, f, plan, &cx, Callee::Free(&f.ident), out);
+            emit_registration_chain(target, f, plan, &cx, Callee::Free(&f.ident), out);
         }
     });
     let tracking = lazy(|out| loaded.emit_tracking(out));
@@ -1259,7 +1246,6 @@ pub(crate) fn function(marker: Marker, attr: TokenStream, item: TokenStream) -> 
         #[doc = #doc]
         #vis fn #register(__artemis_builder: #krate::ServerBuilder) -> #krate::ServerBuilder {
             #body
-            __artemis_builder
         }
         #tracking
         #errs

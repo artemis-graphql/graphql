@@ -236,6 +236,15 @@ pub(crate) struct Func {
 }
 
 impl Func {
+    /// Whether any parameter moves `Ctx` or `Representation` by value (in
+    /// which case extractions must bind locals before the call so borrows of
+    /// `ctx`/`rep` finish before the move).
+    fn moves_ctx_or_rep(&self) -> bool {
+        self.params
+            .iter()
+            .any(|p| matches!(Use::of(&p.role), Use::MoveCtx | Use::MoveRep))
+    }
+
     /// Whether the function reads the context itself (and may read
     /// arguments the macro cannot see).
     pub(crate) fn takes_ctx(&self) -> bool {
@@ -987,7 +996,14 @@ fn emit_post(f: &Func, out: &mut TokenStream) {
     }
 }
 
-fn emit_call(g: &Gen<'_>, f: &Func, ctx: &str, rep: &str, out: &mut TokenStream) {
+fn emit_call(
+    g: &Gen<'_>,
+    f: &Func,
+    ctx: &str,
+    rep: &str,
+    inline_extractions: bool,
+    out: &mut TokenStream,
+) {
     let cs = Span::call_site();
     g.callee.to_tokens(out);
     emit::group(out, Delimiter::Parenthesis, cs, |args| {
@@ -1016,6 +1032,12 @@ fn emit_call(g: &Gen<'_>, f: &Func, ctx: &str, rep: &str, out: &mut TokenStream)
                     emit::ident(args, rep, cs);
                 }
                 Role::Representations => emit::ident(args, rep, cs),
+                _ if inline_extractions => {
+                    emit_extraction_expr(g, p, ctx, rep, args);
+                    if matches!(param_kind(p), ParamKind::Local { fallible: true }) {
+                        emit::punct(args, '?', Spacing::Alone, cs);
+                    }
+                }
                 _ => emit_local(args, i, cs),
             }
         }
@@ -1038,10 +1060,17 @@ fn emit_this_clone(f: &Func, out: &mut TokenStream) {
 }
 
 /// Emit `Ok(<call>[.await])` or `<call>[.await].map_err(Error::from)`.
-fn emit_wrapped_call(g: &Gen<'_>, f: &Func, ctx: &str, rep: &str, out: &mut TokenStream) {
+fn emit_wrapped_call(
+    g: &Gen<'_>,
+    f: &Func,
+    ctx: &str,
+    rep: &str,
+    inline_extractions: bool,
+    out: &mut TokenStream,
+) {
     let cs = Span::call_site();
     if let Output::Result(_) = f.output {
-        emit_call(g, f, ctx, rep, out);
+        emit_call(g, f, ctx, rep, inline_extractions, out);
         if f.is_async {
             emit::punct(out, '.', Spacing::Alone, cs);
             emit::ident(out, "await", cs);
@@ -1058,7 +1087,7 @@ fn emit_wrapped_call(g: &Gen<'_>, f: &Func, ctx: &str, rep: &str, out: &mut Toke
     } else {
         emit::path(out, &["core", "result", "Result", "Ok"], cs);
         emit::group(out, Delimiter::Parenthesis, cs, |a| {
-            emit_call(g, f, ctx, rep, a);
+            emit_call(g, f, ctx, rep, inline_extractions, a);
             if f.is_async {
                 emit::punct(a, '.', Spacing::Alone, cs);
                 emit::ident(a, "await", cs);
@@ -1067,23 +1096,31 @@ fn emit_wrapped_call(g: &Gen<'_>, f: &Func, ctx: &str, rep: &str, out: &mut Toke
     }
 }
 
-/// Emit the async body of a `try_*_async` closure (synchronous `?`
-/// extraction already happened in `emit_pre`).
-fn emit_try_async_body(g: &Gen<'_>, f: &Func, ctx: &str, rep: &str, out: &mut TokenStream) {
+/// Emit the body of a resolver or single-entity closure (sync or `try_*_async`).
+fn emit_closure_body(g: &Gen<'_>, f: &Func, ctx: &str, rep: &str, body: &mut TokenStream) {
     let cs = Span::call_site();
-    emit_this_clone(f, out);
-    emit::path(out, &["core", "result", "Result", "Ok"], cs);
-    emit::group(out, Delimiter::Parenthesis, cs, |ok| {
-        if !f.receiver && matches!(f.output, Output::Result(_)) {
+    let direct_try_async = f.is_async && !f.receiver && matches!(f.output, Output::Result(_));
+    let inline = (!f.is_async || direct_try_async) && !f.moves_ctx_or_rep();
+    if !inline {
+        emit_pre(g, f, ctx, rep, false, body);
+    }
+    if !f.is_async {
+        emit_wrapped_call(g, f, ctx, rep, inline, body);
+        return;
+    }
+    emit_this_clone(f, body);
+    emit::path(body, &["core", "result", "Result", "Ok"], cs);
+    emit::group(body, Delimiter::Parenthesis, cs, |ok| {
+        if direct_try_async {
             // Return the async fn's future directly — no outer `async move`
             // state machine and no nested future allocation overhead.
-            emit_call(g, f, ctx, rep, ok);
+            emit_call(g, f, ctx, rep, inline, ok);
         } else {
             emit::ident(ok, "async", cs);
             emit::ident(ok, "move", cs);
             emit::group(ok, Delimiter::Brace, cs, |fut| {
                 if matches!(f.output, Output::Result(_)) {
-                    emit_call(g, f, ctx, rep, fut);
+                    emit_call(g, f, ctx, rep, false, fut);
                     emit::punct(fut, '.', Spacing::Alone, cs);
                     emit::ident(fut, "await", cs);
                 } else {
@@ -1099,7 +1136,7 @@ fn emit_try_async_body(g: &Gen<'_>, f: &Func, ctx: &str, rep: &str, out: &mut To
                     emit::colon2(fut, cs);
                     emit::ident(fut, "Ok", cs);
                     emit::group(fut, Delimiter::Parenthesis, cs, |a| {
-                        emit_call(g, f, ctx, rep, a);
+                        emit_call(g, f, ctx, rep, false, a);
                         emit::punct(a, '.', Spacing::Alone, cs);
                         emit::ident(a, "await", cs);
                     });
@@ -1128,12 +1165,7 @@ pub(crate) fn emit_resolver_closure(g: &Gen<'_>, f: &Func, out: &mut TokenStream
     emit::punct(out, '>', Spacing::Alone, cs);
     emit::punct(out, '|', Spacing::Alone, cs);
     emit::group(out, Delimiter::Brace, cs, |body| {
-        emit_pre(g, f, ctx, rep, false, body);
-        if f.is_async {
-            emit_try_async_body(g, f, ctx, rep, body);
-        } else {
-            emit_wrapped_call(g, f, ctx, rep, body);
-        }
+        emit_closure_body(g, f, ctx, rep, body);
     });
 }
 
@@ -1161,12 +1193,7 @@ pub(crate) fn emit_entity_single_closure(g: &Gen<'_>, f: &Func, out: &mut TokenS
     emit::ident(out, "Representation", cs);
     emit::punct(out, '|', Spacing::Alone, cs);
     emit::group(out, Delimiter::Brace, cs, |body| {
-        emit_pre(g, f, ctx, rep, false, body);
-        if f.is_async {
-            emit_try_async_body(g, f, ctx, rep, body);
-        } else {
-            emit_wrapped_call(g, f, ctx, rep, body);
-        }
+        emit_closure_body(g, f, ctx, rep, body);
     });
 }
 
@@ -1212,7 +1239,7 @@ pub(crate) fn emit_entity_batch_closure(
         emit::ident(t, "let", cs);
         emit::ident(t, "__artemis_out", cs);
         emit::punct(t, '=', Spacing::Alone, cs);
-        emit_call(g, f, ctx, reps, t);
+        emit_call(g, f, ctx, reps, false, t);
         if f.is_async {
             emit::punct(t, '.', Spacing::Alone, cs);
             emit::ident(t, "await", cs);
@@ -1306,31 +1333,22 @@ pub(crate) fn emit_entity_loader_closure(
     emit::ident(out, "Representation", cs);
     emit::punct(out, '|', Spacing::Alone, cs);
     emit::group(out, Delimiter::Brace, cs, |body| {
-        for (i, p) in f.params.iter().enumerate() {
-            if let Role::Input { name, .. } = &p.role {
-                let span = p.ty.span();
-                emit::ident(body, "let", span);
-                emit_local(body, i, span);
-                emit::punct(body, '=', Spacing::Alone, span);
-                emit_input_field(body, g.krate, &p.ty, rep, g.type_name, name, span);
-                emit::punct(body, '.', Spacing::Alone, span);
-                emit::ident(body, "ok", span);
-                emit::group(body, Delimiter::Parenthesis, span, |_| {});
-                emit::punct(body, '?', Spacing::Alone, span);
-                emit::punct(body, ';', Spacing::Alone, span);
-            }
-        }
         let emit_call_inner = |target: &mut TokenStream| {
             g.callee.to_tokens(target);
             emit::group(target, Delimiter::Parenthesis, cs, |args| {
                 let mut first = true;
-                for (i, p) in f.params.iter().enumerate() {
-                    if matches!(p.role, Role::Input { .. }) {
+                for p in &f.params {
+                    if let Role::Input { name, .. } = &p.role {
                         if !first {
                             emit::punct(args, ',', Spacing::Alone, cs);
                         }
                         first = false;
-                        emit_local(args, i, cs);
+                        let span = p.ty.span();
+                        emit_input_field(args, g.krate, &p.ty, rep, g.type_name, name, span);
+                        emit::punct(args, '.', Spacing::Alone, span);
+                        emit::ident(args, "ok", span);
+                        emit::group(args, Delimiter::Parenthesis, span, |_| {});
+                        emit::punct(args, '?', Spacing::Alone, span);
                     }
                 }
             });
@@ -1768,9 +1786,10 @@ mod tests {
         let code = out.to_string();
         let expected = quote! {
             move |__artemis_ctx: ::artemis_server::Ctx<'_>| {
-                let __artemis_0 = __artemis_ctx.arg::<String>("name")?;
-                let __artemis_1 = __artemis_ctx.try_data::<Db>()?;
-                ::core::result::Result::Ok(greet(__artemis_0, __artemis_1))
+                ::core::result::Result::Ok(greet(
+                    __artemis_ctx.arg::<String>("name")?,
+                    __artemis_ctx.try_data::<Db>()?
+                ))
             }
         };
         assert_eq!(code, expected.to_string());
