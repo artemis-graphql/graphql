@@ -5,8 +5,8 @@ use artemis_core::Value;
 use crate::config::Layout;
 use crate::paths::{Paths, Rt};
 use crate::plan::{
-    AbstractItem, ArgsItem, EnumItem, FieldItem, KeyItem, KeyShape, Method, Plan, ScalarItem,
-    SdlEmbed, StructItem, TraitItem, TraitKind,
+    AbstractItem, ArgsItem, EnumItem, FieldItem, KeyItem, KeyShape, Method, ParentParam, Plan,
+    ScalarItem, SdlEmbed, StructItem, TraitItem, TraitKind,
 };
 use crate::writer::{Code, lit};
 
@@ -357,6 +357,9 @@ impl Emitter<'_> {
         if s.boxed {
             self.box_conversions(c, &s.rust);
         }
+        if let Some(ref_name) = &s.parent_ref {
+            self.parent_ref_view(c, s, ref_name);
+        }
     }
 
     fn struct_conversions(&self, c: &mut Code, s: &StructItem, input: bool) {
@@ -387,8 +390,37 @@ impl Emitter<'_> {
         c.close("}");
         c.close("}");
 
+        let object = format!("{}(value, {})?", self.rt(Rt::InputObject), lit(&s.name));
+        let has_from_object = s.parent_ref.is_some() && !s.fields.is_empty();
+        if has_from_object {
+            c.blank();
+            if deprecated {
+                c.line("#[allow(deprecated)]");
+            }
+            c.open(&format!("impl {} {{", s.rust));
+            c.open(&format!(
+                "fn from_object(object: &{}<{}, {value}>) -> {} {{",
+                self.rt(Rt::OrderedMap),
+                self.rt(Rt::String),
+                self.result("Self")
+            ));
+            c.open("Ok(Self {");
+            for f in &s.fields {
+                c.line(&format!(
+                    "{}: {}(object, {}, {})?,",
+                    f.rust,
+                    self.rt(Rt::InputField),
+                    lit(&s.name),
+                    lit(&f.key)
+                ));
+            }
+            c.close("})");
+            c.close("}");
+            c.close("}");
+        }
+
         c.blank();
-        if deprecated {
+        if deprecated && !has_from_object {
             c.line("#[allow(deprecated)]");
         }
         c.open(&format!(
@@ -400,10 +432,11 @@ impl Emitter<'_> {
             "fn from_value(value: &{value}) -> {} {{",
             self.result("Self")
         ));
-        let object = format!("{}(value, {})?", self.rt(Rt::InputObject), lit(&s.name));
         if s.fields.is_empty() {
             c.line(&format!("{object};"));
             c.line("Ok(Self {})");
+        } else if has_from_object {
+            c.line(&format!("Self::from_object({object})"));
         } else {
             c.line(&format!("let object = {object};"));
             c.open("Ok(Self {");
@@ -425,6 +458,107 @@ impl Emitter<'_> {
                 c.line(&format!("{}: {read},", f.rust));
             }
             c.close("})");
+        }
+        c.close("}");
+        c.close("}");
+    }
+
+    fn parent_ref_view(&self, c: &mut Code, s: &StructItem, ref_name: &str) {
+        let (value, error, map, string) = (
+            self.rt(Rt::Value),
+            self.rt(Rt::Error),
+            self.rt(Rt::OrderedMap),
+            self.rt(Rt::String),
+        );
+        let deprecated = Self::any_deprecated(&s.fields);
+        c.blank();
+        c.doc(&[format!(
+            "A borrowed view of a [`{}`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.",
+            s.rust
+        )]);
+        c.line("#[derive(Debug, Clone, Copy)]");
+        c.open(&format!("pub struct {ref_name}<'a> {{"));
+        c.line(&format!("object: &'a {map}<{string}, {value}>,"));
+        c.close("}");
+
+        if !s.fields.is_empty() {
+            let uses_lifetime = s.fields.iter().any(|f| f.ref_ty.is_some());
+            c.blank();
+            if deprecated {
+                c.line("#[allow(deprecated)]");
+            }
+            if uses_lifetime {
+                c.open(&format!("impl<'a> {ref_name}<'a> {{"));
+            } else {
+                c.open(&format!("impl {ref_name}<'_> {{"));
+            }
+            for (i, f) in s.fields.iter().enumerate() {
+                if i > 0 {
+                    c.line("");
+                }
+                Self::field_docs(c, f, "Read the field");
+                Self::deprecated(c, f.deprecated.as_ref());
+                let (ret_ty, helper) = match &f.ref_ty {
+                    Some(ref_ty) => (ref_ty.as_str(), self.rt(Rt::InputFieldRef)),
+                    None => (f.ty.as_str(), self.rt(Rt::InputField)),
+                };
+                c.open(&format!(
+                    "pub fn {}(self) -> {} {{",
+                    f.rust,
+                    self.result(ret_ty)
+                ));
+                c.line(&format!(
+                    "{helper}(self.object, {}, {})",
+                    lit(&s.name),
+                    lit(&f.key)
+                ));
+                c.close("}");
+            }
+            c.close("}");
+        }
+
+        c.blank();
+        c.open(&format!(
+            "impl<'a> {}<'a> for {ref_name}<'a> {{",
+            self.rt(Rt::FromValueRef)
+        ));
+        c.open(&format!(
+            "fn from_value_ref(value: &'a {value}) -> {} {{",
+            self.result("Self")
+        ));
+        c.line(&format!(
+            "Ok(Self {{ object: {}(value, {})? }})",
+            self.rt(Rt::InputObject),
+            lit(&s.name)
+        ));
+        c.close("}");
+        c.close("}");
+
+        c.blank();
+        c.open(&format!(
+            "impl<'a> From<{ref_name}<'a>> for &'a {map}<{string}, {value}> {{"
+        ));
+        c.open(&format!("fn from(value: {ref_name}<'a>) -> Self {{"));
+        c.line("value.object");
+        c.close("}");
+        c.close("}");
+
+        c.blank();
+        c.open(&format!(
+            "impl<'a> TryFrom<{ref_name}<'a>> for {} {{",
+            s.rust
+        ));
+        c.line(&format!("type Error = {error};"));
+        c.line("");
+        c.open(&format!(
+            "fn try_from(value: {ref_name}<'a>) -> {} {{",
+            self.result("Self")
+        ));
+        if s.fields.is_empty() {
+            c.line("let _ = value;");
+            c.line("Ok(Self {})");
+        } else {
+            c.line("Self::from_object(value.object)");
         }
         c.close("}");
         c.close("}");
@@ -800,13 +934,16 @@ impl Emitter<'_> {
     // Traits and registration
     // ------------------------------------------------------------------
 
-    fn method_signature(&self, c: &mut Code, m: &Method, parent: Option<&String>) {
+    fn method_signature(&self, c: &mut Code, m: &Method, parent: Option<&ParentParam>) {
         let mut params = vec![
             "&self".to_owned(),
             format!("ctx: &{}<'_>", self.rt(Rt::Ctx)),
         ];
         if let Some(parent) = parent {
-            params.push(format!("parent: {parent}"));
+            match parent {
+                ParentParam::Borrowed(ref_name) => params.push(format!("parent: {ref_name}<'_>")),
+                ParentParam::Owned(rust) => params.push(format!("parent: {rust}")),
+            }
         }
         if let Some(args) = &m.args {
             params.push(format!("args: {args}"));
@@ -1078,14 +1215,20 @@ impl Emitter<'_> {
         &self,
         c: &mut Code,
         type_name: &str,
-        parent: Option<&String>,
+        parent: Option<&ParentParam>,
         m: &Method,
         sole: bool,
         last: bool,
     ) {
         let mut inputs: Vec<(&'static str, String)> = Vec::new();
         if let Some(parent) = parent {
-            inputs.push(("parent", format!("{parent}::from_value(ctx.parent())?")));
+            let expr = match parent {
+                ParentParam::Borrowed(ref_name) => {
+                    format!("{ref_name}::from_value_ref(ctx.parent())?")
+                }
+                ParentParam::Owned(rust) => format!("{rust}::from_value(ctx.parent())?"),
+            };
+            inputs.push(("parent", expr));
         }
         if let Some(args) = &m.args {
             inputs.push(("args", format!("{args}::from_ctx(&ctx)?")));

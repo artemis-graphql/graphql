@@ -22,8 +22,8 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use artemis_server::{
-    Ctx, EntityCtx, Error, FromValue, IntoValue, OrderedMap, Registration, Representation,
-    ServerBuilder, Value, codes, input_field, input_object,
+    Ctx, EntityCtx, Error, FromValue, FromValueRef, IntoValue, OrderedMap, Registration,
+    Representation, ServerBuilder, Value, codes, input_field, input_field_ref, input_object,
 };
 
 // ----------------------------------------------------------------------
@@ -68,9 +68,8 @@ impl IntoValue for Product {
     }
 }
 
-impl FromValue for Product {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Product")?;
+impl Product {
+    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
         Ok(Self {
             sku: input_field(object, "Product", "sku")?,
             name: input_field(object, "Product", "name")?,
@@ -78,6 +77,65 @@ impl FromValue for Product {
             updated_at: input_field(object, "Product", "updatedAt")?,
             warehouse_code: input_field(object, "Product", "warehouseCode")?,
         })
+    }
+}
+
+impl FromValue for Product {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_object(input_object(value, "Product")?)
+    }
+}
+
+/// A borrowed view of a [`Product`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct ProductRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> ProductRef<'a> {
+    /// Read the field `sku`.
+    pub fn sku(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Product", "sku")
+    }
+
+    /// Read the field `name`.
+    pub fn name(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Product", "name")
+    }
+
+    /// Read the field `stock`.
+    pub fn stock(self) -> Result<i32, Error> {
+        input_field(self.object, "Product", "stock")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Product", "updatedAt")
+    }
+
+    /// Not in the schema: carried in the object value as `warehouseCode` for resolvers to read (`Config::extra_field`).
+    pub fn warehouse_code(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Product", "warehouseCode")
+    }
+}
+
+impl<'a> FromValueRef<'a> for ProductRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Product")? })
+    }
+}
+
+impl<'a> From<ProductRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: ProductRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl<'a> TryFrom<ProductRef<'a>> for Product {
+    type Error = Error;
+
+    fn try_from(value: ProductRef<'a>) -> Result<Self, Error> {
+        Self::from_object(value.object)
     }
 }
 
@@ -234,7 +292,7 @@ pub trait MutationResolvers {
 /// Resolvers of `Product`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait ProductResolvers {
     /// Resolves `Product.warehouse: Warehouse!`.
-    fn warehouse(&self, ctx: &Ctx<'_>, parent: Product) -> ResolverFuture<Warehouse>;
+    fn warehouse(&self, ctx: &Ctx<'_>, parent: ProductRef<'_>) -> ResolverFuture<Warehouse>;
 }
 
 /// The reference resolver of entity `Product`: resolves `_entities` representations of it by key. Return `None` for an entity that does not exist.
@@ -348,7 +406,7 @@ where
     R: ProductResolvers + Send + Sync + 'static,
 {
     builder.try_resolver_async("Product", "warehouse", move |ctx| {
-        Ok(resolvers.warehouse(&ctx, Product::from_value(ctx.parent())?))
+        Ok(resolvers.warehouse(&ctx, ProductRef::from_value_ref(ctx.parent())?))
     })
 }
 

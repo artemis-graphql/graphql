@@ -20,8 +20,9 @@
 
 use std::sync::Arc;
 use artemis_server::{
-    Ctx, EntityCtx, Error, FromValue, IntoValue, OrderedMap, Registration, Representation,
-    ServerBuilder, Value, codes, enum_value, input_field, input_object, unknown_enum_value,
+    Ctx, EntityCtx, Error, FromValue, FromValueRef, IntoValue, OrderedMap, Registration,
+    Representation, ServerBuilder, Value, codes, enum_value, input_field, input_field_ref,
+    input_object, unknown_enum_value,
 };
 
 // ----------------------------------------------------------------------
@@ -182,9 +183,8 @@ impl IntoValue for Product {
     }
 }
 
-impl FromValue for Product {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Product")?;
+impl Product {
+    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
         Ok(Self {
             id: input_field(object, "Product", "id")?,
             sku: input_field(object, "Product", "sku")?,
@@ -193,6 +193,70 @@ impl FromValue for Product {
             in_stock: input_field(object, "Product", "inStock")?,
             created_at: input_field(object, "Product", "createdAt")?,
         })
+    }
+}
+
+impl FromValue for Product {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_object(input_object(value, "Product")?)
+    }
+}
+
+/// A borrowed view of a [`Product`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct ProductRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> ProductRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Product", "id")
+    }
+
+    /// Read the field `sku`.
+    pub fn sku(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Product", "sku")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Product", "title")
+    }
+
+    /// Read the field `description`.
+    pub fn description(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Product", "description")
+    }
+
+    /// Read the field `inStock`.
+    pub fn in_stock(self) -> Result<bool, Error> {
+        input_field(self.object, "Product", "inStock")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Product", "createdAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for ProductRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Product")? })
+    }
+}
+
+impl<'a> From<ProductRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: ProductRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl<'a> TryFrom<ProductRef<'a>> for Product {
+    type Error = Error;
+
+    fn try_from(value: ProductRef<'a>) -> Result<Self, Error> {
+        Self::from_object(value.object)
     }
 }
 
@@ -343,7 +407,12 @@ impl QueryProductsArgs {
 /// Resolvers of `Product`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait ProductResolvers {
     /// Resolves `Product.price: Money!`.
-    fn price(&self, ctx: &Ctx<'_>, parent: Product, args: ProductPriceArgs) -> Result<Money, Error>;
+    fn price(
+        &self,
+        ctx: &Ctx<'_>,
+        parent: ProductRef<'_>,
+        args: ProductPriceArgs,
+    ) -> Result<Money, Error>;
 }
 
 /// The reference resolver of entity `Product`: resolves `_entities` representations of it by key. Return `None` for an entity that does not exist.
@@ -437,7 +506,9 @@ where
     R: ProductResolvers + Send + Sync + 'static,
 {
     builder.resolver("Product", "price", move |ctx| {
-        resolvers.price(&ctx, Product::from_value(ctx.parent())?, ProductPriceArgs::from_ctx(&ctx)?)
+        let parent = ProductRef::from_value_ref(ctx.parent())?;
+        let args = ProductPriceArgs::from_ctx(&ctx)?;
+        resolvers.price(&ctx, parent, args)
     })
 }
 

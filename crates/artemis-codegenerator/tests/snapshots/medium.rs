@@ -20,8 +20,9 @@
 
 use std::sync::Arc;
 use artemis_server::{
-    Ctx, EntityCtx, Error, FromValue, IntoValue, OrderedMap, Registration, Representation,
-    ServerBuilder, Value, codes, enum_value, input_field, input_object, unknown_enum_value,
+    Ctx, EntityCtx, Error, FromValue, FromValueRef, IntoValue, OrderedMap, Registration,
+    Representation, ServerBuilder, Value, codes, enum_value, input_field, input_field_ref,
+    input_object, unknown_enum_value,
 };
 
 // ----------------------------------------------------------------------
@@ -3119,9 +3120,8 @@ impl IntoValue for Domain0Entity {
     }
 }
 
-impl FromValue for Domain0Entity {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Domain0Entity")?;
+impl Domain0Entity {
+    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
         Ok(Self {
             id: input_field(object, "Domain0Entity", "id")?,
             slug: input_field(object, "Domain0Entity", "slug")?,
@@ -3133,6 +3133,85 @@ impl FromValue for Domain0Entity {
             created_at: input_field(object, "Domain0Entity", "createdAt")?,
             updated_at: input_field(object, "Domain0Entity", "updatedAt")?,
         })
+    }
+}
+
+impl FromValue for Domain0Entity {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_object(input_object(value, "Domain0Entity")?)
+    }
+}
+
+/// A borrowed view of a [`Domain0Entity`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain0EntityRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> Domain0EntityRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain0Entity", "id")
+    }
+
+    /// Read the field `slug`.
+    pub fn slug(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain0Entity", "slug")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain0Entity", "title")
+    }
+
+    /// Read the field `summary`.
+    pub fn summary(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Domain0Entity", "summary")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<Domain0Status, Error> {
+        input_field(self.object, "Domain0Entity", "status")
+    }
+
+    /// Read the field `score`.
+    pub fn score(self) -> Result<f64, Error> {
+        input_field(self.object, "Domain0Entity", "score")
+    }
+
+    /// Read the field `metadata`.
+    pub fn metadata(self) -> Result<Option<&'a Value>, Error> {
+        input_field_ref(self.object, "Domain0Entity", "metadata")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Domain0Entity", "createdAt")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Domain0Entity", "updatedAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for Domain0EntityRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Domain0Entity")? })
+    }
+}
+
+impl<'a> From<Domain0EntityRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: Domain0EntityRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl<'a> TryFrom<Domain0EntityRef<'a>> for Domain0Entity {
+    type Error = Error;
+
+    fn try_from(value: Domain0EntityRef<'a>) -> Result<Self, Error> {
+        Self::from_object(value.object)
     }
 }
 
@@ -3234,9 +3313,8 @@ impl IntoValue for Domain10Entity {
     }
 }
 
-impl FromValue for Domain10Entity {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Domain10Entity")?;
+impl Domain10Entity {
+    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
         Ok(Self {
             id: input_field(object, "Domain10Entity", "id")?,
             slug: input_field(object, "Domain10Entity", "slug")?,
@@ -3248,6 +3326,85 @@ impl FromValue for Domain10Entity {
             created_at: input_field(object, "Domain10Entity", "createdAt")?,
             updated_at: input_field(object, "Domain10Entity", "updatedAt")?,
         })
+    }
+}
+
+impl FromValue for Domain10Entity {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_object(input_object(value, "Domain10Entity")?)
+    }
+}
+
+/// A borrowed view of a [`Domain10Entity`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain10EntityRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> Domain10EntityRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain10Entity", "id")
+    }
+
+    /// Read the field `slug`.
+    pub fn slug(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain10Entity", "slug")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain10Entity", "title")
+    }
+
+    /// Read the field `summary`.
+    pub fn summary(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Domain10Entity", "summary")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<Domain10Status, Error> {
+        input_field(self.object, "Domain10Entity", "status")
+    }
+
+    /// Read the field `score`.
+    pub fn score(self) -> Result<f64, Error> {
+        input_field(self.object, "Domain10Entity", "score")
+    }
+
+    /// Read the field `metadata`.
+    pub fn metadata(self) -> Result<Option<&'a Value>, Error> {
+        input_field_ref(self.object, "Domain10Entity", "metadata")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Domain10Entity", "createdAt")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Domain10Entity", "updatedAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for Domain10EntityRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Domain10Entity")? })
+    }
+}
+
+impl<'a> From<Domain10EntityRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: Domain10EntityRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl<'a> TryFrom<Domain10EntityRef<'a>> for Domain10Entity {
+    type Error = Error;
+
+    fn try_from(value: Domain10EntityRef<'a>) -> Result<Self, Error> {
+        Self::from_object(value.object)
     }
 }
 
@@ -3349,9 +3506,8 @@ impl IntoValue for Domain11Entity {
     }
 }
 
-impl FromValue for Domain11Entity {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Domain11Entity")?;
+impl Domain11Entity {
+    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
         Ok(Self {
             id: input_field(object, "Domain11Entity", "id")?,
             slug: input_field(object, "Domain11Entity", "slug")?,
@@ -3363,6 +3519,85 @@ impl FromValue for Domain11Entity {
             created_at: input_field(object, "Domain11Entity", "createdAt")?,
             updated_at: input_field(object, "Domain11Entity", "updatedAt")?,
         })
+    }
+}
+
+impl FromValue for Domain11Entity {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_object(input_object(value, "Domain11Entity")?)
+    }
+}
+
+/// A borrowed view of a [`Domain11Entity`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain11EntityRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> Domain11EntityRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain11Entity", "id")
+    }
+
+    /// Read the field `slug`.
+    pub fn slug(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain11Entity", "slug")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain11Entity", "title")
+    }
+
+    /// Read the field `summary`.
+    pub fn summary(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Domain11Entity", "summary")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<Domain11Status, Error> {
+        input_field(self.object, "Domain11Entity", "status")
+    }
+
+    /// Read the field `score`.
+    pub fn score(self) -> Result<f64, Error> {
+        input_field(self.object, "Domain11Entity", "score")
+    }
+
+    /// Read the field `metadata`.
+    pub fn metadata(self) -> Result<Option<&'a Value>, Error> {
+        input_field_ref(self.object, "Domain11Entity", "metadata")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Domain11Entity", "createdAt")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Domain11Entity", "updatedAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for Domain11EntityRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Domain11Entity")? })
+    }
+}
+
+impl<'a> From<Domain11EntityRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: Domain11EntityRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl<'a> TryFrom<Domain11EntityRef<'a>> for Domain11Entity {
+    type Error = Error;
+
+    fn try_from(value: Domain11EntityRef<'a>) -> Result<Self, Error> {
+        Self::from_object(value.object)
     }
 }
 
@@ -3464,9 +3699,8 @@ impl IntoValue for Domain12Entity {
     }
 }
 
-impl FromValue for Domain12Entity {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Domain12Entity")?;
+impl Domain12Entity {
+    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
         Ok(Self {
             id: input_field(object, "Domain12Entity", "id")?,
             slug: input_field(object, "Domain12Entity", "slug")?,
@@ -3478,6 +3712,85 @@ impl FromValue for Domain12Entity {
             created_at: input_field(object, "Domain12Entity", "createdAt")?,
             updated_at: input_field(object, "Domain12Entity", "updatedAt")?,
         })
+    }
+}
+
+impl FromValue for Domain12Entity {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_object(input_object(value, "Domain12Entity")?)
+    }
+}
+
+/// A borrowed view of a [`Domain12Entity`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain12EntityRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> Domain12EntityRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain12Entity", "id")
+    }
+
+    /// Read the field `slug`.
+    pub fn slug(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain12Entity", "slug")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain12Entity", "title")
+    }
+
+    /// Read the field `summary`.
+    pub fn summary(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Domain12Entity", "summary")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<Domain12Status, Error> {
+        input_field(self.object, "Domain12Entity", "status")
+    }
+
+    /// Read the field `score`.
+    pub fn score(self) -> Result<f64, Error> {
+        input_field(self.object, "Domain12Entity", "score")
+    }
+
+    /// Read the field `metadata`.
+    pub fn metadata(self) -> Result<Option<&'a Value>, Error> {
+        input_field_ref(self.object, "Domain12Entity", "metadata")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Domain12Entity", "createdAt")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Domain12Entity", "updatedAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for Domain12EntityRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Domain12Entity")? })
+    }
+}
+
+impl<'a> From<Domain12EntityRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: Domain12EntityRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl<'a> TryFrom<Domain12EntityRef<'a>> for Domain12Entity {
+    type Error = Error;
+
+    fn try_from(value: Domain12EntityRef<'a>) -> Result<Self, Error> {
+        Self::from_object(value.object)
     }
 }
 
@@ -3579,9 +3892,8 @@ impl IntoValue for Domain13Entity {
     }
 }
 
-impl FromValue for Domain13Entity {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Domain13Entity")?;
+impl Domain13Entity {
+    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
         Ok(Self {
             id: input_field(object, "Domain13Entity", "id")?,
             slug: input_field(object, "Domain13Entity", "slug")?,
@@ -3593,6 +3905,85 @@ impl FromValue for Domain13Entity {
             created_at: input_field(object, "Domain13Entity", "createdAt")?,
             updated_at: input_field(object, "Domain13Entity", "updatedAt")?,
         })
+    }
+}
+
+impl FromValue for Domain13Entity {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_object(input_object(value, "Domain13Entity")?)
+    }
+}
+
+/// A borrowed view of a [`Domain13Entity`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain13EntityRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> Domain13EntityRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain13Entity", "id")
+    }
+
+    /// Read the field `slug`.
+    pub fn slug(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain13Entity", "slug")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain13Entity", "title")
+    }
+
+    /// Read the field `summary`.
+    pub fn summary(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Domain13Entity", "summary")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<Domain13Status, Error> {
+        input_field(self.object, "Domain13Entity", "status")
+    }
+
+    /// Read the field `score`.
+    pub fn score(self) -> Result<f64, Error> {
+        input_field(self.object, "Domain13Entity", "score")
+    }
+
+    /// Read the field `metadata`.
+    pub fn metadata(self) -> Result<Option<&'a Value>, Error> {
+        input_field_ref(self.object, "Domain13Entity", "metadata")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Domain13Entity", "createdAt")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Domain13Entity", "updatedAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for Domain13EntityRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Domain13Entity")? })
+    }
+}
+
+impl<'a> From<Domain13EntityRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: Domain13EntityRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl<'a> TryFrom<Domain13EntityRef<'a>> for Domain13Entity {
+    type Error = Error;
+
+    fn try_from(value: Domain13EntityRef<'a>) -> Result<Self, Error> {
+        Self::from_object(value.object)
     }
 }
 
@@ -3694,9 +4085,8 @@ impl IntoValue for Domain14Entity {
     }
 }
 
-impl FromValue for Domain14Entity {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Domain14Entity")?;
+impl Domain14Entity {
+    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
         Ok(Self {
             id: input_field(object, "Domain14Entity", "id")?,
             slug: input_field(object, "Domain14Entity", "slug")?,
@@ -3708,6 +4098,85 @@ impl FromValue for Domain14Entity {
             created_at: input_field(object, "Domain14Entity", "createdAt")?,
             updated_at: input_field(object, "Domain14Entity", "updatedAt")?,
         })
+    }
+}
+
+impl FromValue for Domain14Entity {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_object(input_object(value, "Domain14Entity")?)
+    }
+}
+
+/// A borrowed view of a [`Domain14Entity`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain14EntityRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> Domain14EntityRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain14Entity", "id")
+    }
+
+    /// Read the field `slug`.
+    pub fn slug(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain14Entity", "slug")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain14Entity", "title")
+    }
+
+    /// Read the field `summary`.
+    pub fn summary(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Domain14Entity", "summary")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<Domain14Status, Error> {
+        input_field(self.object, "Domain14Entity", "status")
+    }
+
+    /// Read the field `score`.
+    pub fn score(self) -> Result<f64, Error> {
+        input_field(self.object, "Domain14Entity", "score")
+    }
+
+    /// Read the field `metadata`.
+    pub fn metadata(self) -> Result<Option<&'a Value>, Error> {
+        input_field_ref(self.object, "Domain14Entity", "metadata")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Domain14Entity", "createdAt")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Domain14Entity", "updatedAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for Domain14EntityRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Domain14Entity")? })
+    }
+}
+
+impl<'a> From<Domain14EntityRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: Domain14EntityRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl<'a> TryFrom<Domain14EntityRef<'a>> for Domain14Entity {
+    type Error = Error;
+
+    fn try_from(value: Domain14EntityRef<'a>) -> Result<Self, Error> {
+        Self::from_object(value.object)
     }
 }
 
@@ -3809,9 +4278,8 @@ impl IntoValue for Domain15Entity {
     }
 }
 
-impl FromValue for Domain15Entity {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Domain15Entity")?;
+impl Domain15Entity {
+    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
         Ok(Self {
             id: input_field(object, "Domain15Entity", "id")?,
             slug: input_field(object, "Domain15Entity", "slug")?,
@@ -3823,6 +4291,85 @@ impl FromValue for Domain15Entity {
             created_at: input_field(object, "Domain15Entity", "createdAt")?,
             updated_at: input_field(object, "Domain15Entity", "updatedAt")?,
         })
+    }
+}
+
+impl FromValue for Domain15Entity {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_object(input_object(value, "Domain15Entity")?)
+    }
+}
+
+/// A borrowed view of a [`Domain15Entity`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain15EntityRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> Domain15EntityRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain15Entity", "id")
+    }
+
+    /// Read the field `slug`.
+    pub fn slug(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain15Entity", "slug")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain15Entity", "title")
+    }
+
+    /// Read the field `summary`.
+    pub fn summary(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Domain15Entity", "summary")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<Domain15Status, Error> {
+        input_field(self.object, "Domain15Entity", "status")
+    }
+
+    /// Read the field `score`.
+    pub fn score(self) -> Result<f64, Error> {
+        input_field(self.object, "Domain15Entity", "score")
+    }
+
+    /// Read the field `metadata`.
+    pub fn metadata(self) -> Result<Option<&'a Value>, Error> {
+        input_field_ref(self.object, "Domain15Entity", "metadata")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Domain15Entity", "createdAt")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Domain15Entity", "updatedAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for Domain15EntityRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Domain15Entity")? })
+    }
+}
+
+impl<'a> From<Domain15EntityRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: Domain15EntityRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl<'a> TryFrom<Domain15EntityRef<'a>> for Domain15Entity {
+    type Error = Error;
+
+    fn try_from(value: Domain15EntityRef<'a>) -> Result<Self, Error> {
+        Self::from_object(value.object)
     }
 }
 
@@ -3924,9 +4471,8 @@ impl IntoValue for Domain16Entity {
     }
 }
 
-impl FromValue for Domain16Entity {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Domain16Entity")?;
+impl Domain16Entity {
+    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
         Ok(Self {
             id: input_field(object, "Domain16Entity", "id")?,
             slug: input_field(object, "Domain16Entity", "slug")?,
@@ -3938,6 +4484,85 @@ impl FromValue for Domain16Entity {
             created_at: input_field(object, "Domain16Entity", "createdAt")?,
             updated_at: input_field(object, "Domain16Entity", "updatedAt")?,
         })
+    }
+}
+
+impl FromValue for Domain16Entity {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_object(input_object(value, "Domain16Entity")?)
+    }
+}
+
+/// A borrowed view of a [`Domain16Entity`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain16EntityRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> Domain16EntityRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain16Entity", "id")
+    }
+
+    /// Read the field `slug`.
+    pub fn slug(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain16Entity", "slug")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain16Entity", "title")
+    }
+
+    /// Read the field `summary`.
+    pub fn summary(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Domain16Entity", "summary")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<Domain16Status, Error> {
+        input_field(self.object, "Domain16Entity", "status")
+    }
+
+    /// Read the field `score`.
+    pub fn score(self) -> Result<f64, Error> {
+        input_field(self.object, "Domain16Entity", "score")
+    }
+
+    /// Read the field `metadata`.
+    pub fn metadata(self) -> Result<Option<&'a Value>, Error> {
+        input_field_ref(self.object, "Domain16Entity", "metadata")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Domain16Entity", "createdAt")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Domain16Entity", "updatedAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for Domain16EntityRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Domain16Entity")? })
+    }
+}
+
+impl<'a> From<Domain16EntityRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: Domain16EntityRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl<'a> TryFrom<Domain16EntityRef<'a>> for Domain16Entity {
+    type Error = Error;
+
+    fn try_from(value: Domain16EntityRef<'a>) -> Result<Self, Error> {
+        Self::from_object(value.object)
     }
 }
 
@@ -4039,9 +4664,8 @@ impl IntoValue for Domain17Entity {
     }
 }
 
-impl FromValue for Domain17Entity {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Domain17Entity")?;
+impl Domain17Entity {
+    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
         Ok(Self {
             id: input_field(object, "Domain17Entity", "id")?,
             slug: input_field(object, "Domain17Entity", "slug")?,
@@ -4053,6 +4677,85 @@ impl FromValue for Domain17Entity {
             created_at: input_field(object, "Domain17Entity", "createdAt")?,
             updated_at: input_field(object, "Domain17Entity", "updatedAt")?,
         })
+    }
+}
+
+impl FromValue for Domain17Entity {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_object(input_object(value, "Domain17Entity")?)
+    }
+}
+
+/// A borrowed view of a [`Domain17Entity`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain17EntityRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> Domain17EntityRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain17Entity", "id")
+    }
+
+    /// Read the field `slug`.
+    pub fn slug(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain17Entity", "slug")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain17Entity", "title")
+    }
+
+    /// Read the field `summary`.
+    pub fn summary(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Domain17Entity", "summary")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<Domain17Status, Error> {
+        input_field(self.object, "Domain17Entity", "status")
+    }
+
+    /// Read the field `score`.
+    pub fn score(self) -> Result<f64, Error> {
+        input_field(self.object, "Domain17Entity", "score")
+    }
+
+    /// Read the field `metadata`.
+    pub fn metadata(self) -> Result<Option<&'a Value>, Error> {
+        input_field_ref(self.object, "Domain17Entity", "metadata")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Domain17Entity", "createdAt")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Domain17Entity", "updatedAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for Domain17EntityRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Domain17Entity")? })
+    }
+}
+
+impl<'a> From<Domain17EntityRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: Domain17EntityRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl<'a> TryFrom<Domain17EntityRef<'a>> for Domain17Entity {
+    type Error = Error;
+
+    fn try_from(value: Domain17EntityRef<'a>) -> Result<Self, Error> {
+        Self::from_object(value.object)
     }
 }
 
@@ -4154,9 +4857,8 @@ impl IntoValue for Domain18Entity {
     }
 }
 
-impl FromValue for Domain18Entity {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Domain18Entity")?;
+impl Domain18Entity {
+    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
         Ok(Self {
             id: input_field(object, "Domain18Entity", "id")?,
             slug: input_field(object, "Domain18Entity", "slug")?,
@@ -4168,6 +4870,85 @@ impl FromValue for Domain18Entity {
             created_at: input_field(object, "Domain18Entity", "createdAt")?,
             updated_at: input_field(object, "Domain18Entity", "updatedAt")?,
         })
+    }
+}
+
+impl FromValue for Domain18Entity {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_object(input_object(value, "Domain18Entity")?)
+    }
+}
+
+/// A borrowed view of a [`Domain18Entity`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain18EntityRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> Domain18EntityRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain18Entity", "id")
+    }
+
+    /// Read the field `slug`.
+    pub fn slug(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain18Entity", "slug")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain18Entity", "title")
+    }
+
+    /// Read the field `summary`.
+    pub fn summary(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Domain18Entity", "summary")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<Domain18Status, Error> {
+        input_field(self.object, "Domain18Entity", "status")
+    }
+
+    /// Read the field `score`.
+    pub fn score(self) -> Result<f64, Error> {
+        input_field(self.object, "Domain18Entity", "score")
+    }
+
+    /// Read the field `metadata`.
+    pub fn metadata(self) -> Result<Option<&'a Value>, Error> {
+        input_field_ref(self.object, "Domain18Entity", "metadata")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Domain18Entity", "createdAt")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Domain18Entity", "updatedAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for Domain18EntityRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Domain18Entity")? })
+    }
+}
+
+impl<'a> From<Domain18EntityRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: Domain18EntityRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl<'a> TryFrom<Domain18EntityRef<'a>> for Domain18Entity {
+    type Error = Error;
+
+    fn try_from(value: Domain18EntityRef<'a>) -> Result<Self, Error> {
+        Self::from_object(value.object)
     }
 }
 
@@ -4269,9 +5050,8 @@ impl IntoValue for Domain19Entity {
     }
 }
 
-impl FromValue for Domain19Entity {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Domain19Entity")?;
+impl Domain19Entity {
+    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
         Ok(Self {
             id: input_field(object, "Domain19Entity", "id")?,
             slug: input_field(object, "Domain19Entity", "slug")?,
@@ -4283,6 +5063,85 @@ impl FromValue for Domain19Entity {
             created_at: input_field(object, "Domain19Entity", "createdAt")?,
             updated_at: input_field(object, "Domain19Entity", "updatedAt")?,
         })
+    }
+}
+
+impl FromValue for Domain19Entity {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_object(input_object(value, "Domain19Entity")?)
+    }
+}
+
+/// A borrowed view of a [`Domain19Entity`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain19EntityRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> Domain19EntityRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain19Entity", "id")
+    }
+
+    /// Read the field `slug`.
+    pub fn slug(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain19Entity", "slug")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain19Entity", "title")
+    }
+
+    /// Read the field `summary`.
+    pub fn summary(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Domain19Entity", "summary")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<Domain19Status, Error> {
+        input_field(self.object, "Domain19Entity", "status")
+    }
+
+    /// Read the field `score`.
+    pub fn score(self) -> Result<f64, Error> {
+        input_field(self.object, "Domain19Entity", "score")
+    }
+
+    /// Read the field `metadata`.
+    pub fn metadata(self) -> Result<Option<&'a Value>, Error> {
+        input_field_ref(self.object, "Domain19Entity", "metadata")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Domain19Entity", "createdAt")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Domain19Entity", "updatedAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for Domain19EntityRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Domain19Entity")? })
+    }
+}
+
+impl<'a> From<Domain19EntityRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: Domain19EntityRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl<'a> TryFrom<Domain19EntityRef<'a>> for Domain19Entity {
+    type Error = Error;
+
+    fn try_from(value: Domain19EntityRef<'a>) -> Result<Self, Error> {
+        Self::from_object(value.object)
     }
 }
 
@@ -4384,9 +5243,8 @@ impl IntoValue for Domain1Entity {
     }
 }
 
-impl FromValue for Domain1Entity {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Domain1Entity")?;
+impl Domain1Entity {
+    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
         Ok(Self {
             id: input_field(object, "Domain1Entity", "id")?,
             slug: input_field(object, "Domain1Entity", "slug")?,
@@ -4398,6 +5256,85 @@ impl FromValue for Domain1Entity {
             created_at: input_field(object, "Domain1Entity", "createdAt")?,
             updated_at: input_field(object, "Domain1Entity", "updatedAt")?,
         })
+    }
+}
+
+impl FromValue for Domain1Entity {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_object(input_object(value, "Domain1Entity")?)
+    }
+}
+
+/// A borrowed view of a [`Domain1Entity`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain1EntityRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> Domain1EntityRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain1Entity", "id")
+    }
+
+    /// Read the field `slug`.
+    pub fn slug(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain1Entity", "slug")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain1Entity", "title")
+    }
+
+    /// Read the field `summary`.
+    pub fn summary(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Domain1Entity", "summary")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<Domain1Status, Error> {
+        input_field(self.object, "Domain1Entity", "status")
+    }
+
+    /// Read the field `score`.
+    pub fn score(self) -> Result<f64, Error> {
+        input_field(self.object, "Domain1Entity", "score")
+    }
+
+    /// Read the field `metadata`.
+    pub fn metadata(self) -> Result<Option<&'a Value>, Error> {
+        input_field_ref(self.object, "Domain1Entity", "metadata")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Domain1Entity", "createdAt")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Domain1Entity", "updatedAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for Domain1EntityRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Domain1Entity")? })
+    }
+}
+
+impl<'a> From<Domain1EntityRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: Domain1EntityRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl<'a> TryFrom<Domain1EntityRef<'a>> for Domain1Entity {
+    type Error = Error;
+
+    fn try_from(value: Domain1EntityRef<'a>) -> Result<Self, Error> {
+        Self::from_object(value.object)
     }
 }
 
@@ -4499,9 +5436,8 @@ impl IntoValue for Domain20Entity {
     }
 }
 
-impl FromValue for Domain20Entity {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Domain20Entity")?;
+impl Domain20Entity {
+    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
         Ok(Self {
             id: input_field(object, "Domain20Entity", "id")?,
             slug: input_field(object, "Domain20Entity", "slug")?,
@@ -4513,6 +5449,85 @@ impl FromValue for Domain20Entity {
             created_at: input_field(object, "Domain20Entity", "createdAt")?,
             updated_at: input_field(object, "Domain20Entity", "updatedAt")?,
         })
+    }
+}
+
+impl FromValue for Domain20Entity {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_object(input_object(value, "Domain20Entity")?)
+    }
+}
+
+/// A borrowed view of a [`Domain20Entity`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain20EntityRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> Domain20EntityRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain20Entity", "id")
+    }
+
+    /// Read the field `slug`.
+    pub fn slug(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain20Entity", "slug")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain20Entity", "title")
+    }
+
+    /// Read the field `summary`.
+    pub fn summary(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Domain20Entity", "summary")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<Domain20Status, Error> {
+        input_field(self.object, "Domain20Entity", "status")
+    }
+
+    /// Read the field `score`.
+    pub fn score(self) -> Result<f64, Error> {
+        input_field(self.object, "Domain20Entity", "score")
+    }
+
+    /// Read the field `metadata`.
+    pub fn metadata(self) -> Result<Option<&'a Value>, Error> {
+        input_field_ref(self.object, "Domain20Entity", "metadata")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Domain20Entity", "createdAt")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Domain20Entity", "updatedAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for Domain20EntityRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Domain20Entity")? })
+    }
+}
+
+impl<'a> From<Domain20EntityRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: Domain20EntityRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl<'a> TryFrom<Domain20EntityRef<'a>> for Domain20Entity {
+    type Error = Error;
+
+    fn try_from(value: Domain20EntityRef<'a>) -> Result<Self, Error> {
+        Self::from_object(value.object)
     }
 }
 
@@ -4614,9 +5629,8 @@ impl IntoValue for Domain21Entity {
     }
 }
 
-impl FromValue for Domain21Entity {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Domain21Entity")?;
+impl Domain21Entity {
+    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
         Ok(Self {
             id: input_field(object, "Domain21Entity", "id")?,
             slug: input_field(object, "Domain21Entity", "slug")?,
@@ -4628,6 +5642,85 @@ impl FromValue for Domain21Entity {
             created_at: input_field(object, "Domain21Entity", "createdAt")?,
             updated_at: input_field(object, "Domain21Entity", "updatedAt")?,
         })
+    }
+}
+
+impl FromValue for Domain21Entity {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_object(input_object(value, "Domain21Entity")?)
+    }
+}
+
+/// A borrowed view of a [`Domain21Entity`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain21EntityRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> Domain21EntityRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain21Entity", "id")
+    }
+
+    /// Read the field `slug`.
+    pub fn slug(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain21Entity", "slug")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain21Entity", "title")
+    }
+
+    /// Read the field `summary`.
+    pub fn summary(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Domain21Entity", "summary")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<Domain21Status, Error> {
+        input_field(self.object, "Domain21Entity", "status")
+    }
+
+    /// Read the field `score`.
+    pub fn score(self) -> Result<f64, Error> {
+        input_field(self.object, "Domain21Entity", "score")
+    }
+
+    /// Read the field `metadata`.
+    pub fn metadata(self) -> Result<Option<&'a Value>, Error> {
+        input_field_ref(self.object, "Domain21Entity", "metadata")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Domain21Entity", "createdAt")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Domain21Entity", "updatedAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for Domain21EntityRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Domain21Entity")? })
+    }
+}
+
+impl<'a> From<Domain21EntityRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: Domain21EntityRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl<'a> TryFrom<Domain21EntityRef<'a>> for Domain21Entity {
+    type Error = Error;
+
+    fn try_from(value: Domain21EntityRef<'a>) -> Result<Self, Error> {
+        Self::from_object(value.object)
     }
 }
 
@@ -4729,9 +5822,8 @@ impl IntoValue for Domain22Entity {
     }
 }
 
-impl FromValue for Domain22Entity {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Domain22Entity")?;
+impl Domain22Entity {
+    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
         Ok(Self {
             id: input_field(object, "Domain22Entity", "id")?,
             slug: input_field(object, "Domain22Entity", "slug")?,
@@ -4743,6 +5835,85 @@ impl FromValue for Domain22Entity {
             created_at: input_field(object, "Domain22Entity", "createdAt")?,
             updated_at: input_field(object, "Domain22Entity", "updatedAt")?,
         })
+    }
+}
+
+impl FromValue for Domain22Entity {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_object(input_object(value, "Domain22Entity")?)
+    }
+}
+
+/// A borrowed view of a [`Domain22Entity`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain22EntityRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> Domain22EntityRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain22Entity", "id")
+    }
+
+    /// Read the field `slug`.
+    pub fn slug(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain22Entity", "slug")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain22Entity", "title")
+    }
+
+    /// Read the field `summary`.
+    pub fn summary(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Domain22Entity", "summary")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<Domain22Status, Error> {
+        input_field(self.object, "Domain22Entity", "status")
+    }
+
+    /// Read the field `score`.
+    pub fn score(self) -> Result<f64, Error> {
+        input_field(self.object, "Domain22Entity", "score")
+    }
+
+    /// Read the field `metadata`.
+    pub fn metadata(self) -> Result<Option<&'a Value>, Error> {
+        input_field_ref(self.object, "Domain22Entity", "metadata")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Domain22Entity", "createdAt")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Domain22Entity", "updatedAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for Domain22EntityRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Domain22Entity")? })
+    }
+}
+
+impl<'a> From<Domain22EntityRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: Domain22EntityRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl<'a> TryFrom<Domain22EntityRef<'a>> for Domain22Entity {
+    type Error = Error;
+
+    fn try_from(value: Domain22EntityRef<'a>) -> Result<Self, Error> {
+        Self::from_object(value.object)
     }
 }
 
@@ -4844,9 +6015,8 @@ impl IntoValue for Domain23Entity {
     }
 }
 
-impl FromValue for Domain23Entity {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Domain23Entity")?;
+impl Domain23Entity {
+    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
         Ok(Self {
             id: input_field(object, "Domain23Entity", "id")?,
             slug: input_field(object, "Domain23Entity", "slug")?,
@@ -4858,6 +6028,85 @@ impl FromValue for Domain23Entity {
             created_at: input_field(object, "Domain23Entity", "createdAt")?,
             updated_at: input_field(object, "Domain23Entity", "updatedAt")?,
         })
+    }
+}
+
+impl FromValue for Domain23Entity {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_object(input_object(value, "Domain23Entity")?)
+    }
+}
+
+/// A borrowed view of a [`Domain23Entity`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain23EntityRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> Domain23EntityRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain23Entity", "id")
+    }
+
+    /// Read the field `slug`.
+    pub fn slug(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain23Entity", "slug")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain23Entity", "title")
+    }
+
+    /// Read the field `summary`.
+    pub fn summary(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Domain23Entity", "summary")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<Domain23Status, Error> {
+        input_field(self.object, "Domain23Entity", "status")
+    }
+
+    /// Read the field `score`.
+    pub fn score(self) -> Result<f64, Error> {
+        input_field(self.object, "Domain23Entity", "score")
+    }
+
+    /// Read the field `metadata`.
+    pub fn metadata(self) -> Result<Option<&'a Value>, Error> {
+        input_field_ref(self.object, "Domain23Entity", "metadata")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Domain23Entity", "createdAt")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Domain23Entity", "updatedAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for Domain23EntityRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Domain23Entity")? })
+    }
+}
+
+impl<'a> From<Domain23EntityRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: Domain23EntityRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl<'a> TryFrom<Domain23EntityRef<'a>> for Domain23Entity {
+    type Error = Error;
+
+    fn try_from(value: Domain23EntityRef<'a>) -> Result<Self, Error> {
+        Self::from_object(value.object)
     }
 }
 
@@ -4959,9 +6208,8 @@ impl IntoValue for Domain24Entity {
     }
 }
 
-impl FromValue for Domain24Entity {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Domain24Entity")?;
+impl Domain24Entity {
+    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
         Ok(Self {
             id: input_field(object, "Domain24Entity", "id")?,
             slug: input_field(object, "Domain24Entity", "slug")?,
@@ -4973,6 +6221,85 @@ impl FromValue for Domain24Entity {
             created_at: input_field(object, "Domain24Entity", "createdAt")?,
             updated_at: input_field(object, "Domain24Entity", "updatedAt")?,
         })
+    }
+}
+
+impl FromValue for Domain24Entity {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_object(input_object(value, "Domain24Entity")?)
+    }
+}
+
+/// A borrowed view of a [`Domain24Entity`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain24EntityRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> Domain24EntityRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain24Entity", "id")
+    }
+
+    /// Read the field `slug`.
+    pub fn slug(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain24Entity", "slug")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain24Entity", "title")
+    }
+
+    /// Read the field `summary`.
+    pub fn summary(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Domain24Entity", "summary")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<Domain24Status, Error> {
+        input_field(self.object, "Domain24Entity", "status")
+    }
+
+    /// Read the field `score`.
+    pub fn score(self) -> Result<f64, Error> {
+        input_field(self.object, "Domain24Entity", "score")
+    }
+
+    /// Read the field `metadata`.
+    pub fn metadata(self) -> Result<Option<&'a Value>, Error> {
+        input_field_ref(self.object, "Domain24Entity", "metadata")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Domain24Entity", "createdAt")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Domain24Entity", "updatedAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for Domain24EntityRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Domain24Entity")? })
+    }
+}
+
+impl<'a> From<Domain24EntityRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: Domain24EntityRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl<'a> TryFrom<Domain24EntityRef<'a>> for Domain24Entity {
+    type Error = Error;
+
+    fn try_from(value: Domain24EntityRef<'a>) -> Result<Self, Error> {
+        Self::from_object(value.object)
     }
 }
 
@@ -5074,9 +6401,8 @@ impl IntoValue for Domain2Entity {
     }
 }
 
-impl FromValue for Domain2Entity {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Domain2Entity")?;
+impl Domain2Entity {
+    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
         Ok(Self {
             id: input_field(object, "Domain2Entity", "id")?,
             slug: input_field(object, "Domain2Entity", "slug")?,
@@ -5088,6 +6414,85 @@ impl FromValue for Domain2Entity {
             created_at: input_field(object, "Domain2Entity", "createdAt")?,
             updated_at: input_field(object, "Domain2Entity", "updatedAt")?,
         })
+    }
+}
+
+impl FromValue for Domain2Entity {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_object(input_object(value, "Domain2Entity")?)
+    }
+}
+
+/// A borrowed view of a [`Domain2Entity`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain2EntityRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> Domain2EntityRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain2Entity", "id")
+    }
+
+    /// Read the field `slug`.
+    pub fn slug(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain2Entity", "slug")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain2Entity", "title")
+    }
+
+    /// Read the field `summary`.
+    pub fn summary(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Domain2Entity", "summary")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<Domain2Status, Error> {
+        input_field(self.object, "Domain2Entity", "status")
+    }
+
+    /// Read the field `score`.
+    pub fn score(self) -> Result<f64, Error> {
+        input_field(self.object, "Domain2Entity", "score")
+    }
+
+    /// Read the field `metadata`.
+    pub fn metadata(self) -> Result<Option<&'a Value>, Error> {
+        input_field_ref(self.object, "Domain2Entity", "metadata")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Domain2Entity", "createdAt")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Domain2Entity", "updatedAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for Domain2EntityRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Domain2Entity")? })
+    }
+}
+
+impl<'a> From<Domain2EntityRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: Domain2EntityRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl<'a> TryFrom<Domain2EntityRef<'a>> for Domain2Entity {
+    type Error = Error;
+
+    fn try_from(value: Domain2EntityRef<'a>) -> Result<Self, Error> {
+        Self::from_object(value.object)
     }
 }
 
@@ -5189,9 +6594,8 @@ impl IntoValue for Domain3Entity {
     }
 }
 
-impl FromValue for Domain3Entity {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Domain3Entity")?;
+impl Domain3Entity {
+    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
         Ok(Self {
             id: input_field(object, "Domain3Entity", "id")?,
             slug: input_field(object, "Domain3Entity", "slug")?,
@@ -5203,6 +6607,85 @@ impl FromValue for Domain3Entity {
             created_at: input_field(object, "Domain3Entity", "createdAt")?,
             updated_at: input_field(object, "Domain3Entity", "updatedAt")?,
         })
+    }
+}
+
+impl FromValue for Domain3Entity {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_object(input_object(value, "Domain3Entity")?)
+    }
+}
+
+/// A borrowed view of a [`Domain3Entity`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain3EntityRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> Domain3EntityRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain3Entity", "id")
+    }
+
+    /// Read the field `slug`.
+    pub fn slug(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain3Entity", "slug")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain3Entity", "title")
+    }
+
+    /// Read the field `summary`.
+    pub fn summary(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Domain3Entity", "summary")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<Domain3Status, Error> {
+        input_field(self.object, "Domain3Entity", "status")
+    }
+
+    /// Read the field `score`.
+    pub fn score(self) -> Result<f64, Error> {
+        input_field(self.object, "Domain3Entity", "score")
+    }
+
+    /// Read the field `metadata`.
+    pub fn metadata(self) -> Result<Option<&'a Value>, Error> {
+        input_field_ref(self.object, "Domain3Entity", "metadata")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Domain3Entity", "createdAt")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Domain3Entity", "updatedAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for Domain3EntityRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Domain3Entity")? })
+    }
+}
+
+impl<'a> From<Domain3EntityRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: Domain3EntityRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl<'a> TryFrom<Domain3EntityRef<'a>> for Domain3Entity {
+    type Error = Error;
+
+    fn try_from(value: Domain3EntityRef<'a>) -> Result<Self, Error> {
+        Self::from_object(value.object)
     }
 }
 
@@ -5304,9 +6787,8 @@ impl IntoValue for Domain4Entity {
     }
 }
 
-impl FromValue for Domain4Entity {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Domain4Entity")?;
+impl Domain4Entity {
+    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
         Ok(Self {
             id: input_field(object, "Domain4Entity", "id")?,
             slug: input_field(object, "Domain4Entity", "slug")?,
@@ -5318,6 +6800,85 @@ impl FromValue for Domain4Entity {
             created_at: input_field(object, "Domain4Entity", "createdAt")?,
             updated_at: input_field(object, "Domain4Entity", "updatedAt")?,
         })
+    }
+}
+
+impl FromValue for Domain4Entity {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_object(input_object(value, "Domain4Entity")?)
+    }
+}
+
+/// A borrowed view of a [`Domain4Entity`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain4EntityRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> Domain4EntityRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain4Entity", "id")
+    }
+
+    /// Read the field `slug`.
+    pub fn slug(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain4Entity", "slug")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain4Entity", "title")
+    }
+
+    /// Read the field `summary`.
+    pub fn summary(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Domain4Entity", "summary")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<Domain4Status, Error> {
+        input_field(self.object, "Domain4Entity", "status")
+    }
+
+    /// Read the field `score`.
+    pub fn score(self) -> Result<f64, Error> {
+        input_field(self.object, "Domain4Entity", "score")
+    }
+
+    /// Read the field `metadata`.
+    pub fn metadata(self) -> Result<Option<&'a Value>, Error> {
+        input_field_ref(self.object, "Domain4Entity", "metadata")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Domain4Entity", "createdAt")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Domain4Entity", "updatedAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for Domain4EntityRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Domain4Entity")? })
+    }
+}
+
+impl<'a> From<Domain4EntityRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: Domain4EntityRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl<'a> TryFrom<Domain4EntityRef<'a>> for Domain4Entity {
+    type Error = Error;
+
+    fn try_from(value: Domain4EntityRef<'a>) -> Result<Self, Error> {
+        Self::from_object(value.object)
     }
 }
 
@@ -5419,9 +6980,8 @@ impl IntoValue for Domain5Entity {
     }
 }
 
-impl FromValue for Domain5Entity {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Domain5Entity")?;
+impl Domain5Entity {
+    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
         Ok(Self {
             id: input_field(object, "Domain5Entity", "id")?,
             slug: input_field(object, "Domain5Entity", "slug")?,
@@ -5433,6 +6993,85 @@ impl FromValue for Domain5Entity {
             created_at: input_field(object, "Domain5Entity", "createdAt")?,
             updated_at: input_field(object, "Domain5Entity", "updatedAt")?,
         })
+    }
+}
+
+impl FromValue for Domain5Entity {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_object(input_object(value, "Domain5Entity")?)
+    }
+}
+
+/// A borrowed view of a [`Domain5Entity`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain5EntityRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> Domain5EntityRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain5Entity", "id")
+    }
+
+    /// Read the field `slug`.
+    pub fn slug(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain5Entity", "slug")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain5Entity", "title")
+    }
+
+    /// Read the field `summary`.
+    pub fn summary(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Domain5Entity", "summary")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<Domain5Status, Error> {
+        input_field(self.object, "Domain5Entity", "status")
+    }
+
+    /// Read the field `score`.
+    pub fn score(self) -> Result<f64, Error> {
+        input_field(self.object, "Domain5Entity", "score")
+    }
+
+    /// Read the field `metadata`.
+    pub fn metadata(self) -> Result<Option<&'a Value>, Error> {
+        input_field_ref(self.object, "Domain5Entity", "metadata")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Domain5Entity", "createdAt")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Domain5Entity", "updatedAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for Domain5EntityRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Domain5Entity")? })
+    }
+}
+
+impl<'a> From<Domain5EntityRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: Domain5EntityRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl<'a> TryFrom<Domain5EntityRef<'a>> for Domain5Entity {
+    type Error = Error;
+
+    fn try_from(value: Domain5EntityRef<'a>) -> Result<Self, Error> {
+        Self::from_object(value.object)
     }
 }
 
@@ -5534,9 +7173,8 @@ impl IntoValue for Domain6Entity {
     }
 }
 
-impl FromValue for Domain6Entity {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Domain6Entity")?;
+impl Domain6Entity {
+    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
         Ok(Self {
             id: input_field(object, "Domain6Entity", "id")?,
             slug: input_field(object, "Domain6Entity", "slug")?,
@@ -5548,6 +7186,85 @@ impl FromValue for Domain6Entity {
             created_at: input_field(object, "Domain6Entity", "createdAt")?,
             updated_at: input_field(object, "Domain6Entity", "updatedAt")?,
         })
+    }
+}
+
+impl FromValue for Domain6Entity {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_object(input_object(value, "Domain6Entity")?)
+    }
+}
+
+/// A borrowed view of a [`Domain6Entity`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain6EntityRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> Domain6EntityRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain6Entity", "id")
+    }
+
+    /// Read the field `slug`.
+    pub fn slug(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain6Entity", "slug")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain6Entity", "title")
+    }
+
+    /// Read the field `summary`.
+    pub fn summary(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Domain6Entity", "summary")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<Domain6Status, Error> {
+        input_field(self.object, "Domain6Entity", "status")
+    }
+
+    /// Read the field `score`.
+    pub fn score(self) -> Result<f64, Error> {
+        input_field(self.object, "Domain6Entity", "score")
+    }
+
+    /// Read the field `metadata`.
+    pub fn metadata(self) -> Result<Option<&'a Value>, Error> {
+        input_field_ref(self.object, "Domain6Entity", "metadata")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Domain6Entity", "createdAt")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Domain6Entity", "updatedAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for Domain6EntityRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Domain6Entity")? })
+    }
+}
+
+impl<'a> From<Domain6EntityRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: Domain6EntityRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl<'a> TryFrom<Domain6EntityRef<'a>> for Domain6Entity {
+    type Error = Error;
+
+    fn try_from(value: Domain6EntityRef<'a>) -> Result<Self, Error> {
+        Self::from_object(value.object)
     }
 }
 
@@ -5649,9 +7366,8 @@ impl IntoValue for Domain7Entity {
     }
 }
 
-impl FromValue for Domain7Entity {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Domain7Entity")?;
+impl Domain7Entity {
+    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
         Ok(Self {
             id: input_field(object, "Domain7Entity", "id")?,
             slug: input_field(object, "Domain7Entity", "slug")?,
@@ -5663,6 +7379,85 @@ impl FromValue for Domain7Entity {
             created_at: input_field(object, "Domain7Entity", "createdAt")?,
             updated_at: input_field(object, "Domain7Entity", "updatedAt")?,
         })
+    }
+}
+
+impl FromValue for Domain7Entity {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_object(input_object(value, "Domain7Entity")?)
+    }
+}
+
+/// A borrowed view of a [`Domain7Entity`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain7EntityRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> Domain7EntityRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain7Entity", "id")
+    }
+
+    /// Read the field `slug`.
+    pub fn slug(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain7Entity", "slug")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain7Entity", "title")
+    }
+
+    /// Read the field `summary`.
+    pub fn summary(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Domain7Entity", "summary")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<Domain7Status, Error> {
+        input_field(self.object, "Domain7Entity", "status")
+    }
+
+    /// Read the field `score`.
+    pub fn score(self) -> Result<f64, Error> {
+        input_field(self.object, "Domain7Entity", "score")
+    }
+
+    /// Read the field `metadata`.
+    pub fn metadata(self) -> Result<Option<&'a Value>, Error> {
+        input_field_ref(self.object, "Domain7Entity", "metadata")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Domain7Entity", "createdAt")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Domain7Entity", "updatedAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for Domain7EntityRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Domain7Entity")? })
+    }
+}
+
+impl<'a> From<Domain7EntityRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: Domain7EntityRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl<'a> TryFrom<Domain7EntityRef<'a>> for Domain7Entity {
+    type Error = Error;
+
+    fn try_from(value: Domain7EntityRef<'a>) -> Result<Self, Error> {
+        Self::from_object(value.object)
     }
 }
 
@@ -5764,9 +7559,8 @@ impl IntoValue for Domain8Entity {
     }
 }
 
-impl FromValue for Domain8Entity {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Domain8Entity")?;
+impl Domain8Entity {
+    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
         Ok(Self {
             id: input_field(object, "Domain8Entity", "id")?,
             slug: input_field(object, "Domain8Entity", "slug")?,
@@ -5778,6 +7572,85 @@ impl FromValue for Domain8Entity {
             created_at: input_field(object, "Domain8Entity", "createdAt")?,
             updated_at: input_field(object, "Domain8Entity", "updatedAt")?,
         })
+    }
+}
+
+impl FromValue for Domain8Entity {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_object(input_object(value, "Domain8Entity")?)
+    }
+}
+
+/// A borrowed view of a [`Domain8Entity`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain8EntityRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> Domain8EntityRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain8Entity", "id")
+    }
+
+    /// Read the field `slug`.
+    pub fn slug(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain8Entity", "slug")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain8Entity", "title")
+    }
+
+    /// Read the field `summary`.
+    pub fn summary(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Domain8Entity", "summary")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<Domain8Status, Error> {
+        input_field(self.object, "Domain8Entity", "status")
+    }
+
+    /// Read the field `score`.
+    pub fn score(self) -> Result<f64, Error> {
+        input_field(self.object, "Domain8Entity", "score")
+    }
+
+    /// Read the field `metadata`.
+    pub fn metadata(self) -> Result<Option<&'a Value>, Error> {
+        input_field_ref(self.object, "Domain8Entity", "metadata")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Domain8Entity", "createdAt")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Domain8Entity", "updatedAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for Domain8EntityRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Domain8Entity")? })
+    }
+}
+
+impl<'a> From<Domain8EntityRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: Domain8EntityRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl<'a> TryFrom<Domain8EntityRef<'a>> for Domain8Entity {
+    type Error = Error;
+
+    fn try_from(value: Domain8EntityRef<'a>) -> Result<Self, Error> {
+        Self::from_object(value.object)
     }
 }
 
@@ -5879,9 +7752,8 @@ impl IntoValue for Domain9Entity {
     }
 }
 
-impl FromValue for Domain9Entity {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Domain9Entity")?;
+impl Domain9Entity {
+    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
         Ok(Self {
             id: input_field(object, "Domain9Entity", "id")?,
             slug: input_field(object, "Domain9Entity", "slug")?,
@@ -5893,6 +7765,85 @@ impl FromValue for Domain9Entity {
             created_at: input_field(object, "Domain9Entity", "createdAt")?,
             updated_at: input_field(object, "Domain9Entity", "updatedAt")?,
         })
+    }
+}
+
+impl FromValue for Domain9Entity {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_object(input_object(value, "Domain9Entity")?)
+    }
+}
+
+/// A borrowed view of a [`Domain9Entity`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain9EntityRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> Domain9EntityRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain9Entity", "id")
+    }
+
+    /// Read the field `slug`.
+    pub fn slug(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain9Entity", "slug")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain9Entity", "title")
+    }
+
+    /// Read the field `summary`.
+    pub fn summary(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Domain9Entity", "summary")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<Domain9Status, Error> {
+        input_field(self.object, "Domain9Entity", "status")
+    }
+
+    /// Read the field `score`.
+    pub fn score(self) -> Result<f64, Error> {
+        input_field(self.object, "Domain9Entity", "score")
+    }
+
+    /// Read the field `metadata`.
+    pub fn metadata(self) -> Result<Option<&'a Value>, Error> {
+        input_field_ref(self.object, "Domain9Entity", "metadata")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Domain9Entity", "createdAt")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<DateTime, Error> {
+        input_field(self.object, "Domain9Entity", "updatedAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for Domain9EntityRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Domain9Entity")? })
+    }
+}
+
+impl<'a> From<Domain9EntityRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: Domain9EntityRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl<'a> TryFrom<Domain9EntityRef<'a>> for Domain9Entity {
+    type Error = Error;
+
+    fn try_from(value: Domain9EntityRef<'a>) -> Result<Self, Error> {
+        Self::from_object(value.object)
     }
 }
 
@@ -8035,7 +9986,7 @@ pub trait Domain0EntityResolvers {
     fn tags(
         &self,
         ctx: &Ctx<'_>,
-        parent: Domain0Entity,
+        parent: Domain0EntityRef<'_>,
         args: Domain0EntityTagsArgs,
     ) -> Result<Vec<String>, Error>;
 }
@@ -8056,7 +10007,7 @@ pub trait Domain10EntityResolvers {
     fn tags(
         &self,
         ctx: &Ctx<'_>,
-        parent: Domain10Entity,
+        parent: Domain10EntityRef<'_>,
         args: Domain10EntityTagsArgs,
     ) -> Result<Vec<String>, Error>;
 }
@@ -8077,7 +10028,7 @@ pub trait Domain11EntityResolvers {
     fn tags(
         &self,
         ctx: &Ctx<'_>,
-        parent: Domain11Entity,
+        parent: Domain11EntityRef<'_>,
         args: Domain11EntityTagsArgs,
     ) -> Result<Vec<String>, Error>;
 }
@@ -8098,7 +10049,7 @@ pub trait Domain12EntityResolvers {
     fn tags(
         &self,
         ctx: &Ctx<'_>,
-        parent: Domain12Entity,
+        parent: Domain12EntityRef<'_>,
         args: Domain12EntityTagsArgs,
     ) -> Result<Vec<String>, Error>;
 }
@@ -8119,7 +10070,7 @@ pub trait Domain13EntityResolvers {
     fn tags(
         &self,
         ctx: &Ctx<'_>,
-        parent: Domain13Entity,
+        parent: Domain13EntityRef<'_>,
         args: Domain13EntityTagsArgs,
     ) -> Result<Vec<String>, Error>;
 }
@@ -8140,7 +10091,7 @@ pub trait Domain14EntityResolvers {
     fn tags(
         &self,
         ctx: &Ctx<'_>,
-        parent: Domain14Entity,
+        parent: Domain14EntityRef<'_>,
         args: Domain14EntityTagsArgs,
     ) -> Result<Vec<String>, Error>;
 }
@@ -8161,7 +10112,7 @@ pub trait Domain15EntityResolvers {
     fn tags(
         &self,
         ctx: &Ctx<'_>,
-        parent: Domain15Entity,
+        parent: Domain15EntityRef<'_>,
         args: Domain15EntityTagsArgs,
     ) -> Result<Vec<String>, Error>;
 }
@@ -8182,7 +10133,7 @@ pub trait Domain16EntityResolvers {
     fn tags(
         &self,
         ctx: &Ctx<'_>,
-        parent: Domain16Entity,
+        parent: Domain16EntityRef<'_>,
         args: Domain16EntityTagsArgs,
     ) -> Result<Vec<String>, Error>;
 }
@@ -8203,7 +10154,7 @@ pub trait Domain17EntityResolvers {
     fn tags(
         &self,
         ctx: &Ctx<'_>,
-        parent: Domain17Entity,
+        parent: Domain17EntityRef<'_>,
         args: Domain17EntityTagsArgs,
     ) -> Result<Vec<String>, Error>;
 }
@@ -8224,7 +10175,7 @@ pub trait Domain18EntityResolvers {
     fn tags(
         &self,
         ctx: &Ctx<'_>,
-        parent: Domain18Entity,
+        parent: Domain18EntityRef<'_>,
         args: Domain18EntityTagsArgs,
     ) -> Result<Vec<String>, Error>;
 }
@@ -8245,7 +10196,7 @@ pub trait Domain19EntityResolvers {
     fn tags(
         &self,
         ctx: &Ctx<'_>,
-        parent: Domain19Entity,
+        parent: Domain19EntityRef<'_>,
         args: Domain19EntityTagsArgs,
     ) -> Result<Vec<String>, Error>;
 }
@@ -8266,7 +10217,7 @@ pub trait Domain1EntityResolvers {
     fn tags(
         &self,
         ctx: &Ctx<'_>,
-        parent: Domain1Entity,
+        parent: Domain1EntityRef<'_>,
         args: Domain1EntityTagsArgs,
     ) -> Result<Vec<String>, Error>;
 }
@@ -8287,7 +10238,7 @@ pub trait Domain20EntityResolvers {
     fn tags(
         &self,
         ctx: &Ctx<'_>,
-        parent: Domain20Entity,
+        parent: Domain20EntityRef<'_>,
         args: Domain20EntityTagsArgs,
     ) -> Result<Vec<String>, Error>;
 }
@@ -8308,7 +10259,7 @@ pub trait Domain21EntityResolvers {
     fn tags(
         &self,
         ctx: &Ctx<'_>,
-        parent: Domain21Entity,
+        parent: Domain21EntityRef<'_>,
         args: Domain21EntityTagsArgs,
     ) -> Result<Vec<String>, Error>;
 }
@@ -8329,7 +10280,7 @@ pub trait Domain22EntityResolvers {
     fn tags(
         &self,
         ctx: &Ctx<'_>,
-        parent: Domain22Entity,
+        parent: Domain22EntityRef<'_>,
         args: Domain22EntityTagsArgs,
     ) -> Result<Vec<String>, Error>;
 }
@@ -8350,7 +10301,7 @@ pub trait Domain23EntityResolvers {
     fn tags(
         &self,
         ctx: &Ctx<'_>,
-        parent: Domain23Entity,
+        parent: Domain23EntityRef<'_>,
         args: Domain23EntityTagsArgs,
     ) -> Result<Vec<String>, Error>;
 }
@@ -8371,7 +10322,7 @@ pub trait Domain24EntityResolvers {
     fn tags(
         &self,
         ctx: &Ctx<'_>,
-        parent: Domain24Entity,
+        parent: Domain24EntityRef<'_>,
         args: Domain24EntityTagsArgs,
     ) -> Result<Vec<String>, Error>;
 }
@@ -8392,7 +10343,7 @@ pub trait Domain2EntityResolvers {
     fn tags(
         &self,
         ctx: &Ctx<'_>,
-        parent: Domain2Entity,
+        parent: Domain2EntityRef<'_>,
         args: Domain2EntityTagsArgs,
     ) -> Result<Vec<String>, Error>;
 }
@@ -8413,7 +10364,7 @@ pub trait Domain3EntityResolvers {
     fn tags(
         &self,
         ctx: &Ctx<'_>,
-        parent: Domain3Entity,
+        parent: Domain3EntityRef<'_>,
         args: Domain3EntityTagsArgs,
     ) -> Result<Vec<String>, Error>;
 }
@@ -8434,7 +10385,7 @@ pub trait Domain4EntityResolvers {
     fn tags(
         &self,
         ctx: &Ctx<'_>,
-        parent: Domain4Entity,
+        parent: Domain4EntityRef<'_>,
         args: Domain4EntityTagsArgs,
     ) -> Result<Vec<String>, Error>;
 }
@@ -8455,7 +10406,7 @@ pub trait Domain5EntityResolvers {
     fn tags(
         &self,
         ctx: &Ctx<'_>,
-        parent: Domain5Entity,
+        parent: Domain5EntityRef<'_>,
         args: Domain5EntityTagsArgs,
     ) -> Result<Vec<String>, Error>;
 }
@@ -8476,7 +10427,7 @@ pub trait Domain6EntityResolvers {
     fn tags(
         &self,
         ctx: &Ctx<'_>,
-        parent: Domain6Entity,
+        parent: Domain6EntityRef<'_>,
         args: Domain6EntityTagsArgs,
     ) -> Result<Vec<String>, Error>;
 }
@@ -8497,7 +10448,7 @@ pub trait Domain7EntityResolvers {
     fn tags(
         &self,
         ctx: &Ctx<'_>,
-        parent: Domain7Entity,
+        parent: Domain7EntityRef<'_>,
         args: Domain7EntityTagsArgs,
     ) -> Result<Vec<String>, Error>;
 }
@@ -8518,7 +10469,7 @@ pub trait Domain8EntityResolvers {
     fn tags(
         &self,
         ctx: &Ctx<'_>,
-        parent: Domain8Entity,
+        parent: Domain8EntityRef<'_>,
         args: Domain8EntityTagsArgs,
     ) -> Result<Vec<String>, Error>;
 }
@@ -8539,7 +10490,7 @@ pub trait Domain9EntityResolvers {
     fn tags(
         &self,
         ctx: &Ctx<'_>,
-        parent: Domain9Entity,
+        parent: Domain9EntityRef<'_>,
         args: Domain9EntityTagsArgs,
     ) -> Result<Vec<String>, Error>;
 }
@@ -10316,7 +12267,7 @@ where
     R: Domain0EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain0Entity", "tags", move |ctx| {
-        let parent = Domain0Entity::from_value(ctx.parent())?;
+        let parent = Domain0EntityRef::from_value_ref(ctx.parent())?;
         let args = Domain0EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -10338,7 +12289,7 @@ where
     R: Domain10EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain10Entity", "tags", move |ctx| {
-        let parent = Domain10Entity::from_value(ctx.parent())?;
+        let parent = Domain10EntityRef::from_value_ref(ctx.parent())?;
         let args = Domain10EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -10363,7 +12314,7 @@ where
     R: Domain11EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain11Entity", "tags", move |ctx| {
-        let parent = Domain11Entity::from_value(ctx.parent())?;
+        let parent = Domain11EntityRef::from_value_ref(ctx.parent())?;
         let args = Domain11EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -10388,7 +12339,7 @@ where
     R: Domain12EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain12Entity", "tags", move |ctx| {
-        let parent = Domain12Entity::from_value(ctx.parent())?;
+        let parent = Domain12EntityRef::from_value_ref(ctx.parent())?;
         let args = Domain12EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -10413,7 +12364,7 @@ where
     R: Domain13EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain13Entity", "tags", move |ctx| {
-        let parent = Domain13Entity::from_value(ctx.parent())?;
+        let parent = Domain13EntityRef::from_value_ref(ctx.parent())?;
         let args = Domain13EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -10438,7 +12389,7 @@ where
     R: Domain14EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain14Entity", "tags", move |ctx| {
-        let parent = Domain14Entity::from_value(ctx.parent())?;
+        let parent = Domain14EntityRef::from_value_ref(ctx.parent())?;
         let args = Domain14EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -10463,7 +12414,7 @@ where
     R: Domain15EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain15Entity", "tags", move |ctx| {
-        let parent = Domain15Entity::from_value(ctx.parent())?;
+        let parent = Domain15EntityRef::from_value_ref(ctx.parent())?;
         let args = Domain15EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -10488,7 +12439,7 @@ where
     R: Domain16EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain16Entity", "tags", move |ctx| {
-        let parent = Domain16Entity::from_value(ctx.parent())?;
+        let parent = Domain16EntityRef::from_value_ref(ctx.parent())?;
         let args = Domain16EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -10513,7 +12464,7 @@ where
     R: Domain17EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain17Entity", "tags", move |ctx| {
-        let parent = Domain17Entity::from_value(ctx.parent())?;
+        let parent = Domain17EntityRef::from_value_ref(ctx.parent())?;
         let args = Domain17EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -10538,7 +12489,7 @@ where
     R: Domain18EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain18Entity", "tags", move |ctx| {
-        let parent = Domain18Entity::from_value(ctx.parent())?;
+        let parent = Domain18EntityRef::from_value_ref(ctx.parent())?;
         let args = Domain18EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -10563,7 +12514,7 @@ where
     R: Domain19EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain19Entity", "tags", move |ctx| {
-        let parent = Domain19Entity::from_value(ctx.parent())?;
+        let parent = Domain19EntityRef::from_value_ref(ctx.parent())?;
         let args = Domain19EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -10588,7 +12539,7 @@ where
     R: Domain1EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain1Entity", "tags", move |ctx| {
-        let parent = Domain1Entity::from_value(ctx.parent())?;
+        let parent = Domain1EntityRef::from_value_ref(ctx.parent())?;
         let args = Domain1EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -10610,7 +12561,7 @@ where
     R: Domain20EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain20Entity", "tags", move |ctx| {
-        let parent = Domain20Entity::from_value(ctx.parent())?;
+        let parent = Domain20EntityRef::from_value_ref(ctx.parent())?;
         let args = Domain20EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -10635,7 +12586,7 @@ where
     R: Domain21EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain21Entity", "tags", move |ctx| {
-        let parent = Domain21Entity::from_value(ctx.parent())?;
+        let parent = Domain21EntityRef::from_value_ref(ctx.parent())?;
         let args = Domain21EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -10660,7 +12611,7 @@ where
     R: Domain22EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain22Entity", "tags", move |ctx| {
-        let parent = Domain22Entity::from_value(ctx.parent())?;
+        let parent = Domain22EntityRef::from_value_ref(ctx.parent())?;
         let args = Domain22EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -10685,7 +12636,7 @@ where
     R: Domain23EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain23Entity", "tags", move |ctx| {
-        let parent = Domain23Entity::from_value(ctx.parent())?;
+        let parent = Domain23EntityRef::from_value_ref(ctx.parent())?;
         let args = Domain23EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -10710,7 +12661,7 @@ where
     R: Domain24EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain24Entity", "tags", move |ctx| {
-        let parent = Domain24Entity::from_value(ctx.parent())?;
+        let parent = Domain24EntityRef::from_value_ref(ctx.parent())?;
         let args = Domain24EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -10735,7 +12686,7 @@ where
     R: Domain2EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain2Entity", "tags", move |ctx| {
-        let parent = Domain2Entity::from_value(ctx.parent())?;
+        let parent = Domain2EntityRef::from_value_ref(ctx.parent())?;
         let args = Domain2EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -10757,7 +12708,7 @@ where
     R: Domain3EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain3Entity", "tags", move |ctx| {
-        let parent = Domain3Entity::from_value(ctx.parent())?;
+        let parent = Domain3EntityRef::from_value_ref(ctx.parent())?;
         let args = Domain3EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -10779,7 +12730,7 @@ where
     R: Domain4EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain4Entity", "tags", move |ctx| {
-        let parent = Domain4Entity::from_value(ctx.parent())?;
+        let parent = Domain4EntityRef::from_value_ref(ctx.parent())?;
         let args = Domain4EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -10801,7 +12752,7 @@ where
     R: Domain5EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain5Entity", "tags", move |ctx| {
-        let parent = Domain5Entity::from_value(ctx.parent())?;
+        let parent = Domain5EntityRef::from_value_ref(ctx.parent())?;
         let args = Domain5EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -10823,7 +12774,7 @@ where
     R: Domain6EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain6Entity", "tags", move |ctx| {
-        let parent = Domain6Entity::from_value(ctx.parent())?;
+        let parent = Domain6EntityRef::from_value_ref(ctx.parent())?;
         let args = Domain6EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -10845,7 +12796,7 @@ where
     R: Domain7EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain7Entity", "tags", move |ctx| {
-        let parent = Domain7Entity::from_value(ctx.parent())?;
+        let parent = Domain7EntityRef::from_value_ref(ctx.parent())?;
         let args = Domain7EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -10867,7 +12818,7 @@ where
     R: Domain8EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain8Entity", "tags", move |ctx| {
-        let parent = Domain8Entity::from_value(ctx.parent())?;
+        let parent = Domain8EntityRef::from_value_ref(ctx.parent())?;
         let args = Domain8EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -10889,7 +12840,7 @@ where
     R: Domain9EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain9Entity", "tags", move |ctx| {
-        let parent = Domain9Entity::from_value(ctx.parent())?;
+        let parent = Domain9EntityRef::from_value_ref(ctx.parent())?;
         let args = Domain9EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })

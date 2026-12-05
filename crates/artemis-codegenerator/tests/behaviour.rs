@@ -19,9 +19,10 @@ mod behaviour;
 mod federation;
 
 use behaviour::{
-    Choice, EchoInput, EchoOutput, Kind, MutationRenameArgs, Named, Node, Person, QueryEchoArgs,
-    QueryKindArgs, QueryMatrixArgs, QueryPickArgs, QueryRawArgs, QuerySearchArgs, QueryTreeArgs,
-    QueryTypeArgs, ResolverFuture, Robot, SearchResult, SubscriptionPersonArgs, Tree,
+    Choice, EchoInput, EchoOutput, Kind, MutationRenameArgs, Named, Node, Person, PersonRef,
+    QueryEchoArgs, QueryKindArgs, QueryMatrixArgs, QueryPickArgs, QueryRawArgs, QuerySearchArgs,
+    QueryTreeArgs, QueryTypeArgs, ResolverFuture, Robot, SearchResult, SubscriptionPersonArgs,
+    Tree,
 };
 
 fn run(server: &Server, request: Request) -> String {
@@ -166,14 +167,18 @@ impl behaviour::SubscriptionResolvers for App {
 }
 
 impl behaviour::PersonResolvers for App {
-    /// The typed parent: the `Person` the parent resolver returned.
-    fn friend(&self, _: &Ctx<'_>, parent: Person) -> Result<Option<Person>, Error> {
+    /// The typed borrowed parent view: reads fields on demand from the parent value.
+    fn friend(&self, _: &Ctx<'_>, parent: PersonRef<'_>) -> Result<Option<Person>, Error> {
         self.friend_calls.fetch_add(1, Ordering::SeqCst);
-        Ok((parent.id == "p1").then(|| Person {
-            id: "p2".into(),
-            name: format!("friend of {}", parent.name),
-            greeting: "Hi".into(),
-        }))
+        if parent.id()? == "p1" {
+            Ok(Some(Person {
+                id: "p2".into(),
+                name: format!("friend of {}", parent.name()?),
+                greeting: "Hi".into(),
+            }))
+        } else {
+            Ok(None)
+        }
     }
 }
 
@@ -237,7 +242,7 @@ impl behaviour::SubscriptionResolvers for Shared {
 }
 
 impl behaviour::PersonResolvers for Shared {
-    fn friend(&self, ctx: &Ctx<'_>, parent: Person) -> Result<Option<Person>, Error> {
+    fn friend(&self, ctx: &Ctx<'_>, parent: PersonRef<'_>) -> Result<Option<Person>, Error> {
         self.0.friend(ctx, parent)
     }
 }
@@ -292,6 +297,12 @@ fn parents_are_typed_and_property_fields_need_no_resolver() {
         query(&server, r#"subscription { person(id: "p1") { name } }"#),
         r#"{"data":{"person":{"name":"Ada"}}}"#
     );
+    // `TryFrom<PersonRef<'_>> for Person` decodes the full owned struct on demand.
+    let val = artemis_server::IntoValue::into_value(ada());
+    let view = <PersonRef<'_> as artemis_server::FromValueRef<'_>>::from_value_ref(&val).unwrap();
+    assert_eq!(view.id().unwrap(), "p1");
+    assert_eq!(view.name().unwrap(), "Ada");
+    assert_eq!(Person::try_from(view).unwrap(), ada());
 }
 
 #[test]
@@ -459,11 +470,13 @@ impl federation::AccountResolvers for Subgraph {
     fn score(
         &self,
         _: &Ctx<'_>,
-        parent: federation::Account,
+        parent: federation::AccountRef<'_>,
         args: federation::AccountScoreArgs,
     ) -> Result<Option<i32>, Error> {
         #[allow(clippy::cast_possible_truncation)]
-        Ok(parent.balance.map(|b| b as i32 * args.scale.unwrap_or(1)))
+        Ok(parent
+            .balance()?
+            .map(|b| b as i32 * args.scale.unwrap_or(1)))
     }
 }
 

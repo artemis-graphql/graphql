@@ -299,7 +299,7 @@ impl Config {
     ///     .schema_str("s.graphql", "type Query { me: User } type User { id: ID! name: String! }")
     ///     .config(Config::new().resolve("User.name"))
     ///     .render()?;
-    /// assert!(code.contains("fn name(&self, ctx: &Ctx<'_>, parent: User) -> Result<String, Error>;"));
+    /// assert!(code.contains("fn name(&self, ctx: &Ctx<'_>, parent: UserRef<'_>) -> Result<String, Error>;"));
     /// # Ok::<(), artemis_codegenerator::CodegenError>(())
     /// ```
     pub fn resolve(mut self, coordinate: impl Into<String>) -> Self {

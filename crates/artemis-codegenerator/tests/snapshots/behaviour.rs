@@ -22,8 +22,8 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use artemis_server::{
-    Ctx, Error, FromValue, IntoValue, OrderedMap, Registration, ServerBuilder, Value, codes,
-    enum_value, input_field, input_object, unknown_enum_value,
+    Ctx, Error, FromValue, FromValueRef, IntoValue, OrderedMap, Registration, ServerBuilder, Value,
+    codes, enum_value, input_field, input_field_ref, input_object, unknown_enum_value,
 };
 
 // ----------------------------------------------------------------------
@@ -261,14 +261,62 @@ impl IntoValue for Person {
     }
 }
 
-impl FromValue for Person {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Person")?;
+impl Person {
+    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
         Ok(Self {
             id: input_field(object, "Person", "id")?,
             name: input_field(object, "Person", "name")?,
             greeting: input_field(object, "Person", "greeting")?,
         })
+    }
+}
+
+impl FromValue for Person {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_object(input_object(value, "Person")?)
+    }
+}
+
+/// A borrowed view of a [`Person`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct PersonRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> PersonRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Person", "id")
+    }
+
+    /// Read the field `name`.
+    pub fn name(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Person", "name")
+    }
+
+    /// Read the field `greeting`.
+    pub fn greeting(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Person", "greeting")
+    }
+}
+
+impl<'a> FromValueRef<'a> for PersonRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Person")? })
+    }
+}
+
+impl<'a> From<PersonRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: PersonRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl<'a> TryFrom<PersonRef<'a>> for Person {
+    type Error = Error;
+
+    fn try_from(value: PersonRef<'a>) -> Result<Self, Error> {
+        Self::from_object(value.object)
     }
 }
 
@@ -684,7 +732,7 @@ pub trait MutationResolvers {
 /// Resolvers of `Person`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait PersonResolvers {
     /// Resolves `Person.friend: Person`.
-    fn friend(&self, ctx: &Ctx<'_>, parent: Person) -> Result<Option<Person>, Error>;
+    fn friend(&self, ctx: &Ctx<'_>, parent: PersonRef<'_>) -> Result<Option<Person>, Error>;
 }
 
 /// Resolvers of `Query`: every root field. A method missing from the implementation, or with the wrong signature, is a compile error.
@@ -854,7 +902,7 @@ where
     R: PersonResolvers + Send + Sync + 'static,
 {
     builder.resolver("Person", "friend", move |ctx| {
-        resolvers.friend(&ctx, Person::from_value(ctx.parent())?)
+        resolvers.friend(&ctx, PersonRef::from_value_ref(ctx.parent())?)
     })
 }
 

@@ -22,8 +22,9 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use artemis_server::{
-    Ctx, EntityCtx, Error, FromValue, IntoValue, OrderedMap, Registration, Representation,
-    ServerBuilder, Value, codes, enum_value, input_field, input_object, unknown_enum_value,
+    Ctx, EntityCtx, Error, FromValue, FromValueRef, IntoValue, OrderedMap, Registration,
+    Representation, ServerBuilder, Value, codes, enum_value, input_field, input_field_ref,
+    input_object, unknown_enum_value,
 };
 
 // ----------------------------------------------------------------------
@@ -211,9 +212,8 @@ impl IntoValue for Listing {
     }
 }
 
-impl FromValue for Listing {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Listing")?;
+impl Listing {
+    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
         Ok(Self {
             id: input_field(object, "Listing", "id")?,
             sku: input_field(object, "Listing", "sku")?,
@@ -225,6 +225,85 @@ impl FromValue for Listing {
             price: input_field(object, "Listing", "price")?,
             author_id: input_field(object, "Listing", "authorId")?,
         })
+    }
+}
+
+impl FromValue for Listing {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_object(input_object(value, "Listing")?)
+    }
+}
+
+/// A borrowed view of a [`Listing`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct ListingRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> ListingRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Listing", "id")
+    }
+
+    /// Read the field `sku`.
+    pub fn sku(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Listing", "sku")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Listing", "title")
+    }
+
+    /// Read the field `description`.
+    pub fn description(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Listing", "description")
+    }
+
+    /// Read the field `category`.
+    pub fn category(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Listing", "category")
+    }
+
+    /// Read the field `currency`.
+    pub fn currency(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Listing", "currency")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<ListingStatus, Error> {
+        input_field(self.object, "Listing", "status")
+    }
+
+    /// Read the field `price`.
+    pub fn price(self) -> Result<i32, Error> {
+        input_field(self.object, "Listing", "price")
+    }
+
+    /// Not in the schema: carried in the object value as `authorId` for resolvers to read (`Config::extra_field`).
+    pub fn author_id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Listing", "authorId")
+    }
+}
+
+impl<'a> FromValueRef<'a> for ListingRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Listing")? })
+    }
+}
+
+impl<'a> From<ListingRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: ListingRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl<'a> TryFrom<ListingRef<'a>> for Listing {
+    type Error = Error;
+
+    fn try_from(value: ListingRef<'a>) -> Result<Self, Error> {
+        Self::from_object(value.object)
     }
 }
 
@@ -252,15 +331,68 @@ impl IntoValue for Product {
     }
 }
 
-impl FromValue for Product {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Product")?;
+impl Product {
+    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
         Ok(Self {
             id: input_field(object, "Product", "id")?,
             name: input_field(object, "Product", "name")?,
             price: input_field(object, "Product", "price")?,
             author_id: input_field(object, "Product", "authorId")?,
         })
+    }
+}
+
+impl FromValue for Product {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_object(input_object(value, "Product")?)
+    }
+}
+
+/// A borrowed view of a [`Product`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct ProductRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> ProductRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Product", "id")
+    }
+
+    /// Read the field `name`.
+    pub fn name(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Product", "name")
+    }
+
+    /// Read the field `price`.
+    pub fn price(self) -> Result<i32, Error> {
+        input_field(self.object, "Product", "price")
+    }
+
+    /// Not in the schema: carried in the object value as `authorId` for resolvers to read (`Config::extra_field`).
+    pub fn author_id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Product", "authorId")
+    }
+}
+
+impl<'a> FromValueRef<'a> for ProductRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Product")? })
+    }
+}
+
+impl<'a> From<ProductRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: ProductRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl<'a> TryFrom<ProductRef<'a>> for Product {
+    type Error = Error;
+
+    fn try_from(value: ProductRef<'a>) -> Result<Self, Error> {
+        Self::from_object(value.object)
     }
 }
 
@@ -353,22 +485,22 @@ pub type ResolverFuture<T> = Pin<Box<dyn Future<Output = Result<T, Error>> + Sen
 /// Resolvers of `Listing`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait ListingResolvers {
     /// Resolves `Listing.summary: String!`.
-    fn summary(&self, ctx: &Ctx<'_>, parent: Listing) -> Result<String, Error>;
+    fn summary(&self, ctx: &Ctx<'_>, parent: ListingRef<'_>) -> Result<String, Error>;
 
     /// Resolves `Listing.badge: String!`.
-    fn badge(&self, ctx: &Ctx<'_>, parent: Listing) -> Result<String, Error>;
+    fn badge(&self, ctx: &Ctx<'_>, parent: ListingRef<'_>) -> Result<String, Error>;
 
     /// Resolves `Listing.author: Author!`.
-    fn author(&self, ctx: &Ctx<'_>, parent: Listing) -> ResolverFuture<Author>;
+    fn author(&self, ctx: &Ctx<'_>, parent: ListingRef<'_>) -> ResolverFuture<Author>;
 }
 
 /// Resolvers of `Product`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait ProductResolvers {
     /// Resolves `Product.label: String!`.
-    fn label(&self, ctx: &Ctx<'_>, parent: Product) -> Result<String, Error>;
+    fn label(&self, ctx: &Ctx<'_>, parent: ProductRef<'_>) -> Result<String, Error>;
 
     /// Resolves `Product.author: Author!`.
-    fn author(&self, ctx: &Ctx<'_>, parent: Product) -> ResolverFuture<Author>;
+    fn author(&self, ctx: &Ctx<'_>, parent: ProductRef<'_>) -> ResolverFuture<Author>;
 }
 
 /// The reference resolver of entity `Product`: resolves `_entities` representations of it by key. Return `None` for an entity that does not exist.
@@ -486,14 +618,14 @@ where
     builder
         .resolver("Listing", "summary", {
             let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.summary(&ctx, Listing::from_value(ctx.parent())?)
+            move |ctx| resolvers.summary(&ctx, ListingRef::from_value_ref(ctx.parent())?)
         })
         .resolver("Listing", "badge", {
             let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.badge(&ctx, Listing::from_value(ctx.parent())?)
+            move |ctx| resolvers.badge(&ctx, ListingRef::from_value_ref(ctx.parent())?)
         })
         .try_resolver_async("Listing", "author", move |ctx| {
-            Ok(resolvers.author(&ctx, Listing::from_value(ctx.parent())?))
+            Ok(resolvers.author(&ctx, ListingRef::from_value_ref(ctx.parent())?))
         })
 }
 
@@ -505,10 +637,10 @@ where
     builder
         .resolver("Product", "label", {
             let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.label(&ctx, Product::from_value(ctx.parent())?)
+            move |ctx| resolvers.label(&ctx, ProductRef::from_value_ref(ctx.parent())?)
         })
         .try_resolver_async("Product", "author", move |ctx| {
-            Ok(resolvers.author(&ctx, Product::from_value(ctx.parent())?))
+            Ok(resolvers.author(&ctx, ProductRef::from_value_ref(ctx.parent())?))
         })
 }
 

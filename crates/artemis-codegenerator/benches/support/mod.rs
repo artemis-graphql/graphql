@@ -31,8 +31,8 @@ use artemis_server::{Ctx, EntityCtx, Error, Request, Server, ServerBuilder, Valu
 pub mod generated;
 
 use generated::{
-    Author, Listing, ListingStatus, Product, ProductKey, QueryListingsArgs, QueryProductArgs,
-    QueryProductsArgs, ResolverFuture,
+    Author, Listing, ListingRef, ListingStatus, Product, ProductKey, ProductRef, QueryListingsArgs,
+    QueryProductArgs, QueryProductsArgs, ResolverFuture,
 };
 
 pub const SDL: &str = include_str!("../../tests/fixtures/bench_runtime.graphql");
@@ -428,14 +428,15 @@ impl generated::QueryResolvers for Generated {
 }
 
 impl generated::ProductResolvers for Generated {
-    fn label(&self, _: &Ctx<'_>, parent: Product) -> Result<String, Error> {
-        Ok(label(&parent.name, i64::from(parent.price)))
+    fn label(&self, _: &Ctx<'_>, parent: ProductRef<'_>) -> Result<String, Error> {
+        Ok(label(parent.name()?, i64::from(parent.price()?)))
     }
 
-    fn author(&self, ctx: &Ctx<'_>, parent: Product) -> ResolverFuture<Author> {
+    fn author(&self, ctx: &Ctx<'_>, parent: ProductRef<'_>) -> ResolverFuture<Author> {
         let loader = ctx.loader::<String, AuthorLoader>();
+        let id = parent.author_id().map(str::to_owned);
         Box::pin(async move {
-            let id = parent.author_id;
+            let id = id?;
             let author = loader?.load(id.clone()).await?;
             author
                 .map(|a| Author {
@@ -448,18 +449,19 @@ impl generated::ProductResolvers for Generated {
 }
 
 impl generated::ListingResolvers for Generated {
-    fn summary(&self, _: &Ctx<'_>, parent: Listing) -> Result<String, Error> {
-        Ok(summary(&parent.title, &parent.category))
+    fn summary(&self, _: &Ctx<'_>, parent: ListingRef<'_>) -> Result<String, Error> {
+        Ok(summary(parent.title()?, parent.category()?))
     }
 
-    fn badge(&self, _: &Ctx<'_>, parent: Listing) -> Result<String, Error> {
-        Ok(badge(&parent.currency, i64::from(parent.price)))
+    fn badge(&self, _: &Ctx<'_>, parent: ListingRef<'_>) -> Result<String, Error> {
+        Ok(badge(parent.currency()?, i64::from(parent.price()?)))
     }
 
-    fn author(&self, ctx: &Ctx<'_>, parent: Listing) -> ResolverFuture<Author> {
+    fn author(&self, ctx: &Ctx<'_>, parent: ListingRef<'_>) -> ResolverFuture<Author> {
         let loader = ctx.loader::<String, AuthorLoader>();
+        let id = parent.author_id().map(str::to_owned);
         Box::pin(async move {
-            let id = parent.author_id;
+            let id = id?;
             let author = loader?.load(id.clone()).await?;
             author
                 .map(|a| Author {

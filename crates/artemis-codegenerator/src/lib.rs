@@ -105,7 +105,7 @@
 //! }
 //!
 //! pub trait BookResolvers {
-//!     fn title(&self, ctx: &Ctx<'_>, parent: Book, args: BookTitleArgs) -> Result<String, Error>;
+//!     fn title(&self, ctx: &Ctx<'_>, parent: BookRef<'_>, args: BookTitleArgs) -> Result<String, Error>;
 //! }
 //!
 //! pub trait QueryResolvers {
@@ -133,8 +133,8 @@
 //! }
 //!
 //! impl schema::BookResolvers for Library {
-//!     fn title(&self, ctx: &Ctx<'_>, parent: schema::Book, args: schema::BookTitleArgs) -> Result<String, Error> {
-//!         let title = ctx.try_data::<Shelf>()?.title(&parent.id);
+//!     fn title(&self, ctx: &Ctx<'_>, parent: schema::BookRef<'_>, args: schema::BookTitleArgs) -> Result<String, Error> {
+//!         let title = ctx.try_data::<Shelf>()?.title(parent.id()?);
 //!         Ok(if args.upper == Some(true) { title.to_uppercase() } else { title })
 //!     }
 //! }
@@ -225,9 +225,8 @@
 //!     )
 //!     .render()?;
 //! assert!(code.contains("pub struct Book {"));
-//! assert!(code.contains(
-//!     "fn title(&self, ctx: &Ctx<'_>, parent: Book, args: BookTitleArgs) -> Result<String, Error>;"
-//! ));
+//! assert!(code.contains("pub struct BookRef<'a> {"));
+//! assert!(code.contains("parent: BookRef<'_>,"));
 //! assert!(code.contains("pub fn register<R: Resolvers>(resolvers: R) -> impl Registration {"));
 //! # Ok::<(), artemis_codegenerator::CodegenError>(())
 //! ```

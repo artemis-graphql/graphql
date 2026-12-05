@@ -22,8 +22,8 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use artemis_server::{
-    Ctx, FromValue, IntoValue, OrderedMap, Registration, ServerBuilder, codes, enum_value,
-    input_field, input_object, unknown_enum_value,
+    Ctx, FromValue, FromValueRef, IntoValue, OrderedMap, Registration, ServerBuilder, codes,
+    enum_value, input_field, input_field_ref, input_object, unknown_enum_value,
 };
 
 // ----------------------------------------------------------------------
@@ -451,9 +451,8 @@ impl IntoValue for Person {
 }
 
 #[allow(deprecated)]
-impl FromValue for Person {
-    fn from_value(value: &::artemis_server::Value) -> Result<Self, ::artemis_server::Error> {
-        let object = input_object(value, "Person")?;
+impl Person {
+    fn from_object(object: &OrderedMap<String, ::artemis_server::Value>) -> Result<Self, ::artemis_server::Error> {
         Ok(Self {
             id: input_field(object, "Person", "id")?,
             name: input_field(object, "Person", "name")?,
@@ -461,6 +460,12 @@ impl FromValue for Person {
             partner: input_field(object, "Person", "partner")?,
             old_name: input_field(object, "Person", "oldName")?,
         })
+    }
+}
+
+impl FromValue for Person {
+    fn from_value(value: &::artemis_server::Value) -> Result<Self, ::artemis_server::Error> {
+        Self::from_object(input_object(value, "Person")?)
     }
 }
 
@@ -473,6 +478,61 @@ impl IntoValue for Box<Person> {
 impl FromValue for Box<Person> {
     fn from_value(value: &::artemis_server::Value) -> Result<Self, ::artemis_server::Error> {
         Person::from_value(value).map(Box::new)
+    }
+}
+
+/// A borrowed view of a [`Person`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct PersonRef<'a> {
+    object: &'a OrderedMap<String, ::artemis_server::Value>,
+}
+
+#[allow(deprecated)]
+impl<'a> PersonRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, ::artemis_server::Error> {
+        input_field_ref(self.object, "Person", "id")
+    }
+
+    /// Read the field `name`.
+    pub fn name(self) -> Result<&'a str, ::artemis_server::Error> {
+        input_field_ref(self.object, "Person", "name")
+    }
+
+    /// Read the field `bestFriend`.
+    pub fn best_friend(self) -> Result<::core::option::Option<Box<Person>>, ::artemis_server::Error> {
+        input_field(self.object, "Person", "bestFriend")
+    }
+
+    /// Read the field `partner`.
+    pub fn partner(self) -> Result<::core::option::Option<Box<Named>>, ::artemis_server::Error> {
+        input_field(self.object, "Person", "partner")
+    }
+
+    /// Read the field `oldName`.
+    #[deprecated(note = "Use `name`.")]
+    pub fn old_name(self) -> Result<::core::option::Option<&'a str>, ::artemis_server::Error> {
+        input_field_ref(self.object, "Person", "oldName")
+    }
+}
+
+impl<'a> FromValueRef<'a> for PersonRef<'a> {
+    fn from_value_ref(value: &'a ::artemis_server::Value) -> Result<Self, ::artemis_server::Error> {
+        Ok(Self { object: input_object(value, "Person")? })
+    }
+}
+
+impl<'a> From<PersonRef<'a>> for &'a OrderedMap<String, ::artemis_server::Value> {
+    fn from(value: PersonRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl<'a> TryFrom<PersonRef<'a>> for Person {
+    type Error = ::artemis_server::Error;
+
+    fn try_from(value: PersonRef<'a>) -> Result<Self, ::artemis_server::Error> {
+        Self::from_object(value.object)
     }
 }
 
@@ -546,13 +606,18 @@ impl IntoValue for Tree {
     }
 }
 
-impl FromValue for Tree {
-    fn from_value(value: &::artemis_server::Value) -> Result<Self, ::artemis_server::Error> {
-        let object = input_object(value, "Tree")?;
+impl Tree {
+    fn from_object(object: &OrderedMap<String, ::artemis_server::Value>) -> Result<Self, ::artemis_server::Error> {
         Ok(Self {
             value: input_field(object, "Tree", "value")?,
             parent: input_field(object, "Tree", "parent")?,
         })
+    }
+}
+
+impl FromValue for Tree {
+    fn from_value(value: &::artemis_server::Value) -> Result<Self, ::artemis_server::Error> {
+        Self::from_object(input_object(value, "Tree")?)
     }
 }
 
@@ -565,6 +630,44 @@ impl IntoValue for Box<Tree> {
 impl FromValue for Box<Tree> {
     fn from_value(value: &::artemis_server::Value) -> Result<Self, ::artemis_server::Error> {
         Tree::from_value(value).map(Box::new)
+    }
+}
+
+/// A borrowed view of a [`Tree`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct TreeRef<'a> {
+    object: &'a OrderedMap<String, ::artemis_server::Value>,
+}
+
+impl TreeRef<'_> {
+    /// Read the field `value`.
+    pub fn value(self) -> Result<::core::option::Option<i32>, ::artemis_server::Error> {
+        input_field(self.object, "Tree", "value")
+    }
+
+    /// Read the field `parent`.
+    pub fn parent(self) -> Result<::core::option::Option<Box<Tree>>, ::artemis_server::Error> {
+        input_field(self.object, "Tree", "parent")
+    }
+}
+
+impl<'a> FromValueRef<'a> for TreeRef<'a> {
+    fn from_value_ref(value: &'a ::artemis_server::Value) -> Result<Self, ::artemis_server::Error> {
+        Ok(Self { object: input_object(value, "Tree")? })
+    }
+}
+
+impl<'a> From<TreeRef<'a>> for &'a OrderedMap<String, ::artemis_server::Value> {
+    fn from(value: TreeRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl<'a> TryFrom<TreeRef<'a>> for Tree {
+    type Error = ::artemis_server::Error;
+
+    fn try_from(value: TreeRef<'a>) -> Result<Self, ::artemis_server::Error> {
+        Self::from_object(value.object)
     }
 }
 
@@ -984,7 +1087,7 @@ pub trait PersonResolvers {
     fn friends(
         &self,
         ctx: &Ctx<'_>,
-        parent: Person,
+        parent: PersonRef<'_>,
     ) -> Result<Vec<Person>, ::artemis_server::Error>;
 }
 
@@ -1094,7 +1197,7 @@ pub trait QueryResolvers {
 /// Resolvers of `Tree`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait TreeResolvers {
     /// Resolves `Tree.children: [Tree!]!`.
-    fn children(&self, ctx: &Ctx<'_>, parent: Tree) -> ResolverFuture<Vec<Tree>>;
+    fn children(&self, ctx: &Ctx<'_>, parent: TreeRef<'_>) -> ResolverFuture<Vec<Tree>>;
 }
 
 /// Every resolver trait of the schema: [`register`] takes one value implementing all of them. A missing trait implementation is a compile error at the `register` call naming the trait.
@@ -1295,7 +1398,7 @@ where
     R: PersonResolvers + Send + Sync + 'static,
 {
     builder.resolver("Person", "friends", move |ctx| {
-        resolvers.friends(&ctx, Person::from_value(ctx.parent())?)
+        resolvers.friends(&ctx, PersonRef::from_value_ref(ctx.parent())?)
     })
 }
 
@@ -1383,7 +1486,7 @@ where
     R: TreeResolvers + Send + Sync + 'static,
 {
     builder.try_resolver_async("Tree", "children", move |ctx| {
-        Ok(resolvers.children(&ctx, Tree::from_value(ctx.parent())?))
+        Ok(resolvers.children(&ctx, TreeRef::from_value_ref(ctx.parent())?))
     })
 }
 

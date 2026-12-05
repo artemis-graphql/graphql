@@ -22,8 +22,8 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use artemis_server::{
-    Ctx, EntityCtx, Error, FromValue, IntoValue, OrderedMap, Registration, Representation,
-    ServerBuilder, Value, codes, input_field, input_object,
+    Ctx, EntityCtx, Error, FromValue, FromValueRef, IntoValue, OrderedMap, Registration,
+    Representation, ServerBuilder, Value, codes, input_field, input_object,
 };
 
 // ----------------------------------------------------------------------
@@ -45,13 +45,56 @@ impl IntoValue for Account {
     }
 }
 
-impl FromValue for Account {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Account")?;
+impl Account {
+    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
         Ok(Self {
             uid: input_field(object, "Account", "uid")?,
             balance: input_field(object, "Account", "balance")?,
         })
+    }
+}
+
+impl FromValue for Account {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_object(input_object(value, "Account")?)
+    }
+}
+
+/// A borrowed view of a [`Account`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct AccountRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl AccountRef<'_> {
+    /// Read the field `uid`.
+    pub fn uid(self) -> Result<i32, Error> {
+        input_field(self.object, "Account", "uid")
+    }
+
+    /// Read the field `balance`.
+    pub fn balance(self) -> Result<Option<f64>, Error> {
+        input_field(self.object, "Account", "balance")
+    }
+}
+
+impl<'a> FromValueRef<'a> for AccountRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Account")? })
+    }
+}
+
+impl<'a> From<AccountRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: AccountRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl<'a> TryFrom<AccountRef<'a>> for Account {
+    type Error = Error;
+
+    fn try_from(value: AccountRef<'a>) -> Result<Self, Error> {
+        Self::from_object(value.object)
     }
 }
 
@@ -380,7 +423,7 @@ pub trait AccountResolvers {
     fn score(
         &self,
         ctx: &Ctx<'_>,
-        parent: Account,
+        parent: AccountRef<'_>,
         args: AccountScoreArgs,
     ) -> Result<Option<i32>, Error>;
 }
@@ -512,7 +555,9 @@ where
     R: AccountResolvers + Send + Sync + 'static,
 {
     builder.resolver("Account", "score", move |ctx| {
-        resolvers.score(&ctx, Account::from_value(ctx.parent())?, AccountScoreArgs::from_ctx(&ctx)?)
+        let parent = AccountRef::from_value_ref(ctx.parent())?;
+        let args = AccountScoreArgs::from_ctx(&ctx)?;
+        resolvers.score(&ctx, parent, args)
     })
 }
 

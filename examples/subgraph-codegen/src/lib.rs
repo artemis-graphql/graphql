@@ -42,8 +42,8 @@ pub use artemis_example_subgraph::{
 include!(concat!(env!("OUT_DIR"), "/artemis_schema.rs"));
 
 use schema::{
-    MutationRestockArgs, Product, ProductKey, QueryProductArgs, QueryProductsArgs, ResolverFuture,
-    Warehouse,
+    MutationRestockArgs, Product, ProductKey, ProductRef, QueryProductArgs, QueryProductsArgs,
+    ResolverFuture, Warehouse,
 };
 
 /// An instant, in seconds since the Unix epoch: the Rust type of the
@@ -134,10 +134,11 @@ impl schema::MutationResolvers for InventoryResolvers {
 impl schema::ProductResolvers for InventoryResolvers {
     /// A product's warehouse, batched per level by the warehouse loader;
     /// the parent carries the warehouse code (`Config::extra_field`).
-    fn warehouse(&self, ctx: &Ctx<'_>, parent: Product) -> ResolverFuture<Warehouse> {
+    fn warehouse(&self, ctx: &Ctx<'_>, parent: ProductRef<'_>) -> ResolverFuture<Warehouse> {
         let loader = ctx.loader::<String, WarehouseLoader>();
+        let code = parent.warehouse_code().map(str::to_owned);
         Box::pin(async move {
-            let code = parent.warehouse_code;
+            let code = code?;
             let warehouse = loader?.load(code.clone()).await?;
             let warehouse = warehouse
                 .ok_or_else(|| Error::internal_message(format!("warehouse {code} is missing")))?;

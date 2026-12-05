@@ -20,7 +20,8 @@
 
 use std::sync::Arc;
 use artemis_server::{
-    Ctx, Error, FromValue, IntoValue, Registration, ServerBuilder, Value, input_field, input_object,
+    Ctx, Error, FromValue, FromValueRef, IntoValue, OrderedMap, Registration, ServerBuilder, Value,
+    input_field, input_field_ref, input_object,
 };
 
 // ----------------------------------------------------------------------
@@ -40,12 +41,50 @@ impl IntoValue for Book {
     }
 }
 
-impl FromValue for Book {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Book")?;
+impl Book {
+    fn from_object(object: &OrderedMap<String, Value>) -> Result<Self, Error> {
         Ok(Self {
             id: input_field(object, "Book", "id")?,
         })
+    }
+}
+
+impl FromValue for Book {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_object(input_object(value, "Book")?)
+    }
+}
+
+/// A borrowed view of a [`Book`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct BookRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> BookRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Book", "id")
+    }
+}
+
+impl<'a> FromValueRef<'a> for BookRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Book")? })
+    }
+}
+
+impl<'a> From<BookRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: BookRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl<'a> TryFrom<BookRef<'a>> for Book {
+    type Error = Error;
+
+    fn try_from(value: BookRef<'a>) -> Result<Self, Error> {
+        Self::from_object(value.object)
     }
 }
 
@@ -94,7 +133,12 @@ impl QueryBookArgs {
 /// Resolvers of `Book`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait BookResolvers {
     /// Resolves `Book.title: String!`.
-    fn title(&self, ctx: &Ctx<'_>, parent: Book, args: BookTitleArgs) -> Result<String, Error>;
+    fn title(
+        &self,
+        ctx: &Ctx<'_>,
+        parent: BookRef<'_>,
+        args: BookTitleArgs,
+    ) -> Result<String, Error>;
 }
 
 /// Resolvers of `Query`: every root field. A method missing from the implementation, or with the wrong signature, is a compile error.
@@ -125,7 +169,9 @@ where
     R: BookResolvers + Send + Sync + 'static,
 {
     builder.resolver("Book", "title", move |ctx| {
-        resolvers.title(&ctx, Book::from_value(ctx.parent())?, BookTitleArgs::from_ctx(&ctx)?)
+        let parent = BookRef::from_value_ref(ctx.parent())?;
+        let args = BookTitleArgs::from_ctx(&ctx)?;
+        resolvers.title(&ctx, parent, args)
     })
 }
 

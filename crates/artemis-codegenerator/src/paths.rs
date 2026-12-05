@@ -27,6 +27,7 @@ pub(crate) enum Rt {
     Ctx,
     EntityCtx,
     FromValue,
+    FromValueRef,
     IntoValue,
     Registration,
     Representation,
@@ -34,13 +35,14 @@ pub(crate) enum Rt {
     OrderedMap,
     Codes,
     InputField,
+    InputFieldRef,
     InputObject,
     EnumValue,
     UnknownEnumValue,
 }
 
 impl Rt {
-    const ALL: [Self; 25] = [
+    const ALL: [Self; 27] = [
         Self::Option,
         Self::Vec,
         Self::String,
@@ -56,6 +58,7 @@ impl Rt {
         Self::Ctx,
         Self::EntityCtx,
         Self::FromValue,
+        Self::FromValueRef,
         Self::IntoValue,
         Self::Registration,
         Self::Representation,
@@ -63,6 +66,7 @@ impl Rt {
         Self::OrderedMap,
         Self::Codes,
         Self::InputField,
+        Self::InputFieldRef,
         Self::InputObject,
         Self::EnumValue,
         Self::UnknownEnumValue,
@@ -87,6 +91,7 @@ impl Rt {
             Self::Ctx => ("Ctx", "::artemis_server::Ctx", true),
             Self::EntityCtx => ("EntityCtx", "::artemis_server::EntityCtx", true),
             Self::FromValue => ("FromValue", "::artemis_server::FromValue", true),
+            Self::FromValueRef => ("FromValueRef", "::artemis_server::FromValueRef", true),
             Self::IntoValue => ("IntoValue", "::artemis_server::IntoValue", true),
             Self::Registration => ("Registration", "::artemis_server::Registration", true),
             Self::Representation => ("Representation", "::artemis_server::Representation", true),
@@ -94,6 +99,7 @@ impl Rt {
             Self::OrderedMap => ("OrderedMap", "::artemis_server::OrderedMap", true),
             Self::Codes => ("codes", "::artemis_server::codes", true),
             Self::InputField => ("input_field", "::artemis_server::input_field", true),
+            Self::InputFieldRef => ("input_field_ref", "::artemis_server::input_field_ref", true),
             Self::InputObject => ("input_object", "::artemis_server::input_object", true),
             Self::EnumValue => ("enum_value", "::artemis_server::enum_value", true),
             Self::UnknownEnumValue => (
@@ -145,7 +151,7 @@ impl Paths {
             if self.qualified[i] {
                 // Conversion traits are used with method syntax, so they
                 // must be in scope even when their name is taken.
-                if matches!(rt, Rt::FromValue | Rt::IntoValue) {
+                if matches!(rt, Rt::FromValue | Rt::FromValueRef | Rt::IntoValue) {
                     std.push(format!("use artemis_server::{short} as _;"));
                 }
                 continue;

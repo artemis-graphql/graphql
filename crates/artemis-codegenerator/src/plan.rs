@@ -28,6 +28,10 @@ pub(crate) struct FieldItem {
     pub(crate) key: String,
     pub(crate) rust: String,
     pub(crate) ty: String,
+    /// Borrowed return type for `{Type}Ref<'a>` accessors (e.g. `&'a str` or
+    /// `Option<&'a str>`) when the field can be read via `input_field_ref`
+    /// without allocating.
+    pub(crate) ref_ty: Option<String>,
     pub(crate) docs: Vec<String>,
     pub(crate) deprecated: Option<String>,
     pub(crate) default: Option<Value>,
@@ -70,6 +74,9 @@ pub(crate) struct StructItem {
     /// `Box<Self>` appears in a recursive type: implement the conversions
     /// for it.
     pub(crate) boxed: bool,
+    /// Name of the borrowed parent view `{Type}Ref<'a>` generated alongside
+    /// this struct when it has a `{Type}Resolvers` trait.
+    pub(crate) parent_ref: Option<String>,
 }
 
 #[derive(Debug)]
@@ -124,11 +131,20 @@ pub(crate) struct Method {
     pub(crate) is_async: bool,
 }
 
+/// How a field-resolver trait receives its parent value.
+#[derive(Debug)]
+pub(crate) enum ParentParam {
+    /// Generated borrowed view `{Type}Ref<'_>` over the parent `Value`.
+    Borrowed(String),
+    /// Owned type (for `Config::map_type`) decoded via `FromValue`.
+    Owned(String),
+}
+
 #[derive(Debug)]
 pub(crate) enum TraitKind {
-    /// Field resolvers; `parent` is the parent type (`None` for roots).
+    /// Field resolvers; `parent` is `None` for roots.
     Fields {
-        parent: Option<String>,
+        parent: Option<ParentParam>,
         methods: Vec<Method>,
     },
     /// The reference resolver of an entity.
@@ -295,6 +311,7 @@ pub(crate) fn plan(
 struct Aux {
     args: HashMap<String, String>,
     fields_trait: Option<(String, String)>,
+    parent_ref: Option<String>,
     entity_trait: Option<(String, String)>,
     key: Option<String>,
 }
@@ -740,6 +757,9 @@ impl<'a> Planner<'a> {
                     let name = self.types.claim(&format!("{rust}Resolvers"));
                     let func = self.fns.claim(&format!("register_{}", snake_case(&rust)));
                     entry.fields_trait = Some((name, func));
+                    if self.model.root_operation(&t.name).is_none() && !self.mapped(&t.name) {
+                        entry.parent_ref = Some(self.types.claim(&format!("{rust}Ref")));
+                    }
                 }
             }
             if matches!(t.kind, Kind::Object | Kind::Interface) && t.is_resolvable_entity() {
@@ -808,6 +828,56 @@ impl<'a> Planner<'a> {
         }
     }
 
+    /// Borrowed return type for a `{Type}Ref<'a>` accessor when the GraphQL
+    /// field can be read zero-copy via `input_field_ref`.
+    fn ref_ty_for_graphql(&self, ty: &TypeRef) -> Option<String> {
+        let (non_null, inner) = match ty {
+            TypeRef::NonNull(inner) => (true, inner.as_ref()),
+            other => (false, other),
+        };
+        let TypeRef::Named(name) = inner else {
+            return None;
+        };
+        let borrowed = if matches!(name.as_str(), "String" | "ID")
+            && !self.config.scalars.contains_key(name)
+        {
+            "&'a str".to_owned()
+        } else if let Some(scalar) = self.config.scalars.get(name)
+            && matches!(
+                scalar.rust_type.trim(),
+                "Value" | "artemis_server::Value" | "::artemis_server::Value"
+            )
+        {
+            format!("&'a {}", self.paths().get(Rt::Value))
+        } else {
+            return None;
+        };
+        Some(if non_null {
+            borrowed
+        } else {
+            format!("{}<{borrowed}>", self.paths().get(Rt::Option))
+        })
+    }
+
+    /// Borrowed return type for a `Config::extra_field` on `{Type}Ref<'a>`.
+    fn ref_ty_for_extra(&self, rust_type: &str) -> Option<String> {
+        match rust_type.trim() {
+            "String" | "::std::string::String" => Some("&'a str".to_owned()),
+            "Option<String>" | "Option<::std::string::String>" => {
+                Some(format!("{}<&'a str>", self.paths().get(Rt::Option)))
+            }
+            "Value" | "artemis_server::Value" | "::artemis_server::Value" => {
+                Some(format!("&'a {}", self.paths().get(Rt::Value)))
+            }
+            "Option<Value>" | "Option<artemis_server::Value>" => Some(format!(
+                "{}<&'a {}>",
+                self.paths().get(Rt::Option),
+                self.paths().get(Rt::Value)
+            )),
+            _ => None,
+        }
+    }
+
     // ------------------------------------------------------------------
     // Items
     // ------------------------------------------------------------------
@@ -867,6 +937,7 @@ impl<'a> Planner<'a> {
                     key: v.name.clone(),
                     rust,
                     ty: self.ty(&ty, boxed),
+                    ref_ty: None,
                     docs,
                     deprecated: v.deprecated.clone(),
                     default: v.default.as_ref().map(|(value, _)| value.clone()),
@@ -958,10 +1029,12 @@ impl<'a> Planner<'a> {
                             fields: self.input_fields(t, &t.input_fields, t.one_of, "field"),
                             one_of: t.one_of,
                             boxed: self.boxed_types.contains(&t.name),
+                            parent_ref: None,
                         });
                     }
                     Kind::Object => {
                         let is_root = self.model.root_operation(&t.name).is_some();
+                        let has_ref = aux[&t.name].parent_ref.is_some();
                         let mut namer = Namer::snake();
                         let mut fields: Vec<FieldItem> = t
                             .fields
@@ -976,6 +1049,9 @@ impl<'a> Planner<'a> {
                                     key: f.name.clone(),
                                     rust: namer.claim(&rust_field_ident(&snake_case(&f.name))),
                                     ty: self.ty(&f.ty, boxed),
+                                    ref_ty: has_ref
+                                        .then(|| self.ref_ty_for_graphql(&f.ty))
+                                        .flatten(),
                                     docs,
                                     deprecated: f.deprecated.clone(),
                                     default: None,
@@ -992,6 +1068,9 @@ impl<'a> Planner<'a> {
                                 key: extra.key.clone(),
                                 rust: namer.claim(&rust_field_ident(&snake_case(&extra.key))),
                                 ty: extra.rust_type.clone(),
+                                ref_ty: has_ref
+                                    .then(|| self.ref_ty_for_extra(&extra.rust_type))
+                                    .flatten(),
                                 docs: vec![format!(
                                     "Not in the schema: carried in the object value as `{}` for resolvers to read (`Config::extra_field`).",
                                     extra.key
@@ -1024,6 +1103,7 @@ impl<'a> Planner<'a> {
                                 fields,
                                 one_of: false,
                                 boxed: self.boxed_types.contains(&t.name),
+                                parent_ref: aux[&t.name].parent_ref.clone(),
                             });
                         }
                     }
@@ -1144,7 +1224,13 @@ impl<'a> Planner<'a> {
                 t.name
             )],
             kind: TraitKind::Fields {
-                parent: (!is_root).then(|| rust.clone()),
+                parent: if is_root {
+                    None
+                } else if let Some(ref_name) = &aux.parent_ref {
+                    Some(ParentParam::Borrowed(ref_name.clone()))
+                } else {
+                    Some(ParentParam::Owned(rust.clone()))
+                },
                 methods,
             },
         });
@@ -1344,6 +1430,7 @@ impl<'a> Planner<'a> {
                 key: name.to_owned(),
                 rust: namer.claim(&rust_field_ident(&snake_case(name))),
                 ty,
+                ref_ty: None,
                 docs: Vec::new(),
                 deprecated: None,
                 default: None,
