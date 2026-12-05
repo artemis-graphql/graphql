@@ -138,10 +138,19 @@ struct FieldEntry<'a> {
     field_def: Option<FieldDef>,
 }
 
+/// Explicit comparison state for a canonical pair `(frag_a, frag_b)` in
+/// [`MergeValidator`]. `Always` (non-mutually-exclusive) subsumes
+/// `MutuallyExclusiveOnly`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PairComparisonState {
+    MutuallyExclusiveOnly,
+    Always,
+}
+
 struct MergeValidator<'a> {
     schema: &'a Schema,
     fragments: &'a HashMap<&'a str, &'a ast::FragmentDefinition>,
-    compared_fragment_pairs: HashSet<(&'a str, &'a str, bool)>,
+    compared_fragment_pairs: HashMap<(&'a str, &'a str), PairComparisonState>,
     errors: Vec<(String, ast::Span)>,
 }
 
@@ -149,7 +158,7 @@ fn overlapping_fields_can_be_merged(ctx: &mut ValidationContext<'_>) {
     let mut validator = MergeValidator {
         schema: ctx.schema,
         fragments: &ctx.fragments,
-        compared_fragment_pairs: HashSet::new(),
+        compared_fragment_pairs: HashMap::new(),
         errors: Vec::new(),
     };
 
@@ -191,8 +200,18 @@ impl<'a> MergeValidator<'a> {
             self.errors.push((conflict.reason, conflict.span));
         }
 
-        // Recurse into direct child selection sets so every selection set in the
-        // document is checked even if not merged with another field.
+        // Recurse into direct child field selection sets (walking through inline
+        // fragments without re-running `find_conflicts_within_selection_set` on
+        // the inline fragment itself, since `collect_fields_rec` already flattened
+        // it into the enclosing selection set).
+        self.check_child_selection_sets(parent_type, ss);
+    }
+
+    fn check_child_selection_sets(
+        &mut self,
+        parent_type: Option<&'a str>,
+        ss: &'a ast::SelectionSet,
+    ) {
         for sel in &ss.selections {
             match sel {
                 ast::Selection::Field(f) => {
@@ -214,7 +233,7 @@ impl<'a> MergeValidator<'a> {
                             .map(TypeDef::name),
                         None => parent_type,
                     };
-                    self.check_selection_set_recursive(next_parent, &inline.selection_set);
+                    self.check_child_selection_sets(next_parent, &inline.selection_set);
                 }
                 ast::Selection::FragmentSpread(_) => {}
             }
@@ -369,20 +388,27 @@ impl<'a> MergeValidator<'a> {
             return;
         }
         let key = if frag_name_a <= frag_name_b {
-            (
-                frag_name_a,
-                frag_name_b,
-                parent_fields_are_mutually_exclusive,
-            )
+            (frag_name_a, frag_name_b)
         } else {
-            (
-                frag_name_b,
-                frag_name_a,
-                parent_fields_are_mutually_exclusive,
-            )
+            (frag_name_b, frag_name_a)
         };
-        if !self.compared_fragment_pairs.insert(key) {
-            return;
+        let requested = if parent_fields_are_mutually_exclusive {
+            PairComparisonState::MutuallyExclusiveOnly
+        } else {
+            PairComparisonState::Always
+        };
+        match (self.compared_fragment_pairs.get(&key).copied(), requested) {
+            // `Always` already covers both `Always` and `MutuallyExclusiveOnly`.
+            (Some(PairComparisonState::Always), _)
+            | (
+                Some(PairComparisonState::MutuallyExclusiveOnly),
+                PairComparisonState::MutuallyExclusiveOnly,
+            ) => return,
+            // First comparison, or upgrading `MutuallyExclusiveOnly` -> `Always`.
+            (None, _)
+            | (Some(PairComparisonState::MutuallyExclusiveOnly), PairComparisonState::Always) => {
+                self.compared_fragment_pairs.insert(key, requested);
+            }
         }
 
         let (Some(&frag_a), Some(&frag_b)) = (
@@ -444,11 +470,7 @@ impl<'a> MergeValidator<'a> {
             }
             for i in 0..entries.len() {
                 for j in (i + 1)..entries.len() {
-                    if let Some(c) =
-                        self.find_conflict(false, response_name, &entries[i], &entries[j])
-                    {
-                        conflicts.push(c);
-                    }
+                    self.find_conflicts(false, response_name, &entries[i], &entries[j], conflicts);
                 }
             }
         }
@@ -465,14 +487,13 @@ impl<'a> MergeValidator<'a> {
             if let Some(entries_b) = map_b.get(response_name) {
                 for ea in entries_a {
                     for eb in entries_b {
-                        if let Some(c) = self.find_conflict(
+                        self.find_conflicts(
                             parent_fields_are_mutually_exclusive,
                             response_name,
                             ea,
                             eb,
-                        ) {
-                            conflicts.push(c);
-                        }
+                            conflicts,
+                        );
                     }
                 }
             }
@@ -480,13 +501,14 @@ impl<'a> MergeValidator<'a> {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn find_conflict(
+    fn find_conflicts(
         &mut self,
         parent_fields_are_mutually_exclusive: bool,
         response_name: &str,
         a: &FieldEntry<'a>,
         b: &FieldEntry<'a>,
-    ) -> Option<Conflict> {
+        conflicts: &mut Vec<Conflict>,
+    ) {
         let are_mutually_exclusive = parent_fields_are_mutually_exclusive
             || match (a.parent_type, b.parent_type) {
                 (Some(pa), Some(pb)) if pa != pb => {
@@ -498,7 +520,7 @@ impl<'a> MergeValidator<'a> {
 
         if !are_mutually_exclusive {
             if a.field.name.as_str() != b.field.name.as_str() {
-                return Some(Conflict {
+                conflicts.push(Conflict {
                     reason: format!(
                         "Fields \"{response_name}\" conflict because \"{}\" and \"{}\" are different fields. Use different aliases on the fields to fetch both if this was intentional.",
                         a.field.name.as_str(),
@@ -506,14 +528,16 @@ impl<'a> MergeValidator<'a> {
                     ),
                     span: a.field.span,
                 });
+                return;
             }
             if !same_arguments(&a.field.arguments, &b.field.arguments) {
-                return Some(Conflict {
+                conflicts.push(Conflict {
                     reason: format!(
                         "Fields \"{response_name}\" conflict because they have differing arguments. Use different aliases on the fields to fetch both if this was intentional."
                     ),
                     span: a.field.span,
                 });
+                return;
             }
         }
 
@@ -521,16 +545,18 @@ impl<'a> MergeValidator<'a> {
         if let (Some(def_a), Some(def_b)) = (&a.field_def, &b.field_def)
             && do_types_conflict(self.schema, &def_a.ty, &def_b.ty)
         {
-            return Some(Conflict {
+            conflicts.push(Conflict {
                 reason: format!(
                     "Fields \"{response_name}\" conflict because they return conflicting types \"{}\" and \"{}\". Use different aliases on the fields to fetch both if this was intentional.",
                     def_a.ty, def_b.ty
                 ),
                 span: a.field.span,
             });
+            return;
         }
 
-        // Recursively check merged sub-selection sets.
+        // Recursively check merged sub-selection sets, preserving every
+        // sub-conflict so no cached fragment comparison is ever silently dropped.
         if let (Some(sub_a), Some(sub_b)) = (&a.field.selection_set, &b.field.selection_set) {
             let sub_parent_a = a
                 .field_def
@@ -598,18 +624,16 @@ impl<'a> MergeValidator<'a> {
                 }
             }
 
-            if let Some(first) = sub_conflicts.into_iter().next() {
-                return Some(Conflict {
+            for sub in sub_conflicts {
+                conflicts.push(Conflict {
                     reason: format!(
                         "Fields \"{response_name}\" conflict because subfields conflict: {}",
-                        first.reason
+                        sub.reason
                     ),
                     span: a.field.span,
                 });
             }
         }
-
-        None
     }
 }
 

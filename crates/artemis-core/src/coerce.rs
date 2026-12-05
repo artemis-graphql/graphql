@@ -194,13 +194,35 @@ pub fn coerce_argument_values(
 }
 
 /// Coerce an external runtime [`Value`] (e.g. JSON variable) against an input [`TypeRef`].
-#[allow(clippy::too_many_lines)]
 pub fn coerce_input_value(
     schema: &Schema,
     value: &Value,
     ty: &TypeRef,
     path: &str,
 ) -> Result<Value, Vec<String>> {
+    coerce_input_value_with_default_resolver(schema, value, ty, path, &mut |tname, fname| {
+        Ok(schema
+            .get_type(tname)
+            .and_then(TypeDef::as_input_object)
+            .and_then(|io| io.fields.get(fname))
+            .and_then(|f| f.default_value.clone()))
+    })
+}
+
+/// Internal variant of [`coerce_input_value`] that resolves omitted input object
+/// field defaults through `resolve_default` (used by `schema_builder` for
+/// cycle-checked topological default coercion).
+#[allow(clippy::too_many_lines)]
+pub(crate) fn coerce_input_value_with_default_resolver<F>(
+    schema: &Schema,
+    value: &Value,
+    ty: &TypeRef,
+    path: &str,
+    resolve_default: &mut F,
+) -> Result<Value, Vec<String>>
+where
+    F: FnMut(&str, &str) -> Result<Option<Value>, String>,
+{
     match ty {
         TypeRef::NonNull(inner) => {
             if value.is_null() {
@@ -208,7 +230,7 @@ pub fn coerce_input_value(
                     "Expected non-nullable type \"{ty}\" not to be null at {path}."
                 )]);
             }
-            coerce_input_value(schema, value, inner, path)
+            coerce_input_value_with_default_resolver(schema, value, inner, path, resolve_default)
         }
         TypeRef::List(inner) => {
             if value.is_null() {
@@ -220,7 +242,13 @@ pub fn coerce_input_value(
                     let mut errors = Vec::new();
                     for (i, item) in items.iter().enumerate() {
                         let item_path = format!("{path}[{i}]");
-                        match coerce_input_value(schema, item, inner, &item_path) {
+                        match coerce_input_value_with_default_resolver(
+                            schema,
+                            item,
+                            inner,
+                            &item_path,
+                            resolve_default,
+                        ) {
                             Ok(v) => out.push(v),
                             Err(mut e) => errors.append(&mut e),
                         }
@@ -233,7 +261,13 @@ pub fn coerce_input_value(
                 }
                 single => {
                     // GraphQL spec Section 3.11: single item coerces to a 1-element list.
-                    let coerced = coerce_input_value(schema, single, inner, path)?;
+                    let coerced = coerce_input_value_with_default_resolver(
+                        schema,
+                        single,
+                        inner,
+                        path,
+                        resolve_default,
+                    )?;
                     Ok(Value::List(vec![coerced]))
                 }
             }
@@ -284,18 +318,28 @@ pub fn coerce_input_value(
                     for (fname, fdef) in &input_obj.fields {
                         let field_path = format!("{path}.{fname}");
                         match obj.get(fname) {
-                            None => {
-                                if let Some(default_val) = &fdef.default_value {
-                                    out.insert(fname.clone(), default_val.clone());
-                                } else if fdef.ty.is_non_null() {
-                                    errors.push(format!(
-                                        "Field \"{fname}\" of required type \"{}\" was not provided at {path}.",
-                                        fdef.ty
-                                    ));
+                            None => match resolve_default(&input_obj.name, fname) {
+                                Ok(Some(default_val)) => {
+                                    out.insert(fname.clone(), default_val);
                                 }
-                            }
+                                Ok(None) => {
+                                    if fdef.ty.is_non_null() {
+                                        errors.push(format!(
+                                            "Field \"{fname}\" of required type \"{}\" was not provided at {path}.",
+                                            fdef.ty
+                                        ));
+                                    }
+                                }
+                                Err(msg) => errors.push(msg),
+                            },
                             Some(val) => {
-                                match coerce_input_value(schema, val, &fdef.ty, &field_path) {
+                                match coerce_input_value_with_default_resolver(
+                                    schema,
+                                    val,
+                                    &fdef.ty,
+                                    &field_path,
+                                    resolve_default,
+                                ) {
                                     Ok(coerced) => {
                                         out.insert(fname.clone(), coerced);
                                     }
@@ -332,13 +376,35 @@ pub fn coerce_input_value(
 }
 
 /// Coerce an AST [`ast::Value`] (possibly containing variables) against an expected input [`TypeRef`].
-#[allow(clippy::too_many_lines)]
 pub fn coerce_ast_value(
     schema: &Schema,
     node: &ast::Value,
     ty: &TypeRef,
     variables: &OrderedMap<String, Value>,
 ) -> Result<Value, String> {
+    coerce_ast_value_with_default_resolver(schema, node, ty, variables, &mut |tname, fname| {
+        Ok(schema
+            .get_type(tname)
+            .and_then(TypeDef::as_input_object)
+            .and_then(|io| io.fields.get(fname))
+            .and_then(|f| f.default_value.clone()))
+    })
+}
+
+/// Internal variant of [`coerce_ast_value`] that resolves omitted input object
+/// field defaults through `resolve_default` (used by `schema_builder` for
+/// cycle-checked topological default coercion).
+#[allow(clippy::too_many_lines)]
+pub(crate) fn coerce_ast_value_with_default_resolver<F>(
+    schema: &Schema,
+    node: &ast::Value,
+    ty: &TypeRef,
+    variables: &OrderedMap<String, Value>,
+    resolve_default: &mut F,
+) -> Result<Value, String>
+where
+    F: FnMut(&str, &str) -> Result<Option<Value>, String>,
+{
     if let ast::ValueKind::Variable(var_name) = &node.kind {
         let vname = var_name.as_str();
         return match variables.get(vname) {
@@ -368,7 +434,7 @@ pub fn coerce_ast_value(
             if matches!(node.kind, ast::ValueKind::Null) {
                 return Err(format!("Expected non-null type \"{ty}\", found null."));
             }
-            coerce_ast_value(schema, node, inner, variables)
+            coerce_ast_value_with_default_resolver(schema, node, inner, variables, resolve_default)
         }
         TypeRef::List(inner) => {
             if matches!(node.kind, ast::ValueKind::Null) {
@@ -389,11 +455,23 @@ pub fn coerce_ast_value(
                         out.push(Value::Null);
                         continue;
                     }
-                    out.push(coerce_ast_value(schema, item, inner, variables)?);
+                    out.push(coerce_ast_value_with_default_resolver(
+                        schema,
+                        item,
+                        inner,
+                        variables,
+                        resolve_default,
+                    )?);
                 }
                 Ok(Value::List(out))
             } else {
-                let single = coerce_ast_value(schema, node, inner, variables)?;
+                let single = coerce_ast_value_with_default_resolver(
+                    schema,
+                    node,
+                    inner,
+                    variables,
+                    resolve_default,
+                )?;
                 Ok(Value::List(vec![single]))
             }
         }
@@ -417,7 +495,7 @@ pub fn coerce_ast_value(
                 TypeDef::Enum(enum_ty) => match &node.kind {
                     ast::ValueKind::Enum(ev) => {
                         if enum_ty.values.contains_key(ev.as_str()) {
-                            Ok(Value::Enum(ev.value.clone()))
+                            Ok(Value::Enum(ev.as_str().to_owned()))
                         } else {
                             Err(format!(
                                 "Value \"{}\" does not exist in \"{}\" enum.",
@@ -452,34 +530,47 @@ pub fn coerce_ast_value(
                     for (fname, fdef) in &input_obj.fields {
                         let ast_field = ast_fields.iter().find(|f| f.name.as_str() == fname);
                         match ast_field {
-                            None => {
-                                if let Some(default_val) = &fdef.default_value {
-                                    out.insert(fname.clone(), default_val.clone());
-                                } else if fdef.ty.is_non_null() {
-                                    return Err(format!(
-                                        "Field \"{fname}\" of required type \"{}\" was not provided.",
-                                        fdef.ty
-                                    ));
+                            None => match resolve_default(&input_obj.name, fname)? {
+                                Some(default_val) => {
+                                    out.insert(fname.clone(), default_val);
                                 }
-                            }
+                                None => {
+                                    if fdef.ty.is_non_null() {
+                                        return Err(format!(
+                                            "Field \"{fname}\" of required type \"{}\" was not provided.",
+                                            fdef.ty
+                                        ));
+                                    }
+                                }
+                            },
                             Some(af) => {
                                 // Per spec: an omitted variable inside an input object field is treated
                                 // as if the field were omitted (falling back to default if any).
                                 if let ast::ValueKind::Variable(vn) = &af.value.kind
                                     && !variables.contains_key(vn.as_str())
                                 {
-                                    if let Some(default_val) = &fdef.default_value {
-                                        out.insert(fname.clone(), default_val.clone());
-                                    } else if fdef.ty.is_non_null() {
-                                        return Err(format!(
-                                            "Field \"{fname}\" of required type \"{}\" was not provided.",
-                                            fdef.ty
-                                        ));
+                                    match resolve_default(&input_obj.name, fname)? {
+                                        Some(default_val) => {
+                                            out.insert(fname.clone(), default_val);
+                                        }
+                                        None => {
+                                            if fdef.ty.is_non_null() {
+                                                return Err(format!(
+                                                    "Field \"{fname}\" of required type \"{}\" was not provided.",
+                                                    fdef.ty
+                                                ));
+                                            }
+                                        }
                                     }
                                     continue;
                                 }
-                                let coerced =
-                                    coerce_ast_value(schema, &af.value, &fdef.ty, variables)?;
+                                let coerced = coerce_ast_value_with_default_resolver(
+                                    schema,
+                                    &af.value,
+                                    &fdef.ty,
+                                    variables,
+                                    resolve_default,
+                                )?;
                                 provided_count += 1;
                                 if !coerced.is_null() {
                                     provided_non_null_count += 1;
@@ -524,7 +615,7 @@ fn value_from_ast_untyped(
             let mut map = OrderedMap::with_capacity(fields.len());
             for field in fields {
                 map.insert(
-                    field.name.value.clone(),
+                    field.name.as_str().to_owned(),
                     value_from_ast_untyped(&field.value, variables)?,
                 );
             }
@@ -574,7 +665,7 @@ pub fn coerce_scalar_literal(scalar: &ScalarType, node: &ast::Value) -> Result<V
             _ => Err(FieldError::new("Float cannot represent non-numeric value")),
         },
         "String" => match &node.kind {
-            ast::ValueKind::String(s) => Ok(Value::String(s.value.clone())),
+            ast::ValueKind::String(s) => Ok(Value::String(s.value.as_str().to_owned())),
             _ => Err(FieldError::new(
                 "String cannot represent a non-string value",
             )),
@@ -586,8 +677,8 @@ pub fn coerce_scalar_literal(scalar: &ScalarType, node: &ast::Value) -> Result<V
             )),
         },
         "ID" => match &node.kind {
-            ast::ValueKind::String(s) => Ok(Value::String(s.value.clone())),
-            ast::ValueKind::Int(s) => Ok(Value::String(s.clone())),
+            ast::ValueKind::String(s) => Ok(Value::String(s.value.as_str().to_owned())),
+            ast::ValueKind::Int(s) => Ok(Value::String(s.as_str().to_owned())),
             _ => Err(FieldError::new(
                 "ID cannot represent a non-string and non-integer value",
             )),

@@ -15,13 +15,22 @@ use std::hash::{BuildHasher, Hash, Hasher};
 /// Small-map linear scan threshold before allocating a hash index.
 const INDEX_THRESHOLD: usize = 12;
 
+/// Explicit lookup mode for [`OrderedMap`].
+///
+/// Invariant: `entries.len() > INDEX_THRESHOLD` if and only if `index` is
+/// [`MapIndex::Hashed`], and every entry index `0..entries.len()` appears
+/// exactly once in the hash index under `hash_key(&entries[i].0)`.
+#[derive(Clone)]
+enum MapIndex {
+    Linear,
+    Hashed(HashMap<u64, Vec<usize>>),
+}
+
 /// Insertion-ordered map preserving entry order with fast lookup.
 #[derive(Clone)]
 pub struct OrderedMap<K, V> {
     entries: Vec<(K, V)>,
-    /// Maps key hash -> list of entry indices (usually 1, or small bucket on collision).
-    /// Lazily populated once `entries.len() > INDEX_THRESHOLD`.
-    index: Option<HashMap<u64, Vec<usize>>>,
+    index: MapIndex,
 }
 
 impl<K, V> Default for OrderedMap<K, V> {
@@ -83,7 +92,7 @@ impl<K, V> OrderedMap<K, V> {
     pub const fn new() -> Self {
         Self {
             entries: Vec::new(),
-            index: None,
+            index: MapIndex::Linear,
         }
     }
 
@@ -91,7 +100,7 @@ impl<K, V> OrderedMap<K, V> {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             entries: Vec::with_capacity(capacity),
-            index: None,
+            index: MapIndex::Linear,
         }
     }
 
@@ -140,9 +149,7 @@ impl<K, V> OrderedMap<K, V> {
     /// Remove all entries from the map.
     pub fn clear(&mut self) {
         self.entries.clear();
-        if let Some(idx) = &mut self.index {
-            idx.clear();
-        }
+        self.index = MapIndex::Linear;
     }
 }
 
@@ -152,7 +159,7 @@ impl<K: Eq + Hash, V> OrderedMap<K, V> {
         for (i, (k, _)) in self.entries.iter().enumerate() {
             map.entry(hash_key(k)).or_default().push(i);
         }
-        self.index = Some(map);
+        self.index = MapIndex::Hashed(map);
     }
 
     fn find_index<Q>(&self, key: &Q) -> Option<usize>
@@ -160,15 +167,16 @@ impl<K: Eq + Hash, V> OrderedMap<K, V> {
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        if let Some(idx_map) = &self.index {
-            let h = hash_key(key);
-            let bucket = idx_map.get(&h)?;
-            bucket
-                .iter()
-                .copied()
-                .find(|&i| self.entries[i].0.borrow() == key)
-        } else {
-            self.entries.iter().position(|(k, _)| k.borrow() == key)
+        match &self.index {
+            MapIndex::Hashed(idx_map) => {
+                let h = hash_key(key);
+                let bucket = idx_map.get(&h)?;
+                bucket
+                    .iter()
+                    .copied()
+                    .find(|&i| self.entries[i].0.borrow() == key)
+            }
+            MapIndex::Linear => self.entries.iter().position(|(k, _)| k.borrow() == key),
         }
     }
 
@@ -180,16 +188,19 @@ impl<K: Eq + Hash, V> OrderedMap<K, V> {
             return Some(std::mem::replace(&mut self.entries[pos].1, value));
         }
         let pos = self.entries.len();
-        let h = if self.index.is_some() {
-            Some(hash_key(&key))
-        } else {
-            None
+        let h = match &self.index {
+            MapIndex::Hashed(_) => Some(hash_key(&key)),
+            MapIndex::Linear => None,
         };
         self.entries.push((key, value));
-        if let (Some(idx_map), Some(h)) = (&mut self.index, h) {
-            idx_map.entry(h).or_default().push(pos);
-        } else if self.entries.len() > INDEX_THRESHOLD {
-            self.rebuild_index();
+        match (&mut self.index, h) {
+            (MapIndex::Hashed(idx_map), Some(h)) => {
+                idx_map.entry(h).or_default().push(pos);
+            }
+            (MapIndex::Linear, _) if self.entries.len() > INDEX_THRESHOLD => {
+                self.rebuild_index();
+            }
+            _ => {}
         }
         None
     }
@@ -233,9 +244,9 @@ impl<K: Eq + Hash, V> OrderedMap<K, V> {
     {
         let pos = self.find_index(key)?;
         let (_, val) = self.entries.remove(pos);
-        if self.index.is_some() {
+        if matches!(self.index, MapIndex::Hashed(_)) {
             if self.entries.len() <= INDEX_THRESHOLD {
-                self.index = None;
+                self.index = MapIndex::Linear;
             } else {
                 self.rebuild_index();
             }
@@ -271,5 +282,102 @@ impl<K: Eq + Hash, V> FromIterator<(K, V)> for OrderedMap<K, V> {
             map.insert(k, v);
         }
         map
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_mode_invariant<K: Eq + Hash, V>(map: &OrderedMap<K, V>) {
+        match &map.index {
+            MapIndex::Linear => assert!(
+                map.entries.len() <= INDEX_THRESHOLD,
+                "Linear mode must only hold <= {INDEX_THRESHOLD} entries, got {}",
+                map.entries.len()
+            ),
+            MapIndex::Hashed(idx) => {
+                assert!(
+                    map.entries.len() > INDEX_THRESHOLD,
+                    "Hashed mode must only hold > {INDEX_THRESHOLD} entries, got {}",
+                    map.entries.len()
+                );
+                let total_indexed: usize = idx.values().map(Vec::len).sum();
+                assert_eq!(total_indexed, map.entries.len());
+                for (i, (k, _)) in map.entries.iter().enumerate() {
+                    let h = hash_key(k);
+                    let bucket = idx.get(&h).expect("key hash present in index");
+                    assert!(bucket.contains(&i), "entry index {i} missing from bucket");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ordered_map_preserves_mode_invariant_across_insert_remove_and_clear() {
+        let mut map = OrderedMap::new();
+        assert_mode_invariant(&map);
+
+        // Grow past INDEX_THRESHOLD: Linear -> Hashed.
+        for i in 0..(INDEX_THRESHOLD + 6) {
+            assert_eq!(map.insert(format!("k{i}"), i), None);
+            assert_mode_invariant(&map);
+        }
+        assert!(matches!(map.index, MapIndex::Hashed(_)));
+
+        // Overwrite in Hashed mode preserves order and mode.
+        assert_eq!(map.insert("k0".to_owned(), 999), Some(0));
+        assert_mode_invariant(&map);
+        assert_eq!(map.get("k0"), Some(&999));
+
+        // Shrink back to INDEX_THRESHOLD: Hashed -> Linear.
+        for i in 0..6 {
+            assert!(map.shift_remove(&format!("k{i}")).is_some());
+            assert_mode_invariant(&map);
+        }
+        assert!(matches!(map.index, MapIndex::Linear));
+
+        // Grow again, then clear(): must return to Linear mode.
+        for i in 0..10 {
+            map.insert(format!("extra{i}"), i);
+            assert_mode_invariant(&map);
+        }
+        assert!(matches!(map.index, MapIndex::Hashed(_)));
+        map.clear();
+        assert!(matches!(map.index, MapIndex::Linear));
+        assert_mode_invariant(&map);
+
+        // Re-insert one element after clear(): stays Linear and readable.
+        map.insert("after_clear".to_owned(), 42);
+        assert!(matches!(map.index, MapIndex::Linear));
+        assert_mode_invariant(&map);
+        assert_eq!(map.get("after_clear"), Some(&42));
+    }
+
+    #[test]
+    fn ordered_map_handles_hash_collisions_in_hashed_mode() {
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct Collide(usize);
+        impl Hash for Collide {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                0u64.hash(state);
+            }
+        }
+
+        let mut map = OrderedMap::new();
+        for i in 0..(INDEX_THRESHOLD + 5) {
+            map.insert(Collide(i), i * 10);
+            assert_mode_invariant(&map);
+        }
+        for i in 0..(INDEX_THRESHOLD + 5) {
+            assert_eq!(map.get(&Collide(i)), Some(&(i * 10)));
+        }
+        assert_eq!(map.shift_remove(&Collide(3)), Some(30));
+        assert_mode_invariant(&map);
+        assert_eq!(map.get(&Collide(3)), None);
+        assert_eq!(
+            map.get(&Collide(INDEX_THRESHOLD + 4)),
+            Some(&((INDEX_THRESHOLD + 4) * 10))
+        );
     }
 }

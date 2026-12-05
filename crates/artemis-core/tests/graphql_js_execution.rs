@@ -397,7 +397,7 @@ async fn coerces_variables_defaults_lists_and_one_of_inputs() {
     )
     .await;
     assert!(bad.data.is_none());
-    assert!(!bad.errors.is_empty());
+    assert_ne!(bad.errors, []);
     assert!(bad.errors[0].message.contains("OneOf"));
 }
 

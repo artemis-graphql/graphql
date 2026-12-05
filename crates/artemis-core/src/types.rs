@@ -41,7 +41,7 @@ impl TypeRef {
     /// Convert an AST [`ast::Type`] into a [`TypeRef`].
     pub fn from_ast(ty: &ast::Type) -> Self {
         match ty {
-            ast::Type::Named(n) => Self::Named(n.value.clone()),
+            ast::Type::Named(n) => Self::Named(n.as_str().to_owned()),
             ast::Type::List { inner, .. } => Self::List(Box::new(Self::from_ast(inner))),
             ast::Type::NonNull { inner, .. } => Self::NonNull(Box::new(Self::from_ast(inner))),
         }

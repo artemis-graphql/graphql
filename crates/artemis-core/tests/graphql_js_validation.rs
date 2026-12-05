@@ -448,5 +448,5 @@ fn rule_variables_uniqueness_input_types_defined_used_and_allowed_positions() {
     // Ensure validate() without source works too
     let schema = test_schema();
     let doc = parse("{ field }").into_result().unwrap();
-    assert!(validate(&schema, &doc).is_empty());
+    assert_eq!(validate(&schema, &doc), []);
 }

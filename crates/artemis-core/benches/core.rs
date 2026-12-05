@@ -43,8 +43,12 @@ impl BatchLoader<i64> for FastBatchLoader {
     type Value = String;
     type Error = String;
 
-    async fn load(&self, keys: &[i64]) -> Result<HashMap<i64, Self::Value>, Self::Error> {
-        Ok(keys.iter().map(|&k| (k, format!("item-{k}"))).collect())
+    fn load(
+        &self,
+        keys: &[i64],
+    ) -> impl std::future::Future<Output = Result<HashMap<i64, Self::Value>, Self::Error>> + Send
+    {
+        std::future::ready(Ok(keys.iter().map(|&k| (k, format!("item-{k}"))).collect()))
     }
 }
 
