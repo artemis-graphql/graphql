@@ -438,8 +438,13 @@ impl<'src> Parser<'src> {
     }
 
     #[inline]
-    fn current_text(&self) -> &'src str {
-        &self.source[self.current.start_usize()..self.current.end_usize()]
+    fn bytes(&self, tok: RawToken) -> &'src [u8] {
+        &self.source.as_bytes()[tok.start_usize()..tok.end_usize()]
+    }
+
+    #[inline]
+    fn current_bytes(&self) -> &'src [u8] {
+        &self.source.as_bytes()[self.current.start_usize()..self.current.end_usize()]
     }
 
     #[inline]
@@ -449,7 +454,7 @@ impl<'src> Parser<'src> {
 
     #[inline]
     fn at_keyword(&self, kw: &str) -> bool {
-        self.current.kind == TokenKind::Name && self.current_text() == kw
+        self.current.kind == TokenKind::Name && self.current_bytes() == kw.as_bytes()
     }
 
     #[inline]
@@ -724,7 +729,7 @@ impl<'src> Parser<'src> {
 
     fn parse_described_definition(&mut self, description: StringValue) -> Option<Definition> {
         if self.at(TokenKind::Name) {
-            if self.current_text() == "extend" {
+            if self.current_bytes() == b"extend" {
                 self.push_error(
                     ErrorKind::InvalidSyntax,
                     "unexpected description, only GraphQL definitions support descriptions",
@@ -750,13 +755,13 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_keyword_definition(&mut self, description: Option<StringValue>) -> Option<Definition> {
-        match self.current_text() {
-            "query" => {
+        match self.current_bytes() {
+            b"query" => {
                 let kw = self.advance();
                 self.parse_named_operation_definition(description, OperationType::Query, kw.span())
                     .map(Definition::Operation)
             }
-            "mutation" => {
+            b"mutation" => {
                 let kw = self.advance();
                 self.parse_named_operation_definition(
                     description,
@@ -765,7 +770,7 @@ impl<'src> Parser<'src> {
                 )
                 .map(Definition::Operation)
             }
-            "subscription" => {
+            b"subscription" => {
                 let kw = self.advance();
                 self.parse_named_operation_definition(
                     description,
@@ -774,52 +779,52 @@ impl<'src> Parser<'src> {
                 )
                 .map(Definition::Operation)
             }
-            "fragment" => {
+            b"fragment" => {
                 let kw = self.advance();
                 self.parse_fragment_definition(description, kw.span())
                     .map(Definition::Fragment)
             }
-            "schema" => {
+            b"schema" => {
                 let kw = self.advance();
                 self.parse_schema_definition(description, kw.span())
                     .map(Definition::Schema)
             }
-            "scalar" => {
+            b"scalar" => {
                 let kw = self.advance();
                 self.parse_scalar_type_definition(description, kw.span())
                     .map(|t| Definition::Type(TypeDefinition::Scalar(t)))
             }
-            "type" => {
+            b"type" => {
                 let kw = self.advance();
                 self.parse_object_type_definition(description, kw.span())
                     .map(|t| Definition::Type(TypeDefinition::Object(t)))
             }
-            "interface" => {
+            b"interface" => {
                 let kw = self.advance();
                 self.parse_interface_type_definition(description, kw.span())
                     .map(|t| Definition::Type(TypeDefinition::Interface(t)))
             }
-            "union" => {
+            b"union" => {
                 let kw = self.advance();
                 self.parse_union_type_definition(description, kw.span())
                     .map(|t| Definition::Type(TypeDefinition::Union(t)))
             }
-            "enum" => {
+            b"enum" => {
                 let kw = self.advance();
                 self.parse_enum_type_definition(description, kw.span())
                     .map(|t| Definition::Type(TypeDefinition::Enum(t)))
             }
-            "input" => {
+            b"input" => {
                 let kw = self.advance();
                 self.parse_input_object_type_definition(description, kw.span())
                     .map(|t| Definition::Type(TypeDefinition::InputObject(t)))
             }
-            "directive" => {
+            b"directive" => {
                 let kw = self.advance();
                 self.parse_directive_definition(description, kw.span())
                     .map(Definition::Directive)
             }
-            "extend" if description.is_none() => {
+            b"extend" if description.is_none() => {
                 let kw = self.advance();
                 self.parse_extension(kw.span())
             }
@@ -856,9 +861,9 @@ impl<'src> Parser<'src> {
         }
         if self.at_string() {
             let next = self.peek();
-            return next.kind == TokenKind::Name && is_describable_keyword(self.text(next));
+            return next.kind == TokenKind::Name && is_describable_keyword(self.bytes(next));
         }
-        self.at(TokenKind::Name) && is_top_level_keyword(self.current_text())
+        self.at(TokenKind::Name) && is_top_level_keyword(self.current_bytes())
     }
 
     // -------------------------------------------------------------------------
@@ -915,10 +920,10 @@ impl<'src> Parser<'src> {
 
     fn parse_operation_type(&mut self) -> Option<(OperationType, Span)> {
         if self.at(TokenKind::Name) {
-            let op = match self.current_text() {
-                "query" => Some(OperationType::Query),
-                "mutation" => Some(OperationType::Mutation),
-                "subscription" => Some(OperationType::Subscription),
+            let op = match self.current_bytes() {
+                b"query" => Some(OperationType::Query),
+                b"mutation" => Some(OperationType::Mutation),
+                b"subscription" => Some(OperationType::Subscription),
                 _ => None,
             };
             if let Some(op_ty) = op {
@@ -1164,7 +1169,7 @@ impl<'src> Parser<'src> {
     fn parse_fragment_spread_or_inline(&mut self) -> Option<Selection> {
         let spread = self.advance();
 
-        if self.at(TokenKind::Name) && self.current_text() != "on" {
+        if self.at(TokenKind::Name) && self.current_bytes() != b"on" {
             let fragment_name = self.parse_name()?;
             let mut end_span = fragment_name.span;
             let directives = self.parse_directives(false);
@@ -1285,10 +1290,10 @@ impl<'src> Parser<'src> {
             }
             TokenKind::Name => {
                 self.advance();
-                let kind = match self.text(tok) {
-                    "true" => ValueKind::Boolean(true),
-                    "false" => ValueKind::Boolean(false),
-                    "null" => ValueKind::Null,
+                let kind = match self.bytes(tok) {
+                    b"true" => ValueKind::Boolean(true),
+                    b"false" => ValueKind::Boolean(false),
+                    b"null" => ValueKind::Null,
                     _ => ValueKind::Enum(self.name_from_tok(tok)),
                 };
                 Some(Value::new(kind, tok.span()))
@@ -1536,7 +1541,7 @@ impl<'src> Parser<'src> {
             } else {
                 self.recover_until(before, TokenKind::BraceR, |p| {
                     p.at(TokenKind::Name)
-                        && matches!(p.current_text(), "query" | "mutation" | "subscription")
+                        && matches!(p.current_bytes(), b"query" | b"mutation" | b"subscription")
                 });
             }
         }
@@ -1934,7 +1939,7 @@ impl<'src> Parser<'src> {
                 self.recover_until(before, TokenKind::BraceR, |p| {
                     p.at_string()
                         || (p.at(TokenKind::Name)
-                            && !matches!(p.current_text(), "true" | "false" | "null"))
+                            && !matches!(p.current_bytes(), b"true" | b"false" | b"null"))
                 });
             }
         }
@@ -1964,8 +1969,8 @@ impl<'src> Parser<'src> {
 
     fn parse_enum_value_name(&mut self) -> Option<Name> {
         let tok = self.expect(TokenKind::Name)?;
-        let text = self.text(tok);
-        if matches!(text, "true" | "false" | "null") {
+        if matches!(self.bytes(tok), b"true" | b"false" | b"null") {
+            let text = self.text(tok);
             self.push_error(
                 ErrorKind::InvalidSyntax,
                 format!("enum value cannot be named '{text}'"),
@@ -1973,7 +1978,7 @@ impl<'src> Parser<'src> {
             );
             return None;
         }
-        Some(Name::new(text, tok.span()))
+        Some(self.name_from_tok(tok))
     }
 
     fn parse_input_object_type_definition(
@@ -2114,43 +2119,43 @@ impl<'src> Parser<'src> {
             return None;
         }
 
-        match self.current_text() {
-            "schema" => {
+        match self.current_bytes() {
+            b"schema" => {
                 let kw = self.advance();
                 self.parse_schema_extension(extend_span, kw.span())
                     .map(Definition::SchemaExtension)
             }
-            "scalar" => {
+            b"scalar" => {
                 self.advance();
                 self.parse_scalar_type_extension(extend_span)
                     .map(|t| Definition::TypeExtension(TypeExtension::Scalar(t)))
             }
-            "type" => {
+            b"type" => {
                 self.advance();
                 self.parse_object_type_extension(extend_span)
                     .map(|t| Definition::TypeExtension(TypeExtension::Object(t)))
             }
-            "interface" => {
+            b"interface" => {
                 self.advance();
                 self.parse_interface_type_extension(extend_span)
                     .map(|t| Definition::TypeExtension(TypeExtension::Interface(t)))
             }
-            "union" => {
+            b"union" => {
                 self.advance();
                 self.parse_union_type_extension(extend_span)
                     .map(|t| Definition::TypeExtension(TypeExtension::Union(t)))
             }
-            "enum" => {
+            b"enum" => {
                 self.advance();
                 self.parse_enum_type_extension(extend_span)
                     .map(|t| Definition::TypeExtension(TypeExtension::Enum(t)))
             }
-            "input" => {
+            b"input" => {
                 self.advance();
                 self.parse_input_object_type_extension(extend_span)
                     .map(|t| Definition::TypeExtension(TypeExtension::InputObject(t)))
             }
-            "directive" => {
+            b"directive" => {
                 self.advance();
                 self.parse_directive_extension(extend_span)
                     .map(Definition::DirectiveExtension)
@@ -2494,40 +2499,40 @@ fn is_value_start(parser: &mut Parser<'_>) -> bool {
     )
 }
 
-fn is_top_level_keyword(s: &str) -> bool {
+fn is_top_level_keyword(s: &[u8]) -> bool {
     matches!(
         s,
-        "query"
-            | "mutation"
-            | "subscription"
-            | "fragment"
-            | "schema"
-            | "scalar"
-            | "type"
-            | "interface"
-            | "union"
-            | "enum"
-            | "input"
-            | "directive"
-            | "extend"
+        b"query"
+            | b"mutation"
+            | b"subscription"
+            | b"fragment"
+            | b"schema"
+            | b"scalar"
+            | b"type"
+            | b"interface"
+            | b"union"
+            | b"enum"
+            | b"input"
+            | b"directive"
+            | b"extend"
     )
 }
 
-fn is_describable_keyword(s: &str) -> bool {
+fn is_describable_keyword(s: &[u8]) -> bool {
     matches!(
         s,
-        "schema"
-            | "scalar"
-            | "type"
-            | "interface"
-            | "union"
-            | "enum"
-            | "input"
-            | "directive"
-            | "query"
-            | "mutation"
-            | "subscription"
-            | "fragment"
+        b"schema"
+            | b"scalar"
+            | b"type"
+            | b"interface"
+            | b"union"
+            | b"enum"
+            | b"input"
+            | b"directive"
+            | b"query"
+            | b"mutation"
+            | b"subscription"
+            | b"fragment"
     )
 }
 
