@@ -1,6 +1,8 @@
 //! GraphQL introspection type definitions (`__Schema`, `__Type`, `__Field`, etc.)
 //! and runtime introspection evaluation.
 
+use std::sync::OnceLock;
+
 use artemis_parser as ast;
 
 use crate::map::OrderedMap;
@@ -10,53 +12,58 @@ use crate::types::{
 };
 use crate::value::{Value, print_const_value};
 
-/// Synthesized `__typename: String!` meta-field definition.
-pub(crate) fn typename_field_def() -> FieldDef {
-    FieldDef {
+/// Synthesized `__typename: String!` meta-field definition (cached statically).
+pub(crate) fn typename_field_def() -> &'static FieldDef {
+    static DEF: OnceLock<FieldDef> = OnceLock::new();
+    DEF.get_or_init(|| FieldDef {
         name: "__typename".to_owned(),
         description: Some("The name of the current Object type at runtime.".to_owned()),
         arguments: OrderedMap::new(),
         ty: TypeRef::non_null(TypeRef::named("String")),
         deprecation: None,
         directives: Vec::new(),
-    }
+    })
 }
 
-/// Synthesized `__schema: __Schema!` meta-field definition.
-pub(crate) fn schema_field_def() -> FieldDef {
-    FieldDef {
+/// Synthesized `__schema: __Schema!` meta-field definition (cached statically).
+pub(crate) fn schema_field_def() -> &'static FieldDef {
+    static DEF: OnceLock<FieldDef> = OnceLock::new();
+    DEF.get_or_init(|| FieldDef {
         name: "__schema".to_owned(),
         description: Some("Access the current type schema of this server.".to_owned()),
         arguments: OrderedMap::new(),
         ty: TypeRef::non_null(TypeRef::named("__Schema")),
         deprecation: None,
         directives: Vec::new(),
-    }
+    })
 }
 
-/// Synthesized `__type(name: String!): __Type` meta-field definition.
-pub(crate) fn type_field_def() -> FieldDef {
-    let mut arguments = OrderedMap::new();
-    arguments.insert(
-        "name".to_owned(),
-        InputValueDef {
-            name: "name".to_owned(),
-            description: None,
-            ty: TypeRef::non_null(TypeRef::named("String")),
-            default_value: None,
-            default_value_ast: None,
+/// Synthesized `__type(name: String!): __Type` meta-field definition (cached statically).
+pub(crate) fn type_field_def() -> &'static FieldDef {
+    static DEF: OnceLock<FieldDef> = OnceLock::new();
+    DEF.get_or_init(|| {
+        let mut arguments = OrderedMap::new();
+        arguments.insert(
+            "name".to_owned(),
+            InputValueDef {
+                name: "name".to_owned(),
+                description: None,
+                ty: TypeRef::non_null(TypeRef::named("String")),
+                default_value: None,
+                default_value_ast: None,
+                deprecation: None,
+                directives: Vec::new(),
+            },
+        );
+        FieldDef {
+            name: "__type".to_owned(),
+            description: Some("Request the type information of a single type.".to_owned()),
+            arguments,
+            ty: TypeRef::named("__Type"),
             deprecation: None,
             directives: Vec::new(),
-        },
-    );
-    FieldDef {
-        name: "__type".to_owned(),
-        description: Some("Request the type information of a single type.".to_owned()),
-        arguments,
-        ty: TypeRef::named("__Type"),
-        deprecation: None,
-        directives: Vec::new(),
-    }
+        }
+    })
 }
 
 fn simple_field(name: &str, ty: TypeRef) -> (String, FieldDef) {
@@ -778,5 +785,366 @@ fn resolve_directive_meta(
                 .collect(),
         ),
         _ => Value::Null,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation borrowed introspection evaluation (fast path)
+// ---------------------------------------------------------------------------
+
+/// Borrowed schema pointer used by the executor's zero-allocation introspection
+/// fast path (avoids materializing temporary `Value::Object` descriptor maps).
+#[derive(Clone, Copy)]
+pub(crate) enum IntrospectionTarget<'a> {
+    Schema,
+    NamedType(&'a TypeDef),
+    /// Guaranteed to be `TypeRef::List(_)` or `TypeRef::NonNull(_)`.
+    TypeRef(&'a TypeRef),
+    Field(&'a FieldDef),
+    InputValue(&'a InputValueDef),
+    EnumValue(&'a EnumValueDef),
+    Directive(&'a DirectiveDef),
+}
+
+/// Resolved field value on an [`IntrospectionTarget`].
+pub(crate) enum IntrospectionResolved<'a> {
+    /// Completed leaf or scalar/enum list value (ready for response map).
+    Leaf(Value),
+    /// A single nested introspection object target.
+    Target(IntrospectionTarget<'a>, &'a ObjectType),
+    /// A list of nested introspection object targets sharing one object type.
+    List(Vec<IntrospectionTarget<'a>>, &'a ObjectType),
+}
+
+impl<'a> IntrospectionTarget<'a> {
+    /// Resolve a `TypeRef` into an [`IntrospectionTarget`], eagerly unwrapping
+    /// `TypeRef::Named` to its `&TypeDef` so sibling fields on `__Type` avoid
+    /// repeating schema hash lookups.
+    #[inline]
+    pub(crate) fn from_type_ref(schema: &'a Schema, ty: &'a TypeRef) -> Option<Self> {
+        match ty {
+            TypeRef::Named(name) => schema.get_type(name).map(Self::NamedType),
+            TypeRef::List(_) | TypeRef::NonNull(_) => Some(Self::TypeRef(ty)),
+        }
+    }
+}
+
+#[inline]
+fn schema_introspection_object<'a>(schema: &'a Schema, name: &str) -> &'a ObjectType {
+    schema
+        .get_type(name)
+        .and_then(TypeDef::as_object)
+        .expect("validated schema always defines built-in introspection object types")
+}
+
+/// Resolve a field on an [`IntrospectionTarget`] without allocating descriptor maps.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn resolve_introspection_target<'a>(
+    schema: &'a Schema,
+    target: IntrospectionTarget<'a>,
+    parent_type_name: &str,
+    field_name: &str,
+    include_deprecated: bool,
+) -> IntrospectionResolved<'a> {
+    if field_name == "__typename" {
+        return IntrospectionResolved::Leaf(Value::String(parent_type_name.to_owned()));
+    }
+
+    match target {
+        IntrospectionTarget::Schema => match field_name {
+            "description" => IntrospectionResolved::Leaf(
+                schema
+                    .description()
+                    .map_or(Value::Null, |d| Value::String(d.to_owned())),
+            ),
+            "types" => {
+                let type_obj = schema_introspection_object(schema, "__Type");
+                let list = schema
+                    .types()
+                    .values()
+                    .map(IntrospectionTarget::NamedType)
+                    .collect();
+                IntrospectionResolved::List(list, type_obj)
+            }
+            "queryType" => {
+                let type_obj = schema_introspection_object(schema, "__Type");
+                match schema.get_type(schema.query_type_name()) {
+                    Some(td) => {
+                        IntrospectionResolved::Target(IntrospectionTarget::NamedType(td), type_obj)
+                    }
+                    None => IntrospectionResolved::Leaf(Value::Null),
+                }
+            }
+            "mutationType" => {
+                let Some(td) = schema.mutation_type_name().and_then(|n| schema.get_type(n)) else {
+                    return IntrospectionResolved::Leaf(Value::Null);
+                };
+                let type_obj = schema_introspection_object(schema, "__Type");
+                IntrospectionResolved::Target(IntrospectionTarget::NamedType(td), type_obj)
+            }
+            "subscriptionType" => {
+                let Some(td) = schema
+                    .subscription_type_name()
+                    .and_then(|n| schema.get_type(n))
+                else {
+                    return IntrospectionResolved::Leaf(Value::Null);
+                };
+                let type_obj = schema_introspection_object(schema, "__Type");
+                IntrospectionResolved::Target(IntrospectionTarget::NamedType(td), type_obj)
+            }
+            "directives" => {
+                let dir_obj = schema_introspection_object(schema, "__Directive");
+                let list = schema
+                    .directives()
+                    .values()
+                    .map(IntrospectionTarget::Directive)
+                    .collect();
+                IntrospectionResolved::List(list, dir_obj)
+            }
+            _ => IntrospectionResolved::Leaf(Value::Null),
+        },
+        IntrospectionTarget::TypeRef(ty) => match field_name {
+            "kind" => match ty {
+                TypeRef::List(_) => IntrospectionResolved::Leaf(Value::Enum("LIST".to_owned())),
+                TypeRef::NonNull(_) => {
+                    IntrospectionResolved::Leaf(Value::Enum("NON_NULL".to_owned()))
+                }
+                TypeRef::Named(_) => IntrospectionResolved::Leaf(Value::Null),
+            },
+            "ofType" => {
+                let inner = match ty {
+                    TypeRef::List(inner) | TypeRef::NonNull(inner) => inner.as_ref(),
+                    TypeRef::Named(_) => return IntrospectionResolved::Leaf(Value::Null),
+                };
+                match IntrospectionTarget::from_type_ref(schema, inner) {
+                    Some(next) => {
+                        let type_obj = schema_introspection_object(schema, "__Type");
+                        IntrospectionResolved::Target(next, type_obj)
+                    }
+                    None => IntrospectionResolved::Leaf(Value::Null),
+                }
+            }
+            _ => IntrospectionResolved::Leaf(Value::Null),
+        },
+        IntrospectionTarget::NamedType(ty) => match field_name {
+            "kind" => IntrospectionResolved::Leaf(Value::Enum(ty.kind_name().to_owned())),
+            "name" => IntrospectionResolved::Leaf(Value::String(ty.name().to_owned())),
+            "description" => IntrospectionResolved::Leaf(
+                ty.description()
+                    .map_or(Value::Null, |d| Value::String(d.to_owned())),
+            ),
+            "specifiedByURL" => IntrospectionResolved::Leaf(match ty {
+                TypeDef::Scalar(s) => s
+                    .specified_by_url
+                    .as_ref()
+                    .map_or(Value::Null, |u| Value::String(u.clone())),
+                _ => Value::Null,
+            }),
+            "isOneOf" => IntrospectionResolved::Leaf(match ty {
+                TypeDef::InputObject(io) => Value::Boolean(io.is_one_of),
+                _ => Value::Null,
+            }),
+            "fields" => match ty {
+                TypeDef::Object(o) => {
+                    let field_obj = schema_introspection_object(schema, "__Field");
+                    let list = o
+                        .fields
+                        .values()
+                        .filter(|f| include_deprecated || f.deprecation.is_none())
+                        .map(IntrospectionTarget::Field)
+                        .collect();
+                    IntrospectionResolved::List(list, field_obj)
+                }
+                TypeDef::Interface(i) => {
+                    let field_obj = schema_introspection_object(schema, "__Field");
+                    let list = i
+                        .fields
+                        .values()
+                        .filter(|f| include_deprecated || f.deprecation.is_none())
+                        .map(IntrospectionTarget::Field)
+                        .collect();
+                    IntrospectionResolved::List(list, field_obj)
+                }
+                _ => IntrospectionResolved::Leaf(Value::Null),
+            },
+            "interfaces" => match ty {
+                TypeDef::Object(o) => {
+                    let type_obj = schema_introspection_object(schema, "__Type");
+                    let list = o
+                        .interfaces
+                        .iter()
+                        .filter_map(|n| schema.get_type(n))
+                        .map(IntrospectionTarget::NamedType)
+                        .collect();
+                    IntrospectionResolved::List(list, type_obj)
+                }
+                TypeDef::Interface(i) => {
+                    let type_obj = schema_introspection_object(schema, "__Type");
+                    let list = i
+                        .interfaces
+                        .iter()
+                        .filter_map(|n| schema.get_type(n))
+                        .map(IntrospectionTarget::NamedType)
+                        .collect();
+                    IntrospectionResolved::List(list, type_obj)
+                }
+                _ => IntrospectionResolved::Leaf(Value::Null),
+            },
+            "possibleTypes" => {
+                if ty.is_abstract_type() {
+                    let type_obj = schema_introspection_object(schema, "__Type");
+                    let list = schema
+                        .possible_types(ty.name())
+                        .iter()
+                        .filter_map(|n| schema.get_type(n))
+                        .map(IntrospectionTarget::NamedType)
+                        .collect();
+                    IntrospectionResolved::List(list, type_obj)
+                } else {
+                    IntrospectionResolved::Leaf(Value::Null)
+                }
+            }
+            "enumValues" => match ty {
+                TypeDef::Enum(e) => {
+                    let ev_obj = schema_introspection_object(schema, "__EnumValue");
+                    let list = e
+                        .values
+                        .values()
+                        .filter(|v| include_deprecated || v.deprecation.is_none())
+                        .map(IntrospectionTarget::EnumValue)
+                        .collect();
+                    IntrospectionResolved::List(list, ev_obj)
+                }
+                _ => IntrospectionResolved::Leaf(Value::Null),
+            },
+            "inputFields" => match ty {
+                TypeDef::InputObject(io) => {
+                    let iv_obj = schema_introspection_object(schema, "__InputValue");
+                    let list = io
+                        .fields
+                        .values()
+                        .filter(|f| include_deprecated || f.deprecation.is_none())
+                        .map(IntrospectionTarget::InputValue)
+                        .collect();
+                    IntrospectionResolved::List(list, iv_obj)
+                }
+                _ => IntrospectionResolved::Leaf(Value::Null),
+            },
+            _ => IntrospectionResolved::Leaf(Value::Null),
+        },
+        IntrospectionTarget::Field(def) => match field_name {
+            "name" => IntrospectionResolved::Leaf(Value::String(def.name.clone())),
+            "description" => IntrospectionResolved::Leaf(
+                def.description
+                    .as_ref()
+                    .map_or(Value::Null, |d| Value::String(d.clone())),
+            ),
+            "args" => {
+                let iv_obj = schema_introspection_object(schema, "__InputValue");
+                let list = def
+                    .arguments
+                    .values()
+                    .filter(|a| include_deprecated || a.deprecation.is_none())
+                    .map(IntrospectionTarget::InputValue)
+                    .collect();
+                IntrospectionResolved::List(list, iv_obj)
+            }
+            "type" => match IntrospectionTarget::from_type_ref(schema, &def.ty) {
+                Some(next) => {
+                    let type_obj = schema_introspection_object(schema, "__Type");
+                    IntrospectionResolved::Target(next, type_obj)
+                }
+                None => IntrospectionResolved::Leaf(Value::Null),
+            },
+            "isDeprecated" => {
+                IntrospectionResolved::Leaf(Value::Boolean(def.deprecation.is_some()))
+            }
+            "deprecationReason" => IntrospectionResolved::Leaf(
+                def.deprecation
+                    .as_ref()
+                    .and_then(|d| d.reason.as_ref())
+                    .map_or(Value::Null, |r| Value::String(r.clone())),
+            ),
+            _ => IntrospectionResolved::Leaf(Value::Null),
+        },
+        IntrospectionTarget::InputValue(def) => match field_name {
+            "name" => IntrospectionResolved::Leaf(Value::String(def.name.clone())),
+            "description" => IntrospectionResolved::Leaf(
+                def.description
+                    .as_ref()
+                    .map_or(Value::Null, |d| Value::String(d.clone())),
+            ),
+            "type" => match IntrospectionTarget::from_type_ref(schema, &def.ty) {
+                Some(next) => {
+                    let type_obj = schema_introspection_object(schema, "__Type");
+                    IntrospectionResolved::Target(next, type_obj)
+                }
+                None => IntrospectionResolved::Leaf(Value::Null),
+            },
+            "defaultValue" => {
+                let default_val = if let Some(ast_val) = &def.default_value_ast {
+                    Value::String(ast::print_value(ast_val))
+                } else if let Some(val) = &def.default_value {
+                    Value::String(print_const_value(val))
+                } else {
+                    Value::Null
+                };
+                IntrospectionResolved::Leaf(default_val)
+            }
+            "isDeprecated" => {
+                IntrospectionResolved::Leaf(Value::Boolean(def.deprecation.is_some()))
+            }
+            "deprecationReason" => IntrospectionResolved::Leaf(
+                def.deprecation
+                    .as_ref()
+                    .and_then(|d| d.reason.as_ref())
+                    .map_or(Value::Null, |r| Value::String(r.clone())),
+            ),
+            _ => IntrospectionResolved::Leaf(Value::Null),
+        },
+        IntrospectionTarget::EnumValue(def) => match field_name {
+            "name" => IntrospectionResolved::Leaf(Value::String(def.name.clone())),
+            "description" => IntrospectionResolved::Leaf(
+                def.description
+                    .as_ref()
+                    .map_or(Value::Null, |d| Value::String(d.clone())),
+            ),
+            "isDeprecated" => {
+                IntrospectionResolved::Leaf(Value::Boolean(def.deprecation.is_some()))
+            }
+            "deprecationReason" => IntrospectionResolved::Leaf(
+                def.deprecation
+                    .as_ref()
+                    .and_then(|d| d.reason.as_ref())
+                    .map_or(Value::Null, |r| Value::String(r.clone())),
+            ),
+            _ => IntrospectionResolved::Leaf(Value::Null),
+        },
+        IntrospectionTarget::Directive(def) => match field_name {
+            "name" => IntrospectionResolved::Leaf(Value::String(def.name.clone())),
+            "description" => IntrospectionResolved::Leaf(
+                def.description
+                    .as_ref()
+                    .map_or(Value::Null, |d| Value::String(d.clone())),
+            ),
+            "isRepeatable" => IntrospectionResolved::Leaf(Value::Boolean(def.is_repeatable)),
+            "locations" => IntrospectionResolved::Leaf(Value::List(
+                def.locations
+                    .iter()
+                    .map(|loc| Value::Enum(loc.as_str().to_owned()))
+                    .collect(),
+            )),
+            "args" => {
+                let iv_obj = schema_introspection_object(schema, "__InputValue");
+                let list = def
+                    .arguments
+                    .values()
+                    .filter(|a| include_deprecated || a.deprecation.is_none())
+                    .map(IntrospectionTarget::InputValue)
+                    .collect();
+                IntrospectionResolved::List(list, iv_obj)
+            }
+            _ => IntrospectionResolved::Leaf(Value::Null),
+        },
     }
 }
