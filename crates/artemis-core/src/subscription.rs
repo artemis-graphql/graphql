@@ -242,6 +242,47 @@ pub trait EventScope: Send + Sync {
 /// dropping it or calling [`ResponseStream::close`], which drops the
 /// underlying source (and any work in flight) immediately. Once it has
 /// returned `None` it stays finished and holds nothing.
+///
+/// # Contract for transports
+///
+/// What a transport may rely on (model-checked for subscriptions by
+/// `spec/SubscriptionStream.tla`, for every interleaving of polls, source
+/// events, completion, errors, event executions, abandoned `next()` calls,
+/// panics, closes and drops):
+///
+/// - **Ownership.** `ResponseStream<'static>` (what a subscription over an
+///   owned schema handle such as `Arc<Schema>` returns, and
+///   `artemis_server::ResponseStream`) is `Send`, `Unpin` and `'static`: a
+///   transport can move it into the connection's task. It is not `Sync`:
+///   polling and closing take `&mut self`.
+/// - **Runtime.** It needs no async runtime and spawns nothing: all its work
+///   (the source, each event's execution and dataloader waves) runs inside
+///   `poll_next` on the polling task, which is woken whenever progress is
+///   possible (no lost wake-ups: a `Pending` is only returned after the
+///   source, the event's execution or a dispatch wave registered the waker).
+/// - **Order and backpressure.** One response per source event, in source
+///   order. The source is not polled while an event executes, so the stream
+///   holds at most one event and never buffers responses: a slow consumer
+///   slows the source down, and the source's own buffering (a bounded
+///   channel, a lagging broadcast) decides what happens upstream.
+/// - **End.** When the source completes, `None`. When it yields an error,
+///   one last response carrying it (no `data`), then `None`. After `None`
+///   the stream is finished for good ([`is_finished`](Self::is_finished)),
+///   holds nothing, and every later poll returns `None` (fused).
+/// - **Cancellation.** Dropping it or [`close`](Self::close) is synchronous
+///   and immediate in every state: the source is dropped, an in-flight event
+///   execution is dropped (its instrumentation reports
+///   `on_execute_cancelled`; keys it queued on its dataloaders are
+///   aborted), and nothing runs afterwards. It never blocks, so it is safe
+///   to drop from any thread, inside or outside a runtime.
+/// - **`next()` is cancellation-safe.** Dropping a pending
+///   [`next`](Self::next) future (the losing branch of a `select!`) loses
+///   nothing: an event that was executing stays in the stream and its
+///   response is the next one returned.
+/// - **Panics.** A panic in a resolver or the source propagates out of
+///   `poll_next`. The stream is then finished, its source and execution
+///   already dropped by the unwind: a transport that catches the panic gets
+///   `None` from it afterwards and can report the error to the client.
 #[must_use = "streams do nothing unless polled"]
 pub struct ResponseStream<'s> {
     inner: Option<Pin<Box<dyn Stream<Item = ExecutionResponse> + Send + 's>>>,
@@ -302,17 +343,20 @@ impl Stream for ResponseStream<'_> {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<ExecutionResponse>> {
-        let Some(inner) = self.inner.as_mut() else {
+        // The inner stream is moved out for the poll and put back unless it
+        // finished: if polling it unwinds (a panicking resolver or source),
+        // the unwind drops it, so the stream is finished and its source
+        // released, and a transport that catches the panic gets `None` from
+        // then on (`spec/SubscriptionStream.tla`, `UnwoundOwnsNothing`).
+        let Some(mut inner) = self.inner.take() else {
             return Poll::Ready(None);
         };
-        match inner.as_mut().poll_next(cx) {
-            Poll::Ready(None) => {
-                // Release the source as soon as it is done.
-                self.inner = None;
-                Poll::Ready(None)
-            }
-            other => other,
+        let poll = inner.as_mut().poll_next(cx);
+        if !matches!(poll, Poll::Ready(None)) {
+            // Release the source as soon as it is done (otherwise keep it).
+            self.inner = Some(inner);
         }
+        poll
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
