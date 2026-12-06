@@ -249,6 +249,70 @@ streaming transports. "§" is the
     after 100 one-second intervals). Reproduced by `tests/ws.rs`
     `keep_alive_queues_one_ping_for_a_client_that_does_not_read`.
 
+- [`WsOpTable.tla`](WsOpTable.tla) is an independent model of how PR #38's
+  connection task finds and polls its operations, written from
+  `connection.rs` after PR #38 replaced the task per operation with inline
+  polling (the two models above abstract this to "poll any active
+  operation" and "one operation"). Variables: `OpTable` (`Empty` /
+  `One` / `Many`), `MultiOps`' slots, LIFO free list, `active`, the lazy
+  `id -> slot` index (threshold 2 in the model for `ID_INDEX_THRESHOLD`'s
+  8) and `local_ready`; each `OpWaker` (its slot, `queued`); `ConnWake`'s
+  `ready_ops`, `has_ready` and `readable`; the waker each operation's
+  stream registered last; the socket's read and write registrations; the
+  task (running, parked, woken) one step per line where another thread
+  can interleave (`push_ready`'s two halves against `drain_ready`'s swap
+  and append). Sources become ready at any time and wake whatever was
+  registered; a dropped stream may leave its waker registered elsewhere
+  and fire it later (a stale waker naming a freed, possibly reused slot:
+  the ABA case); the client sends `subscribe` / `complete` at any time and
+  stalls. Invariants: `Accounting` (the table's count is the live
+  operations and never above `max_operations`), `FreeListExact`,
+  `IndexConsistent` (also after shrinking below the threshold, and gone on
+  the collapse to one), `QueuedHasEntry` (a waker marked `queued` has an
+  entry naming its slot, else its wake-ups would be swallowed),
+  `NoFrameFromDropped`, `QueueBounded`, `PanicIsolated`. Temporal, under
+  fairness for the task, the runtime, the wakers' second halves and the
+  socket (`WsOpTableLiveness.cfg`): `Delivered` (a ready operation's frame
+  is sent once the client reads: no lost wake-up, and no starvation by an
+  always-ready operation) and `ReadNoticed` (a client message is read
+  even while the connection is parked: the read gate never swallows the
+  socket's wake). Ten probes (`WsOpTableProbes.cfg`, one run each) reach
+  the index built, shrinking with it, a reused slot, collapse to one and
+  growing again, a stale waker firing, a stale and a duplicate queue
+  entry, parking on a blocked socket, a refusal at the limit and a close.
+  Mutating the model so a slot is not un-`queued` before its poll makes
+  `Delivered` fail, so the property has teeth. Pinned by
+  `ws::connection::tests::op_table_walk_keeps_the_model_invariants` (the
+  invariants on the real types along a 200,000-step walk that crosses the
+  real threshold of 8 both ways).
+  - `asis/WsOpTableAsIs.cfg` (the code as PR #38 left it): `PanicIsolated`
+    (P-1, 7 steps: subscribe `a`, subscribe `b` whose source panics in
+    `Drop`, subscribe `a` again, so `4409` cancels both): the drop unwound
+    through the connection task. The task died without a close frame and
+    dropped every other operation; two such sources in one `clear`
+    aborted the process (a panic during unwinding). With a task per
+    operation (PR #36) tokio's cancellation contained it. Reproduced by
+    `tests/ws_inline.rs` `a_source_panicking_in_drop_on_complete_leaves_the_connection_serving`
+    and `a_source_panicking_in_drop_on_close_still_gets_the_close_frame`,
+    and `ws::connection::tests::dropping_operations_contains_panicking_sources`.
+  - `WsOpTableSharedWaker.cfg`: the same connection over a socket that
+    keeps one waker for both directions: `ReadNoticed` fails (once a
+    blocked write replaced the read registration, `readable` is never set
+    again and the client's `complete`, `ping` or close is never read). Not
+    a bug of axum's WebSocket (tokio-tungstenite `compat.rs` `set_waker`
+    keeps the read waker across writes); a precondition, now documented on
+    `GraphQLWs::serve`.
+- [`ShutdownWait.tla`](ShutdownWait.tla) models `ShutdownWait::poll` one
+  line per step against `Shutdown::trigger`'s two steps and tokio's
+  `Notify` (`notify_waiters` bumps a counter a new `Notified` snapshots,
+  and wakes the registered waiters); the runtime may poll spuriously or
+  with a new waker. `ReadyOnlyAfterTrigger` and the temporal `Noticed`
+  (triggered leads to ready, without relying on spurious polls) hold, and
+  five probes reach the fast path, the notified path, a trigger inside the
+  check-then-register window, parking registered and re-registering after
+  a waker change. With the double check and the counter snapshot removed,
+  `Noticed` fails.
+
 ## Run them
 
 Needs Node only; the checker (`tla`, a TLC reimplementation) is fetched by
@@ -268,6 +332,18 @@ npx --yes tla@0.0.11 -continue asis/NegotiationAsIs.tla | grep "is violated" | s
 npx --yes tla@0.0.11 -continue MultipartBody.tla | grep "violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue -config "$PWD/asis/MultipartBodyAsIs.cfg" MultipartBody.tla \
   | grep "violated" | sort | uniq -c
+npx --yes tla@0.0.11 -continue ShutdownWait.tla | grep "violated" | sort | uniq -c
+# WsOpTable: rules (no violation), liveness (none), as-is (PanicIsolated),
+# shared-waker socket (ReadNoticed), then each probe (each "is violated").
+NODE_OPTIONS=--max-old-space-size=32000 npx --yes tla@0.0.11 WsOpTable.tla | grep -E "violated|distinct states found"
+npx --yes tla@0.0.11 -config WsOpTableLiveness.cfg WsOpTable.tla | grep -E "violated|distinct states found"
+npx --yes tla@0.0.11 -config asis/WsOpTableAsIs.cfg WsOpTable.tla | grep "violated"
+npx --yes tla@0.0.11 -config WsOpTableSharedWaker.cfg WsOpTable.tla | grep "violated"
+for p in ProbeIndexBuilt ProbeShrunkWithIndex ProbeSlotReused ProbeCollapsedAndRegrown \
+         ProbeStaleFired ProbeStaleEntry ProbeDuplicateEntry ProbeParkedBlocked \
+         ProbeRefusedAtLimit ProbeClosed; do
+  npx --yes tla@0.0.11 -config WsOpTableProbes.cfg -inv $p WsOpTable.tla | grep "is violated"
+done
 ```
 
 Invariants named `Probe*` are reachability probes and are *supposed* to be
@@ -288,7 +364,12 @@ violated`. The as-is models are expected to list `RequestErrorIsNot2xx`,
 262,000 (since #39 added the multipart reply; its probes run slowly under `-continue`, so check the properties without them), `Negotiation.tla` 262,144, `SseResponse.tla` 550 (as-is 508),
 `WsConnection.tla` 4,691, `WsDriver.tla` 153,768 (as-is
 223,194; a few seconds each, with 4 client messages and 3 keep-alive
-ticks); the others take seconds.
+ticks), `ShutdownWait.tla` 116, `WsOpTable.tla` 174,118,858 with
+`WsOpTable.cfg` (about 15 minutes and a few GB of heap, hence
+`NODE_OPTIONS`), 262,481 with `WsOpTableLiveness.cfg` (20 s, temporal
+properties included) and 55,161 with `WsOpTableSharedWaker.cfg`; the
+as-is config stops at its 7-step trace, and each probe run stops at its
+probe. The others take seconds.
 
 ## Rerun when
 
@@ -308,8 +389,17 @@ ticks); the others take seconds.
   change (including the order in which it checks shutdown and the response
   stream), or the part framing changes.
 - `WsConnection.tla`: `ws::lifecycle` tables, the order of work in
-  `connection.rs`'s poll loop, how frames are accepted (`accept_frame`) or
-  how operation tasks wait for acceptance change.
+  `connection.rs`'s poll loop, or when operations are polled (only once
+  the socket is ready) change.
+- `WsOpTable.tla`: `OpTable`, `MultiOps` (`insert`, `remove_slot`,
+  `remove_by_id`, `collapse_if_small`, `take_sole`, the index and its
+  threshold), `OpWaker`, `ConnWake` (`push_ready`, `drain_ready`,
+  `clear_ready`, the `readable` gate), `poll_next_op`, the read loop of
+  `poll_conn`, or `impl Drop for OpSlot` change; also for a socket type
+  whose read and write wake-ups differ from tokio-tungstenite's.
+- `ShutdownWait.tla`: `Shutdown::trigger` or `ShutdownWait::poll` change,
+  or tokio's `Notify` changes how `notify_waiters` treats a `Notified`
+  created before it (the counter snapshot).
 - `WsDriver.tla`: anything in `connection.rs`'s `poll`, `poll_signals`,
   `poll_write` or `on_message` that changes when it reads (the control
   limit), what it queues (`control`, keep-alive), how it closes, flushes or
@@ -398,6 +488,17 @@ ticks); the others take seconds.
   next write. A peer that vanishes without a FIN or RST is noticed when a
   write fails: within a keep-alive interval plus the kernel's
   retransmission timeout.
+- **A panic in a source's `Drop`** (P-1, fixed): every path that drops an
+  operation (client `complete`, its last frame, after a panic in `poll`,
+  closing, the connection future dropped) goes through `impl Drop for
+  OpSlot`, which contains it (`drop_isolated`), as tokio's task
+  cancellation did when each operation had a task. A source that panics in
+  `poll_next` *and* in `Drop` still aborts the process: `artemis-core`'s
+  `SourceEventMapper` drops the source during the first unwind, and a
+  panic while unwinding cannot unwind. Not changed (core's contract).
+- **Sockets for `GraphQLWs::serve`** must keep the read waker apart from
+  the write waker (see `WsOpTableSharedWaker.cfg`); axum's WebSocket does.
+  Documented on `serve`.
 - **Panics.** A panic in an operation's source becomes an `error`
   ("Internal server error") for that operation, a panic in the init hook
   closes with `4500`, a panic in an SSE stream ends it with a `next`
@@ -417,6 +518,20 @@ ticks); the others take seconds.
   ticks, a control limit of 2) say nothing certain about longer runs,
   though every rule it checks is about one queue's length or one
   handshake.
+- `WsOpTable.tla` leaves the control queue, the close handshake and the
+  timers to `WsDriver.tla`, message contents to the unit tests, and
+  models one registration per stream (a stream registered in several
+  sources is the stale-waker case). Its bounds: rules on three ids, four
+  operations, three at once, five client messages one at a time in the
+  socket, no client stall (`WsOpTable.cfg`; ids are symmetric); the
+  temporal properties on two ids, two operations, three client messages
+  that may all wait in the socket, one stall (`WsOpTableLiveness.cfg`);
+  `ID_INDEX_THRESHOLD` is 2 instead of 8. The unit walk covers the real
+  threshold. The frame buffer is not modelled: every path that writes into
+  it (`next_into`, `complete_into`) splits all of it off before
+  returning, and a panic can only come from the stream's `poll_next`,
+  before anything is written, so no bytes of one operation can lead
+  another's frame.
 - One request at a time: the service holds no mutable state shared between
   requests (`poll_ready` is always ready; `call` clones an `Arc`'d
   configuration), so there is no cross-request machine to model.

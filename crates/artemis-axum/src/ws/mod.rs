@@ -512,6 +512,14 @@ impl GraphQLWs {
     /// caller has selected the `graphql-transport-ws` subprotocol (see
     /// [`PROTOCOL`]). Requires a tokio runtime (for timers).
     ///
+    /// The socket must wake the waker passed to its last `poll_next` when a
+    /// message arrives, even if `Sink` methods were polled with another
+    /// waker since (reads and writes keep separate wakers, as axum's
+    /// WebSocket and tokio-tungstenite do): the connection reads only after
+    /// that wake-up, and a socket that keeps a single waker for both
+    /// directions would leave a client's messages unread
+    /// (`spec/WsOpTable.tla`, `WsOpTableSharedWaker.cfg`).
+    ///
     /// ```
     /// use artemis_axum::ws::{GraphQLWs, PROTOCOL};
     /// use axum::extract::ws::WebSocketUpgrade;
