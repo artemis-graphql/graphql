@@ -1,0 +1,251 @@
+# Model-checked state machines
+
+TLA+ specifications for the lifecycles inside `artemis-test`'s helpers.
+They are test helpers, so the failure that matters most is a helper that
+passes when the server is wrong; then a helper that hangs; then a
+misleading message. Each model is checked with
+[`tla`](https://www.npmjs.com/package/tla) (`npx --yes tla@0.0.11`), with
+the bounds stated. `Fixes = FALSE` (`asis/`) is the helper as PR #45 wrote
+it; every violation listed there is reproduced by a test in
+`tests/implicit_states.rs` (or the unit tests named) that failed on PR
+#45's code. `Probe*` invariants are meant to be violated: each shows the
+model reaches a state the properties talk about, so that a pass means
+something.
+
+Where the helper is the client side of a protocol whose server side is
+modelled in another crate, the model instantiates that server model
+(through a symlink, `WsConnection.tla` and `SseResponse.tla` from
+`crates/artemis-axum/spec/`), checks that the helper accepts everything
+the server model can write, and plants deliberately wrong server
+behaviour to check the helper rejects each one.
+
+## The machines
+
+### `BlockOn.tla`: `block_on` (src/runtime.rs)
+
+One thread runs a future F to completion, parking while it is pending; F
+may call `block_on` on an inner future G (nested). Each future's waker is
+held by the environment, which fires it, drops it without firing (a
+future that can never complete), or the thread is unparked spuriously.
+The explicit machine is `runtime::BlockState` (`Polling`, `Parked`,
+`Done`, `Stalled`) moved only by `runtime::transition` on
+`BlockEvent::Ready` / `Checked { woken, held }`; every frame has its own
+`woken` flag, and "held" is the waker's reference count above
+`block_on`'s own two. A parked frame re-checks every 50 ms
+(`park_timeout`), because a waker dropped while the thread is parked
+never unparks it. Pinned by
+`runtime::tests::transition_agrees_with_the_model_on_every_pair`.
+
+- Checked: `WakeNotLost`, `StallSound`, `DoneMeansFired` (invariants),
+  `NoParkWithoutWaker` (action), `StallNoticed`, `Terminates` (temporal).
+  Probes: `ProbeNestedDone`, `ProbeParkedThenDone`, `ProbeStalledF`,
+  `ProbeStalledG`, `ProbeSpuriousPark`.
+- Bounds: one spurious unpark (`MaxSpurious = 1`), one nesting level.
+- Fixed: 181 distinct states (543 for the temporal check); every probe
+  reached, nothing else violated.
+- As-is (159 states): `WakeNotLost` (B-1), `NoParkWithoutWaker` (B-2),
+  `StallNoticed` and `Terminates` violated.
+
+### `TestStream.tla`: what `TestStream` reports (src/stream.rs)
+
+The source makes responses ready, ends, stays pending, or stalls; the test
+calls `drain_ready` / `assert_nothing_ready`, `take(1)` under `block_on`,
+and `close`, in any order. The explicit machine is `stream::Observed`
+(`Open`, `Ended`) moved only by `stream::observe` on `Polled::{Item, End,
+Pending, Close}`; pinned by
+`stream::tests::observe_agrees_with_the_model_on_every_pair`.
+
+- Checked: `NothingReadyMeansOpen`, `TakeReportsEnd`, `NoHang`,
+  `SeenCounts`. Probes: `ProbeTook`, `ProbeTakeEnded`,
+  `ProbeNothingReadyPassed`, `ProbeNothingReadyFailedOnEnd`,
+  `ProbeStalled`.
+- Bounds: two responses (`MaxItems = 2`).
+- Fixed: 163 distinct states, every probe reached.
+- As-is (172 states): `NothingReadyMeansOpen` (C-1) and `NoHang` (B-2
+  seen from the stream) violated.
+
+### `IncrementalMerge.tla`: `merge_incremental` (src/incremental.rs)
+
+A hostile server sends any sequence of payloads, one entry at a time
+(`pending`, `incremental`, `completed`), and the collector may stop after
+any payload. Two verdicts are kept side by side: the checker (`chk`) and
+the protocol (`ref`), written independently from the rules
+`artemis-core`'s `Publisher.tla` is checked against (`AnnouncedOnce`,
+`AnnouncedBeforeUse`, `CompletedOnce`, `NoDataAfterCompleted`,
+`EveryAnnouncedCompletes`, `DataOnce`, `ParentFirst`, `HasNextLastOnly`,
+`EndedMeansLast`) and the payload format of `artemis-core`'s
+`src/incremental/wire.rs`. The explicit machines are
+`incremental::Phase` (`Initial`, `Open`, `Closed`, by `payload_transition`)
+and one `IdState` per id (`Unknown`, `Pending`, `Completed`, by
+`id_transition`); pinned by the two `*_agrees_with_the_model_on_every_pair`
+unit tests.
+
+- Checked: `CheckerSound` (the checker accepts only valid sequences),
+  `CheckerComplete` (it accepts every valid one). Probes:
+  `ProbeValidDeferAndStream`, `ProbeValidNested`, `ProbeRejected`.
+- Bounds: two ids, three payloads, two entries per payload. An id's path
+  is its parent (the root or another id) and its kind (fragment or
+  stream); deferred data is one key, already present or new.
+- Fixed: 633,624 distinct states, only the probes violated.
+- As-is: `CheckerSound` violated. `asis/IncrementalMergeRules.cfg` names
+  each rule the as-is checker let through (669,754 states):
+  `NoReuseAccepted` (M-1), `NoResultInInitialAccepted` (M-2),
+  `NoDoubleDeliveryAccepted` (M-3), `NoLaterErrorsAccepted` (M-4),
+  `NoOrphanPathAccepted` (M-5); `NoOtherAccepted` holds (no other
+  invalid sequence was accepted).
+- Agreement with the real publisher: `tests/merge_agreement.rs` runs the
+  server's payloads for `Publisher.tla`'s scenario shapes (nested,
+  shared, stream in a fragment, best id, mixed, orphan), with and without
+  failures, through the checker: all accepted, and without failures the
+  merge equals `execute`'s data.
+
+### `WsClient.tla`: the `graphql-transport-ws` checker (src/ws/check.rs)
+
+The checker sits in `WsClient`'s in-memory socket and sees every client
+message when the server reads it and every frame when the server writes
+it, in the order the connection task did both. The server is
+`WsConnection.tla` (`W`), plus what that model abstracts and the checker
+sees: the control queue (`connection_ack`, refusals at the operation
+limit, `pong`, the keep-alive `ping`, read-gated at `MaxCtrl` like
+`CONTROL_LIMIT`), written in order before operation frames; each
+operation's last frame; the close frame. The explicit machines are
+`check::Conn` (by `conn_read` / `conn_write`) and, per id, `check::Op`
+plus the count of refusals owed to cancelled subscribes (by `op_event`);
+pinned by the three `*_agrees_with_the_model_on_every_pair` unit tests.
+The checker does not know `max_operations`: a `subscribe` read while an
+earlier one for the id is unanswered may be a refusal to come
+(`Requested2`) or a duplicate (4409), and both are accepted.
+
+- Checked: `NoViolation` with `Plant = "none"`: the checker flags nothing
+  the server model can write (no false alarm). Probes: `ProbeRefused`,
+  `ProbeOwed`, `ProbeExpect4409`, `ProbeExpect4401`, `ProbeExpect4429`,
+  `ProbeClosedAsExpected`, `ProbeStreamed`, `ProbeAmbiguous`.
+- Bounds: two ids, three operations in all (`MaxSerial = 3`), two events
+  per operation, one operation at a time (`MaxOps = 1`, so refusals
+  happen), a control queue of two.
+- Result: 104,882 distinct states, `NoViolation` holds; every probe
+  reached (`-continue` reports a state for its first violated invariant
+  only, so `ProbeClosedAsExpected` shows when checked on its own).
+- What the checker cannot see, so does not flag: a `next` for a
+  subscribe the server refused at the operation limit (it does not know
+  the limit, so a refused subscribe looks like a registered one until the
+  refusal arrives); the close code after a subscribe read between
+  `connection_init` and the ack (4401 if the hook still runs, registered
+  if it has just accepted and the ack is queued).
+- The first run found a false alarm in the checker (W-14): a subscribe
+  refused at the limit, cancelled by the client, then subscribed again
+  and accepted; the refusal (queued first) was taken as the answer to
+  the new subscribe and the next `next` was flagged. Refusals are control
+  frames written in order before any operation frame, so an owed refusal
+  comes first and none is owed once a `next` or `complete` for the id is
+  written; `op_event` now does both (unit tests `w14`, `w15`).
+- Planted server bugs (`WsClientPlant*.cfg`, each checks `PlantCaught`:
+  the wrong frame is flagged when written; `ProbePlanted` shows it is
+  written), all caught:
+  `nextAfterComplete`, `nextAfterCancel` (for an id whose unanswered
+  subscribe the client cancelled), `nextBeforeAck`, `duplicateAck`,
+  `frameAfterClose`, `wrongCloseCode` (4400 where the checker knows 4401 /
+  4409 / 4429 is due), `unknownId`, `writeAfterPeerClose`, `keepServingDuplicate` (a
+  `next` after a duplicate subscribe, instead of closing with 4409),
+  `completeAfterError`, `errorForStreaming` (an `error` for a running
+  operation after a message that closes the connection).
+- As-is (`asis/WsClientAsIs.cfg`, PR #45's client checked nothing):
+  `PlantCaught` violated.
+
+### `SseReader.tla`: the GraphQL-over-SSE reader (src/http.rs)
+
+The server writes the body as `SseResponse.tla` does (opening comment,
+`next` events, keep-alive comments, `complete`, or an abort); hyper ends
+the body after the last frame, or the transport cuts it at any point,
+possibly inside a frame. The reader is `SseDecoder` (frames split on a
+blank line; a body that ends inside a frame is an error) and
+`http::SseState` (`Open`, `Completed`, `Ended`) moved only by
+`sse_transition`; pinned by
+`http::tests::sse_transition_agrees_with_the_model_on_every_pair`.
+
+- Checked: `AcceptedMeansValid` (an accepted body was written whole, ends
+  with `complete`, and every `next` was returned) and `ValidIsAccepted`
+  (no false alarm on anything `SseResponse` writes, keep-alives and
+  shutdown included). Probes: `ProbeAccepted`, `ProbeShutdownAccepted`,
+  `ProbeCutRefused`, `ProbePartialRefused`.
+- Bounds: three responses (`MaxEvents = 3`).
+- Result: 12,662 distinct states, only the probes violated.
+- Planted (`SseReaderPlant*.cfg`), all refused (`AcceptedMeansValid`
+  holds): `noComplete`, `eventAfterComplete`, `commentAfterComplete`,
+  `otherEvent`.
+- As-is (`asis/SseReaderAsIs.cfg`): `AcceptedMeansValid` violated: a body
+  cut short, a partial last frame and a body without `complete` were all
+  accepted (E-1, E-2).
+
+## Bugs found
+
+| Id | Helper | Bug | Test |
+| --- | --- | --- | --- |
+| B-1 | `block_on` | a nested `block_on` consumed the outer frame's unpark token: hang | `b1_*` |
+| B-2 | `block_on` | a future nobody can wake parked the thread for ever | `b2_*` |
+| C-1 | `TestStream::assert_nothing_ready` | passed on a stream that had ended | `c1_*` |
+| M-1..M-5 | `merge_incremental` | accepted a re-announced id, results in the initial payload, a field delivered twice (overwritten), top-level errors in a later payload, a pending path not in the data | `m1_*`..`m5_*` |
+| W-1..W-11 | `WsClient` | checked nothing the server wrote | `ws::tests::w1`..`w11` |
+| W-12 | `WsClient::next_for` | waited for ever on an id never subscribed | `w12_*` |
+| W-13 | `WsClient` socket | never answered the client's close frame | `w13_*` |
+| W-14 | the new WS checker | false alarm on a refusal owed to a cancelled subscribe | `ws::tests::w14`, `w15` |
+| E-1..E-5 | SSE readers | dropped a truncated last event, accepted a body without `complete`, panicked on a UTF-8 character split across frames, `next_response` returned `None` at an end without `complete`, accepted events after `complete` | `e1_*`..`e5_*` |
+| P-1 | `HttpResponse::multipart` | ignored the status | `p1_*` |
+
+## Not modelled
+
+- The multipart reader (`parse_multipart`) reads a whole body in one pass
+  (split on the delimiter) and keeps no state between calls;
+  `http::tests::a_multipart_body_cut_anywhere_is_refused` cuts a real
+  body at every byte, and the payloads it returns go through
+  `merge_incremental` (above).
+- The request builder and assertion wrappers (`tester.rs`, `response.rs`)
+  hold no lifecycle: each call builds or reads one value.
+- `WsClient`'s own sending side: the test decides what the client sends,
+  including invalid messages on purpose; the checker classifies them as
+  the server decodes them (`check::tests::client_messages_are_decoded_as_the_server_does`).
+
+## Run them
+
+From this directory:
+
+```sh
+npx --yes tla@0.0.11 -continue -deadlock BlockOn.tla | grep violated | sort | uniq -c
+npx --yes tla@0.0.11 -continue -deadlock -config asis/BlockOnAsIs.cfg BlockOn.tla | grep violated | sort | uniq -c
+npx --yes tla@0.0.11 -continue -deadlock TestStream.tla | grep violated | sort | uniq -c
+npx --yes tla@0.0.11 -continue -deadlock -config asis/TestStreamAsIs.cfg TestStream.tla | grep violated | sort | uniq -c
+npx --yes tla@0.0.11 -continue -deadlock IncrementalMerge.tla | grep violated | sort | uniq -c
+npx --yes tla@0.0.11 -continue -deadlock -config asis/IncrementalMergeAsIs.cfg IncrementalMerge.tla | grep violated | sort | uniq -c
+npx --yes tla@0.0.11 -continue -deadlock -config asis/IncrementalMergeRules.cfg IncrementalMerge.tla | grep violated | sort | uniq -c
+npx --yes tla@0.0.11 -continue -deadlock WsClient.tla | grep violated | sort | uniq -c
+npx --yes tla@0.0.11 -deadlock -config asis/WsClientAsIs.cfg WsClient.tla | grep violated
+npx --yes tla@0.0.11 -continue -deadlock SseReader.tla | grep violated | sort | uniq -c
+npx --yes tla@0.0.11 -deadlock -config asis/SseReaderAsIs.cfg SseReader.tla | grep violated
+# Each plant: the check passes, then its probe is reached.
+for f in WsClientPlant*.cfg; do
+  npx --yes tla@0.0.11 -deadlock -config $f WsClient.tla | grep -E "violated|No error"
+  sed s/PlantCaught/ProbePlanted/ $f > /tmp/probe.cfg
+  npx --yes tla@0.0.11 -deadlock -config /tmp/probe.cfg WsClient.tla | grep violated
+done
+for f in SseReaderPlant*.cfg; do
+  npx --yes tla@0.0.11 -deadlock -config $f SseReader.tla | grep -E "violated|No error"
+done
+```
+
+`-deadlock` turns off deadlock checking: every model has final states
+(done, stalled, the body ended).
+
+## Rerun when
+
+- `runtime::transition`, `block_on`'s loop or `RECHECK` changes (BlockOn).
+- `stream::observe` or a `TestStream` method that polls changes
+  (TestStream).
+- `incremental::payload_transition`, `id_transition` or the checks in
+  `merge_incremental` change, or the incremental delivery format does
+  (IncrementalMerge; `artemis-core`'s `Publisher.tla` rules are its
+  reference).
+- `ws::check` changes, or the server's connection does
+  (`crates/artemis-axum/spec/WsConnection.tla`, the control queue,
+  `CONTROL_LIMIT`, refusals) (WsClient).
+- `SseDecoder`, `sse_transition`, or the server's SSE body
+  (`crates/artemis-axum/spec/SseResponse.tla`) changes (SseReader).
