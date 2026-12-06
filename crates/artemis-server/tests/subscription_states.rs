@@ -1,7 +1,8 @@
 //! Regression tests for what the subscription models found
 //! (`artemis-core/spec/asis/SubscriptionStreamAsIs.tla` and
 //! `spec/RequestScope.tla`), one per violated property, plus the operation
-//! dispatch table of `Server::execute` and `Server::subscribe`. See
+//! dispatch table of `Server::execute` and `Server::subscribe`, and its
+//! incremental delivery extension (with `Server::execute_incremental`). See
 //! `spec/README.md`.
 
 use std::collections::{HashMap, VecDeque};
@@ -392,4 +393,272 @@ fn operation_dispatch_table() {
         }
     }
     assert_eq!(rows, 48);
+}
+
+// ---------------------------------------------------------------------------
+// Incremental dispatch: entry point x operation type x directive x option
+// ---------------------------------------------------------------------------
+
+const INCREMENTAL_SDL: &str = "type Query { q: Obj } type Mutation { m: Obj } \
+                               type Subscription { s: Obj } type Obj { a: Int b: Int l: [Int] }";
+
+/// The selection under the root field for each directive variant, and the
+/// value of `$v` when the variant uses it.
+const DIRECTIVES: [(&str, &str, Option<bool>); 6] = [
+    ("none", "{ a b l }", None),
+    ("defer", "{ a ... @defer { b } l }", None),
+    ("stream", "{ a b l @stream(initialCount: 1) }", None),
+    (
+        "defer if: false",
+        "{ a ... @defer(if: false) { b } l }",
+        None,
+    ),
+    (
+        "defer if: $v = true",
+        "{ a ... @defer(if: $v) { b } l }",
+        Some(true),
+    ),
+    (
+        "defer if: $v = false",
+        "{ a ... @defer(if: $v) { b } l }",
+        Some(false),
+    ),
+];
+
+fn obj(n: i64) -> Value {
+    Value::object([
+        ("a", Value::Int(n)),
+        ("b", Value::Int(n * 10)),
+        ("l", Value::List(vec![Value::Int(n), Value::Int(n + 1)])),
+    ])
+}
+
+fn incremental_server(enabled: bool, subscribed: &Arc<AtomicUsize>) -> Server {
+    let subscribed = Arc::clone(subscribed);
+    Server::builder()
+        .sdl(INCREMENTAL_SDL)
+        .incremental_delivery(enabled)
+        .query("q", |_| Ok(obj(1)))
+        .mutation("m", |_| Ok(obj(2)))
+        .subscription("s", move |_| {
+            subscribed.fetch_add(1, Ordering::SeqCst);
+            Ok(stream::iter([obj(3), obj(4)]))
+        })
+        .build()
+        .unwrap()
+}
+
+/// What an entry point did with a request, incremental delivery included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Delivery {
+    /// One complete response (`execute`), or a stream yielding exactly that
+    /// response.
+    Complete,
+    /// An initial result with `pending`, then subsequent payloads.
+    Incremental,
+    /// One complete response per source event.
+    Events,
+    /// A request error whose message contains the text.
+    RequestError(&'static str),
+}
+
+/// The whole decision table (see `incremental_dispatch_table`).
+fn expected_delivery(entry: &str, op: &str, directive: &str, enabled: bool) -> Delivery {
+    if directive != "none" && !enabled {
+        return Delivery::RequestError("Unknown directive");
+    }
+    if op == "subscription" && matches!(directive, "defer" | "stream") {
+        return Delivery::RequestError("not supported on subscription operations");
+    }
+    let active = matches!(directive, "defer" | "stream" | "defer if: $v = true");
+    match (entry, op) {
+        ("execute", "subscription") => Delivery::RequestError(SUBSCRIPTION_NEEDS_STREAM),
+        ("execute_incremental", "subscription") => {
+            Delivery::RequestError("execute it with `subscribe`")
+        }
+        ("subscribe", "subscription") => Delivery::Events,
+        ("execute", _) => Delivery::Complete,
+        _ if active => Delivery::Incremental,
+        _ => Delivery::Complete,
+    }
+}
+
+/// Runs one row; for a subscription also reports which path its events took
+/// (`Some(true)`: the compiled plan), forcing the executor if asked.
+fn run_entry(
+    server: &Server,
+    entry: &str,
+    request: Request,
+    force_dynamic: bool,
+) -> (Delivery, Vec<String>, Option<bool>) {
+    use artemis_core::subscription::__private::SubscriptionPlanProbe;
+    let probe = Arc::new(if force_dynamic {
+        SubscriptionPlanProbe::force_dynamic()
+    } else {
+        SubscriptionPlanProbe::observe()
+    });
+    let request = request.data_arc(Arc::clone(&probe));
+    let rt = rt();
+    let result = rt.block_on(async {
+        match entry {
+            "execute" => {
+                let r = server.execute(request).await;
+                if r.data.is_some() {
+                    Ok(vec![r])
+                } else {
+                    Err(r)
+                }
+            }
+            "execute_incremental" => match server.execute_incremental(request).await {
+                Ok(s) => Ok(drain(s).await),
+                Err(e) => Err(e),
+            },
+            _ => match server.subscribe(request).await {
+                Ok(s) => Ok(drain(s).await),
+                Err(e) => Err(e),
+            },
+        }
+    });
+    let (delivery, bodies) = match result {
+        Err(e) => {
+            assert!(e.data.is_none());
+            (Delivery::RequestError(""), vec![e.to_json_string()])
+        }
+        Ok(all) => {
+            let bodies: Vec<String> = all.iter().map(Response::to_json_string).collect();
+            let delivery = if all.len() > 1 && bodies[0].contains(r#""pending""#) {
+                Delivery::Incremental
+            } else if all.len() == 1 {
+                Delivery::Complete
+            } else {
+                Delivery::Events
+            };
+            (delivery, bodies)
+        }
+    };
+    (delivery, bodies, probe.compiled())
+}
+
+async fn drain(mut s: ResponseStream) -> Vec<Response> {
+    let mut out = Vec::new();
+    while let Some(r) = s.next().await {
+        out.push(r);
+    }
+    out
+}
+
+/// `Server::execute`, `Server::execute_incremental` and `Server::subscribe`
+/// for every operation type, six directive variants (none; an active
+/// `@defer`; an active `@stream`; `@defer(if: false)`; `@defer(if: $v)` with
+/// `$v` true and false) and the `incremental_delivery` option off and on:
+/// 3 x 3 x 6 x 2 = 108 rows.
+///
+/// Beyond the outcome, every row checks: a complete response is the same
+/// bytes whichever entry point produced it (and the same as with the option
+/// off); an incremental response starts with `hasNext: true` and ends with
+/// `hasNext: false`; no subscribe resolver runs unless the row streams
+/// events; and a subscription's events (whose directives can only be
+/// disabled, so they are ignored) take the compiled plan (`sub_plan`) and
+/// match the executor's events byte for byte.
+#[test]
+fn incremental_dispatch_table() {
+    let mut rows = 0;
+    for enabled in [false, true] {
+        for entry in ["execute", "execute_incremental", "subscribe"] {
+            for (op, root) in [("query", "q"), ("mutation", "m"), ("subscription", "s")] {
+                for (directive, selection, var) in DIRECTIVES {
+                    rows += 1;
+                    let row = format!("option {enabled}, {entry}, {op}, {directive}");
+                    let doc = if var.is_some() {
+                        format!("{op} O($v: Boolean!) {{ {root} {selection} }}")
+                    } else {
+                        format!("{op} O {{ {root} {selection} }}")
+                    };
+                    let request = || {
+                        let r = Request::new(doc.clone());
+                        match var {
+                            Some(v) => r.variable("v", v),
+                            None => r,
+                        }
+                    };
+                    let subscribed = Arc::new(AtomicUsize::new(0));
+                    let server = incremental_server(enabled, &subscribed);
+                    let want = expected_delivery(entry, op, directive, enabled);
+                    let (got, bodies, compiled) = run_entry(&server, entry, request(), false);
+                    match want {
+                        Delivery::RequestError(text) => {
+                            assert_eq!(got, Delivery::RequestError(""), "{row}: {bodies:?}");
+                            assert!(bodies[0].contains(text), "{row}: {bodies:?}");
+                        }
+                        _ => assert_eq!(got, want, "{row}: {bodies:?}"),
+                    }
+                    let n = match root {
+                        "q" => 1,
+                        "m" => 2,
+                        _ => 3,
+                    };
+                    let complete = |n: i64| {
+                        format!(
+                            r#"{{"data":{{"{root}":{{"a":{n},"b":{},"l":[{n},{}]}}}}}}"#,
+                            n * 10,
+                            n + 1
+                        )
+                    };
+                    match want {
+                        Delivery::Complete => assert_eq!(bodies, [complete(n)], "{row}"),
+                        Delivery::Incremental => {
+                            assert!(
+                                bodies[0].ends_with(r#""hasNext":true}"#),
+                                "{row}: {bodies:?}"
+                            );
+                            let last = bodies.last().unwrap();
+                            assert!(last.ends_with(r#""hasNext":false}"#), "{row}: {bodies:?}");
+                        }
+                        Delivery::Events => {
+                            assert_eq!(bodies, [complete(3), complete(4)], "{row}");
+                            assert_eq!(compiled, Some(true), "{row}: sub_plan eligibility");
+                            let (_, dynamic, forced) = run_entry(&server, entry, request(), true);
+                            assert_eq!(forced, Some(false), "{row}");
+                            assert_eq!(dynamic, bodies, "{row}: compiled plan vs executor");
+                        }
+                        Delivery::RequestError(_) => {}
+                    }
+                    // Events rows subscribe twice: observed, then forced dynamic.
+                    let expected_calls = if want == Delivery::Events { 2 } else { 0 };
+                    assert_eq!(subscribed.load(Ordering::SeqCst), expected_calls, "{row}");
+                }
+            }
+        }
+    }
+    assert_eq!(rows, 108);
+}
+
+/// A literal `@defer` that validation accepts in a subscription because its
+/// selection can be skipped (graphql-js 17) is ignored when the selection
+/// is included, like any directive in a subscription event: the compiled
+/// plan and the executor give the complete result.
+#[test]
+fn a_subscription_defer_exempted_by_skip_is_ignored() {
+    let subscribed = Arc::new(AtomicUsize::new(0));
+    let server = incremental_server(true, &subscribed);
+    let request = || {
+        Request::new(
+            "subscription ($v: Boolean!) { s { a ...F @skip(if: $v) @defer } } \
+             fragment F on Obj { b l }",
+        )
+        .variable("v", false)
+    };
+    let (got, bodies, compiled) = run_entry(&server, "subscribe", request(), false);
+    assert_eq!(got, Delivery::Events, "{bodies:?}");
+    assert_eq!(
+        bodies,
+        [
+            r#"{"data":{"s":{"a":3,"b":30,"l":[3,4]}}}"#,
+            r#"{"data":{"s":{"a":4,"b":40,"l":[4,5]}}}"#
+        ]
+    );
+    assert_eq!(compiled, Some(true));
+    let (_, dynamic, forced) = run_entry(&server, "subscribe", request(), true);
+    assert_eq!(forced, Some(false));
+    assert_eq!(dynamic, bodies);
 }

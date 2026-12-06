@@ -338,8 +338,9 @@ impl GraphQL {
         self
     }
 
-    /// End every event stream with a `complete` event when `shutdown` is
-    /// triggered (a stream opened afterwards ends at once), so that
+    /// End every event stream with a `complete` event, and every
+    /// `multipart/mixed` response with its close delimiter, when `shutdown`
+    /// is triggered (one opened afterwards ends at once), so that
     /// `axum::serve`'s graceful shutdown, which waits for in-flight
     /// responses, finishes; see [`crate::Shutdown`].
     #[cfg(feature = "sse")]
@@ -481,7 +482,11 @@ impl GraphQL {
             Stage::Executing(Delivery::Multipart) => {
                 match self.server.execute_incremental(request).await {
                     Ok(stream) => match stage.on(Event::Streamed) {
-                        Stage::Done(Reply::Multipart) => crate::multipart::response(stream),
+                        Stage::Done(Reply::Multipart) => crate::multipart::response(
+                            stream,
+                            #[cfg(feature = "sse")]
+                            self.shutdown.as_ref(),
+                        ),
                         stage => unreachable!("after executing: {stage:?}"),
                     },
                     // A request error has no payloads: one GraphQL response.

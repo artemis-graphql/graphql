@@ -21,6 +21,21 @@
 //! Each payload's JSON is one line (the serializer escapes every control
 //! character), so the delimiter can never occur inside a part.
 //!
+//! Checked against the RFC text (fetched 2026-12-05,
+//! `https://raw.githubusercontent.com/graphql/graphql-over-http/main/rfcs/IncrementalDelivery.md`):
+//! "Before each part of the multi-part response, a boundary (`CRLF`, `---`,
+//! `CRLF`) is sent", "Each part of the multipart response must contain a
+//! `Content-Type` header", "After all headers for each part, an additional
+//! `CRLF` is sent, followed by the payload", and "After the final payload,
+//! the terminating boundary of `CRLF` followed by `-----` followed by
+//! `CRLF` is sent". The RFC defines no keep-alive part and no `Accept`
+//! parameter (`deferSpec=20220824` is Apollo Client's).
+//!
+//! A `Shutdown` given to the service (feature `sse`) closes an open
+//! multipart response like its stream ending would (the close delimiter),
+//! dropping its pending work, so that a graceful shutdown waiting for
+//! in-flight responses finishes (`spec/MultipartBody.tla`, `ShutdownEnds`).
+//!
 //! The payloads are [`artemis_server::Server::execute_incremental`]'s, in
 //! the format of [`artemis_core::incremental`]. A query without an active
 //! directive is one part. Dropping the body (the client went away) drops
@@ -28,6 +43,8 @@
 //! work at once.
 
 use std::convert::Infallible;
+#[cfg(feature = "sse")]
+use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -73,6 +90,9 @@ pub(crate) enum PartEvent {
     Ended,
     /// The body was dropped.
     Dropped,
+    /// The server's `Shutdown` was triggered (feature `sse`).
+    #[cfg_attr(not(feature = "sse"), allow(dead_code))]
+    Shutdown,
 }
 
 /// What the body writes on a transition.
@@ -95,7 +115,7 @@ pub(crate) const fn part_transition(
     use PartStage as S;
     Some(match (stage, event) {
         (S::Streaming, E::Payload) => (S::Streaming, PartWrite::Part),
-        (S::Streaming, E::Ended) => (S::Done, PartWrite::Close),
+        (S::Streaming, E::Ended | E::Shutdown) => (S::Done, PartWrite::Close),
         (S::Streaming, E::Dropped) => (S::Aborted, PartWrite::Nothing),
         (S::Done, E::Dropped) => (S::Done, PartWrite::Nothing),
         _ => return None,
@@ -121,6 +141,8 @@ struct MultipartBody {
     stage: PartStage,
     frame_hint: u32,
     stream: Option<ResponseStream>,
+    #[cfg(feature = "sse")]
+    shutdown: Option<Box<crate::shutdown::ShutdownWait>>,
     buf: BytesMut,
 }
 
@@ -135,6 +157,10 @@ impl MultipartBody {
             PartWrite::Part => response.map(|r| part_into(&mut self.buf, &mut self.frame_hint, r)),
             PartWrite::Close => {
                 self.stream = None;
+                #[cfg(feature = "sse")]
+                {
+                    self.shutdown = None;
+                }
                 self.buf = BytesMut::new();
                 Some(Bytes::from_static(CLOSE))
             }
@@ -171,6 +197,17 @@ impl http_body::Body for MultipartBody {
         if this.stage != PartStage::Streaming {
             return Poll::Ready(None);
         }
+        // The shutdown signal first, as the event stream does: a response
+        // whose work never finishes still ends.
+        #[cfg(feature = "sse")]
+        if this
+            .shutdown
+            .as_mut()
+            .is_some_and(|shutdown| Pin::new(&mut **shutdown).poll(cx).is_ready())
+        {
+            let data = this.on(PartEvent::Shutdown, None);
+            return Poll::Ready(data.map(|bytes| Ok(Frame::data(bytes))));
+        }
         let data = match this.poll_payload(cx) {
             Poll::Ready(Some(payload)) => this.on(PartEvent::Payload, Some(&payload)),
             Poll::Ready(None) => this.on(PartEvent::Ended, None),
@@ -192,12 +229,18 @@ impl Drop for MultipartBody {
     }
 }
 
-/// The `200 multipart/mixed` response for `stream`.
-pub(crate) fn response(stream: ResponseStream) -> Response {
+/// The `200 multipart/mixed` response for `stream`, closed early by
+/// `shutdown`.
+pub(crate) fn response(
+    stream: ResponseStream,
+    #[cfg(feature = "sse")] shutdown: Option<&crate::Shutdown>,
+) -> Response {
     let body = MultipartBody {
         stage: PartStage::Streaming,
         frame_hint: 0,
         stream: Some(stream),
+        #[cfg(feature = "sse")]
+        shutdown: shutdown.map(|s| Box::new(s.wait())),
         buf: BytesMut::new(),
     };
     let mut response = Response::new(Body::new(body));
@@ -213,7 +256,8 @@ pub(crate) fn response(stream: ResponseStream) -> Response {
 mod tests {
     use super::*;
 
-    /// The multipart body's table, every pair.
+    /// The multipart body's table, every pair: `part_transition` in
+    /// `spec/MultipartBody.tla` (with `Fixes = TRUE`).
     #[test]
     fn transition_table_is_pinned() {
         use PartEvent as E;
@@ -221,11 +265,12 @@ mod tests {
         let rows = [
             (S::Streaming, E::Payload, S::Streaming, PartWrite::Part),
             (S::Streaming, E::Ended, S::Done, PartWrite::Close),
+            (S::Streaming, E::Shutdown, S::Done, PartWrite::Close),
             (S::Streaming, E::Dropped, S::Aborted, PartWrite::Nothing),
             (S::Done, E::Dropped, S::Done, PartWrite::Nothing),
         ];
         for stage in [S::Streaming, S::Done, S::Aborted] {
-            for event in [E::Payload, E::Ended, E::Dropped] {
+            for event in [E::Payload, E::Ended, E::Dropped, E::Shutdown] {
                 let expected = rows
                     .iter()
                     .find(|(s, e, _, _)| *s == stage && *e == event)

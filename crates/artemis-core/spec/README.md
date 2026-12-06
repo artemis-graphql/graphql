@@ -86,6 +86,93 @@ This directory holds TLA+ specifications for the explicit state machines in
   panic ones: the rest of the lifecycle (order, buffering, fusing,
   cancellation in every phase, wake-ups) was already right.
 
+- [`Publisher.tla`](Publisher.tla) models the incremental delivery
+  publisher (`src/incremental/publisher.rs`): the graph of deferred
+  fragments, deferred grouped field sets and streams, the payload loop
+  (`publish`) and the consumer, under every order in which execution units
+  finish, fail (null bubbling to a fragment's root, a stream item or
+  source error) or are cancelled, and with the consumer dropping the stream
+  at any point. The graph operations are recursive operators mirroring the
+  Rust functions one to one; `RT(p, e)` is `record_transition`
+  (`src/incremental/lifecycle.rs`), pinned on every row by
+  `lifecycle::tests::record_table_is_pinned`. Six query shapes are chosen
+  in `Init` (nested defers with the child listed first, sibling defers
+  sharing a grouped field set, a stream inside two defers, a shared set at
+  a deeper path, a stream inside a defer and a defer inside a stream, a
+  stream orphaned by its parent's failure). It checks: every `pending` id
+  announced once and before use (`AnnouncedOnce`, `AnnouncedBeforeUse`);
+  one `completed` per id (`CompletedOnce`), for every announced id unless
+  dropped (`EveryAnnouncedCompletes`); no `incremental` entry in a payload
+  after its id's `completed` (`NoDataAfterCompleted`; in the same payload,
+  shared data followed by a failure is allowed, as in graphql-js); every
+  field delivered once (`DataOnce`, `NoGaps`); a parent before its children
+  (`ParentFirst`); a failure reported on every fragment it hit
+  (`FailureReported`); `hasNext: false` only on the last payload, which is
+  not empty, and none after it (`HasNextLastOnly`, `EndedMeansLast`,
+  `NoEmptyPayload`, `LastPayloadNotEmpty`); only live records run, and a
+  cancelled or dropped one holds no task (`RunningAreLive`,
+  `CancelledHoldsNothing`, `DroppedOwnsNothing`); no panic (`NoPanic`); and
+  that the stream ends (`Terminates`). 59,769 distinct states with
+  `MaxBatches = 2` (items per stream), all 11 probes reached.
+  [`asis/PublisherAsIs.cfg`](asis/PublisherAsIs.cfg) runs the same module
+  with `Fixes = FALSE` (PR #39's code); 59,554 states. It violates:
+  - `NoPanic` (I-1): a fragment failing in the poll that released it
+    cancelled one of its grouped field sets after the loop had queued it to
+    start; `task_future` panicked on the missing record. Reproduced by
+    `tests/incremental_states.rs::a_group_cancelled_in_the_poll_that_started_it_is_not_run`.
+    Fixed: the loop only starts tasks whose record is still live.
+  - `EveryAnnouncedCompletes` (I-2): a stream found in a set shared by two
+    fragments was announced when one completed; the other then failed and
+    `cancel_descendants` cancelled the announced stream, which never got
+    its `completed` (the response ended with it pending). Reproduced by
+    `an_announced_stream_outlives_the_failure_of_a_sibling_parent`. Fixed:
+    only streams not yet announced are cancelled with a parent.
+  - `NoDataAfterCompleted` (I-3): shared data went under the id of the
+    deepest fragment even when that fragment had already completed with
+    errors. Reproduced by
+    `shared_data_is_not_delivered_under_a_completed_fragment`. Fixed: the
+    best id is a fragment still executing (graphql-js
+    `_getBestIdAndSubPath` skips released records).
+  - `ParentFirst` (I-4): a nested fragment whose fields come before its
+    parent's in the selection was attached before the parent's grouped
+    field set was linked, so it was promoted to the root: announced with
+    its parent and delivered before it, and not cancelled with it.
+    Reproduced by `a_nested_fragment_listed_first_still_waits_for_its_parent`
+    and `a_nested_fragment_listed_first_is_cancelled_with_its_parent`.
+    Fixed: `add_records` links every grouped field set before attaching
+    any fragment.
+  - `FailureReported` (I-5): a fragment that failed before it was announced
+    vanished; graphql-js announces it when its parent completes and
+    completes it with the errors ("Announces a nested fragment before
+    completing its shared failure"). Reproduced by
+    `a_fragment_that_failed_before_it_was_announced_reports_the_failure`.
+    Fixed with `RecordPhase::Failed` (`Pending --Fail--> Failed
+    --Release--> Errored`).
+  The probe `ProbeNestedAnnouncedLater` is unreachable as is (I-4: the
+  nested fragment was never announced after its parent).
+- [`IncrementalDispatch.tla`](IncrementalDispatch.tla) models dataloader
+  dispatch for incremental work: the `publish` loop, the request's
+  `BatchDispatcher` driven by `DispatchDriver` (`drive(NextCompletions)`),
+  a deferred grouped field set waiting on a load, and a stream whose next
+  item may be ready at every poll, with a consumer that polls, holds a
+  payload, or drops the stream. It checks that no wake-up is lost
+  (`NoLostWakeup`) and that the deferred load is dispatched and the unit
+  delivered unless the stream is dropped (`DeferredLoadResolves`). 270
+  distinct states, all 5 probes reached.
+  [`asis/IncrementalDispatchAsIs.cfg`](asis/IncrementalDispatchAsIs.cfg)
+  (`Fixes = FALSE`, 352 states) violates `DeferredLoadResolves` (I-6): a
+  stream with a ready item resumes in every iteration, so the units are
+  never all pending at once and the driver never starts the wave; the
+  deferred load starves as long as the stream produces. Reproduced by
+  `tests/dataloader_integration.rs::a_ready_stream_does_not_starve_a_deferred_load`.
+  Fixed: before resuming streams, the loop runs a wave if units are
+  running and keys are queued.
+
+  Behaviour verified outside the models: `tests/incremental_states.rs::a_running_group_cancelled_by_failures_closes_its_hooks`
+  (a running unit cancelled by failures has its future dropped at once and
+  its execute hooks closed with `on_execute_cancelled`, exactly once per
+  unit).
+
 ## Run them
 
 Needs Node only; the checker (`tla`, a TLC reimplementation) is fetched by `npx`.
@@ -106,6 +193,28 @@ npx --yes tla@0.0.11 -continue crates/artemis-core/spec/SubscriptionStream.tla \
 npx --yes tla@0.0.11 -continue crates/artemis-core/spec/asis/SubscriptionStreamAsIs.tla \
   | grep "violated" | sort | uniq -c
 ```
+
+The incremental delivery models print every violating state under
+`-continue` (the as-is publisher run prints gigabytes); run them through
+the `fix-implicit-states` checker, which prints one shortest trace per
+property and REACHABLE/UNREACHABLE per probe (it needs an absolute
+`-config` path):
+
+```bash
+for m in Publisher.cfg asis/PublisherAsIs.cfg IncrementalDispatch.cfg asis/IncrementalDispatchAsIs.cfg; do
+  TLA_VERSION=0.0.11 node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+    "$PWD/crates/artemis-core/spec/$(basename ${m%.cfg} | sed 's/AsIs$//').tla" \
+    -config "$PWD/crates/artemis-core/spec/$m"
+done
+```
+
+or, with `npx` alone, `npx --yes tla@0.0.11 -config "$PWD/crates/artemis-core/spec/Publisher.cfg" crates/artemis-core/spec/Publisher.tla`
+(stops at the first violation). Expected: `Publisher.cfg` and
+`IncrementalDispatch.cfg` pass with every probe reached;
+`PublisherAsIs.cfg` violates `NoPanic`, `EveryAnnouncedCompletes`,
+`NoDataAfterCompleted`, `ParentFirst` and `FailureReported` (and leaves
+`ProbeNestedAnnouncedLater` unreached); `IncrementalDispatchAsIs.cfg`
+violates `DeferredLoadResolves`.
 
 Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that situation (all 5 probes in
@@ -133,6 +242,12 @@ Any other name in the list is a bug in the code or in the model; drop the
   event is added, the source starts being polled while an event executes,
   the compiled plan stops completing an event within one poll, or
   `DispatchDriver` changes (rerun `DispatchDriver.tla` too).
+- anything in `src/incremental/publisher.rs` or `record_transition` /
+  `RecordPhase` in `src/incremental/lifecycle.rs` changes (rerun
+  `Publisher.tla`), the executor starts recording fragments, groups or
+  streams in a different order (`Disc` in the model), or the loop's
+  dispatch (`drive`, the top-of-loop wave) changes (rerun
+  `IncrementalDispatch.tla`).
 
 ## What they do not cover
 
@@ -158,3 +273,10 @@ Any other name in the list is a bug in the code or in the model; drop the
   subscriptions share nothing in `artemis-core` (each has its own
   `Subscription` and state). It assumes the consumer's executor polls a
   woken task eventually (fairness), not that it ever polls an idle one.
+- `Publisher.tla` abstracts execution: a unit finishes, fails (null
+  bubbling to its fragments' roots) or is cancelled, without modelling the
+  fields inside it; each stream item is one batch (`MaxBatches = 2`, also
+  checked with 3); the six query shapes are chosen to exercise nested,
+  shared, streamed and orphaned records, not every document. Dataloader
+  waves are `IncrementalDispatch.tla`'s, which models one deferred unit
+  and one stream (one load each).

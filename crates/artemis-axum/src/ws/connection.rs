@@ -228,7 +228,10 @@ impl OpSlot {
             output
         } else {
             // Drop the panicked future/stream before building the error.
-            self.state = OpState::ImmediateError(Vec::new());
+            drop_isolated(std::mem::replace(
+                &mut self.state,
+                OpState::ImmediateError(Vec::new()),
+            ));
             OpOutput::Error(
                 self.frames
                     .error(&[GraphQLError::new("Internal server error")]),
@@ -273,6 +276,27 @@ impl OpSlot {
             Poll::Pending => OpOutput::Pending,
         }
     }
+}
+
+/// An operation's stream (or its subscribe future) is application code, and
+/// so is its `Drop`. With a task per operation (PR #36) a panic there was
+/// contained by tokio's task cancellation; polled inline it would unwind
+/// through the connection task (no close frame, every other operation
+/// lost), and two such drops in one `clear` would abort the process. Every
+/// path that drops an operation (client `complete`, its last frame, a
+/// panic, closing, the connection future dropped) goes through here.
+impl Drop for OpSlot {
+    fn drop(&mut self) {
+        drop_isolated(std::mem::replace(
+            &mut self.state,
+            OpState::ImmediateError(Vec::new()),
+        ));
+    }
+}
+
+/// Drop `value`, containing a panic out of its destructor.
+fn drop_isolated<T>(value: T) {
+    let _ = std::panic::catch_unwind(AssertUnwindSafe(move || drop(value)));
 }
 
 /// Multi-operation storage, boxed lazily only when a connection runs 2+
@@ -1274,5 +1298,178 @@ impl<F: Future + ?Sized> Future for CatchUnwind<F> {
             Ok(Poll::Pending) => Poll::Pending,
             Err(_) => Poll::Ready(Err(())),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The invariants of `spec/WsOpTable.tla`, checked on the real
+    //! `OpTable` / `MultiOps` / `OpWaker` along a long pseudo-random walk
+    //! that crosses `ID_INDEX_THRESHOLD` both ways, collapses to one
+    //! operation and grows again, reuses freed slots and fires stale wakers
+    //! (the model checks the same with a threshold of 2).
+    use super::*;
+
+    /// `Accounting`, `FreeListExact`, `IndexConsistent`, `QueuedHasEntry`.
+    fn check(table: &OpTable, wake: &ConnWake, live: &[Arc<str>]) {
+        assert_eq!(table.len(), live.len());
+        for id in live {
+            assert!(table.contains_id(id), "{id} lost");
+        }
+        match table {
+            OpTable::Empty => assert_eq!(live, &[] as &[Arc<str>]),
+            OpTable::One(op) => assert_eq!(live, [Arc::clone(&op.id)]),
+            OpTable::Many(multi) => {
+                assert!(multi.active >= 2);
+                let occupied: Vec<usize> = (0..multi.slots.len())
+                    .filter(|&k| multi.slots[k].is_some())
+                    .collect();
+                assert_eq!(occupied.len(), multi.active);
+                let mut free = multi.free.clone();
+                free.sort_unstable();
+                let vacant: Vec<usize> = (0..multi.slots.len())
+                    .filter(|&k| multi.slots[k].is_none())
+                    .collect();
+                assert_eq!(free, vacant, "free list is exactly the vacant slots");
+                if let Some(index) = &multi.id_index {
+                    assert_eq!(index.len(), multi.active);
+                    for (id, &slot) in index {
+                        assert_eq!(multi.slots[slot].as_ref().map(|op| &op.id), Some(id));
+                    }
+                }
+                let shared = wake
+                    .ready_ops
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                for &k in &occupied {
+                    let waker = multi.slots[k].as_ref().unwrap().waker.as_ref().unwrap();
+                    assert_eq!(waker.slot, k);
+                    if waker.queued.load(Ordering::SeqCst) {
+                        assert!(
+                            multi.local_ready.contains(&k) || shared.contains(&k),
+                            "slot {k} is queued but in no queue: its wake-ups are lost"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn op_table_walk_keeps_the_model_invariants() {
+        let wake = ConnWake::new();
+        let mut table = OpTable::Empty;
+        let mut live: Vec<Arc<str>> = Vec::new();
+        let mut stale: Vec<Arc<OpWaker>> = Vec::new();
+        let mut crossed = (false, false, false);
+        let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from(seed % (n as u64)).unwrap()
+        };
+        for _ in 0..200_000 {
+            match next(6) {
+                // subscribe (more often than complete, so the table grows
+                // past the threshold before it shrinks).
+                0 | 1 => {
+                    let id: Arc<str> = Arc::from(next(14).to_string());
+                    if !table.contains_id(&id) && table.len() < 12 {
+                        table.insert(Arc::clone(&id), OpState::ImmediateError(Vec::new()), &wake);
+                        live.push(id);
+                    }
+                }
+                // client complete (remove_by_id), keeping its waker as stale.
+                2 => {
+                    if !live.is_empty() {
+                        let id = live.remove(next(live.len()));
+                        let op = table.remove_by_id(&id, &wake).expect("live id");
+                        stale.extend(op.waker.clone());
+                    }
+                }
+                // the operation's last frame (poll_next_op's removal).
+                3 => {
+                    if let OpTable::Many(multi) = &mut table {
+                        let occupied: Vec<usize> = (0..multi.slots.len())
+                            .filter(|&k| multi.slots[k].is_some())
+                            .collect();
+                        let k = occupied[next(occupied.len())];
+                        let op = multi.remove_slot(k).unwrap();
+                        live.retain(|id| *id != op.id);
+                        stale.extend(op.waker.clone());
+                        table.collapse_if_small(&wake);
+                    }
+                }
+                // a source fires its waker, or a stale one fires.
+                4 => {
+                    if let OpTable::Many(multi) = &table
+                        && next(2) == 0
+                    {
+                        let occupied: Vec<usize> = (0..multi.slots.len())
+                            .filter(|&k| multi.slots[k].is_some())
+                            .collect();
+                        let k = occupied[next(occupied.len())];
+                        let waker = multi.slots[k].as_ref().unwrap().waker.as_ref().unwrap();
+                        Waker::from(Arc::clone(waker)).wake_by_ref();
+                    } else if !stale.is_empty() {
+                        Waker::from(stale.swap_remove(next(stale.len()))).wake_by_ref();
+                    }
+                }
+                // the task pops one entry and polls it (Pending): what
+                // poll_next_op does before `op.poll`.
+                _ => {
+                    if let OpTable::Many(multi) = &mut table {
+                        wake.drain_ready(&mut multi.local_ready);
+                        if let Some(k) = multi.local_ready.pop_front()
+                            && let Some(op) = multi.slots.get(k).and_then(Option::as_ref)
+                        {
+                            let waker = op.waker.as_ref().unwrap();
+                            waker.queued.store(false, Ordering::SeqCst);
+                        }
+                    }
+                }
+            }
+            if let OpTable::Many(multi) = &table {
+                crossed.0 |= multi.id_index.is_some();
+                crossed.1 |= multi.id_index.is_some() && multi.active <= ID_INDEX_THRESHOLD;
+            }
+            crossed.2 |= crossed.0 && matches!(table, OpTable::One(_));
+            check(&table, &wake, &live);
+        }
+        assert_eq!(
+            crossed,
+            (true, true, true),
+            "the walk covers the threshold both ways"
+        );
+    }
+
+    /// P-1: operations dropped with a source that panics in `Drop`, one by
+    /// a client `complete` and two at once by a close, and the connection
+    /// goes on (`impl Drop for OpSlot`). Before the fix the first drop
+    /// unwound out of `remove_by_id` and two in one `clear` aborted the
+    /// process.
+    #[test]
+    fn dropping_operations_contains_panicking_sources() {
+        struct Boom;
+        impl Drop for Boom {
+            fn drop(&mut self) {
+                panic!("boom");
+            }
+        }
+        let wake = ConnWake::new();
+        let mut table = OpTable::Empty;
+        for id in ["a", "b", "c"] {
+            let boom = Boom;
+            let state = OpState::Subscribing(Box::pin(async move {
+                let _boom = boom;
+                std::future::pending().await
+            }));
+            table.insert(Arc::from(id), state, &wake);
+        }
+        drop(table.remove_by_id("b", &wake));
+        table.clear(&wake);
+        assert!(table.is_empty());
     }
 }

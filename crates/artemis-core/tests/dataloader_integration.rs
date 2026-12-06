@@ -336,3 +336,59 @@ async fn incremental_delivery_dispatches_and_batches_deferred_loads() {
     assert_eq!(profile_batches.load(Ordering::SeqCst), 2);
     assert_eq!(profile_keys.load(Ordering::SeqCst), 4);
 }
+
+/// I-6 (`spec/IncrementalDispatch.tla`, `DeferredLoadsResolve`): a deferred
+/// fragment waiting on a load must not be starved by a stream whose items
+/// are always ready. The publisher only dispatched when every running unit
+/// was waiting; an async list that never waits kept it busy, so the
+/// fragment's keys stayed queued for as long as the list produced items.
+#[tokio::test]
+async fn a_ready_stream_does_not_starve_a_deferred_load() {
+    let registry = Arc::new(
+        LoaderRegistry::new().with(DataLoader::new(ProfileBatchLoader {
+            batch_calls: Arc::new(AtomicUsize::new(0)),
+            total_keys: Arc::new(AtomicUsize::new(0)),
+        })),
+    );
+    let schema = SchemaBuilder::new()
+        .add_sdl("type Query { user: User numbers: [Int] } type User { id: Int! bio: String! }")
+        .incremental_delivery(true)
+        .sync_resolver("Query", "user", |_| Ok(Value::object([("id", Value::Int(1))])))
+        .async_resolver("User", "bio", |ctx| {
+            let reg = ctx.data_arc::<LoaderRegistry>().unwrap();
+            async move {
+                let loader = reg.get::<i64, ProfileBatchLoader>().unwrap();
+                let bio = loader.load(1).await.map_err(FieldError::new)?;
+                Ok(Value::String(bio.unwrap_or_default()))
+            }
+        })
+        // An endless async list whose items are always ready.
+        .sync_list_stream("Query", "numbers", |_| {
+            Ok(artemis_core::incremental::item_stream(artemis_core::subscription::iter(
+                (0..).map(|i| Ok(Value::Int(i))),
+            )))
+        })
+        .build()
+        .unwrap();
+    let request = ExecutionRequest::new(
+        "{ user { id ... @defer { bio } } numbers @stream(initialCount: 0) }",
+    )
+    .with_data_arc(Arc::clone(&registry))
+    .with_dispatcher(Arc::new(RegistryDispatcher(Arc::clone(&registry))));
+    let mut stream = artemis_core::execute_incremental(&schema, request)
+        .await
+        .unwrap();
+    let mut delivered_at = None;
+    for n in 0..100 {
+        let payload = stream.next().await.unwrap().to_json_string();
+        if payload.contains("Bio for user 1") {
+            delivered_at = Some(n);
+            break;
+        }
+    }
+    // The initial payload, then at most one stream payload before the wave.
+    assert!(
+        delivered_at.is_some_and(|n| n <= 2),
+        "deferred load delivered at payload {delivered_at:?}"
+    );
+}

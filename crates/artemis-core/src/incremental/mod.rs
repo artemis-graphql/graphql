@@ -54,7 +54,8 @@
 //!   merged result in one response (what a client that cannot receive a
 //!   stream gets). So do subscriptions, whose events never defer or stream
 //!   (validation only allows the directives there with an `if` that can be
-//!   `false`).
+//!   `false`, or under a selection that `@skip` / `@include` can skip, as
+//!   graphql-js 17 does).
 //! - **Deferred work starts once announced.** A deferred fragment's fields
 //!   run only after the payload announcing it (`pending`) was produced, so
 //!   they never delay the initial result; a fragment nested in a deferred

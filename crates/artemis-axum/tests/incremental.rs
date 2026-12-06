@@ -241,6 +241,49 @@ mod multipart {
                 .all(mpsc::UnboundedSender::is_closed)
         );
     }
+
+    /// T-1 (`spec/MultipartBody.tla`, `ShutdownEnds`): a multipart response
+    /// whose streamed list never ends is closed (close delimiter, pending
+    /// work dropped) when the server's `Shutdown` is triggered, as an event
+    /// stream is, so that a graceful shutdown waiting for in-flight
+    /// responses finishes. It used to wait for the list.
+    #[cfg(feature = "sse")]
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_closes_an_open_multipart_response() {
+        let (server, probe, _feeds) = server();
+        let shutdown = artemis_axum::Shutdown::new();
+        let (status, _, mut body) = send(
+            GraphQL::new(server).shutdown(shutdown.clone()),
+            post("{ hello feed @stream }", "multipart/mixed"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert!(String::from_utf8(first.to_vec()).unwrap().starts_with(PART));
+        assert_eq!(probe.live(), 1);
+        shutdown.trigger();
+        let close = tokio::time::timeout(std::time::Duration::from_secs(5), body.frame())
+            .await
+            .expect("the body ends on shutdown")
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .unwrap();
+        assert_eq!(close, CLOSE.as_bytes());
+        assert!(body.frame().await.is_none());
+        assert_eq!(probe.live(), 0, "the source is dropped on shutdown");
+
+        // A response opened after the trigger closes at once, like an event
+        // stream opened then.
+        let (server, _, _) = super::server();
+        let (_, _, body) = send(
+            GraphQL::new(server).shutdown(shutdown),
+            post("{ hello feed @stream }", "multipart/mixed"),
+        )
+        .await;
+        let all = text(body).await;
+        assert_eq!(all, CLOSE);
+    }
 }
 
 #[cfg(feature = "sse")]
