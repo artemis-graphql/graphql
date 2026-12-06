@@ -590,11 +590,12 @@ impl<'a> JsonScanner<'a> {
                 self.pos += 1;
             }
         }
-        if is_float {
-            let s = &self.src[start..self.pos];
-            if !s.parse::<f64>().is_ok_and(f64::is_finite) {
-                return Err(());
-            }
+        // `artemis_core::json` accepts a number that is an `i64` or a finite
+        // double: every integer of up to 18 digits, anything else only if
+        // it parses to a finite `f64` (an integer of 309 digits does not).
+        let s = &self.src[start..self.pos];
+        if (is_float || s.len() > 18) && !s.parse::<f64>().is_ok_and(f64::is_finite) {
+            return Err(());
         }
         Ok(())
     }
@@ -1190,5 +1191,29 @@ mod tests {
             classify_server(&m(r#"{"id":"1","type":"next"} trailing"#)),
             ServerFrame::Unknown
         );
+    }
+
+    /// An integer too large for a double is out of range for
+    /// `artemis_core::json` (PR #46 decoded frames with it): the frame is
+    /// not a `graphql-transport-ws` message. PR #47's scanner range-checked
+    /// only numbers with a fraction or an exponent.
+    #[test]
+    fn an_integer_too_large_for_a_double_is_not_a_message() {
+        let m = |s: &str| Message::Text(s.into());
+        let huge = format!("1{}", "0".repeat(309));
+        let frame = format!(r#"{{"id":"1","type":"next","payload":{{"data":{{"n":{huge}}}}}}}"#);
+        assert_eq!(classify_server(&m(&frame)), ServerFrame::Unknown);
+        let frame = frame.replace(&huge, &format!("-{huge}"));
+        assert_eq!(classify_server(&m(&frame)), ServerFrame::Unknown);
+        // One digit fewer is a finite double (a `Value::Float`).
+        let frame = frame.replace(&format!("-{huge}"), &format!("1{}", "0".repeat(308)));
+        assert_eq!(
+            classify_server(&m(&frame)),
+            ServerFrame::Next(Cow::Borrowed("1"))
+        );
+        let subscribe = format!(
+            r#"{{"id":"1","type":"subscribe","payload":{{"query":"{{a}}","variables":{{"n":{huge}}}}}}}"#
+        );
+        assert_eq!(classify_client(&m(&subscribe)), ClientMsg::Other);
     }
 }
