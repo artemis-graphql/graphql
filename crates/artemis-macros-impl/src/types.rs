@@ -24,8 +24,11 @@ fn type_args_pair(seg: &PathSegment) -> (usize, Option<&Type>, Option<&Type>) {
     let mut count = 0;
     let mut first = None;
     let mut second = None;
-    for arg in &a.args {
-        if let GenericArgument::Type(t) = arg {
+    // Use `.pairs()` rather than `.iter()`: `syn::punctuated::Iter` erases the
+    // punctuation type behind a `Box`, which leaks a 24-byte heap allocation
+    // whenever LLVM does not inline the iterator across codegen units.
+    for pair in a.args.pairs() {
+        if let GenericArgument::Type(t) = *pair.value() {
             match count {
                 0 => first = Some(t),
                 1 => second = Some(t),
