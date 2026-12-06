@@ -229,7 +229,7 @@ impl TestResponse {
     #[track_caller]
     pub fn assert_error(&self, expected: ExpectedError) -> &Self {
         let errors = &self.response.errors;
-        if errors.iter().any(|e| expected.mismatches(e).is_empty()) {
+        if errors.iter().any(|e| expected.matches(e)) {
             return self;
         }
         let mut msg = format!("expected an error {expected}\n");
@@ -269,8 +269,8 @@ impl TestResponse {
             );
         }
         for (i, (e, x)) in errors.iter().zip(expected).enumerate() {
-            let mismatches = x.mismatches(e);
-            if !mismatches.is_empty() {
+            if !x.matches(e) {
+                let mismatches = x.mismatches(e);
                 panic!(
                     "error [{i}] does not match {x}\n  got {}\n  mismatched: {}\n{}",
                     error_line(e),
@@ -342,8 +342,8 @@ impl TestResponse {
     #[track_caller]
     pub fn assert_json(&self, expected: &str) -> &Self {
         let expected_value = parse_expected(expected);
-        let actual = self.response.to_value();
-        if actual != expected_value {
+        if !response_eq_value(&self.response, &expected_value) {
+            let actual = self.response.to_value();
             panic!(
                 "the response differs at `{}`\n  expected: {}\n    actual: {}",
                 first_difference(&actual, &expected_value),
@@ -357,6 +357,115 @@ impl TestResponse {
     fn context(&self) -> String {
         format!("response: {}", truncate(&self.json(), 4000))
     }
+}
+
+/// Compare `response` against a JSON [`Value`] with the exact key order and
+/// values of [`Response::to_value`], without cloning `data`, `errors` or
+/// `extensions` on the passing path.
+fn response_eq_value(response: &Response, expected: &Value) -> bool {
+    if response.incremental.is_some() {
+        return response.to_value() == *expected;
+    }
+    let Value::Object(map) = expected else {
+        return false;
+    };
+    let mut iter = map.iter();
+    if !response.errors.is_empty() {
+        let Some((k, Value::List(list))) = iter.next() else {
+            return false;
+        };
+        if k != "errors"
+            || list.len() != response.errors.len()
+            || !response
+                .errors
+                .iter()
+                .zip(list)
+                .all(|(e, v)| error_eq_value(e, v))
+        {
+            return false;
+        }
+    }
+    if let Some(data) = &response.data {
+        let Some((k, v)) = iter.next() else {
+            return false;
+        };
+        if k != "data" || v != data {
+            return false;
+        }
+    }
+    if !response.extensions.is_empty() {
+        let Some((k, Value::Object(ext))) = iter.next() else {
+            return false;
+        };
+        if k != "extensions" || *ext != response.extensions {
+            return false;
+        }
+    }
+    iter.next().is_none()
+}
+
+fn error_eq_value(error: &GraphQLError, expected: &Value) -> bool {
+    let Value::Object(map) = expected else {
+        return false;
+    };
+    let mut iter = map.iter();
+    let Some((k, Value::String(msg))) = iter.next() else {
+        return false;
+    };
+    if k != "message" || *msg != error.message {
+        return false;
+    }
+    if !error.locations.is_empty() {
+        let Some((k, Value::List(locs))) = iter.next() else {
+            return false;
+        };
+        if k != "locations" || locs.len() != error.locations.len() {
+            return false;
+        }
+        for (loc, v) in error.locations.iter().zip(locs) {
+            let Value::Object(m) = v else {
+                return false;
+            };
+            let mut l_iter = m.iter();
+            let expected_line = i64::try_from(loc.line).unwrap_or(i64::MAX);
+            let expected_col = i64::try_from(loc.column).unwrap_or(i64::MAX);
+            if !matches!(l_iter.next(), Some((lk, Value::Int(lv))) if lk == "line" && *lv == expected_line)
+                || !matches!(l_iter.next(), Some((ck, Value::Int(cv))) if ck == "column" && *cv == expected_col)
+                || l_iter.next().is_some()
+            {
+                return false;
+            }
+        }
+    }
+    if !error.path.is_empty() {
+        let Some((k, Value::List(segs))) = iter.next() else {
+            return false;
+        };
+        if k != "path" || segs.len() != error.path.len() {
+            return false;
+        }
+        for (seg, v) in error.path.iter().zip(segs) {
+            let ok = match (seg, v) {
+                (PathSegment::Field(name), Value::String(s)) => name == s,
+                (PathSegment::Index(idx), Value::Int(n)) => {
+                    i64::try_from(*idx).unwrap_or(i64::MAX) == *n
+                }
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+    }
+    if !error.extensions.is_empty() {
+        let Some((k, Value::Object(ext))) = iter.next() else {
+            return false;
+        };
+        if k != "extensions" || *ext != error.extensions {
+            return false;
+        }
+    }
+    iter.next().is_none()
 }
 
 #[track_caller]
@@ -482,6 +591,28 @@ impl ExpectedError {
     pub fn extension(mut self, name: impl Into<String>, value: impl Into<Value>) -> Self {
         self.extensions.push((name.into(), value.into()));
         self
+    }
+
+    /// Whether `error` satisfies every set criterion (allocates nothing).
+    fn matches(&self, error: &GraphQLError) -> bool {
+        if let Some((m, contains)) = &self.message {
+            let ok = if *contains {
+                error.message.contains(m.as_str())
+            } else {
+                error.message == *m
+            };
+            if !ok {
+                return false;
+            }
+        }
+        if let Some(p) = &self.path
+            && *p != error.path
+        {
+            return false;
+        }
+        self.extensions
+            .iter()
+            .all(|(name, value)| error.extensions.get(name.as_str()) == Some(value))
     }
 
     /// The parts of `self` that `error` does not satisfy (empty: it
