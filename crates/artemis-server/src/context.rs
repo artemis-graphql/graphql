@@ -20,7 +20,7 @@
 
 use std::any::type_name;
 use std::hash::Hash;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use artemis_core::{
     BatchDispatcher, BoxFuture, FieldDef, ObjectType, OrderedMap, PathSegment, RequestData,
@@ -54,23 +54,53 @@ impl Shared {
 /// Per-request state the server injects into [`RequestData`] when the server
 /// has dataloaders or the request carries `extensions`.
 ///
+/// The [`LoaderRegistry`] is instantiated lazily on the first [`Ctx::loader`]
+/// or [`EntityCtx::loader`] call so requests and subscription events that touch
+/// no dataloader pay zero registry or loader allocations, and idle
+/// subscriptions whose subscribe resolver uses no loader retain none.
+///
 /// It is also the request's [`BatchDispatcher`]: `artemis-core`'s executor
 /// calls it whenever the frontier of resolvers has yielded with loads
 /// queued, so each level of the query becomes one batch per loader.
 pub(crate) struct RequestScope {
-    pub(crate) loaders: LoaderRegistry,
+    loaders: OnceLock<LoaderRegistry>,
     pub(crate) extensions: OrderedMap<String, Value>,
+}
+
+impl RequestScope {
+    #[inline]
+    pub(crate) const fn new(extensions: OrderedMap<String, Value>) -> Self {
+        Self {
+            loaders: OnceLock::new(),
+            extensions,
+        }
+    }
+
+    #[inline]
+    fn loaders(&self, shared: &Shared, data: &RequestData) -> &LoaderRegistry {
+        self.loaders
+            .get_or_init(|| shared.new_loader_registry(data))
+    }
 }
 
 static EMPTY_EXTENSIONS: OrderedMap<String, Value> = OrderedMap::new();
 
 impl BatchDispatcher for RequestScope {
+    #[inline]
     fn has_pending(&self) -> bool {
-        self.loaders.has_pending()
+        self.loaders.get().is_some_and(LoaderRegistry::has_pending)
     }
 
     fn dispatch(&self) -> BoxFuture<'_, usize> {
-        Box::pin(self.loaders.dispatch_all())
+        match self.loaders.get() {
+            Some(loaders) => Box::pin(loaders.dispatch_all()),
+            None => Box::pin(std::future::ready(0)),
+        }
+    }
+
+    #[inline]
+    fn is_active(&self) -> bool {
+        self.loaders.get().is_some()
     }
 }
 
@@ -142,25 +172,29 @@ fn missing_arg(name: &str) -> Error {
 }
 
 #[inline]
-fn loader_of<K, L>(data: &RequestData) -> Result<DataLoader<K, L>, Error>
+fn loader_of<K, L>(data: &RequestData, shared: &Shared) -> Result<DataLoader<K, L>, Error>
 where
     K: Eq + Hash + Clone + Send + Sync + 'static,
     L: BatchLoader<K> + 'static,
 {
     scope(data)
-        .and_then(|s| s.loaders.get::<K, L>())
+        .and_then(|s| s.loaders(shared, data).get::<K, L>())
         .cloned()
         .ok_or_else(missing_loader::<L>)
 }
 
 #[inline]
-fn named_loader_of<K, L>(data: &RequestData, name: &str) -> Result<DataLoader<K, L>, Error>
+fn named_loader_of<K, L>(
+    data: &RequestData,
+    shared: &Shared,
+    name: &str,
+) -> Result<DataLoader<K, L>, Error>
 where
     K: Eq + Hash + Clone + Send + Sync + 'static,
     L: BatchLoader<K> + 'static,
 {
     scope(data)
-        .and_then(|s| s.loaders.get_named::<K, L>(name))
+        .and_then(|s| s.loaders(shared, data).get_named::<K, L>(name))
         .cloned()
         .ok_or_else(|| missing_named_loader::<L>(name))
 }
@@ -288,7 +322,7 @@ impl<'a> Ctx<'a> {
         K: Eq + Hash + Clone + Send + Sync + 'static,
         L: BatchLoader<K> + 'static,
     {
-        loader_of(self.inner.data)
+        loader_of(self.inner.data, self.shared)
     }
 
     /// This request's dataloader registered under `name`.
@@ -298,7 +332,7 @@ impl<'a> Ctx<'a> {
         K: Eq + Hash + Clone + Send + Sync + 'static,
         L: BatchLoader<K> + 'static,
     {
-        named_loader_of(self.inner.data, name)
+        named_loader_of(self.inner.data, self.shared, name)
     }
 
     /// The request's `extensions` map (from the GraphQL-over-HTTP body).
@@ -390,7 +424,7 @@ impl<'a> EntityCtx<'a> {
         K: Eq + Hash + Clone + Send + Sync + 'static,
         L: BatchLoader<K> + 'static,
     {
-        loader_of(self.inner.data)
+        loader_of(self.inner.data, self.shared)
     }
 
     /// This request's dataloader registered under `name`.
@@ -400,7 +434,7 @@ impl<'a> EntityCtx<'a> {
         K: Eq + Hash + Clone + Send + Sync + 'static,
         L: BatchLoader<K> + 'static,
     {
-        named_loader_of(self.inner.data, name)
+        named_loader_of(self.inner.data, self.shared, name)
     }
 
     /// Coerced operation variables.

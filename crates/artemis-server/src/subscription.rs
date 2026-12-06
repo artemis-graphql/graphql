@@ -157,11 +157,9 @@ where
     }
 }
 
-/// The per-event scope of a server with dataloaders: a fresh registry (and
+/// The per-event scope of a server with dataloaders: a fresh lazy scope (and
 /// batch dispatcher) for every event.
-pub(crate) struct EventLoaders {
-    pub(crate) shared: Arc<Shared>,
-}
+pub(crate) struct EventLoaders;
 
 impl EventScope for EventLoaders {
     fn event_context(&self, subscription_data: &RequestData) -> EventContext {
@@ -170,15 +168,17 @@ impl EventScope for EventLoaders {
             .get::<RequestScope>()
             .map(|s| s.extensions.clone())
             .unwrap_or_default();
-        let scope = Arc::new(RequestScope {
-            loaders: self.shared.new_loader_registry(&data),
-            extensions,
-        });
+        let scope = Arc::new(RequestScope::new(extensions));
         data.insert_arc(Arc::clone(&scope));
         EventContext {
             data,
             dispatcher: Some(scope),
         }
+    }
+
+    #[inline]
+    fn resolver_only(&self) -> bool {
+        true
     }
 }
 

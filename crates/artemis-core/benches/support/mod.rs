@@ -10,12 +10,40 @@ use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, Waker};
 
 use artemis_core::subscription::{event_stream, iter};
-use artemis_core::{FieldError, Schema, SchemaBuilder, Stream, Value};
+use artemis_core::{FieldError, OrderedMap, Schema, SchemaBuilder, Stream, Value};
 
 /// The selection of a small event (3 fields).
 pub const SMALL_SELECTION: &str = "{ id title score }";
 /// The selection of a list-heavy event (3 + 100 × 4 fields).
 pub const LIST_SELECTION: &str = "{ id title items { id title score active } }";
+/// A subscription with variables, root arguments, a named fragment, and a directive.
+pub const VARS_FRAG_SUBSCRIPTION: &str = "\
+subscription Watch($skip: Boolean = false, $tag: String = \"v1\", $limit: Int = 10) {
+  tagged(tag: $tag, limit: $limit) { ...EventFields }
+}
+fragment EventFields on Event {
+  id
+  title
+  score @skip(if: $skip)
+}";
+/// The matching query document for `VARS_FRAG_SUBSCRIPTION`.
+pub const VARS_FRAG_QUERY: &str = "\
+query Watch($skip: Boolean = false, $tag: String = \"v1\", $limit: Int = 10) {
+  tagged(tag: $tag, limit: $limit) { ...EventFields }
+}
+fragment EventFields on Event {
+  id
+  title
+  score @skip(if: $skip)
+}";
+
+pub fn vars_frag_variables() -> OrderedMap<String, Value> {
+    let mut vars = OrderedMap::with_capacity(3);
+    vars.insert("skip".to_owned(), Value::Boolean(false));
+    vars.insert("tag".to_owned(), Value::from("production-v2"));
+    vars.insert("limit".to_owned(), Value::Int(25));
+    vars
+}
 
 pub fn event(items: usize) -> Value {
     let items: Vec<Value> = (0..i64::try_from(items).unwrap())
@@ -46,22 +74,30 @@ pub fn schema(fanout: &Broadcast) -> Schema {
     let small = Arc::new(event(0));
     let list = Arc::new(event(100));
     let fanout = fanout.clone();
-    let (qs, ql) = (Arc::clone(&small), Arc::clone(&list));
+    let (qs, qt, ql) = (Arc::clone(&small), Arc::clone(&small), Arc::clone(&list));
+    let st = Arc::clone(&small);
     SchemaBuilder::new()
         .add_sdl(
             r"
             type Item { id: Int! title: String! score: Int! active: Boolean! }
             type Event { id: Int! title: String! score: Int! items: [Item!]! }
-            type Query { small: Event! list: Event! }
-            type Subscription { small: Event! list: Event! fanout: Event! }
+            type Query { small: Event! tagged(tag: String, limit: Int): Event! list: Event! }
+            type Subscription { small: Event! tagged(tag: String, limit: Int): Event! list: Event! fanout: Event! }
             ",
         )
         .sync_resolver("Query", "small", move |_| Ok((*qs).clone()))
+        .sync_resolver("Query", "tagged", move |_| Ok((*qt).clone()))
         .sync_resolver("Query", "list", move |_| Ok((*ql).clone()))
         .sync_subscription("Subscription", "small", move |_| {
             let small = Arc::clone(&small);
             Ok(event_stream(iter(std::iter::repeat_with(move || {
                 Ok((*small).clone())
+            }))))
+        })
+        .sync_subscription("Subscription", "tagged", move |_| {
+            let st = Arc::clone(&st);
+            Ok(event_stream(iter(std::iter::repeat_with(move || {
+                Ok((*st).clone())
             }))))
         })
         .sync_subscription("Subscription", "list", move |_| {

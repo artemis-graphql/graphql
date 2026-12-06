@@ -43,6 +43,7 @@ pub mod json;
 pub mod map;
 pub mod resolver;
 pub mod schema_builder;
+mod sub_plan;
 pub mod subscription;
 pub mod types;
 pub mod validation;

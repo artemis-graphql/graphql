@@ -91,4 +91,35 @@ fn main() {
             delta(server.peak_live_bytes, core.peak_live_bytes),
         );
     }
+
+    // Per-subscriber retained memory for 1,000 idle subscriptions.
+    println!("\n=== artemis-server per-subscriber retained heap (1,000 idle subscriptions) ===");
+    for w in SubscriptionWorkload::all() {
+        let count: usize = 1000;
+        let (server_streams, s_rep) = measure_allocs(|| {
+            let mut v = Vec::with_capacity(count);
+            for _ in 0..count {
+                v.push(rt.block_on(w.subscribe_server()));
+            }
+            v
+        });
+        let (core_streams, c_rep) = measure_allocs(|| {
+            let mut v = Vec::with_capacity(count);
+            for _ in 0..count {
+                v.push(rt.block_on(w.subscribe_core()));
+            }
+            v
+        });
+        let s_per = s_rep.net_live_bytes / i64::try_from(count).unwrap();
+        let c_per = c_rep.net_live_bytes / i64::try_from(count).unwrap();
+        println!(
+            "  {:<40} core = {:>6} B/sub  server = {:>6} B/sub  Δ = {:>+6} B/sub",
+            w.name,
+            c_per,
+            s_per,
+            s_per - c_per,
+        );
+        drop(server_streams);
+        drop(core_streams);
+    }
 }
