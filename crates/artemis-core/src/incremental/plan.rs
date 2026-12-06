@@ -366,7 +366,7 @@ pub(crate) fn collect_tagged<'a>(
         },
     };
     for (ss, tag) in inputs {
-        out.collect(env, object_type, ss, tag.as_ref());
+        out.collect(env, object_type, ss, tag.as_ref(), None);
     }
     Collected {
         fields: out.fields,
@@ -404,6 +404,26 @@ impl<'a> VisitedFrags<'a> {
     }
 }
 
+/// The fragments being expanded around a selection set, innermost first
+/// (a list on the call stack: no allocation).
+struct Expanding<'p, 'a> {
+    name: &'a str,
+    outer: Option<&'p Expanding<'p, 'a>>,
+}
+
+impl Expanding<'_, '_> {
+    fn contains(&self, name: &str) -> bool {
+        let mut at = Some(self);
+        while let Some(e) = at {
+            if e.name == name {
+                return true;
+            }
+            at = e.outer;
+        }
+        false
+    }
+}
+
 struct Collector<'a> {
     fields: GroupedFields<'a>,
     index: Option<HashMap<&'a str, usize>>,
@@ -430,12 +450,14 @@ impl<'a> Collector<'a> {
         Some(usage)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn collect(
         &mut self,
         env: &CollectEnv<'_, 'a>,
         object_type: &ObjectType,
         ss: &'a ast::SelectionSet,
         tag: Option<&Usage>,
+        expanding: Option<&Expanding<'_, 'a>>,
     ) {
         for sel in &ss.selections {
             match sel {
@@ -492,10 +514,16 @@ impl<'a> Collector<'a> {
                         continue;
                     }
                     match self.new_usage(env, &inline.directives, tag) {
-                        Some(usage) => {
-                            self.collect(env, object_type, &inline.selection_set, Some(&usage));
+                        Some(usage) => self.collect(
+                            env,
+                            object_type,
+                            &inline.selection_set,
+                            Some(&usage),
+                            expanding,
+                        ),
+                        None => {
+                            self.collect(env, object_type, &inline.selection_set, tag, expanding);
                         }
-                        None => self.collect(env, object_type, &inline.selection_set, tag),
                     }
                 }
                 ast::Selection::FragmentSpread(spread) => {
@@ -518,13 +546,33 @@ impl<'a> Collector<'a> {
                     ) {
                         continue;
                     }
+                    // A deferred spread does not consult `visited` (the same
+                    // fragment may be collected again under another defer
+                    // usage), so a spread of a fragment that is being
+                    // expanded here is a cycle (only in a document that was
+                    // not validated): skip it, as `visited` skips a plain
+                    // spread of it. A cycle through a field never reaches
+                    // execution (`fragment_cycles`).
+                    if expanding.is_some_and(|e| e.contains(frag.name.as_str())) {
+                        continue;
+                    }
+                    let inner = Expanding {
+                        name: frag.name.as_str(),
+                        outer: expanding,
+                    };
                     if let Some(usage) = self.new_usage(env, &spread.directives, tag) {
-                        self.collect(env, object_type, &frag.selection_set, Some(&usage));
+                        self.collect(
+                            env,
+                            object_type,
+                            &frag.selection_set,
+                            Some(&usage),
+                            Some(&inner),
+                        );
                     } else {
                         if !self.visited.insert(frag.name.as_str()) {
                             continue;
                         }
-                        self.collect(env, object_type, &frag.selection_set, tag);
+                        self.collect(env, object_type, &frag.selection_set, tag, Some(&inner));
                     }
                 }
             }

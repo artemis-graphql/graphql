@@ -37,6 +37,7 @@ pub mod coerce;
 pub mod dispatch;
 pub mod error;
 pub mod executor;
+mod fragment_cycles;
 pub mod incremental;
 pub mod instrumentation;
 pub mod introspection;
