@@ -429,7 +429,7 @@ struct Connection<S> {
     phase: Phase,
     init_timer: Option<Pin<Box<Sleep>>>,
     keep_alive: Option<Box<Interval>>,
-    shutdown: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    shutdown: Option<Box<crate::shutdown::ShutdownWait>>,
     hook: Option<HookFuture>,
     /// The data the init hook attached to every operation.
     data: RequestData,
@@ -458,7 +458,7 @@ where
             wake: ConnWake::new(),
             last_waker: None,
             init_timer: Some(Box::pin(tokio::time::sleep(config.init_timeout))),
-            shutdown: config.shutdown.as_ref().map(super::Shutdown::wait),
+            shutdown: config.shutdown.as_ref().map(|s| Box::new(s.wait())),
             config,
             parts,
             phase: Phase::AwaitingInit,
@@ -607,7 +607,7 @@ where
     fn poll_signals(&mut self, cx: &mut Context<'_>) -> bool {
         let mut progress = false;
         if let Some(shutdown) = &mut self.shutdown
-            && shutdown.as_mut().poll(cx).is_ready()
+            && Pin::new(&mut **shutdown).poll(cx).is_ready()
         {
             self.shutdown = None;
             if self.phase.is_open() {

@@ -147,13 +147,20 @@ pub(crate) fn next_event_into(buf: &mut BytesMut, response: &GraphQLResponseBody
     buf.split().freeze()
 }
 
+/// Keep-alive timer state for an event stream: avoids storing a ~144-byte
+/// `tokio::time::Interval` inline when keep-alive is disabled.
+enum KeepAlive {
+    Off,
+    Pending(Duration),
+    Active(Box<Interval>),
+}
+
 /// The response body: the response stream as events.
 struct EventStreamBody {
     stage: SseStage,
     stream: Option<ResponseStream>,
-    keep_alive: Option<Duration>,
-    interval: Option<Interval>,
-    shutdown: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    keep_alive: KeepAlive,
+    shutdown: Option<Box<crate::shutdown::ShutdownWait>>,
     /// Reusable framing buffer; starts empty so idle streams allocate nothing.
     buf: BytesMut,
 }
@@ -168,7 +175,7 @@ impl EventStreamBody {
             SseWrite::Next => response.map(|r| next_event_into(&mut self.buf, r)),
             SseWrite::Complete => {
                 self.stream = None;
-                self.interval = None;
+                self.keep_alive = KeepAlive::Off;
                 self.shutdown = None;
                 self.buf = BytesMut::new();
                 Some(Bytes::from_static(COMPLETE))
@@ -206,10 +213,10 @@ impl http_body::Body for EventStreamBody {
         let data = match this.stage {
             SseStage::Done | SseStage::Aborted => return Poll::Ready(None),
             SseStage::Opening => {
-                if let Some(period) = this.keep_alive {
+                if let KeepAlive::Pending(period) = this.keep_alive {
                     let mut interval = tokio::time::interval_at(Instant::now() + period, period);
                     interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
-                    this.interval = Some(interval);
+                    this.keep_alive = KeepAlive::Active(Box::new(interval));
                 }
                 this.write(SseEvent::Polled, None)
             }
@@ -217,7 +224,7 @@ impl http_body::Body for EventStreamBody {
                 if this
                     .shutdown
                     .as_mut()
-                    .is_some_and(|shutdown| shutdown.as_mut().poll(cx).is_ready()) =>
+                    .is_some_and(|shutdown| Pin::new(&mut **shutdown).poll(cx).is_ready()) =>
             {
                 this.write(SseEvent::Shutdown, None)
             }
@@ -225,10 +232,10 @@ impl http_body::Body for EventStreamBody {
                 Poll::Ready(Some(response)) => this.write(SseEvent::Response, Some(&response)),
                 Poll::Ready(None) => this.write(SseEvent::Ended, None),
                 Poll::Pending => {
-                    let tick = this
-                        .interval
-                        .as_mut()
-                        .is_some_and(|interval| interval.poll_tick(cx).is_ready());
+                    let tick = match &mut this.keep_alive {
+                        KeepAlive::Active(interval) => interval.poll_tick(cx).is_ready(),
+                        KeepAlive::Off | KeepAlive::Pending(_) => false,
+                    };
                     if !tick {
                         return Poll::Pending;
                     }
@@ -264,9 +271,8 @@ pub(crate) fn response(
     let body = EventStreamBody {
         stage: SseStage::Opening,
         stream: Some(stream),
-        keep_alive,
-        interval: None,
-        shutdown: shutdown.map(crate::Shutdown::wait),
+        keep_alive: keep_alive.map_or(KeepAlive::Off, KeepAlive::Pending),
+        shutdown: shutdown.map(|s| Box::new(s.wait())),
         buf: BytesMut::new(),
     };
     let mut response = Response::new(Body::new(body));
