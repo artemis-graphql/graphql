@@ -82,6 +82,23 @@ where
             }
         }))
     }
+
+    /// Borrows the error policy from `&self` (which outlives execution)
+    /// instead of cloning the `Arc<Shared>` per call: under concurrent load
+    /// that refcount is one cache line contended by every worker thread.
+    fn resolve_detached_borrowed<'a>(
+        &'a self,
+        ctx: ResolveContext<'_>,
+    ) -> Option<ResolveFuture<'a>> {
+        let fut = (self.f)(Ctx::new(ctx, &self.shared));
+        let policy = &self.shared.policy;
+        Some(ResolveFuture::pending(async move {
+            match fut.await {
+                Ok(v) => Ok(v.into_value()),
+                Err(e) => Err(policy.map(e)),
+            }
+        }))
+    }
 }
 
 /// The default property resolver as a [`FieldResolver`]: reads the field's

@@ -4,12 +4,17 @@
 \* (crates/artemis-core/spec/DispatchDriver.tla) and artemis-dataloader's
 \* abort-on-last-drop (crates/artemis-dataloader/spec/BatchWaiters.tla).
 \*
-\* Server::execute (server.rs:184-212):
+\* Server::execute (server.rs, `execute`):
 \*   1. new_loader_registry(&data): every factory runs once, before execution;
 \*      the registry is fixed afterwards (Ctx::loader only looks loaders up,
 \*      so no loader is ever created lazily during execution).
 \*   2. RequestScope { loaders, .. } goes into the request data and, when the
 \*      registry is not empty, becomes the executor's BatchDispatcher.
+\*      Steps 1-2 are skipped for a request when the server registers no
+\*      loader factory and the request has no extensions: the registry
+\*      would be empty (one loader per factory) and no dispatcher is set, so
+\*      the request has no keys to model (Ctx::loader then fails exactly as
+\*      on an empty registry).
 \*   3. The executor's DispatchDriver starts a wave (dispatch_all: every key
 \*      queued on every loader of *this* registry) whenever the execution tree
 \*      is Pending with has_pending() — the registry's has_pending.
