@@ -237,6 +237,9 @@ pub fn poll_once<F: Future>(future: F) -> Option<F::Output> {
 }
 
 #[cfg(test)]
+mod pool_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
