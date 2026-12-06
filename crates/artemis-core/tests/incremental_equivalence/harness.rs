@@ -512,47 +512,58 @@ pub fn compare(
 }
 
 fn describe(fast: &Trace, general: &Trace) -> String {
+    use std::fmt::Write as _;
     let mut out = String::new();
     match (&fast.payloads, &general.payloads) {
-        (Ok(f), Ok(g)) => {
-            let n = f.len().max(g.len());
-            for i in 0..n {
-                let a = f.get(i).map_or("<none>", String::as_str);
-                let b = g.get(i).map_or("<none>", String::as_str);
-                if a != b {
-                    let a = a.lines().next().unwrap_or("");
-                    let b = b.lines().next().unwrap_or("");
-                    let at = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
-                    let from = a[..at].char_indices().rev().nth(150).map_or(0, |(i, _)| i);
+        (Ok(fast_payloads), Ok(general_payloads)) => {
+            let count = fast_payloads.len().max(general_payloads.len());
+            for index in 0..count {
+                let left = fast_payloads.get(index).map_or("<none>", String::as_str);
+                let right = general_payloads.get(index).map_or("<none>", String::as_str);
+                if left != right {
+                    let left = left.lines().next().unwrap_or("");
+                    let right = right.lines().next().unwrap_or("");
+                    let at = left
+                        .bytes()
+                        .zip(right.bytes())
+                        .take_while(|(x, y)| x == y)
+                        .count();
+                    let from = left[..at]
+                        .char_indices()
+                        .rev()
+                        .nth(150)
+                        .map_or(0, |(i, _)| i);
                     let window = |s: &str| -> String { s[from..].chars().take(450).collect() };
-                    out.push_str(&format!(
-                        "payload {i} differs at byte {at}:\n  fast:    ...{}\n  general: ...{}\n",
-                        window(a),
-                        window(b)
-                    ));
+                    let _ = writeln!(
+                        out,
+                        "payload {index} differs at byte {at}:\n  fast:    ...{}\n  general: ...{}",
+                        window(left),
+                        window(right)
+                    );
                     break;
                 }
             }
         }
-        (f, g) => out.push_str(&format!("fast: {f:?}\ngeneral: {g:?}\n")),
+        (f, g) => {
+            let _ = writeln!(out, "fast: {f:?}\ngeneral: {g:?}");
+        }
     }
     if fast.live_after != general.live_after {
-        out.push_str(&format!(
-            "live after each payload: fast {:?}, general {:?}\n",
+        let _ = writeln!(
+            out,
+            "live after each payload: fast {:?}, general {:?}",
             fast.live_after, general.live_after
-        ));
+        );
     }
     if fast.calls != general.calls {
-        out.push_str(&format!(
-            "resolver calls: fast {}, general {}\n",
+        let _ = writeln!(
+            out,
+            "resolver calls: fast {}, general {}",
             fast.calls, general.calls
-        ));
+        );
     }
     if fast.ticks != general.ticks {
-        out.push_str(&format!(
-            "ticks: fast {}, general {}\n",
-            fast.ticks, general.ticks
-        ));
+        let _ = writeln!(out, "ticks: fast {}, general {}", fast.ticks, general.ticks);
     }
     out
 }

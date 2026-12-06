@@ -125,6 +125,7 @@ impl GenSchema {
                 node: i > 0 && i <= 2,
             })
             .collect();
+        #[allow(clippy::needless_range_loop)] // `i` names the type too.
         for i in 0..n {
             let count = if i == 0 && rng.chance(25) {
                 13 + rng.below(4)
@@ -276,6 +277,7 @@ struct QueryGen<'s> {
 }
 
 impl QueryGen<'_> {
+    #[allow(clippy::unused_self)] // a method like the other generators.
     fn cond(&mut self, rng: &mut Rng) -> String {
         match rng.below(8) {
             0 => ", if: $yes".to_owned(),

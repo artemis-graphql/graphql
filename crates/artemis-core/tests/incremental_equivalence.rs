@@ -461,7 +461,7 @@ fn streams_initial_count_matrix_sync_lists() {
 #[test]
 fn streams_async_lists() {
     for (over, label) in [
-        (r#"{}"#, "items one at a time"),
+        (r"{}", "items one at a time"),
         (
             r#"{"asyncInts": [1, 2, 3], "asyncIntsNN": [1, 2, 3]}"#,
             "ready together",
@@ -508,7 +508,7 @@ fn streams_async_lists() {
         }
     }
     for over in [
-        r#"{}"#,
+        r"{}",
         r#"{"asyncItems": [{"id": "1", "nn": null}, {"id": "2", "nn": "x"}], "asyncItemsNN": [{"id": "1", "nn": null}, {"id": "2", "nn": "x"}]}"#,
         r#"{"asyncItems": [null, {"id": "2", "nn": "x"}], "asyncItemsNN": [{"id": "1", "nn": "a"}, null, {"id": "3", "nn": "c"}]}"#,
         r#"{"asyncItems": [{"$at": 1, "$v": {"id": "1", "nn": "a", "asyncNN": {"$at": 3, "$v": null}}}], "asyncItemsNN": [{"id": "1", "nn": "a", "asyncNN": {"$at": 2, "$v": "ok"}}, {"id": "2", "nn": "b", "asyncNN": {"$at": 1, "$v": null}}]}"#,
@@ -982,7 +982,7 @@ fn instrumentation_disables_every_fast_path_and_hooks_balance() {
         "{ intsNN @stream(initialCount: 1) }",
         "{ item { nn ... @defer { name } } }",
     ] {
-        for over in [r#"{}"#, r#"{"intsNN": [1, null, 3], "item": {"nn": null}}"#] {
+        for over in [r"{}", r#"{"intsNN": [1, null, 3], "item": {"nn": null}}"#] {
             let mut logs = Vec::new();
             for force in [false, true] {
                 let hooks = Arc::new(Hooks::default());

@@ -8,6 +8,8 @@
 //! directives on the fragment itself (`@skip` / `@include` / `@defer`
 //! arguments, unknown directives, duplicate labels).
 
+use std::fmt::Write as _;
+
 use artemis_core::{Schema, SchemaBuilder, validate};
 use artemis_parser::parse;
 
@@ -48,7 +50,7 @@ fn typed(query: &str) -> String {
             let rest = query[i..].trim_start();
             if !rest.starts_with("on ") && !rest.starts_with(|ch: char| ch.is_ascii_alphabetic()) {
                 let parent = stack.last().copied().unwrap_or("Query");
-                out.push_str(&format!(" on {parent}"));
+                let _ = write!(out, " on {parent}");
             }
             pending_field = false;
             continue;
