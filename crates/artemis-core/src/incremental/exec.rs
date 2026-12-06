@@ -26,7 +26,7 @@ use artemis_parser as ast;
 
 use crate::coerce::coerce_argument_values;
 use crate::dispatch::JoinAll;
-use crate::error::{ErrorSink, FieldError, GraphQLError, PathSegment};
+use crate::error::{ErrorLocation, ErrorSink, FieldError, GraphQLError, PathSegment};
 use crate::executor::{
     CompiledItemPlan, ExecCtx, ExecuteHooks, ExecutionResponse, FieldOutcome, InstStates,
     NullBubble, StepResult, StreamItemsCompleted, complete_stream_items_step,
@@ -204,16 +204,15 @@ impl<'a> Unit<'a> {
         root: Option<&Value>,
         item_offset: Option<usize>,
     ) -> (Vec<GraphQLError>, Vec<NewRecord<'a>>) {
-        let records = self
+        let mut records = self
             .records
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let records = records
-            .into_iter()
-            .filter(|r| {
+        if !records.is_empty() {
+            records.retain(|r| {
                 root.is_some_and(|data| reachable(data, &r.path()[root_path.len()..], item_offset))
-            })
-            .collect();
+            });
+        }
         (self.ctx.errors.into_errors(), records)
     }
 }
@@ -406,7 +405,6 @@ pub(crate) fn start_stream_batch<'a>(
         return StepResult::Pending(Box::pin(run_stream_batch(op, record)));
     }
 
-    let unit = Unit::new(op);
     let start = record.next_index;
     let (raw, mut end) = match record.source.take() {
         Some(StreamSource::Sync(rest)) => (rest.collect::<Vec<_>>(), BatchEnd::Exhausted),
@@ -419,7 +417,10 @@ pub(crate) fn start_stream_batch<'a>(
             }
             Poll::Ready(None) => (Vec::new(), BatchEnd::Exhausted),
             Poll::Ready(Some(Err(err))) => {
-                let err = unit.located(err, record.nodes[0], record.path.clone());
+                let loc = op
+                    .source
+                    .map(|src| ErrorLocation::from_span(src, record.nodes[0].span));
+                let err = err.into_graphql_error(loc, record.path.clone());
                 (Vec::new(), BatchEnd::Failed(vec![err]))
             }
             Poll::Ready(Some(Ok(item))) => {
@@ -434,22 +435,50 @@ pub(crate) fn start_stream_batch<'a>(
         .item_plan
         .as_ref()
         .expect("checked always-sync plan above");
-    let StreamItemsCompleted { items, failed_at } = match complete_stream_items_step(
-        &unit.ctx,
-        plan,
-        record.item_type,
-        record.parent_type_name,
-        record.field_name,
-        &record.nodes,
-        &record.path,
-        start,
-        raw,
-    ) {
-        StepResult::Ready(done) => done,
-        StepResult::Pending(_) => unreachable!("always-sync item plan suspended"),
+    let mut all_errors = Vec::new();
+    let StreamItemsCompleted { items, failed_at } = if plan.is_leaf() {
+        plan.complete_leaf_items(
+            op.source,
+            record.parent_type_name,
+            record.field_name,
+            record.nodes[0].span,
+            &record.path,
+            start,
+            raw,
+            &mut all_errors,
+        )
+    } else {
+        // Non-leaf sync plan: needs `ExecCtx` (for `complete_stream_items_step`),
+        // but not `Unit.records` since `!item_spine`.
+        let ctx = ExecCtx {
+            schema: op.schema,
+            source: op.source,
+            operation: op.operation,
+            fragments: op.fragments,
+            variables: op.variables,
+            data: op.data,
+            request_resolvers: op.resolvers,
+            instrumentations: op.instrumentations,
+            execution_id: ExecutionId::next(),
+            errors: ErrorSink::new(op.source),
+        };
+        let done = match complete_stream_items_step(
+            &ctx,
+            plan,
+            record.item_type,
+            record.parent_type_name,
+            record.field_name,
+            &record.nodes,
+            &record.path,
+            start,
+            raw,
+        ) {
+            StepResult::Ready(done) => done,
+            StepResult::Pending(_) => unreachable!("always-sync item plan suspended"),
+        };
+        all_errors = ctx.errors.into_errors();
+        done
     };
-
-    let all_errors = unit.ctx.errors.into_errors();
     let mut errors = Vec::new();
     if let Some(failed) = failed_at {
         let depth = record.path.len();

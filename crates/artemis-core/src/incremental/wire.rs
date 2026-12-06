@@ -159,7 +159,11 @@ impl PayloadBuilder {
         self.completed.push(CompletedResult { id, errors });
     }
 
+    #[inline]
     pub(crate) fn extend_extensions(&mut self, extensions: OrderedMap<String, Value>) {
+        if extensions.is_empty() {
+            return;
+        }
         for (k, v) in extensions {
             self.extensions.insert(k, v);
         }

@@ -5519,6 +5519,87 @@ impl<'a> CompiledItemPlan<'a> {
             CompiledItemPlanInner::General { .. } => false,
         }
     }
+
+    /// `true` when this plan completes leaf items directly without an `ExecCtx`.
+    #[inline]
+    pub(crate) const fn is_leaf(&self) -> bool {
+        matches!(self.0, CompiledItemPlanInner::Leaf { .. })
+    }
+
+    /// Complete a batch of leaf items without constructing an `ExecCtx` or
+    /// `ErrorSink` (zero mutex init/drop on the hot stream path).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn complete_leaf_items(
+        &self,
+        source: Option<&str>,
+        parent_type_name: &str,
+        field_name: &str,
+        span: ast::Span,
+        path: &[PathSegment],
+        start_index: usize,
+        mut raw: Vec<Value>,
+        errors: &mut Vec<GraphQLError>,
+    ) -> StreamItemsCompleted {
+        let CompiledItemPlanInner::Leaf {
+            item_non_null,
+            type_def,
+        } = &self.0
+        else {
+            unreachable!("complete_leaf_items called on non-leaf plan");
+        };
+        if raw.is_empty() {
+            return StreamItemsCompleted {
+                items: raw,
+                failed_at: None,
+            };
+        }
+        let make_path = |abs_idx: usize| {
+            let mut out = Vec::with_capacity(path.len() + 1);
+            out.extend_from_slice(path);
+            out.push(PathSegment::Index(abs_idx));
+            out
+        };
+        for (i, slot) in raw.iter_mut().enumerate() {
+            let item = std::mem::replace(slot, Value::Null);
+            let abs_idx = start_index + i;
+            if item.is_null() {
+                if *item_non_null {
+                    let mut err = GraphQLError::new(format!(
+                        "Cannot return null for non-nullable field {parent_type_name}.{field_name}."
+                    ))
+                    .with_path(make_path(abs_idx));
+                    if let Some(src) = source {
+                        err = err.with_location(crate::error::ErrorLocation::from_span(src, span));
+                    }
+                    errors.push(err);
+                    raw.truncate(i);
+                    return StreamItemsCompleted {
+                        items: raw,
+                        failed_at: Some(abs_idx),
+                    };
+                }
+                continue;
+            }
+            match serialize_leaf_value_owned(type_def, item) {
+                Ok(val) => *slot = val,
+                Err(err) => {
+                    let loc = source.map(|src| crate::error::ErrorLocation::from_span(src, span));
+                    errors.push(err.into_graphql_error(loc, make_path(abs_idx)));
+                    if *item_non_null {
+                        raw.truncate(i);
+                        return StreamItemsCompleted {
+                            items: raw,
+                            failed_at: Some(abs_idx),
+                        };
+                    }
+                }
+            }
+        }
+        StreamItemsCompleted {
+            items: raw,
+            failed_at: None,
+        }
+    }
 }
 
 fn fields_always_sync(collected: &[CollectedField<'_>]) -> bool {

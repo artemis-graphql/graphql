@@ -776,24 +776,29 @@ async fn drive<F: Future + Unpin>(
 }
 
 /// Produce every payload of an incremental response into `out`.
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn publish<'a>(
     op: &'a OpCtx<'a>,
     root_value: &'a Value,
     dispatcher: Option<Arc<dyn BatchDispatcher>>,
     out: &Emitter,
 ) {
-    let initial = drive(Box::pin(run_initial(op, root_value)), dispatcher.as_ref()).await;
+    let initial = drive(
+        std::pin::pin!(run_initial(op, root_value)),
+        dispatcher.as_ref(),
+    )
+    .await;
     let mut graph = Graph::default();
     graph.add_records(initial.records, Owner::Delivered);
     if !graph.has_next() {
-        out.transition(PublisherEvent::InitialComplete);
-        out.emit(initial.response).await;
+        out.emit_with(PublisherEvent::InitialComplete, initial.response)
+            .await;
         out.transition(PublisherEvent::Taken);
         return;
     }
-    out.transition(PublisherEvent::InitialWithPending);
     let payload = std::mem::take(&mut graph.payload).initial(initial.response, true);
-    out.emit(payload).await;
+    out.emit_with(PublisherEvent::InitialWithPending, payload)
+        .await;
 
     let mut running: Running<'a> = Vec::new();
     let mut to_start_buf: Vec<Task> = Vec::new();
@@ -856,13 +861,16 @@ pub(crate) async fn publish<'a>(
         }
         let has_next = graph.has_next();
         if graph.payload.has_entries() || !has_next {
-            out.transition(if has_next {
+            let event = if has_next {
                 PublisherEvent::Payload
             } else {
                 PublisherEvent::LastPayload
-            });
-            out.emit(std::mem::take(&mut graph.payload).subsequent(has_next))
-                .await;
+            };
+            out.emit_with(
+                event,
+                std::mem::take(&mut graph.payload).subsequent(has_next),
+            )
+            .await;
             if !has_next {
                 out.transition(PublisherEvent::Taken);
                 return;
@@ -931,11 +939,21 @@ impl Emitter {
         });
     }
 
-    /// Hand `payload` to the consumer; resolves once it was taken (the
-    /// response stream returned it and was polled again).
-    async fn emit(&self, payload: ExecutionResponse) {
-        let previous = self.lock().payload.replace(payload);
-        debug_assert!(previous.is_none(), "one payload at a time");
+    /// Transition the publisher phase and hand `payload` to the consumer in a
+    /// single lock acquisition; resolves once the consumer has taken it and
+    /// polled again.
+    async fn emit_with(&self, event: PublisherEvent, payload: ExecutionResponse) {
+        {
+            let mut shared = self.lock();
+            shared.phase = publisher_transition(shared.phase, event).unwrap_or_else(|| {
+                panic!(
+                    "invalid publisher transition {:?} on {event:?}",
+                    shared.phase
+                )
+            });
+            let previous = shared.payload.replace(payload);
+            debug_assert!(previous.is_none(), "one payload at a time");
+        }
         YieldOnce(false).await;
     }
 }
