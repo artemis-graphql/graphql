@@ -161,6 +161,8 @@ pub struct GraphQL {
     sse: bool,
     #[cfg(feature = "sse")]
     sse_keep_alive: Option<std::time::Duration>,
+    #[cfg(feature = "sse")]
+    shutdown: Option<crate::Shutdown>,
 }
 
 impl fmt::Debug for GraphQL {
@@ -173,7 +175,8 @@ impl fmt::Debug for GraphQL {
         s.field("graphiql", &self.graphiql);
         #[cfg(feature = "sse")]
         s.field("sse", &self.sse)
-            .field("sse_keep_alive", &self.sse_keep_alive);
+            .field("sse_keep_alive", &self.sse_keep_alive)
+            .field("shutdown", &self.shutdown.is_some());
         s.finish()
     }
 }
@@ -192,6 +195,8 @@ impl GraphQL {
             sse: true,
             #[cfg(feature = "sse")]
             sse_keep_alive: Some(DEFAULT_SSE_KEEP_ALIVE),
+            #[cfg(feature = "sse")]
+            shutdown: None,
         }
     }
 
@@ -294,6 +299,17 @@ impl GraphQL {
     #[must_use]
     pub fn sse_keep_alive(mut self, interval: Option<std::time::Duration>) -> Self {
         self.sse_keep_alive = interval.filter(|d| !d.is_zero());
+        self
+    }
+
+    /// End every event stream with a `complete` event when `shutdown` is
+    /// triggered (a stream opened afterwards ends at once), so that
+    /// `axum::serve`'s graceful shutdown, which waits for in-flight
+    /// responses, finishes; see [`crate::Shutdown`].
+    #[cfg(feature = "sse")]
+    #[must_use]
+    pub fn shutdown(mut self, shutdown: crate::Shutdown) -> Self {
+        self.shutdown = Some(shutdown);
         self
     }
 
@@ -420,7 +436,7 @@ impl GraphQL {
                 };
                 match stage.on(Event::Streamed) {
                     Stage::Done(Reply::EventStream) => {
-                        crate::sse::response(stream, self.sse_keep_alive)
+                        crate::sse::response(stream, self.sse_keep_alive, self.shutdown.as_ref())
                     }
                     stage => unreachable!("after subscribing: {stage:?}"),
                 }
