@@ -446,6 +446,27 @@ fn the_corpus_is_classified_as_artemis_core_json_and_pr46_do() {
     }
 }
 
+/// Every raw byte below 0x20 (and 0x20, 0x7f) inside a string, plain and
+/// after an escape (the scanner's slow path), in every position: a raw
+/// control character makes the message invalid JSON. The corpus above
+/// had only a few of them; a scanner that let 0x1f through went unseen.
+#[test]
+fn raw_control_characters_in_strings_in_every_position() {
+    for b in (0_u8..=0x20).chain([0x7f]) {
+        let c = char::from(b);
+        for value in [
+            format!("\"{c}\""),
+            format!("\"a{c}b\""),
+            format!("\"\\n{c}\""),
+            format!("\"\\u0041{c}\""),
+        ] {
+            for doc in in_every_position(&value) {
+                assert_same(&doc);
+            }
+        }
+    }
+}
+
 /// A number with more digits than an `f64` can hold is out of range for
 /// `artemis_core::json` (it is neither an `i64` nor a finite double), so
 /// a frame carrying one is not a `graphql-transport-ws` message (PR #46
@@ -904,6 +925,7 @@ fn random_sequences_get_the_same_verdicts_and_transcripts_as_pr46() {
 /// tests `w1`…`w11`), as frame sequences: each is flagged at the planted
 /// frame, with the same violation and transcript as PR #46's checker.
 #[test]
+#[allow(clippy::too_many_lines)]
 fn pr46_planted_server_bugs_are_flagged_with_the_same_message() {
     let r = |s: &str| Step::Read(text(s));
     let w = |s: &str| Step::Write(text(s));

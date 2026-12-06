@@ -642,3 +642,58 @@ fn a_cancelled_next_for_keeps_the_other_operations_messages() {
     // PR #46 lost all three.
     assert_eq!(old.client.try_recv(), None);
 }
+
+/// Operation messages with repeated, reordered, escaped or extra members:
+/// `next_for` decodes the envelope by streaming its members (the last of
+/// a repeated key wins, as in `artemis_core::json`), PR #46 parsed the
+/// whole message into a `Value`. Every frame here is one the checker lets
+/// through, so the read itself is compared.
+#[test]
+fn odd_envelopes_read_as_pr46_read_them() {
+    let frames = [
+        r#"{"id":"2","id":"1","type":"next","payload":{"data":{"n":1}}}"#,
+        r#"{"id":"1","id":"2","type":"next","payload":{"data":{"n":1}}}"#,
+        r#"{"id":1,"id":"1","type":"next","payload":{"data":{"n":1}}}"#,
+        r#"{"id":"1","type":"complete","type":"next","payload":{"data":{"n":2}}}"#,
+        r#"{"id":"1","type":"next","type":"complete"}"#,
+        r#"{"id":"1","type":"next","payload":5,"payload":{"data":{"n":3}}}"#,
+        r#"{"id":"1","type":"next","payload":{"data":{"n":3}},"payload":5}"#,
+        r#"{"payload":{"data":{"n":4}},"type":"next","id":"1"}"#,
+        r#"{"id":"1","type":"next","payload":{"data":{"n":5}},"extra":[1,{"id":"2"}]}"#,
+        r#"{"id":"1","type":"next","payload":{"data":null,"errors":[{"message":"m"}]},"payload":{"data":{"n":6}}}"#,
+        r#"{"id":"1","type":"error","payload":[{"message":"x"}],"payload":[{"message":"y"}]}"#,
+        r#"{"id":"1","type":"next","payload":{"data":{}}}"#,
+        r#"{"id":"1","type":"next","payload":{"data":{"s":"😀"}}}"#,
+        " { \"id\" : \"1\" , \"type\" : \"next\" , \"payload\" : { \"data\" : { } } } ",
+        r#"{"id":"1","type":"next","payload":{"data":{"n":1e2,"m":-0.5,"k":12345678901234567890}}}"#,
+        r#"{"id":"1","type":"next","payload":{"data":{"n":1},"data":{"n":2}}}"#,
+    ];
+    let mut compared = 0;
+    quietly(|| {
+        for frame in frames {
+            for first in ["1", "2"] {
+                let script = vec![
+                    Step::Subscribe("1"),
+                    Step::Subscribe("2"),
+                    Step::Write(Frame::Text(frame.to_owned())),
+                    Step::Write(next("2", 7)),
+                    Step::Write(Frame::Text(r#"{"id":"2","type":"complete"}"#.to_owned())),
+                    Step::NextFor(first),
+                    Step::NextFor(if first == "1" { "2" } else { "1" }),
+                    Step::NextFor("2"),
+                    Step::Recv,
+                    Step::Hangup,
+                    Step::Recv,
+                ];
+                match compare(&script) {
+                    Ok(n) => compared += n,
+                    Err(diff) => panic!("{frame}: {diff}"),
+                }
+            }
+        }
+    });
+    assert!(
+        compared >= frames.len() * 2 * 3,
+        "{compared} reads compared"
+    );
+}
