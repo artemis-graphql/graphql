@@ -12,7 +12,8 @@
 //! operations are not scanned and no operation can starve another.
 
 use std::collections::{HashMap, VecDeque};
-use std::future::{Future, poll_fn};
+use std::future::Future;
+use std::marker::PhantomData;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -262,37 +263,33 @@ impl OpSlot {
     }
 }
 
-/// Active operations on a connection: compact slot storage, zero-allocation
-/// single-operation fast path, and a lazy `id -> slot` index above
-/// [`ID_INDEX_THRESHOLD`].
-struct OpTable {
+/// Multi-operation storage, boxed lazily only when a connection runs 2+
+/// operations at once.
+struct MultiOps {
     slots: Vec<Option<OpSlot>>,
     free: Vec<usize>,
     active: usize,
-    /// When `active == 1`, the sole live slot index.
-    single: Option<usize>,
     id_index: Option<HashMap<Arc<str>, usize>>,
     local_ready: VecDeque<usize>,
 }
 
-impl OpTable {
-    fn new() -> Self {
-        Self {
-            slots: Vec::new(),
+impl MultiOps {
+    fn from_pair(mut first: OpSlot, mut second: OpSlot, wake: &Arc<ConnWake>) -> Box<Self> {
+        let mut local_ready = VecDeque::with_capacity(4);
+        let w0 = first
+            .waker
+            .get_or_insert_with(|| OpWaker::new(0, Arc::clone(wake)));
+        w0.enqueue_local(&mut local_ready);
+        let w1 = OpWaker::new(1, Arc::clone(wake));
+        w1.enqueue_local(&mut local_ready);
+        second.waker = Some(w1);
+        Box::new(Self {
+            slots: vec![Some(first), Some(second)],
             free: Vec::new(),
-            active: 0,
-            single: None,
+            active: 2,
             id_index: None,
-            local_ready: VecDeque::new(),
-        }
-    }
-
-    const fn len(&self) -> usize {
-        self.active
-    }
-
-    const fn is_empty(&self) -> bool {
-        self.active == 0
+            local_ready,
+        })
     }
 
     fn contains_id(&self, id: &str) -> bool {
@@ -305,8 +302,7 @@ impl OpTable {
         }
     }
 
-    fn insert(&mut self, id: Arc<str>, state: OpState, wake: &Arc<ConnWake>) {
-        let frames = OperationFrames::new(&id);
+    fn insert(&mut self, mut op: OpSlot, wake: &Arc<ConnWake>) {
         let slot = if let Some(free) = self.free.pop() {
             free
         } else {
@@ -314,44 +310,20 @@ impl OpTable {
             self.slots.push(None);
             idx
         };
+        let w = OpWaker::new(slot, Arc::clone(wake));
+        w.enqueue_local(&mut self.local_ready);
+        op.waker = Some(w);
+        let id = Arc::clone(&op.id);
+        self.slots[slot] = Some(op);
         self.active += 1;
-
-        let waker = if self.active == 1 {
-            self.single = Some(slot);
-            None
-        } else {
-            if self.active == 2
-                && let Some(prev) = self.single.take()
-                && let Some(prev_op) = self.slots[prev].as_mut()
-            {
-                // The existing single op may have been polled with the
-                // connection's raw waker; ensure it has an `OpWaker` and
-                // re-poll it so its stream registers the per-slot waker.
-                let prev_waker = prev_op
-                    .waker
-                    .get_or_insert_with(|| OpWaker::new(prev, Arc::clone(wake)));
-                prev_waker.enqueue_local(&mut self.local_ready);
-            }
-            let w = OpWaker::new(slot, Arc::clone(wake));
-            w.enqueue_local(&mut self.local_ready);
-            Some(w)
-        };
-
-        self.slots[slot] = Some(OpSlot {
-            id: Arc::clone(&id),
-            frames,
-            stage: OpStage::Registered,
-            state,
-            waker,
-        });
 
         if let Some(index) = &mut self.id_index {
             index.insert(id, slot);
         } else if self.active > ID_INDEX_THRESHOLD {
             let mut map = HashMap::with_capacity(self.active * 2);
             for (idx, entry) in self.slots.iter().enumerate() {
-                if let Some(op) = entry {
-                    map.insert(Arc::clone(&op.id), idx);
+                if let Some(entry_op) = entry {
+                    map.insert(Arc::clone(&entry_op.id), idx);
                 }
             }
             self.id_index = Some(map);
@@ -376,33 +348,198 @@ impl OpTable {
         if let Some(index) = &mut self.id_index {
             index.remove(&op.id);
         }
-        if self.active == 0 {
-            self.single = None;
-            self.local_ready.clear();
-        } else if self.active == 1 {
-            self.single = self.slots.iter().position(Option::is_some);
-            self.local_ready.clear();
-        }
         Some(op)
     }
 
-    fn clear(&mut self, wake: &ConnWake) {
-        for op in self.slots.drain(..).flatten() {
-            let _ = op.stage.on(OpEvent::ConnectionClosed);
+    fn take_sole(&mut self) -> Option<OpSlot> {
+        let idx = self.slots.iter().position(Option::is_some)?;
+        let mut op = self.slots[idx].take()?;
+        op.waker = None;
+        Some(op)
+    }
+}
+
+/// Active operations on a connection: 0 or 1 operations live inline with zero
+/// table allocations; 2+ operations box [`MultiOps`].
+enum OpTable {
+    Empty,
+    One(OpSlot),
+    Many(Box<MultiOps>),
+}
+
+impl OpTable {
+    fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One(_) => 1,
+            Self::Many(m) => m.active,
         }
-        self.free.clear();
-        self.active = 0;
-        self.single = None;
-        self.id_index = None;
-        self.local_ready.clear();
+    }
+
+    const fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    fn contains_id(&self, id: &str) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::One(op) => op.id.as_ref() == id,
+            Self::Many(m) => m.contains_id(id),
+        }
+    }
+
+    fn insert(&mut self, id: Arc<str>, state: OpState, wake: &Arc<ConnWake>) {
+        let frames = OperationFrames::new(&id);
+        let op = OpSlot {
+            id,
+            frames,
+            stage: OpStage::Registered,
+            state,
+            waker: None,
+        };
+        match std::mem::replace(self, Self::Empty) {
+            Self::Empty => *self = Self::One(op),
+            Self::One(first) => *self = Self::Many(MultiOps::from_pair(first, op, wake)),
+            Self::Many(mut multi) => {
+                multi.insert(op, wake);
+                *self = Self::Many(multi);
+            }
+        }
+    }
+
+    fn remove_by_id(&mut self, id: &str, wake: &ConnWake) -> Option<OpSlot> {
+        match self {
+            Self::Empty => None,
+            Self::One(op) => {
+                if op.id.as_ref() == id {
+                    let Self::One(op) = std::mem::replace(self, Self::Empty) else {
+                        unreachable!()
+                    };
+                    Some(op)
+                } else {
+                    None
+                }
+            }
+            Self::Many(multi) => {
+                let removed = multi.remove_by_id(id)?;
+                self.collapse_if_small(wake);
+                Some(removed)
+            }
+        }
+    }
+
+    fn collapse_if_small(&mut self, wake: &ConnWake) {
+        if let Self::Many(multi) = self {
+            if multi.active == 0 {
+                *self = Self::Empty;
+                wake.clear_ready();
+            } else if multi.active == 1 {
+                let sole = multi.take_sole().expect("active == 1");
+                *self = Self::One(sole);
+                wake.clear_ready();
+            }
+        }
+    }
+
+    fn clear(&mut self, wake: &ConnWake) {
+        match std::mem::replace(self, Self::Empty) {
+            Self::Empty => {}
+            Self::One(op) => {
+                let _ = op.stage.on(OpEvent::ConnectionClosed);
+            }
+            Self::Many(multi) => {
+                for op in multi.slots.into_iter().flatten() {
+                    let _ = op.stage.on(OpEvent::ConnectionClosed);
+                }
+            }
+        }
         wake.clear_ready();
     }
+}
+
+/// Control reply queue with 1 inline slot (`connection_ack`, single `pong` or
+/// keep-alive `ping` never allocates a `VecDeque` buffer on the heap).
+enum ControlQueue {
+    Empty,
+    One(Utf8Bytes),
+    Many(VecDeque<Utf8Bytes>),
+}
+
+impl ControlQueue {
+    const fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One(_) => 1,
+            Self::Many(q) => q.len(),
+        }
+    }
+
+    fn push_back(&mut self, item: Utf8Bytes) {
+        match std::mem::replace(self, Self::Empty) {
+            Self::Empty => *self = Self::One(item),
+            Self::One(first) => {
+                let mut q = VecDeque::with_capacity(4);
+                q.push_back(first);
+                q.push_back(item);
+                *self = Self::Many(q);
+            }
+            Self::Many(mut q) => {
+                q.push_back(item);
+                *self = Self::Many(q);
+            }
+        }
+    }
+
+    fn pop_front(&mut self) -> Option<Utf8Bytes> {
+        match std::mem::replace(self, Self::Empty) {
+            Self::Empty => None,
+            Self::One(item) => Some(item),
+            Self::Many(mut q) => {
+                let item = q.pop_front();
+                if q.len() == 1 {
+                    *self = Self::One(q.pop_front().expect("len == 1"));
+                } else if !q.is_empty() {
+                    *self = Self::Many(q);
+                }
+                item
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        *self = Self::Empty;
+    }
+}
+
+/// Cold state held only while closing or answering a peer's close frame.
+struct CloseState {
+    frame: Option<CloseFrame>,
+    timer: Option<Pin<Box<Sleep>>>,
+    written: bool,
+}
+
+/// Mutually exclusive per-phase state (keeps cold init/hook/close fields out
+/// of an idle `Phase::Ready` connection).
+enum PhaseState {
+    AwaitingInit(Option<Pin<Box<Sleep>>>),
+    Initialising(Option<HookFuture>),
+    Ready,
+    Closing(Box<CloseState>),
 }
 
 /// Run one connection until the socket closes. `negotiated`: whether the
 /// client offered `graphql-transport-ws` (if not, the connection is closed
 /// with `4406` straight away).
-pub(super) async fn run<S, E>(config: Arc<Config>, parts: Arc<Parts>, socket: S, negotiated: bool)
+pub(super) fn run<S, E>(
+    config: Arc<Config>,
+    parts: Option<Arc<Parts>>,
+    socket: S,
+    negotiated: bool,
+) -> Connection<S, E>
 where
     S: Stream<Item = Result<Message, E>> + Sink<Message> + Unpin + Send + 'static,
 {
@@ -417,62 +554,68 @@ where
     {
         connection.on(Event::Shutdown);
     }
-    poll_fn(|cx| connection.poll(cx)).await;
+    connection
 }
 
-struct Connection<S> {
+pub(super) struct Connection<S, E> {
     socket: S,
     wake: Arc<ConnWake>,
     last_waker: Option<Waker>,
     config: Arc<Config>,
-    parts: Arc<Parts>,
+    parts: Option<Arc<Parts>>,
     phase: Phase,
-    init_timer: Option<Pin<Box<Sleep>>>,
+    phase_state: PhaseState,
     keep_alive: Option<Box<Interval>>,
     shutdown: Option<Box<crate::shutdown::ShutdownWait>>,
-    hook: Option<HookFuture>,
     /// The data the init hook attached to every operation.
     data: RequestData,
     ops: OpTable,
     /// Control replies, written before operation frames.
-    control: VecDeque<Utf8Bytes>,
+    control: ControlQueue,
     /// Reusable slab for encoding operation frames without per-frame heap
     /// allocation; starts empty so idle connections allocate nothing.
     frame_buf: BytesMut,
-    /// The close frame to write once `control` is out.
-    close: Option<CloseFrame>,
-    close_timer: Option<Pin<Box<Sleep>>>,
-    close_written: bool,
     needs_flush: bool,
     /// A keep-alive `ping` is in `control`, not written yet.
     ping_unsent: bool,
+    _error: PhantomData<fn() -> E>,
 }
 
-impl<S, E> Connection<S>
+impl<S, E> Future for Connection<S, E>
 where
     S: Stream<Item = Result<Message, E>> + Sink<Message> + Unpin + Send + 'static,
 {
-    fn new(config: Arc<Config>, parts: Arc<Parts>, socket: S) -> Self {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        self.get_mut().poll_conn(cx)
+    }
+}
+
+impl<S, E> Connection<S, E>
+where
+    S: Stream<Item = Result<Message, E>> + Sink<Message> + Unpin + Send + 'static,
+{
+    fn new(config: Arc<Config>, parts: Option<Arc<Parts>>, socket: S) -> Self {
+        let init_timer = Box::pin(tokio::time::sleep(config.init_timeout));
+        let shutdown = config.shutdown.as_ref().map(|s| Box::new(s.wait()));
         Self {
             socket,
             wake: ConnWake::new(),
             last_waker: None,
-            init_timer: Some(Box::pin(tokio::time::sleep(config.init_timeout))),
-            shutdown: config.shutdown.as_ref().map(|s| Box::new(s.wait())),
             config,
             parts,
             phase: Phase::AwaitingInit,
+            phase_state: PhaseState::AwaitingInit(Some(init_timer)),
             keep_alive: None,
-            hook: None,
+            shutdown,
             data: RequestData::new(),
-            ops: OpTable::new(),
-            control: VecDeque::new(),
+            ops: OpTable::Empty,
+            control: ControlQueue::Empty,
             frame_buf: BytesMut::new(),
-            close: None,
-            close_timer: None,
-            close_written: false,
             needs_flush: false,
             ping_unsent: false,
+            _error: PhantomData,
         }
     }
 
@@ -486,16 +629,22 @@ where
         self.phase = phase;
         match action {
             Action::Close(kind) => self.begin_close(kind, None),
-            Action::Release => self.cancel_all(),
+            Action::Release => {
+                self.cancel_all();
+                self.phase_state = PhaseState::Ready;
+            }
             Action::Answer => {
                 // Nothing more is written (axum's WebSocket refuses writes
                 // once it read a close frame); flushing sends the reply it
                 // queued.
                 self.cancel_all();
                 self.control.clear();
-                self.close = None;
                 self.needs_flush = true;
-                self.close_timer = Some(Box::pin(tokio::time::sleep(CLOSE_TIMEOUT)));
+                self.phase_state = PhaseState::Closing(Box::new(CloseState {
+                    frame: None,
+                    timer: Some(Box::pin(tokio::time::sleep(CLOSE_TIMEOUT))),
+                    written: false,
+                }));
             }
             _ => {}
         }
@@ -516,27 +665,38 @@ where
         let reason = reason
             .or_else(|| kind.reason().map(str::to_owned))
             .unwrap_or_default();
-        self.close = Some(CloseFrame {
-            code: kind.code(),
-            reason: Utf8Bytes::from(truncate_reason(reason)),
-        });
-        self.close_timer = Some(Box::pin(tokio::time::sleep(CLOSE_TIMEOUT)));
+        self.phase_state = PhaseState::Closing(Box::new(CloseState {
+            frame: Some(CloseFrame {
+                code: kind.code(),
+                reason: Utf8Bytes::from(truncate_reason(reason)),
+            }),
+            timer: Some(Box::pin(tokio::time::sleep(CLOSE_TIMEOUT))),
+            written: false,
+        }));
+    }
+
+    fn set_close_frame(&mut self, code: u16, reason: String) {
+        if let PhaseState::Closing(state) = &mut self.phase_state {
+            state.frame = Some(CloseFrame {
+                code,
+                reason: Utf8Bytes::from(truncate_reason(reason)),
+            });
+        }
     }
 
     /// Cancel every operation (dropping its response stream) and every
     /// timer and hook.
     fn cancel_all(&mut self) {
         self.ops.clear(&self.wake);
-        self.init_timer = None;
         self.keep_alive = None;
-        self.hook = None;
         self.shutdown = None;
+        self.parts = None;
     }
 
     // -----------------------------------------------------------------------
     // Polling.
 
-    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+    fn poll_conn(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         if !self
             .last_waker
             .as_ref()
@@ -615,21 +775,39 @@ where
             }
             progress = true;
         }
-        if self.phase == Phase::AwaitingInit
-            && let Some(timer) = &mut self.init_timer
-            && timer.as_mut().poll(cx).is_ready()
-        {
-            self.init_timer = None;
-            self.on(Event::InitTimeout);
-            progress = true;
-        }
-        if self.phase == Phase::Initialising
-            && let Some(hook) = &mut self.hook
-            && let Poll::Ready(outcome) = hook.as_mut().poll(cx)
-        {
-            self.hook = None;
-            self.on_hook(outcome);
-            progress = true;
+        match (&self.phase, &mut self.phase_state) {
+            (Phase::AwaitingInit, PhaseState::AwaitingInit(timer)) => {
+                if timer
+                    .as_mut()
+                    .is_some_and(|t| t.as_mut().poll(cx).is_ready())
+                {
+                    *timer = None;
+                    self.on(Event::InitTimeout);
+                    progress = true;
+                }
+            }
+            (Phase::Initialising, PhaseState::Initialising(hook)) => {
+                if let Some(fut) = hook.as_mut()
+                    && let Poll::Ready(outcome) = fut.as_mut().poll(cx)
+                {
+                    *hook = None;
+                    self.on_hook(outcome);
+                    progress = true;
+                }
+            }
+            (Phase::Closing(_) | Phase::Answering, PhaseState::Closing(state)) => {
+                if state
+                    .timer
+                    .as_mut()
+                    .is_some_and(|t| t.as_mut().poll(cx).is_ready())
+                {
+                    // The peer does not take our close frame: give up on it.
+                    state.timer = None;
+                    self.on(Event::CloseSent);
+                    progress = true;
+                }
+            }
+            _ => {}
         }
         if self.phase == Phase::Ready
             && let Some(keep_alive) = &mut self.keep_alive
@@ -642,15 +820,6 @@ where
                 self.control.push_back(message::ping());
                 self.ping_unsent = true;
             }
-            progress = true;
-        }
-        if matches!(self.phase, Phase::Closing(_) | Phase::Answering)
-            && let Some(timer) = &mut self.close_timer
-            && timer.as_mut().poll(cx).is_ready()
-        {
-            // The peer does not take our close frame: give up on it.
-            self.close_timer = None;
-            self.on(Event::CloseSent);
             progress = true;
         }
         progress
@@ -718,10 +887,17 @@ where
                 }
             }
             if matches!(self.phase, Phase::Closing(_)) {
-                if self.close.is_some() && !self.close_written {
+                let has_close = matches!(
+                    &self.phase_state,
+                    PhaseState::Closing(s) if s.frame.is_some() && !s.written
+                );
+                if has_close {
                     match self.try_send(cx, |this| {
-                        this.close_written = true;
-                        Message::Close(this.close.take())
+                        let PhaseState::Closing(state) = &mut this.phase_state else {
+                            unreachable!();
+                        };
+                        state.written = true;
+                        Message::Close(state.frame.take())
                     }) {
                         Poll::Pending => break,
                         Poll::Ready(Err(())) => return (true, false),
@@ -736,9 +912,9 @@ where
             if self.phase != Phase::Ready || self.ops.is_empty() {
                 break;
             }
-            if self.ops.len() > 1 {
-                self.wake.drain_ready(&mut self.ops.local_ready);
-                if self.ops.local_ready.is_empty() {
+            if let OpTable::Many(multi) = &mut self.ops {
+                self.wake.drain_ready(&mut multi.local_ready);
+                if multi.local_ready.is_empty() {
                     break;
                 }
             }
@@ -771,83 +947,99 @@ where
         }
 
         if self.needs_flush {
-            match Pin::new(&mut self.socket).poll_flush(cx) {
-                Poll::Ready(Ok(())) => {
-                    self.needs_flush = false;
-                    if self.close_written && matches!(self.phase, Phase::Closing(_)) {
-                        self.on(Event::CloseSent);
-                    }
-                    progress = true;
-                }
-                Poll::Ready(Err(_)) => return (self.socket_failed(), false),
-                Poll::Pending => {}
-            }
+            progress |= self.flush_socket(cx);
         }
         (progress, hit_budget)
+    }
+
+    fn flush_socket(&mut self, cx: &mut Context<'_>) -> bool {
+        match Pin::new(&mut self.socket).poll_flush(cx) {
+            Poll::Ready(Ok(())) => {
+                self.needs_flush = false;
+                let close_written =
+                    matches!(&self.phase_state, PhaseState::Closing(s) if s.written);
+                if close_written && matches!(self.phase, Phase::Closing(_)) {
+                    self.on(Event::CloseSent);
+                }
+                true
+            }
+            Poll::Ready(Err(_)) => self.socket_failed(),
+            Poll::Pending => false,
+        }
     }
 
     /// Poll ready operations until one yields a frame or none are ready.
     /// Applies `op_transition` at the moment the frame is produced.
     fn poll_next_op(&mut self, cx: &mut Context<'_>) -> Option<Utf8Bytes> {
-        if let Some(slot) = self.ops.single {
-            let op = self.ops.slots[slot].as_mut()?;
-            debug_assert!(op.stage.may_send());
-            return match op.poll(cx, &mut self.frame_buf) {
-                OpOutput::Next(text) => {
-                    op.stage = op.stage.on(OpEvent::Next);
-                    Some(text)
+        match &mut self.ops {
+            OpTable::Empty => None,
+            OpTable::One(op) => {
+                debug_assert!(op.stage.may_send());
+                match op.poll(cx, &mut self.frame_buf) {
+                    OpOutput::Next(text) => {
+                        op.stage = op.stage.on(OpEvent::Next);
+                        Some(text)
+                    }
+                    OpOutput::Complete(text) => {
+                        op.stage = op.stage.on(OpEvent::Complete);
+                        self.ops = OpTable::Empty;
+                        Some(text)
+                    }
+                    OpOutput::Error(text) => {
+                        op.stage = op.stage.on(OpEvent::Error);
+                        self.ops = OpTable::Empty;
+                        Some(text)
+                    }
+                    OpOutput::Pending => None,
                 }
-                OpOutput::Complete(text) => {
-                    op.stage = op.stage.on(OpEvent::Complete);
-                    self.ops.remove_slot(slot);
-                    Some(text)
+            }
+            OpTable::Many(multi) => {
+                let mut finished = false;
+                let out = loop {
+                    let Some(slot) = multi.local_ready.pop_front() else {
+                        self.wake.drain_ready(&mut multi.local_ready);
+                        if multi.local_ready.is_empty() {
+                            break None;
+                        }
+                        continue;
+                    };
+                    let Some(op) = multi.slots.get_mut(slot).and_then(Option::as_mut) else {
+                        continue;
+                    };
+                    debug_assert!(op.stage.may_send());
+                    let waker_arc = Arc::clone(op.waker.as_ref().expect("multi-op slot has waker"));
+                    // Clear `queued` BEFORE polling so any wakeup arriving
+                    // during `op.poll` re-enqueues this slot.
+                    waker_arc.queued.store(false, Ordering::SeqCst);
+                    let op_waker = Waker::from(Arc::clone(&waker_arc));
+                    let mut op_cx = Context::from_waker(&op_waker);
+                    match op.poll(&mut op_cx, &mut self.frame_buf) {
+                        OpOutput::Next(text) => {
+                            op.stage = op.stage.on(OpEvent::Next);
+                            // Round-robin: move this slot to the back of the
+                            // ready queue so other ready operations get a turn.
+                            waker_arc.enqueue_local(&mut multi.local_ready);
+                            break Some(text);
+                        }
+                        OpOutput::Complete(text) => {
+                            op.stage = op.stage.on(OpEvent::Complete);
+                            multi.remove_slot(slot);
+                            finished = true;
+                            break Some(text);
+                        }
+                        OpOutput::Error(text) => {
+                            op.stage = op.stage.on(OpEvent::Error);
+                            multi.remove_slot(slot);
+                            finished = true;
+                            break Some(text);
+                        }
+                        OpOutput::Pending => {}
+                    }
+                };
+                if finished {
+                    self.ops.collapse_if_small(&self.wake);
                 }
-                OpOutput::Error(text) => {
-                    op.stage = op.stage.on(OpEvent::Error);
-                    self.ops.remove_slot(slot);
-                    Some(text)
-                }
-                OpOutput::Pending => None,
-            };
-        }
-
-        loop {
-            let Some(slot) = self.ops.local_ready.pop_front() else {
-                self.wake.drain_ready(&mut self.ops.local_ready);
-                if self.ops.local_ready.is_empty() {
-                    return None;
-                }
-                continue;
-            };
-            let Some(op) = self.ops.slots.get_mut(slot).and_then(Option::as_mut) else {
-                continue;
-            };
-            debug_assert!(op.stage.may_send());
-            let waker_arc = Arc::clone(op.waker.as_ref().expect("multi-op slot has waker"));
-            // Clear `queued` BEFORE polling so any wakeup arriving during
-            // `op.poll` re-enqueues this slot.
-            waker_arc.queued.store(false, Ordering::SeqCst);
-            let op_waker = Waker::from(Arc::clone(&waker_arc));
-            let mut op_cx = Context::from_waker(&op_waker);
-            match op.poll(&mut op_cx, &mut self.frame_buf) {
-                OpOutput::Next(text) => {
-                    op.stage = op.stage.on(OpEvent::Next);
-                    // Round-robin: move this slot to the back of the ready
-                    // queue so other ready operations get a turn first.
-                    waker_arc.enqueue_local(&mut self.ops.local_ready);
-                    return Some(text);
-                }
-                OpOutput::Complete(text) => {
-                    op.stage = op.stage.on(OpEvent::Complete);
-                    self.ops.remove_slot(slot);
-                    return Some(text);
-                }
-                OpOutput::Error(text) => {
-                    op.stage = op.stage.on(OpEvent::Error);
-                    self.ops.remove_slot(slot);
-                    return Some(text);
-                }
-                OpOutput::Pending => {}
+                out
             }
         }
     }
@@ -887,16 +1079,13 @@ where
         match message::decode(bytes) {
             Err(Invalid(reason)) => {
                 if self.on(Event::Invalid) == Action::Close(CloseKind::BadRequest) {
-                    self.close = Some(CloseFrame {
-                        code: CloseKind::BadRequest.code(),
-                        reason: Utf8Bytes::from(truncate_reason(reason)),
-                    });
+                    self.set_close_frame(CloseKind::BadRequest.code(), reason);
                 }
             }
             Ok(ClientMessage::ConnectionInit(payload)) => {
                 if self.on(Event::Init) == Action::RunHook {
                     // The init timeout is over (PROTOCOL.md "ConnectionInit").
-                    self.init_timer = None;
+                    self.phase_state = PhaseState::Initialising(None);
                     self.run_hook(payload);
                 }
             }
@@ -911,7 +1100,7 @@ where
             Ok(ClientMessage::Subscribe { id, params }) => self.on_subscribe(id, params),
             Ok(ClientMessage::Complete { id }) => {
                 if self.on(Event::Complete) == Action::Cancel
-                    && let Some(operation) = self.ops.remove_by_id(id.as_ref())
+                    && let Some(operation) = self.ops.remove_by_id(id.as_ref(), &self.wake)
                 {
                     let _ = operation.stage.on(OpEvent::ClientComplete);
                 }
@@ -935,32 +1124,34 @@ where
                     .push_back(OperationFrames::new(&id).error(&[error]));
             }
             Action::Close(CloseKind::SubscriberExists) => {
-                self.close = Some(CloseFrame {
-                    code: CloseKind::SubscriberExists.code(),
-                    reason: Utf8Bytes::from(truncate_reason(format!(
-                        "Subscriber for {id} already exists"
-                    ))),
-                });
+                self.set_close_frame(
+                    CloseKind::SubscriberExists.code(),
+                    format!("Subscriber for {id} already exists"),
+                );
             }
             _ => {}
         }
     }
 
     fn run_hook(&mut self, payload: Option<OrderedMap<String, Value>>) {
-        let init = ConnectionInit {
-            parts: Arc::clone(&self.parts),
-            payload,
-        };
         match &self.config.init {
             None => self.on_hook(HookOutcome::Accepted(ConnectionData::default())),
             Some(InitHook::Sync(hook)) => {
+                let init = ConnectionInit {
+                    parts: Arc::clone(self.parts.as_ref().expect("parts kept for init hook")),
+                    payload,
+                };
                 let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| hook(&init)))
                     .map_or(HookOutcome::Panicked, outcome_of);
                 self.on_hook(outcome);
             }
             Some(InitHook::Async(hook)) => {
+                let init = ConnectionInit {
+                    parts: Arc::clone(self.parts.as_ref().expect("parts kept for init hook")),
+                    payload,
+                };
                 let hook = Arc::clone(hook);
-                self.hook = Some(Box::pin(async move {
+                self.phase_state = PhaseState::Initialising(Some(Box::pin(async move {
                     // The hook itself may panic before returning its future.
                     let Ok(future) = std::panic::catch_unwind(AssertUnwindSafe(|| hook(init)))
                     else {
@@ -969,7 +1160,7 @@ where
                     CatchUnwind(future)
                         .await
                         .map_or(HookOutcome::Panicked, outcome_of)
-                }));
+                })));
             }
         }
     }
@@ -978,6 +1169,11 @@ where
         match outcome {
             HookOutcome::Accepted(ConnectionData { data, ack }) => {
                 if self.on(Event::HookAccepted) == Action::Ack {
+                    self.phase_state = PhaseState::Ready;
+                    if self.config.context.is_none() {
+                        // No per-operation context hook: release upgrade parts now.
+                        self.parts = None;
+                    }
                     self.data = data;
                     self.control
                         .push_back(message::connection_ack(ack.as_ref()));
@@ -991,10 +1187,7 @@ where
             }
             HookOutcome::Rejected(rejected) => {
                 if self.on(Event::HookRejected) == Action::Close(CloseKind::Forbidden) {
-                    self.close = Some(CloseFrame {
-                        code: CloseKind::Forbidden.code(),
-                        reason: Utf8Bytes::from(truncate_reason(rejected.reason)),
-                    });
+                    self.set_close_frame(CloseKind::Forbidden.code(), rejected.reason);
                 }
             }
             HookOutcome::Panicked => {
@@ -1008,7 +1201,8 @@ where
         let mut request = params.into_request();
         request.data = self.data.clone();
         let state = if let Some(hook) = &self.config.context {
-            match std::panic::catch_unwind(AssertUnwindSafe(|| hook(&self.parts, request))) {
+            let parts = self.parts.as_ref().expect("parts kept for context hook");
+            match std::panic::catch_unwind(AssertUnwindSafe(|| hook(parts, request))) {
                 Ok(Ok(hooked)) => {
                     let server = self.config.server.clone();
                     OpState::Subscribing(Box::pin(async move { server.subscribe(hooked).await }))

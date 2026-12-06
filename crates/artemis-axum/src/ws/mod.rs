@@ -536,7 +536,9 @@ impl GraphQLWs {
     where
         S: Stream<Item = Result<Message, E>> + Sink<Message> + Unpin + Send + 'static,
     {
-        connection::run(Arc::clone(&self.config), Arc::new(parts), socket, true).await;
+        let parts =
+            (self.config.init.is_some() || self.config.context.is_some()).then(|| Arc::new(parts));
+        connection::run(Arc::clone(&self.config), parts, socket, true).await;
     }
 
     /// Handle one HTTP request: upgrade it and serve the connection.
@@ -558,7 +560,7 @@ impl GraphQLWs {
             .max_message_size(limit.saturating_mul(2))
             .max_frame_size(limit.saturating_mul(2));
         let config = Arc::clone(&self.config);
-        let parts = Arc::new(parts);
+        let parts = (config.init.is_some() || config.context.is_some()).then(|| Arc::new(parts));
         upgrade.on_upgrade(move |socket| connection::run(config, parts, socket, offered))
     }
 }
