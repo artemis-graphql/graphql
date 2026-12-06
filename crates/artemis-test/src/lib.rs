@@ -1,0 +1,105 @@
+//! Test helpers for Artemis subgraphs (the DGS test utilities / Spring
+//! GraphQL `GraphQlTester` analog). Add it as a dev-dependency.
+//!
+//! - **In process, no transport** — [`Tester`] builds a request (query,
+//!   variables, operation name, extensions, request data) and executes it
+//!   on an [`artemis_server::Server`]; the [`TestResponse`] asserts on
+//!   errors ([`TestResponse::assert_ok`], [`TestResponse::assert_error`]
+//!   with [`ExpectedError`]) and data ([`TestResponse::assert_data`]), and
+//!   extracts typed values by dotted path ([`TestResponse::get`], using the
+//!   same `FromValue` conversions resolvers use for arguments).
+//! - **Federation** — [`Tester::entities`] sends `_entities` with
+//!   representations built by [`Rep`], [`Tester::service_sdl`] queries
+//!   `_service { sdl }`, and [`Tester::assert_subgraph_sdl`] checks that it
+//!   is the loaded SDL and that the executable schema has the federation
+//!   additions.
+//! - **Streams** — [`TestRequest::subscribe`] and
+//!   [`TestRequest::execute_incremental`] return a [`TestStream`] to take N
+//!   responses, collect to the end, or poll what is ready now without
+//!   waiting; [`TestStream::collect_incremental`] and [`merge_incremental`]
+//!   merge `@defer` / `@stream` payloads into the complete result.
+//! - **No runtime needed** — [`block_on`] is a dependency-free executor for
+//!   plain `#[test]`s (core, the dataloader and the server are
+//!   runtime-agnostic); everything also works with `.await` under
+//!   `#[tokio::test]`.
+//! - **HTTP** (feature `axum`) — `http::HttpTester` drives an
+//!   `artemis-axum` `tower::Service` in process: POST, GET, SSE and
+//!   multipart responses decoded back into [`TestResponse`]s. **WebSocket**
+//!   (feature `ws`) — `ws::WsClient`, a `graphql-transport-ws` client over
+//!   an in-memory socket.
+//!
+//! Every helper wraps calls a test could write by hand
+//! ([`Server::execute`](artemis_server::Server::execute), a `tower`
+//! `oneshot`, …); nothing in the runtime crates depends on this one.
+//!
+//! # Example
+//!
+//! ```
+//! use artemis_server::{Error, Server, Value};
+//! use artemis_test::{ExpectedError, Tester};
+//!
+//! let server = Server::builder()
+//!     .sdl(r#"
+//!         type Query { product(sku: ID!): Product }
+//!         type Product { sku: ID! stock: Int! }
+//!     "#)
+//!     .query("product", |ctx| {
+//!         let sku: String = ctx.arg("sku")?;
+//!         if sku == "nope" {
+//!             return Err(Error::new("no such product").with_code("NOT_FOUND"));
+//!         }
+//!         Ok(Value::object([("sku", Value::from(sku)), ("stock", Value::from(3))]))
+//!     })
+//!     .build()
+//!     .unwrap();
+//! let tester = Tester::new(server);
+//!
+//! let ok = tester
+//!     .query("query($sku: ID!) { product(sku: $sku) { sku stock } }")
+//!     .variable("sku", "apollo-1")
+//!     .execute_blocking();
+//! ok.assert_ok();
+//! assert_eq!(ok.get::<i64>("product.stock"), 3);
+//!
+//! tester
+//!     .execute_blocking(r#"{ product(sku: "nope") { sku } }"#)
+//!     .assert_error(ExpectedError::message("no such product").path("product").code("NOT_FOUND"))
+//!     .assert_data(r#"{"product":null}"#);
+//! ```
+//!
+//! # Features
+//!
+//! | Feature | Adds | Needs |
+//! |---|---|---|
+//! | `axum` | `http`: in-process HTTP, SSE and multipart against `artemis-axum` | an async runtime for the service (tokio for SSE keep-alives) |
+//! | `ws` | `ws`: an in-memory `graphql-transport-ws` client (implies `axum`) | tokio |
+
+// Assertion helpers: panicking with a composed message is the API
+// (`if … { panic!(…) }` reads better than `assert!` with long messages), and
+// expectations are passed by value so they can be built inline.
+#![allow(
+    clippy::manual_assert,
+    clippy::format_push_string,
+    clippy::needless_pass_by_value
+)]
+
+pub mod decode;
+mod federation;
+#[cfg(feature = "axum")]
+pub mod http;
+mod incremental;
+mod path;
+mod response;
+mod runtime;
+mod stream;
+mod tester;
+#[cfg(feature = "ws")]
+pub mod ws;
+
+pub use federation::{Rep, SERVICE_SDL_QUERY};
+pub use incremental::{Incremental, MergeError, merge_incremental};
+pub use path::PathError;
+pub use response::{ExpectedError, TestResponse};
+pub use runtime::{block_on, poll_once};
+pub use stream::TestStream;
+pub use tester::{TestRequest, Tester};

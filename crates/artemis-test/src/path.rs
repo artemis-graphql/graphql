@@ -1,0 +1,172 @@
+//! Dotted paths into response values: `"products.0.sku"`.
+
+use std::fmt;
+
+use artemis_core::{PathSegment, Value};
+
+/// Split a dotted path into segments: a segment of digits is a list index,
+/// anything else a field name (GraphQL names never start with a digit).
+/// The empty path is the root.
+pub(crate) fn segments(path: &str) -> Vec<PathSegment> {
+    if path.is_empty() {
+        return Vec::new();
+    }
+    path.split('.')
+        .map(|s| match s.parse::<usize>() {
+            Ok(i) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => {
+                PathSegment::Index(i)
+            }
+            _ => PathSegment::Field(s.to_owned()),
+        })
+        .collect()
+}
+
+/// Render path segments the way [`segments`] reads them.
+pub(crate) fn render(path: &[PathSegment]) -> String {
+    let mut out = String::new();
+    for (i, seg) in path.iter().enumerate() {
+        if i > 0 {
+            out.push('.');
+        }
+        match seg {
+            PathSegment::Field(f) => out.push_str(f),
+            PathSegment::Index(n) => out.push_str(&n.to_string()),
+        }
+    }
+    out
+}
+
+/// Why a path does not lead to a value.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PathError {
+    /// The path asked for.
+    pub path: String,
+    /// The prefix that did resolve.
+    pub resolved: String,
+    /// What was found there instead.
+    pub reason: String,
+}
+
+impl fmt::Display for PathError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.resolved.is_empty() {
+            write!(f, "no value at `{}`: {}", self.path, self.reason)
+        } else {
+            write!(
+                f,
+                "no value at `{}`: `{}` resolved, then {}",
+                self.path, self.resolved, self.reason
+            )
+        }
+    }
+}
+
+impl std::error::Error for PathError {}
+
+/// Follow `path` from `root`.
+pub(crate) fn lookup<'v>(root: &'v Value, path: &str) -> Result<&'v Value, PathError> {
+    let segs = segments(path);
+    let mut current = root;
+    for (i, seg) in segs.iter().enumerate() {
+        let next = match (seg, current) {
+            (PathSegment::Field(name), Value::Object(map)) => {
+                map.get(name.as_str()).ok_or_else(|| {
+                    let keys: Vec<&str> = map.keys().map(String::as_str).collect();
+                    format!(
+                        "the object has no field `{name}` (fields: {})",
+                        keys.join(", ")
+                    )
+                })
+            }
+            (PathSegment::Index(n), Value::List(items)) => items.get(*n).ok_or_else(|| {
+                format!(
+                    "index {n} is out of bounds (the list has {} items)",
+                    items.len()
+                )
+            }),
+            (seg, other) => Err(format!(
+                "`{}` cannot be applied to {}",
+                render(std::slice::from_ref(seg)),
+                describe(other)
+            )),
+        };
+        match next {
+            Ok(v) => current = v,
+            Err(reason) => {
+                return Err(PathError {
+                    path: path.to_owned(),
+                    resolved: render(&segs[..i]),
+                    reason,
+                });
+            }
+        }
+    }
+    Ok(current)
+}
+
+/// A short description of a value for messages: its kind and JSON,
+/// truncated.
+pub(crate) fn describe(value: &Value) -> String {
+    let kind = match value {
+        Value::Null => return "null".to_owned(),
+        Value::Boolean(_) => "a boolean",
+        Value::Int(_) => "an integer",
+        Value::Float(_) => "a float",
+        Value::String(_) => "a string",
+        Value::Enum(_) => "an enum value",
+        Value::List(_) => "a list",
+        Value::Object(_) => "an object",
+    };
+    format!("{kind} {}", truncate(&value.to_json_string(), 200))
+}
+
+pub(crate) fn truncate(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_owned();
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}… ({} bytes)", &s[..end], s.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_and_renders() {
+        assert_eq!(
+            segments("a.0.b"),
+            [
+                PathSegment::Field("a".into()),
+                PathSegment::Index(0),
+                PathSegment::Field("b".into())
+            ]
+        );
+        assert_eq!(segments("").len(), 0);
+        assert_eq!(render(&segments("a.12.b")), "a.12.b");
+    }
+
+    #[test]
+    fn lookup_reports_where_it_stopped() {
+        let v = Value::from_json(r#"{"a":[{"b":1}],"c":null}"#).unwrap();
+        assert_eq!(lookup(&v, "a.0.b"), Ok(&Value::Int(1)));
+        let e = lookup(&v, "a.3.b").unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "no value at `a.3.b`: `a` resolved, then index 3 is out of bounds (the list has 1 items)"
+        );
+        let e = lookup(&v, "c.d").unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "no value at `c.d`: `c` resolved, then `d` cannot be applied to null"
+        );
+        let e = lookup(&v, "x").unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "no value at `x`: the object has no field `x` (fields: a, c)"
+        );
+    }
+}

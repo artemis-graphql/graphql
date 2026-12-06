@@ -1,0 +1,221 @@
+//! [`TestStream`]: collecting subscription and incremental response
+//! streams deterministically.
+
+use std::pin::Pin;
+use std::task::{Context, Poll, Waker};
+
+use artemis_core::Stream;
+use artemis_server::ResponseStream;
+
+use crate::incremental::{Incremental, merge_incremental};
+use crate::response::TestResponse;
+
+/// A response stream ([`Server::subscribe`](artemis_server::Server::subscribe)
+/// or [`Server::execute_incremental`](artemis_server::Server::execute_incremental))
+/// with helpers to collect it.
+///
+/// Two ways to drive it, neither with timers:
+///
+/// - **Await** ([`next`](Self::next), [`take`](Self::take),
+///   [`collect`](Self::collect)): wait for responses as the source
+///   produces them; with [`block_on`](crate::block_on) in a plain `#[test]`
+///   or `.await` under `#[tokio::test]`.
+/// - **Poll without waiting** ([`next_ready`](Self::next_ready),
+///   [`drain_ready`](Self::drain_ready)): what is ready *now*, for
+///   asserting that an event produced nothing (yet) — the noop-waker
+///   pattern this workspace's own stream tests use.
+///
+/// ```
+/// use artemis_server::{Server, stream};
+/// use artemis_test::{Tester, block_on};
+///
+/// let server = Server::builder()
+///     .sdl("type Query { ok: Boolean } type Subscription { count(to: Int!): Int! }")
+///     .query("ok", |_| Ok(true))
+///     .subscription("count", |ctx| Ok(stream::iter(1..=ctx.arg::<i64>("to")?)))
+///     .build()
+///     .unwrap();
+/// let tester = Tester::new(server);
+///
+/// block_on(async {
+///     let mut events = tester.query("subscription { count(to: 3) }").subscribe().await.unwrap();
+///     let first = events.take(2).await;
+///     first[1].assert_data(r#"{"count":2}"#);
+///     let rest = events.collect().await;
+///     assert_eq!(rest.len(), 1);
+/// });
+/// ```
+#[must_use = "streams do nothing unless polled"]
+pub struct TestStream {
+    inner: ResponseStream,
+    seen: usize,
+}
+
+impl std::fmt::Debug for TestStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TestStream")
+            .field("seen", &self.seen)
+            .field("finished", &self.inner.is_finished())
+            .finish()
+    }
+}
+
+impl TestStream {
+    /// Wrap a response stream.
+    pub fn new(inner: ResponseStream) -> Self {
+        Self { inner, seen: 0 }
+    }
+
+    /// The next response, or `None` once the stream has ended.
+    pub async fn next(&mut self) -> Option<TestResponse> {
+        let next = self.inner.next().await.map(TestResponse::new);
+        self.seen += usize::from(next.is_some());
+        next
+    }
+
+    /// Poll once without waiting: `Ready(Some)` if a response is ready
+    /// now, `Ready(None)` if the stream has ended, `Pending` otherwise.
+    pub fn poll_ready(&mut self) -> Poll<Option<TestResponse>> {
+        let mut cx = Context::from_waker(Waker::noop());
+        let poll = Pin::new(&mut self.inner)
+            .poll_next(&mut cx)
+            .map(|r| r.map(TestResponse::new));
+        if let Poll::Ready(Some(_)) = poll {
+            self.seen += 1;
+        }
+        poll
+    }
+
+    /// The next response if one is ready now (`None` if none is ready or
+    /// the stream has ended; see [`is_finished`](Self::is_finished)).
+    pub fn next_ready(&mut self) -> Option<TestResponse> {
+        match self.poll_ready() {
+            Poll::Ready(r) => r,
+            Poll::Pending => None,
+        }
+    }
+
+    /// Every response ready now, without waiting.
+    pub fn drain_ready(&mut self) -> Vec<TestResponse> {
+        let mut out = Vec::new();
+        while let Poll::Ready(Some(r)) = self.poll_ready() {
+            out.push(r);
+        }
+        out
+    }
+
+    /// The next `n` responses.
+    ///
+    /// # Panics
+    ///
+    /// If the stream ends first; the message shows what it yielded.
+    #[track_caller]
+    pub fn take(&mut self, n: usize) -> impl Future<Output = Vec<TestResponse>> + '_ {
+        let location = std::panic::Location::caller();
+        async move {
+            let mut out = Vec::with_capacity(n);
+            while out.len() < n {
+                match self.next().await {
+                    Some(r) => out.push(r),
+                    None => panic!(
+                        "expected {n} more responses, the stream ended after {} (at {location}):\n{}",
+                        out.len(),
+                        render(&out)
+                    ),
+                }
+            }
+            out
+        }
+    }
+
+    /// Every remaining response, until the stream ends (a subscription
+    /// whose source never ends never completes: use
+    /// [`take`](Self::take)).
+    pub async fn collect(mut self) -> Vec<TestResponse> {
+        let mut out = Vec::new();
+        while let Some(r) = self.next().await {
+            out.push(r);
+        }
+        out
+    }
+
+    /// Every remaining payload of an incremental response, and their merge
+    /// into the complete result (see [`merge_incremental`]).
+    ///
+    /// # Panics
+    ///
+    /// If the payloads are not a well-formed incremental response (see
+    /// [`merge_incremental`]); the message shows them.
+    #[track_caller]
+    pub fn collect_incremental(self) -> impl Future<Output = Incremental> {
+        let location = std::panic::Location::caller();
+        async move {
+            let payloads = self.collect().await;
+            incremental_or_panic(payloads, location)
+        }
+    }
+
+    /// Cancel the stream now (its source and any work in flight are
+    /// dropped).
+    pub fn close(&mut self) {
+        self.inner.close();
+    }
+
+    /// `true` once the stream has ended or been closed.
+    pub fn is_finished(&self) -> bool {
+        self.inner.is_finished()
+    }
+
+    /// How many responses this stream has yielded.
+    pub fn seen(&self) -> usize {
+        self.seen
+    }
+
+    /// The underlying stream.
+    pub fn into_inner(self) -> ResponseStream {
+        self.inner
+    }
+}
+
+impl Stream for TestStream {
+    type Item = TestResponse;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<TestResponse>> {
+        let poll = Pin::new(&mut self.inner)
+            .poll_next(cx)
+            .map(|r| r.map(TestResponse::new));
+        if let Poll::Ready(Some(_)) = poll {
+            self.seen += 1;
+        }
+        poll
+    }
+}
+
+/// Merge `payloads`, panicking with them on failure.
+pub(crate) fn incremental_or_panic(
+    payloads: Vec<TestResponse>,
+    location: &std::panic::Location<'_>,
+) -> Incremental {
+    let responses: Vec<_> = payloads.iter().map(|p| p.response().clone()).collect();
+    match merge_incremental(&responses) {
+        Ok(merged) => Incremental::new(payloads, TestResponse::new(merged)),
+        Err(e) => panic!(
+            "the payloads do not merge (at {location}): {e}\n{}",
+            render(&payloads)
+        ),
+    }
+}
+
+pub(crate) fn render(responses: &[TestResponse]) -> String {
+    let mut out = String::new();
+    for (i, r) in responses.iter().enumerate() {
+        out.push_str(&format!(
+            "  [{i}] {}\n",
+            crate::path::truncate(&r.json(), 2000)
+        ));
+    }
+    if out.is_empty() {
+        out.push_str("  (nothing)\n");
+    }
+    out
+}

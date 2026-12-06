@@ -1,0 +1,63 @@
+[package]
+name = "artemis-test"
+description = "Test helpers for Artemis subgraphs: an in-process request builder over artemis-server with assertions and typed data extraction, federation helpers, deterministic stream collection, incremental payload merging, and optional in-process HTTP, SSE, multipart and WebSocket clients for artemis-axum"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# In-process HTTP helpers for `artemis-axum` services (POST, GET, SSE,
+# multipart): `artemis_test::http`. Drives any `tower::Service` (a
+# `GraphQL` service or an axum `Router`) without a socket.
+axum = [
+    "dep:artemis-axum",
+    "dep:axum",
+    "dep:bytes",
+    "dep:http",
+    "dep:http-body-util",
+    "dep:tower",
+]
+# An in-memory `graphql-transport-ws` client for `artemis_axum::ws::GraphQLWs`:
+# `artemis_test::ws`. Needs a tokio runtime (the connection is spawned).
+ws = [
+    "axum",
+    "artemis-axum/ws",
+    "axum/ws",
+    "dep:futures-core",
+    "dep:futures-sink",
+    "dep:tokio",
+]
+
+[dependencies]
+# Without features: workspace crates only, no async runtime.
+artemis-core = { workspace = true }
+artemis-parser = { workspace = true }
+artemis-server = { workspace = true }
+artemis-axum = { workspace = true, optional = true, default-features = false }
+axum = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+futures-core = { workspace = true, optional = true }
+futures-sink = { workspace = true, optional = true }
+http = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+tower = { workspace = true, optional = true }
+
+[dev-dependencies]
+artemis-bench = { workspace = true }
+artemis-axum = { workspace = true, features = ["sse"] }
+criterion = { workspace = true }
+tokio = { workspace = true }
+
+[[bench]]
+name = "overhead"
+harness = false
+
+[[bench]]
+name = "overhead_allocs"
+harness = false
