@@ -42,7 +42,10 @@
 //!
 //! The field name defaults to the function name in camelCase
 //! (`fn updated_at` → `updatedAt`); `#[resolvers(Product)]` gives
-//! `#[resolver]` (and `#[entity]`) a default type. The block implements
+//! `#[resolver]` (and `#[entity]`, so `#[entity(batch)]` and
+//! `#[entity(loader = L)]` there mean that type) a default type. Each
+//! argument is given once, and a name either positionally or with
+//! `name = "..."`, not both. The block implements
 //! [`Registration`], so the whole block registers in one call:
 //! `builder.register(MyResolvers)`. Methods may take `&self` (the value is
 //! moved into an `Arc` shared by every request) and unmarked methods are
@@ -77,7 +80,9 @@
 //! representation, `keys: Vec<K>` converts each whole representation with
 //! `K: FromValue` (e.g. a `#[derive(InputObject)]` struct for compound
 //! keys). A dataloader-backed function maps key fields to the loader key
-//! (`fn product(sku: String) -> String { sku }`).
+//! (`fn product(sku: String) -> String { sku }`) and takes nothing else.
+//! The context and the representation can be taken by reference any
+//! number of times, or by value once.
 //!
 //! `async fn`s return a `'static` future, so they cannot borrow from the
 //! context: take `Arc<T>` / owned data instead of `&T`, and no `Ctx`.
@@ -87,9 +92,10 @@
 //! - [`InputObject`] (structs with named fields): `FromValue` reading each
 //!   field (camelCased) with `input_field`; `Option` fields are optional,
 //!   `#[graphql(default)]` / `#[graphql(default = expr)]` fill absent
-//!   fields, `#[graphql(skip)]` always uses `Default::default()`.
+//!   fields, `#[graphql(skip)]` always uses `Default::default()` (and
+//!   takes neither `default` nor `name`).
 //! - [`Enum`] (unit-only enums): `FromValue` and `IntoValue`; values are
-//!   `SCREAMING_SNAKE_CASE` (`InStock` → `IN_STOCK`).
+//!   `SCREAMING_SNAKE_CASE` (`InStock` → `IN_STOCK`), one per variant.
 //! - [`Scalar`] (newtypes): `FromValue` and `IntoValue` through the
 //!   wrapped type, and with `#[graphql(serialize = f, parse = g)]` a
 //!   `register_scalar` function registering the coercion
@@ -131,9 +137,18 @@
 //!
 //! What only rustc can tell (user types, aliases, `Value`) is accepted
 //! here; the server's startup verification remains the safety net, and
-//! is the only check when no schema path is configured. Schema files are
-//! `include_str!`ed by the expansion so Cargo re-runs the macros when they
-//! change.
+//! is the only check when no schema path is configured. Schema files, and
+//! `Cargo.toml` when the macro read its `[package.metadata.artemis]`
+//! (found or not), are `include_str!`ed by the expansion so Cargo re-runs
+//! the macros when they change. A file *added* to a schema directory is
+//! only picked up when something tracked changes (proc macros cannot
+//! track a directory on stable Rust). `schema = ...` needs
+//! `CARGO_MANIFEST_DIR` (set by Cargo) to resolve its paths.
+//!
+//! When a macro reports an error, the item is still emitted (without the
+//! helper attributes) together with its `register_*` function, its
+//! `Registration` impl or a placeholder `FromValue` / `IntoValue` impl, so
+//! that the macro's own errors are the only ones.
 //!
 //! # Example
 //!

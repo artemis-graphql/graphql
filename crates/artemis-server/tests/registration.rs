@@ -57,6 +57,21 @@ fn registration_problems_are_still_verified() {
     assert!(err.to_string().contains("answer"), "{err}");
 }
 
+/// `Registration` is a fold over the builder (tuples in order, nested
+/// tuples depth first): applying the same registrations twice registers
+/// everything twice, which `build` reports like any other duplicate.
+#[test]
+fn a_registration_applied_twice_is_a_duplicate() {
+    let err = build_err(
+        Server::builder()
+            .sdl("type Query { hello: String! answer: Int! }")
+            .register(((hello,), Answer(1)))
+            .register(Answer(2)),
+    );
+    assert!(err.to_string().contains("DUPLICATE"), "{err}");
+    assert!(err.to_string().contains("answer"), "{err}");
+}
+
 #[derive(Debug, PartialEq)]
 enum Unit {
     Kg,

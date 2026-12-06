@@ -16,8 +16,21 @@ fn norm(tokens: &proc_macro2::TokenStream) -> String {
     s.replace(",)", ")").replace(",}", "}")
 }
 
+/// What every expansion without `schema = ...` adds: this crate's Cargo.toml
+/// is tracked, since its `[package.metadata.artemis]` decides whether (and
+/// against what) the item is checked, and Cargo does not rebuild a crate
+/// when only its metadata changes.
+fn manifest_tracking() -> proc_macro2::TokenStream {
+    let manifest = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+    quote!(
+        const _: &str = ::core::include_str!(#manifest);
+    )
+}
+
 #[test]
+#[allow(clippy::too_many_lines)]
 fn resolvers_expand_to_builder_calls() {
+    let tracking = manifest_tracking();
     let out = artemis_macros_impl::resolvers(
         quote!(),
         quote! {
@@ -115,12 +128,14 @@ fn resolvers_expand_to_builder_calls() {
                 __artemis_builder
             }
         }
+        #tracking
     };
     assert_eq!(norm(&out), norm(&expected));
 }
 
 #[test]
 fn free_functions_get_a_register_companion() {
+    let tracking = manifest_tracking();
     let out = artemis_macros_impl::mutation(
         quote!(name = "addOne"),
         quote! { pub fn add_one(n: i32, #[data] step: Option<&Step>) -> i32 { n + 1 } },
@@ -137,12 +152,14 @@ fn free_functions_get_a_register_companion() {
             });
             __artemis_builder
         }
+        #tracking
     };
     assert_eq!(norm(&out), norm(&expected));
 }
 
 #[test]
 fn derives_use_the_public_helpers() {
+    let tracking = manifest_tracking();
     let out = artemis_macros_impl::derive_enum(
         quote! { enum Status { InStock, #[graphql(name = "GONE")] SoldOut } },
     );
@@ -166,6 +183,7 @@ fn derives_use_the_public_helpers() {
                 }))
             }
         }
+        #tracking
     };
     assert_eq!(norm(&out), norm(&expected));
 
@@ -183,6 +201,7 @@ fn derives_use_the_public_helpers() {
                 })
             }
         }
+        #tracking
     };
     assert_eq!(norm(&out), norm(&expected));
 }

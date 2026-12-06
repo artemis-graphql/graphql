@@ -11,7 +11,7 @@ use crate::args::Args;
 use crate::check;
 use crate::diag::Errors;
 use crate::names::{RenameRule, did_you_mean, strip_raw};
-use crate::sdl::{Kind, Schema, SchemaSource, TypeInfo};
+use crate::sdl::{Kind, Loaded, Schema, SchemaSource, TypeInfo};
 use crate::types::Shape;
 
 /// Container settings from `#[graphql(...)]`.
@@ -76,9 +76,10 @@ fn container(
     }
 }
 
-fn schema(c: &Container, errors: &mut Errors) -> Option<Schema> {
-    let source = errors.take(SchemaSource::from_args(&c.args, c.name_span))?;
-    errors.take(source.load()).flatten()
+fn schema(c: &Container, errors: &mut Errors) -> Loaded {
+    errors
+        .take(SchemaSource::from_args(&c.args, c.name_span).and_then(|s| s.load()))
+        .unwrap_or_default()
 }
 
 /// The SDL type a derive targets, if the schema is known and it exists
@@ -128,13 +129,83 @@ fn reject_generics(generics: &syn::Generics, derive: &str, errors: &mut Errors) 
     }
 }
 
+/// A trait a derive implements.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Trait {
+    FromValue,
+    IntoValue,
+}
+
+/// Placeholder impls emitted next to the errors, so that the type still
+/// implements what the derive promises and its uses add no errors of
+/// their own (`spec/Expansion.tla`, `ImplEmitted`). They are never run:
+/// the crate does not compile.
+fn fallback(
+    krate: &TokenStream,
+    ident: &syn::Ident,
+    generics: &syn::Generics,
+    traits: &[Trait],
+) -> TokenStream {
+    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+    traits
+        .iter()
+        .map(|t| match t {
+            Trait::FromValue => quote! {
+                #[automatically_derived]
+                impl #impl_generics #krate::FromValue for #ident #ty_generics #where_clause {
+                    fn from_value(_: &#krate::Value) -> ::core::result::Result<Self, #krate::Error> {
+                        ::core::unreachable!()
+                    }
+                }
+            },
+            Trait::IntoValue => quote! {
+                #[automatically_derived]
+                impl #impl_generics #krate::IntoValue for #ident #ty_generics #where_clause {
+                    fn into_value(self) -> #krate::Value {
+                        ::core::unreachable!()
+                    }
+                }
+            },
+        })
+        .collect()
+}
+
+/// The generated code, or the errors and a fallback.
 #[allow(clippy::needless_pass_by_value)]
-fn finish(errors: &Errors, tracking: Option<TokenStream>, code: TokenStream) -> TokenStream {
+fn finish(
+    errors: &Errors,
+    tracking: TokenStream,
+    code: TokenStream,
+    fallback: impl FnOnce() -> TokenStream,
+) -> TokenStream {
     if errors.is_empty() {
         quote!(#code #tracking)
     } else {
-        errors.to_compile_errors()
+        let fallback = fallback();
+        let errs = errors.to_compile_errors();
+        quote!(#fallback #errs)
     }
+}
+
+/// `crate = ...` of the `#[graphql]` attributes, read leniently (for the
+/// fallback impls of an item the derive cannot handle).
+fn krate_of(attrs: &[syn::Attribute]) -> TokenStream {
+    let mut ignored = Errors::default();
+    graphql_args(attrs, &mut ignored)
+        .ty("crate")
+        .map_or_else(|| quote!(::artemis_server), ToTokens::to_token_stream)
+}
+
+/// The derive's errors for an item of the wrong kind, with the fallback.
+fn wrong_item(item: &Item, message: &str, traits: &[Trait]) -> TokenStream {
+    let err = syn::Error::new_spanned(item_keyword(item), message).to_compile_error();
+    let fallback = match item {
+        Item::Struct(s) => fallback(&krate_of(&s.attrs), &s.ident, &s.generics, traits),
+        Item::Enum(e) => fallback(&krate_of(&e.attrs), &e.ident, &e.generics, traits),
+        Item::Union(u) => fallback(&krate_of(&u.attrs), &u.ident, &u.generics, traits),
+        _ => TokenStream::new(),
+    };
+    quote!(#fallback #err)
 }
 
 /// `#[derive(InputObject)]`.
@@ -144,11 +215,11 @@ pub(crate) fn input_object(item: TokenStream) -> TokenStream {
     let s: ItemStruct = match syn::parse2::<Item>(item) {
         Ok(Item::Struct(s)) => s,
         Ok(other) => {
-            return syn::Error::new_spanned(
-                item_keyword(&other),
+            return wrong_item(
+                &other,
                 "`InputObject` can only be derived for structs with named fields",
-            )
-            .to_compile_error();
+                &[Trait::FromValue],
+            );
         }
         Err(e) => return e.to_compile_error(),
     };
@@ -162,7 +233,9 @@ pub(crate) fn input_object(item: TokenStream) -> TokenStream {
     );
     let Fields::Named(named) = &s.fields else {
         errors.spanned(&s.fields, "`InputObject` needs named fields: each one is an input field of the same name (camelCased)");
-        return errors.to_compile_errors();
+        return finish(&errors, TokenStream::new(), TokenStream::new(), || {
+            fallback(&c.krate, &s.ident, &s.generics, &[Trait::FromValue])
+        });
     };
     let rule = c.rename_all.unwrap_or(RenameRule::CamelCase);
     let krate = &c.krate;
@@ -180,13 +253,27 @@ pub(crate) fn input_object(item: TokenStream) -> TokenStream {
         let ident = field.ident.clone().expect("named field");
         let args = graphql_args(&field.attrs, &mut errors);
         errors.take(args.check("#[graphql] on an input field", &["name", "default"], 2));
-        for p in &args.positional {
-            if !p.as_ident().is_some_and(|i| i == "default" || i == "skip") {
-                errors.at(
+        for (i, p) in args.positional.iter().enumerate() {
+            match p.as_ident() {
+                Some(id) if id == "default" || id == "skip" => {
+                    if args.positional[..i]
+                        .iter()
+                        .any(|q| q.as_ident().is_some_and(|q| q == id))
+                    {
+                        errors.at(p.span(), format!("`{id}` is given twice"));
+                    }
+                }
+                _ => errors.at(
                     p.span(),
                     "expected `default`, `default = <expr>`, `skip` or `name = \"...\"`",
-                );
+                ),
             }
+        }
+        if let (Some(flag), Some(_)) = (args.flag("default"), args.expr("default")) {
+            errors.at(
+                flag,
+                "`default` is given twice: keep `default` (for `Default::default()`) or `default = <expr>`",
+            );
         }
         let (name, span) = match errors.take(args.str("name")).flatten() {
             Some(n) => (n.value(), n.span()),
@@ -206,6 +293,12 @@ pub(crate) fn input_object(item: TokenStream) -> TokenStream {
                 "`skip` fields always use `Default::default()`; remove `default`",
             );
         }
+        if skip && let Some(n) = args.get("name") {
+            errors.at(
+                n.key.span(),
+                "`skip` fields are not read from the input; remove `name`",
+            );
+        }
         fields.push(F {
             ident,
             ty: field.ty.clone(),
@@ -215,8 +308,8 @@ pub(crate) fn input_object(item: TokenStream) -> TokenStream {
             skip,
         });
     }
-    let schema = schema(&c, &mut errors);
-    if let Some(schema) = &schema
+    let loaded = schema(&c, &mut errors);
+    if let Some(schema) = &loaded.schema
         && let Some(info) = sdl_type(schema, &c, Kind::InputObject, "InputObject", &mut errors)
     {
         for f in fields.iter().filter(|f| !f.skip) {
@@ -275,7 +368,9 @@ pub(crate) fn input_object(item: TokenStream) -> TokenStream {
             }
         }
     };
-    finish(&errors, schema.as_ref().map(Schema::tracking), code)
+    finish(&errors, loaded.tracking(), code, || {
+        fallback(krate, ident, &s.generics, &[Trait::FromValue])
+    })
 }
 
 fn item_keyword(item: &Item) -> TokenStream {
@@ -288,16 +383,17 @@ fn item_keyword(item: &Item) -> TokenStream {
 }
 
 /// `#[derive(Enum)]`.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn enumeration(item: TokenStream) -> TokenStream {
     let mut errors = Errors::default();
     let e: ItemEnum = match syn::parse2::<Item>(item) {
         Ok(Item::Enum(e)) => e,
         Ok(other) => {
-            return syn::Error::new_spanned(
-                item_keyword(&other),
+            return wrong_item(
+                &other,
                 "`Enum` can only be derived for enums with unit variants",
-            )
-            .to_compile_error();
+                &[Trait::FromValue, Trait::IntoValue],
+            );
         }
         Err(e) => return e.to_compile_error(),
     };
@@ -324,13 +420,21 @@ pub(crate) fn enumeration(item: TokenStream) -> TokenStream {
             Some(n) => (n.value(), n.span()),
             None => (rule.apply(&v.ident.to_string()), v.ident.span()),
         };
+        // Two variants with one GraphQL name: the second could never be
+        // parsed, and both would serialize the same.
+        if let Some((other, _, _)) = variants.iter().find(|(_, n, _)| *n == name) {
+            errors.at(
+                span,
+                format!("`{name}` is already the GraphQL name of variant `{other}`"),
+            );
+        }
         variants.push((v.ident.clone(), name, span));
     }
     if variants.is_empty() {
         errors.spanned(&e.ident, "a GraphQL enum needs at least one value");
     }
-    let schema = schema(&c, &mut errors);
-    if let Some(schema) = &schema
+    let loaded = schema(&c, &mut errors);
+    if let Some(schema) = &loaded.schema
         && let Some(info) = sdl_type(schema, &c, Kind::Enum, "Enum", &mut errors)
     {
         for (_, name, span) in &variants {
@@ -386,7 +490,14 @@ pub(crate) fn enumeration(item: TokenStream) -> TokenStream {
             }
         }
     };
-    finish(&errors, schema.as_ref().map(Schema::tracking), code)
+    finish(&errors, loaded.tracking(), code, || {
+        fallback(
+            krate,
+            ident,
+            &e.generics,
+            &[Trait::FromValue, Trait::IntoValue],
+        )
+    })
 }
 
 /// `#[derive(Scalar)]`.
@@ -396,11 +507,11 @@ pub(crate) fn scalar(item: TokenStream) -> TokenStream {
     let s: ItemStruct = match syn::parse2::<Item>(item) {
         Ok(Item::Struct(s)) => s,
         Ok(other) => {
-            return syn::Error::new_spanned(
-                item_keyword(&other),
+            return wrong_item(
+                &other,
                 "`Scalar` can only be derived for newtype structs: `struct Sku(String);`",
-            )
-            .to_compile_error();
+                &[Trait::FromValue, Trait::IntoValue],
+            );
         }
         Err(e) => return e.to_compile_error(),
     };
@@ -427,7 +538,9 @@ pub(crate) fn scalar(item: TokenStream) -> TokenStream {
                 },
                 "`Scalar` wraps exactly one value: `struct Sku(String);` converts through `String`",
             );
-            return errors.to_compile_errors();
+            return finish(&errors, TokenStream::new(), TokenStream::new(), || {
+                scalar_fallback(&c, &s)
+            });
         }
     };
     let ser = c.args.expr("serialize");
@@ -443,8 +556,8 @@ pub(crate) fn scalar(item: TokenStream) -> TokenStream {
         ),
         _ => {}
     }
-    let schema = schema(&c, &mut errors);
-    if let Some(schema) = &schema
+    let loaded = schema(&c, &mut errors);
+    if let Some(schema) = &loaded.schema
         && let Some(_) = sdl_type(schema, &c, Kind::Scalar, "Scalar", &mut errors)
         && crate::sdl::SchemaIndex::is_builtin_scalar(&c.name)
         && ser.is_some()
@@ -505,5 +618,33 @@ pub(crate) fn scalar(item: TokenStream) -> TokenStream {
         }
         #register
     };
-    finish(&errors, schema.as_ref().map(Schema::tracking), code)
+    finish(&errors, loaded.tracking(), code, || scalar_fallback(&c, &s))
+}
+
+/// The fallback of `#[derive(Scalar)]`: the two conversions, plus
+/// `register_scalar` when `serialize` or `parse` was given.
+fn scalar_fallback(c: &Container, s: &ItemStruct) -> TokenStream {
+    let krate = &c.krate;
+    let ident = &s.ident;
+    let impls = fallback(
+        krate,
+        ident,
+        &s.generics,
+        &[Trait::FromValue, Trait::IntoValue],
+    );
+    if c.args.get("serialize").is_none() && c.args.get("parse").is_none() {
+        return impls;
+    }
+    let vis = &s.vis;
+    let (impl_generics, ty_generics, where_clause) = s.generics.split_for_impl();
+    quote! {
+        #impls
+        #[automatically_derived]
+        impl #impl_generics #ident #ty_generics #where_clause {
+            #[allow(missing_docs)]
+            #vis fn register_scalar(__artemis_builder: #krate::ServerBuilder) -> #krate::ServerBuilder {
+                __artemis_builder
+            }
+        }
+    }
 }
