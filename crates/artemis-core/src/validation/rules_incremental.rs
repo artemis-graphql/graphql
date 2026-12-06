@@ -33,29 +33,26 @@ use std::collections::{HashMap, HashSet};
 
 use artemis_parser as ast;
 
+use crate::map::OrderedMap;
 use crate::types::TypeDef;
-use crate::validation::ValidationContext;
+use crate::validation::{FragmentEntry, ValidationContext};
 
 /// Run the incremental delivery rules over every operation and fragment.
 pub(crate) fn check_incremental_directives(ctx: &mut ValidationContext<'_>) {
     let schema = ctx.schema;
     let document = ctx.document;
-    let fragments: HashMap<&str, &ast::FragmentDefinition> = document
-        .definitions
-        .iter()
-        .filter_map(|def| match def {
-            ast::Definition::Fragment(frag) => Some((frag.name.as_str(), frag)),
-            _ => None,
-        })
-        .collect();
 
     // Fragments (recursively) used by subscription operations.
     let mut used_on_subscriptions: HashSet<&str> = HashSet::new();
-    for def in &document.definitions {
-        if let ast::Definition::Operation(op) = def
-            && op.operation_type == ast::OperationType::Subscription
-        {
-            collect_used_fragments(&op.selection_set, &fragments, &mut used_on_subscriptions);
+    if !ctx.fragments.is_empty() {
+        for &op in ctx.operations.as_slice() {
+            if op.operation_type == ast::OperationType::Subscription {
+                collect_used_fragments(
+                    &op.selection_set,
+                    &ctx.fragments,
+                    &mut used_on_subscriptions,
+                );
+            }
         }
     }
 
@@ -74,10 +71,20 @@ pub(crate) fn check_incremental_directives(ctx: &mut ValidationContext<'_>) {
                 walker.walk(root, &op.selection_set, in_subscription);
             }
             ast::Definition::Fragment(frag) => {
-                let in_subscription = used_on_subscriptions.contains(frag.name.as_str());
-                let parent = schema
-                    .get_type(frag.type_condition.as_str())
-                    .filter(|t| t.is_composite_type());
+                let in_subscription = !used_on_subscriptions.is_empty()
+                    && used_on_subscriptions.contains(frag.name.as_str());
+                let parent = ctx
+                    .fragments
+                    .get(frag.name.as_str())
+                    .filter(|entry| std::ptr::eq(entry.def, frag))
+                    .map_or_else(
+                        || {
+                            schema
+                                .get_type(frag.type_condition.as_str())
+                                .filter(|t| t.is_composite_type())
+                        },
+                        |entry| entry.composite_type,
+                    );
                 walker.walk(parent, &frag.selection_set, in_subscription);
             }
             _ => {}
@@ -96,7 +103,7 @@ pub(crate) fn check_incremental_directives(ctx: &mut ValidationContext<'_>) {
 
 fn collect_used_fragments<'a>(
     ss: &'a ast::SelectionSet,
-    fragments: &HashMap<&'a str, &'a ast::FragmentDefinition>,
+    fragments: &OrderedMap<&'a str, FragmentEntry<'a>>,
     out: &mut HashSet<&'a str>,
 ) {
     for sel in &ss.selections {
@@ -115,9 +122,9 @@ fn collect_used_fragments<'a>(
             ast::Selection::FragmentSpread(spread) => {
                 let name = spread.fragment_name.as_str();
                 if out.insert(name)
-                    && let Some(frag) = fragments.get(name)
+                    && let Some(entry) = fragments.get(name)
                 {
-                    collect_used_fragments(&frag.selection_set, fragments, out);
+                    collect_used_fragments(&entry.def.selection_set, fragments, out);
                 }
             }
         }
@@ -129,7 +136,7 @@ struct Walker<'a> {
     mutation_root: Option<&'a str>,
     subscription_root: Option<&'a str>,
     /// Label value → span of the first directive using it.
-    labels: HashMap<String, ast::Span>,
+    labels: HashMap<&'a str, ast::Span>,
     errors: Vec<(String, Vec<ast::Span>)>,
 }
 
@@ -172,13 +179,19 @@ impl<'a> Walker<'a> {
             let in_sub = in_sub && !can_be_skipped(selection_directives(sel));
             match sel {
                 ast::Selection::Field(field) => {
-                    let field_def = parent
-                        .and_then(|p| self.ctx_schema.get_type_field_def(p, field.name.as_str()));
+                    let mut field_def: Option<Option<&'a crate::types::FieldDef>> = None;
+                    let mut resolve_field_def = || {
+                        *field_def.get_or_insert_with(|| {
+                            parent.and_then(|p| {
+                                self.ctx_schema.get_type_field_def(p, field.name.as_str())
+                            })
+                        })
+                    };
                     for dir in &field.directives {
                         let Some(kind) = Kind::of(dir) else { continue };
                         self.common(kind, dir, parent, in_sub);
                         if kind == Kind::Stream {
-                            if let (Some(p), Some(fd)) = (parent, field_def)
+                            if let (Some(p), Some(fd)) = (parent, resolve_field_def())
                                 && !matches!(fd.ty.nullable_type(), crate::types::TypeRef::List(_))
                             {
                                 self.errors.push((
@@ -194,7 +207,7 @@ impl<'a> Walker<'a> {
                         }
                     }
                     if let Some(sub) = &field.selection_set {
-                        let child = field_def.and_then(|fd| {
+                        let child = resolve_field_def().and_then(|fd| {
                             self.ctx_schema
                                 .get_type(fd.ty.named_type())
                                 .filter(|t| t.is_composite_type())
@@ -233,7 +246,7 @@ impl<'a> Walker<'a> {
     fn common(
         &mut self,
         kind: Kind,
-        dir: &ast::Directive,
+        dir: &'a ast::Directive,
         parent: Option<&'a TypeDef>,
         in_sub: bool,
     ) {
@@ -271,8 +284,8 @@ impl<'a> Walker<'a> {
         if let Some(label) = dir.arguments.iter().find(|a| a.name.as_str() == "label") {
             match &label.value.kind {
                 ast::ValueKind::String(s) => {
-                    let value = s.value.as_str().to_owned();
-                    if let Some(first) = self.labels.get(&value) {
+                    let value = s.value.as_str();
+                    if let Some(first) = self.labels.get(value) {
                         self.errors.push((
                             "Value for arguments \"defer(label:)\" and \"stream(label:)\" must be unique across all Defer/Stream directive usages.".to_owned(),
                             vec![*first, dir.span],

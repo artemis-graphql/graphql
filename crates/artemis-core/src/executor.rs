@@ -31,7 +31,7 @@ use crate::resolver::{
 };
 use crate::subscription::EventScope;
 use crate::types::{FieldDef, ObjectType, Schema, TypeDef, TypeRef, is_introspection_type};
-use crate::validation::validate_with_source;
+use crate::validation::validate_with_source_flags;
 use crate::value::{JsonSink, Value};
 
 /// Shared static `Value::Null` for zero-allocation borrowed default field lookups.
@@ -1090,6 +1090,9 @@ pub(crate) struct PreparedOperation<'d> {
     pub(crate) operation: &'d ast::OperationDefinition,
     pub(crate) fragments: HashMap<String, &'d ast::FragmentDefinition>,
     pub(crate) variables: OrderedMap<String, Value>,
+    /// `Some(saw)` when validation ran and checked for `@defer`/`@stream`;
+    /// `None` when `request.validate` was `false`.
+    pub(crate) saw_incremental: Option<bool>,
 }
 
 /// Validate `document` (if enabled, with the validation hooks), select the
@@ -1105,13 +1108,15 @@ pub(crate) fn prepare_operation<'d>(
     let has_inst = !request.instrumentations.is_empty();
 
     // 1. Validate document (if enabled).
+    let mut saw_incremental = None;
     if request.validate {
         if has_inst {
             for inst in &request.instrumentations {
                 inst.on_validate_start(schema, document);
             }
         }
-        let mut val_errors = validate_with_source(schema, document, source);
+        let (mut val_errors, saw) = validate_with_source_flags(schema, document, source);
+        saw_incremental = Some(saw);
         if has_inst {
             for inst in &request.instrumentations {
                 inst.on_validate_end(schema, document, &mut val_errors);
@@ -1180,6 +1185,7 @@ pub(crate) fn prepare_operation<'d>(
         operation,
         fragments,
         variables,
+        saw_incremental,
     })
 }
 

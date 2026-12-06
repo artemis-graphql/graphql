@@ -181,7 +181,7 @@ pub(crate) fn analyse(
     schema: &Schema,
     prepared: &crate::executor::PreparedOperation<'_>,
 ) -> Option<Analysis> {
-    if !schema.supports_incremental_delivery() {
+    if !schema.supports_incremental_delivery() || prepared.saw_incremental == Some(false) {
         return None;
     }
     let analysis = Analysis::of(prepared.operation, &prepared.fragments, &prepared.variables);
