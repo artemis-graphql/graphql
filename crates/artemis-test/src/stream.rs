@@ -7,7 +7,7 @@ use std::task::{Context, Poll, Waker};
 use artemis_core::Stream;
 use artemis_server::ResponseStream;
 
-use crate::incremental::{Incremental, merge_incremental};
+use crate::incremental::{Incremental, merge_incremental_refs};
 use crate::response::TestResponse;
 
 /// A response stream ([`Server::subscribe`](artemis_server::Server::subscribe)
@@ -267,8 +267,7 @@ pub(crate) fn incremental_or_panic(
     payloads: Vec<TestResponse>,
     location: &std::panic::Location<'_>,
 ) -> Incremental {
-    let responses: Vec<_> = payloads.iter().map(|p| p.response().clone()).collect();
-    match merge_incremental(&responses) {
+    match merge_incremental_refs(payloads.iter().map(TestResponse::response)) {
         Ok(merged) => Incremental::new(payloads, TestResponse::new(merged)),
         Err(e) => panic!(
             "the payloads do not merge (at {location}): {e}\n{}",

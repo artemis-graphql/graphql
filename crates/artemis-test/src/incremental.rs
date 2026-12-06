@@ -94,16 +94,24 @@ impl std::error::Error for MergeError {}
 /// let merged = merge_incremental(&payloads).unwrap();
 /// assert_eq!(merged.to_json_string(), r#"{"data":{"a":1,"list":[1,2,3],"b":2}}"#);
 /// ```
-#[allow(clippy::too_many_lines)] // one pass over the payloads, checking as it goes
 pub fn merge_incremental(payloads: &[Response]) -> Result<Response, MergeError> {
+    merge_incremental_refs(payloads.iter())
+}
+
+#[allow(clippy::too_many_lines)] // one pass over the payloads, checking as it goes
+pub(crate) fn merge_incremental_refs<'a, I>(mut payloads: I) -> Result<Response, MergeError>
+where
+    I: ExactSizeIterator<Item = &'a Response>,
+{
     let err = |payload: usize, reason: String| MergeError { payload, reason };
-    let Some(first) = payloads.first() else {
+    let total = payloads.len();
+    let Some(first) = payloads.next() else {
         return Err(err(0, "there are no payloads".to_owned()));
     };
     let mut merged = Response::new(first.data.clone(), first.errors.clone());
     merged.extensions.clone_from(&first.extensions);
     if first.incremental.is_none() {
-        if payloads.len() > 1 {
+        if total > 1 {
             return Err(err(
                 1,
                 "the first payload is a complete result, yet more payloads follow".to_owned(),
@@ -115,7 +123,7 @@ pub fn merge_incremental(payloads: &[Response]) -> Result<Response, MergeError> 
         return Err(err(0, "the initial payload has no `data`".to_owned()));
     }
     let mut checker = Checker::default();
-    for (i, payload) in payloads.iter().enumerate() {
+    for (i, payload) in std::iter::once(first).chain(payloads).enumerate() {
         let Some(parts) = payload.incremental.as_deref() else {
             return Err(err(i, "the payload has no incremental parts".to_owned()));
         };
@@ -160,10 +168,9 @@ pub fn merge_incremental(payloads: &[Response]) -> Result<Response, MergeError> 
                     let at = checker
                         .on(id, IdEvent::Result, None)
                         .map_err(|e| err(i, e.describe(id, "a deferred result")))?;
-                    let mut full = at.to_vec();
-                    full.extend(sub_path.iter().cloned());
-                    let target = navigate(data, &full).map_err(|r| err(i, r))?;
+                    let target = navigate_two(data, at, sub_path).map_err(|r| err(i, r))?;
                     let Value::Object(target) = target else {
+                        let full = join_paths(at, sub_path);
                         return Err(err(
                             i,
                             format!(
@@ -179,12 +186,15 @@ pub fn merge_incremental(payloads: &[Response]) -> Result<Response, MergeError> 
                             format!("deferred data for id {id:?} is not an object"),
                         ));
                     };
-                    merge_object(target, fields, &mut full).map_err(|again| {
+                    merge_object(target, fields).map_err(|mut rev_keys| {
+                        rev_keys.reverse();
+                        let mut full = join_paths(at, sub_path);
+                        full.extend(rev_keys.into_iter().map(|k| PathSegment::Field(k.to_owned())));
                         err(
                             i,
                             format!(
                                 "deferred data for id {id:?} delivers `{}` again (already in the data)",
-                                path::render(&again)
+                                path::render(&full)
                             ),
                         )
                     })?;
@@ -193,15 +203,14 @@ pub fn merge_incremental(payloads: &[Response]) -> Result<Response, MergeError> 
                 IncrementalResult::Stream { id, items, errors } => {
                     let at = checker
                         .on(id, IdEvent::Result, None)
-                        .map_err(|e| err(i, e.describe(id, "streamed items")))?
-                        .to_vec();
-                    let target = navigate(data, &at).map_err(|r| err(i, r))?;
+                        .map_err(|e| err(i, e.describe(id, "streamed items")))?;
+                    let target = navigate(data, at).map_err(|r| err(i, r))?;
                     let Value::List(list) = target else {
                         return Err(err(
                             i,
                             format!(
                                 "streamed items for id {id:?} target `{}`, which is {}",
-                                path::render(&at),
+                                path::render(at),
                                 path::describe(target)
                             ),
                         ));
@@ -232,7 +241,7 @@ pub fn merge_incremental(payloads: &[Response]) -> Result<Response, MergeError> 
             }
         }
     }
-    let last = payloads.len() - 1;
+    let last = total - 1;
     checker.end().map_err(|r| err(last, r))?;
     Ok(merged)
 }
@@ -340,35 +349,35 @@ pub(crate) fn id_transition(state: IdState, event: IdEvent) -> Result<IdState, I
 }
 
 /// The protocol state of one incremental response: its phase and every
-/// id it announced, with the id's path.
+/// id it announced, borrowing both ids and paths from the payload slice.
 #[derive(Debug, Default)]
-pub(crate) struct Checker {
+pub(crate) struct Checker<'a> {
     phase: Phase,
-    ids: OrderedMap<String, (IdState, Vec<PathSegment>)>,
+    ids: OrderedMap<&'a str, (IdState, &'a [PathSegment])>,
 }
 
-impl Checker {
+impl<'a> Checker<'a> {
     fn payload(&mut self, has_next: bool) -> Result<(), &'static str> {
         self.phase = payload_transition(self.phase, PayloadEvent::Payload { has_next })?;
         Ok(())
     }
 
-    /// Apply `event` to `id` (with the announced `path`); the id's path.
+    /// Apply `event` to `id` (with the announced `path`); returns the id's path.
     fn on(
         &mut self,
-        id: &str,
+        id: &'a str,
         event: IdEvent,
-        path: Option<&[PathSegment]>,
-    ) -> Result<&[PathSegment], IdError> {
-        let state = self.ids.get(id).map_or(IdState::Unknown, |(s, _)| *s);
-        let next = id_transition(state, event)?;
-        if state == IdState::Unknown {
-            self.ids
-                .insert(id.to_owned(), (next, path.unwrap_or_default().to_vec()));
+        path: Option<&'a [PathSegment]>,
+    ) -> Result<&'a [PathSegment], IdError> {
+        if let Some(entry) = self.ids.get_mut(id) {
+            entry.0 = id_transition(entry.0, event)?;
+            Ok(entry.1)
+        } else {
+            let next = id_transition(IdState::Unknown, event)?;
+            let path = path.unwrap_or(&[]);
+            self.ids.insert(id, (next, path));
+            Ok(path)
         }
-        let entry = self.ids.get_mut(id).expect("inserted above");
-        entry.0 = next;
-        Ok(&entry.1)
     }
 
     fn end(&mut self) -> Result<(), String> {
@@ -377,7 +386,7 @@ impl Checker {
             .ids
             .iter()
             .filter(|(_, (s, _))| *s == IdState::Pending)
-            .map(|(id, _)| id.as_str())
+            .map(|(id, _)| *id)
             .collect();
         if open.is_empty() {
             Ok(())
@@ -387,43 +396,76 @@ impl Checker {
     }
 }
 
-/// Merge `fields` into `target` (at path `at`): new keys are appended and
-/// objects present on both sides are merged recursively; any other value
-/// already present is a field delivered twice (its path is returned).
-fn merge_object(
+fn join_paths(a: &[PathSegment], b: &[PathSegment]) -> Vec<PathSegment> {
+    let mut full = Vec::with_capacity(a.len() + b.len());
+    full.extend(a.iter().cloned());
+    full.extend(b.iter().cloned());
+    full
+}
+
+/// Merge `fields` into `target`: new keys are appended and objects present on
+/// both sides are merged recursively; any other value already present is a
+/// field delivered twice (the conflicting key path is returned in reverse
+/// order so the happy path allocates nothing).
+fn merge_object<'a>(
     target: &mut OrderedMap<String, Value>,
-    fields: &OrderedMap<String, Value>,
-    at: &mut Vec<PathSegment>,
-) -> Result<(), Vec<PathSegment>> {
+    fields: &'a OrderedMap<String, Value>,
+) -> Result<(), Vec<&'a str>> {
     for (k, v) in fields {
-        at.push(PathSegment::Field(k.clone()));
         match (target.get_mut(k.as_str()), v) {
             (Some(Value::Object(existing)), Value::Object(more)) => {
-                merge_object(existing, more, at)?;
+                if let Err(mut rev_path) = merge_object(existing, more) {
+                    rev_path.push(k.as_str());
+                    return Err(rev_path);
+                }
             }
-            (Some(_), _) => return Err(at.clone()),
+            (Some(_), _) => return Err(vec![k.as_str()]),
             (None, _) => {
                 target.insert(k.clone(), v.clone());
             }
         }
-        at.pop();
     }
     Ok(())
+}
+
+fn step_mut<'v>(current: &'v mut Value, seg: &PathSegment) -> Option<&'v mut Value> {
+    match (seg, current) {
+        (PathSegment::Field(f), Value::Object(map)) => map.get_mut(f.as_str()),
+        (PathSegment::Index(n), Value::List(items)) => items.get_mut(*n),
+        _ => None,
+    }
 }
 
 fn navigate<'v>(root: &'v mut Value, at: &[PathSegment]) -> Result<&'v mut Value, String> {
     let mut current = root;
     for (i, seg) in at.iter().enumerate() {
-        current = match (seg, current) {
-            (PathSegment::Field(f), Value::Object(map)) => map.get_mut(f.as_str()),
-            (PathSegment::Index(n), Value::List(items)) => items.get_mut(*n),
-            _ => None,
-        }
-        .ok_or_else(|| {
+        current = step_mut(current, seg).ok_or_else(|| {
             format!(
                 "path `{}` does not exist in the data (stopped after `{}`)",
                 path::render(at),
                 path::render(&at[..i])
+            )
+        })?;
+    }
+    Ok(current)
+}
+
+fn navigate_two<'v>(
+    root: &'v mut Value,
+    a: &[PathSegment],
+    b: &[PathSegment],
+) -> Result<&'v mut Value, String> {
+    if b.is_empty() {
+        return navigate(root, a);
+    }
+    let mut current = root;
+    for (i, seg) in a.iter().chain(b.iter()).enumerate() {
+        current = step_mut(current, seg).ok_or_else(|| {
+            let full = join_paths(a, b);
+            format!(
+                "path `{}` does not exist in the data (stopped after `{}`)",
+                path::render(&full),
+                path::render(&full[..i])
             )
         })?;
     }
