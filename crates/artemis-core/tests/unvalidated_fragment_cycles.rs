@@ -6,6 +6,10 @@
 //!   `CollectFields`), and so is a deferred spread of a fragment that is
 //!   being expanded. Before the fix the deferred one recursed until the
 //!   stack overflowed on the incremental paths.
+//! - A cycle through a field (`fragment F on O { kid { ...F } }`) has no
+//!   finite expansion: it recursed for as long as the resolvers returned
+//!   objects, on every entry point. It is now rejected before execution
+//!   with validation's error.
 //!
 //! Each case runs on a thread with a small stack, so a regression aborts
 //! quickly instead of depending on the default stack size.
@@ -18,7 +22,7 @@ use std::task::{Context, Poll, Waker};
 
 use artemis_core::{
     ExecutionResponse, Schema, SchemaBuilder, Stream, Value, execute, execute_incremental,
-    subscription,
+    subscribe, subscription,
 };
 use harness::{Case, Kind, World, block_on, check, render, wire};
 
@@ -176,11 +180,72 @@ fn plain_cycle_in_one_selection_set_unchanged() {
 }
 
 #[test]
+fn cycles_through_a_field_are_rejected() {
+    for (query, error) in [
+        (
+            "{ obj { ...F } } fragment F on O { a kid { ...F } }",
+            r#"{"errors":[{"message":"Cannot spread fragment \"F\" within itself.","locations":[{"line":1,"column":44}]}]}"#,
+        ),
+        (
+            "{ obj { ...F } } fragment F on O { a kid { ...F @defer } }",
+            r#"{"errors":[{"message":"Cannot spread fragment \"F\" within itself.","locations":[{"line":1,"column":44}]}]}"#,
+        ),
+        (
+            "{ obj { ...F } } fragment F on O { ...G @defer } fragment G on O { kid { ... on O { ...F } } }",
+            r#"{"errors":[{"message":"Cannot spread fragment \"F\" within itself via G.","locations":[{"line":1,"column":85}]}]}"#,
+        ),
+        (
+            "{ objs @stream(initialCount: 0) { ...F } } fragment F on O { a kid { b ...F } }",
+            r#"{"errors":[{"message":"Cannot spread fragment \"F\" within itself.","locations":[{"line":1,"column":72}]}]}"#,
+        ),
+    ] {
+        let (plain, incremental) = both(query);
+        assert_eq!(plain, error, "{query}");
+        assert_eq!(incremental, [error], "{query}");
+    }
+}
+
+#[test]
+fn cycle_through_a_field_in_a_mutation_and_a_subscription() {
+    small_stack(|| {
+        let schema = schema();
+        let world = World::default();
+        let case = unvalidated("mutation { m { ...F } } fragment F on O { a kid { ...F } }");
+        let r = block_on(execute(&schema, case.request(&world)), &world);
+        assert_eq!(
+            r.to_json_string(),
+            r#"{"errors":[{"message":"Cannot spread fragment \"F\" within itself.","locations":[{"line":1,"column":51}]}]}"#
+        );
+
+        let world = World::default();
+        let case = unvalidated("subscription { s { ...F } } fragment F on O { a kid { ...F } }");
+        let Err(r) = block_on(subscribe(&schema, case.request(&world)), &world) else {
+            panic!("a request error");
+        };
+        assert_eq!(
+            r.to_json_string(),
+            r#"{"errors":[{"message":"Cannot spread fragment \"F\" within itself.","locations":[{"line":1,"column":55}]}]}"#
+        );
+
+        // Within one selection set: each event expands it once.
+        let world = World::default();
+        let case = unvalidated("subscription { s { ...F } } fragment F on O { a ...F @defer }");
+        let stream = block_on(subscribe(&schema, case.request(&world)), &world).expect("stream");
+        assert_eq!(
+            drain(stream, &world),
+            [r#"{"data":{"s":{"a":0}}}"#, r#"{"data":{"s":{"a":1}}}"#]
+        );
+    });
+}
+
+/// Unchanged: with validation on, every cycle is a validation error.
+#[test]
 fn validated_documents_report_every_cycle() {
     let schema = schema();
     for query in [
         "{ ...F } fragment F on Query { a ...F @defer }",
         "{ ...F } fragment F on Query { a ...F }",
+        "{ obj { ...F } } fragment F on O { a kid { ...F } }",
     ] {
         let world = World::default();
         let r = block_on(

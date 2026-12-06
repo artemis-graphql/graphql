@@ -1161,6 +1161,16 @@ pub(crate) fn prepare_operation<'d>(
         Err(err) => return Err(ExecutionResponse::from_errors(vec![*err])),
     };
 
+    // Without validation, a fragment cycle through a field has no finite
+    // expansion (see `fragment_cycles`): reject it as validation would.
+    if !request.validate
+        && !fragments.is_empty()
+        && let Some(err) =
+            crate::fragment_cycles::cycle_through_field(document, operation, &fragments, source)
+    {
+        return Err(ExecutionResponse::from_errors(vec![err]));
+    }
+
     if schema.root_type(operation.operation_type).is_none() {
         return Err(ExecutionResponse::from_errors(vec![GraphQLError::new(
             format!(
