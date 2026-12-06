@@ -1,0 +1,141 @@
+//! [`GraphQLRequest`]: an axum extractor for GraphQL-over-HTTP requests.
+
+use artemis_server::{Request, Server};
+use axum::extract::FromRequest;
+use bytes::Bytes;
+use http::{Method, StatusCode};
+
+use crate::format::ResponseFormat;
+use crate::params::{self, Params};
+use crate::rejection::GraphQLRejection;
+use crate::response::GraphQLResponse;
+
+/// The methods a GraphQL-over-HTTP endpoint accepts.
+pub(crate) const ALLOW_GET_POST: &str = "GET, POST";
+
+/// Decode a GET request's parameters, rejecting mutations (`405`).
+pub(crate) fn decode_get(query_string: Option<&str>) -> Result<Params, GraphQLRejection> {
+    let params = params::from_query_string(query_string.unwrap_or_default())?;
+    if params::selects_mutation(&params.query, params.operation_name.as_deref()) {
+        return Err(GraphQLRejection::method_not_allowed(
+            "mutations cannot be executed over GET; use POST",
+            "POST",
+        ));
+    }
+    Ok(params)
+}
+
+pub(crate) fn unsupported_method(method: &Method) -> GraphQLRejection {
+    GraphQLRejection::method_not_allowed(
+        format!("method {method} is not supported; use GET or POST"),
+        ALLOW_GET_POST,
+    )
+}
+
+/// An axum extractor that decodes a GraphQL-over-HTTP request (GET query
+/// parameters or a POST `application/json` body) into an
+/// [`artemis_server::Request`] and negotiates the response media type from
+/// `Accept`.
+///
+/// Use it in your own handler when you want axum extractors (state, auth,
+/// headers) to build the request context; [`crate::GraphQL`] is the
+/// ready-made service. The body limit is axum's
+/// [`DefaultBodyLimit`](axum::extract::DefaultBodyLimit) (2 MiB unless you
+/// layer another one).
+///
+/// Failures are a [`GraphQLRejection`] with the status code the
+/// GraphQL-over-HTTP spec asks for.
+///
+/// ```
+/// use artemis_axum::{GraphQLRequest, GraphQLResponse};
+/// use artemis_server::Server;
+/// use axum::extract::State;
+/// use axum::http::HeaderMap;
+/// use axum::routing::post;
+/// use axum::Router;
+///
+/// struct Tenant(String);
+///
+/// async fn graphql(State(server): State<Server>, headers: HeaderMap, request: GraphQLRequest) -> GraphQLResponse {
+///     let tenant = headers.get("x-tenant").and_then(|v| v.to_str().ok()).unwrap_or("public");
+///     request.data(Tenant(tenant.to_owned())).execute(&server).await
+/// }
+///
+/// let server = Server::builder()
+///     .sdl("type Query { tenant: String! }")
+///     .query("tenant", |ctx| Ok(ctx.try_data::<Tenant>()?.0.clone()))
+///     .build()
+///     .unwrap();
+/// let app: Router = Router::new().route("/graphql", post(graphql).get(graphql)).with_state(server);
+/// ```
+#[derive(Debug)]
+pub struct GraphQLRequest {
+    request: Request,
+    format: ResponseFormat,
+}
+
+impl GraphQLRequest {
+    /// The decoded GraphQL request.
+    pub const fn request(&self) -> &Request {
+        &self.request
+    }
+
+    /// The decoded GraphQL request, mutably (to attach request data).
+    pub const fn request_mut(&mut self) -> &mut Request {
+        &mut self.request
+    }
+
+    /// The negotiated response media type.
+    pub const fn format(&self) -> ResponseFormat {
+        self.format
+    }
+
+    /// Attach a request-scoped value (see [`artemis_server::Request::data`]).
+    #[must_use]
+    pub fn data<T: Send + Sync + 'static>(mut self, value: T) -> Self {
+        self.request = self.request.data(value);
+        self
+    }
+
+    /// Split into the GraphQL request and the negotiated media type.
+    pub fn into_parts(self) -> (Request, ResponseFormat) {
+        (self.request, self.format)
+    }
+
+    /// Execute on `server` and pair the response with the negotiated media
+    /// type.
+    pub async fn execute(self, server: &Server) -> GraphQLResponse {
+        GraphQLResponse::new(server.execute(self.request).await, self.format)
+    }
+}
+
+impl<S: Send + Sync> FromRequest<S> for GraphQLRequest {
+    type Rejection = GraphQLRejection;
+
+    async fn from_request(req: axum::extract::Request, state: &S) -> Result<Self, Self::Rejection> {
+        let format = ResponseFormat::negotiate(req.headers())
+            .ok_or_else(GraphQLRejection::not_acceptable)?;
+        let params = match *req.method() {
+            Method::GET => decode_get(req.uri().query()),
+            Method::POST => match params::check_content_type(req.headers()) {
+                Ok(()) => match Bytes::from_request(req, state).await {
+                    Ok(body) => params::from_json_body(&body),
+                    Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => Err(
+                        GraphQLRejection::new(StatusCode::PAYLOAD_TOO_LARGE, e.body_text()),
+                    ),
+                    Err(e) => Err(GraphQLRejection::new(
+                        StatusCode::BAD_REQUEST,
+                        format!("failed to read the request body: {}", e.body_text()),
+                    )),
+                },
+                Err(e) => Err(e),
+            },
+            ref method => Err(unsupported_method(method)),
+        }
+        .map_err(|r| r.with_format(format))?;
+        Ok(Self {
+            request: params.into_request(),
+            format,
+        })
+    }
+}

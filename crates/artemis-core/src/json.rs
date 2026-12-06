@@ -1,0 +1,537 @@
+//! A strict JSON ([RFC 8259]) decoder producing runtime [`Value`]s.
+//!
+//! The encoding half lives on [`Value::to_json_string`] and
+//! [`ExecutionResponse::to_json_string`](crate::ExecutionResponse::to_json_string);
+//! this module is the decoding half, used by transports to read
+//! GraphQL-over-HTTP request bodies (`variables`, `extensions`) and by
+//! anything else that receives JSON input.
+//!
+//! Mapping:
+//!
+//! | JSON | [`Value`] |
+//! |---|---|
+//! | `null`, `true`, `false` | [`Value::Null`], [`Value::Boolean`] |
+//! | number without fraction or exponent that fits `i64` | [`Value::Int`] |
+//! | any other number | [`Value::Float`] (must be finite) |
+//! | string | [`Value::String`] |
+//! | array | [`Value::List`] |
+//! | object | [`Value::Object`] (member order kept; a repeated key keeps its first position and its last value) |
+//!
+//! The decoder never produces [`Value::Enum`]. It rejects everything
+//! RFC 8259 does not allow (trailing commas, comments, leading zeros, lone
+//! surrogates in `\u` escapes, unescaped control characters, trailing
+//! content) and limits nesting depth ([`DEFAULT_MAX_DEPTH`]) so hostile
+//! input cannot exhaust the stack.
+//!
+//! ```
+//! use artemis_core::{Value, json};
+//!
+//! let value = json::parse(r#"{"id": 1, "tags": ["a", "é"], "price": 9.5}"#).unwrap();
+//! assert_eq!(value.as_object().unwrap().get("id"), Some(&Value::Int(1)));
+//! assert_eq!(value.to_json_string(), r#"{"id":1,"tags":["a","é"],"price":9.5}"#);
+//!
+//! let err = json::parse("[1, 2,]").unwrap_err();
+//! assert_eq!(err.offset(), 6);
+//! ```
+//!
+//! [RFC 8259]: https://www.rfc-editor.org/rfc/rfc8259
+
+use std::fmt;
+
+use crate::map::OrderedMap;
+use crate::value::Value;
+
+/// Default maximum nesting depth of arrays and objects accepted by [`parse`].
+pub const DEFAULT_MAX_DEPTH: usize = 128;
+
+/// A JSON syntax error: what went wrong and the byte offset where it was
+/// detected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsonError {
+    message: &'static str,
+    offset: usize,
+}
+
+impl JsonError {
+    const fn new(message: &'static str, offset: usize) -> Self {
+        Self { message, offset }
+    }
+
+    /// A short description of the error (without the position).
+    pub const fn message(&self) -> &'static str {
+        self.message
+    }
+
+    /// Byte offset into the input where the error was detected.
+    pub const fn offset(&self) -> usize {
+        self.offset
+    }
+}
+
+impl fmt::Display for JsonError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} at byte {}", self.message, self.offset)
+    }
+}
+
+impl std::error::Error for JsonError {}
+
+/// Parse a complete JSON text into a [`Value`], allowing
+/// [`DEFAULT_MAX_DEPTH`] levels of nesting.
+pub fn parse(input: &str) -> Result<Value, JsonError> {
+    parse_with_max_depth(input, DEFAULT_MAX_DEPTH)
+}
+
+/// Parse UTF-8 bytes (e.g. an HTTP body) into a [`Value`], allowing
+/// [`DEFAULT_MAX_DEPTH`] levels of nesting.
+pub fn parse_slice(input: &[u8]) -> Result<Value, JsonError> {
+    match std::str::from_utf8(input) {
+        Ok(s) => parse(s),
+        Err(e) => Err(JsonError::new("invalid UTF-8", e.valid_up_to())),
+    }
+}
+
+/// Parse a complete JSON text into a [`Value`], allowing at most
+/// `max_depth` nested arrays/objects (`0` accepts only scalars).
+pub fn parse_with_max_depth(input: &str, max_depth: usize) -> Result<Value, JsonError> {
+    let mut parser = Parser {
+        bytes: input.as_bytes(),
+        src: input,
+        pos: 0,
+        depth_left: max_depth,
+    };
+    parser.skip_ws();
+    let value = parser.value()?;
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() {
+        return Err(parser.err("unexpected trailing characters"));
+    }
+    Ok(value)
+}
+
+impl Value {
+    /// Parse JSON text into a [`Value`] (see [`crate::json`]).
+    pub fn from_json(input: &str) -> Result<Self, JsonError> {
+        parse(input)
+    }
+}
+
+struct Parser<'a> {
+    bytes: &'a [u8],
+    src: &'a str,
+    pos: usize,
+    depth_left: usize,
+}
+
+impl Parser<'_> {
+    #[inline]
+    const fn err(&self, message: &'static str) -> JsonError {
+        JsonError::new(message, self.pos)
+    }
+
+    #[inline]
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    #[inline]
+    fn skip_ws(&mut self) {
+        while let Some(b' ' | b'\t' | b'\n' | b'\r') = self.peek() {
+            self.pos += 1;
+        }
+    }
+
+    fn value(&mut self) -> Result<Value, JsonError> {
+        match self.peek() {
+            None => Err(self.err("unexpected end of input")),
+            Some(b'{') => self.object(),
+            Some(b'[') => self.array(),
+            Some(b'"') => self.string().map(Value::String),
+            Some(b't') => self.literal(b"true", Value::Boolean(true)),
+            Some(b'f') => self.literal(b"false", Value::Boolean(false)),
+            Some(b'n') => self.literal(b"null", Value::Null),
+            Some(b'-' | b'0'..=b'9') => self.number(),
+            Some(_) => Err(self.err("expected a JSON value")),
+        }
+    }
+
+    fn literal(&mut self, word: &'static [u8], value: Value) -> Result<Value, JsonError> {
+        if self.bytes[self.pos..].starts_with(word) {
+            self.pos += word.len();
+            Ok(value)
+        } else {
+            Err(self.err("invalid literal"))
+        }
+    }
+
+    fn enter(&mut self) -> Result<(), JsonError> {
+        if self.depth_left == 0 {
+            return Err(self.err("nesting too deep"));
+        }
+        self.depth_left -= 1;
+        Ok(())
+    }
+
+    fn array(&mut self) -> Result<Value, JsonError> {
+        self.enter()?;
+        self.pos += 1; // '['
+        let mut items = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            self.depth_left += 1;
+            return Ok(Value::List(items));
+        }
+        loop {
+            self.skip_ws();
+            items.push(self.value()?);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    break;
+                }
+                None => return Err(self.err("unexpected end of input")),
+                Some(_) => return Err(self.err("expected ',' or ']'")),
+            }
+        }
+        self.depth_left += 1;
+        Ok(Value::List(items))
+    }
+
+    fn object(&mut self) -> Result<Value, JsonError> {
+        self.enter()?;
+        self.pos += 1; // '{'
+        let mut map = OrderedMap::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            self.depth_left += 1;
+            return Ok(Value::Object(map));
+        }
+        loop {
+            self.skip_ws();
+            if self.peek() != Some(b'"') {
+                return Err(if self.peek().is_none() {
+                    self.err("unexpected end of input")
+                } else {
+                    self.err("expected a string key")
+                });
+            }
+            let key = self.string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err(self.err("expected ':'"));
+            }
+            self.pos += 1;
+            self.skip_ws();
+            let value = self.value()?;
+            map.insert(key, value);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    break;
+                }
+                None => return Err(self.err("unexpected end of input")),
+                Some(_) => return Err(self.err("expected ',' or '}'")),
+            }
+        }
+        self.depth_left += 1;
+        Ok(Value::Object(map))
+    }
+
+    fn string(&mut self) -> Result<String, JsonError> {
+        self.pos += 1; // opening quote
+        let start = self.pos;
+        // Fast path: no escapes.
+        loop {
+            match self.peek() {
+                None => return Err(self.err("unterminated string")),
+                Some(b'"') => {
+                    let s = self.src[start..self.pos].to_owned();
+                    self.pos += 1;
+                    return Ok(s);
+                }
+                Some(b'\\') => break,
+                Some(0x00..=0x1F) => return Err(self.err("unescaped control character in string")),
+                Some(_) => self.pos += 1,
+            }
+        }
+        let mut out = String::with_capacity(self.pos - start + 16);
+        out.push_str(&self.src[start..self.pos]);
+        loop {
+            let run = self.pos;
+            loop {
+                match self.peek() {
+                    None => return Err(self.err("unterminated string")),
+                    Some(b'"' | b'\\') => break,
+                    Some(0x00..=0x1F) => {
+                        return Err(self.err("unescaped control character in string"));
+                    }
+                    Some(_) => self.pos += 1,
+                }
+            }
+            out.push_str(&self.src[run..self.pos]);
+            if self.bytes[self.pos] == b'"' {
+                self.pos += 1;
+                return Ok(out);
+            }
+            // Escape sequence.
+            self.pos += 1;
+            let Some(esc) = self.peek() else {
+                return Err(self.err("unterminated string"));
+            };
+            self.pos += 1;
+            match esc {
+                b'"' => out.push('"'),
+                b'\\' => out.push('\\'),
+                b'/' => out.push('/'),
+                b'b' => out.push('\u{8}'),
+                b'f' => out.push('\u{c}'),
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
+                b'u' => out.push(self.unicode_escape()?),
+                _ => {
+                    self.pos -= 1;
+                    return Err(self.err("invalid escape sequence"));
+                }
+            }
+        }
+    }
+
+    fn hex4(&mut self) -> Result<u32, JsonError> {
+        let Some(digits) = self.bytes.get(self.pos..self.pos + 4) else {
+            return Err(self.err("truncated \\u escape"));
+        };
+        let mut code = 0u32;
+        for &d in digits {
+            let v = match d {
+                b'0'..=b'9' => d - b'0',
+                b'a'..=b'f' => d - b'a' + 10,
+                b'A'..=b'F' => d - b'A' + 10,
+                _ => return Err(self.err("invalid hex digit in \\u escape")),
+            };
+            code = code * 16 + u32::from(v);
+        }
+        self.pos += 4;
+        Ok(code)
+    }
+
+    /// Decode the escape after `\u` (including a surrogate pair).
+    fn unicode_escape(&mut self) -> Result<char, JsonError> {
+        let start = self.pos - 2;
+        let first = self.hex4()?;
+        let code = match first {
+            0xD800..=0xDBFF => {
+                if !self.bytes[self.pos..].starts_with(b"\\u") {
+                    return Err(JsonError::new("unpaired surrogate in \\u escape", start));
+                }
+                self.pos += 2;
+                let second = self.hex4()?;
+                if !(0xDC00..=0xDFFF).contains(&second) {
+                    return Err(JsonError::new("unpaired surrogate in \\u escape", start));
+                }
+                0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00)
+            }
+            0xDC00..=0xDFFF => {
+                return Err(JsonError::new("unpaired surrogate in \\u escape", start));
+            }
+            c => c,
+        };
+        char::from_u32(code).ok_or_else(|| JsonError::new("invalid \\u escape", start))
+    }
+
+    fn digits(&mut self) -> usize {
+        let start = self.pos;
+        while let Some(b'0'..=b'9') = self.peek() {
+            self.pos += 1;
+        }
+        self.pos - start
+    }
+
+    fn number(&mut self) -> Result<Value, JsonError> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek() {
+            Some(b'0') => {
+                self.pos += 1;
+                if let Some(b'0'..=b'9') = self.peek() {
+                    return Err(self.err("leading zeros are not allowed"));
+                }
+            }
+            Some(b'1'..=b'9') => {
+                self.digits();
+            }
+            _ => return Err(self.err("expected a digit")),
+        }
+        let mut integral = true;
+        if self.peek() == Some(b'.') {
+            integral = false;
+            self.pos += 1;
+            if self.digits() == 0 {
+                return Err(self.err("expected a digit after '.'"));
+            }
+        }
+        if let Some(b'e' | b'E') = self.peek() {
+            integral = false;
+            self.pos += 1;
+            if let Some(b'+' | b'-') = self.peek() {
+                self.pos += 1;
+            }
+            if self.digits() == 0 {
+                return Err(self.err("expected a digit in exponent"));
+            }
+        }
+        let text = &self.src[start..self.pos];
+        if integral && let Ok(i) = text.parse::<i64>() {
+            return Ok(Value::Int(i));
+        }
+        match text.parse::<f64>() {
+            Ok(f) if f.is_finite() => Ok(Value::Float(f)),
+            _ => Err(JsonError::new("number out of range", start)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ok(s: &str) -> Value {
+        parse(s).unwrap_or_else(|e| panic!("{s:?}: {e}"))
+    }
+
+    fn err(s: &str) -> JsonError {
+        parse(s).expect_err(s)
+    }
+
+    #[test]
+    fn scalars() {
+        assert_eq!(ok("null"), Value::Null);
+        assert_eq!(ok(" true "), Value::Boolean(true));
+        assert_eq!(ok("false"), Value::Boolean(false));
+        assert_eq!(ok("0"), Value::Int(0));
+        assert_eq!(ok("-0"), Value::Int(0));
+        assert_eq!(ok("-12"), Value::Int(-12));
+        assert_eq!(ok("1.5"), Value::Float(1.5));
+        assert_eq!(ok("1e2"), Value::Float(100.0));
+        assert_eq!(ok("-2.5E-1"), Value::Float(-0.25));
+        assert_eq!(ok("9223372036854775807"), Value::Int(i64::MAX));
+        assert_eq!(ok("-9223372036854775808"), Value::Int(i64::MIN));
+        assert_eq!(
+            ok("9223372036854775808"),
+            Value::Float(9_223_372_036_854_775_808.0)
+        );
+        assert_eq!(ok(r#""""#), Value::String(String::new()));
+    }
+
+    #[test]
+    fn strings_and_escapes() {
+        assert_eq!(
+            ok(r#""a\"b\\c\/d\b\f\n\r\t""#),
+            Value::from("a\"b\\c/d\u{8}\u{c}\n\r\t")
+        );
+        assert_eq!(ok(r#""é中""#), Value::from("é中"));
+        assert_eq!(ok(r#""😀""#), Value::from("😀"));
+        assert_eq!(ok("\"héllo 😀\""), Value::from("héllo 😀"));
+        assert_eq!(ok(r#""x\u0000y""#), Value::from("x\0y"));
+    }
+
+    #[test]
+    fn containers_keep_order() {
+        let v = ok(r#" { "b" : [1, {"c": null}, []], "a": {} } "#);
+        assert_eq!(v.to_json_string(), r#"{"b":[1,{"c":null},[]],"a":{}}"#);
+        let dup = ok(r#"{"a":1,"b":2,"a":3}"#);
+        assert_eq!(dup.to_json_string(), r#"{"a":3,"b":2}"#);
+    }
+
+    #[test]
+    fn round_trips_through_the_encoder() {
+        let text =
+            r#"{"s":"q\"\\\n\u0001é","n":[-1,2.25,1e+300],"o":{"t":true,"f":false,"z":null}}"#;
+        let value = ok(text);
+        assert_eq!(ok(&value.to_json_string()), value);
+    }
+
+    #[test]
+    fn rejects_invalid_json() {
+        for (input, message) in [
+            ("", "unexpected end of input"),
+            ("   ", "unexpected end of input"),
+            ("nul", "invalid literal"),
+            ("True", "expected a JSON value"),
+            ("[1,]", "expected a JSON value"),
+            ("[1 2]", "expected ',' or ']'"),
+            ("{\"a\":1,}", "expected a string key"),
+            ("{a:1}", "expected a string key"),
+            ("{\"a\" 1}", "expected ':'"),
+            ("{\"a\":1", "unexpected end of input"),
+            ("[", "unexpected end of input"),
+            ("01", "leading zeros are not allowed"),
+            ("-", "expected a digit"),
+            ("1.", "expected a digit after '.'"),
+            (".5", "expected a JSON value"),
+            ("1e", "expected a digit in exponent"),
+            ("+1", "expected a JSON value"),
+            ("1e999", "number out of range"),
+            ("\"abc", "unterminated string"),
+            ("\"a\nb\"", "unescaped control character in string"),
+            (r#""\x""#, "invalid escape sequence"),
+            (r#""\u12""#, "truncated \\u escape"),
+            (r#""\u12G4""#, "invalid hex digit in \\u escape"),
+            (r#""\ud800""#, "unpaired surrogate in \\u escape"),
+            (r#""\ud800A""#, "unpaired surrogate in \\u escape"),
+            (r#""\udc00""#, "unpaired surrogate in \\u escape"),
+            ("1 2", "unexpected trailing characters"),
+            ("{} x", "unexpected trailing characters"),
+            ("// c\n1", "expected a JSON value"),
+            ("NaN", "expected a JSON value"),
+        ] {
+            assert_eq!(err(input).message(), message, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn reports_offsets() {
+        assert_eq!(err("[1, 2,]").offset(), 6);
+        assert_eq!(err("{\"a\": tru}").offset(), 6);
+        assert_eq!(err(r#""ab\ud800""#).offset(), 3);
+        assert_eq!(
+            err("[1] ]").to_string(),
+            "unexpected trailing characters at byte 4"
+        );
+    }
+
+    #[test]
+    fn limits_depth() {
+        let deep = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+        assert!(parse(&deep(DEFAULT_MAX_DEPTH)).is_ok());
+        assert_eq!(
+            err(&deep(DEFAULT_MAX_DEPTH + 1)).message(),
+            "nesting too deep"
+        );
+        // Depth is released when containers close, so siblings do not add up.
+        let siblings = format!("[{}]", vec![deep(DEFAULT_MAX_DEPTH - 1); 3].join(","));
+        assert!(parse(&siblings).is_ok());
+        assert!(parse_with_max_depth("1", 0).is_ok());
+        assert!(parse_with_max_depth("{}", 0).is_err());
+        // Hostile input fails cleanly instead of overflowing the stack.
+        assert!(parse(&"[".repeat(1_000_000)).is_err());
+    }
+
+    #[test]
+    fn slices_must_be_utf8() {
+        assert_eq!(
+            parse_slice(b"[\"ok\"]").unwrap(),
+            Value::List(vec![Value::from("ok")])
+        );
+        let e = parse_slice(b"\"\xff\"").unwrap_err();
+        assert_eq!((e.message(), e.offset()), ("invalid UTF-8", 1));
+    }
+}

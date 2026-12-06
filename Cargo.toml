@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/*",
     "bench",
+    "examples/*",
 ]
 
 [workspace.package]
@@ -32,11 +33,24 @@ missing_panics_doc = "allow"
 return_self_not_must_use = "allow"
 
 [workspace.dependencies]
+artemis-axum = { path = "crates/artemis-axum" }
 artemis-bench = { path = "bench" }
 artemis-core = { path = "crates/artemis-core" }
 artemis-dataloader = { path = "crates/artemis-dataloader" }
 artemis-federation = { path = "crates/artemis-federation" }
 artemis-parser = { path = "crates/artemis-parser" }
+artemis-server = { path = "crates/artemis-server" }
+# HTTP transport (artemis-axum). axum's default features pull in serde-based
+# extractors we do not use; enable only what each crate needs.
+axum = { version = "0.8", default-features = false }
+bytes = "1"
+http = "1"
+http-body = "1"
+http-body-util = "0.1"
+# Test and bench HTTP client for loopback end-to-end tests.
+hyper = { version = "1", default-features = false }
+hyper-util = { version = "0.1", default-features = false }
+tower = { version = "0.5", default-features = false }
 criterion = { version = "0.5", features = ["html_reports"] }
 hdrhistogram = "7.5"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }

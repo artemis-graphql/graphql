@@ -1,0 +1,112 @@
+//! GraphQL-over-HTTP transport for Artemis on [axum].
+//!
+//! Serves an [`artemis_server::Server`] following the [GraphQL-over-HTTP]
+//! specification draft:
+//!
+//! - **POST** with an `application/json` body
+//!   (`{"query", "operationName", "variables", "extensions"}`) and **GET**
+//!   with the same parameters in the query string (`variables` and
+//!   `extensions` JSON-encoded). Mutations over GET are refused with
+//!   `405 Method Not Allowed`.
+//! - **Content negotiation** between `application/graphql-response+json`
+//!   and legacy `application/json` ([`ResponseFormat`]), with the status
+//!   codes each requires: a request error (unparsable or invalid document,
+//!   unknown operation, variables that fail coercion — the response has no
+//!   `data`) is `400` under `application/graphql-response+json` and `200`
+//!   under `application/json`.
+//! - **Well-formed errors** for requests that never reach execution
+//!   ([`GraphQLRejection`]): malformed JSON, a missing `query`, ill-typed
+//!   parameters (`400`), unsupported methods (`405`), unacceptable `Accept`
+//!   (`406`), oversized bodies (`413`, configurable), unsupported
+//!   `Content-Type` (`415`).
+//!
+//! Request bodies are decoded with `artemis-core`'s JSON decoder
+//! ([`artemis_core::json`]) and responses encoded with its serializer; there
+//! is no serde in the stack.
+//!
+//! # Two ways in
+//!
+//! [`GraphQL`] is a ready-made [`tower::Service`] you mount at any path
+//! with [`axum::Router::route_service`]; a [context hook](GraphQL::context)
+//! builds per-request data (auth, headers, tenant) from the HTTP request
+//! parts, so `artemis-server` never learns about HTTP:
+//!
+//! ```
+//! use artemis_axum::GraphQL;
+//! use artemis_server::{Request, Server};
+//! use axum::Router;
+//! use axum::http::request::Parts;
+//! use tower::ServiceExt;
+//!
+//! struct Locale(String);
+//!
+//! let server = Server::builder()
+//!     .sdl("type Query { greeting: String! }")
+//!     .query("greeting", |ctx| {
+//!         Ok(match ctx.data::<Locale>().map(|l| l.0.as_str()) {
+//!             Some("fr") => "Bonjour",
+//!             _ => "Hello",
+//!         })
+//!     })
+//!     .build()
+//!     .expect("valid server");
+//!
+//! let graphql = GraphQL::new(server).context(|parts: &Parts, request: Request| {
+//!     let locale = parts.headers.get("accept-language").and_then(|v| v.to_str().ok());
+//!     Ok(request.data(Locale(locale.unwrap_or("en").to_owned())))
+//! });
+//! let app: Router = Router::new().route_service("/graphql", graphql);
+//!
+//! // Serve it with `axum::serve(listener, app)`; here, call it in process.
+//! let request = axum::http::Request::post("/graphql")
+//!     .header("content-type", "application/json")
+//!     .header("accept", "application/graphql-response+json")
+//!     .header("accept-language", "fr")
+//!     .body(axum::body::Body::from(r#"{"query":"{ greeting }"}"#))
+//!     .unwrap();
+//! let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+//! let response = rt.block_on(app.oneshot(request)).unwrap();
+//! assert_eq!(response.status(), 200);
+//! assert_eq!(
+//!     response.headers()["content-type"],
+//!     "application/graphql-response+json; charset=utf-8"
+//! );
+//! ```
+//!
+//! For full control — axum extractors for auth or state, custom routing —
+//! write your own handler with the [`GraphQLRequest`] extractor and return a
+//! [`GraphQLResponse`] (see [`GraphQLRequest`] for an example).
+//!
+//! # The `GraphiQL` IDE
+//!
+//! With the `graphiql` cargo feature (off by default), [`GraphQL`] serves
+//! the `GraphiQL` IDE to browsers that open the endpoint, and the `graphiql`
+//! module provides the page for mounting elsewhere.
+//!
+//! # Not yet supported
+//!
+//! `artemis-core` does not execute subscriptions or `@defer` / `@stream`
+//! yet (plan milestone 7), so this crate has no WebSocket
+//! (`graphql-transport-ws`), SSE or multipart incremental delivery
+//! transport. They will be added as sibling modules next to [`GraphQL`],
+//! negotiated from the same request decoding and `Accept` handling, without
+//! changing the API above. A subscription operation sent today is executed
+//! like any other request and reported by the executor as unsupported.
+//!
+//! [axum]: https://docs.rs/axum
+//! [GraphQL-over-HTTP]: https://graphql.github.io/graphql-over-http/draft/
+
+mod extract;
+mod format;
+#[cfg(feature = "graphiql")]
+pub mod graphiql;
+mod params;
+mod rejection;
+mod response;
+mod service;
+
+pub use extract::GraphQLRequest;
+pub use format::{APPLICATION_JSON, GRAPHQL_RESPONSE_JSON, ResponseFormat};
+pub use rejection::GraphQLRejection;
+pub use response::GraphQLResponse;
+pub use service::{DEFAULT_BODY_LIMIT, GraphQL};
