@@ -388,15 +388,29 @@ impl OperationFrames {
     }
 
     /// `{"id":…,"type":"next","payload":<response>}` written into `buf`.
-    pub(crate) fn next_into(&self, response: &Response, buf: &mut BytesMut) -> Utf8Bytes {
-        let needed = self.next_head.len() + 1 + response.json_size_hint();
+    /// `frame_hint` records the largest frame written so far so subsequent
+    /// frames skip walking the response tree with `json_size_hint`.
+    pub(crate) fn next_into(
+        &self,
+        response: &Response,
+        buf: &mut BytesMut,
+        frame_hint: &mut u32,
+    ) -> Utf8Bytes {
+        let needed = if *frame_hint == 0 {
+            self.next_head.len() + 1 + response.json_size_hint()
+        } else {
+            *frame_hint as usize
+        };
         if buf.capacity() < needed {
             buf.reserve(needed.max(FRAME_SLAB_MIN));
         }
         buf.extend_from_slice(self.next_head.as_bytes());
         response.write_json_bytes(|chunk| buf.extend_from_slice(chunk));
         buf.extend_from_slice(b"}");
-        Utf8Bytes::try_from(buf.split().freeze()).expect("JSON frame is valid UTF-8")
+        let bytes = buf.split().freeze();
+        let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+        *frame_hint = (*frame_hint).max(len);
+        Utf8Bytes::try_from(bytes).expect("JSON frame is valid UTF-8")
     }
 
     /// `{"id":…,"type":"error","payload":[<GraphQLError>…]}` (PROTOCOL.md
@@ -559,8 +573,9 @@ mod tests {
             extensions: OrderedMap::new(),
         };
         let mut buf = BytesMut::new();
+        let mut hint = 0;
         assert_eq!(
-            frames.next_into(&response, &mut buf),
+            frames.next_into(&response, &mut buf, &mut hint),
             r#"{"id":"op\"1","type":"next","payload":{"data":{"n":3}}}"#
         );
         assert_eq!(
@@ -573,7 +588,7 @@ mod tests {
         );
         // Every encoded frame decodes as JSON.
         for text in [
-            frames.next_into(&response, &mut buf),
+            frames.next_into(&response, &mut buf, &mut hint),
             frames.complete_into(&mut buf),
         ] {
             assert!(json::parse(&text).is_ok(), "{text}");

@@ -215,8 +215,15 @@ enum OpOutput {
 }
 
 impl OpSlot {
-    fn poll(&mut self, cx: &mut Context<'_>, frame_buf: &mut BytesMut) -> OpOutput {
-        let result = std::panic::catch_unwind(AssertUnwindSafe(|| self.poll_inner(cx, frame_buf)));
+    fn poll(
+        &mut self,
+        cx: &mut Context<'_>,
+        frame_buf: &mut BytesMut,
+        frame_hint: &mut u32,
+    ) -> OpOutput {
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            self.poll_inner(cx, frame_buf, frame_hint)
+        }));
         if let Ok(output) = result {
             output
         } else {
@@ -229,7 +236,12 @@ impl OpSlot {
         }
     }
 
-    fn poll_inner(&mut self, cx: &mut Context<'_>, frame_buf: &mut BytesMut) -> OpOutput {
+    fn poll_inner(
+        &mut self,
+        cx: &mut Context<'_>,
+        frame_buf: &mut BytesMut,
+        frame_hint: &mut u32,
+    ) -> OpOutput {
         if let OpState::ImmediateError(errors) = &mut self.state {
             let errors = std::mem::take(errors);
             return OpOutput::Error(self.frames.error(&errors));
@@ -255,7 +267,7 @@ impl OpSlot {
         };
         match Pin::new(stream).poll_next(cx) {
             Poll::Ready(Some(response)) => {
-                OpOutput::Next(self.frames.next_into(&response, frame_buf))
+                OpOutput::Next(self.frames.next_into(&response, frame_buf, frame_hint))
             }
             Poll::Ready(None) => OpOutput::Complete(self.frames.complete_into(frame_buf)),
             Poll::Pending => OpOutput::Pending,
@@ -575,6 +587,9 @@ pub(super) struct Connection<S, E> {
     /// Reusable slab for encoding operation frames without per-frame heap
     /// allocation; starts empty so idle connections allocate nothing.
     frame_buf: BytesMut,
+    /// Largest frame written so far; packs with flags and avoids re-walking
+    /// `json_size_hint` per frame.
+    frame_hint: u32,
     needs_flush: bool,
     /// A keep-alive `ping` is in `control`, not written yet.
     ping_unsent: bool,
@@ -613,6 +628,7 @@ where
             ops: OpTable::Empty,
             control: ControlQueue::Empty,
             frame_buf: BytesMut::new(),
+            frame_hint: 0,
             needs_flush: false,
             ping_unsent: false,
             _error: PhantomData,
@@ -975,7 +991,7 @@ where
             OpTable::Empty => None,
             OpTable::One(op) => {
                 debug_assert!(op.stage.may_send());
-                match op.poll(cx, &mut self.frame_buf) {
+                match op.poll(cx, &mut self.frame_buf, &mut self.frame_hint) {
                     OpOutput::Next(text) => {
                         op.stage = op.stage.on(OpEvent::Next);
                         Some(text)
@@ -1013,7 +1029,7 @@ where
                     waker_arc.queued.store(false, Ordering::SeqCst);
                     let op_waker = Waker::from(Arc::clone(&waker_arc));
                     let mut op_cx = Context::from_waker(&op_waker);
-                    match op.poll(&mut op_cx, &mut self.frame_buf) {
+                    match op.poll(&mut op_cx, &mut self.frame_buf, &mut self.frame_hint) {
                         OpOutput::Next(text) => {
                             op.stage = op.stage.on(OpEvent::Next);
                             // Round-robin: move this slot to the back of the

@@ -137,14 +137,26 @@ impl SseStage {
 /// `event: next\ndata: <response>\n\n`. The serializer escapes every
 /// control character, so the JSON is one line. Writes into `buf` and splits
 /// off an immutable `Bytes` frame so subsequent frames reuse the buffer once
-/// the previous frame is dropped.
-pub(crate) fn next_event_into(buf: &mut BytesMut, response: &GraphQLResponseBody) -> Bytes {
-    let needed = 20 + response.json_size_hint();
+/// the previous frame is dropped. `frame_hint` avoids walking the response
+/// tree with `json_size_hint` on every frame after the first.
+pub(crate) fn next_event_into(
+    buf: &mut BytesMut,
+    frame_hint: &mut u32,
+    response: &GraphQLResponseBody,
+) -> Bytes {
+    let needed = if *frame_hint == 0 {
+        20 + response.json_size_hint()
+    } else {
+        *frame_hint as usize
+    };
     buf.reserve(needed);
     buf.extend_from_slice(b"event: next\ndata: ");
     response.write_json_bytes(|chunk| buf.extend_from_slice(chunk));
     buf.extend_from_slice(b"\n\n");
-    buf.split().freeze()
+    let frame = buf.split().freeze();
+    let len = u32::try_from(frame.len()).unwrap_or(u32::MAX);
+    *frame_hint = (*frame_hint).max(len);
+    frame
 }
 
 /// Keep-alive timer state for an event stream: avoids storing a ~144-byte
@@ -158,6 +170,9 @@ enum KeepAlive {
 /// The response body: the response stream as events.
 struct EventStreamBody {
     stage: SseStage,
+    /// Largest frame written so far; packs into `stage`'s padding and avoids
+    /// re-walking `json_size_hint` per frame.
+    frame_hint: u32,
     stream: Option<ResponseStream>,
     keep_alive: KeepAlive,
     shutdown: Option<Box<crate::shutdown::ShutdownWait>>,
@@ -172,7 +187,9 @@ impl EventStreamBody {
         match write {
             SseWrite::Nothing => None,
             SseWrite::Comment => Some(Bytes::from_static(COMMENT)),
-            SseWrite::Next => response.map(|r| next_event_into(&mut self.buf, r)),
+            SseWrite::Next => {
+                response.map(|r| next_event_into(&mut self.buf, &mut self.frame_hint, r))
+            }
             SseWrite::Complete => {
                 self.stream = None;
                 self.keep_alive = KeepAlive::Off;
@@ -274,6 +291,7 @@ pub(crate) fn response(
         keep_alive: keep_alive.map_or(KeepAlive::Off, KeepAlive::Pending),
         shutdown: shutdown.map(|s| Box::new(s.wait())),
         buf: BytesMut::new(),
+        frame_hint: 0,
     };
     let mut response = Response::new(Body::new(body));
     *response.status_mut() = StatusCode::OK;
@@ -330,8 +348,9 @@ mod tests {
     fn framing() {
         let response = GraphQLResponseBody::from_errors(vec![GraphQLError::new("a\nb")]);
         let mut buf = BytesMut::new();
+        let mut hint = 0;
         assert_eq!(
-            next_event_into(&mut buf, &response),
+            next_event_into(&mut buf, &mut hint, &response),
             "event: next\ndata: {\"errors\":[{\"message\":\"a\\nb\"}]}\n\n"
         );
         assert_eq!(COMPLETE, b"event: complete\ndata:\n\n");
