@@ -719,11 +719,7 @@ impl<'a> Graph<'a> {
                     .record
                     .take()
                     .expect("an idle stream has its record");
-                let was_sync = op.instrumentations.is_empty()
-                    && record
-                        .item_plan
-                        .as_ref()
-                        .is_some_and(crate::executor::CompiledItemPlan::is_always_sync);
+                let was_sync = op.inline_stream_batch(&record);
                 match start_stream_batch(op, record, cx) {
                     StepResult::Ready(done) => StepResult::Ready(Done::Stream(s, done)),
                     StepResult::Pending(fut) => {

@@ -6,6 +6,13 @@
 //! so they finish one poll after the fields that resolve at once; no timer
 //! is involved.
 
+/// `false`: the incremental executor takes its fast paths where it can.
+/// `tests/incremental_on_general.rs` re-runs this file with `true` (its own
+/// crate-root constant; this one is then unused).
+#[allow(dead_code)]
+const FORCE_GENERAL: bool = false;
+
+mod incremental_support;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -13,9 +20,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 
 use artemis_core::incremental::{ItemStream, item_stream};
-use artemis_core::{
-    ExecutionRequest, FieldError, SchemaBuilder, Stream, Value, execute_incremental,
-};
+use artemis_core::{ExecutionRequest, FieldError, SchemaBuilder, Stream, Value};
+use incremental_support::execute_incremental;
 
 /// Pending once (waking itself), then ready: a field that resolves one poll
 /// later than its synchronous siblings.

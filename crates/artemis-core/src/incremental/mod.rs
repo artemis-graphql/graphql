@@ -148,7 +148,7 @@ where
             INCREMENTAL_NOT_FOR_SUBSCRIPTIONS,
         )]));
     }
-    let analysis = analyse(&schema, &prepared);
+    let analysis = analyse(&schema, &prepared, &request.data);
     if let Some(analysis) = analysis {
         let index = prepared.index;
         let variables = prepared.variables;
@@ -180,8 +180,14 @@ where
 pub(crate) fn analyse(
     schema: &Schema,
     prepared: &crate::executor::PreparedOperation<'_>,
+    data: &crate::resolver::RequestData,
 ) -> Option<Analysis> {
-    if !schema.supports_incremental_delivery() || prepared.saw_incremental == Some(false) {
+    let forced = data
+        .get::<__private::IncrementalPathProbe>()
+        .is_some_and(|p| p.force_general);
+    if !schema.supports_incremental_delivery()
+        || (prepared.saw_incremental == Some(false) && !forced)
+    {
         return None;
     }
     let analysis = Analysis::of(prepared.operation, &prepared.fragments, &prepared.variables);
@@ -220,6 +226,7 @@ where
             unreachable!("prepare_operation selected an operation definition");
         };
         let fragments = index_fragments(&document);
+        let probe = data.get::<__private::IncrementalPathProbe>();
         let op = OpCtx {
             schema: &schema,
             source: Some(&query),
@@ -233,8 +240,88 @@ where
             operation_name: operation_name.as_deref(),
             analysis: &analysis,
             next_key: AtomicUsize::new(0),
+            general: probe.is_some_and(|p| p.force_general),
+            probe,
         };
         publish(&op, &root_value, dispatcher, &out).await;
     });
     ResponseStream::new(IncrementalStream::new(publisher, emitter))
+}
+
+/// Test support for checking the incremental fast paths against the general
+/// incremental executor. Not part of the public API: no stability
+/// guarantees.
+#[doc(hidden)]
+pub mod __private {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A fast path of the incremental executor that bypasses the general
+    /// one (see `tests/incremental_equivalence.rs`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[repr(usize)]
+    pub enum FastPath {
+        /// A list's items completed with a `CompiledItemPlan` (initial items
+        /// of a non-spine list, or a non-spine stream batch).
+        CompiledItems = 0,
+        /// A stream batch completed inside the poll that started it
+        /// (`start_stream_batch`, no boxed future).
+        InlineStreamBatch = 1,
+        /// An inline stream batch of leaf items
+        /// (`CompiledItemPlan::complete_leaf_items`, no `ExecCtx`).
+        LeafItems = 2,
+        /// A resolver-free deferred grouped field set completed inline
+        /// (`start_group_step`).
+        InlineGroup = 3,
+        /// A single-leaf deferred grouped field set whose resolver ran
+        /// detached (`start_group_step`).
+        SingleLeafGroup = 4,
+        /// A deferred grouped field set at the operation root that borrows
+        /// the root value (`ParentValue::Borrowed`).
+        BorrowedParent = 5,
+    }
+
+    const PATHS: usize = 6;
+
+    /// Inserted into [`ExecutionRequest::data`](crate::ExecutionRequest)
+    /// (with `RequestData::insert_arc`, keeping a handle), it counts the
+    /// fast paths an incremental execution took and can force the general
+    /// incremental executor everywhere (every fast path of the incremental
+    /// executor off, and the validation shortcut that skips the incremental
+    /// analysis ignored), so both can be compared on the same request.
+    #[derive(Debug, Default)]
+    pub struct IncrementalPathProbe {
+        /// Run everything on the general incremental executor.
+        pub force_general: bool,
+        taken: [AtomicUsize; PATHS],
+    }
+
+    impl IncrementalPathProbe {
+        /// A probe that leaves the choices to the executor.
+        pub fn observe() -> Self {
+            Self::default()
+        }
+
+        /// A probe that forces the general incremental executor.
+        pub fn force_general() -> Self {
+            Self {
+                force_general: true,
+                ..Self::default()
+            }
+        }
+
+        #[inline]
+        pub(crate) fn hit(&self, path: FastPath) {
+            self.taken[path as usize].fetch_add(1, Ordering::Relaxed);
+        }
+
+        /// How many times `path` was taken.
+        pub fn taken(&self, path: FastPath) -> usize {
+            self.taken[path as usize].load(Ordering::Relaxed)
+        }
+
+        /// How many times any fast path was taken.
+        pub fn any_taken(&self) -> usize {
+            self.taken.iter().map(|t| t.load(Ordering::Relaxed)).sum()
+        }
+    }
 }
