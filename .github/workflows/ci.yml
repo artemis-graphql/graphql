@@ -33,6 +33,8 @@ jobs:
       - name: Run Clippy with optional features
         run: |
           cargo clippy -p artemis-axum --all-targets --features graphiql -- -D warnings
+          cargo clippy -p artemis-axum --all-targets --features ws -- -D warnings
+          cargo clippy -p artemis-axum --all-targets --all-features -- -D warnings
           cargo clippy -p artemis-example-subgraph --all-targets --features graphiql -- -D warnings
           cargo clippy -p artemis-server --all-targets --features macros -- -D warnings
 
@@ -40,6 +42,13 @@ jobs:
       # examples/subgraph-macros); check the default feature set alone.
       - name: Check artemis-server without optional features
         run: cargo clippy -p artemis-server --all-targets -- -D warnings
+
+      # The workspace build unifies `artemis-axum/ws` on (the examples
+      # serve WebSocket); check the default set (SSE only) and no features.
+      - name: Check artemis-axum default and without features
+        run: |
+          cargo clippy -p artemis-axum --all-targets -- -D warnings
+          cargo clippy -p artemis-axum --all-targets --no-default-features -- -D warnings
 
       - name: Run unit and integration tests
         run: cargo test --workspace
@@ -50,7 +59,12 @@ jobs:
       - name: Run tests with optional features
         run: |
           cargo test -p artemis-axum --features graphiql
+          cargo test -p artemis-axum
+          cargo test -p artemis-axum --no-default-features
+          cargo test -p artemis-axum --all-features
           cargo test -p artemis-server --features macros
 
       - name: Verify benchmarks compile in profiling profile
-        run: cargo check --workspace --benches --profile profiling
+        run: |
+          cargo check --workspace --benches --profile profiling
+          cargo check -p artemis-axum --benches --features ws,sse --profile profiling
