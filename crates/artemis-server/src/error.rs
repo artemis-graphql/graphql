@@ -57,7 +57,7 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// An error returned by a resolver, entity resolver, or scalar.
 ///
-/// See the [module documentation](self) for how errors reach clients.
+/// See [`ErrorPolicy`] for how errors reach clients.
 ///
 /// `Error` deliberately does not implement [`std::error::Error`], so that
 /// every `std::error::Error` converts into it with `?`.
@@ -292,7 +292,17 @@ pub(crate) struct RegisteredMapper {
 }
 
 /// How a server turns [`Error`]s into GraphQL errors. Built by
-/// [`crate::ServerBuilder`]; see the [module documentation](self).
+/// [`crate::ServerBuilder`].
+///
+/// Public errors ([`Error::new`]) are sent as they are. For an internal
+/// error, the policy tries the error and then each error in its
+/// [`source`](std::error::Error::source) chain: [`FieldError`] and
+/// [`GraphQLError`] values stay public, then the mappers registered with
+/// [`crate::ServerBuilder::map_error`] and
+/// [`crate::ServerBuilder::error_mapper`] apply. An error nothing claims
+/// goes to [`crate::ServerBuilder::on_internal_error`] and reaches the
+/// client as `"Internal server error"` (code `INTERNAL_SERVER_ERROR`),
+/// unless [`crate::ServerBuilder::expose_internal_errors`] is on.
 #[derive(Clone, Default)]
 pub struct ErrorPolicy {
     mappers: Vec<RegisteredMapper>,

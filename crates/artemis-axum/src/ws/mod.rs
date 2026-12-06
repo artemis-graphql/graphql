@@ -112,7 +112,7 @@
 //!
 //! [`GraphQLWs::serve`] runs the protocol on any already-upgraded socket
 //! (a `Stream` and `Sink` of axum [`Message`]s), e.g. from your own axum
-//! handler with [`WebSocketUpgrade`](axum::extract::ws::WebSocketUpgrade)
+//! handler with [`axum::extract::ws::WebSocketUpgrade`]
 //! or an in-memory socket in tests.
 //!
 //! [`graphql-ws`]: https://github.com/enisdenjo/graphql-ws

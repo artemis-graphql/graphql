@@ -38,6 +38,12 @@
 //!   dataloaders per event. [`Server::execute`] answers a subscription
 //!   operation with a request error. Transports (WebSocket, SSE) drive the
 //!   response stream and close it by dropping it.
+//! - **Incremental delivery.** With
+//!   [`ServerBuilder::incremental_delivery`] (off by default), `@defer` and
+//!   `@stream` exist and [`Server::execute_incremental`] answers with the
+//!   initial result and then one payload per batch of deferred fragments
+//!   and streamed items; list fields registered with
+//!   [`ServerBuilder::list_stream`] produce their items as a stream.
 //! - **Errors.** Resolvers return [`Result<T, Error>`](Error); internal
 //!   errors are hidden from clients unless mapped ([`ToFieldError`],
 //!   [`ServerBuilder::error_mapper`]) or explicitly exposed.

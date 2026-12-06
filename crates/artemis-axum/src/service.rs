@@ -77,7 +77,7 @@ enum ContextHook {
 ///
 /// 1. negotiates the response from `Accept` (the `GraphiQL` page, with the
 ///    `graphiql` feature, for a GET without `query` that prefers
-///    `text/html`; else [`ResponseFormat::negotiate`]; `406` if neither
+///    `text/html`; else [`ResponseFormat::negotiate`](crate::ResponseFormat::negotiate); `406` if neither
 ///    `application/graphql-response+json` nor `application/json` is
 ///    acceptable);
 /// 2. decodes the parameters: GET and HEAD from the query string (a

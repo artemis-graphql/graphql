@@ -64,9 +64,11 @@ impl std::error::Error for MergeError {}
 /// payloads are merged over earlier ones.
 ///
 /// A single complete response (no incremental parts) merges to itself.
-/// The result compares with [`Server::execute`](artemis_server::Server::execute)'s
-/// response for the same request (which ignores `@defer` and `@stream`) —
-/// `data` always, errors up to order.
+/// The result has the same values as
+/// [`Server::execute`](artemis_server::Server::execute)'s response for the
+/// same request (which ignores `@defer` and `@stream`), up to the order of
+/// object keys and errors: a deferred fragment's fields are merged after
+/// the keys already present, as a client merging the payloads does.
 ///
 /// It also checks the payloads' protocol: the first payload carries
 /// `data`, later ones do not; every result and completion refers to a
