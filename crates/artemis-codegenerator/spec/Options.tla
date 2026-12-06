@@ -23,7 +23,8 @@
 \* option says), "ignored" (accepted, output unchanged) or "both" (the
 \* option given twice is emitted twice).
 
-Options == {"scalar", "map_type", "rename_type", "resolve", "extra_field", "type_attribute"}
+Options == {"scalar", "map_type", "rename_type", "resolve", "extra_field", "type_attribute",
+            "subscription_event"}
 Targets == {"missing", "builtin", "scalar", "enum", "input", "interface", "union",
             "object", "mapped", "rootBare", "rootStruct", "subscription"}
 Objects == {"object", "mapped", "rootBare", "rootStruct", "subscription"}
@@ -44,6 +45,8 @@ Outcome ==
       [] option = "type_attribute" ->
             IF target \in {"enum", "input", "interface", "union", "object", "rootStruct"}
             THEN "effect" ELSE "error"
+      \* `validate_config`: a per-event step belongs to a subscription root field
+      [] option = "subscription_event" -> IF target = "subscription" THEN "effect" ELSE "error"
 
 Init ==
     /\ option \in Options /\ target \in Targets /\ twice \in BOOLEAN
@@ -63,4 +66,5 @@ LaterReplacesEarlier == outcome # "both"
 ProbeError == outcome # "error"
 ProbeEffect == ~(outcome = "effect" /\ option = "type_attribute")
 ProbeSubscription == ~(outcome = "effect" /\ target = "subscription")
+ProbeEventStep == ~(outcome = "effect" /\ option = "subscription_event")
 =============================================================================

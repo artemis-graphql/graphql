@@ -22,6 +22,10 @@ type Mutation {
 "Subscription root fields are generated as subscribe resolvers returning event streams."
 type Subscription {
   person(id: ID!): Person
+  "Configured with a per-event step: the stream carries `Person` events, each mapped to a greeting."
+  greetings(polite: Boolean = false): String!
+  "An async per-event step without arguments."
+  names: String!
 }
 
 interface Node {

@@ -1,0 +1,53 @@
+error[E0053]: method `greetings` has an incompatible type for trait
+  --> tests/ui/mistyped_subscription.rs:27:10
+   |
+27 |     ) -> Result<EventStream<String>, Error> {
+   |          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `Person`, found `std::string::String`
+   |
+note: type in trait
+  --> tests/ui/../snapshots/behaviour.rs
+   |
+   |     ) -> Result<EventStream<Person>, Error>;
+   |          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = note: expected signature `fn(&Resolvers, &Ctx<'_>, SubscriptionGreetingsArgs) -> Result<Pin<Box<(dyn Stream<Item = Result<Person, artemis_server::Error>> + Send + 'static)>>, Error>`
+              found signature `fn(&Resolvers, &Ctx<'_>, SubscriptionGreetingsArgs) -> Result<Pin<Box<(dyn Stream<Item = Result<std::string::String, artemis_server::Error>> + Send + 'static)>>, Error>`
+help: change the output type to match the trait
+   |
+27 -     ) -> Result<EventStream<String>, Error> {
+27 +     ) -> Result<Pin<Box<(dyn Stream<Item = Result<Person, artemis_server::Error>> + Send + 'static)>>, artemis_server::Error> {
+   |
+
+error[E0053]: method `names_event` has an incompatible type for trait
+  --> tests/ui/mistyped_subscription.rs:35:66
+   |
+35 |     fn names_event(&self, _: &Ctx<'_>, event: schema::Person) -> schema::ResolverFuture<schema::Person> {
+   |                                                                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `std::string::String`, found `Person`
+   |
+note: type in trait
+  --> tests/ui/../snapshots/behaviour.rs
+   |
+   |     fn names_event(&self, ctx: &Ctx<'_>, event: Person) -> ResolverFuture<String>;
+   |                                                            ^^^^^^^^^^^^^^^^^^^^^^
+   = note: expected signature `fn(&Resolvers, &Ctx<'_>, Person) -> Pin<Box<(dyn Future<Output = Result<std::string::String, artemis_server::Error>> + Send + 'static)>>`
+              found signature `fn(&Resolvers, &Ctx<'_>, Person) -> Pin<Box<(dyn Future<Output = Result<Person, artemis_server::Error>> + Send + 'static)>>`
+help: change the output type to match the trait
+   |
+35 -     fn names_event(&self, _: &Ctx<'_>, event: schema::Person) -> schema::ResolverFuture<schema::Person> {
+35 +     fn names_event(&self, _: &Ctx<'_>, event: schema::Person) -> Pin<Box<(dyn Future<Output = Result<std::string::String, artemis_server::Error>> + Send + 'static)>> {
+   |
+
+error[E0046]: not all trait items implemented, missing: `greetings_event`
+  --> tests/ui/mistyped_subscription.rs:14:1
+   |
+14 |   impl schema::SubscriptionResolvers for Resolvers {
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ missing `greetings_event` in implementation
+   |
+  ::: tests/ui/../snapshots/behaviour.rs
+   |
+   | /     fn greetings_event(
+   | |         &self,
+   | |         ctx: &Ctx<'_>,
+   | |         event: Person,
+   | |         args: SubscriptionGreetingsArgs,
+   | |     ) -> Result<String, Error>;
+   | |_______________________________- `greetings_event` from trait
