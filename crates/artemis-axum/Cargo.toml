@@ -75,3 +75,13 @@ required-features = ["ws", "sse"]
 [[bench]]
 name = "incremental"
 harness = false
+
+[[bench]]
+name = "incremental_transport"
+harness = false
+required-features = ["ws", "sse"]
+
+[[bench]]
+name = "incremental_allocs"
+harness = false
+required-features = ["ws", "sse"]
