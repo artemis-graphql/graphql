@@ -72,13 +72,39 @@ pub(crate) struct FragmentRecord {
     pub(crate) parent: Option<usize>,
 }
 
+/// Parent object value held by a deferred grouped field set: borrowed from
+/// `root_value` at the operation root (zero cloning) or shared across sibling
+/// groups on a nested object via `Arc`.
+#[derive(Clone)]
+pub(crate) enum ParentValue<'a> {
+    Borrowed(&'a Value),
+    Shared(Arc<Value>),
+}
+
+impl ParentValue<'_> {
+    #[inline]
+    pub(crate) fn as_ref(&self) -> &Value {
+        match self {
+            Self::Borrowed(v) => v,
+            Self::Shared(v) => v,
+        }
+    }
+}
+
+/// Parent object value passed into [`execute_selection`]: avoids allocating an
+/// `Arc` unless the selection set actually creates deferred groups.
+enum ParentArg<'a> {
+    Root(&'a Value),
+    Owned(Value),
+}
+
 /// A deferred grouped field set discovered by a unit: the fields of one
 /// object that belong to the same set of deferred fragments.
 pub(crate) struct GroupRecord<'a> {
     pub(crate) fragments: Vec<usize>,
     pub(crate) path: Vec<PathSegment>,
     pub(crate) parent_type: &'a ObjectType,
-    pub(crate) parent_value: Value,
+    pub(crate) parent_value: ParentValue<'a>,
     pub(crate) fields: GroupedFields<'a>,
     pub(crate) defer_set: DeferSet,
     pub(crate) defer_map: DeferMap,
@@ -273,7 +299,7 @@ pub(crate) async fn run_initial<'a>(op: &'a OpCtx<'a>, root_value: &'a Value) ->
     let result = execute_selection(
         &unit,
         root_type,
-        root_value,
+        ParentArg::Root(root_value),
         &[(&op.operation.selection_set, None)],
         &[],
         &DeferSet::default(),
@@ -321,7 +347,7 @@ pub(crate) async fn run_group<'a>(op: &'a OpCtx<'a>, record: GroupRecord<'a>) ->
     let result = execute_fields(
         &unit,
         parent_type,
-        &parent_value,
+        parent_value.as_ref(),
         fields,
         &path,
         &defer_set,
@@ -641,10 +667,10 @@ fn same_tag(a: Option<&Usage>, b: Option<&Usage>) -> bool {
 fn execute_selection<'x, 'a: 'x>(
     u: &'x Unit<'a>,
     object_type: &'a ObjectType,
-    parent_value: &'x Value,
+    parent: ParentArg<'a>,
     inputs: &[(&'a ast::SelectionSet, Option<Usage>)],
-    path: &[PathSegment],
-    defer_set: &DeferSet,
+    path: &'x [PathSegment],
+    defer_set: &'x DeferSet,
     mut defer_map: DeferMap,
     serial: bool,
 ) -> BoxFuture<'x, Result<OrderedMap<String, Value>, NullBubble>> {
@@ -662,6 +688,37 @@ fn execute_selection<'x, 'a: 'x>(
         }));
         defer_map.insert(usage, key);
     }
+    if plan.deferred.is_empty() {
+        return match parent {
+            ParentArg::Root(root_value) => execute_fields(
+                u,
+                object_type,
+                root_value,
+                plan.current,
+                path,
+                defer_set,
+                &defer_map,
+                serial,
+            ),
+            ParentArg::Owned(value) => Box::pin(async move {
+                execute_fields(
+                    u,
+                    object_type,
+                    &value,
+                    plan.current,
+                    path,
+                    defer_set,
+                    &defer_map,
+                    serial,
+                )
+                .await
+            }),
+        };
+    }
+    let shared_parent = match parent {
+        ParentArg::Root(root_value) => ParentValue::Borrowed(root_value),
+        ParentArg::Owned(value) => ParentValue::Shared(Arc::new(value)),
+    };
     for (set, fields) in plan.deferred {
         let mut fragments: Vec<usize> = set
             .iter()
@@ -678,22 +735,37 @@ fn execute_selection<'x, 'a: 'x>(
             fragments,
             path: path.to_vec(),
             parent_type: object_type,
-            parent_value: parent_value.clone(),
+            parent_value: shared_parent.clone(),
             fields,
             defer_set: set,
             defer_map: defer_map.clone(),
         }));
     }
-    execute_fields(
-        u,
-        object_type,
-        parent_value,
-        plan.current,
-        path,
-        defer_set,
-        &defer_map,
-        serial,
-    )
+    match shared_parent {
+        ParentValue::Borrowed(root_value) => execute_fields(
+            u,
+            object_type,
+            root_value,
+            plan.current,
+            path,
+            defer_set,
+            &defer_map,
+            serial,
+        ),
+        ParentValue::Shared(arc) => Box::pin(async move {
+            execute_fields(
+                u,
+                object_type,
+                &arc,
+                plan.current,
+                path,
+                defer_set,
+                &defer_map,
+                serial,
+            )
+            .await
+        }),
+    }
 }
 
 /// Execute grouped fields of one object (concurrently, or serially for a
@@ -1207,7 +1279,7 @@ fn complete_object<'x, 'a: 'x>(
         execute_selection(
             u,
             object_type,
-            &value,
+            ParentArg::Owned(value),
             &inputs,
             &path,
             &defer_set,
