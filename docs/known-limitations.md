@@ -1,0 +1,115 @@
+# Known limitations and what is unverified
+
+Artemis has not been released. This page collects, as of milestone 8, what
+is known not to work, what was deliberately left out, and what was written
+without being checked against an external source or tool. The numbers in
+parentheses are the pull requests that describe each item. Some conformance
+statements in the crate docs refer to suites that were *ported* into this
+repository rather than run as published. Read them with this page in mind.
+
+## Conformance and interoperability
+
+- **Federation composition was never run.** `rover` was not available while
+  the federation crate and the example subgraph were built. Composition with
+  `rover supergraph compose`, and execution through a real router, have not
+  been run (#16, #20). The `rover_composes` test in
+  `examples/subgraph/tests/end_to_end.rs` is `#[ignore]`d. Run it by hand
+  where `rover` is installed:
+  `cargo test -p artemis-example-subgraph --test end_to_end -- --ignored`.
+- **The Apollo subgraph compatibility suite** was ported as in-process checks
+  of its `products` subgraph. It was not run as the real harness. `ftv1`
+  inline tracing is not implemented (#16).
+- **Composition-only rules are out of scope.** `@external` is enforced only
+  on top-level `@requires` / `@provides` fields, and only in Federation 2
+  (#16).
+- **Router behaviour with `@defer`** in subgraph responses comes from memory
+  of Apollo Router's documentation. It was not verified against a source
+  (#39).
+- **Incremental delivery (`@defer` / `@stream`)** follows the current
+  `pending` / `incremental` / `completed` format as graphql-js 17 produces
+  it. The graphql-js 17 `defer`/`stream` test expectations, validation
+  messages and multipart framing were written from memory, not from
+  vendored or fetched sources (#39). #40 corrected the test-file headers
+  against graphql-js 17 and the RFC. It is not clear whether every
+  expectation was re-checked.
+- **WebSocket and SSE protocols.** The `graphql-transport-ws` close codes
+  and init timeout, and the GraphQL over SSE framing and keep-alive, were
+  first written from memory (#36). They were later checked against the
+  fetched graphql-ws and graphql-sse sources (#37). The RFC 6455 details
+  quoted in the code are from memory (#37).
+- **GraphQL over HTTP.** Rules were quoted from the draft as fetched on
+  2026-12-05 (#22). The optional `422` and `294` behaviours were not adopted
+  (#22).
+- **graphql-js ports are partial.** The subscription ports skip the
+  JavaScript-only cases, and the PRs list deliberate deviations (#32).
+
+## Not implemented
+
+- SSE *single connection* mode, the legacy `subscriptions-transport-ws`
+  protocol, WebSocket compression, `Last-Event-ID` resumption, and HTTP/2
+  extended CONNECT (#36).
+- Directive wirings cover the `FIELD_DEFINITION` and `OBJECT` locations only
+  (#18).
+- `artemis-macros` checks types only syntactically, and nullability
+  leniently. Nested `@key` fields are checked only at the top level. With no
+  schema configured, nothing is checked. There is no output-object derive
+  (#24).
+- `artemis-codegenerator` does not reflect directives other than
+  federation's, `@deprecated` and `@oneOf` in generated code. It does not
+  check types replaced with `map_type`, and its output is rustfmt-like, not
+  rustfmt-identical (#26). It has no typed client-side query builders (see
+  [testing](testing.md)).
+- Introspection cannot be turned off. There is no builder option. An
+  instrumentation's `on_validate_end` can reject `__schema` and `__type`
+  selections (see [instrumentation and limits](limits.md)).
+- The GraphiQL page loads GraphiQL from unpkg (#20).
+- `Shutdown` has no awaitable drain. The WebSocket init timeout does not
+  bound an async init hook (#37).
+
+## Known bugs and behaviours
+
+- **There is no default execution depth limit. A deep valid document can
+  overflow the stack.** The parser caps nesting at 256 per definition, but
+  execution recurses with the document. Nesting about 120 levels deep
+  overflows a 2 MiB thread in a debug build. A validated chain of about
+  1,000 fragments overflows in release (#44). The guard is opt-in: install
+  `MaxDepthInstrumentation` (see [instrumentation and limits](limits.md)).
+- **Siblings are not cancelled when a null propagates.** Sibling fields that
+  are still pending run to completion and report their own errors. Changing
+  this would change responses, so #44 left it as is.
+- **A `DataLoader` outside the request's registry is never dispatched.** A
+  load on it waits forever. This is documented and accepted
+  (`ProbeForeignLoaderStuck`, #19), and it also applies to a subscription's
+  scope (#33).
+- A custom `BatchDispatcher` must not report `is_active() == false` while it
+  can still receive keys (#35).
+- A GET request whose document defines a mutation next to the selected
+  query is parsed twice (#20, #22, #29).
+- The macros' SDL cache keys files by modification time and size, and does
+  not notice a file added to a schema directory (#25).
+- The trybuild UI tests fail when `CARGO_TARGET_DIR` is set to a custom
+  directory (#24).
+
+## Verification limits
+
+- **The TLA+ models are small.** For example, the dataloader model is
+  bounded to 1 batch, 2 slots and 2 futures, and it does not model weak
+  memory effects beyond the fences (#12). A federation model run with 4
+  applications did not finish (#17). The larger `Publisher.tla` bound was
+  still running when its session ended (#40). No model covers the
+  null-propagation and fragment-cycle fixes of #44.
+- **The differential tests do not cover** multi-threaded runtimes, resolver
+  panics on the inline paths, federation entities under `@defer` (there is
+  only a targeted test), or invalid and cyclic generated documents (#43,
+  #44).
+- **CI uses the latest stable Rust.** The trybuild `.stderr` snapshots were
+  recorded with 1.100.0, so a newer compiler can change them (#24, #26).
+  The minimum supported Rust version is checked separately (see the
+  [README](../README.md#minimum-supported-rust-version)).
+- **The benchmarks only compile in CI. They are never run there.** Every
+  number in the pull requests was measured on a developer machine. There
+  are no comparative benchmarks against other GraphQL implementations in
+  this repository (#36).
+- A boxed async future stores the user's future twice
+  (rust-lang/rust#62958). Fixing that would need `unsafe` or a new
+  dependency (#28).

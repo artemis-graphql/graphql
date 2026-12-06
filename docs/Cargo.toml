@@ -1,0 +1,24 @@
+[package]
+name = "artemis-docs"
+description = "Compiles and tests every Rust code block of the repository's documentation (README.md and docs/*.md); not published"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+# The guides' examples use every crate; as a `publish = false` crate these
+# are plain dependencies, available to the doc tests.
+[dependencies]
+artemis-axum = { workspace = true, features = ["sse", "ws"] }
+artemis-codegenerator = { workspace = true }
+artemis-core = { workspace = true }
+artemis-dataloader = { workspace = true }
+artemis-federation = { workspace = true }
+artemis-parser = { workspace = true }
+artemis-server = { workspace = true, features = ["macros"] }
+artemis-test = { workspace = true, features = ["ws"] }
+axum = { workspace = true, features = ["http1", "tokio"] }
+tokio = { workspace = true, features = ["net"] }

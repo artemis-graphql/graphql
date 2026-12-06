@@ -1,0 +1,99 @@
+# Testing with `artemis-test`
+
+`artemis-test` is a dev-dependency for testing subgraphs. It runs requests
+in process against a `Server`, asserts on the response with failure
+messages that show it, and decodes HTTP, SSE, multipart and WebSocket
+responses back into the same `TestResponse` type. The runtime crates do
+not depend on it.
+
+```toml
+[dev-dependencies]
+artemis-test = { version = "0.1.0", features = ["ws"] } # or "axum", or none
+```
+
+## Requests and assertions
+
+```rust
+use artemis_server::{Error, Server, Value};
+use artemis_test::{ExpectedError, Tester};
+
+#[derive(Debug, PartialEq)]
+struct Viewer(&'static str);
+
+let server = Server::builder()
+    .sdl("type Query { me: String! items: [Int!]! fail: Int }")
+    .query("me", |ctx| Ok(ctx.try_data::<Viewer>()?.0))
+    .query("items", |_| Ok(vec![1, 2, 3]))
+    .query("fail", |_| -> Result<Value, Error> { Err(Error::new("nope").with_code("TEAPOT")) })
+    .build()
+    .unwrap();
+let tester = Tester::new(server);
+
+let r = tester.query("{ me items }").data(Viewer("ada")).execute_blocking();
+r.assert_ok();
+assert_eq!(r.get::<String>("me"), "ada");          // typed, by dotted path
+assert_eq!(r.get::<i64>("items.2"), 3);            // digits index lists
+assert_eq!(r.list_at("items").len(), 3);
+r.assert_at("items", "[1,2,3]");                  // JSON comparison
+
+tester
+    .execute_blocking("{ fail items }")
+    .assert_error(ExpectedError::message("nope").path("fail").code("TEAPOT"))
+    .assert_data(r#"{"fail":null,"items":[1,2,3]}"#);
+```
+
+When an assertion fails, it panics at the caller's line. The message says
+what differed and includes the whole response, for example:
+
+```text
+expected no errors, got 1:
+  [0] "nope" at `fail` extensions {"code":"TEAPOT"}
+response: {"errors":[{"message":"nope","locations":[{"line":1,"column":3}],"path":["fail"],"extensions":{"code":"TEAPOT"}}],"data":{"fail":null,"items":[1,2,3]}}
+```
+
+`ExpectedError::message` matches exactly, and `containing` matches a
+substring. `.path` and `.code` are optional. `assert_errors` checks the
+whole list in order.
+
+## Federation, streams and transports
+
+- `tester.entities([Rep::new("Product").field("upc", "1")], "... on
+  Product { name }")` sends `_entities`. `tester.assert_subgraph_sdl(&[SDL])`
+  checks `_service { sdl }` and the federation additions (see
+  [federation](federation.md)).
+- `subscribe()` and `execute_incremental()` return a `TestStream`. With it
+  you can `take(n)`, `collect()`, or `collect_incremental()`, which checks
+  the protocol and merges the payloads. `next_ready()`, `drain_ready()`
+  and `assert_nothing_ready()` poll without waiting, so a test can check
+  that nothing was sent before an event, with no timers (see
+  [subscriptions](subscriptions.md)).
+- `block_on` is a dependency-free executor for plain `#[test]` functions.
+  The core, dataloader and server crates need no runtime. Everything also
+  works with `.await` under `#[tokio::test]`.
+- With the `axum` feature, `http::HttpTester` wraps any `artemis-axum`
+  service or axum `Router`. It provides `post`/`get` builders, status and
+  header assertions, `graphql()` to decode the body, `sse_responses()`,
+  `sse()` for reading events as they arrive, and `multipart()`. With the
+  `ws` feature, `ws::WsClient` speaks `graphql-transport-ws` over an
+  in-memory socket.
+
+The three examples' tests use all of this. `examples/subgraph/tests`
+cover the HTTP, SSE and WebSocket paths in process. The equivalence tests
+in `examples/subgraph-macros` and `examples/subgraph-codegen` compare
+`TestResponse`s across the three implementations.
+
+## Typed client queries
+
+There are no typed client-side query builders. A test writes the query
+as a string, and `get::<T>` decodes what it needs. Generating builders from
+the schema (selection sets per type, fragments on abstract types, typed
+arguments) is a larger feature than this crate's scope, so it was left
+out.
+
+## Overhead
+
+`cargo bench -p artemis-test --bench overhead_allocs` prints allocations
+per operation. `Tester::execute` allocates as much as `Server::execute`
+(it moves the response). `collect_incremental` clones the payloads for the
+merge, so it allocates about twice as much as draining the stream. The
+`overhead` criterion bench measures the time.

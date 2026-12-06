@@ -1,0 +1,24 @@
+# Artemis guides
+
+Start with [getting started](getting-started.md). Every Rust code block in
+these guides is compiled and run as a doc test of the unpublished
+`artemis-docs` crate (`cargo test -p artemis-docs --doc`).
+
+- [Getting started](getting-started.md): a subgraph from SDL to HTTP.
+- [Schema-first resolvers](resolvers.md): the runtime API, macros and code
+  generation.
+- [Dataloaders](dataloaders.md): batching and caching per request.
+- [Federation](federation.md): entities, `_service`, and what was and was
+  not verified.
+- [Errors](errors.md): public and internal errors, mapping and masking.
+- [Custom scalars and directives](scalars-and-directives.md).
+- [Subscriptions](subscriptions.md): streams, WebSocket and SSE.
+- [`@defer` and `@stream`](incremental-delivery.md): incremental delivery
+  in process and over multipart HTTP.
+- [Instrumentation and limits](limits.md): depth and complexity limits,
+  transport limits, custom instrumentation.
+- [Testing with `artemis-test`](testing.md).
+- [Performance and profiling](performance.md).
+- [Model-checked state machines](specs.md): the TLA+ specs and how to
+  re-run them.
+- [Known limitations and what is unverified](known-limitations.md).
