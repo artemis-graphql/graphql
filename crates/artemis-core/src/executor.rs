@@ -5503,6 +5503,43 @@ impl<'a> CompiledItemPlan<'a> {
         }
         Self(CompiledItemPlanInner::General { pre_resolved: None })
     }
+
+    /// `true` when completing items with this plan is statically guaranteed
+    /// never to suspend (no custom resolvers, abstract types, or nested lists).
+    pub(crate) fn is_always_sync(&self) -> bool {
+        match &self.0 {
+            CompiledItemPlanInner::Leaf { .. } => true,
+            CompiledItemPlanInner::Object { collected, .. } => fields_always_sync(collected),
+            CompiledItemPlanInner::General { .. } => false,
+        }
+    }
+}
+
+fn fields_always_sync(collected: &[CollectedField<'_>]) -> bool {
+    collected.iter().all(|cf| {
+        if cf.resolver.is_some() {
+            return false;
+        }
+        if cf.is_introspection {
+            return cf.field_name == "__typename";
+        }
+        let Some(fd) = cf.field_def else {
+            return true;
+        };
+        match fd.ty.nullable_type() {
+            TypeRef::Named(_) => match cf.named_return_type {
+                Some(TypeDef::Scalar(_) | TypeDef::Enum(_) | TypeDef::InputObject(_)) | None => {
+                    true
+                }
+                Some(TypeDef::Object(_)) => cf
+                    .child_collected
+                    .as_deref()
+                    .is_some_and(fields_always_sync),
+                Some(TypeDef::Interface(_) | TypeDef::Union(_)) => false,
+            },
+            TypeRef::List(_) | TypeRef::NonNull(_) => false,
+        }
+    })
 }
 
 /// Completed items of one non-spine stream batch (or initial list prefix).

@@ -40,10 +40,10 @@ use futures_core::Stream;
 
 use crate::dispatch::{BatchDispatcher, DispatchDriver};
 use crate::error::{GraphQLError, PathSegment};
-use crate::executor::ExecutionResponse;
+use crate::executor::{ExecutionResponse, StepResult};
 use crate::incremental::exec::{
     BatchEnd, GroupDone, GroupRecord, NewRecord, OpCtx, StreamDone, StreamRecord, run_group,
-    run_initial, run_stream_batch,
+    run_initial, start_stream_batch,
 };
 use crate::incremental::lifecycle::{
     PublisherEvent, PublisherPhase, RecordEvent, RecordPhase, publisher_transition,
@@ -578,10 +578,6 @@ impl<'a> Graph<'a> {
         if self.streams[s].phase != RecordPhase::Executing {
             return;
         }
-        let id = self.streams[s]
-            .id
-            .clone()
-            .expect("released streams have ids");
         let StreamDone {
             record,
             items,
@@ -592,27 +588,42 @@ impl<'a> Graph<'a> {
         } = done;
         self.payload.extend_extensions(extensions);
         if !items.is_empty() {
-            self.payload.deliver_items(id.clone(), items, errors);
+            let id = self.streams[s]
+                .id
+                .as_deref()
+                .expect("released streams have ids")
+                .to_owned();
+            self.payload.deliver_items(id, items, errors);
         }
-        self.add_records(records, Owner::Delivered);
+        if !records.is_empty() {
+            self.add_records(records, Owner::Delivered);
+        }
         match end {
             BatchEnd::More => {
                 self.streams[s].record = Some(record);
                 self.resume.push(s);
             }
             BatchEnd::Exhausted => {
+                let id = self.streams[s]
+                    .id
+                    .take()
+                    .expect("released streams have ids");
                 step(&mut self.streams[s].phase, RecordEvent::Deliver);
                 self.payload.complete(id, Vec::new());
             }
             BatchEnd::Failed(errors) => {
+                let id = self.streams[s]
+                    .id
+                    .take()
+                    .expect("released streams have ids");
                 step(&mut self.streams[s].phase, RecordEvent::Fail);
                 self.payload.complete(id, errors);
             }
         }
     }
 
-    fn handle(&mut self, done: Vec<Done<'a>>) {
-        for d in done {
+    fn handle(&mut self, done: &mut Vec<Done<'a>>) {
+        for d in done.drain(..) {
             match d {
                 Done::Group(g, result) => self.group_done(g, result),
                 Done::Stream(s, result) => self.stream_done(s, result),
@@ -620,45 +631,61 @@ impl<'a> Graph<'a> {
         }
     }
 
-    fn task_future(&mut self, op: &'a OpCtx<'a>, task: Task) -> BoxFuture<'a, Done<'a>> {
+    /// Start `task` and poll it once with `cx`. Returns `StepResult::Ready`
+    /// when it finishes immediately (avoiding `BoxFuture` allocation for
+    /// synchronous stream batches), or `StepResult::Pending` when it awaits.
+    fn start_and_poll_task(
+        &mut self,
+        op: &'a OpCtx<'a>,
+        task: Task,
+        cx: &mut Context<'_>,
+    ) -> StepResult<'a, Done<'a>> {
         match task {
             Task::Group(g) => {
                 let record = self.groups[g]
                     .record
                     .take()
                     .expect("a started group has its record");
-                Box::pin(async move { Done::Group(g, run_group(op, record).await) })
+                let mut fut: BoxFuture<'a, Done<'a>> =
+                    Box::pin(async move { Done::Group(g, run_group(op, record).await) });
+                match fut.as_mut().poll(cx) {
+                    Poll::Ready(output) => StepResult::Ready(output),
+                    Poll::Pending => StepResult::Pending(fut),
+                }
             }
             Task::Stream(s) => {
                 let record = self.streams[s]
                     .record
                     .take()
                     .expect("an idle stream has its record");
-                Box::pin(async move { Done::Stream(s, run_stream_batch(op, record).await) })
+                let was_sync = op.instrumentations.is_empty()
+                    && record
+                        .item_plan
+                        .as_ref()
+                        .is_some_and(crate::executor::CompiledItemPlan::is_always_sync);
+                match start_stream_batch(op, record, cx) {
+                    StepResult::Ready(done) => StepResult::Ready(Done::Stream(s, done)),
+                    StepResult::Pending(fut) => {
+                        let mut wrapped: BoxFuture<'a, Done<'a>> =
+                            Box::pin(async move { Done::Stream(s, fut.await) });
+                        if was_sync {
+                            // `start_stream_batch` already polled the underlying
+                            // `ItemStream` with `cx` and got `Poll::Pending`.
+                            StepResult::Pending(wrapped)
+                        } else {
+                            match wrapped.as_mut().poll(cx) {
+                                Poll::Ready(output) => StepResult::Ready(output),
+                                Poll::Pending => StepResult::Pending(wrapped),
+                            }
+                        }
+                    }
+                }
             }
         }
     }
 }
 
 type Running<'a> = Vec<(Task, BoxFuture<'a, Done<'a>>)>;
-
-/// Poll every running unit once; the ones that finished.
-async fn poll_once<'a>(running: &mut Running<'a>) -> Vec<Done<'a>> {
-    std::future::poll_fn(|cx| {
-        let mut done = Vec::new();
-        let mut i = 0;
-        while i < running.len() {
-            if let Poll::Ready(output) = running[i].1.as_mut().poll(cx) {
-                drop(running.remove(i));
-                done.push(output);
-            } else {
-                i += 1;
-            }
-        }
-        Poll::Ready(done)
-    })
-    .await
-}
 
 /// Polls every running unit; ready with all that finished in one poll (and
 /// hands the rest back).
@@ -721,6 +748,9 @@ pub(crate) async fn publish<'a>(
     out.emit(payload).await;
 
     let mut running: Running<'a> = Vec::new();
+    let mut to_start_buf: Vec<Task> = Vec::new();
+    let mut resume_buf: Vec<usize> = Vec::new();
+    let mut done_buf: Vec<Done<'a>> = Vec::new();
     loop {
         // A stream with a ready item resumes right away, so the units
         // waiting on loads are never all pending at once and the driver
@@ -735,24 +765,46 @@ pub(crate) async fn publish<'a>(
         {
             d.dispatch().await;
         }
-        for s in std::mem::take(&mut graph.resume) {
-            if graph.streams[s].phase == RecordPhase::Executing {
-                graph.to_start.push(Task::Stream(s));
+        if !graph.resume.is_empty() {
+            std::mem::swap(&mut resume_buf, &mut graph.resume);
+            for s in resume_buf.drain(..) {
+                if graph.streams[s].phase == RecordPhase::Executing {
+                    graph.to_start.push(Task::Stream(s));
+                }
             }
         }
         // Start released work and run it as far as it goes without waiting:
         // whatever completes right away goes in this payload.
         while !graph.to_start.is_empty() {
-            for task in std::mem::take(&mut graph.to_start) {
-                // A record cancelled after it was queued (in the same
-                // poll) is not started: it holds no work any more (I-1).
-                if graph.task_live(task) {
-                    running.push((task, graph.task_future(op, task)));
+            std::mem::swap(&mut to_start_buf, &mut graph.to_start);
+            std::future::poll_fn(|cx| {
+                let mut i = 0;
+                while i < running.len() {
+                    if let Poll::Ready(output) = running[i].1.as_mut().poll(cx) {
+                        drop(running.remove(i));
+                        done_buf.push(output);
+                    } else {
+                        i += 1;
+                    }
                 }
+                for task in to_start_buf.drain(..) {
+                    // A record cancelled after it was queued (in the same
+                    // poll) is not started: it holds no work any more (I-1).
+                    if !graph.task_live(task) {
+                        continue;
+                    }
+                    match graph.start_and_poll_task(op, task, cx) {
+                        StepResult::Ready(output) => done_buf.push(output),
+                        StepResult::Pending(fut) => running.push((task, fut)),
+                    }
+                }
+                Poll::Ready(())
+            })
+            .await;
+            graph.handle(&mut done_buf);
+            if !running.is_empty() {
+                running.retain(|(task, _)| graph.task_live(*task));
             }
-            let done = poll_once(&mut running).await;
-            graph.handle(done);
-            running.retain(|(task, _)| graph.task_live(*task));
         }
         let has_next = graph.has_next();
         if graph.payload.has_entries() || !has_next {
@@ -776,7 +828,7 @@ pub(crate) async fn publish<'a>(
             !running.is_empty(),
             "incremental publisher: work is pending but nothing runs"
         );
-        let (rest, done) = drive(
+        let (rest, mut done) = drive(
             NextCompletions {
                 running: Some(running),
             },
@@ -784,10 +836,12 @@ pub(crate) async fn publish<'a>(
         )
         .await;
         running = rest;
-        graph.handle(done);
+        graph.handle(&mut done);
         // Drop the work of everything cancelled meanwhile (and its async
         // item streams) right away.
-        running.retain(|(task, _)| graph.task_live(*task));
+        if !running.is_empty() {
+            running.retain(|(task, _)| graph.task_live(*task));
+        }
     }
 }
 

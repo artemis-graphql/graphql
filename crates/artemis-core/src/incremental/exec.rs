@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll};
 
 use artemis_parser as ast;
 
@@ -361,6 +362,97 @@ pub(crate) struct StreamDone<'a> {
     pub(crate) extensions: OrderedMap<String, Value>,
     pub(crate) end: BatchEnd,
     pub(crate) records: Vec<NewRecord<'a>>,
+}
+
+/// Poll the next batch of a stream inline when uninstrumented, its item plan
+/// is statically synchronous, and its source is already ready (zero `BoxFuture`
+/// allocation). Returns `StepResult::Ready(done)` on immediate completion, or
+/// `StepResult::Pending(fut)` when the source is pending or items may suspend.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn start_stream_batch<'a>(
+    op: &'a OpCtx<'a>,
+    mut record: StreamRecord<'a>,
+    cx: &mut Context<'_>,
+) -> StepResult<'a, StreamDone<'a>> {
+    if !op.instrumentations.is_empty()
+        || !record
+            .item_plan
+            .as_ref()
+            .is_some_and(CompiledItemPlan::is_always_sync)
+    {
+        return StepResult::Pending(Box::pin(run_stream_batch(op, record)));
+    }
+
+    let unit = Unit::new(op);
+    let start = record.next_index;
+    let (raw, mut end) = match record.source.take() {
+        Some(StreamSource::Sync(rest)) => (rest.collect::<Vec<_>>(), BatchEnd::Exhausted),
+        Some(StreamSource::Async(mut stream)) => match stream.as_mut().poll_next(cx) {
+            Poll::Pending => {
+                // Keep the registered waker and hand execution off to the
+                // boxed future.
+                record.source = Some(StreamSource::Async(stream));
+                return StepResult::Pending(Box::pin(run_stream_batch(op, record)));
+            }
+            Poll::Ready(None) => (Vec::new(), BatchEnd::Exhausted),
+            Poll::Ready(Some(Err(err))) => {
+                let err = unit.located(err, record.nodes[0], record.path.clone());
+                (Vec::new(), BatchEnd::Failed(vec![err]))
+            }
+            Poll::Ready(Some(Ok(item))) => {
+                record.source = Some(StreamSource::Async(stream));
+                (vec![item], BatchEnd::More)
+            }
+        },
+        None => (Vec::new(), BatchEnd::Exhausted),
+    };
+
+    let plan = record
+        .item_plan
+        .as_ref()
+        .expect("checked always-sync plan above");
+    let StreamItemsCompleted { items, failed_at } = match complete_stream_items_step(
+        &unit.ctx,
+        plan,
+        record.item_type,
+        record.parent_type_name,
+        record.field_name,
+        &record.nodes,
+        &record.path,
+        start,
+        raw,
+    ) {
+        StepResult::Ready(done) => done,
+        StepResult::Pending(_) => unreachable!("always-sync item plan suspended"),
+    };
+
+    let all_errors = unit.ctx.errors.into_errors();
+    let mut errors = Vec::new();
+    if let Some(failed) = failed_at {
+        let depth = record.path.len();
+        let mut terminal = Vec::new();
+        for err in all_errors {
+            match err.path.get(depth) {
+                Some(PathSegment::Index(idx)) if *idx == failed => terminal.push(err),
+                Some(PathSegment::Index(idx)) if *idx > failed => {}
+                _ => errors.push(err),
+            }
+        }
+        end = BatchEnd::Failed(terminal);
+        record.source = None;
+    } else {
+        errors = all_errors;
+    }
+    record.next_index = start + items.len();
+
+    StepResult::Ready(StreamDone {
+        record,
+        items,
+        errors,
+        extensions: OrderedMap::new(),
+        end,
+        records: Vec::new(),
+    })
 }
 
 /// Execute the next batch of a stream: every remaining item of a list, or the
