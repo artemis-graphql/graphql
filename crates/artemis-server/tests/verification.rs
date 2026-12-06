@@ -1,0 +1,549 @@
+//! Startup verification: every failure mode of `ServerBuilder::build`, and
+//! that one build reports every problem at once.
+
+mod common;
+
+use std::collections::HashMap;
+use std::future::Future;
+
+use artemis_core::FieldError;
+use artemis_dataloader::{BatchLoader, DataLoader};
+use artemis_server::{
+    DiagnosticCode as C, FederationMode, Request, ResolverRequirements, Server, ServerBuilder,
+    Value,
+};
+use common::{build_err, data, message, problems};
+
+const LIBRARY: &str = r"
+    type Query { book(id: ID!): Book books: [Book!]! }
+    type Mutation { addBook(title: String!): Book! }
+    interface Node { id: ID! }
+    type Book implements Node { id: ID! title: String! cover(size: Int): String }
+    union SearchResult = Book
+    enum Genre { FICTION }
+    input BookInput { title: String! }
+    scalar Date
+";
+
+fn library() -> ServerBuilder {
+    Server::builder()
+        .sdl(LIBRARY)
+        .query("book", |_| Ok(Value::Null))
+        .query("books", |_| Ok(Vec::<Value>::new()))
+        .mutation("addBook", |_| Ok(Value::Null))
+        .resolver("Book", "cover", |_| Ok(Value::Null))
+}
+
+#[test]
+fn a_complete_registration_builds() {
+    let server = library().build().expect("builds");
+    assert!(!server.is_federated());
+    assert_eq!(
+        data(&server, Request::new("{ books { id } }")),
+        r#"{"books":[]}"#
+    );
+}
+
+#[test]
+fn no_sdl() {
+    let err = build_err(Server::builder());
+    assert_eq!(problems(&err), [(C::NoSchema, None)]);
+}
+
+#[test]
+fn unreadable_sdl_file() {
+    let err = build_err(Server::builder().sdl_file("tests/fixtures/does-not-exist.graphql"));
+    assert_eq!(
+        problems(&err),
+        [(
+            C::SdlRead,
+            Some("tests/fixtures/does-not-exist.graphql".to_owned())
+        )]
+    );
+}
+
+#[test]
+fn sdl_files_and_directories_are_merged() {
+    // A directory: schema.graphql, types.graphqls, extensions.gql (README.txt skipped).
+    let server = Server::builder()
+        .sdl_file("tests/fixtures/library")
+        .query("book", |ctx| {
+            let id: String = ctx.arg("id")?;
+            Ok(Value::object([
+                ("id", Value::from(id)),
+                ("title", Value::from("Dune")),
+                ("pages", Value::Int(412)),
+            ]))
+        })
+        .query("books", |_| Ok(Vec::<Value>::new()))
+        .mutation("addBook", |_| Ok(Value::Null))
+        .build()
+        .expect("builds from a directory");
+    assert_eq!(
+        data(
+            &server,
+            Request::new(r#"{ book(id: "1") { title pages } }"#)
+        ),
+        r#"{"book":{"title":"Dune","pages":412}}"#
+    );
+
+    // The same files listed one by one.
+    Server::builder()
+        .sdl_files([
+            "tests/fixtures/library/schema.graphql",
+            "tests/fixtures/library/types.graphqls",
+        ])
+        .query("book", |_| Ok(Value::Null))
+        .query("books", |_| Ok(Value::Null))
+        .mutation("addBook", |_| Ok(Value::Null))
+        .build()
+        .expect("builds from files");
+}
+
+#[test]
+fn syntax_errors_name_their_source_and_suppress_registration_noise() {
+    let err = build_err(
+        Server::builder()
+            .sdl_named("a.graphql", "type Query { a: Int }")
+            .sdl_named("b.graphql", "type Broken {")
+            .resolver("Nope", "x", |_| Ok(Value::Null)),
+    );
+    // Only the syntax error: checking registrations against a partial
+    // schema would report spurious unknown types.
+    assert!(
+        err.diagnostics.iter().all(|d| d.code == C::SdlSyntax),
+        "{err}"
+    );
+    assert_eq!(err.diagnostics[0].coordinate.as_deref(), Some("b.graphql"));
+}
+
+#[test]
+fn unknown_type_and_field_with_suggestions() {
+    let err = build_err(
+        library()
+            .resolver("Bok", "title", |_| Ok(Value::Null))
+            .resolver("Book", "titel", |_| Ok(Value::Null)),
+    );
+    assert_eq!(
+        problems(&err),
+        [
+            (C::UnknownType, Some("Bok.title".to_owned())),
+            (C::UnknownField, Some("Book.titel".to_owned())),
+        ]
+    );
+    assert!(message(&err, C::UnknownType).contains("Did you mean \"Book\"?"));
+    assert!(message(&err, C::UnknownField).contains("Did you mean \"title\"?"));
+}
+
+#[test]
+fn resolvers_belong_on_object_types() {
+    let err = build_err(
+        library()
+            .resolver("Node", "id", |_| Ok(Value::Null))
+            .resolver("Genre", "x", |_| Ok(Value::Null)),
+    );
+    assert_eq!(
+        problems(&err),
+        [
+            (C::NotAnObjectType, Some("Node.id".to_owned())),
+            (C::NotAnObjectType, Some("Genre.x".to_owned())),
+        ]
+    );
+    assert!(
+        err.diagnostics[0]
+            .message
+            .contains("register it on the implementing types: Book"),
+        "{err}"
+    );
+}
+
+#[test]
+fn duplicate_resolvers() {
+    let err = build_err(
+        library()
+            .resolver("Book", "title", |_| Ok("a"))
+            .resolver("Book", "title", |_| Ok("b"))
+            .resolver("Book", "title", |_| Ok("c"))
+            .default_resolver("Book", "cover"),
+    );
+    // Reported once per field, however many times it is registered.
+    assert_eq!(
+        problems(&err),
+        [
+            (C::DuplicateResolver, Some("Book.title".to_owned())),
+            (C::DuplicateResolver, Some("Book.cover".to_owned())),
+        ]
+    );
+}
+
+#[test]
+fn root_fields_and_fields_with_arguments_require_resolvers() {
+    let err = build_err(Server::builder().sdl(LIBRARY));
+    assert_eq!(
+        problems(&err),
+        [
+            (C::MissingResolver, Some("Query.book".to_owned())),
+            (C::MissingResolver, Some("Query.books".to_owned())),
+            (C::MissingResolver, Some("Mutation.addBook".to_owned())),
+            (C::MissingResolver, Some("Book.cover".to_owned())),
+        ]
+    );
+    assert!(err.diagnostics[0].message.contains("root fields"));
+    assert!(err.diagnostics[3].message.contains("declares arguments"));
+}
+
+#[test]
+fn requirements_can_be_relaxed_or_satisfied_by_default_resolvers() {
+    Server::builder()
+        .sdl(LIBRARY)
+        .requirements(ResolverRequirements::none())
+        .build()
+        .expect("no requirements");
+    Server::builder()
+        .sdl(LIBRARY)
+        .default_resolver("Query", "book")
+        .default_resolver("Query", "books")
+        .default_resolver("Mutation", "addBook")
+        .default_resolver("Book", "cover")
+        .build()
+        .expect("all declared as property-served");
+    let err = build_err(library().default_resolver("Book", "nope"));
+    assert_eq!(
+        problems(&err),
+        [(C::UnknownField, Some("Book.nope".to_owned()))]
+    );
+}
+
+#[test]
+fn explicit_root_type_names_are_followed() {
+    let server = Server::builder()
+        .sdl("schema { query: Root } type Root { ping: String! }")
+        .query("ping", |_| Ok("pong"))
+        .build()
+        .expect("query() targets the declared query root");
+    assert_eq!(
+        data(&server, Request::new("{ ping }")),
+        r#"{"ping":"pong"}"#
+    );
+
+    let err = build_err(
+        Server::builder()
+            .sdl("type Query { ping: String! }")
+            .query("ping", |_| Ok("pong"))
+            .mutation("reset", |_| Ok(true)),
+    );
+    assert_eq!(
+        problems(&err),
+        [(C::UnknownType, Some("<mutation root>.reset".to_owned()))]
+    );
+}
+
+#[test]
+fn type_resolvers() {
+    let err = build_err(
+        library()
+            .type_resolver_fn("Book", |_, _, _| None)
+            .type_resolver_fn("Nodes", |_, _, _| None)
+            .type_resolver_fn("SearchResult", |_, _, _| Some("Book".to_owned()))
+            .type_resolver_fn("SearchResult", |_, _, _| Some("Book".to_owned())),
+    );
+    assert_eq!(
+        problems(&err),
+        [
+            (C::NotAnAbstractType, Some("Book".to_owned())),
+            (C::UnknownType, Some("Nodes".to_owned())),
+            (C::DuplicateTypeResolver, Some("SearchResult".to_owned())),
+        ]
+    );
+}
+
+#[allow(clippy::unnecessary_wraps)] // must match the scalar_fn signature
+fn identity(v: &Value) -> Result<Value, artemis_server::Error> {
+    Ok(v.clone())
+}
+
+#[test]
+fn scalars() {
+    let err = build_err(
+        library()
+            .scalar_fn("Date", identity, identity)
+            .scalar_fn("Date", identity, identity)
+            .scalar_fn("String", identity, identity)
+            .scalar_fn("Genre", identity, identity)
+            .scalar_fn("Dat", identity, identity),
+    );
+    assert_eq!(
+        problems(&err),
+        [
+            (C::DuplicateScalar, Some("Date".to_owned())),
+            (C::NotACustomScalar, Some("String".to_owned())),
+            (C::NotACustomScalar, Some("Genre".to_owned())),
+            (C::NotACustomScalar, Some("Dat".to_owned())),
+        ]
+    );
+    assert!(err.diagnostics[1].message.contains("built-in"));
+    assert!(
+        err.diagnostics[3]
+            .message
+            .contains("Did you mean \"Date\"?")
+    );
+
+    let strict = ResolverRequirements {
+        scalar_coercers: true,
+        ..ResolverRequirements::default()
+    };
+    let err = build_err(library().requirements(strict));
+    assert_eq!(
+        problems(&err),
+        [(C::MissingScalar, Some("Date".to_owned()))]
+    );
+    library()
+        .requirements(strict)
+        .scalar_fn("Date", identity, identity)
+        .build()
+        .expect("implemented");
+}
+
+#[test]
+fn directive_wirings() {
+    let sdl = "directive @upper on FIELD_DEFINITION type Query { a: String @upper }";
+    let ok = |_: &artemis_server::DirectiveSite<'_>, r| Ok(r);
+    let err = build_err(
+        Server::builder()
+            .sdl(sdl)
+            .query("a", |_| Ok("x"))
+            .directive("upper", ok)
+            .directive("upper", ok)
+            .directive("uper", ok),
+    );
+    assert_eq!(
+        problems(&err),
+        [
+            (C::DuplicateDirectiveWiring, Some("@upper".to_owned())),
+            (C::UnknownDirective, Some("@uper".to_owned())),
+        ]
+    );
+    assert!(
+        err.diagnostics[1]
+            .message
+            .contains("Did you mean \"upper\"?")
+    );
+
+    let err = build_err(
+        Server::builder()
+            .sdl(sdl)
+            .query("a", |_| Ok("x"))
+            .directive("upper", |site: &artemis_server::DirectiveSite<'_>, _| {
+                Err(format!("@upper cannot wrap {}", site.coordinate()))
+            }),
+    );
+    assert_eq!(
+        problems(&err),
+        [(
+            C::DirectiveWiringFailed,
+            Some("@upper on Query.a".to_owned())
+        )]
+    );
+}
+
+const SUBGRAPH: &str = r#"
+    extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key", "@external"])
+    type Query { me: User }
+    type User @key(fields: "id") { id: ID! name: String friends(first: Int): [User!]! }
+    type Review @key(fields: "id", resolvable: false) { id: ID! }
+    type Product @key(fields: "upc") { upc: String! price: Int @external }
+"#;
+
+#[derive(Clone)]
+struct UserLoader;
+
+impl BatchLoader<String> for UserLoader {
+    type Value = Value;
+    type Error = FieldError;
+    fn load(
+        &self,
+        keys: &[String],
+    ) -> impl Future<Output = Result<HashMap<String, Value>, FieldError>> + Send {
+        std::future::ready(Ok(keys
+            .iter()
+            .map(|k| (k.clone(), Value::object([("id", Value::from(k.as_str()))])))
+            .collect()))
+    }
+}
+
+fn subgraph() -> ServerBuilder {
+    Server::builder()
+        .sdl(SUBGRAPH)
+        .query("me", |_| Ok(Value::Null))
+        .resolver("User", "friends", |_| Ok(Vec::<Value>::new()))
+}
+
+#[test]
+fn entity_resolvers() {
+    let err = build_err(
+        subgraph()
+            .entity_fn("User", |_, rep| Ok(rep.into_value()))
+            .entity_fn("User", |_, rep| Ok(rep.into_value()))
+            .entity_fn("Review", |_, rep| Ok(rep.into_value()))
+            .entity_fn("Query", |_, rep| Ok(rep.into_value()))
+            .entity_loader::<String, UserLoader>("Usr", |rep| {
+                rep.get("id").and_then(Value::as_str).map(str::to_owned)
+            }),
+    );
+    assert_eq!(
+        problems(&err),
+        [
+            (C::DuplicateEntityResolver, Some("User".to_owned())),
+            (C::NotAnEntityType, Some("Review".to_owned())),
+            (C::NotAnEntityType, Some("Query".to_owned())),
+            (C::MissingLoader, Some("Usr".to_owned())),
+            (C::NotAnEntityType, Some("Usr".to_owned())),
+            (C::MissingEntityResolver, Some("Product".to_owned())),
+        ]
+    );
+    assert!(err.diagnostics[1].message.contains("resolvable: false"));
+    assert!(err.diagnostics[2].message.contains("no @key"));
+    assert!(
+        err.diagnostics[4]
+            .message
+            .contains("Did you mean \"User\"?")
+    );
+
+    let server = subgraph()
+        .loader(|| DataLoader::new(UserLoader))
+        .entity_loader::<String, UserLoader>("User", |rep| {
+            rep.get("id").and_then(Value::as_str).map(str::to_owned)
+        })
+        .entity_from_representation("Product")
+        .build()
+        .expect("every resolvable entity has a resolver");
+    assert!(server.is_federated());
+}
+
+#[test]
+fn external_fields_never_need_resolvers_and_reserved_fields_are_rejected() {
+    // `Product.price` is @external; it is not reported even with arguments rules on.
+    let err = build_err(
+        subgraph()
+            .entity_from_representation("User")
+            .entity_from_representation("Product")
+            .query("_entities", |_| Ok(Value::Null))
+            .query("_service", |_| Ok(Value::Null)),
+    );
+    assert_eq!(
+        problems(&err),
+        [
+            (C::ReservedField, Some("Query._entities".to_owned())),
+            (C::ReservedField, Some("Query._service".to_owned())),
+        ]
+    );
+}
+
+#[test]
+fn entity_resolvers_need_federation() {
+    let err = build_err(library().entity_from_representation("Book"));
+    assert_eq!(problems(&err), [(C::FederationDisabled, None)]);
+
+    // Forcing federation on a schema without @link makes it a fed v1 subgraph.
+    let server = Server::builder()
+        .sdl("type Query { a: Int }")
+        .federation(FederationMode::Enabled)
+        .query("a", |_| Ok(1))
+        .build()
+        .expect("fed v1 subgraph");
+    assert!(server.is_federated());
+    assert_eq!(
+        common::json(&server, "{ _service { sdl } }"),
+        r#"{"data":{"_service":{"sdl":"type Query {\n  a: Int\n}\n"}}}"#
+    );
+
+    // ... and disabling it builds a plain schema: no `_service`, no `_entities`.
+    let plain = subgraph()
+        .federation(FederationMode::Disabled)
+        .build()
+        .expect("plain schema");
+    assert!(!plain.is_federated());
+    assert!(
+        plain
+            .schema()
+            .query_type()
+            .fields
+            .get("_entities")
+            .is_none()
+    );
+}
+
+#[test]
+fn duplicate_loaders_app_data_and_error_mappers() {
+    #[derive(Debug)]
+    struct MyError;
+    impl std::fmt::Display for MyError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("my error")
+        }
+    }
+    impl std::error::Error for MyError {}
+
+    let err = build_err(
+        library()
+            .loader(|| DataLoader::new(UserLoader))
+            .batch_loader(UserLoader)
+            .loader_named("a", || DataLoader::new(UserLoader))
+            .loader_named("a", || DataLoader::new(UserLoader))
+            .app_data(1_u8)
+            .app_data(2_u8)
+            .error_mapper(|_: &MyError| FieldError::new("x"))
+            .error_mapper(|_: &MyError| FieldError::new("y")),
+    );
+    assert_eq!(
+        problems(&err),
+        [
+            (C::DuplicateLoader, None),
+            (C::DuplicateLoader, None),
+            (C::DuplicateAppData, None),
+            (C::DuplicateErrorMapper, None),
+        ]
+    );
+    assert!(err.diagnostics[0].message.contains("UserLoader"));
+    assert!(err.diagnostics[1].message.contains("\"a\""));
+}
+
+#[test]
+fn every_problem_is_reported_in_one_build() {
+    let err = build_err(
+        Server::builder()
+            // An SDL validation error (unknown return type) ...
+            .sdl("type Query { a: Missing b(x: Int): Int c: Int }")
+            .sdl("directive @d on FIELD_DEFINITION")
+            // ... alongside registration errors of every kind.
+            .resolver("Query", "zzz", |_| Ok(1))
+            .resolver("Query", "c", |_| Ok(1))
+            .resolver("Query", "c", |_| Ok(2))
+            .scalar_fn("Int", identity, identity)
+            .directive("nope", |_: &artemis_server::DirectiveSite<'_>, r| Ok(r))
+            .app_data(1_u8)
+            .app_data(1_u8),
+    );
+    let codes: Vec<_> = err.diagnostics.iter().map(|d| d.code).collect();
+    for code in [
+        C::UnknownField,
+        C::DuplicateResolver,
+        C::MissingResolver,
+        C::NotACustomScalar,
+        C::DuplicateAppData,
+        C::InvalidSchema,
+        C::UnknownDirective,
+    ] {
+        assert!(codes.contains(&code), "missing {code} in:\n{err}");
+    }
+    // `Query.a` and `Query.b` both lack resolvers.
+    assert_eq!(err.with_code(C::MissingResolver).count(), 2, "{err}");
+    let text = err.to_string();
+    assert!(
+        text.starts_with(&format!(
+            "server build failed with {} problems:",
+            codes.len()
+        )),
+        "{text}"
+    );
+}

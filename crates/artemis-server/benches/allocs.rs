@@ -1,0 +1,78 @@
+//! Deterministic allocation-counting harness for `artemis-server`.
+//!
+//! For each workload (see `benches/support`), reports allocation counts and
+//! bytes for one operation through the server and through hand-wired
+//! `artemis-core`, then the per-operation delta: the framework's
+//! allocation tax.
+//!
+//! Run with:
+//! `cargo bench -p artemis-server --bench allocs`
+
+mod support;
+
+use std::hint::black_box;
+
+use artemis_bench::alloc::{AllocReport, CountingAllocator, measure_allocs, print_alloc_table};
+use support::{Startup, Workload};
+
+#[global_allocator]
+static ALLOC: CountingAllocator = CountingAllocator;
+
+#[allow(clippy::cast_possible_wrap)]
+fn delta(a: u64, b: u64) -> i64 {
+    a as i64 - b as i64
+}
+
+fn main() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+
+    let mut rows: Vec<(String, u64, AllocReport)> = Vec::new();
+    let mut deltas: Vec<(String, AllocReport, AllocReport)> = Vec::new();
+
+    for w in Startup::all() {
+        // Warm up lazily initialised state outside the measurement.
+        black_box(w.server());
+        black_box(w.core());
+        let (_, server) = measure_allocs(|| black_box(w.server()));
+        let (_, core) = measure_allocs(|| black_box(w.core()));
+        rows.push((format!("startup {} (core)", w.name), 1, core));
+        rows.push((format!("startup {} (server)", w.name), 1, server));
+        deltas.push((format!("startup {}", w.name), server, core));
+    }
+
+    for w in Workload::all() {
+        w.assert_equivalent(&rt);
+        for _ in 0..3 {
+            rt.block_on(w.run_server());
+            rt.block_on(w.run_core());
+        }
+        let (_, server) = measure_allocs(|| rt.block_on(async { black_box(w.run_server().await) }));
+        let (_, core) = measure_allocs(|| rt.block_on(async { black_box(w.run_core().await) }));
+        rows.push((format!("{} (core)", w.name), 1, core));
+        rows.push((format!("{} (server)", w.name), 1, server));
+        deltas.push((w.name.to_owned(), server, core));
+    }
+
+    println!("\n=== artemis-server deterministic allocation report ===");
+    let table: Vec<(&str, u64, AllocReport)> =
+        rows.iter().map(|(n, o, r)| (n.as_str(), *o, *r)).collect();
+    print_alloc_table(&table);
+
+    println!("\n=== abstraction tax: server minus core, per operation ===");
+    println!(
+        "{:<42} {:>12} {:>14} {:>12}",
+        "Workload", "Δ allocs", "Δ bytes", "Δ peak live"
+    );
+    println!("{}", "-".repeat(84));
+    for (name, server, core) in &deltas {
+        println!(
+            "{:<42} {:>12} {:>14} {:>12}",
+            name,
+            delta(server.allocs, core.allocs),
+            delta(server.bytes_allocated, core.bytes_allocated),
+            delta(server.peak_live_bytes, core.peak_live_bytes),
+        );
+    }
+}

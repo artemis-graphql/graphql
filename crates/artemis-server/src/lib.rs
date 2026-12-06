@@ -1,0 +1,111 @@
+//! Schema-first GraphQL server framework for Artemis (the DGS / Spring
+//! GraphQL analog).
+//!
+//! The SDL is the source of truth. A [`ServerBuilder`] loads it (strings,
+//! files, directories), and you register code against its type and field
+//! names: field resolvers, type resolvers, custom scalars, directive
+//! wirings, federation entity resolvers, dataloaders, application data and
+//! error mappers. [`ServerBuilder::build`] checks every registration
+//! against the schema and fails at startup — listing every problem at once
+//! — when a resolver names a type or field that does not exist, when a
+//! field that needs a resolver has none (see [`ResolverRequirements`]),
+//! when something is registered twice, or when a federation entity has no
+//! entity resolver.
+//!
+//! The resulting [`Server`] executes transport-independent [`Request`]s:
+//!
+//! - **Context and DI.** Resolvers receive a [`Ctx`]: typed arguments
+//!   ([`Ctx::arg`]), application data registered once
+//!   ([`ServerBuilder::app_data`]) and request data attached by the
+//!   transport ([`Request::data`]), both looked up by type
+//!   ([`Ctx::data`]).
+//! - **Dataloaders.** Loaders are registered once ([`ServerBuilder::loader`])
+//!   and created fresh for every request; `artemis-core`'s executor
+//!   dispatches them through its batch-dispatch hook whenever the current
+//!   level of resolvers has yielded, so an N+1 query becomes one batch per
+//!   level — no timers.
+//! - **Federation.** When the SDL is a federation subgraph (it links the
+//!   federation spec, or uses `@key`), the schema is built by
+//!   `artemis-federation` and entity resolvers registered with
+//!   [`ServerBuilder::entity_fn`], [`ServerBuilder::entity_batch`] or
+//!   [`ServerBuilder::entity_loader`] (backed by a dataloader) serve
+//!   `_entities`. Plain schemas work the same way without it.
+//! - **Errors.** Resolvers return [`Result<T, Error>`](Error); internal
+//!   errors are hidden from clients unless mapped ([`ToFieldError`],
+//!   [`ServerBuilder::error_mapper`]) or explicitly exposed.
+//!
+//! Everything is plain method calls — no macros are needed; the future
+//! `artemis-macros` and `artemis-codegenerator` only generate these calls.
+//! The crate depends on no async runtime and knows nothing about HTTP.
+//!
+//! # Example
+//!
+//! ```
+//! use std::collections::HashMap;
+//! use std::future::Future;
+//!
+//! use artemis_dataloader::{BatchLoader, DataLoader};
+//! use artemis_server::{Request, Server, Value};
+//!
+//! #[derive(Clone)]
+//! struct AuthorLoader;
+//!
+//! impl BatchLoader<i64> for AuthorLoader {
+//!     type Value = Value;
+//!     type Error = std::convert::Infallible;
+//!     fn load(&self, ids: &[i64]) -> impl Future<Output = Result<HashMap<i64, Value>, Self::Error>> + Send {
+//!         let found = ids.iter().map(|&id| (id, Value::object([("name", Value::from(format!("Author {id}")))])));
+//!         std::future::ready(Ok(found.collect()))
+//!     }
+//! }
+//!
+//! let server = Server::builder()
+//!     .sdl(r#"
+//!         type Query { books: [Book!]! }
+//!         type Book { title: String! authorId: Int! author: Author! }
+//!         type Author { name: String! }
+//!     "#)
+//!     .batch_loader(AuthorLoader)
+//!     .query("books", |_ctx| {
+//!         Ok((1..=3_i64)
+//!             .map(|i| Value::object([("title", Value::from(format!("Book {i}"))), ("authorId", Value::Int(i % 2))]))
+//!             .collect::<Vec<_>>())
+//!     })
+//!     .resolver_async("Book", "author", |ctx| {
+//!         let loader = ctx.loader::<i64, AuthorLoader>();
+//!         let id = ctx.parent_as::<i64>("authorId");
+//!         async move { Ok(loader?.load(id?).await?.unwrap_or(Value::Null)) }
+//!     })
+//!     .build()
+//!     .expect("valid server");
+//!
+//! let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+//! let response = rt.block_on(server.execute(Request::new("{ books { title author { name } } }")));
+//! assert!(response.errors.is_empty(), "{:?}", response.errors);
+//! ```
+
+mod builder;
+mod context;
+mod diagnostics;
+mod directive;
+mod entity;
+mod error;
+mod loaders;
+mod resolver;
+mod scalar;
+mod sdl;
+mod server;
+mod value;
+
+pub use artemis_core::{FieldError, OrderedMap, PathSegment, Value};
+pub use artemis_federation::Representation;
+pub use builder::{FederationMode, ResolverRequirements, ServerBuilder};
+pub use context::{Ctx, EntityCtx};
+pub use diagnostics::{BuildError, Diagnostic, DiagnosticCode};
+pub use directive::{DirectiveLocation, DirectiveSite, DirectiveWiring};
+pub use error::{
+    Error, ErrorPolicy, INTERNAL_ERROR_MESSAGE, InternalErrorHook, Result, ToFieldError, codes,
+};
+pub use resolver::{MapResult, PropertyResolver};
+pub use server::{Request, Response, Server};
+pub use value::{FromValue, IntoValue};
