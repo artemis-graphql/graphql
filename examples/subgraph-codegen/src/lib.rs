@@ -181,6 +181,8 @@ impl schema::ProductEntity for InventoryResolvers {
 /// Build the subgraph's GraphQL server over `inventory`.
 pub fn server(inventory: &Arc<Inventory>) -> Result<Server, artemis_server::BuildError> {
     Server::builder()
+        // `@defer` / `@stream`: multipart over HTTP, payloads over SSE and WS.
+        .incremental_delivery(true)
         .app_data_arc(Arc::clone(inventory))
         .batch_loader(ProductLoader(Arc::clone(inventory)))
         .batch_loader(WarehouseLoader(Arc::clone(inventory)))

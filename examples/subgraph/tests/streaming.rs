@@ -15,6 +15,16 @@ async fn subscriptions_over_sse_and_websocket() {
         "200 OK text/event-stream; charset=utf-8",
         "event: next\ndata: {\"errors\":[{\"message\":\"ID cannot represent a non-string and non-integer value\",\"locations\":[{\"line\":1,\"column\":34}]}]}\n\n",
         "event: complete\ndata:\n\n",
+        // Incremental delivery: the initial payload (the first streamed
+        // item, the deferred fragment pending), the rest of the list, then
+        // the deferred fragment; as multipart/mixed parts, then as SSE.
+        "200 OK multipart/mixed; boundary=\"-\"",
+        "\r\n---\r\nContent-Type: application/json; charset=utf-8\r\n\r\n{\"data\":{\"product\":{\"sku\":\"apollo-1\"},\"products\":[{\"sku\":\"apollo-1\"}]},\"pending\":[{\"id\":\"0\",\"path\":[\"products\"]},{\"id\":\"1\",\"path\":[\"product\"],\"label\":\"where\"}],\"hasNext\":true}\r\n---\r\nContent-Type: application/json; charset=utf-8\r\n\r\n{\"incremental\":[{\"id\":\"0\",\"items\":[{\"sku\":\"artemis-1\"},{\"sku\":\"artemis-2\"}]}],\"completed\":[{\"id\":\"0\"}],\"hasNext\":true}\r\n---\r\nContent-Type: application/json; charset=utf-8\r\n\r\n{\"incremental\":[{\"id\":\"1\",\"data\":{\"warehouse\":{\"city\":\"Houston\"}}}],\"completed\":[{\"id\":\"1\"}],\"hasNext\":false}\r\n-----\r\n",
+        "200 OK text/event-stream; charset=utf-8",
+        "event: next\ndata: {\"data\":{\"product\":{\"sku\":\"apollo-1\"},\"products\":[{\"sku\":\"apollo-1\"}]},\"pending\":[{\"id\":\"0\",\"path\":[\"products\"]},{\"id\":\"1\",\"path\":[\"product\"],\"label\":\"where\"}],\"hasNext\":true}\n\n",
+        "event: next\ndata: {\"incremental\":[{\"id\":\"0\",\"items\":[{\"sku\":\"artemis-1\"},{\"sku\":\"artemis-2\"}]}],\"completed\":[{\"id\":\"0\"}],\"hasNext\":true}\n\n",
+        "event: next\ndata: {\"incremental\":[{\"id\":\"1\",\"data\":{\"warehouse\":{\"city\":\"Houston\"}}}],\"completed\":[{\"id\":\"1\"}],\"hasNext\":false}\n\n",
+        "event: complete\ndata:\n\n",
         "200 OK text/event-stream; charset=utf-8",
         r#"{"type":"connection_ack"}"#,
         r#"{"data":{"restock":{"sku":"artemis-2","stock":5}}}"#,
@@ -36,10 +46,10 @@ async fn subscriptions_over_sse_and_websocket() {
     }
     assert_eq!(t.len(), expected.len(), "{t:#?}");
     // The unknown SKU's restock: a mapped domain error, no event.
-    assert!(t[7].contains("NOT_FOUND"), "{}", t[7]);
+    assert!(t[14].contains("NOT_FOUND"), "{}", t[14]);
     // The ill-typed subscription over WebSocket: an `error` message.
     assert_eq!(
-        t[13],
+        t[20],
         r#"{"id":"c","type":"error","payload":[{"message":"ID cannot represent a non-string and non-integer value","locations":[{"line":1,"column":34}]}]}"#
     );
 }

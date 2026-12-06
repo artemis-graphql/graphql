@@ -63,6 +63,8 @@ pub struct Viewer {
 pub fn server(inventory: &Arc<Inventory>) -> Result<Server, artemis_server::BuildError> {
     Server::builder()
         .sdl_named("inventory.graphql", SCHEMA)
+        // `@defer` / `@stream`: multipart over HTTP, payloads over SSE and WS.
+        .incremental_delivery(true)
         .app_data_arc(Arc::clone(inventory))
         .batch_loader(ProductLoader(Arc::clone(inventory)))
         .batch_loader(WarehouseLoader(Arc::clone(inventory)))
