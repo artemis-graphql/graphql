@@ -90,6 +90,7 @@ mod diagnostics;
 mod directive;
 mod entity;
 mod error;
+mod lifecycle;
 mod loaders;
 mod resolver;
 mod scalar;
