@@ -41,8 +41,8 @@ use crate::dispatch::{BatchDispatcher, DispatchDriver};
 use crate::error::{GraphQLError, PathSegment};
 use crate::executor::{ExecutionResponse, StepResult};
 use crate::incremental::exec::{
-    BatchEnd, GroupDone, GroupRecord, NewRecord, OpCtx, StreamDone, StreamRecord, run_group,
-    run_initial, start_stream_batch,
+    BatchEnd, GroupDone, GroupRecord, NewRecord, OpCtx, StreamDone, StreamRecord, run_initial,
+    start_group_step, start_stream_batch,
 };
 use crate::incremental::lifecycle::{
     PublisherEvent, PublisherPhase, RecordEvent, RecordPhase, publisher_transition,
@@ -67,6 +67,9 @@ struct Fragment {
     /// incremental graph through their grouped field sets).
     attached: bool,
     path: Vec<PathSegment>,
+    /// Length of `path`, preserved after `release_fragment` moves `path` into
+    /// the `pending` payload entry.
+    path_len: usize,
     label: Option<String>,
     phase: RecordPhase,
     id: Option<String>,
@@ -203,12 +206,14 @@ impl<'a> Graph<'a> {
         for record in records {
             match record {
                 NewRecord::Fragment(f) => {
+                    let path_len = f.path.len();
                     self.insert_fragment(
                         f.key,
                         Fragment {
                             parent: f.parent.or_else(|| owner_fragments.first().copied()),
                             attached: false,
                             path: f.path,
+                            path_len,
                             label: f.label,
                             phase: RecordPhase::Pending,
                             id: None,
@@ -244,7 +249,7 @@ impl<'a> Graph<'a> {
         }
         self.groups.push(Group {
             fragments,
-            path: record.path.clone(),
+            path: Vec::new(),
             phase: RecordPhase::Pending,
             record: Some(record),
             result: None,
@@ -281,11 +286,11 @@ impl<'a> Graph<'a> {
 
     /// A stream is released with the result that found it, or when one of
     /// the fragments delivering that result completes.
-    fn add_stream(&mut self, record: StreamRecord<'a>, parents: &[usize]) {
+    fn add_stream(&mut self, mut record: StreamRecord<'a>, parents: &[usize]) {
         let idx = self.streams.len();
         self.streams.push(StreamState {
             path: record.path.clone(),
-            label: record.label.clone(),
+            label: record.label.take(),
             phase: RecordPhase::Pending,
             id: None,
             record: Some(record),
@@ -370,7 +375,7 @@ impl<'a> Graph<'a> {
         let frag = self.frag_mut(key).expect("released fragment exists");
         let failed = frag.phase == RecordPhase::Failed;
         step(&mut frag.phase, RecordEvent::Release);
-        let path = frag.path.clone();
+        let path = std::mem::take(&mut frag.path);
         let label = frag.label.take();
         if failed {
             // I-5: its failure is reported in the payload announcing it.
@@ -419,7 +424,7 @@ impl<'a> Graph<'a> {
             return;
         }
         let n_groups = frag.groups.len();
-        let own_len = frag.path.len();
+        let own_len = frag.path_len;
         for i in 0..n_groups {
             let g = self.frag(key).expect("checked above").groups[i];
             if self.groups[g].phase != RecordPhase::Settled {
@@ -438,9 +443,9 @@ impl<'a> Graph<'a> {
                 if let Some(f) = self.frag(other)
                     && f.phase == RecordPhase::Executing
                     && f.id.is_some()
-                    && f.path.len() > best_len
+                    && f.path_len > best_len
                 {
-                    best_len = f.path.len();
+                    best_len = f.path_len;
                     best_key = other;
                 }
             }
@@ -455,6 +460,8 @@ impl<'a> Graph<'a> {
             step(&mut group.phase, RecordEvent::Deliver);
             let sub_path = if best_len == group.path.len() {
                 Vec::new()
+            } else if best_len == 0 {
+                std::mem::take(&mut group.path)
             } else {
                 group.path[best_len..].to_vec()
             };
@@ -595,6 +602,7 @@ impl<'a> Graph<'a> {
             Some(data) => {
                 let group = &mut self.groups[g];
                 step(&mut group.phase, RecordEvent::Settle);
+                group.path = done.path;
                 group.result = Some((data, done.errors, done.extensions));
                 if !done.records.is_empty() {
                     self.add_records(done.records, Owner::Group(g));
@@ -694,11 +702,16 @@ impl<'a> Graph<'a> {
                     .record
                     .take()
                     .expect("a started group has its record");
-                let mut fut: BoxFuture<'a, Done<'a>> =
-                    Box::pin(async move { Done::Group(g, run_group(op, record).await) });
-                match fut.as_mut().poll(cx) {
-                    Poll::Ready(output) => StepResult::Ready(output),
-                    Poll::Pending => StepResult::Pending(fut),
+                match start_group_step(op, record) {
+                    StepResult::Ready(done) => StepResult::Ready(Done::Group(g, done)),
+                    StepResult::Pending(fut) => {
+                        let mut wrapped: BoxFuture<'a, Done<'a>> =
+                            Box::pin(async move { Done::Group(g, fut.await) });
+                        match wrapped.as_mut().poll(cx) {
+                            Poll::Ready(output) => StepResult::Ready(output),
+                            Poll::Pending => StepResult::Pending(wrapped),
+                        }
+                    }
                 }
             }
             Task::Stream(s) => {

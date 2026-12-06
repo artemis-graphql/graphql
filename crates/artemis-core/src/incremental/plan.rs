@@ -85,6 +85,11 @@ impl DeferSet {
     pub(crate) fn iter(&self) -> impl Iterator<Item = &Usage> {
         self.0.iter()
     }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[Usage] {
+        self.0.as_slice()
+    }
 }
 
 /// Maps the defer usages in scope to the deferred fragment records created
