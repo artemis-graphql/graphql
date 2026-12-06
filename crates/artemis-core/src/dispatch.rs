@@ -240,11 +240,11 @@ pub(crate) struct DispatchDriver<F> {
 
 enum DriverStorage<F> {
     PollingInner {
-        inner: Pin<Box<F>>,
+        inner: F,
         after_empty_wave: bool,
     },
     Dispatching {
-        inner: Pin<Box<F>>,
+        inner: F,
         active_dispatch: BoxFuture<'static, usize>,
     },
     Done,
@@ -269,12 +269,12 @@ impl<F> DriverStorage<F> {
 
 impl<F> Unpin for DispatchDriver<F> {}
 
-impl<F: Future> DispatchDriver<F> {
+impl<F: Future + Unpin> DispatchDriver<F> {
     pub(crate) fn new(inner: F, dispatcher: Arc<dyn BatchDispatcher>) -> Self {
         Self {
             dispatcher,
             storage: DriverStorage::PollingInner {
-                inner: Box::pin(inner),
+                inner,
                 after_empty_wave: false,
             },
         }
@@ -285,7 +285,7 @@ fn dispatch_owned(dispatcher: Arc<dyn BatchDispatcher>) -> BoxFuture<'static, us
     Box::pin(async move { dispatcher.dispatch().await })
 }
 
-impl<F: Future> Future for DispatchDriver<F> {
+impl<F: Future + Unpin> Future for DispatchDriver<F> {
     type Output = F::Output;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
@@ -332,7 +332,7 @@ impl<F: Future> Future for DispatchDriver<F> {
 
                 DriverAction::PollInner => {
                     let poll_res = match &mut this.storage {
-                        DriverStorage::PollingInner { inner, .. } => inner.as_mut().poll(cx),
+                        DriverStorage::PollingInner { inner, .. } => Pin::new(inner).poll(cx),
                         _ => unreachable!("PollInner only valid in PollingInner state"),
                     };
 

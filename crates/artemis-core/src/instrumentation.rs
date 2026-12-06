@@ -577,36 +577,243 @@ impl std::hash::Hasher for ExecutionIdHasher {
     }
 }
 
+/// Compact interned path segment inside a [`CompactSession`].
+#[derive(Debug, Clone, Copy)]
+enum CompactPathSeg {
+    Field(u32),
+    Index(usize),
+}
+
+/// Compact fixed-size timing sample stored inside a [`CompactSession`].
+#[derive(Debug, Clone, Copy)]
+struct CompactSample {
+    parent_type: u32,
+    field_name: u32,
+    path_start: u32,
+    path_len: u32,
+    duration: Duration,
+}
+
+/// Borrowed field-end payload passed into [`TimingSessions::apply`] so
+/// `on_field_end` performs zero heap allocations per resolved field.
+#[derive(Clone, Copy)]
+struct RawFieldSample<'a> {
+    parent_type: &'a str,
+    field_name: &'a str,
+    path: &'a [PathSegment],
+    duration: Duration,
+}
+
+/// String-interned, flat-buffer timing storage for a single execution.
+///
+/// Avoids cloning `parent_type`, `field_name`, and `Vec<PathSegment>` on every
+/// field resolution; public [`FieldTiming`] entries are materialized lazily
+/// only when [`FieldTimingInstrumentation::timings`] is called.
+#[derive(Debug, Default, Clone)]
+struct CompactSession {
+    strings: OrderedMap<String, u32>,
+    path_segs: Vec<CompactPathSeg>,
+    samples: Vec<CompactSample>,
+}
+
+impl CompactSession {
+    #[inline]
+    fn intern(&mut self, s: &str) -> u32 {
+        if let Some(&id) = self.strings.get(s) {
+            return id;
+        }
+        let id = u32::try_from(self.strings.len()).expect("timing string interner overflow");
+        self.strings.push_unique(s.to_owned(), id);
+        id
+    }
+
+    fn record(&mut self, raw: RawFieldSample<'_>) {
+        let parent_type = self.intern(raw.parent_type);
+        let field_name = self.intern(raw.field_name);
+        let path_start = u32::try_from(self.path_segs.len()).expect("timing path buffer overflow");
+        self.path_segs.reserve(raw.path.len());
+        for seg in raw.path {
+            let compact = match seg {
+                PathSegment::Field(name) => CompactPathSeg::Field(self.intern(name)),
+                PathSegment::Index(idx) => CompactPathSeg::Index(*idx),
+            };
+            self.path_segs.push(compact);
+        }
+        let path_len = u32::try_from(raw.path.len()).expect("timing path length overflow");
+        self.samples.push(CompactSample {
+            parent_type,
+            field_name,
+            path_start,
+            path_len,
+            duration: raw.duration,
+        });
+    }
+
+    fn to_field_timings(&self) -> Vec<FieldTiming> {
+        let table = self.strings.as_slice();
+        let mut out = Vec::with_capacity(self.samples.len());
+        for sample in &self.samples {
+            let start = sample.path_start as usize;
+            let end = start + sample.path_len as usize;
+            let mut path = Vec::with_capacity(sample.path_len as usize);
+            for &seg in &self.path_segs[start..end] {
+                match seg {
+                    CompactPathSeg::Field(id) => {
+                        path.push(PathSegment::Field(table[id as usize].0.clone()));
+                    }
+                    CompactPathSeg::Index(idx) => path.push(PathSegment::Index(idx)),
+                }
+            }
+            out.push(FieldTiming {
+                parent_type: table[sample.parent_type as usize].0.clone(),
+                field_name: table[sample.field_name as usize].0.clone(),
+                path,
+                duration: sample.duration,
+            });
+        }
+        out
+    }
+
+    fn to_tracing_value(&self) -> Value {
+        let table = self.strings.as_slice();
+        let mut resolvers = Vec::with_capacity(self.samples.len());
+        for sample in &self.samples {
+            let mut m = OrderedMap::with_capacity(4);
+            m.push_unique(
+                "parentType".to_owned(),
+                Value::String(table[sample.parent_type as usize].0.clone()),
+            );
+            m.push_unique(
+                "fieldName".to_owned(),
+                Value::String(table[sample.field_name as usize].0.clone()),
+            );
+            let start = sample.path_start as usize;
+            let end = start + sample.path_len as usize;
+            let mut path_vals = Vec::with_capacity(sample.path_len as usize);
+            for &seg in &self.path_segs[start..end] {
+                match seg {
+                    CompactPathSeg::Field(id) => {
+                        path_vals.push(Value::String(table[id as usize].0.clone()));
+                    }
+                    CompactPathSeg::Index(i) => {
+                        path_vals.push(Value::Int(i64::try_from(i).unwrap_or(i64::MAX)));
+                    }
+                }
+            }
+            m.push_unique("path".to_owned(), Value::List(path_vals));
+            m.push_unique(
+                "durationNs".to_owned(),
+                Value::Int(i64::try_from(sample.duration.as_nanos()).unwrap_or(i64::MAX)),
+            );
+            resolvers.push(Value::Object(m));
+        }
+        let mut tracing = OrderedMap::with_capacity(1);
+        tracing.push_unique("resolvers".to_owned(), Value::List(resolvers));
+        Value::Object(tracing)
+    }
+}
+
+/// Zero-HashMap inline map for the common 0–1 concurrent execution case,
+/// promoting to a Fibonacci-hashed `HashMap` when multiple executions overlap.
+#[derive(Debug, Default)]
+enum RecordingSessions {
+    #[default]
+    Empty,
+    One(ExecutionId, CompactSession),
+    Many(HashMap<ExecutionId, CompactSession, BuildExecutionIdHasher>),
+}
+
+impl RecordingSessions {
+    #[inline]
+    fn contains(&self, id: ExecutionId) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::One(cur, _) => *cur == id,
+            Self::Many(map) => map.contains_key(&id),
+        }
+    }
+
+    #[inline]
+    fn open(&mut self, id: ExecutionId) {
+        match std::mem::take(self) {
+            Self::Empty => {
+                *self = Self::One(id, CompactSession::default());
+            }
+            Self::One(cur, session) => {
+                if cur == id {
+                    *self = Self::One(id, CompactSession::default());
+                } else {
+                    let mut map = HashMap::with_capacity_and_hasher(4, BuildExecutionIdHasher);
+                    map.insert(cur, session);
+                    map.insert(id, CompactSession::default());
+                    *self = Self::Many(map);
+                }
+            }
+            Self::Many(mut map) => {
+                map.insert(id, CompactSession::default());
+                *self = Self::Many(map);
+            }
+        }
+    }
+
+    #[inline]
+    fn get_mut(&mut self, id: ExecutionId) -> Option<&mut CompactSession> {
+        match self {
+            Self::Empty => None,
+            Self::One(cur, session) => (*cur == id).then_some(session),
+            Self::Many(map) => map.get_mut(&id),
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, id: ExecutionId) -> Option<CompactSession> {
+        match self {
+            Self::Empty => None,
+            Self::One(cur, _) => {
+                if *cur == id {
+                    match std::mem::take(self) {
+                        Self::One(_, session) => Some(session),
+                        _ => unreachable!(),
+                    }
+                } else {
+                    None
+                }
+            }
+            Self::Many(map) => map.remove(&id),
+        }
+    }
+}
+
 /// All sessions of one [`FieldTimingInstrumentation`]: one per in-flight
 /// execution, plus the samples of the most recently finished execution.
 #[derive(Debug, Default)]
 struct TimingSessions {
-    recording: HashMap<ExecutionId, Vec<FieldTiming>, BuildExecutionIdHasher>,
-    last_finished: Vec<FieldTiming>,
+    recording: RecordingSessions,
+    last_finished: CompactSession,
 }
 
 impl TimingSessions {
     /// Apply `event` for execution `id` (the only writer of any session).
-    fn apply(&mut self, id: ExecutionId, event: TimingEvent, sample: Option<FieldTiming>) {
-        let phase = if self.recording.contains_key(&id) {
+    fn apply(&mut self, id: ExecutionId, event: TimingEvent, sample: Option<RawFieldSample<'_>>) {
+        let phase = if self.recording.contains(id) {
             TimingPhase::Recording
         } else {
             TimingPhase::Absent
         };
         match timing_transition(phase, event).1 {
             TimingAction::Open => {
-                self.recording.insert(id, Vec::new());
+                self.recording.open(id);
             }
             TimingAction::Record => {
-                if let (Some(samples), Some(sample)) = (self.recording.get_mut(&id), sample) {
-                    samples.push(sample);
+                if let (Some(session), Some(sample)) = (self.recording.get_mut(id), sample) {
+                    session.record(sample);
                 }
             }
             TimingAction::Publish => {
-                self.last_finished = self.recording.remove(&id).unwrap_or_default();
+                self.last_finished = self.recording.remove(id).unwrap_or_default();
             }
             TimingAction::Discard => {
-                self.recording.remove(&id);
+                self.recording.remove(id);
             }
             TimingAction::Ignore => {}
         }
@@ -637,7 +844,7 @@ impl FieldTimingInstrumentation {
     /// Return a snapshot of the [`FieldTiming`] entries of the most recently
     /// finished execution.
     pub fn timings(&self) -> Vec<FieldTiming> {
-        self.lock().last_finished.clone()
+        self.lock().last_finished.to_field_timings()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, TimingSessions> {
@@ -666,11 +873,12 @@ impl Instrumentation for FieldTimingInstrumentation {
         let Some(started) = state.and_then(|s| s.downcast::<Instant>().ok()) else {
             return;
         };
-        let sample = FieldTiming {
-            parent_type: ctx.parent_type.name.clone(),
-            field_name: ctx.field_def.name.clone(),
-            path: ctx.path.to_vec(),
-            duration: started.elapsed(),
+        let duration = started.elapsed();
+        let sample = RawFieldSample {
+            parent_type: &ctx.parent_type.name,
+            field_name: &ctx.field_def.name,
+            path: ctx.path,
+            duration,
         };
         self.lock()
             .apply(ctx.execution_id, TimingEvent::FieldEnd, Some(sample));
@@ -687,41 +895,17 @@ impl Instrumentation for FieldTimingInstrumentation {
     }
 
     fn on_execute_end(&self, info: &ExecutionInfo<'_>, response: &mut ExecutionResponse) {
-        let entries = {
+        let tracing_val = {
             let mut sessions = self.lock();
             sessions.apply(info.execution_id, TimingEvent::ExecuteEnd, None);
             if !self.attach_extensions {
                 return;
             }
-            sessions.last_finished.clone()
+            sessions.last_finished.to_tracing_value()
         };
-        let resolvers: Vec<Value> = entries
-            .into_iter()
-            .map(|t| {
-                let mut m = OrderedMap::with_capacity(4);
-                m.insert("parentType".to_owned(), Value::String(t.parent_type));
-                m.insert("fieldName".to_owned(), Value::String(t.field_name));
-                let path_vals = t
-                    .path
-                    .into_iter()
-                    .map(|seg| match seg {
-                        PathSegment::Field(s) => Value::String(s),
-                        PathSegment::Index(i) => Value::Int(i64::try_from(i).unwrap_or(i64::MAX)),
-                    })
-                    .collect();
-                m.insert("path".to_owned(), Value::List(path_vals));
-                m.insert(
-                    "durationNs".to_owned(),
-                    Value::Int(i64::try_from(t.duration.as_nanos()).unwrap_or(i64::MAX)),
-                );
-                Value::Object(m)
-            })
-            .collect();
-        let mut tracing = OrderedMap::with_capacity(1);
-        tracing.insert("resolvers".to_owned(), Value::List(resolvers));
         response
             .extensions
-            .insert("tracing".to_owned(), Value::Object(tracing));
+            .insert("tracing".to_owned(), tracing_val);
     }
 }
 

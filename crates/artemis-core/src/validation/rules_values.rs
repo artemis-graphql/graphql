@@ -7,164 +7,88 @@ use artemis_parser as ast;
 
 use crate::coerce::{ast_contains_variable, coerce_scalar_literal};
 use crate::map::OrderedMap;
-use crate::types::{InputValueDef, Schema, TypeDef, TypeRef, is_builtin_scalar};
-use crate::validation::ValidationContext;
+use crate::types::{FieldDef, InputValueDef, Schema, TypeDef, TypeRef, is_builtin_scalar};
+use crate::validation::rules_variables::{VarUsage, collect_value_var_usages};
 
-pub(crate) fn check(ctx: &mut ValidationContext<'_>) {
-    let mut errors = Vec::new();
-    for def in &ctx.document.definitions {
-        match def {
-            ast::Definition::Operation(op) => {
-                let op_loc = match op.operation_type {
-                    ast::OperationType::Query => ast::DirectiveLocationKind::Query,
-                    ast::OperationType::Mutation => ast::DirectiveLocationKind::Mutation,
-                    ast::OperationType::Subscription => ast::DirectiveLocationKind::Subscription,
-                };
-                check_directives(ctx.schema, &op.directives, op_loc, &mut errors);
-
-                for vd in &op.variable_definitions {
-                    check_directives(
-                        ctx.schema,
-                        &vd.directives,
-                        ast::DirectiveLocationKind::VariableDefinition,
-                        &mut errors,
-                    );
-                    if let Some(default_val) = &vd.default_value {
-                        check_unique_input_field_names(default_val, &mut errors);
-                        let var_ty = TypeRef::from_ast(&vd.ty);
-                        if ctx.schema.is_input_type(&var_ty) {
-                            check_value_of_correct_type(
-                                ctx.schema,
-                                default_val,
-                                &var_ty,
-                                &mut errors,
-                            );
-                        }
-                    }
-                }
-
-                let parent = ctx
-                    .schema
-                    .root_type(op.operation_type)
-                    .map(|o| o.name.as_str());
-                walk_selection_set(ctx.schema, parent, &op.selection_set, &mut errors);
-            }
-            ast::Definition::Fragment(frag) => {
-                check_directives(
-                    ctx.schema,
-                    &frag.directives,
-                    ast::DirectiveLocationKind::FragmentDefinition,
-                    &mut errors,
-                );
-                let parent = ctx
-                    .schema
-                    .get_type(frag.type_condition.as_str())
-                    .filter(|t| t.is_composite_type())
-                    .map(TypeDef::name);
-                walk_selection_set(ctx.schema, parent, &frag.selection_set, &mut errors);
-            }
-            _ => {}
-        }
-    }
-    for (msg, span) in errors {
-        ctx.report(msg, span);
-    }
-}
-
-fn walk_selection_set(
-    schema: &Schema,
-    parent_type: Option<&str>,
-    ss: &ast::SelectionSet,
+/// Check field arguments against schema definitions and collect any embedded
+/// variable usages in a single pass.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_field_arguments_and_vars<'a>(
+    schema: &'a Schema,
+    parent_name: Option<&str>,
+    field_name: &str,
+    field_def: Option<&'a FieldDef>,
+    args: &'a [ast::Argument],
+    field_span: ast::Span,
+    var_usages: &mut Vec<VarUsage<'a>>,
     errors: &mut Vec<(String, ast::Span)>,
 ) {
-    for sel in &ss.selections {
-        match sel {
-            ast::Selection::Field(field) => {
-                check_directives(
-                    schema,
-                    &field.directives,
-                    ast::DirectiveLocationKind::Field,
-                    errors,
-                );
-                check_unique_argument_names(&field.arguments, errors);
-                for arg in &field.arguments {
-                    check_unique_input_field_names(&arg.value, errors);
-                }
+    if !args.is_empty() {
+        check_unique_argument_names(args, errors);
+        for arg in args {
+            check_unique_input_field_names(&arg.value, errors);
+        }
+    }
 
-                let mut child_parent: Option<&str> = None;
-                if let Some(parent_name) = parent_type
-                    && let Some(fdef) =
-                        schema.get_field_def_borrowed(parent_name, field.name.as_str())
-                {
-                    if !field.arguments.is_empty() || !fdef.arguments.is_empty() {
-                        check_arguments_against_defs(
-                            schema,
-                            ArgOwner::Field(parent_name, field.name.as_str()),
-                            &fdef.arguments,
-                            &field.arguments,
-                            field.span,
-                            errors,
-                        );
-                    }
-                    if let Some(t) = schema.get_type(fdef.ty.named_type())
-                        && t.is_composite_type()
-                    {
-                        child_parent = Some(t.name());
-                    }
-                }
-
-                if let Some(sub) = &field.selection_set {
-                    walk_selection_set(schema, child_parent, sub, errors);
-                }
-            }
-            ast::Selection::InlineFragment(inline) => {
-                check_directives(
-                    schema,
-                    &inline.directives,
-                    ast::DirectiveLocationKind::InlineFragment,
-                    errors,
-                );
-                let next_parent = match &inline.type_condition {
-                    Some(tc) => schema
-                        .get_type(tc.as_str())
-                        .filter(|t| t.is_composite_type())
-                        .map(TypeDef::name),
-                    None => parent_type,
-                };
-                walk_selection_set(schema, next_parent, &inline.selection_set, errors);
-            }
-            ast::Selection::FragmentSpread(spread) => {
-                check_directives(
-                    schema,
-                    &spread.directives,
-                    ast::DirectiveLocationKind::FragmentSpread,
-                    errors,
-                );
+    if let (Some(parent), Some(fdef)) = (parent_name, field_def) {
+        check_arguments_against_defs_and_vars(
+            schema,
+            ArgOwner::Field(parent, field_name),
+            &fdef.arguments,
+            args,
+            field_span,
+            var_usages,
+            errors,
+        );
+    } else if !args.is_empty() {
+        for arg in args {
+            if matches!(
+                arg.value.kind,
+                ast::ValueKind::Variable(_) | ast::ValueKind::List(_) | ast::ValueKind::Object(_)
+            ) {
+                collect_value_var_usages(schema, &arg.value, None, false, false, var_usages);
             }
         }
     }
 }
 
 /// 5.7.1 `KnownDirectives` + 5.7.2 `DirectivesAreInValidLocations` + 5.7.3 `UniqueDirectivesPerLocation`
-fn check_directives(
-    schema: &Schema,
-    directives: &[ast::Directive],
+/// plus directive argument validation and variable usage collection.
+pub(crate) fn check_directives_and_vars<'a>(
+    schema: &'a Schema,
+    directives: &'a [ast::Directive],
     location: ast::DirectiveLocationKind,
+    var_usages: &mut Vec<VarUsage<'a>>,
     errors: &mut Vec<(String, ast::Span)>,
 ) {
     if directives.is_empty() {
         return;
     }
-    let mut seen_non_repeatable: HashSet<&str> = HashSet::new();
+    let mut seen_stack: [&str; 4] = [""; 4];
+    let mut seen_count = 0usize;
+    let mut seen_overflow: Option<HashSet<&str>> = None;
+
     for dir in directives {
         let name = dir.name.as_str();
-        check_unique_argument_names(&dir.arguments, errors);
-        for arg in &dir.arguments {
-            check_unique_input_field_names(&arg.value, errors);
+        if !dir.arguments.is_empty() {
+            check_unique_argument_names(&dir.arguments, errors);
+            for arg in &dir.arguments {
+                check_unique_input_field_names(&arg.value, errors);
+            }
         }
 
         let Some(def) = schema.get_directive(name) else {
             errors.push((format!("Unknown directive \"@{name}\"."), dir.span));
+            for arg in &dir.arguments {
+                if matches!(
+                    arg.value.kind,
+                    ast::ValueKind::Variable(_)
+                        | ast::ValueKind::List(_)
+                        | ast::ValueKind::Object(_)
+                ) {
+                    collect_value_var_usages(schema, &arg.value, None, false, false, var_usages);
+                }
+            }
             continue;
         };
 
@@ -175,20 +99,40 @@ fn check_directives(
             ));
         }
 
-        if !def.is_repeatable && !seen_non_repeatable.insert(name) {
-            errors.push((
-                format!("The directive \"@{name}\" can only be used once at this location."),
-                dir.span,
-            ));
+        if !def.is_repeatable {
+            let duplicate = if let Some(set) = &mut seen_overflow {
+                !set.insert(name)
+            } else if seen_stack[..seen_count].contains(&name) {
+                true
+            } else if seen_count < seen_stack.len() {
+                seen_stack[seen_count] = name;
+                seen_count += 1;
+                false
+            } else {
+                let mut set = HashSet::with_capacity(8);
+                for &s in &seen_stack {
+                    set.insert(s);
+                }
+                set.insert(name);
+                seen_overflow = Some(set);
+                false
+            };
+            if duplicate {
+                errors.push((
+                    format!("The directive \"@{name}\" can only be used once at this location."),
+                    dir.span,
+                ));
+            }
         }
 
         if !dir.arguments.is_empty() || !def.arguments.is_empty() {
-            check_arguments_against_defs(
+            check_arguments_against_defs_and_vars(
                 schema,
                 ArgOwner::Directive(name),
                 &def.arguments,
                 &dir.arguments,
                 dir.span,
+                var_usages,
                 errors,
             );
         }
@@ -200,14 +144,26 @@ fn check_unique_argument_names(args: &[ast::Argument], errors: &mut Vec<(String,
     if args.len() <= 1 {
         return;
     }
+    if args.len() <= 8 {
+        let mut seen = [""; 8];
+        for (i, arg) in args.iter().enumerate() {
+            let aname = arg.name.as_str();
+            if seen[..i].contains(&aname) {
+                errors.push((
+                    format!("There can be only one argument named \"{aname}\"."),
+                    arg.name.span,
+                ));
+            }
+            seen[i] = aname;
+        }
+        return;
+    }
     let mut seen: HashSet<&str> = HashSet::with_capacity(args.len());
     for arg in args {
-        if !seen.insert(arg.name.as_str()) {
+        let aname = arg.name.as_str();
+        if !seen.insert(aname) {
             errors.push((
-                format!(
-                    "There can be only one argument named \"{}\".",
-                    arg.name.as_str()
-                ),
+                format!("There can be only one argument named \"{aname}\"."),
                 arg.name.span,
             ));
         }
@@ -237,24 +193,44 @@ impl ArgOwner<'_> {
 }
 
 /// 5.4.1 `KnownArgumentNames` + 5.4.2.1 `ProvidedRequiredArguments` + 5.6.1 `ValuesOfCorrectType`
-fn check_arguments_against_defs(
-    schema: &Schema,
+/// plus variable usage collection in the same pass.
+fn check_arguments_against_defs_and_vars<'a>(
+    schema: &'a Schema,
     owner: ArgOwner<'_>,
-    arg_defs: &OrderedMap<String, InputValueDef>,
-    args: &[ast::Argument],
+    arg_defs: &'a OrderedMap<String, InputValueDef>,
+    args: &'a [ast::Argument],
     owner_span: ast::Span,
+    var_usages: &mut Vec<VarUsage<'a>>,
     errors: &mut Vec<(String, ast::Span)>,
 ) {
     for arg in args {
         let aname = arg.name.as_str();
-        let Some(def) = arg_defs.get(aname) else {
+        let def = arg_defs.get(aname);
+        if let Some(d) = def {
+            check_value_of_correct_type(schema, &arg.value, &d.ty, errors);
+        } else {
             errors.push((
                 format!("Unknown argument \"{aname}\" on {}.", owner.lower_label()),
                 arg.span,
             ));
-            continue;
-        };
-        check_value_of_correct_type(schema, &arg.value, &def.ty, errors);
+        }
+
+        if matches!(
+            arg.value.kind,
+            ast::ValueKind::Variable(_) | ast::ValueKind::List(_) | ast::ValueKind::Object(_)
+        ) {
+            let expected_ty = def.map(|d| &d.ty);
+            let has_default =
+                def.is_some_and(|d| d.default_value.is_some() || d.default_value_ast.is_some());
+            collect_value_var_usages(
+                schema,
+                &arg.value,
+                expected_ty,
+                has_default,
+                false,
+                var_usages,
+            );
+        }
     }
 
     for (aname, def) in arg_defs {
@@ -275,7 +251,10 @@ fn check_arguments_against_defs(
 }
 
 /// 5.6.3 `UniqueInputFieldNames`
-fn check_unique_input_field_names(value: &ast::Value, errors: &mut Vec<(String, ast::Span)>) {
+pub(crate) fn check_unique_input_field_names(
+    value: &ast::Value,
+    errors: &mut Vec<(String, ast::Span)>,
+) {
     match &value.kind {
         ast::ValueKind::List(items) => {
             for item in items {
@@ -289,14 +268,27 @@ fn check_unique_input_field_names(value: &ast::Value, errors: &mut Vec<(String, 
                 }
                 return;
             }
+            if fields.len() <= 8 {
+                let mut seen = [""; 8];
+                for (i, f) in fields.iter().enumerate() {
+                    let fname = f.name.as_str();
+                    if seen[..i].contains(&fname) {
+                        errors.push((
+                            format!("There can be only one input field named \"{fname}\"."),
+                            f.name.span,
+                        ));
+                    }
+                    seen[i] = fname;
+                    check_unique_input_field_names(&f.value, errors);
+                }
+                return;
+            }
             let mut seen: HashSet<&str> = HashSet::with_capacity(fields.len());
             for f in fields {
-                if !seen.insert(f.name.as_str()) {
+                let fname = f.name.as_str();
+                if !seen.insert(fname) {
                     errors.push((
-                        format!(
-                            "There can be only one input field named \"{}\".",
-                            f.name.as_str()
-                        ),
+                        format!("There can be only one input field named \"{fname}\"."),
                         f.name.span,
                     ));
                 }
@@ -309,7 +301,7 @@ fn check_unique_input_field_names(value: &ast::Value, errors: &mut Vec<(String, 
 
 /// 5.6.1 `ValuesOfCorrectType`
 #[allow(clippy::too_many_lines)]
-fn check_value_of_correct_type(
+pub(crate) fn check_value_of_correct_type(
     schema: &Schema,
     value: &ast::Value,
     expected_ty: &TypeRef,
@@ -369,11 +361,11 @@ fn check_value_of_correct_type(
                 }
                 TypeDef::Enum(enum_ty) => match &value.kind {
                     ast::ValueKind::Enum(ev) => {
-                        if !enum_ty.values.contains_key(ev.as_str()) {
+                        let ev_str = ev.as_str();
+                        if !enum_ty.values.contains_key(ev_str) {
                             errors.push((
                                 format!(
-                                    "Value \"{}\" does not exist in \"{}\" enum.",
-                                    ev.as_str(),
+                                    "Value \"{ev_str}\" does not exist in \"{}\" enum.",
                                     enum_ty.name
                                 ),
                                 value.span,
@@ -398,13 +390,13 @@ fn check_value_of_correct_type(
                     };
 
                     for f in fields {
-                        if let Some(fdef) = input_obj.fields.get(f.name.as_str()) {
+                        let fname = f.name.as_str();
+                        if let Some(fdef) = input_obj.fields.get(fname) {
                             check_value_of_correct_type(schema, &f.value, &fdef.ty, errors);
                         } else {
                             errors.push((
                                 format!(
-                                    "Field \"{}\" is not defined by type \"{}\".",
-                                    f.name.as_str(),
+                                    "Field \"{fname}\" is not defined by type \"{}\".",
                                     input_obj.name
                                 ),
                                 f.span,

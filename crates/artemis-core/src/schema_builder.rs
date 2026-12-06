@@ -30,9 +30,137 @@ pub fn build_schema_from_sdl(sdl: &str) -> Result<Schema, SchemaError> {
     SchemaBuilder::new().add_ast_owned(doc).build()
 }
 
-/// Build and validate a [`Schema`] from a parsed [`ast::Document`].
+/// Build and validate a [`Schema`] from a parsed [`ast::Document`] without
+/// cloning the AST.
+#[allow(clippy::too_many_lines)]
 pub fn build_schema_from_ast(document: &ast::Document) -> Result<Schema, SchemaError> {
-    SchemaBuilder::new().add_ast(document).build()
+    let mut errors = Vec::new();
+    let mut description: Option<String> = None;
+    let mut explicit_schema_def = false;
+    let mut query_type: Option<String> = None;
+    let mut mutation_type: Option<String> = None;
+    let mut subscription_type: Option<String> = None;
+    let mut schema_directives: Vec<AppliedDirective> = Vec::new();
+
+    let estimated_defs = document.definitions.len() + 13;
+    let mut types: OrderedMap<String, TypeDef> = OrderedMap::with_capacity(estimated_defs);
+    let mut directives: OrderedMap<String, DirectiveDef> = OrderedMap::with_capacity(8);
+    let mut type_extensions: Vec<&ast::TypeExtension> = Vec::new();
+    let mut schema_extensions: Vec<&ast::SchemaExtension> = Vec::new();
+
+    for def in &document.definitions {
+        match def {
+            ast::Definition::Operation(_) | ast::Definition::Fragment(_) => {
+                errors.push(GraphQLError::new(
+                    "Executable definitions are not allowed in a GraphQL schema document.",
+                ));
+            }
+            ast::Definition::Schema(sd) => {
+                if explicit_schema_def {
+                    errors.push(GraphQLError::new(
+                        "Must provide only one schema definition.",
+                    ));
+                    continue;
+                }
+                explicit_schema_def = true;
+                if let Some(d) = &sd.description {
+                    description = Some(d.value.as_str().to_owned());
+                }
+                for dir in &sd.directives {
+                    schema_directives.push(convert_applied_directive(dir));
+                }
+                for root in &sd.root_operation_types {
+                    apply_root_op_ref(
+                        root,
+                        &mut query_type,
+                        &mut mutation_type,
+                        &mut subscription_type,
+                        &mut errors,
+                    );
+                }
+            }
+            ast::Definition::SchemaExtension(ext) => {
+                schema_extensions.push(ext);
+            }
+            ast::Definition::Type(td) => {
+                let name = td.name().as_str();
+                if types.contains_key(name) {
+                    errors.push(GraphQLError::new(format!(
+                        "There can be only one type named \"{name}\"."
+                    )));
+                    continue;
+                }
+                if is_introspection_type(name) || name.starts_with("__") {
+                    errors.push(GraphQLError::new(format!(
+                        "Name \"{name}\" must not begin with \"__\", which is reserved by GraphQL introspection."
+                    )));
+                }
+                let converted = convert_type_def_ref(td, &mut errors);
+                let key = converted.name().to_owned();
+                types.push_unique(key, converted);
+            }
+            ast::Definition::TypeExtension(ext) => {
+                type_extensions.push(ext);
+            }
+            ast::Definition::Directive(dd) => {
+                let name = dd.name.as_str();
+                if directives.contains_key(name) {
+                    errors.push(GraphQLError::new(format!(
+                        "There can be only one directive named \"@{name}\"."
+                    )));
+                    continue;
+                }
+                if name.starts_with("__") {
+                    errors.push(GraphQLError::new(format!(
+                        "Directive name \"@{name}\" must not begin with \"__\", which is reserved by GraphQL introspection."
+                    )));
+                }
+                let converted = convert_directive_def_ref(dd, &mut errors);
+                let key = converted.name.clone();
+                directives.push_unique(key, converted);
+            }
+            ast::Definition::DirectiveExtension(_) => {}
+        }
+    }
+
+    for ext in schema_extensions {
+        for dir in &ext.directives {
+            schema_directives.push(convert_applied_directive(dir));
+        }
+        for root in &ext.root_operation_types {
+            apply_root_op_ref(
+                root,
+                &mut query_type,
+                &mut mutation_type,
+                &mut subscription_type,
+                &mut errors,
+            );
+        }
+    }
+
+    for scalar in builtin_scalar_defs() {
+        if !types.contains_key(&scalar.name) {
+            let key = scalar.name.clone();
+            types.push_unique(key, TypeDef::Scalar(scalar));
+        }
+    }
+
+    for ext in type_extensions {
+        apply_type_extension_ref(&mut types, ext, &mut errors);
+    }
+
+    finalize_schema(
+        description,
+        explicit_schema_def,
+        query_type,
+        mutation_type,
+        subscription_type,
+        schema_directives,
+        types,
+        directives,
+        ResolverRegistry::new(),
+        errors,
+    )
 }
 
 /// Programmatic and SDL-driven builder for constructing a validated [`Schema`].
@@ -201,7 +329,6 @@ impl SchemaBuilder {
         let mut mutation_type = self.mutation_type;
         let mut subscription_type = self.subscription_type;
         let mut schema_directives: Vec<AppliedDirective> = Vec::new();
-        let mut raw_schema_ast_directives: Vec<ast::Directive> = Vec::new();
 
         let estimated_defs: usize = self
             .sdl_docs
@@ -238,8 +365,7 @@ impl SchemaBuilder {
                             description = Some(String::from(d.value));
                         }
                         for dir in sd.directives {
-                            schema_directives.push(convert_applied_directive(&dir));
-                            raw_schema_ast_directives.push(dir);
+                            schema_directives.push(convert_applied_directive_owned(dir));
                         }
                         for root in sd.root_operation_types {
                             apply_root_op_owned(
@@ -335,8 +461,7 @@ impl SchemaBuilder {
         // Apply schema extensions.
         for ext in schema_extensions {
             for dir in ext.directives {
-                schema_directives.push(convert_applied_directive(&dir));
-                raw_schema_ast_directives.push(dir);
+                schema_directives.push(convert_applied_directive_owned(dir));
             }
             for root in ext.root_operation_types {
                 apply_root_op_owned(
@@ -372,67 +497,122 @@ impl SchemaBuilder {
             }
         }
 
-        // Register built-in directives if not explicitly overridden.
-        for dir in builtin_directive_defs() {
-            if !directives.contains_key(&dir.name) {
-                let key = dir.name.clone();
-                directives.push_unique(key, dir);
-            }
-        }
-
-        // Register built-in introspection types.
-        for intro_ty in introspection_types() {
-            let name = intro_ty.name().to_owned();
-            types.insert(name, intro_ty);
-        }
-
-        // Default root operation types when no explicit `schema { ... }` block was provided.
-        if !explicit_schema_def {
-            if query_type.is_none() && types.contains_key("Query") {
-                query_type = Some("Query".to_owned());
-            }
-            if mutation_type.is_none() && types.contains_key("Mutation") {
-                mutation_type = Some("Mutation".to_owned());
-            }
-            if subscription_type.is_none() && types.contains_key("Subscription") {
-                subscription_type = Some("Subscription".to_owned());
-            }
-        }
-
-        let Some(query_type_name) = query_type else {
-            errors.push(GraphQLError::new("Query root type must be provided."));
-            return Err(SchemaError::new(errors));
-        };
-
-        // Compute possible types for unions & interfaces.
-        let (implementations_objects, implementations_interfaces, possible_type_sets) =
-            compute_implementations(&types);
-
-        let mut schema = Schema {
+        // Register built-in directives, introspection types, roots, defaults & validation.
+        finalize_schema(
             description,
-            query_type: query_type_name,
+            explicit_schema_def,
+            query_type,
             mutation_type,
             subscription_type,
+            schema_directives,
             types,
             directives,
-            applied_directives: schema_directives,
-            implementations_objects,
-            implementations_interfaces,
-            possible_type_sets,
-            resolvers: self.resolvers,
-        };
+            self.resolvers,
+            errors,
+        )
+    }
+}
 
-        // Coerce AST default values for all input values once the schema types are assembled.
-        coerce_schema_defaults(&mut schema, &mut errors);
-
-        // Run comprehensive spec schema validation.
-        validate_schema(&schema, &raw_schema_ast_directives, &mut errors);
-
-        if errors.is_empty() {
-            Ok(schema)
-        } else {
-            Err(SchemaError::new(errors))
+#[allow(clippy::too_many_arguments)]
+fn finalize_schema(
+    description: Option<String>,
+    explicit_schema_def: bool,
+    mut query_type: Option<String>,
+    mut mutation_type: Option<String>,
+    mut subscription_type: Option<String>,
+    schema_directives: Vec<AppliedDirective>,
+    mut types: OrderedMap<String, TypeDef>,
+    mut directives: OrderedMap<String, DirectiveDef>,
+    resolvers: ResolverRegistry,
+    mut errors: Vec<GraphQLError>,
+) -> Result<Schema, SchemaError> {
+    // Register built-in directives if not explicitly overridden.
+    for dir in builtin_directive_defs() {
+        if !directives.contains_key(&dir.name) {
+            let key = dir.name.clone();
+            directives.push_unique(key, dir);
         }
+    }
+
+    // Register built-in introspection types.
+    let no_user_dunder_errors = errors.is_empty();
+    for intro_ty in introspection_types() {
+        let name = intro_ty.name().to_owned();
+        if no_user_dunder_errors {
+            types.push_unique(name, intro_ty);
+        } else {
+            types.insert(name, intro_ty);
+        }
+    }
+
+    // Default root operation types when no explicit `schema { ... }` block was provided.
+    if !explicit_schema_def {
+        if query_type.is_none() && types.contains_key("Query") {
+            query_type = Some("Query".to_owned());
+        }
+        if mutation_type.is_none() && types.contains_key("Mutation") {
+            mutation_type = Some("Mutation".to_owned());
+        }
+        if subscription_type.is_none() && types.contains_key("Subscription") {
+            subscription_type = Some("Subscription".to_owned());
+        }
+    }
+
+    let Some(query_type_name) = query_type else {
+        errors.push(GraphQLError::new("Query root type must be provided."));
+        return Err(SchemaError::new(errors));
+    };
+
+    // Compute possible types for unions & interfaces.
+    let (implementations_objects, implementations_interfaces, possible_type_sets) =
+        compute_implementations(&types);
+
+    let mut schema = Schema {
+        description,
+        query_type: query_type_name,
+        mutation_type,
+        subscription_type,
+        types,
+        directives,
+        applied_directives: schema_directives,
+        implementations_objects,
+        implementations_interfaces,
+        possible_type_sets,
+        resolvers,
+    };
+
+    // Coerce AST default values for all input values once the schema types are assembled.
+    coerce_schema_defaults(&mut schema, &mut errors);
+
+    // Run comprehensive spec schema validation.
+    validate_schema(&schema, &mut errors);
+
+    if errors.is_empty() {
+        Ok(schema)
+    } else {
+        Err(SchemaError::new(errors))
+    }
+}
+
+fn apply_root_op_ref(
+    root: &ast::RootOperationTypeDefinition,
+    query: &mut Option<String>,
+    mutation: &mut Option<String>,
+    subscription: &mut Option<String>,
+    errors: &mut Vec<GraphQLError>,
+) {
+    let slot = match root.operation_type {
+        ast::OperationType::Query => query,
+        ast::OperationType::Mutation => mutation,
+        ast::OperationType::Subscription => subscription,
+    };
+    if slot.is_some() {
+        errors.push(GraphQLError::new(format!(
+            "Must provide only one {} type in schema.",
+            root.operation_type.as_str()
+        )));
+    } else {
+        *slot = Some(root.named_type.as_str().to_owned());
     }
 }
 
@@ -1087,44 +1267,560 @@ fn apply_type_extension(
     }
 }
 
+fn convert_input_value_ref(iv: &ast::InputValueDefinition) -> InputValueDef {
+    let deprecation = extract_deprecation(&iv.directives);
+    let directives = if iv.directives.is_empty() {
+        Vec::new()
+    } else {
+        iv.directives
+            .iter()
+            .map(convert_applied_directive)
+            .collect()
+    };
+    InputValueDef {
+        name: iv.name.as_str().to_owned(),
+        description: iv.description.as_ref().map(|d| d.value.as_str().to_owned()),
+        ty: TypeRef::from_ast(&iv.ty),
+        default_value: None,
+        default_value_ast: iv.default_value.clone(),
+        deprecation,
+        directives,
+    }
+}
+
+fn convert_field_ref(
+    parent_name: &str,
+    f: &ast::FieldDefinition,
+    errors: &mut Vec<GraphQLError>,
+) -> FieldDef {
+    let mut arguments = OrderedMap::with_capacity(f.arguments.len());
+    for arg in &f.arguments {
+        let aname = arg.name.as_str();
+        if aname.starts_with("__") {
+            errors.push(GraphQLError::new(format!(
+                "Name \"{parent_name}.{}:({aname}:)\" must not begin with \"__\", which is reserved by GraphQL introspection.",
+                f.name.as_str()
+            )));
+        }
+        if arguments.contains_key(aname) {
+            errors.push(GraphQLError::new(format!(
+                "Field argument \"{parent_name}.{}({aname}:)\" can only be defined once.",
+                f.name.as_str()
+            )));
+            continue;
+        }
+        let iv = convert_input_value_ref(arg);
+        let key = iv.name.clone();
+        arguments.push_unique(key, iv);
+    }
+    let deprecation = extract_deprecation(&f.directives);
+    let directives = if f.directives.is_empty() {
+        Vec::new()
+    } else {
+        f.directives.iter().map(convert_applied_directive).collect()
+    };
+    FieldDef {
+        name: f.name.as_str().to_owned(),
+        description: f.description.as_ref().map(|d| d.value.as_str().to_owned()),
+        arguments,
+        ty: TypeRef::from_ast(&f.ty),
+        deprecation,
+        directives,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn convert_type_def_ref(td: &ast::TypeDefinition, errors: &mut Vec<GraphQLError>) -> TypeDef {
+    match td {
+        ast::TypeDefinition::Scalar(s) => {
+            let specified_by_url = extract_specified_by_url(&s.directives);
+            let directives = if s.directives.is_empty() {
+                Vec::new()
+            } else {
+                s.directives.iter().map(convert_applied_directive).collect()
+            };
+            TypeDef::Scalar(ScalarType {
+                name: s.name.as_str().to_owned(),
+                description: s.description.as_ref().map(|d| d.value.as_str().to_owned()),
+                specified_by_url,
+                directives,
+                coercer: None,
+            })
+        }
+        ast::TypeDefinition::Object(o) => {
+            let oname = o.name.as_str();
+            let mut fields = OrderedMap::with_capacity(o.fields.len());
+            for f in &o.fields {
+                let fname = f.name.as_str();
+                if fname.starts_with("__") {
+                    errors.push(GraphQLError::new(format!(
+                        "Field \"{oname}.{fname}\" must not begin with \"__\", which is reserved by GraphQL introspection."
+                    )));
+                }
+                if fields.contains_key(fname) {
+                    errors.push(GraphQLError::new(format!(
+                        "Field \"{oname}.{fname}\" can only be defined once."
+                    )));
+                    continue;
+                }
+                let fdef = convert_field_ref(oname, f, errors);
+                let key = fdef.name.clone();
+                fields.push_unique(key, fdef);
+            }
+            let interfaces = if o.implements.len() <= 1 {
+                o.implements.iter().map(|i| i.as_str().to_owned()).collect()
+            } else {
+                let mut interfaces = Vec::with_capacity(o.implements.len());
+                for iface in &o.implements {
+                    let iname = iface.as_str();
+                    if interfaces.iter().any(|existing: &String| existing == iname) {
+                        errors.push(GraphQLError::new(format!(
+                            "Type \"{oname}\" can only implement \"{iname}\" once."
+                        )));
+                        continue;
+                    }
+                    interfaces.push(iname.to_owned());
+                }
+                interfaces
+            };
+            let directives = if o.directives.is_empty() {
+                Vec::new()
+            } else {
+                o.directives.iter().map(convert_applied_directive).collect()
+            };
+            TypeDef::Object(ObjectType {
+                name: oname.to_owned(),
+                description: o.description.as_ref().map(|d| d.value.as_str().to_owned()),
+                interfaces,
+                fields,
+                directives,
+            })
+        }
+        ast::TypeDefinition::Interface(i) => {
+            let iname = i.name.as_str();
+            let mut fields = OrderedMap::with_capacity(i.fields.len());
+            for f in &i.fields {
+                let fname = f.name.as_str();
+                if fname.starts_with("__") {
+                    errors.push(GraphQLError::new(format!(
+                        "Field \"{iname}.{fname}\" must not begin with \"__\", which is reserved by GraphQL introspection."
+                    )));
+                }
+                if fields.contains_key(fname) {
+                    errors.push(GraphQLError::new(format!(
+                        "Field \"{iname}.{fname}\" can only be defined once."
+                    )));
+                    continue;
+                }
+                let fdef = convert_field_ref(iname, f, errors);
+                let key = fdef.name.clone();
+                fields.push_unique(key, fdef);
+            }
+            let interfaces = if i.implements.len() <= 1 {
+                i.implements
+                    .iter()
+                    .map(|iface| iface.as_str().to_owned())
+                    .collect()
+            } else {
+                let mut interfaces = Vec::with_capacity(i.implements.len());
+                for iface in &i.implements {
+                    let parent = iface.as_str();
+                    if interfaces
+                        .iter()
+                        .any(|existing: &String| existing == parent)
+                    {
+                        errors.push(GraphQLError::new(format!(
+                            "Interface \"{iname}\" can only implement \"{parent}\" once."
+                        )));
+                        continue;
+                    }
+                    interfaces.push(parent.to_owned());
+                }
+                interfaces
+            };
+            let directives = if i.directives.is_empty() {
+                Vec::new()
+            } else {
+                i.directives.iter().map(convert_applied_directive).collect()
+            };
+            TypeDef::Interface(InterfaceType {
+                name: iname.to_owned(),
+                description: i.description.as_ref().map(|d| d.value.as_str().to_owned()),
+                interfaces,
+                fields,
+                directives,
+            })
+        }
+        ast::TypeDefinition::Union(u) => {
+            let uname = u.name.as_str();
+            let members = if u.member_types.len() <= 1 {
+                u.member_types
+                    .iter()
+                    .map(|m| m.as_str().to_owned())
+                    .collect()
+            } else {
+                let mut members = Vec::with_capacity(u.member_types.len());
+                for m in &u.member_types {
+                    let mname = m.as_str();
+                    if members.iter().any(|existing: &String| existing == mname) {
+                        errors.push(GraphQLError::new(format!(
+                            "Union type \"{uname}\" can only include type \"{mname}\" once."
+                        )));
+                        continue;
+                    }
+                    members.push(mname.to_owned());
+                }
+                members
+            };
+            let directives = if u.directives.is_empty() {
+                Vec::new()
+            } else {
+                u.directives.iter().map(convert_applied_directive).collect()
+            };
+            TypeDef::Union(UnionType {
+                name: uname.to_owned(),
+                description: u.description.as_ref().map(|d| d.value.as_str().to_owned()),
+                possible_types: members,
+                directives,
+            })
+        }
+        ast::TypeDefinition::Enum(e) => {
+            let ename = e.name.as_str();
+            let mut values = OrderedMap::with_capacity(e.values.len());
+            for v in &e.values {
+                let vname = v.name.as_str();
+                if vname.starts_with("__") {
+                    errors.push(GraphQLError::new(format!(
+                        "Enum value \"{ename}.{vname}\" must not begin with \"__\", which is reserved by GraphQL introspection."
+                    )));
+                }
+                if values.contains_key(vname) {
+                    errors.push(GraphQLError::new(format!(
+                        "Enum value \"{ename}.{vname}\" can only be defined once."
+                    )));
+                    continue;
+                }
+                let deprecation = extract_deprecation(&v.directives);
+                let directives = if v.directives.is_empty() {
+                    Vec::new()
+                } else {
+                    v.directives.iter().map(convert_applied_directive).collect()
+                };
+                let name = vname.to_owned();
+                let key = name.clone();
+                values.push_unique(
+                    key,
+                    EnumValueDef {
+                        name,
+                        description: v.description.as_ref().map(|d| d.value.as_str().to_owned()),
+                        deprecation,
+                        directives,
+                    },
+                );
+            }
+            let directives = if e.directives.is_empty() {
+                Vec::new()
+            } else {
+                e.directives.iter().map(convert_applied_directive).collect()
+            };
+            TypeDef::Enum(EnumType {
+                name: ename.to_owned(),
+                description: e.description.as_ref().map(|d| d.value.as_str().to_owned()),
+                values,
+                directives,
+            })
+        }
+        ast::TypeDefinition::InputObject(io) => {
+            let ioname = io.name.as_str();
+            let mut fields = OrderedMap::with_capacity(io.fields.len());
+            for f in &io.fields {
+                let fname = f.name.as_str();
+                if fname.starts_with("__") {
+                    errors.push(GraphQLError::new(format!(
+                        "Input field \"{ioname}.{fname}\" must not begin with \"__\", which is reserved by GraphQL introspection."
+                    )));
+                }
+                if fields.contains_key(fname) {
+                    errors.push(GraphQLError::new(format!(
+                        "Input field \"{ioname}.{fname}\" can only be defined once."
+                    )));
+                    continue;
+                }
+                let iv = convert_input_value_ref(f);
+                let key = iv.name.clone();
+                fields.push_unique(key, iv);
+            }
+            let is_one_of = io.directives.iter().any(|d| d.name.as_str() == "oneOf");
+            let directives = if io.directives.is_empty() {
+                Vec::new()
+            } else {
+                io.directives
+                    .iter()
+                    .map(convert_applied_directive)
+                    .collect()
+            };
+            TypeDef::InputObject(InputObjectType {
+                name: ioname.to_owned(),
+                description: io.description.as_ref().map(|d| d.value.as_str().to_owned()),
+                is_one_of,
+                fields,
+                directives,
+            })
+        }
+    }
+}
+
+fn convert_directive_def_ref(
+    dd: &ast::DirectiveDefinition,
+    errors: &mut Vec<GraphQLError>,
+) -> DirectiveDef {
+    let dname = dd.name.as_str();
+    let mut arguments = OrderedMap::with_capacity(dd.arguments.len());
+    for arg in &dd.arguments {
+        let aname = arg.name.as_str();
+        if aname.starts_with("__") {
+            errors.push(GraphQLError::new(format!(
+                "Argument \"@{dname}({aname}:)\" must not begin with \"__\", which is reserved by GraphQL introspection."
+            )));
+        }
+        if arguments.contains_key(aname) {
+            errors.push(GraphQLError::new(format!(
+                "Argument \"@{dname}({aname}:)\" can only be defined once."
+            )));
+            continue;
+        }
+        let iv = convert_input_value_ref(arg);
+        let key = iv.name.clone();
+        arguments.push_unique(key, iv);
+    }
+    DirectiveDef {
+        name: dname.to_owned(),
+        description: dd.description.as_ref().map(|d| d.value.as_str().to_owned()),
+        arguments,
+        is_repeatable: dd.repeatable,
+        locations: dd.locations.iter().map(|l| l.kind).collect(),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn apply_type_extension_ref(
+    types: &mut OrderedMap<String, TypeDef>,
+    ext: &ast::TypeExtension,
+    errors: &mut Vec<GraphQLError>,
+) {
+    let name = ext.name().as_str();
+    let Some(existing) = types.get_mut(name) else {
+        errors.push(GraphQLError::new(format!(
+            "Cannot extend type \"{name}\" because it is not defined."
+        )));
+        return;
+    };
+
+    match (existing, ext) {
+        (TypeDef::Scalar(s), ast::TypeExtension::Scalar(e)) => {
+            if s.specified_by_url.is_none() {
+                s.specified_by_url = extract_specified_by_url(&e.directives);
+            }
+            s.directives
+                .extend(e.directives.iter().map(convert_applied_directive));
+        }
+        (TypeDef::Object(o), ast::TypeExtension::Object(e)) => {
+            for iface in &e.implements {
+                let iname = iface.as_str();
+                if o.interfaces.iter().any(|i| i == iname) {
+                    errors.push(GraphQLError::new(format!(
+                        "Type \"{name}\" already implements \"{iname}\". It cannot also be implemented in this type extension."
+                    )));
+                } else {
+                    o.interfaces.push(iname.to_owned());
+                }
+            }
+            for f in &e.fields {
+                let fname = f.name.as_str();
+                if fname.starts_with("__") {
+                    errors.push(GraphQLError::new(format!(
+                        "Field \"{name}.{fname}\" must not begin with \"__\", which is reserved by GraphQL introspection."
+                    )));
+                }
+                if o.fields.contains_key(fname) {
+                    errors.push(GraphQLError::new(format!(
+                        "Field \"{name}.{fname}\" already exists in the schema. It cannot also be defined in this type extension."
+                    )));
+                } else {
+                    let fdef = convert_field_ref(name, f, errors);
+                    let key = fdef.name.clone();
+                    o.fields.push_unique(key, fdef);
+                }
+            }
+            o.directives
+                .extend(e.directives.iter().map(convert_applied_directive));
+        }
+        (TypeDef::Interface(i), ast::TypeExtension::Interface(e)) => {
+            for iface in &e.implements {
+                let iname = iface.as_str();
+                if i.interfaces.iter().any(|existing_i| existing_i == iname) {
+                    errors.push(GraphQLError::new(format!(
+                        "Interface \"{name}\" already implements \"{iname}\"."
+                    )));
+                } else {
+                    i.interfaces.push(iname.to_owned());
+                }
+            }
+            for f in &e.fields {
+                let fname = f.name.as_str();
+                if fname.starts_with("__") {
+                    errors.push(GraphQLError::new(format!(
+                        "Field \"{name}.{fname}\" must not begin with \"__\", which is reserved by GraphQL introspection."
+                    )));
+                }
+                if i.fields.contains_key(fname) {
+                    errors.push(GraphQLError::new(format!(
+                        "Field \"{name}.{fname}\" already exists in the schema."
+                    )));
+                } else {
+                    let fdef = convert_field_ref(name, f, errors);
+                    let key = fdef.name.clone();
+                    i.fields.push_unique(key, fdef);
+                }
+            }
+            i.directives
+                .extend(e.directives.iter().map(convert_applied_directive));
+        }
+        (TypeDef::Union(u), ast::TypeExtension::Union(e)) => {
+            for m in &e.member_types {
+                let mname = m.as_str();
+                if u.possible_types
+                    .iter()
+                    .any(|existing_m| existing_m == mname)
+                {
+                    errors.push(GraphQLError::new(format!(
+                        "Union type \"{name}\" already includes type \"{mname}\"."
+                    )));
+                } else {
+                    u.possible_types.push(mname.to_owned());
+                }
+            }
+            u.directives
+                .extend(e.directives.iter().map(convert_applied_directive));
+        }
+        (TypeDef::Enum(en), ast::TypeExtension::Enum(e)) => {
+            for v in &e.values {
+                let vname = v.name.as_str();
+                if vname.starts_with("__") {
+                    errors.push(GraphQLError::new(format!(
+                        "Enum value \"{name}.{vname}\" must not begin with \"__\", which is reserved by GraphQL introspection."
+                    )));
+                }
+                if en.values.contains_key(vname) {
+                    errors.push(GraphQLError::new(format!(
+                        "Enum value \"{name}.{vname}\" already exists in the schema."
+                    )));
+                } else {
+                    let deprecation = extract_deprecation(&v.directives);
+                    let directives = if v.directives.is_empty() {
+                        Vec::new()
+                    } else {
+                        v.directives.iter().map(convert_applied_directive).collect()
+                    };
+                    let val_name = vname.to_owned();
+                    let key = val_name.clone();
+                    en.values.push_unique(
+                        key,
+                        EnumValueDef {
+                            name: val_name,
+                            description: v
+                                .description
+                                .as_ref()
+                                .map(|d| d.value.as_str().to_owned()),
+                            deprecation,
+                            directives,
+                        },
+                    );
+                }
+            }
+            en.directives
+                .extend(e.directives.iter().map(convert_applied_directive));
+        }
+        (TypeDef::InputObject(io), ast::TypeExtension::InputObject(e)) => {
+            if e.directives.iter().any(|d| d.name.as_str() == "oneOf") {
+                io.is_one_of = true;
+            }
+            for f in &e.fields {
+                let fname = f.name.as_str();
+                if fname.starts_with("__") {
+                    errors.push(GraphQLError::new(format!(
+                        "Input field \"{name}.{fname}\" must not begin with \"__\", which is reserved by GraphQL introspection."
+                    )));
+                }
+                if io.fields.contains_key(fname) {
+                    errors.push(GraphQLError::new(format!(
+                        "Input field \"{name}.{fname}\" already exists in the schema."
+                    )));
+                } else {
+                    let iv = convert_input_value_ref(f);
+                    let key = iv.name.clone();
+                    io.fields.push_unique(key, iv);
+                }
+            }
+            io.directives
+                .extend(e.directives.iter().map(convert_applied_directive));
+        }
+        (existing_ty, _) => {
+            errors.push(GraphQLError::new(format!(
+                "Cannot extend {} type \"{name}\" with a mismatched extension kind.",
+                existing_ty.kind_name()
+            )));
+        }
+    }
+}
+
 type ImplementationsResult = (
-    HashMap<String, Vec<String>>,
-    HashMap<String, Vec<String>>,
-    HashMap<String, HashSet<String>>,
+    OrderedMap<String, Vec<String>>,
+    OrderedMap<String, Vec<String>>,
+    OrderedMap<String, OrderedMap<String, ()>>,
 );
 
 fn compute_implementations(types: &OrderedMap<String, TypeDef>) -> ImplementationsResult {
-    let mut impl_objects: HashMap<String, Vec<String>> = HashMap::new();
-    let mut impl_interfaces: HashMap<String, Vec<String>> = HashMap::new();
-    let mut possible_sets: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut impl_objects: OrderedMap<String, Vec<String>> = OrderedMap::new();
+    let mut impl_interfaces: OrderedMap<String, Vec<String>> = OrderedMap::new();
 
     for (name, ty) in types {
         match ty {
             TypeDef::Object(o) => {
                 for iface in &o.interfaces {
-                    impl_objects
-                        .entry(iface.clone())
-                        .or_default()
-                        .push(name.clone());
-                    possible_sets
-                        .entry(iface.clone())
-                        .or_default()
-                        .insert(name.clone());
+                    if let Some(list) = impl_objects.get_mut(iface.as_str()) {
+                        list.push(name.clone());
+                    } else {
+                        impl_objects.push_unique(iface.clone(), vec![name.clone()]);
+                    }
                 }
             }
             TypeDef::Interface(i) => {
                 for iface in &i.interfaces {
-                    impl_interfaces
-                        .entry(iface.clone())
-                        .or_default()
-                        .push(name.clone());
+                    if let Some(list) = impl_interfaces.get_mut(iface.as_str()) {
+                        list.push(name.clone());
+                    } else {
+                        impl_interfaces.push_unique(iface.clone(), vec![name.clone()]);
+                    }
                 }
             }
             TypeDef::Union(u) => {
                 impl_objects.insert(name.clone(), u.possible_types.clone());
-                possible_sets.insert(name.clone(), u.possible_types.iter().cloned().collect());
             }
             _ => {}
+        }
+    }
+
+    // Only build O(1) membership sets for abstract types with > 12 possible types;
+    // smaller abstract types use linear scan over `implementations_objects`.
+    let mut possible_sets: OrderedMap<String, OrderedMap<String, ()>> = OrderedMap::new();
+    for (abs_name, members) in &impl_objects {
+        if members.len() > 12 {
+            let mut set = OrderedMap::with_capacity(members.len());
+            for m in members {
+                set.insert(m.clone(), ());
+            }
+            possible_sets.push_unique(abs_name.clone(), set);
         }
     }
 
@@ -1142,14 +1838,20 @@ enum DefaultCoercionState {
     Resolved(Result<Option<Value>, String>),
 }
 
-fn resolve_input_field_default(
+fn resolve_input_field_default_by_idx(
     schema: &Schema,
-    type_name: &str,
-    field_name: &str,
+    type_idx: usize,
+    field_idx: usize,
     empty_vars: &OrderedMap<String, Value>,
-    states: &mut HashMap<(String, String), DefaultCoercionState>,
+    states: &mut OrderedMap<(usize, usize), DefaultCoercionState>,
 ) -> Result<Option<Value>, String> {
-    let key = (type_name.to_owned(), field_name.to_owned());
+    let key = (type_idx, field_idx);
+    let (type_name, td) = &schema.types.as_slice()[type_idx];
+    let Some(io) = td.as_input_object() else {
+        return Ok(None);
+    };
+    let (field_name, fdef) = &io.fields.as_slice()[field_idx];
+
     match states.get(&key) {
         Some(DefaultCoercionState::Resolved(res)) => return res.clone(),
         Some(DefaultCoercionState::InProgress) => {
@@ -1160,20 +1862,12 @@ fn resolve_input_field_default(
         None => {}
     }
 
-    let Some(fdef) = schema
-        .get_type(type_name)
-        .and_then(TypeDef::as_input_object)
-        .and_then(|io| io.fields.get(field_name))
-    else {
-        return Ok(None);
-    };
-
     if fdef.default_value_ast.is_none() && fdef.default_value.is_none() {
-        states.insert(key, DefaultCoercionState::Resolved(Ok(None)));
+        states.push_unique(key, DefaultCoercionState::Resolved(Ok(None)));
         return Ok(None);
     }
 
-    states.insert(key.clone(), DefaultCoercionState::InProgress);
+    states.push_unique(key, DefaultCoercionState::InProgress);
 
     let coerced = if let Some(ast_val) = &fdef.default_value_ast {
         coerce_ast_value_with_default_resolver(
@@ -1182,7 +1876,7 @@ fn resolve_input_field_default(
             &fdef.ty,
             empty_vars,
             &mut |dep_type, dep_field| {
-                resolve_input_field_default(schema, dep_type, dep_field, empty_vars, states)
+                resolve_input_field_default_by_name(schema, dep_type, dep_field, empty_vars, states)
             },
         )
         .map(Some)
@@ -1194,7 +1888,7 @@ fn resolve_input_field_default(
             &fdef.ty,
             &path,
             &mut |dep_type, dep_field| {
-                resolve_input_field_default(schema, dep_type, dep_field, empty_vars, states)
+                resolve_input_field_default_by_name(schema, dep_type, dep_field, empty_vars, states)
             },
         )
         .map(Some)
@@ -1207,16 +1901,33 @@ fn resolve_input_field_default(
     coerced
 }
 
+fn resolve_input_field_default_by_name(
+    schema: &Schema,
+    type_name: &str,
+    field_name: &str,
+    empty_vars: &OrderedMap<String, Value>,
+    states: &mut OrderedMap<(usize, usize), DefaultCoercionState>,
+) -> Result<Option<Value>, String> {
+    let Some((type_idx, TypeDef::InputObject(io))) = schema.types.get_full(type_name) else {
+        return Ok(None);
+    };
+    let Some((field_idx, _)) = io.fields.get_full(field_name) else {
+        return Ok(None);
+    };
+    resolve_input_field_default_by_idx(schema, type_idx, field_idx, empty_vars, states)
+}
+
 fn coerce_input_value_def(
     schema: &Schema,
     def: &InputValueDef,
-    label: &str,
+    label: impl FnOnce() -> String,
     empty_vars: &OrderedMap<String, Value>,
 ) -> Result<Option<Value>, String> {
     if let Some(ast_val) = &def.default_value_ast {
         coerce_ast_value(schema, ast_val, &def.ty, empty_vars).map(Some)
     } else if let Some(raw_val) = &def.default_value {
-        coerce_input_value(schema, raw_val, &def.ty, label)
+        let lbl = label();
+        coerce_input_value(schema, raw_val, &def.ty, &lbl)
             .map(Some)
             .map_err(|errs| errs.join("; "))
     } else {
@@ -1229,131 +1940,144 @@ fn coerce_schema_defaults(schema: &mut Schema, errors: &mut Vec<GraphQLError>) {
     let empty_vars = OrderedMap::new();
 
     // 1. Coerce all InputObject field defaults in one O(V + E) topological DFS
-    //    pass with explicit cycle detection (no schema cloning).
-    let input_targets: Vec<(String, String)> = schema
-        .types
-        .iter()
-        .filter(|(tname, _)| !is_introspection_type(tname) && !is_builtin_scalar(tname))
-        .filter_map(|(tname, ty)| match ty {
-            TypeDef::InputObject(io) => Some((tname, io)),
-            _ => None,
-        })
-        .flat_map(|(tname, io)| {
-            io.fields
-                .iter()
-                .filter(|(_, f)| f.default_value_ast.is_some() || f.default_value.is_some())
-                .map(move |(fname, _)| (tname.clone(), fname.clone()))
-        })
-        .collect();
+    //    pass with explicit cycle detection, indexed by `(type_idx, field_idx)`.
+    let mut input_targets: Vec<(usize, usize)> = Vec::new();
+    for (type_idx, (tname, ty)) in schema.types.as_slice().iter().enumerate() {
+        if is_introspection_type(tname) || is_builtin_scalar(tname) {
+            continue;
+        }
+        if let TypeDef::InputObject(io) = ty {
+            for (field_idx, (_, f)) in io.fields.as_slice().iter().enumerate() {
+                if f.default_value_ast.is_some() || f.default_value.is_some() {
+                    input_targets.push((type_idx, field_idx));
+                }
+            }
+        }
+    }
 
     if !input_targets.is_empty() {
-        let mut states: HashMap<(String, String), DefaultCoercionState> =
-            HashMap::with_capacity(input_targets.len());
-        let mut resolved_input_defaults: Vec<(String, String, Result<Option<Value>, String>)> =
+        let mut states: OrderedMap<(usize, usize), DefaultCoercionState> =
+            OrderedMap::with_capacity(input_targets.len());
+        let mut resolved_input_defaults: Vec<(usize, usize, Result<Option<Value>, String>)> =
             Vec::with_capacity(input_targets.len());
 
-        for (tname, fname) in input_targets {
-            let res = resolve_input_field_default(schema, &tname, &fname, &empty_vars, &mut states);
-            resolved_input_defaults.push((tname, fname, res));
+        for (type_idx, field_idx) in input_targets {
+            let res = resolve_input_field_default_by_idx(
+                schema,
+                type_idx,
+                field_idx,
+                &empty_vars,
+                &mut states,
+            );
+            resolved_input_defaults.push((type_idx, field_idx, res));
         }
 
-        for (tname, fname, res) in resolved_input_defaults {
+        let types_slice = schema.types.as_mut_slice();
+        for (type_idx, field_idx, res) in resolved_input_defaults {
             match res {
                 Ok(Some(val)) => {
-                    if let Some(TypeDef::InputObject(io)) = schema.types.get_mut(&tname)
-                        && let Some(field) = io.fields.get_mut(&fname)
-                    {
-                        field.default_value = Some(val);
+                    if let TypeDef::InputObject(io) = &mut types_slice[type_idx].1 {
+                        io.fields.as_mut_slice()[field_idx].1.default_value = Some(val);
                     }
                 }
                 Ok(None) => {}
-                Err(msg) => errors.push(GraphQLError::new(format!(
-                    "Invalid default value for input field \"{tname}.{fname}\": {msg}"
-                ))),
+                Err(msg) => {
+                    let tname = &types_slice[type_idx].0;
+                    let fname = match &types_slice[type_idx].1 {
+                        TypeDef::InputObject(io) => io.fields.as_slice()[field_idx].0.as_str(),
+                        _ => "",
+                    };
+                    errors.push(GraphQLError::new(format!(
+                        "Invalid default value for input field \"{tname}.{fname}\": {msg}"
+                    )));
+                }
             }
         }
     }
 
     // 2. Coerce Object / Interface field argument defaults and Directive argument
-    //    defaults against the finalized InputObject defaults (still no schema clone).
-    let mut field_arg_updates: Vec<(String, String, String, Value)> = Vec::new();
-    for (tname, ty) in schema.types.iter() {
+    //    defaults against the finalized InputObject defaults (zero String clones).
+    let mut field_arg_updates: Vec<(usize, usize, usize, Value)> = Vec::new();
+    for (type_idx, (tname, ty)) in schema.types.as_slice().iter().enumerate() {
         if is_introspection_type(tname) || is_builtin_scalar(tname) {
             continue;
         }
         let Some(fields) = ty.fields() else {
             continue;
         };
-        for (fname, field) in fields {
-            for (aname, arg) in &field.arguments {
+        for (field_idx, (fname, field)) in fields.as_slice().iter().enumerate() {
+            if field.arguments.is_empty() {
+                continue;
+            }
+            for (arg_idx, (aname, arg)) in field.arguments.as_slice().iter().enumerate() {
                 if arg.default_value_ast.is_none() && arg.default_value.is_none() {
                     continue;
                 }
-                let label = format!("{tname}.{fname}({aname}:)");
-                match coerce_input_value_def(schema, arg, &label, &empty_vars) {
+                match coerce_input_value_def(
+                    schema,
+                    arg,
+                    || format!("{tname}.{fname}({aname}:)"),
+                    &empty_vars,
+                ) {
                     Ok(Some(val)) => {
-                        field_arg_updates.push((tname.clone(), fname.clone(), aname.clone(), val));
+                        field_arg_updates.push((type_idx, field_idx, arg_idx, val));
                     }
                     Ok(None) => {}
                     Err(msg) => errors.push(GraphQLError::new(format!(
-                        "Invalid default value for argument \"{label}\": {msg}"
+                        "Invalid default value for argument \"{tname}.{fname}({aname}:)\": {msg}"
                     ))),
                 }
             }
         }
     }
 
-    let mut dir_arg_updates: Vec<(String, String, Value)> = Vec::new();
-    for (dname, dir) in schema.directives.iter() {
-        for (aname, arg) in &dir.arguments {
+    let mut dir_arg_updates: Vec<(usize, usize, Value)> = Vec::new();
+    for (dir_idx, (dname, dir)) in schema.directives.as_slice().iter().enumerate() {
+        for (arg_idx, (aname, arg)) in dir.arguments.as_slice().iter().enumerate() {
             if arg.default_value_ast.is_none() && arg.default_value.is_none() {
                 continue;
             }
-            let label = format!("@{dname}({aname}:)");
-            match coerce_input_value_def(schema, arg, &label, &empty_vars) {
+            match coerce_input_value_def(schema, arg, || format!("@{dname}({aname}:)"), &empty_vars)
+            {
                 Ok(Some(val)) => {
-                    dir_arg_updates.push((dname.clone(), aname.clone(), val));
+                    dir_arg_updates.push((dir_idx, arg_idx, val));
                 }
                 Ok(None) => {}
                 Err(msg) => errors.push(GraphQLError::new(format!(
-                    "Invalid default value for directive argument \"{label}\": {msg}"
+                    "Invalid default value for directive argument \"@{dname}({aname}:)\": {msg}"
                 ))),
             }
         }
     }
 
-    for (tname, fname, aname, val) in field_arg_updates {
-        match schema.types.get_mut(&tname) {
-            Some(TypeDef::Object(o)) => {
-                if let Some(arg) = o
-                    .fields
-                    .get_mut(&fname)
-                    .and_then(|f| f.arguments.get_mut(&aname))
-                {
-                    arg.default_value = Some(val);
-                }
+    let types_slice = schema.types.as_mut_slice();
+    for (type_idx, field_idx, arg_idx, val) in field_arg_updates {
+        match &mut types_slice[type_idx].1 {
+            TypeDef::Object(o) => {
+                o.fields.as_mut_slice()[field_idx]
+                    .1
+                    .arguments
+                    .as_mut_slice()[arg_idx]
+                    .1
+                    .default_value = Some(val);
             }
-            Some(TypeDef::Interface(i)) => {
-                if let Some(arg) = i
-                    .fields
-                    .get_mut(&fname)
-                    .and_then(|f| f.arguments.get_mut(&aname))
-                {
-                    arg.default_value = Some(val);
-                }
+            TypeDef::Interface(i) => {
+                i.fields.as_mut_slice()[field_idx]
+                    .1
+                    .arguments
+                    .as_mut_slice()[arg_idx]
+                    .1
+                    .default_value = Some(val);
             }
             _ => {}
         }
     }
 
-    for (dname, aname, val) in dir_arg_updates {
-        if let Some(arg) = schema
-            .directives
-            .get_mut(&dname)
-            .and_then(|d| d.arguments.get_mut(&aname))
-        {
-            arg.default_value = Some(val);
-        }
+    let dirs_slice = schema.directives.as_mut_slice();
+    for (dir_idx, arg_idx, val) in dir_arg_updates {
+        dirs_slice[dir_idx].1.arguments.as_mut_slice()[arg_idx]
+            .1
+            .default_value = Some(val);
     }
 }
 
@@ -1362,11 +2086,7 @@ fn coerce_schema_defaults(schema: &mut Schema, errors: &mut Vec<GraphQLError>) {
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_lines)]
-fn validate_schema(
-    schema: &Schema,
-    _schema_ast_directives: &[ast::Directive],
-    errors: &mut Vec<GraphQLError>,
-) {
+fn validate_schema(schema: &Schema, errors: &mut Vec<GraphQLError>) {
     // 1. Validate root operation types.
     match schema.get_type(schema.query_type_name()) {
         Some(TypeDef::Object(_)) => {}
@@ -1624,7 +2344,7 @@ fn validate_implemented_interfaces(
     if interfaces.is_empty() {
         return;
     }
-    let implemented_set: HashSet<&str> = interfaces.iter().map(String::as_str).collect();
+    let mut implemented_set: Option<HashSet<&str>> = None;
 
     for iface_name in interfaces {
         if iface_name == type_name {
@@ -1647,12 +2367,27 @@ fn validate_implemented_interfaces(
         };
 
         // Transitive interface requirement (spec Section 3.6 & 3.7).
-        for parent_iface in &iface.interfaces {
-            if !implemented_set.contains(parent_iface.as_str()) {
-                errors.push(GraphQLError::new(format!(
-                    "{} \"{type_name}\" must implement \"{parent_iface}\" because it is implemented by \"{iface_name}\".",
-                    if is_interface { "Interface" } else { "Type" }
-                )));
+        if !iface.interfaces.is_empty() {
+            if interfaces.len() <= 12 {
+                for parent_iface in &iface.interfaces {
+                    if !interfaces.iter().any(|s| s == parent_iface) {
+                        errors.push(GraphQLError::new(format!(
+                            "{} \"{type_name}\" must implement \"{parent_iface}\" because it is implemented by \"{iface_name}\".",
+                            if is_interface { "Interface" } else { "Type" }
+                        )));
+                    }
+                }
+            } else {
+                let set = implemented_set
+                    .get_or_insert_with(|| interfaces.iter().map(String::as_str).collect());
+                for parent_iface in &iface.interfaces {
+                    if !set.contains(parent_iface.as_str()) {
+                        errors.push(GraphQLError::new(format!(
+                            "{} \"{type_name}\" must implement \"{parent_iface}\" because it is implemented by \"{iface_name}\".",
+                            if is_interface { "Interface" } else { "Type" }
+                        )));
+                    }
+                }
             }
         }
 
@@ -1704,45 +2439,63 @@ fn validate_implemented_interfaces(
     }
 }
 
-/// Explicit 3-state DFS visit state (`Unvisited` [absent] -> `Visiting(idx)` -> `Visited`).
+/// Explicit 3-state DFS visit state (`Unvisited` -> `Visiting(idx)` -> `Visited`).
 #[derive(Clone, Copy)]
 enum CycleVisitState {
+    Unvisited,
     Visiting(usize),
     Visited,
 }
 
 fn validate_input_object_cycles(schema: &Schema, errors: &mut Vec<GraphQLError>) {
-    let mut state: HashMap<&str, CycleVisitState> = HashMap::new();
+    let types = schema.types.as_slice();
+    // Fast check: skip allocating DFS state if no InputObject has a direct
+    // non-null reference to another InputObject.
+    let has_non_null_input_edge = types.iter().any(|(_, ty)| {
+        let TypeDef::InputObject(io) = ty else {
+            return false;
+        };
+        io.fields.as_slice().iter().any(|(_, field)| {
+            matches!(&field.ty, TypeRef::NonNull(inner) if matches!(inner.as_ref(), TypeRef::Named(target) if matches!(schema.get_type(target), Some(TypeDef::InputObject(_)))))
+        })
+    });
+    if !has_non_null_input_edge {
+        return;
+    }
+
+    let mut state = vec![CycleVisitState::Unvisited; types.len()];
     let mut path: Vec<(&str, &str)> = Vec::new();
 
-    for (tname, ty) in schema.types() {
+    for (idx, (_, ty)) in types.iter().enumerate() {
         if let TypeDef::InputObject(io) = ty
-            && !state.contains_key(tname.as_str())
+            && matches!(state[idx], CycleVisitState::Unvisited)
         {
-            detect_input_cycle(schema, io, &mut state, &mut path, errors);
+            detect_input_cycle(schema, idx, io, &mut state, &mut path, errors);
         }
     }
 }
 
 fn detect_input_cycle<'a>(
     schema: &'a Schema,
+    type_idx: usize,
     io: &'a InputObjectType,
-    state: &mut HashMap<&'a str, CycleVisitState>,
+    state: &mut [CycleVisitState],
     path: &mut Vec<(&'a str, &'a str)>,
     errors: &mut Vec<GraphQLError>,
 ) {
     let name = io.name.as_str();
-    state.insert(name, CycleVisitState::Visiting(path.len()));
+    state[type_idx] = CycleVisitState::Visiting(path.len());
 
     for (fname, field) in &io.fields {
         // Only direct non-null references (`T!`, NOT `[T!]!`) create unbreakable cycles.
         if let TypeRef::NonNull(inner) = &field.ty
             && let TypeRef::Named(target_name) = inner.as_ref()
-            && let Some(TypeDef::InputObject(target_io)) = schema.get_type(target_name)
+            && let Some((target_idx, TypeDef::InputObject(target_io))) =
+                schema.types.get_full(target_name)
         {
             path.push((name, fname.as_str()));
-            match state.get(target_io.name.as_str()).copied() {
-                Some(CycleVisitState::Visiting(cycle_start)) => {
+            match state[target_idx] {
+                CycleVisitState::Visiting(cycle_start) => {
                     let cycle_str = path[cycle_start..]
                         .iter()
                         .map(|(t, f)| format!("{t}.{f}"))
@@ -1753,12 +2506,14 @@ fn detect_input_cycle<'a>(
                         target_io.name
                     )));
                 }
-                Some(CycleVisitState::Visited) => {}
-                None => detect_input_cycle(schema, target_io, state, path, errors),
+                CycleVisitState::Visited => {}
+                CycleVisitState::Unvisited => {
+                    detect_input_cycle(schema, target_idx, target_io, state, path, errors);
+                }
             }
             path.pop();
         }
     }
 
-    state.insert(name, CycleVisitState::Visited);
+    state[type_idx] = CycleVisitState::Visited;
 }
