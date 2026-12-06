@@ -458,16 +458,25 @@ impl HttpResponse {
     /// response.
     #[track_caller]
     pub fn sse_responses(&self) -> Vec<TestResponse> {
+        // The whole body is split into events first, so that a framing
+        // error (an event that is not UTF-8, a body cut inside an event) is
+        // reported before anything the GraphQL-over-SSE checks would refuse.
         let mut pos = 0;
+        let mut blocks = Vec::new();
+        loop {
+            match next_sse_block(&self.body, &mut pos, 0) {
+                Ok(Some(raw)) => blocks.push(raw),
+                Ok(None) => break,
+                Err(e) => panic!("{e}: {self:?}"),
+            }
+        }
+        if let Err(e) = finish_sse(&self.body[pos..]) {
+            panic!("{e}: {self:?}");
+        }
         let mut state = SseState::Open;
         let mut out = Vec::new();
         let mut i = 0usize;
-        loop {
-            let block = match next_sse_block(&self.body, &mut pos, 0) {
-                Ok(Some(raw)) => raw,
-                Ok(None) => break,
-                Err(e) => panic!("{e}: {self:?}"),
-            };
+        for block in blocks {
             let item = parse_block_ref(block);
             let input = SseInput::of_ref(&item);
             state = match sse_transition(state, input) {
@@ -489,9 +498,6 @@ impl HttpResponse {
                 }
             }
             i += 1;
-        }
-        if let Err(e) = finish_sse(&self.body[pos..]) {
-            panic!("{e}: {self:?}");
         }
         if let Err(e) = sse_transition(state, SseInput::End) {
             panic!("{e} (item {i}): {self:?}");
@@ -1103,6 +1109,37 @@ mod tests {
             let accepted = parse_multipart(ct, &body[..cut]).is_ok();
             assert_eq!(accepted, cut == whole, "a body cut after {cut} bytes");
         }
+    }
+
+    /// PR #46 split the whole body into events before checking them, so a
+    /// framing error is reported first; PR #47 checked each event as it was
+    /// split, so a body cut inside its last event (or with an event that is
+    /// not UTF-8) after an event the reader refuses failed with the refusal.
+    #[test]
+    fn sse_responses_reports_framing_errors_first() {
+        let response = |bytes: &[u8]| HttpResponse {
+            status: StatusCode::OK,
+            headers: HeaderMap::new(),
+            body: Bytes::copy_from_slice(bytes),
+        };
+        let message = |bytes: &[u8]| {
+            let r = response(bytes);
+            let payload = std::panic::catch_unwind(|| r.sse_responses()).unwrap_err();
+            payload
+                .downcast_ref::<String>()
+                .cloned()
+                .unwrap_or_default()
+        };
+        for body in [
+            &b"event: complete\n\nevent: next\ndata: {}\n\nevent: ne"[..],
+            b"event: next\ndata: nope\n\nevent: next\ndata: {\"da",
+            b"data\n\n\n",
+        ] {
+            let m = message(body);
+            assert!(m.starts_with("the body ends inside an event"), "{m}");
+        }
+        let m = message(b"event: next\ndata: nope\n\nevent: next\ndata: \xff\n\n");
+        assert!(m.starts_with("an event is not UTF-8"), "{m}");
     }
 
     #[test]
