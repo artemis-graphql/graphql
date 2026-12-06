@@ -165,11 +165,28 @@ streaming transports. "§" is the
   deferred and streamed work is dropped with the body), `PullsBounded` (one
   pull per poll: nothing buffered ahead of hyper), `NothingAfterLast`,
   `FirstIsInitial`, and `ShutdownEnds` (temporal: once the `Shutdown` is
-  triggered, a polled body ends). 62 distinct states with `MaxParts = 3`,
-  all 6 probes reached. The framing is checked against the RFC text (see
-  the module docs of `src/multipart.rs`, which quote it).
+  triggered, a polled body ends). Since PR #43 it also models the part
+  buffer of PR #42 (`part_into`): each part is split off the body's
+  `BytesMut` as a frame sharing its allocation (a slab), the consumer may
+  keep any frame for as long as it likes, and a part that does not fit
+  rewinds the slab (`try_reclaim`, only when no frame of it is kept) or
+  takes a new slab (4 KiB once two parts were sent), before it is written
+  and again if it grows while it is written. `FramesIntact` checks that a
+  kept frame is never rewritten and `EndReleasesBuffer` that a finished or
+  aborted body holds no slab; the close delimiter stays a static frame,
+  written once (`CloseIsLast`). The buffer rows are pinned by
+  `multipart::tests::part_buffer_rows` (a rewind reuses the slab, a kept
+  frame forces a new one, parts fill a slab's spare capacity, kept frames
+  keep their bytes), and `tests/multipart_slabs.rs` compares whole bodies
+  byte for byte whatever the consumer keeps.
+  [`MultipartBodyNoRefCheck.cfg`](MultipartBodyNoRefCheck.cfg) is a rewind
+  that ignores kept frames (not writable in safe Rust): it violates
+  `FramesIntact`, so the invariant can fail. 78,521 distinct states with
+  `MaxParts = 3` (62 before the buffer), all 9 probes reached. The framing
+  is checked against the RFC text (see the module docs of
+  `src/multipart.rs`, which quote it).
 - [`asis/MultipartBodyAsIs.cfg`](asis/MultipartBodyAsIs.cfg)
-  (`Fixes = FALSE`, 58 states): the body as PR #39 wrote it, which did not
+  (`Fixes = FALSE`): the body as PR #39 wrote it, which did not
   watch the server's `Shutdown`. `ShutdownEnds` fails (T-1): a multipart
   response whose deferred or streamed work never finishes kept
   `axum::serve`'s graceful shutdown waiting, as SSE did before PR #37.
@@ -332,6 +349,7 @@ npx --yes tla@0.0.11 -continue asis/NegotiationAsIs.tla | grep "is violated" | s
 npx --yes tla@0.0.11 -continue MultipartBody.tla | grep "violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue -config "$PWD/asis/MultipartBodyAsIs.cfg" MultipartBody.tla \
   | grep "violated" | sort | uniq -c
+npx --yes tla@0.0.11 -config "$PWD/MultipartBodyNoRefCheck.cfg" MultipartBody.tla | grep "is violated"
 npx --yes tla@0.0.11 -continue ShutdownWait.tla | grep "violated" | sort | uniq -c
 # WsOpTable: rules (no violation), liveness (none), as-is (PanicIsolated),
 # shared-waker socket (ReadNoticed), then each probe (each "is violated").
@@ -349,8 +367,10 @@ done
 Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that outcome (all 18 in
 `HttpRequest.cfg`, all 10 in `Negotiation.cfg`, all 4 in `SseResponse.cfg`,
-all 13 in `WsConnection.cfg`, all 7 in `WsDriver.cfg`, all 6 in
-`MultipartBody.cfg`). The checker reports
+all 13 in `WsConnection.cfg`, all 7 in `WsDriver.cfg`, all 9 in
+`MultipartBody.cfg`; `ProbeKeptAfterClose` comes after the stage probes,
+so check it alone with a `.cfg` listing only it). `MultipartBodyNoRefCheck.cfg`
+is expected to list `FramesIntact`. The checker reports
 only the first invariant a state violates, in `.cfg` order, so rules come
 before probes there. Any other name is a bug in
 the code or in the model; drop the `grep` to see its shortest
