@@ -54,17 +54,17 @@ pub fn response_from_json(json: &str) -> Result<Response, String> {
     if !matches!(top, TopLevel::Object) {
         return Err("a response must be a JSON object".to_owned());
     }
-    if let Some(key) = unexpected {
-        return Err(format!("unexpected response key `{key}`"));
-    }
     finish_response(
-        data,
-        errs,
-        extensions,
-        has_next,
-        pending,
-        incremental,
-        completed,
+        Members {
+            data,
+            errors: errs,
+            extensions,
+            has_next,
+            pending,
+            incremental,
+            completed,
+        },
+        unexpected,
     )
 }
 
@@ -80,29 +80,45 @@ pub fn response_from_value(value: Value) -> Result<Response, String> {
     let pending = obj.shift_remove("pending");
     let incremental = obj.shift_remove("incremental");
     let completed = obj.shift_remove("completed");
-    if let Some(key) = obj.keys().next() {
-        return Err(format!("unexpected response key `{key}`"));
-    }
+    let unexpected = obj.keys().next().cloned();
     finish_response(
-        data,
-        errs,
-        extensions,
-        has_next,
-        pending,
-        incremental,
-        completed,
+        Members {
+            data,
+            errors: errs,
+            extensions,
+            has_next,
+            pending,
+            incremental,
+            completed,
+        },
+        unexpected,
     )
 }
 
-fn finish_response(
+/// The members of a response object, as decoded.
+struct Members {
     data: Option<Value>,
-    errs: Option<Value>,
+    errors: Option<Value>,
     extensions: Option<Value>,
     has_next: Option<Value>,
     pending: Option<Value>,
     incremental: Option<Value>,
     completed: Option<Value>,
-) -> Result<Response, String> {
+}
+
+/// The checks both decoders share, in the order PR #46 made them: `errors`
+/// and `extensions` are decoded before an unexpected key is reported
+/// (`unexpected`: the first, in document order).
+fn finish_response(members: Members, unexpected: Option<String>) -> Result<Response, String> {
+    let Members {
+        data,
+        errors: errs,
+        extensions,
+        has_next,
+        pending,
+        incremental,
+        completed,
+    } = members;
     let errors = match errs {
         None => Vec::new(),
         Some(v) => errors(v, "errors")?,
@@ -112,6 +128,9 @@ fn finish_response(
         Some(Value::Object(m)) => m,
         Some(_) => return Err("`extensions` must be an object".to_owned()),
     };
+    if let Some(key) = unexpected {
+        return Err(format!("unexpected response key `{key}`"));
+    }
     let mut response = Response::new(data, errors);
     response.extensions = extensions;
     if has_next.is_none() && (pending.is_some() || incremental.is_some() || completed.is_some()) {
@@ -272,4 +291,35 @@ fn completed_result(v: Value) -> Result<CompletedResult, String> {
         Some(v) => errors(v, "errors")?,
     };
     Ok(CompletedResult { id, errors })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// PR #46 decoded `errors` and `extensions` before it reported an
+    /// unexpected key; PR #47 reported the key first, so a response with
+    /// both problems failed with a different message.
+    #[test]
+    fn errors_and_extensions_are_reported_before_an_unexpected_key() {
+        for (json, expected) in [
+            (r#"{"errors":5,"foo":1}"#, "`errors` must be a list"),
+            (
+                r#"{"foo":1,"errors":[{"message":"m","path":[-1]}]}"#,
+                "invalid path index -1",
+            ),
+            (
+                r#"{"foo":1,"extensions":[]}"#,
+                "`extensions` must be an object",
+            ),
+            (
+                r#"{"foo":1,"bar":2,"hasNext":1}"#,
+                "unexpected response key `foo`",
+            ),
+        ] {
+            assert_eq!(response_from_json(json).unwrap_err(), expected, "{json}");
+            let value = Value::from_json(json).unwrap();
+            assert_eq!(response_from_value(value).unwrap_err(), expected, "{json}");
+        }
+    }
 }
