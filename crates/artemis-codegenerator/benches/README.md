@@ -16,7 +16,8 @@ byte-identical responses without errors for every workload.
 ## What the runtime comparison measures
 
 Both sides make the same builder calls (`resolver`, `resolver_async` /
-`try_resolver_async`, `entity_fn_async` / `try_entity_fn_async`) over
+`try_resolver_async`, `entity_fn_async` / `try_entity_fn_async`,
+`list_stream`, `list_stream_async`) over
 the same typed store and dataloaders; the generated side is the
 checked-in `tests/snapshots/bench_runtime.rs`. The difference is the
 typed layer:
@@ -35,3 +36,31 @@ typed layer:
   raw `Value`s; generated structs build `Value::Object` via
   `Value::object_unique` (skipping per-field duplicate-key scans) and
   apply input defaults directly via `input_field_or_else`.
+- **Boxed item streams.** An async-list method (`Config::list_stream`)
+  returns `EventStream<Item>`, a `Pin<Box<dyn Stream>>`: +1 allocation
+  per call (+2 with `list_stream_async`, whose `ResolverFuture` is boxed
+  too), and its items are `Result<Item, Error>` until the server converts
+  them.
+
+## Async lists
+
+Three workloads cover `list_stream` / `list_stream_async`: a root list
+of 100 products with sync setup, collected (`productStream(first: 100)`)
+and under `@stream(initialCount: 10)` through `execute_incremental`
+(every payload collected; both sides' payloads compared byte for byte),
+and a per-parent list with async setup (`products(first: 20) {
+related(first: 5) }`, 20 calls). Recorded with `cargo +1.100.0 bench`
+on an Apple M1 Max (latency: criterion median, 3 s measurement):
+
+| Workload | Δ allocs | Δ bytes | dynamic | generated |
+| --- | ---: | ---: | ---: | ---: |
+| async list (collected) | +1 | +2,416 | 30.4 µs | 27.7 µs |
+| async list (@stream) | +1 | +2,416 | 107.6 µs | 104.1 µs |
+| async list per parent (async) | +40 | +3,496 | 53.8 µs | 50.9 µs |
+
+The allocations are the boxed stream (and, per parent, the boxed setup
+future) per call; the bytes are the `Vec<Result<Product, Error>>` of
+typed items and the boxes. The other workloads' allocation counts are
+unchanged by the new fields and by `incremental_delivery(true)`; startup
+grows on both sides with the larger schema (Δ 13 allocations, as before
+plus the two registrations).

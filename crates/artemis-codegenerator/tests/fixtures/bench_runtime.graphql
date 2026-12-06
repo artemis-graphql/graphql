@@ -5,6 +5,7 @@ type Query {
   products(first: Int = 10, filter: ProductFilter): [Product!]!
   listings(filter: ListingFilter): [Listing!]!
   viewer: String
+  productStream(first: Int = 10): [Product!]!
 }
 
 type Product @key(fields: "id") {
@@ -13,6 +14,7 @@ type Product @key(fields: "id") {
   price: Int!
   label: String!
   author: Author!
+  related(first: Int = 3): [Product!]!
 }
 
 type Listing {

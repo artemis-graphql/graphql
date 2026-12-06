@@ -45,13 +45,11 @@ fn main() {
     for w in Workload::all() {
         w.assert_equivalent(&rt, &dynamic_server, &generated_server);
         for _ in 0..3 {
-            black_box(rt.block_on(dynamic_server.execute(w.request())));
-            black_box(rt.block_on(generated_server.execute(w.request())));
+            black_box(rt.block_on(w.run(&dynamic_server)));
+            black_box(rt.block_on(w.run(&generated_server)));
         }
-        let (_, dynamic) =
-            measure_allocs(|| black_box(rt.block_on(dynamic_server.execute(w.request()))));
-        let (_, generated) =
-            measure_allocs(|| black_box(rt.block_on(generated_server.execute(w.request()))));
+        let (_, dynamic) = measure_allocs(|| black_box(rt.block_on(w.run(&dynamic_server))));
+        let (_, generated) = measure_allocs(|| black_box(rt.block_on(w.run(&generated_server))));
         rows.push((format!("{} (dynamic)", w.name), 1, dynamic));
         rows.push((format!("{} (generated)", w.name), 1, generated));
         deltas.push((w.name.to_owned(), generated, dynamic));

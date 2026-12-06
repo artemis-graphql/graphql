@@ -145,6 +145,8 @@ fn cases() -> Vec<(&'static str, Generator)> {
                         .resolve("Listing.badge")
                         .resolve_async("Listing.author")
                         .resolve_async("Query.product")
+                        .list_stream("Query.productStream")
+                        .list_stream_async("Product.related")
                         .entity_async("Product")
                         .extra_field("Product", "authorId", "String")
                         .extra_field("Listing", "authorId", "String"),
