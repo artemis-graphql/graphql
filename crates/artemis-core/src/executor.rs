@@ -5559,6 +5559,9 @@ impl<'a> CompiledItemPlan<'a> {
             out.push(PathSegment::Index(abs_idx));
             out
         };
+        // Every item is completed even after a non-null one failed, as the
+        // general executor does (its errors are reported).
+        let mut first_failed: Option<usize> = None;
         for (i, slot) in raw.iter_mut().enumerate() {
             let item = std::mem::replace(slot, Value::Null);
             let abs_idx = start_index + i;
@@ -5572,11 +5575,7 @@ impl<'a> CompiledItemPlan<'a> {
                         err = err.with_location(crate::error::ErrorLocation::from_span(src, span));
                     }
                     errors.push(err);
-                    raw.truncate(i);
-                    return StreamItemsCompleted {
-                        items: raw,
-                        failed_at: Some(abs_idx),
-                    };
+                    first_failed.get_or_insert(i);
                 }
                 continue;
             }
@@ -5586,18 +5585,17 @@ impl<'a> CompiledItemPlan<'a> {
                     let loc = source.map(|src| crate::error::ErrorLocation::from_span(src, span));
                     errors.push(err.into_graphql_error(loc, make_path(abs_idx)));
                     if *item_non_null {
-                        raw.truncate(i);
-                        return StreamItemsCompleted {
-                            items: raw,
-                            failed_at: Some(abs_idx),
-                        };
+                        first_failed.get_or_insert(i);
                     }
                 }
             }
         }
+        if let Some(i) = first_failed {
+            raw.truncate(i);
+        }
         StreamItemsCompleted {
             items: raw,
-            failed_at: None,
+            failed_at: first_failed.map(|i| start_index + i),
         }
     }
 }
@@ -5684,6 +5682,9 @@ pub(crate) fn complete_stream_items_step<'a>(
             item_non_null,
             type_def,
         } => {
+            // Every item is completed even after a non-null one failed, as
+            // the general executor does (its errors are reported).
+            let mut first_failed: Option<usize> = None;
             for (i, slot) in raw.iter_mut().enumerate() {
                 let item = std::mem::replace(slot, Value::Null);
                 let abs_idx = start_index + i;
@@ -5698,11 +5699,7 @@ pub(crate) fn complete_stream_items_step<'a>(
                                 item_path.to_vec(),
                             );
                         });
-                        raw.truncate(i);
-                        return StepResult::Ready(StreamItemsCompleted {
-                            items: raw,
-                            failed_at: Some(abs_idx),
-                        });
+                        first_failed.get_or_insert(i);
                     }
                     continue;
                 }
@@ -5716,18 +5713,17 @@ pub(crate) fn complete_stream_items_step<'a>(
                             ));
                         });
                         if *item_non_null {
-                            raw.truncate(i);
-                            return StepResult::Ready(StreamItemsCompleted {
-                                items: raw,
-                                failed_at: Some(abs_idx),
-                            });
+                            first_failed.get_or_insert(i);
                         }
                     }
                 }
             }
+            if let Some(i) = first_failed {
+                raw.truncate(i);
+            }
             StepResult::Ready(StreamItemsCompleted {
                 items: raw,
-                failed_at: None,
+                failed_at: first_failed.map(|i| start_index + i),
             })
         }
         CompiledItemPlanInner::Object {
@@ -5771,8 +5767,7 @@ pub(crate) fn complete_stream_items_step<'a>(
                     StepResult::Ready(Ok(val)) => *slot = val,
                     StepResult::Ready(Err(NullBubble)) => {
                         if *item_non_null {
-                            first_failed = Some(i);
-                            break;
+                            first_failed.get_or_insert(i);
                         }
                     }
                     StepResult::Pending(fut) => {
@@ -5813,8 +5808,7 @@ pub(crate) fn complete_stream_items_step<'a>(
                 match step {
                     StepResult::Ready(Ok(val)) => *slot = val,
                     StepResult::Ready(Err(NullBubble)) => {
-                        first_failed = Some(i);
-                        break;
+                        first_failed.get_or_insert(i);
                     }
                     StepResult::Pending(fut) => {
                         pending_slots.push(i);
