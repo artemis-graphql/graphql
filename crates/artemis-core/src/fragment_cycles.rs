@@ -75,6 +75,35 @@ pub(crate) fn cycle_through_field<S: std::hash::BuildHasher>(
     fragments: &HashMap<String, &ast::FragmentDefinition, S>,
     source: Option<&str>,
 ) -> Option<GraphQLError> {
+    // A cycle through a field needs a fragment with a spread below a field;
+    // most documents have none (one stack, reused: at most one allocation).
+    let mut stack: Vec<(&ast::SelectionSet, bool)> = Vec::new();
+    let any_below_field = fragments.values().any(|frag| {
+        stack.clear();
+        stack.push((&frag.selection_set, false));
+        while let Some((set, below_field)) = stack.pop() {
+            for sel in &set.selections {
+                match sel {
+                    ast::Selection::Field(field) => {
+                        if let Some(sub) = &field.selection_set {
+                            stack.push((sub, true));
+                        }
+                    }
+                    ast::Selection::InlineFragment(inline) => {
+                        stack.push((&inline.selection_set, below_field));
+                    }
+                    ast::Selection::FragmentSpread(_) if below_field => return true,
+                    ast::Selection::FragmentSpread(_) => {}
+                }
+            }
+        }
+        false
+    });
+    if !any_below_field {
+        return None;
+    }
+    drop(stack);
+
     // The fragments the executor uses, in document order.
     let mut defs: Vec<&ast::FragmentDefinition> = Vec::with_capacity(fragments.len());
     for def in &document.definitions {
