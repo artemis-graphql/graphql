@@ -1,0 +1,47 @@
+error: `Shelf` is not an entity: it has no `@key` directive in the schema
+  --> tests/ui/entities.rs:13:14
+   |
+13 |     #[entity(Shelf)]
+   |              ^^^^^
+
+error: `Genre` is an enum, and only object types and interfaces can be entities
+  --> tests/ui/entities.rs:18:14
+   |
+18 |     #[entity(Genre)]
+   |              ^^^^^
+
+error: `Book` has no field `isbn` to read from the representation
+  --> tests/ui/entities.rs:24:13
+   |
+24 |     fn book(isbn: String, id: i64) -> Value {
+   |             ^^^^
+
+error: representation field `Book.id`: `ID` is a built-in scalar and the Rust type is an integer; use `String`
+  --> tests/ui/entities.rs:24:31
+   |
+24 |     fn book(isbn: String, id: i64) -> Value {
+   |                               ^^^
+
+error: a batch #[entity] function takes its keys as `Vec<K>`: `#[key("field")] ids: Vec<String>` for one field, or `Vec<K>` with `K: FromValue` built from each whole representation
+  --> tests/ui/entities.rs:29:26
+   |
+29 |     async fn authors(id: String) -> Vec<Value> {
+   |                          ^^^^^^
+
+error: a batch #[entity] function takes exactly one keys parameter (`Vec<K>` or `Vec<Representation>`)
+  --> tests/ui/entities.rs:29:14
+   |
+29 |     async fn authors(id: String) -> Vec<Value> {
+   |              ^^^^^^^
+
+error: `batch` and `loader` are exclusive: a dataloader batches already
+  --> tests/ui/entities.rs:33:22
+   |
+33 |     #[entity(Author, batch, loader = String)]
+   |                      ^^^^^
+
+error: a dataloader-backed #[entity] function returns the loader key built from the key fields (or `Option<K>`)
+  --> tests/ui/entities.rs:44:34
+   |
+44 |     fn author_key(id: String) -> Result<String, Error> {
+   |                                  ^^^^^^

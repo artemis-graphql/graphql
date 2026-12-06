@@ -34,6 +34,12 @@ jobs:
         run: |
           cargo clippy -p artemis-axum --all-targets --features graphiql -- -D warnings
           cargo clippy -p artemis-example-subgraph --all-targets --features graphiql -- -D warnings
+          cargo clippy -p artemis-server --all-targets --features macros -- -D warnings
+
+      # The workspace build unifies `artemis-server/macros` on (through
+      # examples/subgraph-macros); check the default feature set alone.
+      - name: Check artemis-server without optional features
+        run: cargo clippy -p artemis-server --all-targets -- -D warnings
 
       - name: Run unit and integration tests
         run: cargo test --workspace
@@ -42,7 +48,9 @@ jobs:
         run: cargo test --workspace --doc
 
       - name: Run tests with optional features
-        run: cargo test -p artemis-axum --features graphiql
+        run: |
+          cargo test -p artemis-axum --features graphiql
+          cargo test -p artemis-server --features macros
 
       - name: Verify benchmarks compile in profiling profile
         run: cargo check --workspace --benches --profile profiling
