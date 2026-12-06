@@ -239,6 +239,24 @@ impl Value {
         sink.write_value(self);
         sink.finish();
     }
+
+    /// Emit this value as compact UTF-8 JSON chunks passed to `write`, for
+    /// transports writing directly into byte buffers (such as `BytesMut`)
+    /// without an intermediate `String`.
+    ///
+    /// ```
+    /// use artemis_core::Value;
+    ///
+    /// let value = Value::object([("a", Value::Int(1)), ("b", Value::from("hi\n"))]);
+    /// let mut bytes = Vec::new();
+    /// value.write_json_bytes(|chunk| bytes.extend_from_slice(chunk));
+    /// assert_eq!(bytes, br#"{"a":1,"b":"hi\n"}"#);
+    /// ```
+    pub fn write_json_bytes(&self, write: impl FnMut(&[u8])) {
+        let mut sink = JsonSink::new(FnOut(write));
+        sink.write_value(self);
+        sink.finish();
+    }
 }
 
 impl From<bool> for Value {
@@ -370,17 +388,62 @@ fn bytes_need_json_escape(bytes: &[u8]) -> bool {
     acc != 0
 }
 
+/// Output target for [`JsonSink`]: either `&mut String` or a chunked UTF-8 byte
+/// callback.
+pub(crate) trait JsonOut: std::fmt::Write {
+    fn write_stage(&mut self, bytes: &[u8]);
+    fn write_long_str(&mut self, s: &str);
+}
+
+impl JsonOut for &mut String {
+    #[inline]
+    fn write_stage(&mut self, bytes: &[u8]) {
+        if let Ok(s) = std::str::from_utf8(bytes) {
+            self.push_str(s);
+        }
+    }
+
+    #[inline]
+    fn write_long_str(&mut self, s: &str) {
+        self.push_str(s);
+    }
+}
+
+/// Adapts a `FnMut(&[u8])` callback to [`JsonOut`]. Every byte emitted by
+/// [`JsonSink`] is valid UTF-8, so no re-validation is needed.
+pub(crate) struct FnOut<F>(pub(crate) F);
+
+impl<F: FnMut(&[u8])> std::fmt::Write for FnOut<F> {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        (self.0)(s.as_bytes());
+        Ok(())
+    }
+}
+
+impl<F: FnMut(&[u8])> JsonOut for FnOut<F> {
+    #[inline]
+    fn write_stage(&mut self, bytes: &[u8]) {
+        (self.0)(bytes);
+    }
+
+    #[inline]
+    fn write_long_str(&mut self, s: &str) {
+        (self.0)(s.as_bytes());
+    }
+}
+
 /// Safe stack-buffered JSON writer flushing 2 KiB valid-UTF-8 chunks into an
-/// output [`String`], eliminating per-byte capacity checks and `memmove` calls.
-pub(crate) struct JsonSink<'a> {
-    out: &'a mut String,
+/// output target, eliminating per-byte capacity checks and `memmove` calls.
+pub(crate) struct JsonSink<O> {
+    out: O,
     stage: [u8; JSON_STAGE_CAP],
     pos: usize,
 }
 
-impl<'a> JsonSink<'a> {
+impl<O: JsonOut> JsonSink<O> {
     #[inline]
-    pub(crate) fn new(out: &'a mut String) -> Self {
+    pub(crate) fn new(out: O) -> Self {
         Self {
             out,
             stage: [0u8; JSON_STAGE_CAP],
@@ -392,9 +455,7 @@ impl<'a> JsonSink<'a> {
     #[inline(never)]
     fn flush(&mut self) {
         if self.pos > 0 {
-            if let Ok(s) = std::str::from_utf8(&self.stage[..self.pos]) {
-                self.out.push_str(s);
-            }
+            self.out.write_stage(&self.stage[..self.pos]);
             self.pos = 0;
         }
     }
@@ -402,9 +463,7 @@ impl<'a> JsonSink<'a> {
     #[inline]
     pub(crate) fn finish(mut self) {
         if self.pos > 0 {
-            if let Ok(s) = std::str::from_utf8(&self.stage[..self.pos]) {
-                self.out.push_str(s);
-            }
+            self.out.write_stage(&self.stage[..self.pos]);
             self.pos = 0;
         }
     }
@@ -439,7 +498,7 @@ impl<'a> JsonSink<'a> {
             self.stage[..bytes.len()].copy_from_slice(bytes);
             self.pos = bytes.len();
         } else {
-            self.out.push_str(s);
+            self.out.write_long_str(s);
         }
     }
 
@@ -587,8 +646,6 @@ impl<'a> JsonSink<'a> {
     }
 
     pub(crate) fn write_value(&mut self, value: &Value) {
-        use std::fmt::Write as _;
-
         match value {
             Value::Null => self.push_str("null"),
             Value::Boolean(true) => self.push_str("true"),
@@ -775,5 +832,36 @@ mod tests {
         for i in 0..14_i64 {
             assert_eq!(map.get(&format!("f{i}")), Some(&Value::Int(i)));
         }
+    }
+
+    #[test]
+    fn write_json_bytes_matches_to_json_string() {
+        let long = "x".repeat(JSON_STAGE_CAP + 37);
+        let value = Value::object([
+            ("null", Value::Null),
+            ("t", Value::Boolean(true)),
+            ("f", Value::Boolean(false)),
+            ("i", Value::Int(-42)),
+            ("fl", Value::Float(12.5)),
+            ("nan", Value::Float(f64::NAN)),
+            ("s", Value::from("line1\nline2\r\"\\")),
+            ("long", Value::from(long)),
+            ("list", Value::List(vec![Value::Int(1), Value::Int(2)])),
+        ]);
+        let mut bytes = Vec::new();
+        value.write_json_bytes(|chunk| bytes.extend_from_slice(chunk));
+        assert_eq!(bytes, value.to_json_string().as_bytes());
+
+        let mut ext = crate::OrderedMap::new();
+        ext.insert("trace".to_owned(), Value::from("ok"));
+        let response = crate::ExecutionResponse {
+            data: Some(value),
+            errors: vec![crate::GraphQLError::new("boom\nhere")],
+            extensions: ext,
+        };
+        let mut resp_bytes = Vec::new();
+        response.write_json_bytes(|chunk| resp_bytes.extend_from_slice(chunk));
+        assert_eq!(resp_bytes, response.to_json_string().as_bytes());
+        assert!(!resp_bytes.contains(&b'\n') && !resp_bytes.contains(&b'\r'));
     }
 }

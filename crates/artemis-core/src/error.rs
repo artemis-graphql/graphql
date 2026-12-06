@@ -164,7 +164,10 @@ impl GraphQLError {
     }
 
     /// Append this error as compact JSON directly into `sink` without cloning into a [`Value`].
-    pub(crate) fn write_json_into(&self, sink: &mut crate::value::JsonSink<'_>) {
+    pub(crate) fn write_json_into<O: crate::value::JsonOut>(
+        &self,
+        sink: &mut crate::value::JsonSink<O>,
+    ) {
         sink.push_str("{\"message\":");
         sink.write_json_string(&self.message);
         if !self.locations.is_empty() {

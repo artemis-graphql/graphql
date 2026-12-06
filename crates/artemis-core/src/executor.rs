@@ -256,7 +256,27 @@ impl ExecutionResponse {
     /// assert_eq!(frame, r#"{"payload":{"errors":[{"message":"nope"}]}}"#);
     /// ```
     pub fn write_json(&self, out: &mut String) {
-        let mut sink = JsonSink::new(out);
+        self.write_json_to(JsonSink::new(out));
+    }
+
+    /// Emit this response as compact UTF-8 JSON chunks passed to `write`
+    /// (the exact bytes [`to_json_string`](Self::to_json_string) produces),
+    /// for transports writing directly into byte buffers such as `BytesMut`
+    /// without an intermediate `String`.
+    ///
+    /// ```
+    /// use artemis_core::{ExecutionResponse, GraphQLError};
+    ///
+    /// let response = ExecutionResponse::from_errors(vec![GraphQLError::new("nope")]);
+    /// let mut bytes = Vec::from(&b"data: "[..]);
+    /// response.write_json_bytes(|chunk| bytes.extend_from_slice(chunk));
+    /// assert_eq!(bytes, br#"data: {"errors":[{"message":"nope"}]}"#);
+    /// ```
+    pub fn write_json_bytes(&self, write: impl FnMut(&[u8])) {
+        self.write_json_to(JsonSink::new(crate::value::FnOut(write)));
+    }
+
+    fn write_json_to<O: crate::value::JsonOut>(&self, mut sink: JsonSink<O>) {
         sink.push_ascii(b'{');
         let mut first = true;
         if !self.errors.is_empty() {
