@@ -122,8 +122,21 @@ streaming transports. "§" is the
   `NextNeedsOpen`, `DoneIsComplete`, `AbortDropsSource` (the response
   stream, and the source, are gone once aborted), `PullsBounded` (the
   source is pulled only as the body is polled: no buffering) and
-  `NeverBoth`. Pinned by `sse::tests::transition_agrees_with_the_model_on_every_pair`
-  (4 × 5 pairs, 7 defined); `tests/sse.rs` checks the bytes.
+  `NeverBoth`, and `ShutdownEnds` (temporal: once the `Shutdown` given to
+  `GraphQL::shutdown` is triggered, a polled body ends with `complete` even
+  if its source never ends; `SseEvent::Shutdown` is checked before the
+  response stream). Pinned by
+  `sse::tests::transition_agrees_with_the_model_on_every_pair` (4 × 6
+  pairs, 8 defined); `tests/sse.rs` checks the bytes.
+- [`asis/SseResponseAsIs.tla`](asis/SseResponseAsIs.tla): the body as PR
+  #36 wrote it, without a shutdown signal. `ShutdownEnds` fails (S-1): a
+  subscription's stream never ends by itself, and `axum::serve`'s graceful
+  shutdown waits for in-flight responses, so it waited forever.
+  Reproduced by `tests/sse.rs`
+  `loopback::graceful_shutdown_finishes_with_an_open_stream` and
+  `examples/subgraph/tests/streaming.rs`
+  `shutdown_ends_open_event_streams` (which timed out after 10 s before
+  the fix).
 - [`WsConnection.tla`](WsConnection.tla) models one `graphql-transport-ws`
   connection (`src/ws/connection.rs`) and its operations, driven by
   `ws::lifecycle::transition` (`Phase` × `Event`) and `op_transition`
@@ -139,10 +152,51 @@ streaming transports. "§" is the
   code, a dropped queued frame and an id reused after complete. Replacing
   the write-time liveness check (same id, same serial, stage may send)
   with `TRUE` makes `NoFrameAfterCancel` fail on a 7-state trace (subscribe,
-  next queued, client complete, write). Pinned by
-  `ws::lifecycle::tests` (14 × 18 connection pairs, 171 defined; 4 × 5
+  next queued, client complete, write). A close frame from the peer leads
+  to `answering` (`PeerCloseFrame`, probe `ProbeAnswering`). Pinned by
+  `ws::lifecycle::tests` (15 × 20 connection pairs, 199 defined; 4 × 5
   operation pairs, 10 defined); `tests/ws.rs` and `tests/ws_loopback.rs`
   run the protocol.
+- [`WsDriver.tla`](WsDriver.tla) is an independent model of the same
+  connection one level down, written from `connection.rs` rather than from
+  the tables: the state `WsConnection.tla` abstracts to "the socket takes a
+  frame or not". Variables: the control queue (`pong`s, the ack, keep-alive
+  `ping`s) and the read gate on its length (`CONTROL_LIMIT`, 2 in the
+  model), a sink that is ready or blocked (the client stops and starts
+  reading at will), what was handed to the socket and whether it was
+  flushed, the close frame axum's WebSocket (tungstenite) queues *by
+  itself* when it reads the peer's close frame and only sends on a flush,
+  the init timer, the async init hook, the keep-alive interval, the close
+  timeout, a vanished peer (end of stream, failing writes), and one
+  operation whose frame waits for the sink. It checks `CloseOnce` (one
+  close frame of ours, nothing after it), `ControlBounded` (the control
+  queue never exceeds `CONTROL_LIMIT` + the ack + one keep-alive `ping`,
+  whatever the client does), `PeerCloseAnswered` (RFC 6455 §5.5.1: "If an
+  endpoint receives a Close frame and did not previously send a Close
+  frame, the endpoint MUST send a Close frame in response"), and two
+  temporal properties under fairness for timers and the socket (and strong
+  fairness for writes to a client that reads infinitely often):
+  `ClosingEnds` (closing or answering always ends: the close timeout) and
+  `ReadsResume` (reading, stopped on a full control queue, resumes once
+  the client reads again, so the read gate cannot deadlock a client that
+  reads). Seven probes reach an answered close, our close flushed, the
+  read gate closed, a keep-alive tick while a ping is unsent, the close
+  timeout giving up, a client `complete` honoured while the sink is blocked
+  (reading never stops on operation frames), and an operation that ran to
+  its end.
+- [`asis/WsDriverAsIs.tla`](asis/WsDriverAsIs.tla): `WsDriver.tla` for the
+  driver as PR #36 wrote it. It reports:
+  - `PeerCloseAnswered` (W-1, 3 steps: the client sends a close frame, the
+    server reads it): `Event::PeerClosed` released the socket at once, so
+    the reply tungstenite had queued was never flushed. A client saw no
+    close frame (`tokio-tungstenite`: `ResetWithoutClosingHandshake`; a
+    browser: an unclean close, `1006`). Reproduced by
+    `tests/ws_loopback.rs` `a_client_close_frame_is_answered`.
+  - `ControlBounded` (W-2): every keep-alive tick queued a `ping`, also
+    while the previous one was unsent, so a client that stopped reading
+    grew the queue by one `ping` per interval, without bound (100 queued
+    after 100 one-second intervals). Reproduced by `tests/ws.rs`
+    `keep_alive_queues_one_ping_for_a_client_that_does_not_read`.
 
 ## Run them
 
@@ -155,23 +209,31 @@ npx --yes tla@0.0.11 -continue HttpRequest.tla | grep "is violated" | sort | uni
 npx --yes tla@0.0.11 -continue Negotiation.tla | grep "is violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue SseResponse.tla | grep "is violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue WsConnection.tla | grep "is violated" | sort | uniq -c
+npx --yes tla@0.0.11 -continue WsDriver.tla | grep "violated" | sort | uniq -c
+npx --yes tla@0.0.11 -continue asis/WsDriverAsIs.tla | grep "violated" | sort | uniq -c
+npx --yes tla@0.0.11 -continue asis/SseResponseAsIs.tla | grep "violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue asis/HttpRequestAsIs.tla | grep "is violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue asis/NegotiationAsIs.tla | grep "is violated" | sort | uniq -c
 ```
 
 Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that outcome (all 16 in
-`HttpRequest.cfg`, all 8 in `Negotiation.cfg`, all 3 in `SseResponse.cfg`,
-all 12 in `WsConnection.cfg`). Any other name is a bug in
+`HttpRequest.cfg`, all 8 in `Negotiation.cfg`, all 4 in `SseResponse.cfg`,
+all 13 in `WsConnection.cfg`, all 7 in `WsDriver.cfg`). The checker reports
+only the first invariant a state violates, in `.cfg` order, so rules come
+before probes there. Any other name is a bug in
 the code or in the model; drop the `grep` to see its shortest
 counterexample. A temporal violation prints `Temporal property ... was
 violated`. The as-is models are expected to list `RequestErrorIsNot2xx`,
 `Non2xxIsGraphQLResponseJson`, `PageRespectsAccept`,
 `PageOnlyWithoutQuery`, `HeadIsServed` (`HttpRequestAsIs`) and
-`ChoiceIsHighest`, `PageRespectsAccept` (`NegotiationAsIs`). Distinct
-states: `HttpRequest.tla` 43,088, `Negotiation.tla` 32,768,
-`SseResponse.tla` 254, `WsConnection.tla` 110,309 (about a minute; the
-others take seconds).
+`ChoiceIsHighest`, `PageRespectsAccept` (`NegotiationAsIs`),
+`PeerCloseAnswered`, `ControlBounded` (`WsDriverAsIs`) and the temporal
+`ShutdownEnds` (`SseResponseAsIs`). Distinct states: `HttpRequest.tla`
+43,088, `Negotiation.tla` 32,768, `SseResponse.tla` 550 (as-is 508),
+`WsConnection.tla` 114,163 (about a minute), `WsDriver.tla` 165,944 (as-is
+223,194; a few seconds each, with 4 client messages and 3 keep-alive
+ticks); the others take seconds.
 
 ## Rerun when
 
@@ -185,10 +247,16 @@ others take seconds).
 - `Negotiation.tla`: `scan_accept`, `decide_format`, `decide`, `MediaRange`
   or `parse_q` change, or a media type is added.
 - `SseResponse.tla`: `sse_transition` or `EventStreamBody::poll_frame`
-  change.
+  change (including the order in which it checks shutdown, the response
+  stream and the keep-alive).
 - `WsConnection.tla`: `ws::lifecycle` tables, the order of work in
   `connection.rs`'s poll loop, how frames are accepted (`accept_frame`) or
   how operation tasks wait for acceptance change.
+- `WsDriver.tla`: anything in `connection.rs`'s `poll`, `poll_signals`,
+  `poll_write` or `on_message` that changes when it reads (the control
+  limit), what it queues (`control`, keep-alive), how it closes, flushes or
+  answers a close frame, or which timers run in which phase; a new socket
+  type whose close handshake differs from axum's.
 
 ## Decisions recorded here
 
@@ -243,6 +311,35 @@ others take seconds).
 - **Operation limit.** A subscribe over `max_operations` gets an `error`
   for that id; the connection stays open (the protocol has no close code
   for it).
+- **The init timeout ends at `connection_init`**, not at the ack: it does
+  not bound the async init hook. This is graphql-ws's PROTOCOL.md
+  ("ConnectionInit": the timeout is for the message) and its reference
+  server (`src/server.ts`: the timer checks `ctx.connectionInitReceived`).
+  `WsDriver.tla` therefore lets a hook stay pending forever (no fairness on
+  `HookDone`): a connection whose hook never answers stays in
+  `initialising`, answering pings, until the client leaves. Accepted (the
+  hook is the application's code); `on_connection_init_async` documents
+  bounding it with `tokio::time::timeout`. The timer is now dropped when
+  `connection_init` arrives rather than kept unpolled.
+- **The server's own close frame is flushed, not acknowledged**: the
+  socket is released once our close frame is flushed (or after 5 s),
+  without waiting for the client's reply (RFC 6455 §7.1.1 has the server
+  close TCP first; a client that answers later gets a closed socket, which
+  clients treat as the end of the handshake).
+- **Shutdown has no drain to await.** `Shutdown::trigger` starts closing
+  every connection (bounded by the 5 s close timeout each) and ending
+  every event stream, but nothing waits for the upgraded WebSocket tasks
+  (axum does not track them): a process that exits as soon as
+  `axum::serve` returns can lose close frames not yet written. Over
+  loopback the `1001` reached the client in each of 3 runs of that exit
+  sequence; not changed.
+- **Disconnected SSE clients** are noticed by hyper's read side of the
+  HTTP/1 connection while it writes the response (closed or half-closed
+  connection: the body is dropped at once, `tests/sse.rs`
+  `loopback::a_disconnect_is_noticed_without_a_write`), not only at the
+  next write. A peer that vanishes without a FIN or RST is noticed when a
+  write fails: within a keep-alive interval plus the kernel's
+  retransmission timeout.
 - **Panics.** A panic in an operation's source becomes an `error`
   ("Internal server error") for that operation, a panic in the init hook
   closes with `4500`, a panic in an SSE stream ends it with a `next`
@@ -256,6 +353,12 @@ others take seconds).
 - `WsConnection.tla` abstracts message contents (parsing is unit-tested),
   timers to "may fire", and the socket to "takes a frame or not"; the
   slow-consumer and size limits are tested in `tests/ws.rs`.
+  `WsDriver.tla` covers the socket level, with one operation id and the
+  refusal past `max_operations` left out (a refusal is one more control
+  reply, read-gated like a `pong`); its bounds (4 client messages, 3
+  ticks, a control limit of 2) say nothing certain about longer runs,
+  though every rule it checks is about one queue's length or one
+  handshake.
 - One request at a time: the service holds no mutable state shared between
   requests (`poll_ready` is always ready; `call` clones an `Arc`'d
   configuration), so there is no cross-request machine to model.
