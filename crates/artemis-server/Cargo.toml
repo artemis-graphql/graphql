@@ -45,3 +45,7 @@ harness = false
 [[bench]]
 name = "incremental"
 harness = false
+
+[[bench]]
+name = "incremental_allocs"
+harness = false

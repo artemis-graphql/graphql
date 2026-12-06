@@ -115,6 +115,9 @@ pub(crate) struct PayloadBuilder {
 
 impl PayloadBuilder {
     pub(crate) fn announce(&mut self, id: String, path: Vec<PathSegment>, label: Option<String>) {
+        if self.pending.is_empty() {
+            self.pending.reserve_exact(1);
+        }
         self.pending.push(PendingResult { id, path, label });
     }
 
@@ -125,6 +128,9 @@ impl PayloadBuilder {
         sub_path: Vec<PathSegment>,
         errors: Vec<GraphQLError>,
     ) {
+        if self.incremental.is_empty() {
+            self.incremental.reserve_exact(1);
+        }
         self.incremental.push(IncrementalResult::Defer {
             id,
             data,
@@ -139,15 +145,25 @@ impl PayloadBuilder {
         items: Vec<Value>,
         errors: Vec<GraphQLError>,
     ) {
+        if self.incremental.is_empty() {
+            self.incremental.reserve_exact(1);
+        }
         self.incremental
             .push(IncrementalResult::Stream { id, items, errors });
     }
 
     pub(crate) fn complete(&mut self, id: String, errors: Vec<GraphQLError>) {
+        if self.completed.is_empty() {
+            self.completed.reserve_exact(1);
+        }
         self.completed.push(CompletedResult { id, errors });
     }
 
+    #[inline]
     pub(crate) fn extend_extensions(&mut self, extensions: OrderedMap<String, Value>) {
+        if extensions.is_empty() {
+            return;
+        }
         for (k, v) in extensions {
             self.extensions.insert(k, v);
         }

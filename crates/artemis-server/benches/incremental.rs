@@ -73,6 +73,9 @@ fn bench_incremental(c: &mut Criterion) {
     group.bench_function("execute_incremental", |b| {
         b.iter(|| rt.block_on(drain(&on, "{ hello slow }")));
     });
+    group.bench_function("if_false", |b| {
+        b.iter(|| rt.block_on(drain(&on, "{ hello ... @defer(if: false) { slow } }")));
+    });
     group.finish();
 
     let deferred = "{ hello ... @defer { slow } }";

@@ -122,23 +122,43 @@ pub(crate) const fn part_transition(
     })
 }
 
+/// Minimum slab size reserved when a consumer retains previous parts in flight
+/// (e.g. HTTP/2 pipelining or `BodyExt::collect`), amortizing allocations past
+/// the first two parts without growing 1-2 part responses or streaming bodies
+/// that reclaim their single buffer.
+const PART_SLAB_MIN: usize = 4096;
+
 /// One part: the delimiter, its headers and the payload's JSON.
-fn part_into(buf: &mut BytesMut, frame_hint: &mut u32, response: &GraphQLResponseBody) -> Bytes {
+fn part_into(
+    buf: &mut BytesMut,
+    frame_hint: &mut u32,
+    parts_emitted: &mut u8,
+    response: &GraphQLResponseBody,
+) -> Bytes {
     let needed = if *frame_hint == 0 {
         PART_HEAD.len() + response.json_size_hint()
     } else {
         *frame_hint as usize
     };
-    buf.reserve(needed);
+    if buf.capacity() < needed && !buf.try_reclaim(needed) {
+        let reserve = if *parts_emitted >= 2 {
+            needed.max(PART_SLAB_MIN)
+        } else {
+            needed
+        };
+        buf.reserve(reserve);
+    }
     buf.extend_from_slice(PART_HEAD);
     response.write_json_bytes(|chunk| buf.extend_from_slice(chunk));
     let frame = buf.split().freeze();
     *frame_hint = (*frame_hint).max(u32::try_from(frame.len()).unwrap_or(u32::MAX));
+    *parts_emitted = parts_emitted.saturating_add(1);
     frame
 }
 
 struct MultipartBody {
     stage: PartStage,
+    parts_emitted: u8,
     frame_hint: u32,
     stream: Option<ResponseStream>,
     #[cfg(feature = "sse")]
@@ -154,7 +174,14 @@ impl MultipartBody {
         self.stage = stage;
         match write {
             PartWrite::Nothing => None,
-            PartWrite::Part => response.map(|r| part_into(&mut self.buf, &mut self.frame_hint, r)),
+            PartWrite::Part => response.map(|r| {
+                part_into(
+                    &mut self.buf,
+                    &mut self.frame_hint,
+                    &mut self.parts_emitted,
+                    r,
+                )
+            }),
             PartWrite::Close => {
                 self.stream = None;
                 #[cfg(feature = "sse")]
@@ -237,6 +264,7 @@ pub(crate) fn response(
 ) -> Response {
     let body = MultipartBody {
         stage: PartStage::Streaming,
+        parts_emitted: 0,
         frame_hint: 0,
         stream: Some(stream),
         #[cfg(feature = "sse")]
@@ -289,8 +317,9 @@ mod tests {
         let response = GraphQLResponseBody::from_errors(vec![GraphQLError::new("a\r\nb")]);
         let mut buf = BytesMut::new();
         let mut hint = 0;
+        let mut emitted = 0;
         assert_eq!(
-            part_into(&mut buf, &mut hint, &response),
+            part_into(&mut buf, &mut hint, &mut emitted, &response),
             "\r\n---\r\nContent-Type: application/json; charset=utf-8\r\n\r\n{\"errors\":[{\"message\":\"a\\r\\nb\"}]}"
         );
         assert_eq!(CLOSE, b"\r\n-----\r\n");

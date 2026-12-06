@@ -29,6 +29,16 @@ pub fn validate_with_source(
     document: &ast::Document,
     source: Option<&str>,
 ) -> Vec<GraphQLError> {
+    validate_with_source_flags(schema, document, source).0
+}
+
+/// Validate `document` and also report whether the fused walk saw any
+/// `@defer` or `@stream` directive anywhere in the document.
+pub(crate) fn validate_with_source_flags(
+    schema: &Schema,
+    document: &ast::Document,
+    source: Option<&str>,
+) -> (Vec<GraphQLError>, bool) {
     let mut ctx = ValidationContext::new(schema, document, source);
 
     // Operation-level structural rules (unique names, lone anonymous, subscriptions).
@@ -55,7 +65,7 @@ pub fn validate_with_source(
         rules_incremental::check_incremental_directives(&mut ctx);
     }
 
-    ctx.errors
+    (ctx.errors, ctx.saw_incremental)
 }
 
 /// Zero-allocation operation list for the common 0–1 operation documents.

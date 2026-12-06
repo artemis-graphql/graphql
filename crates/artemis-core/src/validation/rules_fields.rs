@@ -143,34 +143,18 @@ impl<'a> MergeValidator<'a> {
         ss: &'a ast::SelectionSet,
     ) -> bool {
         let mut names: [&'a str; 12] = [""; 12];
+        let mut count = 0usize;
         let mut child_fields: [Option<(&'a str, &'a ast::SelectionSet)>; 12] = [None; 12];
         let mut child_count = 0usize;
 
-        for (i, sel) in ss.selections.iter().enumerate() {
-            let ast::Selection::Field(f) = sel else {
-                return false;
-            };
-            let (fname, rname) = if let Some(alias) = &f.alias {
-                (
-                    if f.selection_set.is_some() {
-                        f.name.as_str()
-                    } else {
-                        ""
-                    },
-                    alias.as_str(),
-                )
-            } else {
-                let s = f.name.as_str();
-                (s, s)
-            };
-            if names[..i].contains(&rname) {
-                return false;
-            }
-            names[i] = rname;
-            if let Some(sub) = &f.selection_set {
-                child_fields[child_count] = Some((fname, sub));
-                child_count += 1;
-            }
+        if !Self::collect_fast_distinct(
+            ss,
+            &mut names,
+            &mut count,
+            &mut child_fields,
+            &mut child_count,
+        ) {
+            return false;
         }
 
         for item in child_fields.iter().take(child_count) {
@@ -180,6 +164,62 @@ impl<'a> MergeValidator<'a> {
                     .and_then(|fd| self.schema.get_type(fd.ty.named_type()))
                     .filter(|t| t.is_composite_type());
                 self.check_selection_set_recursive(next_parent, sub);
+            }
+        }
+        true
+    }
+
+    /// Flatten direct fields and untyped inline fragments (e.g. `... @defer { ... }`)
+    /// into stack arrays, succeeding iff all flattened fields fit within 12 entries
+    /// and have pairwise distinct response names.
+    fn collect_fast_distinct(
+        ss: &'a ast::SelectionSet,
+        names: &mut [&'a str; 12],
+        count: &mut usize,
+        child_fields: &mut [Option<(&'a str, &'a ast::SelectionSet)>; 12],
+        child_count: &mut usize,
+    ) -> bool {
+        for sel in &ss.selections {
+            match sel {
+                ast::Selection::Field(f) => {
+                    if *count == names.len() {
+                        return false;
+                    }
+                    let (fname, rname) = if let Some(alias) = &f.alias {
+                        (
+                            if f.selection_set.is_some() {
+                                f.name.as_str()
+                            } else {
+                                ""
+                            },
+                            alias.as_str(),
+                        )
+                    } else {
+                        let s = f.name.as_str();
+                        (s, s)
+                    };
+                    if names[..*count].contains(&rname) {
+                        return false;
+                    }
+                    names[*count] = rname;
+                    *count += 1;
+                    if let Some(sub) = &f.selection_set {
+                        child_fields[*child_count] = Some((fname, sub));
+                        *child_count += 1;
+                    }
+                }
+                ast::Selection::InlineFragment(inline) if inline.type_condition.is_none() => {
+                    if !Self::collect_fast_distinct(
+                        &inline.selection_set,
+                        names,
+                        count,
+                        child_fields,
+                        child_count,
+                    ) {
+                        return false;
+                    }
+                }
+                _ => return false,
             }
         }
         true
