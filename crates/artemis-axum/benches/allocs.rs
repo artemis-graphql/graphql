@@ -3,7 +3,9 @@
 //! For each workload (see `benches/support`), reports allocation counts and
 //! bytes for one request through the in-process `GraphQL` service, through
 //! `artemis-server` directly, and directly plus JSON encoding, then the
-//! per-request transport/JSON delta.
+//! per-request transport/JSON delta, also net of the harness's own share
+//! (building the HTTP request and collecting the response body, which a
+//! real server's HTTP stack pays too).
 //!
 //! Run with:
 //! `cargo bench -p artemis-axum --bench allocs`
@@ -32,7 +34,7 @@ fn main() {
     let server = service.server().clone();
 
     let mut rows: Vec<(String, AllocReport)> = Vec::new();
-    let mut deltas: Vec<(String, AllocReport, Option<AllocReport>)> = Vec::new();
+    let mut deltas: Vec<(String, AllocReport, Option<AllocReport>, AllocReport)> = Vec::new();
 
     for w in Workload::all() {
         w.assert_equivalent(&rt, &service);
@@ -42,6 +44,8 @@ fn main() {
         }
         let (_, via_service) =
             measure_allocs(|| rt.block_on(async { black_box(w.run_service(&service).await) }));
+        let (_, harness) =
+            measure_allocs(|| rt.block_on(async { black_box(w.run_harness_only().await) }));
         let direct = if w.rejected_before_execution() {
             None
         } else {
@@ -55,7 +59,7 @@ fn main() {
             Some(direct)
         };
         rows.push((format!("{} (service)", w.name), via_service));
-        deltas.push((w.name.to_owned(), via_service, direct));
+        deltas.push((w.name.to_owned(), via_service, direct, harness));
     }
 
     println!("\n=== artemis-axum deterministic allocation report ===");
@@ -65,23 +69,39 @@ fn main() {
 
     println!("\n=== transport/JSON tax: service minus direct, per request ===");
     println!(
-        "{:<42} {:>12} {:>14} {:>12}",
-        "Workload", "Δ allocs", "Δ bytes", "Δ peak live"
+        "{:<42} {:>10} {:>12} {:>12} {:>14} {:>14}",
+        "Workload", "Δ allocs", "Δ bytes", "Δ peak live", "net Δ allocs", "net Δ bytes"
     );
-    println!("{}", "-".repeat(84));
-    for (name, via_service, direct) in &deltas {
+    println!("{}", "-".repeat(110));
+    for (name, via_service, direct, harness) in &deltas {
         match direct {
             Some(direct) => println!(
-                "{:<42} {:>12} {:>14} {:>12}",
+                "{:<42} {:>10} {:>12} {:>12} {:>14} {:>14}",
                 name,
                 delta(via_service.allocs, direct.allocs),
                 delta(via_service.bytes_allocated, direct.bytes_allocated),
                 delta(via_service.peak_live_bytes, direct.peak_live_bytes),
+                delta(via_service.allocs, direct.allocs + harness.allocs),
+                delta(
+                    via_service.bytes_allocated,
+                    direct.bytes_allocated + harness.bytes_allocated
+                ),
             ),
             None => println!(
-                "{:<42} {:>12} {:>14} {:>12}   (rejected before execution: absolute)",
-                name, via_service.allocs, via_service.bytes_allocated, via_service.peak_live_bytes,
+                "{:<42} {:>10} {:>12} {:>12} {:>14} {:>14}   (rejected before execution: absolute)",
+                name,
+                via_service.allocs,
+                via_service.bytes_allocated,
+                via_service.peak_live_bytes,
+                delta(via_service.allocs, harness.allocs),
+                delta(via_service.bytes_allocated, harness.bytes_allocated),
             ),
         }
     }
+    println!(
+        "\n(net = minus the harness's own request building and body collection: {} allocs for a POST)",
+        deltas
+            .first()
+            .map_or(0, |(_, _, _, harness)| harness.allocs)
+    );
 }

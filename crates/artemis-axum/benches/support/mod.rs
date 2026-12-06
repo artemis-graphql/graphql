@@ -29,12 +29,18 @@ type Query {
   items(first: Int!): [Item!]!
   item(id: ID!): Item
   fail: String
+  ingest(input: [ItemInput!]!): Int!
 }
 type Item { id: ID! name: String! price: Float! tags: [String!]! }
+input ItemInput {
+  id: ID! name: String! price: Float! quantity: Int! tags: [String!]!
+  active: Boolean! meta: MetaInput
+}
+input MetaInput { warehouse: String! rating: Float! }
 ";
 
-/// The benchmark server: a list field with ten small objects, a lookup,
-/// and a field that always errors.
+/// The benchmark server: a list field of small objects, a lookup, a field
+/// that always errors, and a field taking a large input list.
 pub fn server() -> Server {
     Server::builder()
         .sdl(SDL)
@@ -48,6 +54,10 @@ pub fn server() -> Server {
         })
         .query("fail", |_| {
             Err::<String, _>(Error::new("not today").with_code("UNAVAILABLE"))
+        })
+        .query("ingest", |ctx| match ctx.arg_value("input") {
+            Some(Value::List(items)) => Ok(i64::try_from(items.len()).unwrap_or(i64::MAX)),
+            _ => Err(Error::new("expected a list")),
         })
         .build()
         .expect("valid bench server")
@@ -67,6 +77,11 @@ fn item(i: i64) -> Value {
 }
 
 const LIST_QUERY: &str = "query Items($n: Int!) { items(first: $n) { id name price tags } }";
+/// A query (not a mutation) that contains the word "mutation", which made
+/// the GET path parse it to check what it selects.
+const MUTATION_WORD_QUERY: &str =
+    "query Items($n: Int!) { items(first: $n) { id mutationSafeName: name price tags } }";
+const INGEST_QUERY: &str = "query Ingest($input: [ItemInput!]!) { ingest(input: $input) }";
 
 pub const GQL_ACCEPT: &str = "application/graphql-response+json";
 pub const JSON_ACCEPT: &str = "application/json";
@@ -170,12 +185,44 @@ impl Workload {
                 variables: vars(n10),
                 status: StatusCode::OK,
             },
+            Self {
+                name: "get_query_params/mutation_word",
+                method: Method::GET,
+                path_and_query: format!(
+                    "/graphql?query={}&operationName=Items&variables={}",
+                    enc(MUTATION_WORD_QUERY),
+                    enc(n10)
+                ),
+                accept: GQL_ACCEPT,
+                body: Bytes::new(),
+                query: MUTATION_WORD_QUERY,
+                operation_name: Some("Items"),
+                variables: vars(n10),
+                status: StatusCode::OK,
+            },
             Self::post(
                 "post_gql_response_json/items100",
                 GQL_ACCEPT,
                 LIST_QUERY,
                 Some("Items"),
                 r#"{"n":100}"#,
+                StatusCode::OK,
+            ),
+            Self::post(
+                "post_gql_response_json/items1000",
+                GQL_ACCEPT,
+                LIST_QUERY,
+                Some("Items"),
+                r#"{"n":1000}"#,
+                StatusCode::OK,
+            ),
+            // A large request: about 38 KB of variables (200 input objects).
+            Self::post(
+                "post_gql_response_json/ingest200",
+                GQL_ACCEPT,
+                INGEST_QUERY,
+                Some("Ingest"),
+                &artemis_bench::corpora::json::large_variables(200),
                 StatusCode::OK,
             ),
             Self::post(
@@ -255,6 +302,18 @@ impl Workload {
 
     pub async fn run_service(&self, service: &GraphQL) -> (StatusCode, Bytes) {
         let response = service.handle(self.http_request()).await;
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        (status, body)
+    }
+
+    /// The harness's own share of [`Workload::run_service`]: building the
+    /// HTTP request and collecting a response body, without the service.
+    /// Subtract it from the service path to get the transport's own cost.
+    pub async fn run_harness_only(&self) -> (StatusCode, Bytes) {
+        let request = self.http_request();
+        let response = http::Response::new(Body::from(Bytes::from_static(b"{}")));
+        drop(request);
         let status = response.status();
         let body = response.into_body().collect().await.unwrap().to_bytes();
         (status, body)

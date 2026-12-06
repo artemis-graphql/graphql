@@ -4,6 +4,7 @@
 //! - Milestone 1: [`dataloader`] key distributions (unique, duplicated, Zipf, nested levels)
 //! - Milestone 2+: [`graphql`] SDL schemas (small, medium, large) and executable queries
 //! - Milestone 4: [`federation`] subgraph schemas and `_entities` representation batches
+//! - Milestone 5: [`json`] GraphQL-over-HTTP request bodies for the JSON decoder
 
 /// Minimal deterministic `SplitMix64` PRNG so benchmark corpora are reproducible
 /// without pulling in external RNG crates.
@@ -640,4 +641,146 @@ type Inventory @interfaceObject @key(fields: "id") {
 
     /// Batch sizes exercised by the `_entities` benches.
     pub const BATCH_SIZES: [usize; 4] = [1, 10, 100, 1000];
+}
+
+/// JSON texts for benchmarking the request decoder (`artemis_core::json`)
+/// and the GraphQL-over-HTTP transport.
+pub mod json {
+    use std::fmt::Write as _;
+
+    use super::DeterministicRng;
+
+    /// A typical small GraphQL-over-HTTP POST body (about 120 bytes).
+    pub const SMALL_REQUEST: &str = r#"{"query":"query Items($n: Int!) { items(first: $n) { id name price tags } }","operationName":"Items","variables":{"n":10}}"#;
+
+    /// A mutation input of `count` objects, as a `variables` object:
+    /// `{"input":[{"id":"…","name":"…","price":…,"quantity":…,"tags":[…],"active":…,"meta":{…}},…]}`
+    /// (about 190 bytes per item). Mixed keys, short strings, ints and floats.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn large_variables(count: usize) -> String {
+        let mut rng = DeterministicRng::new(0x5eed_0001);
+        let mut out = String::with_capacity(count * 200 + 16);
+        out.push_str(r#"{"input":["#);
+        for i in 0..count {
+            if i > 0 {
+                out.push(',');
+            }
+            let price = (rng.next_f64() * 100_000.0).round() / 100.0;
+            let _ = write!(
+                out,
+                r#"{{"id":"item-{i}","name":"Product number {i}","price":{price},"quantity":{},"tags":["tag-{}","tag-{}"],"active":{},"meta":{{"warehouse":"wh-{}","rating":{}}}}}"#,
+                rng.next_u64() % 1000,
+                i % 17,
+                i % 5,
+                i % 3 == 0,
+                i % 9,
+                (rng.next_u64() % 50) as f64 / 10.0,
+            );
+        }
+        out.push_str("]}");
+        out
+    }
+
+    /// A whole POST body (`query`, `operationName` and a
+    /// [`large_variables`] object of `count` items).
+    pub fn large_request(count: usize) -> String {
+        format!(
+            r#"{{"query":"mutation Import($input: [ItemInput!]!) {{ import(input: $input) {{ count }} }}","operationName":"Import","variables":{}}}"#,
+            large_variables(count)
+        )
+    }
+
+    /// An array of `count` strings of 40–200 bytes: mostly ASCII prose,
+    /// every fourth with escapes (`\"`, `\n`, `\\`, `\u00e9`, a surrogate
+    /// pair) and every fifth with raw multi-byte UTF-8.
+    pub fn string_heavy(count: usize) -> String {
+        const WORDS: [&str; 12] = [
+            "lorem",
+            "ipsum",
+            "dolor",
+            "sit",
+            "amet",
+            "consectetur",
+            "adipiscing",
+            "elit",
+            "sed",
+            "do",
+            "eiusmod",
+            "tempor",
+        ];
+        let mut rng = DeterministicRng::new(0x5eed_0002);
+        let mut out = String::with_capacity(count * 140);
+        out.push('[');
+        for i in 0..count {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push('"');
+            let target = 40 + (rng.next_u64() % 160) as usize;
+            let start = out.len();
+            while out.len() - start < target {
+                out.push_str(WORDS[(rng.next_u64() % 12) as usize]);
+                out.push(' ');
+                if i % 4 == 0 && rng.next_u64() % 6 == 0 {
+                    out.push_str(
+                        ["\\\"", "\\n", "\\\\", "\\u00e9", "\\ud83d\\ude00"]
+                            [(rng.next_u64() % 5) as usize],
+                    );
+                }
+                if i % 5 == 0 && rng.next_u64() % 6 == 0 {
+                    out.push_str("café ✓ ");
+                }
+            }
+            out.push('"');
+        }
+        out.push(']');
+        out
+    }
+
+    /// An array of `count` numbers: small and large integers, negative
+    /// numbers, decimals and exponents.
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_wrap)]
+    pub fn number_heavy(count: usize) -> String {
+        let mut rng = DeterministicRng::new(0x5eed_0003);
+        let mut out = String::with_capacity(count * 12);
+        out.push('[');
+        for i in 0..count {
+            if i > 0 {
+                out.push(',');
+            }
+            let r = rng.next_u64();
+            let _ = match i % 5 {
+                0 => write!(out, "{}", r % 100),
+                1 => write!(out, "{}", r as i64),
+                2 => write!(out, "-{}", r % 100_000),
+                3 => write!(out, "{}", (r % 10_000_000) as f64 / 1000.0),
+                _ => write!(out, "{}.{}e{}", r % 10, r % 1000, (r % 40) as i64 - 20),
+            };
+        }
+        out.push(']');
+        out
+    }
+
+    /// `count` siblings, each nested `depth` levels deep, alternating
+    /// objects and arrays: `[{"a":[{"a":[…]}]},…]`.
+    pub fn deeply_nested(depth: usize, count: usize) -> String {
+        let mut one = String::new();
+        for level in 0..depth {
+            one.push_str(if level % 2 == 0 { r#"{"a":"# } else { "[" });
+        }
+        one.push_str("true");
+        for level in (0..depth).rev() {
+            one.push(if level % 2 == 0 { '}' } else { ']' });
+        }
+        let mut out = String::with_capacity((one.len() + 1) * count + 2);
+        out.push('[');
+        for i in 0..count {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&one);
+        }
+        out.push(']');
+        out
+    }
 }

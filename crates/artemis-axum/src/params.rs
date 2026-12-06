@@ -1,8 +1,11 @@
 //! Decoding GraphQL-over-HTTP request parameters from a GET query string or
 //! a POST `application/json` body.
 
-use artemis_core::{OrderedMap, Value, json};
-use artemis_parser::{Definition, OperationType};
+use std::borrow::Cow;
+
+use artemis_core::json::{self, TopLevel};
+use artemis_core::{OrderedMap, Value};
+use artemis_parser::{Definition, Lexer, OperationType, TokenKind};
 use artemis_server::Request;
 use http::HeaderMap;
 use http::header::CONTENT_TYPE;
@@ -65,38 +68,60 @@ pub(crate) fn check_content_type(headers: &HeaderMap) -> Result<(), GraphQLRejec
     Ok(())
 }
 
+/// The parameters a POST body may carry, in [`from_json_body`]'s slots.
+const PARAMS: [&str; 4] = ["query", "operationName", "variables", "extensions"];
+
 /// Decode a POST body.
+///
+/// The body is read member by member ([`json::parse_object_members`]):
+/// only the four parameters are kept, the last occurrence of a repeated
+/// one winning, and they are checked in the order they first appear —
+/// exactly as if the body were decoded into an object first (which keeps
+/// a repeated key's first position and last value) and its members read
+/// in order.
 pub(crate) fn from_json_body(body: &[u8]) -> Result<Params, GraphQLRejection> {
-    let value = json::parse_slice(body)
-        .map_err(|e| bad_request(format!("request body is not valid JSON: {e}")))?;
-    let fields = match value {
-        Value::Object(fields) => fields,
-        Value::List(_) => {
+    let mut slots: [Option<Value>; 4] = Default::default();
+    let mut order = [0usize; 4];
+    let mut seen = 0;
+    let top = json::parse_object_members(body, |key, value| {
+        let Some(i) = PARAMS.iter().position(|p| *p == key) else {
+            return;
+        };
+        if slots[i].is_none() {
+            order[seen] = i;
+            seen += 1;
+        }
+        slots[i] = Some(value);
+    })
+    .map_err(|e| bad_request(format!("request body is not valid JSON: {e}")))?;
+    match top {
+        TopLevel::Object => {}
+        TopLevel::Other(Value::List(_)) => {
             return Err(bad_request(
                 "batched requests (a JSON array body) are not supported",
             ));
         }
-        _ => return Err(bad_request("request body must be a JSON object")),
-    };
+        TopLevel::Other(_) => return Err(bad_request("request body must be a JSON object")),
+    }
     let mut query = None;
     let mut params = Params::default();
-    for (key, value) in fields {
-        match key.as_str() {
-            "query" => match value {
+    for &i in &order[..seen] {
+        let value = slots[i].take().unwrap_or(Value::Null);
+        match i {
+            0 => match value {
                 Value::String(q) => query = Some(q),
                 Value::Null => {}
                 _ => return Err(bad_request("\"query\" must be a string")),
             },
-            "operationName" => {
+            1 => {
                 params.operation_name = match value {
                     Value::String(name) => Some(name),
                     Value::Null => None,
                     _ => return Err(bad_request("\"operationName\" must be a string or null")),
                 };
             }
-            "variables" => params.variables = map_or_null(value, "variables")?,
-            "extensions" => params.extensions = map_or_null(value, "extensions")?,
-            _ => {}
+            2 => params.variables = map_or_null(value, "variables")?,
+            _ => params.extensions = map_or_null(value, "extensions")?,
         }
     }
     params.query = query.ok_or_else(|| bad_request("missing \"query\""))?;
@@ -122,7 +147,7 @@ pub(crate) fn from_query_string(query_string: &str) -> Result<Params, GraphQLRej
     for pair in query_string.split('&').filter(|p| !p.is_empty()) {
         let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
         let key = percent_decode(raw_key)?;
-        let slot = match key.as_str() {
+        let slot = match &*key {
             "query" => &mut query,
             "operationName" => &mut operation_name,
             "variables" => &mut variables,
@@ -140,8 +165,10 @@ pub(crate) fn from_query_string(query_string: &str) -> Result<Params, GraphQLRej
         return Err(bad_request("missing \"query\" query parameter"));
     };
     Ok(Params {
-        query,
-        operation_name: operation_name.filter(|n| !n.is_empty()),
+        query: query.into_owned(),
+        operation_name: operation_name
+            .filter(|n| !n.is_empty())
+            .map(Cow::into_owned),
         variables: decode_json_map(variables.as_deref(), "variables")?,
         extensions: decode_json_map(extensions.as_deref(), "extensions")?,
     })
@@ -173,10 +200,11 @@ fn decode_json_map(
 }
 
 /// `application/x-www-form-urlencoded` component decoding: `+` is a space
-/// and `%XX` an escaped byte; the result must be UTF-8.
-fn percent_decode(input: &str) -> Result<String, GraphQLRejection> {
+/// and `%XX` an escaped byte; the result must be UTF-8. Borrowed when there
+/// is nothing to decode (parameter names, usually `operationName`).
+fn percent_decode(input: &str) -> Result<Cow<'_, str>, GraphQLRejection> {
     if !input.bytes().any(|b| b == b'%' || b == b'+') {
-        return Ok(input.to_owned());
+        return Ok(Cow::Borrowed(input));
     }
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -197,15 +225,18 @@ fn percent_decode(input: &str) -> Result<String, GraphQLRejection> {
         }
         i += 1;
     }
-    String::from_utf8(out).map_err(|_| bad_request("query string is not valid UTF-8"))
+    String::from_utf8(out)
+        .map(Cow::Owned)
+        .map_err(|_| bad_request("query string is not valid UTF-8"))
 }
 
 /// `true` if `query` parses and the operation `operation_name` selects is
 /// a mutation. Unparsable documents and unknown operations return `false`:
 /// execution reports those errors itself.
 pub(crate) fn selects_mutation(query: &str, operation_name: Option<&str>) -> bool {
-    // Cheap pre-check: a mutation needs the keyword somewhere.
-    if !query.contains("mutation") {
+    // The server parses the document again to execute it, so parse it here
+    // only when it may hold a mutation at all.
+    if !may_define_mutation(query) {
         return false;
     }
     let Ok(document) = artemis_parser::parse(query).into_result() else {
@@ -226,6 +257,36 @@ pub(crate) fn selects_mutation(query: &str, operation_name: Option<&str>) -> boo
         operations.next().map_or(first, |_| None)
     };
     selected.is_some_and(|op| op.operation_type == OperationType::Mutation)
+}
+
+/// `false` when `query` certainly defines no mutation operation: an
+/// operation starts at the top level (outside every `{ }`), so a mutation
+/// needs the `mutation` keyword there as a name token. Tokens come from
+/// the parser's own lexer (strings, block strings and comments skipped
+/// exactly as the parser skips them); a lexical error or an unbalanced `}`
+/// answers `true`, leaving the decision to the parser.
+fn may_define_mutation(query: &str) -> bool {
+    // Cheaper still: the keyword's letters must be there.
+    if !query.contains("mutation") {
+        return false;
+    }
+    let mut lexer = Lexer::new(query);
+    let mut depth = 0usize;
+    loop {
+        let Ok(token) = lexer.next_token() else {
+            return true;
+        };
+        match token.kind {
+            TokenKind::Eof => return false,
+            TokenKind::BraceL => depth += 1,
+            TokenKind::BraceR => match depth.checked_sub(1) {
+                Some(d) => depth = d,
+                None => return true,
+            },
+            TokenKind::Name if depth == 0 && token.text == "mutation" => return true,
+            _ => {}
+        }
+    }
 }
 
 #[cfg(test)]
@@ -266,6 +327,172 @@ mod tests {
                 assert_eq!(missing, !expected, "{qs}");
             }
         }
+    }
+
+    /// The body decoder as it was before it read member by member: the
+    /// whole body into a `Value`, then its members in order.
+    fn reference_from_json_body(body: &[u8]) -> Result<Params, GraphQLRejection> {
+        let value = json::parse_slice(body)
+            .map_err(|e| bad_request(format!("request body is not valid JSON: {e}")))?;
+        let fields = match value {
+            Value::Object(fields) => fields,
+            Value::List(_) => {
+                return Err(bad_request(
+                    "batched requests (a JSON array body) are not supported",
+                ));
+            }
+            _ => return Err(bad_request("request body must be a JSON object")),
+        };
+        let mut query = None;
+        let mut params = Params::default();
+        for (key, value) in fields {
+            match key.as_str() {
+                "query" => match value {
+                    Value::String(q) => query = Some(q),
+                    Value::Null => {}
+                    _ => return Err(bad_request("\"query\" must be a string")),
+                },
+                "operationName" => {
+                    params.operation_name = match value {
+                        Value::String(name) => Some(name),
+                        Value::Null => None,
+                        _ => return Err(bad_request("\"operationName\" must be a string or null")),
+                    };
+                }
+                "variables" => params.variables = map_or_null(value, "variables")?,
+                "extensions" => params.extensions = map_or_null(value, "extensions")?,
+                _ => {}
+            }
+        }
+        params.query = query.ok_or_else(|| bad_request("missing \"query\""))?;
+        Ok(params)
+    }
+
+    fn outcome(r: Result<Params, GraphQLRejection>) -> String {
+        match r {
+            Ok(p) => format!(
+                "ok {:?} {:?} {:?} {:?}",
+                p.query, p.operation_name, p.variables, p.extensions
+            ),
+            Err(e) => format!("err {:?} {}", e.failure(), e.message()),
+        }
+    }
+
+    #[test]
+    fn body_decoding_matches_decoding_the_whole_object() {
+        // Every combination of up to three members drawn from valid,
+        // ill-typed and null parameters, repeated keys and unknown keys,
+        // plus malformed and non-object bodies.
+        let members = [
+            r#""query":"{ a }""#,
+            r#""query":"{ b }""#,
+            r#""query":null"#,
+            r#""query":1"#,
+            r#""operationName":"A""#,
+            r#""operationName":null"#,
+            r#""operationName":[]"#,
+            r#""variables":{"x":1,"x":2}"#,
+            r#""variables":null"#,
+            r#""variables":"x""#,
+            r#""extensions":{"e":true}"#,
+            r#""extensions":5"#,
+            r#""other":{"query":"no"}"#,
+            r#""quer\u0079":"{ escaped }""#,
+        ];
+        let mut bodies = vec![
+            "{}".to_owned(),
+            "[]".to_owned(),
+            r#"[{"query":"{ a }"}]"#.to_owned(),
+            r#""{ a }""#.to_owned(),
+            "null".to_owned(),
+            r#"{"query":"{ a }""#.to_owned(),
+            r#"{"query":1,"#.to_owned(),
+            r#"{"query":"{ a }"} x"#.to_owned(),
+            "\u{feff}{}".to_owned(),
+        ];
+        for a in &members {
+            bodies.push(format!("{{{a}}}"));
+            for b in &members {
+                bodies.push(format!("{{{a},{b}}}"));
+                for c in &members {
+                    bodies.push(format!("{{{a}, {b} ,{c}}}"));
+                }
+            }
+        }
+        for body in &bodies {
+            assert_eq!(
+                outcome(from_json_body(body.as_bytes())),
+                outcome(reference_from_json_body(body.as_bytes())),
+                "{body}"
+            );
+        }
+        let bad_utf8 = b"{\"query\":\"\xff\"}";
+        assert_eq!(
+            outcome(from_json_body(bad_utf8)),
+            outcome(reference_from_json_body(bad_utf8))
+        );
+    }
+
+    /// What `selects_mutation` answered before the lexical pre-check: parse
+    /// whenever the word appears.
+    fn reference_selects_mutation(query: &str, operation_name: Option<&str>) -> bool {
+        let Ok(document) = artemis_parser::parse(query).into_result() else {
+            return false;
+        };
+        let mut operations = document.definitions.iter().filter_map(|d| {
+            if let Definition::Operation(op) = d {
+                Some(op)
+            } else {
+                None
+            }
+        });
+        let selected = if let Some(name) = operation_name {
+            operations.find(|op| op.name.as_ref().is_some_and(|n| n.as_str() == name))
+        } else {
+            let first = operations.next();
+            operations.next().map_or(first, |_| None)
+        };
+        selected.is_some_and(|op| op.operation_type == OperationType::Mutation)
+    }
+
+    #[test]
+    fn mutation_pre_check_never_hides_a_mutation() {
+        let documents = [
+            "mutation { a }",
+            "mutation M { a }",
+            "  # c\n mutation{a}",
+            "\u{feff}mutation { a }",
+            "query Q { a } mutation M { b }",
+            "mutation M { b } query Q { a }",
+            "{ mutation }",
+            "{ a { mutation: b } }",
+            "query { a(arg: \"mutation { x }\") }",
+            "query { a(arg: \"\"\"\n mutation { x } \\\"\"\" mutation\"\"\") }",
+            "# mutation { a }\n{ a }",
+            "query Q($m: mutation) { a }",
+            "fragment F on mutation { a } { ...F }",
+            "query mutation { a }",
+            "query Q { a } mutation",
+            "{ a } } mutation { b }",
+            "{ a(x: \"unterminated) } mutation { b }",
+            "mutationX { a }",
+            "{ a } mutations { b }",
+            "subscription { mutation }",
+            "query Q { a } mutation M { b } mutation N { c }",
+        ];
+        for doc in documents {
+            for name in [None, Some("Q"), Some("M"), Some("N"), Some("mutation")] {
+                assert_eq!(
+                    selects_mutation(doc, name),
+                    reference_selects_mutation(doc, name),
+                    "{doc:?} {name:?}"
+                );
+            }
+        }
+        // The pre-check itself: no parse for words below the top level.
+        assert!(!may_define_mutation("{ a { mutation: b } }"));
+        assert!(!may_define_mutation("{ a(arg: \"mutation\") } # mutation"));
+        assert!(may_define_mutation("query Q { a } mutation M { b }"));
     }
 
     #[test]

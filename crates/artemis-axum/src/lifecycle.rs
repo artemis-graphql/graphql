@@ -317,14 +317,99 @@ pub(crate) struct AcceptMatches {
     pub(crate) html: Match,
 }
 
-/// Scan every `Accept` header once.
-pub(crate) fn scan_accept(headers: &HeaderMap) -> AcceptMatches {
-    let mut m = AcceptMatches {
+impl AcceptMatches {
+    const NONE: Self = Self {
         seen_any: false,
         gql: Match::NONE,
         json: Match::NONE,
         html: Match::NONE,
     };
+}
+
+/// A match of `q` thousandths at `specificity`.
+const fn at(q: u16, specificity: u8) -> Match {
+    Match { q, specificity }
+}
+
+/// `Accept` values clients commonly send verbatim (GraphQL clients, the
+/// GraphQL-over-HTTP draft's recommendation, `fetch` and HTTP library
+/// defaults), with the matches [`scan_ranges`] finds in them (pinned by
+/// the `common_accept_values_scan_as_listed` test): one comparison
+/// replaces splitting and parsing them on every request.
+const COMMON_ACCEPT: [(&str, AcceptMatches); 6] = [
+    (
+        "application/graphql-response+json",
+        AcceptMatches {
+            seen_any: true,
+            gql: at(1000, EXACT),
+            json: Match::NONE,
+            html: Match::NONE,
+        },
+    ),
+    (
+        "application/json",
+        AcceptMatches {
+            seen_any: true,
+            gql: Match::NONE,
+            json: at(1000, EXACT),
+            html: Match::NONE,
+        },
+    ),
+    (
+        "application/graphql-response+json, application/json",
+        AcceptMatches {
+            seen_any: true,
+            gql: at(1000, EXACT),
+            json: at(1000, EXACT),
+            html: Match::NONE,
+        },
+    ),
+    (
+        "application/graphql-response+json, application/json;q=0.9",
+        AcceptMatches {
+            seen_any: true,
+            gql: at(1000, EXACT),
+            json: at(900, EXACT),
+            html: Match::NONE,
+        },
+    ),
+    (
+        "*/*",
+        AcceptMatches {
+            seen_any: true,
+            gql: at(1000, 1),
+            json: at(1000, 1),
+            html: at(1000, 1),
+        },
+    ),
+    (
+        "application/json, text/plain, */*",
+        AcceptMatches {
+            seen_any: true,
+            gql: at(1000, 1),
+            json: at(1000, EXACT),
+            html: at(1000, 1),
+        },
+    ),
+];
+
+/// Scan every `Accept` header once.
+pub(crate) fn scan_accept(headers: &HeaderMap) -> AcceptMatches {
+    let mut values = headers.get_all(ACCEPT).into_iter();
+    if let (Some(only), None) = (values.next(), values.next())
+        && let Some((_, m)) = COMMON_ACCEPT
+            .iter()
+            .find(|(common, _)| only.as_bytes() == common.as_bytes())
+    {
+        return *m;
+    }
+    scan_ranges(headers)
+}
+
+/// [`scan_accept`] without the [`COMMON_ACCEPT`] shortcut: parse every
+/// range of every `Accept` header.
+pub(crate) fn scan_ranges(headers: &HeaderMap) -> AcceptMatches {
+    let mut m = AcceptMatches::NONE;
     for value in headers.get_all(ACCEPT) {
         let Ok(text) = value.to_str() else { continue };
         for range in text.split(',') {
@@ -787,6 +872,26 @@ mod tests {
             assert_eq!(negotiate_strs(accept, true), expected, "{accept:?}");
         }
         assert_eq!(negotiate_strs(&["text/html"], false), No);
+    }
+
+    #[test]
+    fn common_accept_values_scan_as_listed() {
+        for (value, listed) in COMMON_ACCEPT {
+            let mut headers = HeaderMap::new();
+            headers.insert(ACCEPT, http::HeaderValue::from_static(value));
+            assert_eq!(scan_ranges(&headers), listed, "{value}");
+            assert_eq!(scan_accept(&headers), listed, "{value}");
+            // Twice (or with a second header) it is not the listed value:
+            // the full scan decides.
+            headers.append(ACCEPT, http::HeaderValue::from_static("text/html;q=0.5"));
+            assert_eq!(scan_accept(&headers), scan_ranges(&headers), "{value}");
+        }
+        // Not byte for byte (case, spacing): the full scan decides.
+        for value in ["Application/JSON", "application/json ", "*/*;q=0.8"] {
+            let mut headers = HeaderMap::new();
+            headers.insert(ACCEPT, http::HeaderValue::from_static(value));
+            assert_eq!(scan_accept(&headers), scan_ranges(&headers), "{value}");
+        }
     }
 
     #[test]
