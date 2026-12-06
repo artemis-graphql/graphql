@@ -37,6 +37,9 @@ const WAIT: Duration = Duration::from_secs(10);
 pub(crate) const STOCK_CHANGED: &str =
     "subscription { stockChanged { sku name stock warehouse { city } } }";
 
+/// One deferred fragment and one streamed list (incremental delivery).
+pub(crate) const INCREMENTAL: &str = r#"{ product(sku: "apollo-1") { sku ... @defer(label: "where") { warehouse { city } } } products(first: 3) @stream(initialCount: 1) { sku } }"#;
+
 /// A subgraph served on a loopback port by the examples' `serve_with`.
 pub(crate) struct Booted {
     pub(crate) addr: SocketAddr,
@@ -251,6 +254,21 @@ pub(crate) async fn transcript(build: Build) -> Vec<String> {
         .await;
     t.push(bad.head.clone());
     t.extend(bad.rest().await);
+
+    // Incremental delivery: one deferred fragment and one streamed list,
+    // as a multipart/mixed response and as successive SSE `next` events.
+    let body = format!(r#"{{"query":{}}}"#, quote(INCREMENTAL));
+    let response = side.post(&body, "multipart/mixed", false).await;
+    t.push(format!(
+        "{} {}",
+        response.status(),
+        response.headers()["content-type"].to_str().unwrap()
+    ));
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    t.push(String::from_utf8(bytes.to_vec()).unwrap());
+    let incremental = side.sse(INCREMENTAL).await;
+    t.push(incremental.head.clone());
+    t.extend(incremental.rest().await);
 
     let mut sse = side.sse(STOCK_CHANGED).await;
     t.push(sse.head.clone());

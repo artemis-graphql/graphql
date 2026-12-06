@@ -17,12 +17,14 @@
 //!   are released after each event: the graphql-java / DGS rule). The
 //!   request data and extensions are the subscription's.
 
+use std::future::Future;
 use std::marker::PhantomData;
 use std::ops::Deref;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+use artemis_core::incremental::{ListStreamFuture, ListStreamResolver};
 use artemis_core::{
     EventContext, EventScope, FieldError, RequestData, ResolveContext, Schema, Stream,
     SubscribeFuture, SubscriptionResolver, Value,
@@ -191,5 +193,58 @@ impl Deref for ServerSchema {
 
     fn deref(&self) -> &Schema {
         &self.0.schema
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Async-list resolvers (`ServerBuilder::list_stream`)
+// ---------------------------------------------------------------------------
+
+/// A synchronous async-list closure: `Fn(Ctx) -> Result<S, Error>`, its
+/// items mapped like subscription events (errors through the policy).
+pub(crate) struct ListStreamFn<F, S> {
+    pub(crate) f: F,
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) _stream: PhantomData<fn() -> S>,
+}
+
+impl<F, S> ListStreamResolver for ListStreamFn<F, S>
+where
+    F: Fn(Ctx<'_>) -> Result<S, Error> + Send + Sync,
+    S: Stream + Send + 'static,
+    S::Item: IntoEvent,
+{
+    fn resolve_stream<'a>(&'a self, ctx: ResolveContext<'a>) -> ListStreamFuture<'a> {
+        ListStreamFuture::Ready(match (self.f)(Ctx::new(ctx, &self.shared)) {
+            Ok(stream) => Ok(map_events(stream, &self.shared)),
+            Err(e) => Err(self.shared.policy.map(e)),
+        })
+    }
+}
+
+/// An async async-list setup: `Fn(Ctx) -> impl Future<Output =
+/// Result<S, Error>> + Send + 'static`.
+pub(crate) struct ListStreamAsyncFn<F, S> {
+    pub(crate) f: F,
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) _stream: PhantomData<fn() -> S>,
+}
+
+impl<F, Fut, S> ListStreamResolver for ListStreamAsyncFn<F, S>
+where
+    F: Fn(Ctx<'_>) -> Fut + Send + Sync,
+    Fut: Future<Output = Result<S, Error>> + Send + 'static,
+    S: Stream + Send + 'static,
+    S::Item: IntoEvent,
+{
+    fn resolve_stream<'a>(&'a self, ctx: ResolveContext<'a>) -> ListStreamFuture<'a> {
+        let fut = (self.f)(Ctx::new(ctx, &self.shared));
+        let shared = Arc::clone(&self.shared);
+        ListStreamFuture::pending(async move {
+            match fut.await {
+                Ok(stream) => Ok(map_events(stream, &shared)),
+                Err(e) => Err(shared.policy.map(e)),
+            }
+        })
     }
 }

@@ -80,6 +80,9 @@ pub enum DiagnosticCode {
     /// with [`crate::ResolverRequirements::root_fields`], and always when an
     /// event resolver is registered for it).
     MissingSubscribeResolver,
+    /// An async-list resolver ([`crate::ServerBuilder::list_stream`]) is
+    /// registered on a field whose type is not a list.
+    NotAListField,
 }
 
 impl DiagnosticCode {
@@ -116,6 +119,7 @@ impl DiagnosticCode {
             Self::SubscriptionFieldResolver => "SUBSCRIPTION_FIELD_RESOLVER",
             Self::NotASubscriptionField => "NOT_A_SUBSCRIPTION_FIELD",
             Self::MissingSubscribeResolver => "MISSING_SUBSCRIBE_RESOLVER",
+            Self::NotAListField => "NOT_A_LIST_FIELD",
         }
     }
 }

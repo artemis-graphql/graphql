@@ -6,8 +6,9 @@
 \* same.
 \*
 \* The request is one `Stage` value, moved only by `transition(stage, event)`;
-\* `f` is the Delivery: one response in a GraphQL JSON type, or an event
-\* stream (GraphQL over SSE):
+\* `f` is the Delivery: one response in a GraphQL JSON type, an event
+\* stream (GraphQL over SSE), or a multipart/mixed response (incremental
+\* delivery over HTTP):
 \*   Received(method) --Negotiated(page | 406 | format | event stream)-->
 \*     Done(Page) | Done(Rejected(NotAcceptable)) |
 \*     DecodingQuery(f) (GET, HEAD) | CheckingContentType(f) (POST) |
@@ -20,10 +21,12 @@
 \*   Decoded(f) --Context(ok)--> Executing(f) | Done(Hook)
 \*   Executing(Single(f)) --Executed(hasData)--> Done(Executed(f, hasData))
 \*   Executing(EventStream) --Streamed--> Done(EventStream)
+\*   Executing(Multipart) --Streamed--> Done(Multipart)
+\*   Executing(Multipart) --Executed(no data)--> Done(Executed(gql, no data))
 \* and what is sent is decided by one table on the final `Reply`
 \* (`Reply::status`, `Reply::format`, `Reply::allow`; Respond below).
 \* Pinned by lifecycle::tests::transition_agrees_with_the_model_on_every_pair
-\* (all 31 x 27 (Stage, Event) pairs) and
+\* (all 37 x 28 (Stage, Event) pairs) and
 \* lifecycle::tests::reply_table_agrees_with_the_model (every Reply). The
 \* `Accept` decision is abstracted to qualities here; its full table (ranges,
 \* wildcards, specificity, ties) is Negotiation.tla.
@@ -35,7 +38,7 @@ EXTENDS Naturals
 
 Q == 0..2
 Methods == {"GET", "HEAD", "POST", "PUT"}
-Formats == {"gql", "json", "sse"}
+Formats == {"gql", "json", "sse", "multipart"}
 Unset == "?"
 
 \* The request line and headers are fixed in Init. What the later stages
@@ -49,8 +52,10 @@ Heads == [
     qJson      : Q,               \* application/json
     qHtml      : Q,               \* text/html, listed explicitly
     qSse       : Q,               \* text/event-stream, listed explicitly
+    qMixed     : Q,               \* multipart/mixed, listed explicitly
     graphiql   : BOOLEAN,         \* feature on and GraphQL::graphiql(true)
     sseOn      : BOOLEAN,         \* feature on and GraphQL::sse(true)
+    mixedOn    : BOOLEAN,         \* GraphQL::multipart(true)
     queryKey   : {"none", "plain", "encoded"}  \* GET: no key, `query`, `%71uery`
 ]
 Seen == [
@@ -85,7 +90,7 @@ Stages == {"received", "decodingQuery", "checkingContentType", "readingBody",
            "decoded", "executing", "done"}
 Replies == {"page", "hook", "notAcceptable", "methodNotAllowed", "mutationOverGet",
             "unsupportedMediaType", "payloadTooLarge", "badRequest", "data", "noData",
-            "eventStream"}
+            "eventStream", "multipart"}
 
 TypeOK ==
     /\ in \in Heads
@@ -94,13 +99,14 @@ TypeOK ==
     /\ fmt \in Formats \cup {"none"}
     /\ reply \in Replies \cup {"none"}
     /\ status \in {0, 200, 400, 401, 405, 406, 413, 415}
-    /\ ctype \in {"gql", "json", "html", "sse", "custom", "none"}
+    /\ ctype \in {"gql", "json", "html", "sse", "multipart", "custom", "none"}
     /\ allow \in {"none", "POST", "GET, HEAD, POST"}
     /\ executed \in BOOLEAN
 
 Init ==
     /\ in \in Heads
-    /\ in.acceptSent = FALSE => (in.qGql = 0 /\ in.qJson = 0 /\ in.qHtml = 0 /\ in.qSse = 0)
+    /\ in.acceptSent = FALSE =>
+         (in.qGql = 0 /\ in.qJson = 0 /\ in.qHtml = 0 /\ in.qSse = 0 /\ in.qMixed = 0)
     /\ in.method \notin {"GET", "HEAD"} => in.queryKey = "none"
     /\ seen = NothingSeen
     /\ stage = "received" /\ fmt = "none" /\ reply = "none"
@@ -122,6 +128,7 @@ Respond(r, f) ==
       [] r = "data"                 -> <<200, f, "none">>
       [] r = "noData"               -> <<400, "gql", "none">>
       [] r = "eventStream"          -> <<200, "sse", "none">>
+      [] r = "multipart"            -> <<200, "multipart", "none">>
 
 Finish(r) ==
     LET out == Respond(r, fmt) IN
@@ -141,12 +148,15 @@ NegotiateFormat ==
 PageCandidate == in.graphiql /\ Safe /\ in.queryKey = "none"
 \* The stream's quality: an explicit text/event-stream, streams on.
 SseQ == IF in.sseOn THEN in.qSse ELSE 0
+\* The multipart response's quality: an explicit multipart/mixed, on.
+MixedQ == IF in.mixedOn THEN in.qMixed ELSE 0
 \* lifecycle.rs decide
 Negotiated ==
     IF PageCandidate /\ in.qHtml > 0 /\ in.qHtml >= in.qGql /\ in.qHtml >= in.qJson
-       /\ in.qHtml >= SseQ
+       /\ in.qHtml >= SseQ /\ in.qHtml >= MixedQ
     THEN "page"
-    ELSE IF SseQ > 0 /\ SseQ >= in.qGql /\ SseQ >= in.qJson THEN "sse"
+    ELSE IF SseQ > 0 /\ SseQ >= in.qGql /\ SseQ >= in.qJson /\ SseQ >= MixedQ THEN "sse"
+    ELSE IF MixedQ > 0 /\ MixedQ >= in.qGql /\ MixedQ >= in.qJson THEN "multipart"
     ELSE NegotiateFormat
 
 \* (Received(m), Negotiated(n))
@@ -206,7 +216,7 @@ Context ==
 \* parameters selected, a POST's is read from its body here.
 Execute ==
     /\ stage = "executing"
-    /\ fmt /= "sse"
+    /\ fmt \notin {"sse", "multipart"}
     /\ \E op \in (IF Safe THEN {seen.selects} ELSE {"query", "mutation", "subscription"}),
          d \in {"yes", "no"} :
          /\ op = "subscription" => d = "no"
@@ -229,7 +239,26 @@ Stream ==
     /\ executed' = TRUE
     /\ UNCHANGED <<in, fmt>>
 
+\* (Executing(Multipart), Streamed | Executed(no data)):
+\* `Server::execute_incremental` runs a query or mutation as its payloads, a
+\* 200 multipart response; a request error (a subscription operation among
+\* them) has no payloads and is one GraphQL response, 400 in
+\* graphql-response+json.
+Multipart ==
+    /\ stage = "executing"
+    /\ fmt = "multipart"
+    /\ \E op \in (IF Safe THEN {seen.selects} ELSE {"query", "mutation", "subscription"}),
+         d \in {"yes", "no"} :
+         /\ op = "subscription" => d = "no"
+         /\ seen' = [seen EXCEPT !.hasData = d, !.operation = op]
+         /\ IF d = "yes" THEN Finish("multipart")
+            ELSE /\ stage' = "done" /\ reply' = "noData"
+                 /\ status' = 400 /\ ctype' = "gql" /\ allow' = "none"
+    /\ executed' = TRUE
+    /\ UNCHANGED <<in, fmt>>
+
 Steps == Receive \/ DecodeQuery \/ CheckContentType \/ ReadBody \/ Context \/ Execute \/ Stream
+         \/ Multipart
 Terminated == stage = "done" /\ UNCHANGED vars
 
 Next == Steps \/ Terminated
@@ -267,7 +296,8 @@ SuccessIsNegotiated == (Done /\ GraphQLBody /\ status < 300) => ctype = fmt
 \* §5.1: "the server MUST respect the given Accept header and attempt to
 \* encode the response in the highest priority media type listed that is
 \* supported". With the page on, text/html is one of those types.
-PageRespectsAccept == (Done /\ ctype = "html") => (in.qHtml >= MaxQ /\ in.qHtml >= SseQ)
+PageRespectsAccept == (Done /\ ctype = "html")
+                          => (in.qHtml >= MaxQ /\ in.qHtml >= SseQ /\ in.qHtml >= MixedQ)
 NegotiatedIsPreferred ==
     (Done /\ GraphQLBody /\ status < 300 /\ in.acceptSent) => QOf(ctype) = MaxQ /\ MaxQ > 0
 \* A request that carries a query is a GraphQL request, never the page.
@@ -275,7 +305,8 @@ PageOnlyWithoutQuery == (Done /\ ctype = "html") => in.queryKey = "none"
 \* §5.1: 406 "and stop processing the request" only when nothing is acceptable.
 NotAcceptableIffNothingAcceptable ==
     Done => ((status = 406) <=>
-               (in.acceptSent /\ in.qGql = 0 /\ in.qJson = 0 /\ SseQ = 0 /\ ctype /= "html"))
+               (in.acceptSent /\ in.qGql = 0 /\ in.qJson = 0 /\ SseQ = 0 /\ MixedQ = 0
+                /\ ctype /= "html"))
 
 \* RFC 9110 §9.1 "All general-purpose servers MUST support the methods GET
 \* and HEAD", which the draft defers to (§5 Note): HEAD is answered like GET.
@@ -296,8 +327,14 @@ StreamIs200 == (Done /\ executed /\ fmt = "sse") => (status = 200 /\ ctype = "ss
 \* A stream is sent only to a client that listed text/event-stream at least
 \* as high as the GraphQL JSON types, with streams on.
 StreamRespectsAccept == (Done /\ ctype = "sse") => (SseQ > 0 /\ SseQ >= MaxQ)
+\* A multipart response only for a client that listed multipart/mixed at
+\* least as high as the GraphQL JSON types (and above the event stream), on.
+MultipartRespectsAccept == (Done /\ ctype = "multipart")
+                               => (MixedQ > 0 /\ MixedQ >= MaxQ /\ MixedQ > SseQ)
+\* A multipart response always carries data: request errors are not parts.
+MultipartHasData == (Done /\ ctype = "multipart") => seen.hasData = "yes"
 \* Malformed requests are rejected before any stream, with their status.
-MalformedIsNotStreamed == (Done /\ ~executed) => ctype /= "sse"
+MalformedIsNotStreamed == (Done /\ ~executed) => ctype \notin {"sse", "multipart"}
 ExecutesOnlyWellFormed == executed => (WellFormed /\ seen.hook /= "reject")
 \* The stage is Done exactly when a reply is decided; Done is final.
 ReplyIffDone == (stage = "done") <=> (reply /= "none")
@@ -320,5 +357,7 @@ ProbeSubscriptionOverPost == ~(Done /\ executed /\ in.method = "POST" /\ seen.op
 ProbeSubscriptionStreams == ~(Done /\ ctype = "sse" /\ seen.operation = "subscription")
 ProbeStreamedRequestError == ~(Done /\ ctype = "sse" /\ seen.hasData = "no")
 ProbeStreamRejected == ~(Done /\ fmt = "sse" /\ ~executed /\ status = 400)
+ProbeMultipart == ~(Done /\ ctype = "multipart")
+ProbeMultipartRequestError == ~(Done /\ fmt = "multipart" /\ executed /\ status = 400)
 ProbeSubscriptionOverGet == ~(Done /\ executed /\ Safe /\ seen.operation = "subscription" /\ fmt /= "sse")
 =============================================================================

@@ -17,8 +17,8 @@ use crate::resolver::{FieldResolver, ResolverRegistry, TypeResolver};
 use crate::types::{
     AppliedDirective, Deprecation, DirectiveDef, EnumType, EnumValueDef, FieldDef, InputObjectType,
     InputValueDef, InterfaceType, ObjectType, ScalarCoercer, ScalarType, Schema, TypeDef, TypeRef,
-    UnionType, builtin_directive_defs, builtin_scalar_defs, is_builtin_scalar,
-    is_introspection_type,
+    UnionType, builtin_directive_defs, builtin_scalar_defs, incremental_directive_defs,
+    is_builtin_scalar, is_introspection_type,
 };
 use crate::value::Value;
 
@@ -159,6 +159,7 @@ pub fn build_schema_from_ast(document: &ast::Document) -> Result<Schema, SchemaE
         types,
         directives,
         ResolverRegistry::new(),
+        false,
         errors,
     )
 }
@@ -176,6 +177,7 @@ pub struct SchemaBuilder {
     programmatic_directives: Vec<DirectiveDef>,
     scalar_coercers: HashMap<String, Arc<dyn ScalarCoercer>>,
     resolvers: ResolverRegistry,
+    incremental_delivery: bool,
 }
 
 impl SchemaBuilder {
@@ -356,6 +358,61 @@ impl SchemaBuilder {
         self
     }
 
+    /// Register a [`ListStreamResolver`](crate::incremental::ListStreamResolver)
+    /// for the list field `type_name.field_name` (an async list; see
+    /// [`ResolverRegistry::register_list_stream`]).
+    pub fn list_stream_resolver(
+        mut self,
+        type_name: impl Into<String>,
+        field_name: impl Into<String>,
+        resolver: impl crate::incremental::ListStreamResolver + 'static,
+    ) -> Self {
+        self.resolvers
+            .register_list_stream(type_name, field_name, resolver);
+        self
+    }
+
+    /// Register a synchronous closure returning the item stream of the list
+    /// field `type_name.field_name`.
+    pub fn sync_list_stream<F>(
+        mut self,
+        type_name: impl Into<String>,
+        field_name: impl Into<String>,
+        f: F,
+    ) -> Self
+    where
+        F: Fn(
+                crate::resolver::ResolveContext<'_>,
+            ) -> Result<crate::incremental::ItemStream, crate::error::FieldError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.resolvers
+            .register_list_stream_sync(type_name, field_name, f);
+        self
+    }
+
+    /// Register an async closure returning the item stream of the list field
+    /// `type_name.field_name`.
+    pub fn async_list_stream<F, Fut>(
+        mut self,
+        type_name: impl Into<String>,
+        field_name: impl Into<String>,
+        f: F,
+    ) -> Self
+    where
+        F: Fn(crate::resolver::ResolveContext<'_>) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<
+                Output = Result<crate::incremental::ItemStream, crate::error::FieldError>,
+            > + Send
+            + 'static,
+    {
+        self.resolvers
+            .register_list_stream_async(type_name, field_name, f);
+        self
+    }
+
     /// Register a [`TypeResolver`] for an abstract type (interface or union).
     pub fn type_resolver(
         mut self,
@@ -364,6 +421,36 @@ impl SchemaBuilder {
     ) -> Self {
         self.resolvers
             .register_type_resolver(abstract_type, resolver);
+        self
+    }
+
+    /// Enable or disable incremental delivery (default: disabled).
+    ///
+    /// When enabled, the schema declares the built-in `@defer` and `@stream`
+    /// directives of the incremental delivery proposal, so documents may use
+    /// them and introspection lists them; [`crate::execute_incremental`] (and
+    /// [`crate::subscribe`] for queries and mutations) then deliver deferred
+    /// fragments and streamed list items as separate payloads, while
+    /// [`crate::execute`] returns the same data merged into one response.
+    /// When disabled (the default), the directives do not exist: a document
+    /// using them fails validation ("Unknown directive") and introspection
+    /// does not advertise them.
+    ///
+    /// An SDL that declares its own `@defer` or `@stream` conflicts with the
+    /// built-ins and is rejected when incremental delivery is enabled.
+    ///
+    /// ```
+    /// use artemis_core::SchemaBuilder;
+    ///
+    /// let schema = SchemaBuilder::new()
+    ///     .add_sdl("type Query { list: [Int] }")
+    ///     .incremental_delivery(true)
+    ///     .build()
+    ///     .unwrap();
+    /// assert!(schema.supports_incremental_delivery());
+    /// ```
+    pub fn incremental_delivery(mut self, enabled: bool) -> Self {
+        self.incremental_delivery = enabled;
         self
     }
 
@@ -555,6 +642,22 @@ impl SchemaBuilder {
             }
         }
 
+        // Incremental delivery directives (opt-in built-ins).
+        if self.incremental_delivery {
+            for dir in incremental_directive_defs() {
+                if directives.contains_key(&dir.name) {
+                    errors.push(GraphQLError::new(format!(
+                        "Directive \"@{}\" is built in when incremental delivery is enabled: \
+                         remove its definition from the schema or disable incremental delivery.",
+                        dir.name
+                    )));
+                    continue;
+                }
+                let key = dir.name.clone();
+                directives.push_unique(key, dir);
+            }
+        }
+
         // Register built-in directives, introspection types, roots, defaults & validation.
         finalize_schema(
             description,
@@ -566,6 +669,7 @@ impl SchemaBuilder {
             types,
             directives,
             self.resolvers,
+            self.incremental_delivery,
             errors,
         )
     }
@@ -582,6 +686,7 @@ fn finalize_schema(
     mut types: OrderedMap<String, TypeDef>,
     mut directives: OrderedMap<String, DirectiveDef>,
     resolvers: ResolverRegistry,
+    incremental_delivery: bool,
     mut errors: Vec<GraphQLError>,
 ) -> Result<Schema, SchemaError> {
     // Register built-in directives if not explicitly overridden.
@@ -637,6 +742,7 @@ fn finalize_schema(
         implementations_interfaces,
         possible_type_sets,
         resolvers,
+        incremental_delivery,
     };
 
     // Coerce AST default values for all input values once the schema types are assembled.

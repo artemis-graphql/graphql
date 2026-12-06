@@ -149,6 +149,28 @@ enum ContextHook {
 /// # }
 /// ```
 ///
+/// # Incremental delivery (`@defer` and `@stream`)
+///
+/// With a server that enables
+/// [incremental delivery](artemis_server::ServerBuilder::incremental_delivery):
+///
+/// - a query or mutation whose `Accept` lists `multipart/mixed` exactly, at
+///   least as high as the GraphQL JSON types (and above
+///   `text/event-stream`, which wins ties), is answered with
+///   `200 multipart/mixed; boundary="-"`: the initial result and every
+///   subsequent payload as one part each (incremental delivery over HTTP;
+///   Apollo Client and Relay send such an `Accept`). A request error is a
+///   single `400` GraphQL response, as without multipart; a subscription
+///   operation is one ([`artemis_server::Server::execute_incremental`]
+///   does not run subscriptions: use SSE or WebSocket). Disconnecting
+///   cancels all pending deferred and streamed work. [`GraphQL::multipart`]
+///   turns it off.
+/// - over SSE (and WebSocket, `artemis_axum::ws`), each payload is one
+///   `next` message.
+/// - any other `Accept` (`application/json`, `*/*`, …) gets the complete,
+///   merged result in one response: a client that cannot read a stream
+///   still gets everything, without the directives' effect on timing.
+///
 /// Cloning is cheap (reference-counted).
 #[derive(Clone)]
 pub struct GraphQL {
@@ -157,6 +179,7 @@ pub struct GraphQL {
     context: Option<ContextHook>,
     #[cfg(feature = "graphiql")]
     graphiql: bool,
+    multipart: bool,
     #[cfg(feature = "sse")]
     sse: bool,
     #[cfg(feature = "sse")]
@@ -170,7 +193,8 @@ impl fmt::Debug for GraphQL {
         let mut s = f.debug_struct("GraphQL");
         s.field("server", &self.server)
             .field("body_limit", &self.body_limit)
-            .field("context", &self.context.is_some());
+            .field("context", &self.context.is_some())
+            .field("multipart", &self.multipart);
         #[cfg(feature = "graphiql")]
         s.field("graphiql", &self.graphiql);
         #[cfg(feature = "sse")]
@@ -191,6 +215,7 @@ impl GraphQL {
             context: None,
             #[cfg(feature = "graphiql")]
             graphiql: true,
+            multipart: true,
             #[cfg(feature = "sse")]
             sse: true,
             #[cfg(feature = "sse")]
@@ -278,6 +303,17 @@ impl GraphQL {
     #[must_use]
     pub const fn graphiql(mut self, enabled: bool) -> Self {
         self.graphiql = enabled;
+        self
+    }
+
+    /// Answer queries and mutations whose `Accept` lists `multipart/mixed`
+    /// with a multipart response of their incremental delivery payloads
+    /// (on by default, see [above](GraphQL#incremental-delivery-defer-and-stream)).
+    /// Off, such a request is negotiated as if `multipart/mixed` were not
+    /// listed: it gets the complete, merged result in a GraphQL JSON type.
+    #[must_use]
+    pub const fn multipart(mut self, enabled: bool) -> Self {
+        self.multipart = enabled;
         self
     }
 
@@ -374,6 +410,7 @@ impl GraphQL {
             &parts.headers,
             self.page_candidate(method, parts.uri.query()),
             self.event_streams(),
+            self.multipart,
         );
         let stage = Stage::Received(method).on(Event::Negotiated(negotiation));
         let (stage, decoded) = match stage {
@@ -439,6 +476,21 @@ impl GraphQL {
                         crate::sse::response(stream, self.sse_keep_alive, self.shutdown.as_ref())
                     }
                     stage => unreachable!("after subscribing: {stage:?}"),
+                }
+            }
+            Stage::Executing(Delivery::Multipart) => {
+                match self.server.execute_incremental(request).await {
+                    Ok(stream) => match stage.on(Event::Streamed) {
+                        Stage::Done(Reply::Multipart) => crate::multipart::response(stream),
+                        stage => unreachable!("after executing: {stage:?}"),
+                    },
+                    // A request error has no payloads: one GraphQL response.
+                    Err(response) => match stage.on(Event::Executed { has_data: false }) {
+                        Stage::Done(Reply::Executed { format, .. }) => {
+                            GraphQLResponse::new(response, format).into_response()
+                        }
+                        stage => unreachable!("after executing: {stage:?}"),
+                    },
                 }
             }
             stage => unreachable!("after the context hook: {stage:?}"),

@@ -855,7 +855,11 @@ impl<S> Drop for SourceEventMapper<'_, S> {
 ///   returns the response stream: one response per source event.
 /// - A **query** or **mutation** executes now; its response is the single
 ///   item of the returned stream (convenient for transports that accept any
-///   operation on a streaming connection).
+///   operation on a streaming connection). With an active `@defer` or
+///   `@stream` (the schema enables
+///   [incremental delivery](crate::incremental)), it executes like
+///   [`crate::execute_incremental`]: the initial result, then the
+///   subsequent payloads.
 /// - Any request error (parse, validation, operation selection, variable
 ///   or argument coercion, an unknown root field, a missing or failing
 ///   subscribe resolver, a query or mutation without `data`) is returned as
@@ -876,6 +880,13 @@ where
     let (op_index, variables, has_fragments, source, root_info) = {
         let prepared = prepare_operation(&schema, &document, Some(&request.query), &request)?;
         if prepared.operation.operation_type != ast::OperationType::Subscription {
+            if let Some(analysis) = crate::incremental::analyse(&schema, &prepared) {
+                let index = prepared.index;
+                let variables = prepared.variables;
+                return Ok(crate::incremental::response_stream(
+                    schema, request, document, index, variables, analysis,
+                ));
+            }
             let env = OperationEnv::of(&request);
             let response = execute_operation(
                 &schema,

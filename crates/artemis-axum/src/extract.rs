@@ -158,8 +158,12 @@ impl<S: Send + Sync> FromRequest<S> for GraphQLRequest {
         app_state: &S,
     ) -> Result<Self, Self::Rejection> {
         let method = MethodKind::of(req.method());
-        let stage =
-            Stage::Received(method).on(Event::Negotiated(negotiate(req.headers(), false, false)));
+        let stage = Stage::Received(method).on(Event::Negotiated(negotiate(
+            req.headers(),
+            false,
+            false,
+            false,
+        )));
         let (stage, decoded) = match stage {
             Stage::DecodingQuery(_) => {
                 let decoded = decode_get(req.uri().query());

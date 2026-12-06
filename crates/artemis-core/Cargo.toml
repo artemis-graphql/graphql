@@ -44,3 +44,7 @@ harness = false
 [[bench]]
 name = "json_allocs"
 harness = false
+
+[[bench]]
+name = "incremental"
+harness = false

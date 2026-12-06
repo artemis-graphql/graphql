@@ -246,5 +246,5 @@ async fn subscriptions_answer_like_the_hand_written_one() {
     let expected = streaming::transcript(artemis_example_subgraph::server).await;
     let actual = streaming::transcript(artemis_example_subgraph_codegen::server).await;
     assert_eq!(actual, expected);
-    assert_eq!(actual.len(), 15, "{actual:#?}");
+    assert_eq!(actual.len(), 22, "{actual:#?}");
 }
