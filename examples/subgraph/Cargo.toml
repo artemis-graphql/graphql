@@ -15,7 +15,7 @@ default = []
 graphiql = ["artemis-axum/graphiql"]
 
 [dependencies]
-artemis-axum = { workspace = true }
+artemis-axum = { workspace = true, features = ["ws"] }
 artemis-dataloader = { workspace = true }
 artemis-server = { workspace = true }
 axum = { workspace = true, features = ["http1", "tokio"] }
@@ -27,3 +27,5 @@ bytes = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true, features = ["client", "http1"] }
 hyper-util = { workspace = true, features = ["client-legacy", "http1", "tokio"] }
+futures-util = { workspace = true }
+tokio-tungstenite = { workspace = true }

@@ -22,8 +22,9 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use artemis_server::{
-    Ctx, EntityCtx, Error, FromValue, FromValueRef, IntoValue, OrderedMap, Registration,
-    Representation, ServerBuilder, Value, codes, input_field, input_field_ref, input_object,
+    Ctx, EntityCtx, Error, EventStream, FromValue, FromValueRef, IntoValue, OrderedMap,
+    Registration, Representation, ServerBuilder, Value, codes, input_field, input_field_ref,
+    input_object,
 };
 
 // ----------------------------------------------------------------------
@@ -269,6 +270,24 @@ impl QueryProductsArgs {
     }
 }
 
+/// The arguments of `Subscription.stockChanged`.
+///
+/// Each product as `restock` changes it; only `sku`'s changes when given.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubscriptionStockChangedArgs {
+    /// The argument `sku`.
+    pub sku: Option<String>,
+}
+
+impl SubscriptionStockChangedArgs {
+    /// Read the arguments from a resolver's context (the executor has already applied their defaults).
+    pub fn from_ctx(ctx: &Ctx<'_>) -> Result<Self, Error> {
+        Ok(Self {
+            sku: ctx.arg("sku")?,
+        })
+    }
+}
+
 // ----------------------------------------------------------------------
 // Resolver traits and registration
 // ----------------------------------------------------------------------
@@ -318,12 +337,25 @@ pub trait QueryResolvers {
     fn me(&self, ctx: &Ctx<'_>) -> Result<Option<Viewer>, Error>;
 }
 
+/// Resolvers of `Subscription`: every root field. A method missing from the implementation, or with the wrong signature, is a compile error.
+pub trait SubscriptionResolvers {
+    /// Each product as `restock` changes it; only `sku`'s changes when given.
+    ///
+    /// Subscribes to `Subscription.stockChanged: Product!`: returns the stream of its events, each executed against the subscription's selection set (an `Err` item ends the subscription with that error).
+    fn stock_changed(
+        &self,
+        ctx: &Ctx<'_>,
+        args: SubscriptionStockChangedArgs,
+    ) -> Result<EventStream<Product>, Error>;
+}
+
 /// Every resolver trait of the schema: [`register`] takes one value implementing all of them. A missing trait implementation is a compile error at the `register` call naming the trait.
 pub trait Resolvers:
     MutationResolvers
     + ProductResolvers
     + ProductEntity
     + QueryResolvers
+    + SubscriptionResolvers
     + Send
     + Sync
     + 'static
@@ -335,6 +367,7 @@ impl<T> Resolvers for T where
         + ProductResolvers
         + ProductEntity
         + QueryResolvers
+        + SubscriptionResolvers
         + Send
         + Sync
         + 'static
@@ -362,6 +395,11 @@ type Query {
 type Mutation {
   "Add `quantity` units to a product's stock. Requires an `x-user-id` header."
   restock(sku: ID!, quantity: Int!): Product!
+}
+
+type Subscription {
+  "Each product as `restock` changes it; only `sku`'s changes when given."
+  stockChanged(sku: ID): Product!
 }
 
 "A product stocked by this subgraph; other subgraphs extend it by SKU."
@@ -432,6 +470,16 @@ where
         .resolver("Query", "me", move |ctx| resolvers.me(&ctx))
 }
 
+/// Register the resolvers of [`SubscriptionResolvers`] with `builder`.
+pub fn register_subscription<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+where
+    R: SubscriptionResolvers + Send + Sync + 'static,
+{
+    builder.subscription("stockChanged", move |ctx| {
+        resolvers.stock_changed(&ctx, SubscriptionStockChangedArgs::from_ctx(&ctx)?)
+    })
+}
+
 /// Everything as one [`Registration`]: the schema ([`register_schema`]) and every resolver of `resolvers`.
 ///
 /// ```text
@@ -444,7 +492,8 @@ pub fn register<R: Resolvers>(resolvers: R) -> impl Registration {
         let builder = register_mutation(Arc::clone(&resolvers), builder);
         let builder = register_product(Arc::clone(&resolvers), builder);
         let builder = register_product_entity(Arc::clone(&resolvers), builder);
-        register_query(resolvers, builder)
+        let builder = register_query(Arc::clone(&resolvers), builder);
+        register_subscription(resolvers, builder)
     }
 }
 

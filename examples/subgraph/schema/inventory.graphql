@@ -18,6 +18,11 @@ type Mutation {
   restock(sku: ID!, quantity: Int!): Product!
 }
 
+type Subscription {
+  "Each product as `restock` changes it; only `sku`'s changes when given."
+  stockChanged(sku: ID): Product!
+}
+
 "A product stocked by this subgraph; other subgraphs extend it by SKU."
 type Product @key(fields: "sku") {
   sku: ID!

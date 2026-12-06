@@ -17,26 +17,29 @@
 //!   `ServerBuilder::register`;
 //! - the `DateTime` scalar is a `#[derive(Scalar)]` newtype, used as an
 //!   argument type and registering its own coercion;
+//! - the `stockChanged` subscription is a `#[subscription]` function
+//!   returning the store's stream of changes;
 //! - every name, argument and type is checked against
 //!   `schema/inventory.graphql` at compile time (configured once in this
 //!   crate's `Cargo.toml` under `[package.metadata.artemis]`).
+//!
+//! The transports (GraphQL over HTTP and SSE at `/graphql`, WebSocket at
+//! `/graphql/ws`) are the hand-written example's [`routes`].
 //!
 //! Run it with `cargo run -p artemis-example-subgraph-macros`.
 
 use std::sync::Arc;
 
-use artemis_axum::GraphQL;
+use artemis_axum::ws::Shutdown;
 use artemis_dataloader::DataLoader;
 use artemis_example_subgraph::datetime;
-use artemis_server::{Error, Request, Scalar, Server, Value, codes, resolvers};
+use artemis_server::stream::Stream;
+use artemis_server::{Error, Scalar, Server, Value, codes, resolvers};
 use axum::Router;
-use axum::http::StatusCode;
-use axum::http::request::Parts;
-use axum::response::IntoResponse;
-use axum::routing::get;
 
 pub use artemis_example_subgraph::{
-    Inventory, InventoryError, Product, ProductLoader, SCHEMA, USER_HEADER, Viewer, WarehouseLoader,
+    Inventory, InventoryError, Product, ProductLoader, SCHEMA, USER_HEADER, Viewer,
+    WarehouseLoader, routes, serve_with,
 };
 
 /// An instant, in seconds since the Unix epoch; RFC 3339 on the wire.
@@ -96,6 +99,15 @@ impl InventoryResolvers {
         Ok(inventory.restock(&sku, quantity)?.to_value())
     }
 
+    /// Each product as `restock` changes it (only `sku`'s when given).
+    #[subscription]
+    fn stock_changed(
+        sku: Option<String>,
+        #[data] inventory: &Inventory,
+    ) -> impl Stream<Item = Value> + Send + use<> {
+        inventory.stock_changes(sku, Product::to_value)
+    }
+
     /// A product's warehouse, batched per level by the warehouse loader.
     #[resolver(Product)]
     async fn warehouse(
@@ -127,34 +139,10 @@ pub fn server(inventory: &Arc<Inventory>) -> Result<Server, artemis_server::Buil
         .build()
 }
 
-/// The context hook: attach a [`Viewer`] when [`USER_HEADER`] is present;
-/// reject a request whose header is empty or not visible ASCII with `400`.
-fn viewer_from_headers(
-    parts: &Parts,
-    request: Request,
-) -> Result<Request, axum::response::Response> {
-    let Some(header) = parts.headers.get(USER_HEADER) else {
-        return Ok(request);
-    };
-    match header.to_str() {
-        Ok(id) if !id.trim().is_empty() => Ok(request.data(Viewer {
-            id: id.trim().to_owned(),
-        })),
-        _ => Err((
-            StatusCode::BAD_REQUEST,
-            format!("invalid {USER_HEADER} header"),
-        )
-            .into_response()),
-    }
-}
-
-/// The HTTP application: GraphQL at `/graphql`, a liveness probe at
-/// `/health`.
+/// The HTTP application: the shared routes (GraphQL over HTTP and SSE,
+/// WebSocket, health) over this crate's [`server`].
 pub fn app(inventory: &Arc<Inventory>) -> Result<Router, artemis_server::BuildError> {
-    let graphql = GraphQL::new(server(inventory)?).context(viewer_from_headers);
-    Ok(Router::new()
-        .route_service("/graphql", graphql)
-        .route("/health", get(|| async { "ok" })))
+    Ok(routes(server(inventory)?, &Shutdown::new()))
 }
 
 /// Serve the subgraph on `listener` until `shutdown` resolves.
@@ -163,8 +151,6 @@ pub async fn serve(
     inventory: Arc<Inventory>,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
-    let app = app(&inventory).map_err(std::io::Error::other)?;
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown)
-        .await
+    let server = server(&inventory).map_err(std::io::Error::other)?;
+    serve_with(listener, server, shutdown).await
 }

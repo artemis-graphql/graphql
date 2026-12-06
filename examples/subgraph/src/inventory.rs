@@ -4,12 +4,20 @@ use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::fmt;
 use std::future::{Future, ready};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
+use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use artemis_dataloader::BatchLoader;
+use artemis_server::stream::Stream;
 use artemis_server::{FieldError, ToFieldError, Value, codes};
+use tokio::sync::broadcast;
+
+/// How many stock changes a subscriber may fall behind before it misses
+/// some (see [`StockChanges`]).
+pub const CHANGES_CAPACITY: usize = 64;
 
 /// A product record.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,14 +80,28 @@ impl ToFieldError for InventoryError {
     }
 }
 
-/// The store: products by SKU and warehouses by code, plus counters of
-/// batch loads (to observe dataloader batching).
-#[derive(Debug, Default)]
+/// The store: products by SKU and warehouses by code, the broadcast of
+/// stock changes, plus counters of batch loads (to observe dataloader
+/// batching).
+#[derive(Debug)]
 pub struct Inventory {
     products: RwLock<BTreeMap<String, Product>>,
     warehouses: HashMap<String, String>,
+    changes: broadcast::Sender<Product>,
     product_batches: AtomicUsize,
     warehouse_batches: AtomicUsize,
+}
+
+impl Default for Inventory {
+    fn default() -> Self {
+        Self {
+            products: RwLock::default(),
+            warehouses: HashMap::new(),
+            changes: broadcast::Sender::new(CHANGES_CAPACITY),
+            product_batches: AtomicUsize::new(0),
+            warehouse_batches: AtomicUsize::new(0),
+        }
+    }
 }
 
 fn now() -> i64 {
@@ -143,7 +165,28 @@ impl Inventory {
             .ok_or_else(|| InventoryError::UnknownSku(sku.to_owned()))?;
         product.stock += quantity;
         product.updated_at = now();
-        Ok(product.clone())
+        let changed = product.clone();
+        // No subscriber is not an error.
+        let _ = self.changes.send(changed.clone());
+        Ok(changed)
+    }
+
+    /// The stock changes from now on (of `sku` only, when given), each
+    /// mapped by `map`: the source of `Subscription.stockChanged`.
+    pub fn stock_changes<T, F>(&self, sku: Option<String>, map: F) -> StockChanges<F>
+    where
+        F: Fn(&Product) -> T + Send + 'static,
+    {
+        StockChanges {
+            next: Box::pin(receive(self.changes.subscribe())),
+            sku,
+            map,
+        }
+    }
+
+    /// Number of open stock change streams.
+    pub fn subscribers(&self) -> usize {
+        self.changes.receiver_count()
     }
 
     /// Number of product batch loads so far.
@@ -154,6 +197,46 @@ impl Inventory {
     /// Number of warehouse batch loads so far.
     pub fn warehouse_batches(&self) -> usize {
         self.warehouse_batches.load(Ordering::SeqCst)
+    }
+}
+
+type Received = (
+    Result<Product, broadcast::error::RecvError>,
+    broadcast::Receiver<Product>,
+);
+
+async fn receive(mut receiver: broadcast::Receiver<Product>) -> Received {
+    (receiver.recv().await, receiver)
+}
+
+/// The stock changes one subscription sees ([`Inventory::stock_changes`]),
+/// a `Stream` over the store's broadcast. It holds no lock and buffers
+/// nothing itself: the broadcast keeps the last [`CHANGES_CAPACITY`]
+/// changes, and a subscriber that falls further behind skips the ones it
+/// missed (it is not ended). Dropping it unsubscribes.
+pub struct StockChanges<F> {
+    next: Pin<Box<dyn Future<Output = Received> + Send>>,
+    sku: Option<String>,
+    map: F,
+}
+
+impl<T, F: Fn(&Product) -> T + Unpin> Stream for StockChanges<F> {
+    type Item = T;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<T>> {
+        loop {
+            let Poll::Ready((result, rx)) = self.next.as_mut().poll(cx) else {
+                return Poll::Pending;
+            };
+            self.next = Box::pin(receive(rx));
+            match result {
+                Ok(product) if self.sku.as_ref().is_none_or(|sku| *sku == product.sku) => {
+                    return Poll::Ready(Some((self.map)(&product)));
+                }
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => return Poll::Ready(None),
+            }
+        }
     }
 }
 

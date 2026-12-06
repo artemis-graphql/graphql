@@ -14,7 +14,7 @@ workspace = true
 schema = "../subgraph/schema/inventory.graphql"
 
 [dependencies]
-artemis-axum = { workspace = true }
+artemis-axum = { workspace = true, features = ["ws"] }
 artemis-dataloader = { workspace = true }
 # The store, dataloaders, domain error and `DateTime` coercion are shared
 # with the hand-written example; only the registrations differ.
@@ -29,3 +29,5 @@ bytes = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true, features = ["client", "http1"] }
 hyper-util = { workspace = true, features = ["client-legacy", "http1", "tokio"] }
+futures-util = { workspace = true }
+tokio-tungstenite = { workspace = true }
