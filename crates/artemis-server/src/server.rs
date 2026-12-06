@@ -100,6 +100,7 @@ pub(crate) struct ServerInner {
     pub(crate) shared: Arc<Shared>,
     pub(crate) federation: Option<FederationInfo>,
     pub(crate) instrumentations: Vec<Arc<dyn Instrumentation>>,
+    pub(crate) max_depth: Option<usize>,
 }
 
 /// An executable GraphQL server: a verified schema with its resolvers,
@@ -291,6 +292,7 @@ impl Server {
             }
         }
         exec.data = data;
+        exec.max_depth = self.inner.max_depth;
         if !self.inner.instrumentations.is_empty() {
             exec.instrumentations
                 .clone_from(&self.inner.instrumentations);
@@ -321,6 +323,12 @@ impl Server {
     /// The server's error policy.
     pub fn error_policy(&self) -> &ErrorPolicy {
         &self.inner.shared.policy
+    }
+
+    /// Maximum selection-set nesting depth enforced on every request
+    /// (`None` if disabled via [`ServerBuilder::max_depth`]).
+    pub fn max_depth(&self) -> Option<usize> {
+        self.inner.max_depth
     }
 
     /// Map `error` to the GraphQL error clients would see (for transports

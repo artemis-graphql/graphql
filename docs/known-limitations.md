@@ -68,12 +68,15 @@ repository rather than run as published. Read them with this page in mind.
 
 ## Known bugs and behaviours
 
-- **There is no default execution depth limit. A deep valid document can
-  overflow the stack.** The parser caps nesting at 256 per definition, but
-  execution recurses with the document. Nesting about 120 levels deep
-  overflows a 2 MiB thread in a debug build. A validated chain of about
-  1,000 fragments overflows in release (#44). The guard is opt-in: install
-  `MaxDepthInstrumentation` (see [instrumentation and limits](limits.md)).
+- **Execution depth is capped at `DEFAULT_MAX_DEPTH` (50) by default.**
+  Execution recurses with selection nesting, so `ExecutionRequest::max_depth`
+  and `ServerBuilder::max_depth` reject deeper operations before execution
+  with a normal GraphQL request error without installing any instrumentation.
+  Raising or disabling the limit (`max_depth(None)`) on a server that accepts
+  untrusted queries re-exposes the stack to deep documents (worst-case
+  nested-list `@defer`/`@stream` execution overflows a 2 MiB debug thread at
+  depth 77; plain synchronous execution overflows at 129 in debug and 337 in
+  release). See [instrumentation and limits](limits.md).
 - **Siblings are not cancelled when a null propagates.** Sibling fields that
   are still pending run to completion and report their own errors. Changing
   this would change responses, so #44 left it as is.

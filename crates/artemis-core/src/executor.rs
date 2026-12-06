@@ -68,6 +68,19 @@ pub struct ExecutionRequest {
     pub instrumentations: Vec<Arc<dyn Instrumentation>>,
     /// Whether to validate the document before execution (default `true`).
     pub validate: bool,
+    /// Maximum allowed selection-set nesting depth (default
+    /// `Some(DEFAULT_MAX_DEPTH)`).
+    ///
+    /// Enforced before execution (including when [`validate`](Self::validate)
+    /// is `false`) without installing any [`Instrumentation`], preserving the
+    /// zero-overhead uninstrumented execution fast path. Set to `None` to
+    /// disable the built-in guard.
+    ///
+    /// When a [`MaxDepthInstrumentation`](crate::MaxDepthInstrumentation) is
+    /// also attached, both limits are enforced (the stricter one wins). To
+    /// allow queries deeper than [`DEFAULT_MAX_DEPTH`](crate::DEFAULT_MAX_DEPTH),
+    /// raise or disable `max_depth` as well.
+    pub max_depth: Option<usize>,
     /// Optional per-event scope for subscriptions: called before each source
     /// event is executed to give that execution its own context data and
     /// batch dispatcher (see [`EventScope`]). Without one, every event
@@ -88,6 +101,7 @@ impl ExecutionRequest {
             dispatcher: None,
             instrumentations: Vec::new(),
             validate: true,
+            max_depth: Some(crate::depth::DEFAULT_MAX_DEPTH),
             event_scope: None,
         }
     }
@@ -159,10 +173,25 @@ impl ExecutionRequest {
     /// and [`Instrumentation::on_validate_end`] hooks, so validation-time guards
     /// such as [`MaxDepthInstrumentation`](crate::MaxDepthInstrumentation) and
     /// [`MaxComplexityInstrumentation`](crate::MaxComplexityInstrumentation) do
-    /// not run. Only disable it for documents that have already passed
-    /// validation *and* those guards (e.g. from a persisted-query cache).
+    /// not run. The built-in [`max_depth`](Self::max_depth) guard still runs
+    /// unless explicitly disabled with `max_depth(None)`. Only disable
+    /// validation for documents that have already passed validation *and* any
+    /// custom guards (e.g. from a persisted-query cache).
     pub fn validate(mut self, validate: bool) -> Self {
         self.validate = validate;
+        self
+    }
+
+    /// Set the maximum allowed selection-set nesting depth (default
+    /// `Some(DEFAULT_MAX_DEPTH)`), or `None` to disable the built-in depth
+    /// guard.
+    ///
+    /// Rejects deeper operations with a normal GraphQL request error before
+    /// execution without installing any [`Instrumentation`]. If a
+    /// [`MaxDepthInstrumentation`](crate::MaxDepthInstrumentation) is also
+    /// attached, both limits apply (the stricter limit wins).
+    pub fn max_depth(mut self, max_depth: Option<usize>) -> Self {
+        self.max_depth = max_depth;
         self
     }
 }
@@ -1256,6 +1285,18 @@ pub(crate) fn prepare_operation<'d>(
         return Err(ExecutionResponse::from_errors(vec![err]));
     }
 
+    // Default stack-safety depth guard: enforced without installing any
+    // instrumentation (preserving the uninstrumented execution fast path),
+    // across execute, execute_document, subscribe, and execute_incremental.
+    if let Some(max_depth) = request.max_depth {
+        let depth = crate::depth::measure_operation_depth(operation, &fragments);
+        if depth > max_depth {
+            return Err(ExecutionResponse::from_errors(vec![GraphQLError::new(
+                format!("Query depth {depth} exceeds maximum allowed depth of {max_depth}."),
+            )]));
+        }
+    }
+
     if schema.root_type(operation.operation_type).is_none() {
         return Err(ExecutionResponse::from_errors(vec![GraphQLError::new(
             format!(
@@ -1575,65 +1616,70 @@ fn collect_fields_inner<'a, S: std::hash::BuildHasher>(
     visited_frags: &mut HashSet<&'a str>,
     grouped: &mut OrderedMap<&'a str, Vec<&'a ast::Field>>,
 ) {
-    for sel in &selection_set.selections {
-        match sel {
-            ast::Selection::Field(field) => {
-                if !should_include_directives(schema, variables, source, &field.directives) {
-                    continue;
+    let mut stack: Vec<&'a [ast::Selection]> = Vec::new();
+    let mut cur: &'a [ast::Selection] = &selection_set.selections;
+    loop {
+        let mut i = 0;
+        while i < cur.len() {
+            let sel = &cur[i];
+            i += 1;
+            match sel {
+                ast::Selection::Field(field) => {
+                    if !should_include_directives(schema, variables, source, &field.directives) {
+                        continue;
+                    }
+                    let response_name = field
+                        .alias
+                        .as_ref()
+                        .map_or_else(|| field.name.as_str(), ast::Name::as_str);
+                    if let Some(list) = grouped.get_mut(response_name) {
+                        list.push(field);
+                    } else {
+                        grouped.push_unique(response_name, vec![field]);
+                    }
                 }
-                let response_name = field
-                    .alias
-                    .as_ref()
-                    .map_or_else(|| field.name.as_str(), ast::Name::as_str);
-                if let Some(list) = grouped.get_mut(response_name) {
-                    list.push(field);
-                } else {
-                    grouped.push_unique(response_name, vec![field]);
+                ast::Selection::InlineFragment(inline) => {
+                    if !should_include_directives(schema, variables, source, &inline.directives) {
+                        continue;
+                    }
+                    if let Some(tc) = &inline.type_condition
+                        && !does_fragment_type_apply(schema, object_type, tc.as_str())
+                    {
+                        continue;
+                    }
+                    if i < cur.len() {
+                        stack.push(&cur[i..]);
+                    }
+                    cur = &inline.selection_set.selections;
+                    i = 0;
+                }
+                ast::Selection::FragmentSpread(spread) => {
+                    if !should_include_directives(schema, variables, source, &spread.directives) {
+                        continue;
+                    }
+                    let fname = spread.fragment_name.as_str();
+                    if !visited_frags.insert(fname) {
+                        continue;
+                    }
+                    if let Some(&frag) = fragments.get(fname)
+                        && does_fragment_type_apply(
+                            schema,
+                            object_type,
+                            frag.type_condition.as_str(),
+                        )
+                    {
+                        if i < cur.len() {
+                            stack.push(&cur[i..]);
+                        }
+                        cur = &frag.selection_set.selections;
+                        i = 0;
+                    }
                 }
             }
-            ast::Selection::InlineFragment(inline) => {
-                if !should_include_directives(schema, variables, source, &inline.directives) {
-                    continue;
-                }
-                if let Some(tc) = &inline.type_condition
-                    && !does_fragment_type_apply(schema, object_type, tc.as_str())
-                {
-                    continue;
-                }
-                collect_fields_inner(
-                    schema,
-                    fragments,
-                    variables,
-                    source,
-                    object_type,
-                    &inline.selection_set,
-                    visited_frags,
-                    grouped,
-                );
-            }
-            ast::Selection::FragmentSpread(spread) => {
-                if !should_include_directives(schema, variables, source, &spread.directives) {
-                    continue;
-                }
-                let fname = spread.fragment_name.as_str();
-                if !visited_frags.insert(fname) {
-                    continue;
-                }
-                if let Some(&frag) = fragments.get(fname)
-                    && does_fragment_type_apply(schema, object_type, frag.type_condition.as_str())
-                {
-                    collect_fields_inner(
-                        schema,
-                        fragments,
-                        variables,
-                        source,
-                        object_type,
-                        &frag.selection_set,
-                        visited_frags,
-                        grouped,
-                    );
-                }
-            }
+        }
+        match stack.pop() {
+            Some(next) => cur = next,
+            None => break,
         }
     }
 }
@@ -1877,111 +1923,110 @@ fn collect_compiled_fields_inner<'a>(
 ) {
     const LINEAR_LIMIT: usize = 12;
 
-    for sel in &selection_set.selections {
-        match sel {
-            ast::Selection::Field(field) => {
-                if !should_include_directives(
-                    ctx.schema,
-                    ctx.variables,
-                    ctx.source,
-                    &field.directives,
-                ) {
-                    continue;
-                }
-                let response_name = field
-                    .alias
-                    .as_ref()
-                    .map_or_else(|| field.name.as_str(), ast::Name::as_str);
+    let mut stack: Vec<&'a [ast::Selection]> = Vec::new();
+    let mut cur: &'a [ast::Selection] = &selection_set.selections;
+    loop {
+        let mut i = 0;
+        while i < cur.len() {
+            let sel = &cur[i];
+            i += 1;
+            match sel {
+                ast::Selection::Field(field) => {
+                    if !should_include_directives(
+                        ctx.schema,
+                        ctx.variables,
+                        ctx.source,
+                        &field.directives,
+                    ) {
+                        continue;
+                    }
+                    let response_name = field
+                        .alias
+                        .as_ref()
+                        .map_or_else(|| field.name.as_str(), ast::Name::as_str);
 
-                let existing_idx = if let Some(map) = index.as_ref() {
-                    map.get(response_name).copied()
-                } else {
-                    out.iter().position(|c| c.response_name == response_name)
-                };
+                    let existing_idx = if let Some(map) = index.as_ref() {
+                        map.get(response_name).copied()
+                    } else {
+                        out.iter().position(|c| c.response_name == response_name)
+                    };
 
-                if let Some(idx) = existing_idx {
-                    out[idx].nodes.push(field);
-                } else {
-                    let pos = out.len();
-                    out.push(build_collected_field(
-                        ctx,
-                        object_type,
-                        type_resolvers,
-                        is_intro_obj,
-                        is_query_root,
-                        response_name,
-                        field,
-                    ));
-                    if let Some(map) = index.as_mut() {
-                        map.insert(response_name, pos);
-                    } else if out.len() > LINEAR_LIMIT {
-                        let mut map = HashMap::with_capacity(out.len() * 2);
-                        for (i, c) in out.iter().enumerate() {
-                            map.insert(c.response_name, i);
+                    if let Some(idx) = existing_idx {
+                        out[idx].nodes.push(field);
+                    } else {
+                        let pos = out.len();
+                        out.push(build_collected_field(
+                            ctx,
+                            object_type,
+                            type_resolvers,
+                            is_intro_obj,
+                            is_query_root,
+                            response_name,
+                            field,
+                        ));
+                        if let Some(map) = index.as_mut() {
+                            map.insert(response_name, pos);
+                        } else if out.len() > LINEAR_LIMIT {
+                            let mut map = HashMap::with_capacity(out.len() * 2);
+                            for (i, c) in out.iter().enumerate() {
+                                map.insert(c.response_name, i);
+                            }
+                            *index = Some(map);
                         }
-                        *index = Some(map);
+                    }
+                }
+                ast::Selection::InlineFragment(inline) => {
+                    if !should_include_directives(
+                        ctx.schema,
+                        ctx.variables,
+                        ctx.source,
+                        &inline.directives,
+                    ) {
+                        continue;
+                    }
+                    if let Some(tc) = &inline.type_condition
+                        && !does_fragment_type_apply(ctx.schema, object_type, tc.as_str())
+                    {
+                        continue;
+                    }
+                    if i < cur.len() {
+                        stack.push(&cur[i..]);
+                    }
+                    cur = &inline.selection_set.selections;
+                    i = 0;
+                }
+                ast::Selection::FragmentSpread(spread) => {
+                    if !should_include_directives(
+                        ctx.schema,
+                        ctx.variables,
+                        ctx.source,
+                        &spread.directives,
+                    ) {
+                        continue;
+                    }
+                    let fname = spread.fragment_name.as_str();
+                    if !visited_frags.insert(fname) {
+                        continue;
+                    }
+                    if let Some(&frag) = ctx.fragments.get(fname)
+                        && does_fragment_type_apply(
+                            ctx.schema,
+                            object_type,
+                            frag.type_condition.as_str(),
+                        )
+                    {
+                        if i < cur.len() {
+                            stack.push(&cur[i..]);
+                        }
+                        cur = &frag.selection_set.selections;
+                        i = 0;
                     }
                 }
             }
-            ast::Selection::InlineFragment(inline) => {
-                if !should_include_directives(
-                    ctx.schema,
-                    ctx.variables,
-                    ctx.source,
-                    &inline.directives,
-                ) {
-                    continue;
-                }
-                if let Some(tc) = &inline.type_condition
-                    && !does_fragment_type_apply(ctx.schema, object_type, tc.as_str())
-                {
-                    continue;
-                }
-                collect_compiled_fields_inner(
-                    ctx,
-                    object_type,
-                    type_resolvers,
-                    is_intro_obj,
-                    is_query_root,
-                    &inline.selection_set,
-                    visited_frags,
-                    out,
-                    index,
-                );
-            }
-            ast::Selection::FragmentSpread(spread) => {
-                if !should_include_directives(
-                    ctx.schema,
-                    ctx.variables,
-                    ctx.source,
-                    &spread.directives,
-                ) {
-                    continue;
-                }
-                let fname = spread.fragment_name.as_str();
-                if !visited_frags.insert(fname) {
-                    continue;
-                }
-                if let Some(&frag) = ctx.fragments.get(fname)
-                    && does_fragment_type_apply(
-                        ctx.schema,
-                        object_type,
-                        frag.type_condition.as_str(),
-                    )
-                {
-                    collect_compiled_fields_inner(
-                        ctx,
-                        object_type,
-                        type_resolvers,
-                        is_intro_obj,
-                        is_query_root,
-                        &frag.selection_set,
-                        visited_frags,
-                        out,
-                        index,
-                    );
-                }
-            }
+        }
+        match stack.pop() {
+            Some(next) => cur = next,
+            None => break,
         }
     }
 }

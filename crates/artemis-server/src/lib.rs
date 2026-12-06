@@ -119,7 +119,7 @@ mod server;
 mod subscription;
 mod value;
 
-pub use artemis_core::{FieldError, OrderedMap, PathSegment, Value};
+pub use artemis_core::{DEFAULT_MAX_DEPTH, FieldError, OrderedMap, PathSegment, Value};
 pub use artemis_federation::Representation;
 pub use builder::{FederationMode, ResolverRequirements, ServerBuilder};
 pub use context::{Ctx, EntityCtx};

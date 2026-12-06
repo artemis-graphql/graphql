@@ -158,70 +158,7 @@ impl MaxDepthInstrumentation {
 
     /// Compute the maximum selection depth across all operations in `document`.
     pub fn measure_document(&self, document: &ast::Document) -> usize {
-        let frag_index = FragmentIndex::from_document(document);
-        let frag_nodes: Vec<(usize, Vec<(usize, usize)>)> = frag_index
-            .defs
-            .iter()
-            .map(|frag| {
-                let mut edges = Vec::new();
-                let own_depth =
-                    self.collect_depth(&frag.selection_set, &frag_index.by_name, 0, &mut edges);
-                (own_depth, edges)
-            })
-            .collect();
-
-        let frag_depths = solve_fragment_depths(&frag_nodes);
-
-        let mut max_seen = 0usize;
-        for def in &document.definitions {
-            if let ast::Definition::Operation(op) = def {
-                let mut edges = Vec::new();
-                let own_depth =
-                    self.collect_depth(&op.selection_set, &frag_index.by_name, 0, &mut edges);
-                let mut op_depth = own_depth;
-                for (target, rel_depth) in edges {
-                    op_depth = op_depth.max(rel_depth.saturating_add(frag_depths[target]));
-                }
-                max_seen = max_seen.max(op_depth);
-            }
-        }
-        max_seen
-    }
-
-    fn collect_depth(
-        &self,
-        ss: &ast::SelectionSet,
-        frag_ids: &HashMap<&str, usize>,
-        current_depth: usize,
-        edges: &mut Vec<(usize, usize)>,
-    ) -> usize {
-        let mut max_depth = current_depth;
-        for sel in &ss.selections {
-            match sel {
-                ast::Selection::Field(field) => {
-                    if self.ignore_introspection && field.name.as_str().starts_with("__") {
-                        continue;
-                    }
-                    let next = current_depth.saturating_add(1);
-                    let branch = match &field.selection_set {
-                        Some(sub) => self.collect_depth(sub, frag_ids, next, edges),
-                        None => next,
-                    };
-                    max_depth = max_depth.max(branch);
-                }
-                ast::Selection::InlineFragment(inline) => {
-                    let branch =
-                        self.collect_depth(&inline.selection_set, frag_ids, current_depth, edges);
-                    max_depth = max_depth.max(branch);
-                }
-                ast::Selection::FragmentSpread(spread) => {
-                    if let Some(&target) = frag_ids.get(spread.fragment_name.as_str()) {
-                        edges.push((target, current_depth));
-                    }
-                }
-            }
-        }
-        max_depth
+        crate::depth::measure_document_depth(document, self.ignore_introspection)
     }
 }
 
@@ -337,81 +274,68 @@ impl MaxComplexityInstrumentation {
         max_seen
     }
 
-    fn collect_cost(
+    fn collect_cost<'a>(
         &self,
-        schema: &Schema,
-        parent_type: Option<&str>,
-        ss: &ast::SelectionSet,
+        schema: &'a Schema,
+        parent_type: Option<&'a str>,
+        ss: &'a ast::SelectionSet,
         frag_ids: &HashMap<&str, usize>,
         enclosing_multiplier: usize,
         edges: &mut Vec<(usize, usize)>,
     ) -> usize {
         let mut total = 0usize;
-        for sel in &ss.selections {
-            match sel {
-                ast::Selection::Field(field) => {
-                    let fdef =
-                        parent_type.and_then(|p| schema.get_field_def(p, field.name.as_str()));
-                    let is_list = fdef
-                        .as_ref()
-                        .is_some_and(|fd| fd.ty.nullable_type().is_list());
-                    let child_parent = fdef
-                        .as_ref()
-                        .and_then(|fd| schema.get_type(fd.ty.named_type()))
-                        .filter(|t| t.is_composite_type())
-                        .map(TypeDef::name);
+        let mut stack: Vec<(Option<&'a str>, &'a ast::SelectionSet, usize)> =
+            vec![(parent_type, ss, enclosing_multiplier)];
+        while let Some((cur_parent, cur_ss, cur_mult)) = stack.pop() {
+            for sel in &cur_ss.selections {
+                match sel {
+                    ast::Selection::Field(field) => {
+                        let fdef =
+                            cur_parent.and_then(|p| schema.get_field_def(p, field.name.as_str()));
+                        let is_list = fdef
+                            .as_ref()
+                            .is_some_and(|fd| fd.ty.nullable_type().is_list());
+                        let child_parent = fdef
+                            .as_ref()
+                            .and_then(|fd| schema.get_type(fd.ty.named_type()))
+                            .filter(|t| t.is_composite_type())
+                            .map(TypeDef::name);
 
-                    let field_multiplier = if is_list {
-                        match extract_limit_arg(field) {
-                            Some(LimitArg::Literal(n)) => n,
-                            Some(LimitArg::Variable) => self
-                                .variable_list_multiplier
-                                .max(self.default_list_multiplier),
-                            None => self.default_list_multiplier,
+                        let field_multiplier = if is_list {
+                            match extract_limit_arg(field) {
+                                Some(LimitArg::Literal(n)) => n,
+                                Some(LimitArg::Variable) => self
+                                    .variable_list_multiplier
+                                    .max(self.default_list_multiplier),
+                                None => self.default_list_multiplier,
+                            }
+                        } else {
+                            1
+                        };
+
+                        total =
+                            total.saturating_add(cur_mult.saturating_mul(self.default_field_cost));
+
+                        let child_multiplier = cur_mult.saturating_mul(field_multiplier);
+                        if let Some(sub) = &field.selection_set
+                            && child_multiplier > 0
+                        {
+                            stack.push((child_parent, sub, child_multiplier));
                         }
-                    } else {
-                        1
-                    };
-
-                    total = total.saturating_add(
-                        enclosing_multiplier.saturating_mul(self.default_field_cost),
-                    );
-
-                    let child_multiplier = enclosing_multiplier.saturating_mul(field_multiplier);
-                    if let Some(sub) = &field.selection_set
-                        && child_multiplier > 0
-                    {
-                        let child_cost = self.collect_cost(
-                            schema,
-                            child_parent,
-                            sub,
-                            frag_ids,
-                            child_multiplier,
-                            edges,
-                        );
-                        total = total.saturating_add(child_cost);
                     }
-                }
-                ast::Selection::InlineFragment(inline) => {
-                    let next_parent = inline
-                        .type_condition
-                        .as_ref()
-                        .map_or(parent_type, |tc| Some(tc.as_str()));
-                    let sub = self.collect_cost(
-                        schema,
-                        next_parent,
-                        &inline.selection_set,
-                        frag_ids,
-                        enclosing_multiplier,
-                        edges,
-                    );
-                    total = total.saturating_add(sub);
-                }
-                ast::Selection::FragmentSpread(spread) => {
-                    if enclosing_multiplier > 0
-                        && let Some(&target) = frag_ids.get(spread.fragment_name.as_str())
-                    {
-                        edges.push((target, enclosing_multiplier));
+                    ast::Selection::InlineFragment(inline) => {
+                        let next_parent = inline
+                            .type_condition
+                            .as_ref()
+                            .map_or(cur_parent, |tc| Some(tc.as_str()));
+                        stack.push((next_parent, &inline.selection_set, cur_mult));
+                    }
+                    ast::Selection::FragmentSpread(spread) => {
+                        if cur_mult > 0
+                            && let Some(&target) = frag_ids.get(spread.fragment_name.as_str())
+                        {
+                            edges.push((target, cur_mult));
+                        }
                     }
                 }
             }
@@ -931,135 +855,11 @@ impl<'a> FragmentIndex<'a> {
     }
 }
 
-/// Explicit per-node state for Tarjan's strongly connected components algorithm.
-#[derive(Clone, Copy)]
-enum TarjanNodeState {
-    Unvisited,
-    OnStack(usize),
-    Assigned,
-}
-
-/// Compute strongly connected components of a directed graph in reverse
-/// topological order (sinks first), running in O(V + E) time.
-fn tarjan_sccs(nodes: &[(usize, Vec<(usize, usize)>)]) -> Vec<Vec<usize>> {
-    struct Tarjan<'a> {
-        nodes: &'a [(usize, Vec<(usize, usize)>)],
-        state: Vec<TarjanNodeState>,
-        stack: Vec<usize>,
-        next_index: usize,
-        sccs: Vec<Vec<usize>>,
-    }
-
-    impl Tarjan<'_> {
-        fn visit(&mut self, v: usize) -> usize {
-            let idx = self.next_index;
-            self.next_index += 1;
-            self.state[v] = TarjanNodeState::OnStack(idx);
-            self.stack.push(v);
-
-            let mut low = idx;
-            for &(w, _) in &self.nodes[v].1 {
-                match self.state[w] {
-                    TarjanNodeState::Unvisited => {
-                        let w_low = self.visit(w);
-                        low = low.min(w_low);
-                    }
-                    TarjanNodeState::OnStack(w_idx) => {
-                        low = low.min(w_idx);
-                    }
-                    TarjanNodeState::Assigned => {}
-                }
-            }
-
-            if low == idx {
-                let mut component = Vec::new();
-                while let Some(w) = self.stack.pop() {
-                    self.state[w] = TarjanNodeState::Assigned;
-                    component.push(w);
-                    if w == v {
-                        break;
-                    }
-                }
-                self.sccs.push(component);
-            }
-
-            low
-        }
-    }
-
-    let n = nodes.len();
-    let mut tarjan = Tarjan {
-        nodes,
-        state: vec![TarjanNodeState::Unvisited; n],
-        stack: Vec::with_capacity(n),
-        next_index: 0,
-        sccs: Vec::new(),
-    };
-
-    for v in 0..n {
-        if matches!(tarjan.state[v], TarjanNodeState::Unvisited) {
-            tarjan.visit(v);
-        }
-    }
-
-    tarjan.sccs
-}
-
-fn solve_fragment_depths(nodes: &[(usize, Vec<(usize, usize)>)]) -> Vec<usize> {
-    let mut depths = vec![0usize; nodes.len()];
-    let mut in_scc = vec![false; nodes.len()];
-
-    for scc in tarjan_sccs(nodes) {
-        let is_cyclic = scc.len() > 1
-            || (scc.len() == 1 && nodes[scc[0]].1.iter().any(|&(target, _)| target == scc[0]));
-
-        if !is_cyclic {
-            let u = scc[0];
-            let mut best = nodes[u].0;
-            for &(target, rel_depth) in &nodes[u].1 {
-                best = best.max(rel_depth.saturating_add(depths[target]));
-            }
-            depths[u] = best;
-            continue;
-        }
-
-        // Cyclic SCC: compute an order-independent, O(V + E) upper bound across
-        // all simple paths inside the component without poisoning memo entries.
-        for &u in &scc {
-            in_scc[u] = true;
-        }
-
-        let mut scc_base = 0usize;
-        let mut scc_internal_edges = 0usize;
-        for &u in &scc {
-            let mut base = nodes[u].0;
-            let mut max_internal = 0usize;
-            for &(target, rel_depth) in &nodes[u].1 {
-                if in_scc[target] {
-                    max_internal = max_internal.max(rel_depth);
-                } else {
-                    base = base.max(rel_depth.saturating_add(depths[target]));
-                }
-            }
-            scc_base = scc_base.max(base);
-            scc_internal_edges = scc_internal_edges.saturating_add(max_internal);
-        }
-
-        let scc_depth = scc_base.saturating_add(scc_internal_edges);
-        for &u in &scc {
-            depths[u] = scc_depth;
-            in_scc[u] = false;
-        }
-    }
-
-    depths
-}
-
 fn solve_fragment_costs(nodes: &[(usize, Vec<(usize, usize)>)]) -> Vec<usize> {
     let mut costs = vec![0usize; nodes.len()];
     let mut in_scc = vec![false; nodes.len()];
 
-    for scc in tarjan_sccs(nodes) {
+    for scc in crate::depth::sccs_reverse_topo(nodes) {
         let is_cyclic = scc.len() > 1
             || (scc.len() == 1 && nodes[scc[0]].1.iter().any(|&(target, _)| target == scc[0]));
 

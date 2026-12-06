@@ -106,25 +106,28 @@ fn collect_used_fragments<'a>(
     fragments: &OrderedMap<&'a str, FragmentEntry<'a>>,
     out: &mut HashSet<&'a str>,
 ) {
-    for sel in &ss.selections {
-        if can_be_skipped(selection_directives(sel)) {
-            continue;
-        }
-        match sel {
-            ast::Selection::Field(field) => {
-                if let Some(sub) = &field.selection_set {
-                    collect_used_fragments(sub, fragments, out);
+    let mut stack: Vec<&'a ast::SelectionSet> = vec![ss];
+    while let Some(cur) = stack.pop() {
+        for sel in &cur.selections {
+            if can_be_skipped(selection_directives(sel)) {
+                continue;
+            }
+            match sel {
+                ast::Selection::Field(field) => {
+                    if let Some(sub) = &field.selection_set {
+                        stack.push(sub);
+                    }
                 }
-            }
-            ast::Selection::InlineFragment(inline) => {
-                collect_used_fragments(&inline.selection_set, fragments, out);
-            }
-            ast::Selection::FragmentSpread(spread) => {
-                let name = spread.fragment_name.as_str();
-                if out.insert(name)
-                    && let Some(entry) = fragments.get(name)
-                {
-                    collect_used_fragments(&entry.def.selection_set, fragments, out);
+                ast::Selection::InlineFragment(inline) => {
+                    stack.push(&inline.selection_set);
+                }
+                ast::Selection::FragmentSpread(spread) => {
+                    let name = spread.fragment_name.as_str();
+                    if out.insert(name)
+                        && let Some(entry) = fragments.get(name)
+                    {
+                        stack.push(&entry.def.selection_set);
+                    }
                 }
             }
         }

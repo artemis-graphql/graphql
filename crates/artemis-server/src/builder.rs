@@ -12,9 +12,9 @@ use std::sync::Arc;
 
 use artemis_core::incremental::ListStreamResolver;
 use artemis_core::{
-    FieldResolver, FnTypeResolver, Instrumentation, RequestData, ResolveContext, ResolveFuture,
-    ResolverRegistry, ScalarCoercer, Schema, SchemaBuilder, Stream, SubscriptionResolver, TypeDef,
-    TypeResolver, Value, is_builtin_scalar, is_introspection_type,
+    DEFAULT_MAX_DEPTH, FieldResolver, FnTypeResolver, Instrumentation, RequestData, ResolveContext,
+    ResolveFuture, ResolverRegistry, ScalarCoercer, Schema, SchemaBuilder, Stream,
+    SubscriptionResolver, TypeDef, TypeResolver, Value, is_builtin_scalar, is_introspection_type,
 };
 use artemis_dataloader::{BatchLoader, DataLoader, LoaderConfig};
 use artemis_federation::{
@@ -245,6 +245,16 @@ where
     }
 }
 
+/// Wrapper so `#[derive(Default)]` on [`ServerBuilder`] defaults `max_depth`
+/// to `Some(DEFAULT_MAX_DEPTH)` instead of `None`.
+struct MaxDepthSetting(Option<usize>);
+
+impl Default for MaxDepthSetting {
+    fn default() -> Self {
+        Self(Some(DEFAULT_MAX_DEPTH))
+    }
+}
+
 /// Builds a [`Server`]: load SDL, register resolvers and everything else
 /// against type and field names, then [`build`](ServerBuilder::build),
 /// which verifies every registration against the schema and fails with all
@@ -274,6 +284,7 @@ pub struct ServerBuilder {
     expose_internal: bool,
     internal_hook: Option<Arc<InternalErrorHook>>,
     instrumentations: Vec<Arc<dyn Instrumentation>>,
+    max_depth: MaxDepthSetting,
     incremental_delivery: bool,
 }
 
@@ -1385,6 +1396,22 @@ impl ServerBuilder {
         self
     }
 
+    /// Set the maximum allowed selection-set nesting depth enforced on every
+    /// request (default `Some(DEFAULT_MAX_DEPTH)`), or `None` to disable the
+    /// built-in depth guard.
+    ///
+    /// This limit is enforced before execution without installing any
+    /// [`Instrumentation`], so a server with no instrumentations keeps its
+    /// zero-overhead execution fast path. If a
+    /// [`MaxDepthInstrumentation`](artemis_core::MaxDepthInstrumentation) is
+    /// also installed, both limits are enforced (the stricter limit wins); to
+    /// allow queries deeper than [`DEFAULT_MAX_DEPTH`], raise or disable
+    /// `max_depth` as well.
+    pub fn max_depth(mut self, max_depth: Option<usize>) -> Self {
+        self.max_depth = MaxDepthSetting(max_depth);
+        self
+    }
+
     // ------------------------------------------------------------------
     // Build
     // ------------------------------------------------------------------
@@ -1910,6 +1937,7 @@ impl ServerBuilder {
             shared,
             federation,
             instrumentations: self.instrumentations,
+            max_depth: self.max_depth.0,
         }))
     }
 }
