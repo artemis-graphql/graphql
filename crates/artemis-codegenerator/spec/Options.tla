@@ -24,7 +24,7 @@
 \* option given twice is emitted twice).
 
 Options == {"scalar", "map_type", "rename_type", "resolve", "extra_field", "type_attribute",
-            "subscription_event"}
+            "subscription_event", "list_stream"}
 Targets == {"missing", "builtin", "scalar", "enum", "input", "interface", "union",
             "object", "mapped", "rootBare", "rootStruct", "subscription"}
 Objects == {"object", "mapped", "rootBare", "rootStruct", "subscription"}
@@ -47,6 +47,10 @@ Outcome ==
             THEN "effect" ELSE "error"
       \* `validate_config`: a per-event step belongs to a subscription root field
       [] option = "subscription_event" -> IF target = "subscription" THEN "effect" ELSE "error"
+      \* `validate_config`: an async list is a list field of an object type
+      \* other than the subscription root (the field's shape is the
+      \* Classification model; here the field is a list)
+      [] option = "list_stream" -> IF target \in Objects \ {"subscription"} THEN "effect" ELSE "error"
 
 Init ==
     /\ option \in Options /\ target \in Targets /\ twice \in BOOLEAN
@@ -67,4 +71,6 @@ ProbeError == outcome # "error"
 ProbeEffect == ~(outcome = "effect" /\ option = "type_attribute")
 ProbeSubscription == ~(outcome = "effect" /\ target = "subscription")
 ProbeEventStep == ~(outcome = "effect" /\ option = "subscription_event")
+ProbeListStream == ~(outcome = "effect" /\ option = "list_stream" /\ target = "mapped")
+ProbeListStreamSubscription == ~(outcome = "error" /\ option = "list_stream" /\ target = "subscription")
 =============================================================================

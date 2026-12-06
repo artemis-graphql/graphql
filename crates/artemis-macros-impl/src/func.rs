@@ -36,6 +36,10 @@ pub(crate) enum Site {
     /// A subscribe resolver (`#[subscription]`): like a resolver, but there
     /// is no parent value.
     Subscription,
+    /// An async-list resolver (`stream` on `#[query]`, `#[mutation]`,
+    /// `#[resolver]`): like a resolver (with a parent value), returning a
+    /// stream of the list's items.
+    ListStream,
     /// `#[entity]`, one representation per call.
     EntitySingle,
     /// `#[entity(batch)]`.
@@ -46,13 +50,19 @@ pub(crate) enum Site {
 
 impl Site {
     const fn is_entity(self) -> bool {
-        !matches!(self, Self::Resolver | Self::Subscription)
+        !matches!(self, Self::Resolver | Self::Subscription | Self::ListStream)
+    }
+
+    /// Whether the function returns a stream (of events or of items).
+    const fn streams(self) -> bool {
+        matches!(self, Self::Subscription | Self::ListStream)
     }
 
     const fn what(self) -> &'static str {
         match self {
             Self::Resolver => "a resolver",
             Self::Subscription => "a #[subscription] function",
+            Self::ListStream => "an async-list resolver",
             Self::EntitySingle | Self::EntityBatch => "an #[entity] function",
             Self::EntityLoader => "a dataloader-backed #[entity] function",
         }
@@ -68,7 +78,7 @@ impl Site {
         match self {
             Self::EntityLoader => matches!(role, Role::Input { .. }),
             Self::Subscription => !matches!(role, Role::Parent { .. }),
-            Self::Resolver | Self::EntitySingle | Self::EntityBatch => true,
+            Self::Resolver | Self::ListStream | Self::EntitySingle | Self::EntityBatch => true,
         }
     }
 }
@@ -260,6 +270,16 @@ impl Func {
             .any(|p| matches!(p.role, Role::Ctx { .. }))
     }
 
+    /// The `impl Stream` a field resolver returns (`#[query]` /
+    /// `#[mutation]` / `#[resolver]` without `stream`): reported by
+    /// `item::misplaced_stream`, which knows what the field is.
+    pub(crate) fn misplaced_stream(&self) -> Option<&syn::TypeImplTrait> {
+        match self.output.value_type() {
+            Some(Type::ImplTrait(t)) if bounds_name(&t.bounds, "Stream") => Some(t),
+            _ => None,
+        }
+    }
+
     /// The input (argument / representation field) parameters.
     pub(crate) fn inputs(&self) -> impl Iterator<Item = (&Param, &str, Span)> {
         self.params.iter().filter_map(|p| match &p.role {
@@ -390,14 +410,16 @@ pub(crate) fn parse(sig: &mut Signature, site: Site, errors: &mut Errors) -> Fun
     }
 }
 
-/// An `impl Trait` return: only a subscription returns one (`impl Stream`);
-/// elsewhere an `async fn` replaces `impl Future`, and a stream belongs to
-/// `#[subscription]`.
+/// An `impl Trait` return: only a subscription or an async-list resolver
+/// returns one (`impl Stream`); elsewhere an `async fn` replaces `impl
+/// Future`, and a stream belongs to `#[subscription]` or `stream`.
 fn check_impl_return(output: &Output, site: Site, errors: &mut Errors) {
     if let Some(Type::ImplTrait(t)) = output.value_type() {
-        if site != Site::Subscription && bounds_name(&t.bounds, "Stream") {
-            // Most likely `#[query]` / `#[resolver]` where `#[subscription]`
-            // was meant.
+        if site == Site::Resolver && bounds_name(&t.bounds, "Stream") {
+            // `Func::misplaced_stream`: reported with what the field is
+            // (a list field may stream; a subscription field takes
+            // `#[subscription]`).
+        } else if !site.streams() && bounds_name(&t.bounds, "Stream") {
             errors.spanned(
                 t,
                 format!(
@@ -406,7 +428,7 @@ fn check_impl_return(output: &Output, site: Site, errors: &mut Errors) {
                     site.what()
                 ),
             );
-        } else if site != Site::Subscription || bounds_name(&t.bounds, "Future") {
+        } else if !site.streams() || bounds_name(&t.bounds, "Future") {
             errors.spanned(t, "write an `async fn` instead of returning `impl Future`");
         }
     }
@@ -1262,6 +1284,52 @@ pub(crate) fn emit_resolver_closure(g: &Gen<'_>, f: &Func, out: &mut TokenStream
     });
 }
 
+/// Emit the closure for `ServerBuilder::list_stream_async`, which takes the
+/// setup future itself (no `Result` around it): extraction errors are
+/// raised inside the future, before the function is awaited.
+pub(crate) fn emit_list_stream_async_closure(g: &Gen<'_>, f: &Func, out: &mut TokenStream) {
+    let krate = g.krate;
+    let ctx = "__artemis_ctx";
+    let rep = "__artemis_none";
+    let pre = lazy(|t| emit_pre(g, f, ctx, rep, true, t));
+    let post = lazy(|t| emit_post(f, t));
+    let this = lazy(|t| emit_this_clone(f, t));
+    let call = lazy(|t| {
+        let cs = Span::call_site();
+        if matches!(f.output, Output::Result(_)) {
+            emit_call(g, f, ctx, rep, false, t);
+            emit::punct(t, '.', Spacing::Alone, cs);
+            emit::ident(t, "await", cs);
+            emit::punct(t, '.', Spacing::Alone, cs);
+            emit::ident(t, "map_err", cs);
+            emit::group(t, Delimiter::Parenthesis, cs, |a| {
+                krate.emit(a, cs);
+                emit::colon2(a, cs);
+                emit::ident(a, "Error", cs);
+                emit::colon2(a, cs);
+                emit::ident(a, "from", cs);
+            });
+        } else {
+            t.extend(quote!(::core::result::Result::<_, #krate::Error>::Ok));
+            emit::group(t, Delimiter::Parenthesis, cs, |a| {
+                emit_call(g, f, ctx, rep, false, a);
+                emit::punct(a, '.', Spacing::Alone, cs);
+                emit::ident(a, "await", cs);
+            });
+        }
+    });
+    out.extend(quote! {
+        move |__artemis_ctx: #krate::Ctx<'_>| {
+            #pre
+            #this
+            async move {
+                #post
+                #call
+            }
+        }
+    });
+}
+
 /// Emit the closure for `ServerBuilder::entity_fn` / `try_entity_fn_async`.
 pub(crate) fn emit_entity_single_closure(g: &Gen<'_>, f: &Func, out: &mut TokenStream) {
     let cs = Span::call_site();
@@ -1606,9 +1674,10 @@ mod tests {
     // -----------------------------------------------------------------
     // spec/Params.tla, row by row.
 
-    const SITES: [(&str, Site); 5] = [
+    const SITES: [(&str, Site); 6] = [
         ("resolver", Site::Resolver),
         ("subscription", Site::Subscription),
+        ("stream", Site::ListStream),
         ("single", Site::EntitySingle),
         ("batch", Site::EntityBatch),
         ("loader", Site::EntityLoader),
@@ -1660,7 +1729,7 @@ mod tests {
 
     /// `Classify` in `spec/Params.tla`, transcribed.
     fn model_classify(site: &str, h: &str, t: &str) -> &'static str {
-        let entity = !matches!(site, "resolver" | "subscription");
+        let entity = !matches!(site, "resolver" | "subscription" | "stream");
         let refs = ["CtxR", "RepR", "RefPlain"];
         let context = |t: &str| match t {
             "CtxV" if !entity => "CtxV",
@@ -1782,7 +1851,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(rows, 5 * 7 * 10);
+        assert_eq!(rows, 6 * 7 * 10);
     }
 
     #[test]
@@ -1820,7 +1889,7 @@ mod tests {
         }
     }
 
-    /// Every row of `spec/Params.tla` (5 sites x 70 x 70 parameter pairs):
+    /// Every row of `spec/Params.tla` (6 sites x 70 x 70 parameter pairs):
     /// `parse` keeps exactly the roles the model keeps, and reports an
     /// error exactly when it drops one.
     #[test]
@@ -1829,9 +1898,11 @@ mod tests {
             .iter()
             .flat_map(|h| TYPES.iter().map(move |t| (*h, *t)))
             .collect();
+        let mut rows = 0;
         for (site_name, site) in SITES {
             for &(h1, t1) in &params {
                 for &(h2, t2) in &params {
+                    rows += 1;
                     let a = param_tokens(1, h1, t1);
                     let b = param_tokens(2, h2, t2);
                     let mut f: syn::ItemFn = parse_quote!(fn f(#a, #b) {});
@@ -1864,6 +1935,7 @@ mod tests {
                 }
             }
         }
+        assert_eq!(rows, 29_400);
     }
 
     #[test]

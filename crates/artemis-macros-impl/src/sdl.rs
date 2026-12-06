@@ -79,6 +79,16 @@ impl TypeRef {
     pub const fn is_non_null(&self) -> bool {
         matches!(self, Self::NonNull(_))
     }
+
+    /// The item type of a list type (`[T]`, `[T]!`), `None` if it is not a
+    /// list.
+    pub fn list_item(&self) -> Option<&Self> {
+        match self {
+            Self::NonNull(i) => i.list_item(),
+            Self::List(i) => Some(i),
+            Self::Named(_) => None,
+        }
+    }
 }
 
 impl fmt::Display for TypeRef {

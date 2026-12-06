@@ -45,12 +45,11 @@ fn main() {
     for w in Workload::all() {
         w.assert_equivalent(&rt, &hand_server, &macro_server);
         for _ in 0..3 {
-            black_box(rt.block_on(hand_server.execute(w.request())));
-            black_box(rt.block_on(macro_server.execute(w.request())));
+            black_box(rt.block_on(w.run(&hand_server)));
+            black_box(rt.block_on(w.run(&macro_server)));
         }
-        let (_, hand) = measure_allocs(|| black_box(rt.block_on(hand_server.execute(w.request()))));
-        let (_, macros) =
-            measure_allocs(|| black_box(rt.block_on(macro_server.execute(w.request()))));
+        let (_, hand) = measure_allocs(|| black_box(rt.block_on(w.run(&hand_server))));
+        let (_, macros) = measure_allocs(|| black_box(rt.block_on(w.run(&macro_server))));
         rows.push((format!("{} (hand)", w.name), 1, hand));
         rows.push((format!("{} (macros)", w.name), 1, macros));
         deltas.push((w.name.to_owned(), macros, hand));

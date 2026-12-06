@@ -9,7 +9,8 @@
 //! makes (`resolver`, `resolver_async`, `default_resolver`, `entity_fn`,
 //! `entity_fn_async`, and `subscription` / `subscription_async` /
 //! `try_subscription_async` for subscription root fields, `subscription_event` /
-//! `subscription_event_async` for their per-event steps) are read from the code and made on a real
+//! `subscription_event_async` for their per-event steps, `list_stream` /
+//! `list_stream_async` for async-list fields) are read from the code and made on a real
 //! `ServerBuilder` with the same SDL and the default
 //! `ResolverRequirements`, and `build` must succeed: codegen and the
 //! server never disagree about which resolvers are required. The row's
@@ -65,6 +66,16 @@ fn serve(sdl: &str, code: &str) -> Result<(), String> {
     {
         b = b.subscription_event(a[0].clone(), |_| Ok(Value::Null));
     }
+    // Async-list resolvers: the server checks the field is a list and not
+    // of the subscription root.
+    for a in calls(code, "list_stream")
+        .into_iter()
+        .chain(calls(code, "list_stream_async"))
+    {
+        b = b.list_stream(a[0].clone(), a[1].clone(), |_| {
+            Ok(artemis_server::stream::iter(Vec::<Value>::new()))
+        });
+    }
     for a in calls(code, "default_resolver") {
         b = b.default_resolver(a[0].clone(), a[1].clone());
     }
@@ -92,15 +103,17 @@ enum Mode {
     Resolve,
     Async,
     Property,
+    Stream,
+    StreamAsync,
 }
 
-/// The type of the field per shape, and the Rust type the generator gives
-/// it.
-const SHAPES: [(&str, &str); 4] = [
-    ("Int!", "i32"),
-    ("Int", "Option<i32>"),
-    ("[Int!]!", "Vec<i32>"),
-    ("[Int]", "Option<Vec<Option<i32>>>"),
+/// The type of the field per shape, the Rust type the generator gives it,
+/// and (a list) the Rust type of its items.
+const SHAPES: [(&str, &str, Option<&str>); 4] = [
+    ("Int!", "i32", None),
+    ("Int", "Option<i32>", None),
+    ("[Int!]!", "Vec<i32>", Some("i32")),
+    ("[Int]", "Option<Vec<Option<i32>>>", Some("Option<i32>")),
 ];
 
 struct Row {
@@ -162,23 +175,37 @@ impl Row {
             Mode::Resolve => Config::new().resolve(coordinate),
             Mode::Async => Config::new().resolve_async(coordinate),
             Mode::Property => Config::new().property(coordinate),
+            Mode::Stream => Config::new().list_stream(coordinate),
+            Mode::StreamAsync => Config::new().list_stream_async(coordinate),
         }
     }
 
-    /// spec/Classification.tla: `ConfigErr`, `Role`, `isAsync`.
-    fn model(&self) -> Option<(bool, bool)> {
+    const fn stream(&self) -> bool {
+        matches!(self.mode, Mode::Stream | Mode::StreamAsync)
+    }
+
+    /// spec/Classification.tla: `ConfigErr`, `Role`, `isAsync`,
+    /// `streamed`.
+    fn model(&self) -> Option<(bool, bool, bool)> {
         let root = self.root != Root::None;
-        if root && self.mode == Mode::Property {
+        let list = SHAPES[self.shape].2.is_some();
+        if (root && self.mode == Mode::Property)
+            || (self.stream() && (!list || self.root == Root::Subscription))
+        {
             return None;
         }
         let external = self.ext && self.federated;
         let method = root
             || match self.mode {
-                Mode::Resolve | Mode::Async => true,
+                Mode::Resolve | Mode::Async | Mode::Stream | Mode::StreamAsync => true,
                 Mode::Property => false,
                 Mode::None => self.args && !external,
             };
-        Some((method, method && self.mode == Mode::Async))
+        Some((
+            method,
+            method && matches!(self.mode, Mode::Async | Mode::StreamAsync),
+            method && self.stream(),
+        ))
     }
 }
 
@@ -190,8 +217,15 @@ fn generated_registrations_pass_the_server_startup_check() {
         for args in [false, true] {
             for ext in [false, true] {
                 for federated in [false, true] {
-                    for mode in [Mode::None, Mode::Resolve, Mode::Async, Mode::Property] {
-                        for (shape, (graphql, _)) in SHAPES.iter().enumerate() {
+                    for mode in [
+                        Mode::None,
+                        Mode::Resolve,
+                        Mode::Async,
+                        Mode::Property,
+                        Mode::Stream,
+                        Mode::StreamAsync,
+                    ] {
+                        for (shape, (graphql, _, _)) in SHAPES.iter().enumerate() {
                             rows += 1;
                             let row = Row {
                                 root,
@@ -213,7 +247,7 @@ fn generated_registrations_pass_the_server_startup_check() {
             }
         }
     }
-    assert_eq!(rows, 512);
+    assert_eq!(rows, 768);
     assert!(
         failures.is_empty(),
         "{} rows:\n{}",
@@ -228,22 +262,50 @@ fn check(row: &Row) -> Option<String> {
         .schema_str("s.graphql", sdl.as_str())
         .config(row.config())
         .render();
-    let Some((method, is_async)) = row.model() else {
-        return generated
-            .is_ok()
-            .then(|| "accepted `property` on a root field".to_owned());
+    let Some((method, is_async, streamed)) = row.model() else {
+        return match generated {
+            Ok(_) => Some("accepted a configuration error".to_owned()),
+            // An async-list option on a field that is not a list (or of
+            // the subscription root) is located in the SDL.
+            Err(e) if row.stream() => {
+                let d = &e.diagnostics[0];
+                (e.diagnostics.len() != 1
+                    || !matches!(d.location, artemis_codegenerator::Location::Sdl { .. })
+                    || !d.message.starts_with("list_stream"))
+                .then(|| format!("unexpected diagnostics: {e}"))
+            }
+            Err(_) => None,
+        };
     };
     let code = match generated {
         Ok(code) => code,
         Err(e) => return Some(format!("generation failed: {e}")),
     };
-    let ty = SHAPES[row.shape].1;
-    // A subscription root field's method returns its event stream.
+    let (_, ty, item) = SHAPES[row.shape];
+    // A subscription root field's method returns its event stream, an
+    // async list's the stream of its items.
     let ty = &if row.root == Root::Subscription {
         format!("EventStream<{ty}>")
+    } else if streamed {
+        format!("EventStream<{}>", item.expect("a list"))
     } else {
         ty.to_owned()
     };
+    let registered = if streamed {
+        calls(
+            &code,
+            if is_async {
+                "list_stream_async"
+            } else {
+                "list_stream"
+            },
+        )
+    } else {
+        Vec::new()
+    };
+    if streamed != (registered == [vec![row.parent().to_owned(), "f".to_owned()]]) {
+        return Some(format!("async list registered as {registered:?}"));
+    }
     let returns = if is_async {
         format!("-> ResolverFuture<{ty}>;")
     } else {

@@ -241,7 +241,7 @@ impl FromValue for Box<EchoOutput> {
     }
 }
 
-/// The GraphQL object type `Person`. Resolved by [`PersonResolvers`]: `friend`.
+/// The GraphQL object type `Person`. Resolved by [`PersonResolvers`]: `friend`, `posts`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Person {
     /// The field `id`.
@@ -560,6 +560,24 @@ impl MutationRenameArgs {
     }
 }
 
+/// The arguments of `Person.posts`.
+///
+/// An async list with a parent and arguments, nullable items.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PersonPostsArgs {
+    /// The argument `first`.
+    pub first: Option<i32>,
+}
+
+impl PersonPostsArgs {
+    /// Read the arguments from a resolver's context (the executor has already applied their defaults).
+    pub fn from_ctx(ctx: &Ctx<'_>) -> Result<Self, Error> {
+        Ok(Self {
+            first: ctx.arg("first")?,
+        })
+    }
+}
+
 /// The arguments of `Query.search`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct QuerySearchArgs {
@@ -696,6 +714,24 @@ impl QueryKindArgs {
     }
 }
 
+/// The arguments of `Query.numbers`.
+///
+/// An async list (`Config::list_stream`): a sync method returning the stream of its items.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueryNumbersArgs {
+    /// The argument `to`.
+    pub to: i32,
+}
+
+impl QueryNumbersArgs {
+    /// Read the arguments from a resolver's context (the executor has already applied their defaults).
+    pub fn from_ctx(ctx: &Ctx<'_>) -> Result<Self, Error> {
+        Ok(Self {
+            to: ctx.arg("to")?,
+        })
+    }
+}
+
 /// The arguments of `Subscription.person`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SubscriptionPersonArgs {
@@ -749,6 +785,16 @@ pub trait MutationResolvers {
 pub trait PersonResolvers {
     /// Resolves `Person.friend: Person`.
     fn friend(&self, ctx: &Ctx<'_>, parent: PersonRef<'_>) -> Result<Option<Person>, Error>;
+
+    /// An async list with a parent and arguments, nullable items.
+    ///
+    /// Resolves `Person.posts: [String]` as an async list: returns the stream of its items (`String`). With `@stream` the first `initialCount` items go in the initial result and each later one in its own payload as the stream produces it; otherwise the stream is collected into the list. An `Err` item ends the list with that field error.
+    fn posts(
+        &self,
+        ctx: &Ctx<'_>,
+        parent: PersonRef<'_>,
+        args: PersonPostsArgs,
+    ) -> ResolverFuture<EventStream<Option<String>>>;
 }
 
 /// Resolvers of `Query`: every root field. A method missing from the implementation, or with the wrong signature, is a compile error.
@@ -782,6 +828,16 @@ pub trait QueryResolvers {
 
     /// Resolves `Query.kind: Kind!`.
     fn kind(&self, ctx: &Ctx<'_>, args: QueryKindArgs) -> Result<Kind, Error>;
+
+    /// An async list (`Config::list_stream`): a sync method returning the stream of its items.
+    ///
+    /// Resolves `Query.numbers: [Int!]!` as an async list: returns the stream of its items (`Int!`). With `@stream` the first `initialCount` items go in the initial result and each later one in its own payload as the stream produces it; otherwise the stream is collected into the list. An `Err` item ends the list with that field error.
+    fn numbers(&self, ctx: &Ctx<'_>, args: QueryNumbersArgs) -> Result<EventStream<i32>, Error>;
+
+    /// An async list set up by an async method, without arguments.
+    ///
+    /// Resolves `Query.people: [Person!]!` as an async list: returns the stream of its items (`Person!`). With `@stream` the first `initialCount` items go in the initial result and each later one in its own payload as the stream produces it; otherwise the stream is collected into the list. An `Err` item ends the list with that field error.
+    fn people(&self, ctx: &Ctx<'_>) -> ResolverFuture<EventStream<Person>>;
 }
 
 /// Resolvers of `Subscription`: every root field. A method missing from the implementation, or with the wrong signature, is a compile error.
@@ -860,6 +916,10 @@ type Query {
   type(match: String = "m"): String!
   raw(value: Json): Json
   kind(kind: Kind = ALPHA): Kind!
+  "An async list (`Config::list_stream`): a sync method returning the stream of its items."
+  numbers(to: Int!): [Int!]!
+  "An async list set up by an async method, without arguments."
+  people: [Person!]!
 }
 
 type Mutation {
@@ -889,6 +949,8 @@ type Person implements Named & Node {
   name: String!
   greeting(polite: Boolean = false): String!
   friend: Person
+  "An async list with a parent and arguments, nullable items."
+  posts(first: Int): [String]
 }
 
 type Robot implements Node {
@@ -950,9 +1012,17 @@ pub fn register_person<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBu
 where
     R: PersonResolvers + Send + Sync + 'static,
 {
-    builder.resolver("Person", "friend", move |ctx| {
-        resolvers.friend(&ctx, PersonRef::from_value_ref(ctx.parent())?)
-    })
+    builder
+        .resolver("Person", "friend", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.friend(&ctx, PersonRef::from_value_ref(ctx.parent())?)
+        })
+        .list_stream_async("Person", "posts", move |ctx| {
+            let args = PersonPostsArgs::from_ctx(&ctx);
+            let call = PersonRef::from_value_ref(ctx.parent())
+                .and_then(|parent| Ok(resolvers.posts(&ctx, parent, args?)));
+            async move { call?.await }
+        })
 }
 
 /// Register the resolvers of [`QueryResolvers`] with `builder`.
@@ -997,7 +1067,15 @@ where
             let resolvers = Arc::clone(&resolvers);
             move |ctx| resolvers.raw(&ctx, QueryRawArgs::from_ctx(&ctx)?)
         })
-        .resolver("Query", "kind", move |ctx| resolvers.kind(&ctx, QueryKindArgs::from_ctx(&ctx)?))
+        .resolver("Query", "kind", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.kind(&ctx, QueryKindArgs::from_ctx(&ctx)?)
+        })
+        .list_stream("Query", "numbers", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.numbers(&ctx, QueryNumbersArgs::from_ctx(&ctx)?)
+        })
+        .list_stream_async("Query", "people", move |ctx| resolvers.people(&ctx))
 }
 
 /// Register the resolvers of [`SubscriptionResolvers`] with `builder`.

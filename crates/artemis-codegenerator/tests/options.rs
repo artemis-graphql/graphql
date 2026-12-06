@@ -11,12 +11,12 @@ const SDL: &str = "scalar Json\n\
     input I { a: Int }\n\
     interface N { id: ID }\n\
     union U = O\n\
-    type O implements N { id: ID }\n\
-    type M { m: Int }\n\
-    type Query { o: O m: M n: N u: U e(i: I): E j: Json }\n\
-    type Subscription { s: Int }\n";
+    type O implements N { id: ID ls: [Int] }\n\
+    type M { m: Int ls: [Int] }\n\
+    type Query { o: O m: M n: N u: U e(i: I): E j: Json ls: [Int] }\n\
+    type Subscription { s: Int ls: [Int] }\n";
 
-const OPTIONS: [&str; 7] = [
+const OPTIONS: [&str; 8] = [
     "scalar",
     "map_type",
     "rename_type",
@@ -24,6 +24,7 @@ const OPTIONS: [&str; 7] = [
     "extra_field",
     "type_attribute",
     "subscription_event",
+    "list_stream",
 ];
 
 /// (target in the model, GraphQL type, a field of it)
@@ -72,6 +73,8 @@ fn apply(config: Config, option: &str, name: &str, field: &str, twice: bool) -> 
         "extra_field" => config.extra_field(name, "k", "u8"),
         "type_attribute" => config.type_attribute(name, "#[allow(dead_code)]"),
         "subscription_event" => config.subscription_event(format!("{name}.{field}"), "u8"),
+        // on the type's list field `ls`
+        "list_stream" => config.list_stream(format!("{name}.ls")),
         _ => unreachable!(),
     }
 }
@@ -99,6 +102,7 @@ fn model(option: &str, target: &str) -> &'static str {
             "enum" | "input" | "interface" | "union" | "object" | "rootStruct"
         ),
         ("subscription_event", t) => t == "subscription",
+        ("list_stream", t) => objects.contains(&t) && t != "subscription",
         _ => unreachable!(),
     };
     if ok { "effect" } else { "error" }
@@ -132,6 +136,6 @@ fn outcomes_agree_with_the_model() {
             }
         }
     }
-    assert_eq!(rows, 96);
+    assert_eq!(rows, 108);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

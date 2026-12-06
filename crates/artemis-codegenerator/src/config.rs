@@ -128,6 +128,29 @@ pub(crate) enum FieldMode {
     /// Served by the default property resolver even though it has
     /// arguments.
     Property,
+    /// An async-list resolver: a synchronous trait method returning a
+    /// stream of the list's items.
+    ListStream,
+    /// An async-list resolver set up by an async trait method.
+    AsyncListStream,
+}
+
+impl FieldMode {
+    /// The option that sets it.
+    pub(crate) const fn option(self) -> &'static str {
+        match self {
+            Self::Resolver => "resolve",
+            Self::AsyncResolver => "resolve_async",
+            Self::Property => "property",
+            Self::ListStream => "list_stream",
+            Self::AsyncListStream => "list_stream_async",
+        }
+    }
+
+    /// An async-list resolver.
+    pub(crate) const fn is_stream(self) -> bool {
+        matches!(self, Self::ListStream | Self::AsyncListStream)
+    }
 }
 
 /// The per-event step of a subscription field
@@ -357,6 +380,56 @@ impl Config {
     /// ```
     pub fn property(mut self, coordinate: impl Into<String>) -> Self {
         self.fields.insert(coordinate.into(), FieldMode::Property);
+        self
+    }
+
+    /// Make list field `coordinate` (`"Type.field"`) an async-list field:
+    /// its trait method returns a stream of the list's items
+    /// (`EventStream<Item>`, `artemis_server`'s boxed `Stream` of
+    /// `Result<Item, Error>`) instead of the whole list, registered with
+    /// `ServerBuilder::list_stream`. With `@stream` (incremental delivery)
+    /// the first `initialCount` items go in the initial result and every
+    /// later item in its own payload as the stream produces it; everywhere
+    /// else the stream is collected into the list. An `Err` item ends the
+    /// list with that field error. The field must be a list of an object
+    /// type other than the subscription root (a generator error otherwise,
+    /// at the field's position in the SDL); `"Type.*"` is not accepted.
+    ///
+    /// ```
+    /// use artemis_codegenerator::{Config, Generator};
+    ///
+    /// let code = Generator::new()
+    ///     .schema_str("s.graphql", "type Query { numbers(to: Int!): [Int!]! }")
+    ///     .config(Config::new().list_stream("Query.numbers"))
+    ///     .render()?;
+    /// assert!(code.contains("args: QueryNumbersArgs) -> Result<EventStream<i32>, Error>;"));
+    /// assert!(code.contains(r#".list_stream("Query", "numbers", "#));
+    /// # Ok::<(), artemis_codegenerator::CodegenError>(())
+    /// ```
+    pub fn list_stream(mut self, coordinate: impl Into<String>) -> Self {
+        self.fields.insert(coordinate.into(), FieldMode::ListStream);
+        self
+    }
+
+    /// Like [`list_stream`](Config::list_stream), with an async trait
+    /// method setting the stream up (returning
+    /// `ResolverFuture<EventStream<Item>>`), registered with
+    /// `ServerBuilder::list_stream_async`.
+    ///
+    /// ```
+    /// use artemis_codegenerator::{Config, Generator};
+    ///
+    /// let code = Generator::new()
+    ///     .schema_str("s.graphql", "type Query { me: User } type User { posts: [String] }")
+    ///     .config(Config::new().list_stream_async("User.posts"))
+    ///     .render()?;
+    /// assert!(code.contains("-> ResolverFuture<EventStream<Option<String>>>;"));
+    /// assert!(code.contains(r#".list_stream_async("User", "posts", "#));
+    /// # Ok::<(), artemis_codegenerator::CodegenError>(())
+    /// ```
+    pub fn list_stream_async(mut self, coordinate: impl Into<String>) -> Self {
+        self.fields
+            .insert(coordinate.into(), FieldMode::AsyncListStream);
         self
     }
 

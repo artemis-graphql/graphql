@@ -8,10 +8,16 @@
 \*     `loader_name = "..."` arguments (0..2 each; `Args::check` rejects a
 \*     key given twice) and whether #[resolvers(D)] names a default type.
 \*     Pinned by forms::tests::entity_agrees_with_the_model.
-\* (2) Naming forms: `decide_naming` for #[query]/#[mutation], #[resolver]
-\*     and the helpers #[arg]/#[key]/#[loader]/#[parent]: one positional
-\*     argument (none, a string, a type `T`, a dotted `T.f`) and 0..2
-\*     `name = "..."`. Pinned by forms::tests::naming_agrees_with_the_model.
+\* (2) Naming forms: `decide_stream` and `decide_naming` for
+\*     #[query]/#[mutation], #[subscription], #[resolver] and the helpers
+\*     #[arg]/#[key]/#[loader]/#[parent]: the positional list (sequences of
+\*     length 0..2 over a string, a type `T`, a dotted `T.f` and the
+\*     `stream` keyword) and 0..2 `name = "..."`. #[query], #[mutation] and
+\*     #[resolver] take a trailing `stream` (an async-list resolver), split
+\*     off first (`decide_stream`); the others take one positional, where
+\*     `stream` is just an identifier. Pinned by
+\*     forms::tests::naming_agrees_with_the_model, stream_agrees_with_the_model
+\*     and, through the real `target`, item::tests::naming_rows_agree_with_the_model.
 \* (3) Derive options: an input field's `#[graphql(..)]` (`default` flags
 \*     0..2, `default = e` 0..1, `skip`, `name` 0..2; several `#[graphql]`
 \*     attributes merge) and two enum variants with one GraphQL name.
@@ -25,13 +31,15 @@ Idents == {"T", "U", "batch"}
 Seqs == {<<>>} \cup {<<a>> : a \in Sym} \cup {<<a, b>> : a, b \in Sym}
         \cup {<<a, b, c>> : a, b, c \in Sym}
 
-Markers == {"query", "resolver", "helper"}
-Pos1 == {"none", "str", "T", "dot"}
+\* "query" stands for #[query] and #[mutation].
+Markers == {"query", "subscription", "resolver", "helper"}
+NSym == {"str", "T", "dot", "stream"}
+NSeqs == {<<>>} \cup {<<a>> : a \in NSym} \cup {<<a, b>> : a, b \in NSym}
 
-VARIABLES table, pos, loaderN, loaderNameN, dflt, marker, pos1, nameN, entity, naming,
+VARIABLES table, pos, loaderN, loaderNameN, dflt, marker, npos, nameN, entity, naming,
           defFlag, defExpr, skip, fieldNameN, collide, field
 
-vars == <<table, pos, loaderN, loaderNameN, dflt, marker, pos1, nameN, entity, naming,
+vars == <<table, pos, loaderN, loaderNameN, dflt, marker, npos, nameN, entity, naming,
           defFlag, defExpr, skip, fieldNameN, collide, field>>
 
 Err == [err |-> TRUE, ty |-> "none", mode |-> "none", nameUsed |-> FALSE]
@@ -58,22 +66,50 @@ EntityOutcome ==
          THEN [err |-> FALSE, ty |-> ty, mode |-> "loader", nameUsed |-> loaderNameN > 0]
     ELSE [err |-> FALSE, ty |-> ty, mode |-> "single", nameUsed |-> FALSE]
 
-\* src: where the (field) name comes from: "pos", "name" or "default".
-NErr == [err |-> TRUE, src |-> "none"]
-NOk(s) == [err |-> FALSE, src |-> s]
+\* src: where the (field) name comes from: "pos", "name" or "default";
+\* stream: an async-list resolver; ty (#[resolver]): where the type comes
+\* from, "pos" (the first positional argument) or "default".
+NErr == [err |-> TRUE, src |-> "none", stream |-> FALSE, ty |-> "none"]
+NOk(s, st, t) == [err |-> FALSE, src |-> s, stream |-> st, ty |-> t]
+
+Streams(m) == m \in {"query", "resolver"}
+\* Args::check: positional arguments beyond the marker's maximum.
+MaxPos(m) == IF Streams(m) THEN 2 ELSE 1
+
+\* `decide_stream`: a trailing `stream` is split off; what is left names
+\* the field. ok = FALSE: `stream` twice, or a second argument that is not
+\* `stream`.
+Split ==
+    IF npos = <<>> THEN [ok |-> TRUE, p1 |-> "none", stream |-> FALSE]
+    ELSE IF npos = <<"stream">> THEN [ok |-> TRUE, p1 |-> "none", stream |-> TRUE]
+    ELSE IF Len(npos) = 1 THEN [ok |-> TRUE, p1 |-> npos[1], stream |-> FALSE]
+    ELSE IF npos[2] = "stream" /\ npos[1] # "stream"
+         THEN [ok |-> TRUE, p1 |-> npos[1], stream |-> TRUE]
+    ELSE [ok |-> FALSE, p1 |-> "none", stream |-> FALSE]
+
+\* The first positional argument as `decide_naming` sees it: after the
+\* split, or (a marker that does not stream) as given, `stream` being an
+\* identifier like any type name.
+P1 == IF Streams(marker) THEN Split.p1
+      ELSE IF npos = <<>> THEN "none"
+      ELSE IF npos[1] = "stream" THEN "T" ELSE npos[1]
 
 \* `decide_naming` (after Args::check rejected a key given twice).
 NamingOutcome ==
-    IF nameN > 1 THEN NErr
-    ELSE CASE marker \in {"query", "helper"} ->
-            IF pos1 = "str" THEN (IF nameN > 0 THEN NErr ELSE NOk("pos"))
-            ELSE IF pos1 \in {"T", "dot"} THEN NErr
-            ELSE IF nameN > 0 THEN NOk("name") ELSE NOk("default")
+    IF nameN > 1 \/ Len(npos) > MaxPos(marker) THEN NErr
+    ELSE IF Streams(marker) /\ ~Split.ok THEN NErr
+    ELSE LET p1 == P1
+             st == Streams(marker) /\ Split.stream IN
+    CASE marker \in {"query", "subscription", "helper"} ->
+            IF p1 = "str" THEN (IF nameN > 0 THEN NErr ELSE NOk("pos", st, "none"))
+            ELSE IF p1 \in {"T", "dot"} THEN NErr
+            ELSE IF nameN > 0 THEN NOk("name", st, "none") ELSE NOk("default", st, "none")
       [] marker = "resolver" ->
-            IF pos1 = "dot" THEN (IF nameN > 0 THEN NErr ELSE NOk("pos"))
-            ELSE IF pos1 = "str" THEN NErr
-            ELSE IF pos1 = "none" /\ ~dflt THEN NErr
-            ELSE IF nameN > 0 THEN NOk("name") ELSE NOk("default")
+            LET t == IF p1 \in {"T", "dot"} THEN "pos" ELSE "default" IN
+            IF p1 = "dot" THEN (IF nameN > 0 THEN NErr ELSE NOk("pos", st, t))
+            ELSE IF p1 = "str" THEN NErr
+            ELSE IF p1 = "none" /\ ~dflt THEN NErr
+            ELSE IF nameN > 0 THEN NOk("name", st, t) ELSE NOk("default", st, t)
 
 \* `input_object`, per field, and `enumeration`'s variants: the outcome
 \* records which default is used and whether `name` is read.
@@ -94,8 +130,8 @@ Init ==
     /\ dflt \in BOOLEAN
     /\ IF table = "entity" THEN pos \in Seqs /\ loaderN \in 0..2 /\ loaderNameN \in 0..2
        ELSE pos = <<>> /\ loaderN = 0 /\ loaderNameN = 0
-    /\ IF table = "naming" THEN marker \in Markers /\ pos1 \in Pos1 /\ nameN \in 0..2
-       ELSE marker = "query" /\ pos1 = "none" /\ nameN = 0
+    /\ IF table = "naming" THEN marker \in Markers /\ npos \in NSeqs /\ nameN \in 0..2
+       ELSE marker = "query" /\ npos = <<>> /\ nameN = 0
     /\ IF table = "field"
        THEN /\ defFlag \in 0..2 /\ defExpr \in 0..1 /\ skip \in BOOLEAN /\ fieldNameN \in 0..2
             /\ collide \in BOOLEAN
@@ -123,6 +159,15 @@ NoDuplicateName == nameN > 1 => naming.err
 \* A name given both positionally and with `name =` is an error, not a
 \* silent choice of one of them.
 NameNotDropped == (~naming.err /\ nameN > 0) => naming.src = "name"
+\* `stream` is a keyword: it never becomes the type of a #[resolver]
+\* (`#[resolver(stream)]` in `#[resolvers(Product)]` streams a field of
+\* `Product`, it does not resolve a type named `stream`).
+InNPos(x) == \E i \in 1..Len(npos) : npos[i] = x
+StreamIsNeverAType == (~naming.err /\ marker = "resolver" /\ naming.ty = "pos") => npos[1] # "stream"
+\* `stream` on a marker that streams is honoured, or the attribute
+\* rejected; nothing else streams.
+StreamHonoured == (~naming.err /\ Streams(marker) /\ InNPos("stream")) => naming.stream
+StreamOnlyWhereItStreams == naming.stream => Streams(marker)
 
 \* Derive options: each given once, none silently ignored.
 NoDuplicateFieldOption == (defFlag > 1 \/ fieldNameN > 1 \/ (defFlag > 0 /\ defExpr > 0)) => field.err
@@ -139,6 +184,10 @@ ProbeNamePos == ~(~naming.err /\ naming.src = "pos")
 ProbeNameKey == ~(~naming.err /\ naming.src = "name")
 ProbeNameDefault == ~(~naming.err /\ naming.src = "default")
 ProbeNameError == ~naming.err
+ProbeStreamRoot == ~(~naming.err /\ naming.stream /\ marker = "query" /\ naming.src = "pos")
+ProbeStreamDefaultType == ~(~naming.err /\ naming.stream /\ marker = "resolver" /\ naming.ty = "default")
+ProbeStreamDotted == ~(~naming.err /\ naming.stream /\ marker = "resolver" /\ naming.src = "pos")
+ProbeSubscriptionStreamRejected == ~(marker = "subscription" /\ npos = <<"stream">> /\ naming.err)
 ProbeFieldDefaultExpr == ~(~field.err /\ field.def = "expr")
 ProbeFieldNamed == ~(~field.err /\ field.nameUsed)
 ProbeFieldError == ~field.err

@@ -23,7 +23,8 @@
 //! The generated code uses only the public API of `artemis-server`: it
 //! makes the builder calls (`sdl_named`, `resolver`, `resolver_async`,
 //! `try_resolver_async`, `subscription`, `try_subscription_async`,
-//! `subscription_event`, `subscription_event_async`,
+//! `subscription_event`, `subscription_event_async`, `list_stream`,
+//! `list_stream_async`,
 //! `entity_fn`, `try_entity_fn_async`, `scalar_fn`, `default_resolver`) a
 //! hand-written server would.
 //!
@@ -195,6 +196,27 @@
 //!         -> Result<EventStream<crate::StockEvent>, Error>;
 //!     fn stock_changed_event(&self, ctx: &Ctx<'_>, event: crate::StockEvent,
 //!         args: SubscriptionStockChangedArgs) -> Result<Product, Error>;
+//! }
+//! ```
+//!
+//! ## Async lists
+//!
+//! [`Config::list_stream`] (or [`Config::list_stream_async`]) makes a list
+//! field's method return a stream of the list's items rather than the
+//! list: `Result<EventStream<Item>, Error>` (or
+//! `ResolverFuture<EventStream<Item>>`), where `Item` is the item type
+//! (`[Product!]!` streams `Product`, `[String]` streams `Option<String>`).
+//! It is registered with `ServerBuilder::list_stream` (`_async`): with
+//! `@stream` the server sends each item as the stream produces it, and
+//! otherwise collects the stream into the list. An `Err` item ends the list
+//! with that field error. The option on a field that is not a list, or on a
+//! subscription root field, is a generator error located in the SDL.
+//!
+//! ```text
+//! // Config::new().list_stream("Query.products")
+//! pub trait QueryResolvers {
+//!     fn products(&self, ctx: &Ctx<'_>, args: QueryProductsArgs)
+//!         -> Result<EventStream<Product>, Error>;
 //! }
 //! ```
 //!

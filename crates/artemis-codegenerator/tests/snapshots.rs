@@ -145,6 +145,8 @@ fn cases() -> Vec<(&'static str, Generator)> {
                         .resolve("Listing.badge")
                         .resolve_async("Listing.author")
                         .resolve_async("Query.product")
+                        .list_stream("Query.productStream")
+                        .list_stream_async("Product.related")
                         .entity_async("Product")
                         .extra_field("Product", "authorId", "String")
                         .extra_field("Listing", "authorId", "String"),
@@ -170,6 +172,9 @@ fn behaviour_config() -> Config {
         .rename_type("Echo", "EchoOutput")
         .subscription_event("Subscription.greetings", "Person")
         .subscription_event_async("Subscription.names", "Person")
+        .list_stream("Query.numbers")
+        .list_stream_async("Query.people")
+        .list_stream_async("Person.posts")
         .enum_derives([
             "Debug",
             "Clone",

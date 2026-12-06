@@ -22,9 +22,9 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use artemis_server::{
-    Ctx, EntityCtx, Error, FromValue, FromValueRef, IntoValue, OrderedMap, Registration,
-    Representation, ServerBuilder, Value, codes, enum_value, input_field, input_field_or_else,
-    input_field_ref, input_object, unknown_enum_value,
+    Ctx, EntityCtx, Error, EventStream, FromValue, FromValueRef, IntoValue, OrderedMap,
+    Registration, Representation, ServerBuilder, Value, codes, enum_value, input_field,
+    input_field_or_else, input_field_ref, input_object, unknown_enum_value,
 };
 
 // ----------------------------------------------------------------------
@@ -302,7 +302,7 @@ impl TryFrom<ListingRef<'_>> for Listing {
     }
 }
 
-/// The GraphQL object type `Product`. Resolved by [`ProductResolvers`]: `label`, `author`.
+/// The GraphQL object type `Product`. Resolved by [`ProductResolvers`]: `label`, `author`, `related`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Product {
     /// The field `id`.
@@ -412,6 +412,24 @@ impl ProductKey {
 // Resolver arguments
 // ----------------------------------------------------------------------
 
+/// The arguments of `Product.related`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProductRelatedArgs {
+    /// The argument `first`.
+    ///
+    /// Default: `3`.
+    pub first: Option<i32>,
+}
+
+impl ProductRelatedArgs {
+    /// Read the arguments from a resolver's context (the executor has already applied their defaults).
+    pub fn from_ctx(ctx: &Ctx<'_>) -> Result<Self, Error> {
+        Ok(Self {
+            first: ctx.arg("first")?,
+        })
+    }
+}
+
 /// The arguments of `Query.product`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct QueryProductArgs {
@@ -465,6 +483,24 @@ impl QueryListingsArgs {
     }
 }
 
+/// The arguments of `Query.productStream`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueryProductStreamArgs {
+    /// The argument `first`.
+    ///
+    /// Default: `10`.
+    pub first: Option<i32>,
+}
+
+impl QueryProductStreamArgs {
+    /// Read the arguments from a resolver's context (the executor has already applied their defaults).
+    pub fn from_ctx(ctx: &Ctx<'_>) -> Result<Self, Error> {
+        Ok(Self {
+            first: ctx.arg("first")?,
+        })
+    }
+}
+
 // ----------------------------------------------------------------------
 // Resolver traits and registration
 // ----------------------------------------------------------------------
@@ -491,6 +527,14 @@ pub trait ProductResolvers {
 
     /// Resolves `Product.author: Author!`.
     fn author(&self, ctx: &Ctx<'_>, parent: ProductRef<'_>) -> ResolverFuture<Author>;
+
+    /// Resolves `Product.related: [Product!]!` as an async list: returns the stream of its items (`Product!`). With `@stream` the first `initialCount` items go in the initial result and each later one in its own payload as the stream produces it; otherwise the stream is collected into the list. An `Err` item ends the list with that field error.
+    fn related(
+        &self,
+        ctx: &Ctx<'_>,
+        parent: ProductRef<'_>,
+        args: ProductRelatedArgs,
+    ) -> ResolverFuture<EventStream<Product>>;
 }
 
 /// The reference resolver of entity `Product`: resolves `_entities` representations of it by key. Return `None` for an entity that does not exist.
@@ -516,6 +560,13 @@ pub trait QueryResolvers {
 
     /// Resolves `Query.viewer: String`.
     fn viewer(&self, ctx: &Ctx<'_>) -> Result<Option<String>, Error>;
+
+    /// Resolves `Query.productStream: [Product!]!` as an async list: returns the stream of its items (`Product!`). With `@stream` the first `initialCount` items go in the initial result and each later one in its own payload as the stream produces it; otherwise the stream is collected into the list. An `Err` item ends the list with that field error.
+    fn product_stream(
+        &self,
+        ctx: &Ctx<'_>,
+        args: QueryProductStreamArgs,
+    ) -> Result<EventStream<Product>, Error>;
 }
 
 /// Every resolver trait of the schema: [`register`] takes one value implementing all of them. A missing trait implementation is a compile error at the `register` call naming the trait.
@@ -551,6 +602,7 @@ type Query {
   products(first: Int = 10, filter: ProductFilter): [Product!]!
   listings(filter: ListingFilter): [Listing!]!
   viewer: String
+  productStream(first: Int = 10): [Product!]!
 }
 
 type Product @key(fields: "id") {
@@ -559,6 +611,7 @@ type Product @key(fields: "id") {
   price: Int!
   label: String!
   author: Author!
+  related(first: Int = 3): [Product!]!
 }
 
 type Listing {
@@ -629,8 +682,15 @@ where
             let resolvers = Arc::clone(&resolvers);
             move |ctx| resolvers.label(&ctx, ProductRef::from_value_ref(ctx.parent())?)
         })
-        .try_resolver_async("Product", "author", move |ctx| {
-            Ok(resolvers.author(&ctx, ProductRef::from_value_ref(ctx.parent())?))
+        .try_resolver_async("Product", "author", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| Ok(resolvers.author(&ctx, ProductRef::from_value_ref(ctx.parent())?))
+        })
+        .list_stream_async("Product", "related", move |ctx| {
+            let args = ProductRelatedArgs::from_ctx(&ctx);
+            let call = ProductRef::from_value_ref(ctx.parent())
+                .and_then(|parent| Ok(resolvers.related(&ctx, parent, args?)));
+            async move { call?.await }
         })
 }
 
@@ -662,7 +722,13 @@ where
             let resolvers = Arc::clone(&resolvers);
             move |ctx| resolvers.listings(&ctx, QueryListingsArgs::from_ctx(&ctx)?)
         })
-        .resolver("Query", "viewer", move |ctx| resolvers.viewer(&ctx))
+        .resolver("Query", "viewer", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.viewer(&ctx)
+        })
+        .list_stream("Query", "productStream", move |ctx| {
+            resolvers.product_stream(&ctx, QueryProductStreamArgs::from_ctx(&ctx)?)
+        })
 }
 
 /// Everything as one [`Registration`]: the schema ([`register_schema`]) and every resolver of `resolvers`.

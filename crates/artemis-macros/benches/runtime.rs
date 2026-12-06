@@ -41,10 +41,10 @@ fn bench_requests(c: &mut Criterion) {
     for w in Workload::all() {
         w.assert_equivalent(&rt, &hand, &macros);
         group.bench_with_input(BenchmarkId::new("hand", w.name), &w, |b, w| {
-            b.iter(|| rt.block_on(async { black_box(hand.execute(w.request()).await) }));
+            b.iter(|| rt.block_on(async { black_box(w.run(&hand).await) }));
         });
         group.bench_with_input(BenchmarkId::new("macros", w.name), &w, |b, w| {
-            b.iter(|| rt.block_on(async { black_box(macros.execute(w.request()).await) }));
+            b.iter(|| rt.block_on(async { black_box(w.run(&macros).await) }));
         });
     }
     group.finish();

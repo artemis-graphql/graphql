@@ -16,16 +16,20 @@ other builds read it.
   per field: its parent (no root, the query, mutation or subscription
   root), arguments, the `@external` directive, whether the schema is a
   federation subgraph, the configured mode (`resolve`, `resolve_async`,
-  `property` or none), the type's shape (`T!`, `T`, `[T!]!`, `[T]`) and
+  `property`, `list_stream`, `list_stream_async` or none), the type's shape (`T!`, `T`, `[T!]!`, `[T]`) and
   whether it closes a by-value cycle. Rules: the registration satisfies
   every requirement (`RequiredIsRegistered`), every configured mode is
-  honoured or rejected, async exactly when configured, one registration
+  honoured or rejected, async exactly when configured, an async-list option
+  is honoured exactly on a list field outside the subscription root and
+  rejected elsewhere (`StreamAccepted`, `StreamOnlyConfigured`), one registration
   per field, struct fields only below a parent, and a field is boxed
   exactly when it closes a by-value cycle. Pinned by
   `classify::tests::classification_agrees_with_the_model` (the decision,
-  `src/classify.rs`) and `tests/requirements.rs` (all 512 rows generated,
+  `src/classify.rs`) and `tests/requirements.rs` (all 768 rows generated,
   their registrations made on a real `ServerBuilder`, which must build;
-  method or struct field, sync or async and return type checked per row).
+  method or struct field, sync or async, stream or value, and return type
+  checked per row; an async list registers `list_stream` / `list_stream_async`,
+  and a rejected one is a single diagnostic located in the SDL).
   A subscription field's optional per-event step
   (`Config::subscription_event`) does not change its role: it adds a
   `subscription_event` registration next to the subscribe resolver, which
@@ -47,13 +51,15 @@ other builds read it.
   6 orders).
 - [`Options.tla`](Options.tla): each `Config` option (`scalar`,
   `map_type`, `rename_type`, a field mode, `extra_field` once or twice,
-  `type_attribute`, `subscription_event`) on each kind of type (missing, built-in scalar, custom
+  `type_attribute`, `subscription_event`, `list_stream`) on each kind of type (missing, built-in scalar, custom
   scalar, enum, input, interface, union, object, mapped object, root with
   and without a struct, subscription root). Rules: no option is accepted
   and dropped (`NoOptionIgnored`), and an option given twice replaces the
   earlier setting (`LaterReplacesEarlier`). Pinned by `tests/options.rs`,
-  which renders all 96 rows with and without the option and compares
-  (`subscription_event` has an effect only on a subscription root field).
+  which renders all 108 rows with and without the option and compares
+  (`subscription_event` has an effect only on a subscription root field,
+  `list_stream` only on a list field of an object that is not the
+  subscription root).
 - [`Output.tla`](Output.tla): one build-script run (`generate`,
   `src/output.rs`): generate, print `cargo:rerun-if-changed`, compare with
   the file, write a temporary file of this process, rename it over the
@@ -127,8 +133,8 @@ Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that situation (every probe in each
 fixed model's `.cfg` must appear). Any other name is a bug in the code or
 in the model; drop the `grep` to see its shortest counterexample. The
-as-is models must list the rules above. Sizes: Classification 1,024 rows,
-Naming 2,744, Options 96, Output 1,044 states (as-is 5,206) with two runs;
+as-is models must list the rules above. Sizes: Classification 1,536 rows,
+Naming 2,744, Options 108, Output 1,044 states (as-is 5,206) with two runs;
 each runs in seconds.
 
 ## Limits
@@ -151,7 +157,8 @@ each runs in seconds.
 
 - `Classification.tla`: `classify` (`src/classify.rs`), how `model.rs`
   sets `external` or the roots, the `properties` loop in `plan.rs`, or
-  `artemis-server`'s `check_required` / `ResolverRequirements` change.
+  `artemis-server`'s `check_required` / `ResolverRequirements` or its
+  async-list verification (`NotAListField`) change.
 - `Naming.tla`: `decide_type_names`, `Namer::claim`, the reserved names in
   `name_types`, or the keyword list change.
 - `Options.tla`: a `Config` option is added, or `validate_config` /

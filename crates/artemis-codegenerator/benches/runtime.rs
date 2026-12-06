@@ -43,10 +43,10 @@ fn bench_requests(c: &mut Criterion) {
     for w in Workload::all() {
         w.assert_equivalent(&rt, &dynamic, &generated);
         group.bench_with_input(BenchmarkId::new("dynamic", w.name), &w, |b, w| {
-            b.iter(|| rt.block_on(async { black_box(dynamic.execute(w.request()).await) }));
+            b.iter(|| rt.block_on(async { black_box(w.run(&dynamic).await) }));
         });
         group.bench_with_input(BenchmarkId::new("generated", w.name), &w, |b, w| {
-            b.iter(|| rt.block_on(async { black_box(generated.execute(w.request()).await) }));
+            b.iter(|| rt.block_on(async { black_box(w.run(&generated).await) }));
         });
     }
     group.finish();

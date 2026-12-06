@@ -13,6 +13,10 @@ type Query {
   type(match: String = "m"): String!
   raw(value: Json): Json
   kind(kind: Kind = ALPHA): Kind!
+  "An async list (`Config::list_stream`): a sync method returning the stream of its items."
+  numbers(to: Int!): [Int!]!
+  "An async list set up by an async method, without arguments."
+  people: [Person!]!
 }
 
 type Mutation {
@@ -42,6 +46,8 @@ type Person implements Named & Node {
   name: String!
   greeting(polite: Boolean = false): String!
   friend: Person
+  "An async list with a parent and arguments, nullable items."
+  posts(first: Int): [String]
 }
 
 type Robot implements Node {

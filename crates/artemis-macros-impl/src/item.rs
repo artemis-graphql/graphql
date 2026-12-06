@@ -15,8 +15,8 @@ use crate::check;
 use crate::diag::Errors;
 use crate::emit::{self, Callee, CratePath, lazy};
 use crate::forms::{
-    EntityError, EntityKind, EntitySym, EntityType, NameRule, Naming, NamingError, Pos1,
-    decide_entity, decide_naming,
+    EntityError, EntityKind, EntitySym, EntityType, MarkerSym, NameRule, Naming, NamingError, Pos1,
+    StreamError, decide_entity, decide_naming, decide_stream,
 };
 use crate::func::{self, Func, Gen, Role, Site};
 use crate::names::{did_you_mean, to_camel_case};
@@ -65,6 +65,11 @@ impl Marker {
         }
     }
 
+    /// Whether the marker takes `stream` (an async-list resolver).
+    const fn streams(self) -> bool {
+        matches!(self, Self::Query | Self::Mutation | Self::Resolver)
+    }
+
     const fn attr(self) -> &'static str {
         match self {
             Self::Query => "#[query]",
@@ -82,12 +87,16 @@ enum Target {
         root: Root,
         field: String,
         span: Span,
+        /// `stream` (its span): an async-list resolver.
+        stream: Option<Span>,
     },
     Field {
         ty: String,
         ty_span: Span,
         field: String,
         field_span: Span,
+        /// `stream` (its span): an async-list resolver.
+        stream: Option<Span>,
     },
     Entity {
         ty: String,
@@ -112,6 +121,12 @@ impl Target {
                 root: Root::Subscription,
                 ..
             } => Site::Subscription,
+            Self::Root {
+                stream: Some(_), ..
+            }
+            | Self::Field {
+                stream: Some(_), ..
+            } => Site::ListStream,
             Self::Root { .. } | Self::Field { .. } => Site::Resolver,
             Self::Entity { mode, .. } => match mode {
                 EntityMode::Single => Site::EntitySingle,
@@ -125,19 +140,60 @@ impl Target {
     /// root type name when known).
     fn coordinate(&self, schema: Option<&Schema>) -> String {
         match self {
-            Self::Root { root, field, .. } => {
-                let ty = schema
-                    .and_then(|s| s.index.root(*root).map(str::to_owned))
-                    .unwrap_or_else(|| match root {
-                        Root::Query => "Query".to_owned(),
-                        Root::Mutation => "Mutation".to_owned(),
-                        Root::Subscription => "Subscription".to_owned(),
-                    });
-                format!("{ty}.{field}")
-            }
+            Self::Root { root, field, .. } => format!("{}.{field}", root_type(*root, schema)),
             Self::Field { ty, field, .. } => format!("{ty}.{field}"),
             Self::Entity { ty, .. } => format!("entity {ty}"),
         }
+    }
+}
+
+/// The name of a root type: the schema's when known, else the default
+/// (`Query`, `Mutation`, `Subscription`).
+fn root_type(root: Root, schema: Option<&Schema>) -> &str {
+    schema
+        .and_then(|s| s.index.root(root))
+        .unwrap_or(match root {
+            Root::Query => "Query",
+            Root::Mutation => "Mutation",
+            Root::Subscription => "Subscription",
+        })
+}
+
+/// The positional arguments of a marker as `decide_naming` sees them: for
+/// a marker that may stream, after `decide_stream` split off `stream`.
+fn split_stream(
+    marker: Marker,
+    args: &Args,
+    func_ident: &Ident,
+    cx: &Context<'_>,
+) -> syn::Result<(Pos1, Option<Span>)> {
+    let what = marker.attr();
+    if !marker.streams() {
+        return Ok((Pos1::of(args.positional.first()), None));
+    }
+    let mut syms = [MarkerSym::Str; 2];
+    let len = args.positional.len().min(2);
+    for (slot, p) in syms[..len].iter_mut().zip(&args.positional) {
+        *slot = MarkerSym::of(p);
+    }
+    match decide_stream(&syms[..len]) {
+        Ok((Pos1::None, true)) if marker == Marker::Resolver && cx.default_type.is_none() => {
+            Err(syn::Error::new(
+                func_ident.span(),
+                "name the field's type: #[resolver(Product.reviews, stream)] (`stream` is a \
+                 keyword, not a type)",
+            ))
+        }
+        Ok((pos1, stream)) => Ok((pos1, stream.then(|| args.positional[len - 1].span()))),
+        Err(StreamError::Twice) => Err(syn::Error::new(
+            args.positional[1].span(),
+            format!("`stream` is given twice for {what}"),
+        )),
+        // As `Args::check` reports it for a marker without `stream`.
+        Err(StreamError::Form) => Err(syn::Error::new(
+            args.positional[1].span(),
+            format!("unexpected argument for {what}"),
+        )),
     }
 }
 
@@ -186,13 +242,10 @@ fn target(
             } else {
                 &["name"]
             };
-            args.check(what, allowed, 1)?;
+            args.check(what, allowed, if marker.streams() { 2 } else { 1 })?;
             let name = args.str("name")?;
-            let (field, span) = match decide_naming(
-                NameRule::RootField,
-                Pos1::of(first),
-                name.is_some(),
-            ) {
+            let (pos1, stream) = split_stream(marker, args, func_ident, cx)?;
+            let (field, span) = match decide_naming(NameRule::RootField, pos1, name.is_some()) {
                 Naming::Positional => match first {
                     Some(Positional::Str(s)) => (s.value(), s.span()),
                     _ => unreachable!("decided from a positional string"),
@@ -222,7 +275,12 @@ fn target(
                 Marker::Mutation => Root::Mutation,
                 _ => Root::Subscription,
             };
-            Ok(Target::Root { root, field, span })
+            Ok(Target::Root {
+                root,
+                field,
+                span,
+                stream,
+            })
         }
         Marker::Resolver => {
             let allowed: &[&str] = if free {
@@ -230,13 +288,16 @@ fn target(
             } else {
                 &["name"]
             };
-            args.check(what, allowed, 1)?;
+            args.check(what, allowed, 2)?;
             let name = args.str("name")?;
             let rule = NameRule::Resolver {
                 default_type: cx.default_type.is_some(),
             };
-            let naming = decide_naming(rule, Pos1::of(first), name.is_some());
-            let ty = match (first, &cx.default_type) {
+            let (pos1, stream) = split_stream(marker, args, func_ident, cx)?;
+            let naming = decide_naming(rule, pos1, name.is_some());
+            // `stream` alone is the keyword, never a type.
+            let named = first.filter(|_| pos1 != Pos1::None);
+            let ty = match (named, &cx.default_type) {
                 (Some(Positional::Path(p)), _) => p[0].clone(),
                 (None, Some(t)) => t.clone(),
                 _ => func_ident.clone(),
@@ -279,6 +340,7 @@ fn target(
                 ty: ty.to_string(),
                 field,
                 field_span,
+                stream,
             })
         }
         Marker::Entity => {
@@ -372,7 +434,9 @@ fn target(
 fn check_sdl(target: &Target, f: &Func, schema: &Schema, sig_ident: &Ident, errors: &mut Errors) {
     let index = &schema.index;
     let field: Option<&FieldInfo> = match target {
-        Target::Root { root, field, span } => {
+        Target::Root {
+            root, field, span, ..
+        } => {
             let Some(root_name) = index.root(*root) else {
                 errors.at(*span, format!("the schema has no {} type", root.keyword()));
                 return;
@@ -395,6 +459,7 @@ fn check_sdl(target: &Target, f: &Func, schema: &Schema, sig_ident: &Ident, erro
             ty_span,
             field,
             field_span,
+            ..
         } => {
             let Some(info) = index.get(ty) else {
                 errors.at(
@@ -486,7 +551,8 @@ fn check_sdl(target: &Target, f: &Func, schema: &Schema, sig_ident: &Ident, erro
             );
         }
     }
-    // Return type: a subscription's is its stream's events, when visible.
+    // Return type: a subscription's is its stream's events, an async-list
+    // resolver's its stream's items, when visible.
     let subscription = matches!(
         target,
         Target::Root {
@@ -496,6 +562,10 @@ fn check_sdl(target: &Target, f: &Func, schema: &Schema, sig_ident: &Ident, erro
     );
     if subscription {
         check_events(target, f, field, schema, errors);
+    } else if target.site() == Site::ListStream {
+        check_items(target, f, field, schema, errors);
+    } else if f.misplaced_stream().is_some() {
+        // Reported by `misplaced_stream`, with what the field is.
     } else if let Some(ty) = f.output.value_type()
         && let Err(e) = check::output(index, &field.ty, &Shape::of(ty))
     {
@@ -528,6 +598,149 @@ fn check_events(
             format!("the events of `{coord}` are `{}`: {e}", field.ty),
         );
     }
+}
+
+/// An async-list resolver's items against its field's type: the field must
+/// be a list, and the stream's item (`impl Stream<Item = T>`, or `Result<T,
+/// E>` items) its item type, when the macro can see it.
+fn check_items(target: &Target, f: &Func, field: &FieldInfo, schema: &Schema, errors: &mut Errors) {
+    let coord = target.coordinate(Some(schema));
+    let Some(item_ty) = field.ty.list_item() else {
+        let span = match target {
+            Target::Root {
+                stream: Some(s), ..
+            }
+            | Target::Field {
+                stream: Some(s), ..
+            } => *s,
+            _ => Span::call_site(),
+        };
+        errors.at(
+            span,
+            format!(
+                "`{coord}` is `{}`, not a list: `stream` makes an async-list resolver, which \
+                 returns a list field's items one by one; remove `stream` to return the value",
+                field.ty
+            ),
+        );
+        return;
+    };
+    let Some(stream) = f.output.value_type() else {
+        return;
+    };
+    let Some(item) = func::stream_item(stream) else {
+        return;
+    };
+    let item = crate::types::unwrap_first_arg(item, "Result").unwrap_or(item);
+    if let Err(e) = check::output(&schema.index, item_ty, &Shape::of(item)) {
+        errors.spanned(
+            item,
+            format!("the items of `{coord}: {}` are `{item_ty}`: {e}", field.ty),
+        );
+    }
+}
+
+/// What the field of a resolver returning `impl Stream` is, for the
+/// diagnostic (`spec/Expansion.tla` `StreamHint`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum StreamedField {
+    /// Not known: no schema, or no such field.
+    Unknown,
+    /// A list field: it may stream its items.
+    List,
+    /// A field of the subscription root (already refused by the SDL
+    /// check, pointing to `#[subscription]`).
+    SubscriptionRoot,
+    /// Any other field: it returns one value.
+    Single,
+}
+
+/// The diagnostic for a field resolver returning `impl Stream`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum StreamHint {
+    /// Both ways a stream is returned: `stream` on a list field,
+    /// `#[subscription]` on a subscription root field.
+    Either,
+    /// The field is a list: add `stream`.
+    AddStream,
+    /// The field returns one value: neither applies.
+    OneValue,
+    /// Reported already (the subscription root, by `check_sdl`).
+    Reported,
+}
+
+/// `spec/Expansion.tla` `StreamHint`.
+pub(crate) const fn decide_stream_hint(field: StreamedField) -> StreamHint {
+    match field {
+        StreamedField::Unknown => StreamHint::Either,
+        StreamedField::List => StreamHint::AddStream,
+        StreamedField::SubscriptionRoot => StreamHint::Reported,
+        StreamedField::Single => StreamHint::OneValue,
+    }
+}
+
+/// M-1: a field resolver (no `stream`) returning `impl Stream`, told what
+/// its field can do: a list field may stream its items (`stream`), a
+/// subscription root field takes `#[subscription]`.
+fn misplaced_stream(
+    marker: Marker,
+    target: &Target,
+    f: &Func,
+    schema: Option<&Schema>,
+    errors: &mut Errors,
+) {
+    let Some(ret) = f.misplaced_stream() else {
+        return;
+    };
+    let streamed = |schema: &Schema, ty: Option<&str>, field: &str| {
+        let info = ty
+            .and_then(|t| schema.index.get(t))
+            .and_then(|t| t.field(field));
+        match (ty, info) {
+            (Some(t), Some(_)) if schema.index.subscription_root() == Some(t) => {
+                StreamedField::SubscriptionRoot
+            }
+            (_, Some(info)) if info.ty.list_item().is_some() => StreamedField::List,
+            (_, Some(_)) => StreamedField::Single,
+            (_, None) => StreamedField::Unknown,
+        }
+    };
+    let field = match (target, schema) {
+        (Target::Root { root, field, .. }, Some(schema)) => {
+            streamed(schema, schema.index.root(*root), field)
+        }
+        (Target::Field { ty, field, .. }, Some(schema)) => {
+            streamed(schema, Some(ty.as_str()), field)
+        }
+        _ => StreamedField::Unknown,
+    };
+    let what = marker.attr();
+    let with_stream = match target {
+        Target::Field { ty, field, .. } => format!("#[resolver({ty}.{field}, stream)]"),
+        Target::Root { field, .. } => {
+            format!("{}(\"{field}\", stream)]", what.trim_end_matches(']'))
+        }
+        Target::Entity { .. } => return,
+    };
+    let coord = target.coordinate(schema);
+    let message = match decide_stream_hint(field) {
+        StreamHint::Reported => return,
+        StreamHint::Either => format!(
+            "a resolver returns one value, not a stream: a list field may return a stream of its \
+             items with `stream` ({with_stream}); a stream of events is returned by a \
+             `#[subscription]` function, on a subscription root field"
+        ),
+        StreamHint::AddStream => format!(
+            "`{coord}` is a list field, which may stream its items: add `stream` \
+                 ({with_stream}) to register this function as its async-list resolver"
+        ),
+        StreamHint::OneValue => format!(
+            "`{coord}` is not a list and not a subscription field, so its resolver returns \
+                 one value, not a stream (only a list field streams its items, with `stream`; a \
+                 stream of events belongs to a `#[subscription]` function)"
+        ),
+    };
+    errors.spanned(ret, message);
 }
 
 fn check_entity(
@@ -619,6 +832,20 @@ fn plan_registration(
                 "a #[subscription] function returns the subscription's source stream: \
                  `impl Stream<Item = T>` (or `Result<impl Stream<Item = T>, E>`), whose items \
                  are the events (`T`, or `Result<T, E>` to end with an error)",
+            );
+            None
+        }
+        Target::Root {
+            stream: Some(_), ..
+        }
+        | Target::Field {
+            stream: Some(_), ..
+        } if matches!(f.output, func::Output::Unit) => {
+            errors.at(
+                ret_span,
+                "an async-list resolver (`stream`) returns a stream of the list's items: \
+                 `impl Stream<Item = T>` (or `Result<impl Stream<Item = T>, E>`), whose items are \
+                 the list's items (`T`, or `Result<T, E>` to end the list with an error)",
             );
             None
         }
@@ -715,6 +942,40 @@ fn emit_registration_chain(
     };
     emit::punct(out, '.', Spacing::Alone, cs);
     match target {
+        Target::Root {
+            stream: Some(_), ..
+        }
+        | Target::Field {
+            stream: Some(_), ..
+        } => {
+            let (ty, field) = match target {
+                Target::Root { root, field, .. } => (root_type(*root, cx.schema.as_ref()), field),
+                Target::Field { ty, field, .. } => (ty.as_str(), field),
+                Target::Entity { .. } => unreachable!("matched a field"),
+            };
+            emit::ident(
+                out,
+                if f.is_async {
+                    "list_stream_async"
+                } else {
+                    "list_stream"
+                },
+                cs,
+            );
+            emit::group(out, Delimiter::Parenthesis, cs, |args| {
+                emit::str_lit(args, ty, cs);
+                emit::punct(args, ',', Spacing::Alone, cs);
+                emit::str_lit(args, field, cs);
+                emit::punct(args, ',', Spacing::Alone, cs);
+                emit_closure(args, &|a| {
+                    if f.is_async {
+                        func::emit_list_stream_async_closure(&g, f, a);
+                    } else {
+                        func::emit_resolver_closure(&g, f, a);
+                    }
+                });
+            });
+        }
         Target::Root { root, field, .. } => {
             let method = match (root, f.is_async) {
                 (Root::Query, false) => "query",
@@ -1156,6 +1417,8 @@ pub(crate) fn resolvers(attr: TokenStream, item: TokenStream) -> TokenStream {
             // Still check (and strip) the parameters: every problem is
             // reported at once, and the method compiles without the
             // helper attributes (`spec/Expansion.tla`, `HelpersStripped`).
+            // A returned stream is not reported: whether `stream` was
+            // meant is in the arguments (`NoSpuriousTargetError`).
             func::parse(&mut method.sig, marker.fallback_site(), &mut errors);
             continue;
         };
@@ -1164,6 +1427,9 @@ pub(crate) fn resolvers(attr: TokenStream, item: TokenStream) -> TokenStream {
         let f = func::parse(&mut method.sig, target.site(), &mut local);
         if let Some(schema) = &cx.schema {
             check_sdl(&target, &f, schema, &method.sig.ident, &mut local);
+        }
+        if target.site() == Site::Resolver {
+            misplaced_stream(marker, &target, &f, cx.schema.as_ref(), &mut local);
         }
         let coord = target.coordinate(cx.schema.as_ref());
         if let Some(prev) = seen.get(&coord) {
@@ -1286,12 +1552,17 @@ pub(crate) fn function(marker: Marker, attr: TokenStream, item: TokenStream) -> 
         if let Some(schema) = &cx.schema {
             check_sdl(&target, &f, schema, &item_fn.sig.ident, &mut errors);
         }
+        if target.site() == Site::Resolver {
+            misplaced_stream(marker, &target, &f, cx.schema.as_ref(), &mut errors);
+        }
         if let Some(plan) = plan_registration(&target, &f, &mut errors, ret) {
             registered = Some((target, f, plan));
         }
     } else {
         // Still check (and strip) the parameters, so every problem is
         // reported at once and the function itself compiles.
+        // A returned stream is not reported: whether `stream` was meant is
+        // in the arguments (`NoSpuriousTargetError`).
         func::parse(&mut item_fn.sig, marker.fallback_site(), &mut errors);
     }
     let krate = cx.krate;
@@ -1321,5 +1592,181 @@ pub(crate) fn function(marker: Marker, attr: TokenStream, item: TokenStream) -> 
         }
         #tracking
         #errs
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The naming table of `spec/AttrArgs.tla` (`NamingOutcome`) for the
+    /// markers, through the real `target`: every positional list of up to
+    /// two symbols x 0..2 `name = ".."` x a default type or not, for
+    /// `#[query]` (as `#[mutation]`), `#[subscription]` and `#[resolver]`
+    /// (the helpers share `decide_naming`, pinned in `forms`).
+    #[test]
+    fn naming_rows_agree_with_the_model() {
+        let syms = ["str", "T", "dot", "stream"];
+        let mut lists: Vec<Vec<&str>> = vec![vec![]];
+        for a in syms {
+            lists.push(vec![a]);
+            for b in syms {
+                lists.push(vec![a, b]);
+            }
+        }
+        let markers = [
+            ("query", Marker::Query),
+            ("query", Marker::Mutation),
+            ("subscription", Marker::Subscription),
+            ("resolver", Marker::Resolver),
+        ];
+        let mut rows = 0;
+        for (m, marker) in markers {
+            for npos in &lists {
+                for name_n in 0..=2 {
+                    for dflt in [false, true] {
+                        rows += 1;
+                        let want = model(m, npos, name_n, dflt);
+                        let mut tokens = TokenStream::new();
+                        for (i, sym) in npos.iter().enumerate() {
+                            if i > 0 {
+                                tokens.extend(quote!(,));
+                            }
+                            tokens.extend(match *sym {
+                                "str" => quote!("x"),
+                                "T" => quote!(Product),
+                                "dot" => quote!(Product.reviews),
+                                _ => quote!(stream),
+                            });
+                        }
+                        for i in 0..name_n {
+                            if i > 0 || !npos.is_empty() {
+                                tokens.extend(quote!(,));
+                            }
+                            tokens.extend(quote!(name = "n"));
+                        }
+                        let args = Args::parse_tokens(tokens).expect("parses");
+                        let cx = Context {
+                            krate: CratePath::Default,
+                            schema: None,
+                            default_type: dflt.then(|| format_ident!("Default")),
+                        };
+                        let got = target(marker, &args, &format_ident!("f"), &cx, false)
+                            .ok()
+                            .map(|t| match t {
+                                Target::Root { field, stream, .. } => {
+                                    (src(&field), stream.is_some(), "none")
+                                }
+                                Target::Field {
+                                    ty, field, stream, ..
+                                } => (
+                                    src(&field),
+                                    stream.is_some(),
+                                    if ty == "Default" { "default" } else { "pos" },
+                                ),
+                                Target::Entity { .. } => unreachable!(),
+                            });
+                        assert_eq!(got, want, "{m} {npos:?} name={name_n} default={dflt}");
+                        // The rules, on the real result.
+                        if let Some((_, stream, ty)) = got {
+                            assert_eq!(
+                                stream,
+                                m != "subscription" && npos.contains(&"stream"),
+                                "StreamHonoured / StreamOnlyWhereItStreams: {m} {npos:?}"
+                            );
+                            assert!(
+                                ty != "pos" || npos[0] != "stream",
+                                "StreamIsNeverAType: {m} {npos:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(rows, 4 * 21 * 3 * 2);
+    }
+
+    /// `Hint` in `spec/Expansion.tla`, row by row, with its rules.
+    #[test]
+    fn stream_hint_agrees_with_the_model() {
+        use StreamHint as H;
+        use StreamedField as F;
+        let rows = [
+            (F::Unknown, H::Either),
+            (F::List, H::AddStream),
+            (F::SubscriptionRoot, H::Reported),
+            (F::Single, H::OneValue),
+        ];
+        for (field, want) in rows {
+            let hint = decide_stream_hint(field);
+            assert_eq!(hint, want, "{field:?}");
+            assert!(hint != H::AddStream || field == F::List);
+            assert!(hint != H::OneValue || field == F::Single);
+            assert!(field == F::Unknown || hint != H::Either);
+            assert!(field != F::SubscriptionRoot || hint == H::Reported);
+        }
+    }
+
+    fn src(field: &str) -> &'static str {
+        match field {
+            "x" | "reviews" => "pos",
+            "n" => "name",
+            "f" => "default",
+            other => panic!("unexpected field {other}"),
+        }
+    }
+
+    /// `NamingOutcome` of `spec/AttrArgs.tla`, transcribed: (src, stream,
+    /// ty) or `None` for an error.
+    fn model(
+        marker: &str,
+        npos: &[&str],
+        name_n: usize,
+        dflt: bool,
+    ) -> Option<(&'static str, bool, &'static str)> {
+        let streams = matches!(marker, "query" | "resolver");
+        let max = if streams { 2 } else { 1 };
+        if name_n > 1 || npos.len() > max {
+            return None;
+        }
+        let (p1, stream) = if streams {
+            match npos {
+                [] => ("none", false),
+                ["stream"] => ("none", true),
+                [a] => (*a, false),
+                [a, "stream"] if *a != "stream" => (*a, true),
+                _ => return None,
+            }
+        } else {
+            match npos.first() {
+                None => ("none", false),
+                Some(&"stream") => ("T", false),
+                Some(a) => (*a, false),
+            }
+        };
+        let named = name_n > 0;
+        if marker == "resolver" {
+            let ty = if matches!(p1, "T" | "dot") {
+                "pos"
+            } else {
+                "default"
+            };
+            match p1 {
+                "dot" if named => None,
+                "dot" => Some(("pos", stream, ty)),
+                "str" => None,
+                "none" if !dflt => None,
+                _ if named => Some(("name", stream, ty)),
+                _ => Some(("default", stream, ty)),
+            }
+        } else {
+            match p1 {
+                "str" if named => None,
+                "str" => Some(("pos", stream, "none")),
+                "T" | "dot" => None,
+                _ if named => Some(("name", stream, "none")),
+                _ => Some(("default", stream, "none")),
+            }
+        }
     }
 }

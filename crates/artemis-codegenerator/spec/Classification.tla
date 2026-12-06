@@ -15,8 +15,9 @@
 \*              spec or uses `@key` / `@extends`): the same test in the
 \*              generator (model.rs `federated`) and the server
 \*              (sdl.rs `federation_detected`)
-\*   mode       Config::resolve / resolve_async / property for the field
-\*              (or `Type.*`), or none
+\*   mode       Config::resolve / resolve_async / property / list_stream /
+\*              list_stream_async for the field (or `Type.*`, not for the
+\*              async-list modes), or none
 \*   shape      the field's type: T!, T, [T!]!, [T]
 \*   cycle      the field's named type is in its parent's strongly
 \*              connected component of by-value containment
@@ -24,14 +25,15 @@
 \* builder calls the generated registration makes.
 
 Roots == {"none", "query", "mutation", "subscription"}
-Modes == {"none", "resolve", "async", "property"}
+Modes == {"none", "resolve", "async", "property", "stream", "streamAsync"}
+StreamModes == {"stream", "streamAsync"}
 Shapes == {"T!", "T", "[T!]!", "[T]"}
 
 VARIABLES root, args, ext, federated, mode, shape, cycle,
-          configError, role, isAsync, boxed, resolver, defaulted
+          configError, role, isAsync, streamed, boxed, resolver, defaulted
 
 vars == <<root, args, ext, federated, mode, shape, cycle,
-          configError, role, isAsync, boxed, resolver, defaulted>>
+          configError, role, isAsync, streamed, boxed, resolver, defaulted>>
 
 IsList(s) == s \in {"[T!]!", "[T]"}
 
@@ -39,8 +41,11 @@ IsList(s) == s \in {"[T!]!", "[T]"}
 \* subgraph (outside one the server treats it as any other directive).
 GenExternal == ext /\ federated
 
-\* `validate_config`: `property` on any root type is an error.
-ConfigErr == mode = "property" /\ root # "none"
+\* `validate_config`: `property` on any root type is an error, and so is
+\* an async-list mode on a field that is not a list or of the
+\* subscription root (whose fields are subscribe resolvers).
+ConfigErr == \/ (mode = "property" /\ root # "none")
+             \/ (mode \in StreamModes /\ (~IsList(shape) \/ root = "subscription"))
 
 \* `classify`: every root field is a method (the subscription root too:
 \* the server requires a subscribe resolver for each of its fields, so its
@@ -50,7 +55,7 @@ ConfigErr == mode = "property" /\ root # "none"
 \* mode, then "no arguments, or @external".
 Role ==
     CASE root # "none" -> "method"
-      [] mode \in {"resolve", "async"} -> "method"
+      [] mode \in {"resolve", "async"} \cup StreamModes -> "method"
       [] mode = "property" -> "struct"
       [] ~args \/ GenExternal -> "struct"
       [] OTHER -> "method"
@@ -60,7 +65,10 @@ Init ==
     /\ mode \in Modes /\ shape \in Shapes /\ cycle \in BOOLEAN
     /\ configError = ConfigErr
     /\ role = Role
-    /\ isAsync = (Role = "method" /\ mode = "async")
+    /\ isAsync = (Role = "method" /\ mode \in {"async", "streamAsync"})
+    \* an async-list method returns the stream of the list's items and is
+    \* registered with `list_stream` / `list_stream_async`
+    /\ streamed = (Role = "method" /\ mode \in StreamModes)
     \* find_boxes: a containment edge (a struct field, not a list) inside
     \* a component is boxed
     /\ boxed = (Role = "struct" /\ cycle /\ ~IsList(shape))
@@ -75,8 +83,13 @@ Spec == Init /\ [][Next]_vars
 -----------------------------------------------------------------------------
 \* artemis-server: `is_external` only in a federated build.
 ServerExternal == ext /\ federated
-\* `check_required` with the default requirements.
+\* `check_required` with the default requirements (an async-list resolver
+\* counts as the field's resolver).
 Required == ~ServerExternal /\ (root # "none" \/ args)
+\* The server's verification of a `list_stream` registration: the field is
+\* a list (`check_list`) and not of the subscription root
+\* (`check_field_kind`).
+ServerAcceptsStream == IsList(shape) /\ root # "subscription"
 
 \* The generated registration passes the server's startup verification.
 RequiredIsRegistered == ~configError => (Required => (resolver \/ defaulted))
@@ -85,7 +98,12 @@ ModeHonoured ==
     ~configError =>
         /\ (mode \in {"resolve", "async"} => role = "method")
         /\ (mode = "property" => role = "struct")
-AsyncHonoured == role = "method" => (isAsync <=> mode = "async")
+        /\ (mode \in StreamModes => (role = "method" /\ streamed))
+AsyncHonoured == role = "method" => (isAsync <=> mode \in {"async", "streamAsync"})
+\* Only what the server accepts is registered with `list_stream*`, and
+\* only when configured.
+StreamAccepted == ~configError => (streamed => ServerAcceptsStream)
+StreamOnlyConfigured == streamed => mode \in StreamModes
 \* One registration per field.
 NeverBoth == ~(resolver /\ defaulted)
 \* A struct field is read from a parent value; roots have none.
@@ -100,4 +118,7 @@ ProbeDefaulted == ~defaulted
 ProbeSubscription == ~(role = "method" /\ root = "subscription")
 ProbeExternalStruct == ~(role = "struct" /\ ext /\ federated /\ args)
 ProbeBoxed == ~boxed
+ProbeStreamRoot == ~(streamed /\ root = "query" /\ isAsync)
+ProbeStreamObject == ~(streamed /\ root = "none" /\ args)
+ProbeStreamRejected == ~(configError /\ mode = "stream" /\ IsList(shape))
 =============================================================================
