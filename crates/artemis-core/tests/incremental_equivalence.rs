@@ -282,6 +282,11 @@ fn defers_with_resolvers_single_leaf_and_async() {
         "{ syncItems { id ... @defer { syncName } } }",
         "{ s ... @defer { a: syncField b: syncField } }",
         "{ s ... @defer { syncField ... @defer { asyncField } } }",
+        // Resolver-free fields whose objects have resolvers below them:
+        // not a resolver-free group (type-level resolvers of `Item`).
+        "{ s ... @defer { item { asyncName } } }",
+        "{ s ... @defer { item { id syncName } itemNN { asyncNN: asyncName } } }",
+        "{ s ... @defer { items { ... on Item { asyncName } } } }",
     ] {
         chk(q);
     }
