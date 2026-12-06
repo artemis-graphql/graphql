@@ -1,2 +1,8 @@
 type Query { hello: String }
-type Subscription { ticks: Int! }
+type Subscription {
+  ticks: Int!
+  countdown(from: Int!): Int!
+  words(prefix: String): String
+  guarded(token: String!): Int!
+  me: String
+}

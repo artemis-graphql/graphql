@@ -127,7 +127,9 @@ pub use registration::Registration;
 /// The `artemis-macros` proc macros (with the `macros` feature): see the
 /// `artemis-macros` documentation.
 #[cfg(feature = "macros")]
-pub use artemis_macros::{Enum, InputObject, Scalar, entity, mutation, query, resolver, resolvers};
+pub use artemis_macros::{
+    Enum, InputObject, Scalar, entity, mutation, query, resolver, resolvers, subscription,
+};
 pub use resolver::{MapResult, PropertyResolver};
 pub use server::{Request, Response, Server};
 pub use subscription::{EventStream, IntoEvent, ResponseStream};

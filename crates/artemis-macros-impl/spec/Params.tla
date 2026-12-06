@@ -12,7 +12,9 @@
 \* order). A batch takes exactly one keys parameter (`registration_call`,
 \* src/item.rs). The generated call is `body` for the resolver, single
 \* and batch sites and `entity_loader_closure` for the dataloader-backed
-\* site, as before.
+\* site, as before. The subscription site (`#[subscription]`, a subscribe
+\* resolver) classifies like a resolver but has no parent value: its call
+\* passes every resolver role except `Parent`.
 \*
 \* Pinned by func::tests::classification_agrees_with_the_model (every
 \* site x helper x type), func::tests::uses_agree_with_the_model (every
@@ -23,7 +25,7 @@
 \* no `FromValue`) are spanned on the parameter's type and not modelled.
 EXTENDS Integers, Sequences, FiniteSets
 
-Sites == {"resolver", "single", "batch", "loader"}
+Sites == {"resolver", "subscription", "single", "batch", "loader"}
 Helpers == {"none", "arg", "key", "data", "loader", "parent", "ctx"}
 \* CtxV `Ctx<'_>`, CtxR `&Ctx<'_>`, ECtx `EntityCtx<'_>` (Copy), RepV
 \* `Representation`, RepR `&Representation`, VecRep `Vec<Representation>`,
@@ -36,7 +38,7 @@ VARIABLES site, p1, p2, r1, r2, accepted
 
 vars == <<site, p1, p2, r1, r2, accepted>>
 
-IsEntity(s) == s /= "resolver"
+IsEntity(s) == s \notin {"resolver", "subscription"}
 
 \* `context`.
 Context(s, t) ==
@@ -73,8 +75,9 @@ Keys(a, b) == (IF a \in {"Input", "Reps"} THEN 1 ELSE 0) + (IF b \in {"Input", "
 SiteOk(s, a, b) == s /= "batch" \/ Keys(a, b) = 1
 
 \* Site::admits: a dataloader-backed entity's key closure only receives
-\* key fields.
-Admit(s, r) == IF r = "err" \/ (s = "loader" /\ r /= "Input") THEN "err" ELSE r
+\* key fields; a subscribe resolver has no parent value.
+Admit(s, r) == IF r = "err" \/ (s = "loader" /\ r /= "Input")
+                  \/ (s = "subscription" /\ r = "Parent") THEN "err" ELSE r
 
 \* Use::of and Uses::take: the uses so far are, per value, "none",
 \* "borrowed" or "moved"; a value is moved only if unused, and used only
@@ -112,6 +115,7 @@ Spec == Init /\ [][Next]_vars
 \* The roles the generated call passes as arguments at each site.
 Supplied(s) ==
     IF s = "loader" THEN {"Input"}
+    ELSE IF s = "subscription" THEN {"Input", "CtxV", "CtxR", "Data", "Loader"}
     ELSE {"Input", "CtxV", "CtxR", "ECtx", "RepV", "RepR", "Reps", "Data", "Loader", "Parent"}
 
 \* Uses of the closure's context / representation(s) in the call. A
@@ -130,6 +134,7 @@ MovedAtMostOnce == accepted => (Moves(r1) \cap UsesOf(r2) = {} /\ Moves(r2) \cap
 
 Probe(s) == ~(accepted /\ site = s)
 ProbeResolver == Probe("resolver")
+ProbeSubscription == Probe("subscription")
 ProbeSingle == Probe("single")
 ProbeBatch == Probe("batch")
 ProbeLoader == Probe("loader")
@@ -137,5 +142,6 @@ ProbeTwoBorrows == ~(accepted /\ r1 = "CtxR" /\ r2 = "CtxR")
 ProbeRepAndInput == ~(accepted /\ r1 = "RepV" /\ r2 = "Input")
 ProbeLoaderTwoKeys == ~(accepted /\ site = "loader" /\ r1 = "Input" /\ r2 = "Input")
 ProbeRejectedLoaderCtx == ~(site = "loader" /\ r1 = "ECtx" /\ r2 = "Input" /\ ~accepted)
+ProbeRejectedSubscriptionParent == ~(site = "subscription" /\ r1 = "Parent" /\ ~accepted)
 ProbeRejectedDoubleMove == ~(r1 = "CtxR" /\ r2 = "CtxV" /\ ~accepted /\ Kept1 /= "err")
 =============================================================================

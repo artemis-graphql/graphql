@@ -1,5 +1,5 @@
 //! `#[resolvers]` on impl blocks and `#[query]` / `#[mutation]` /
-//! `#[resolver]` / `#[entity]` on functions: targets, SDL checks and the
+//! `#[subscription]` / `#[resolver]` / `#[entity]` on functions: targets, SDL checks and the
 //! generated registration code.
 
 use std::collections::HashMap;
@@ -30,6 +30,8 @@ pub enum Marker {
     Query,
     /// `#[mutation]`.
     Mutation,
+    /// `#[subscription]`: a subscribe resolver.
+    Subscription,
     /// `#[resolver]`.
     Resolver,
     /// `#[entity]`.
@@ -42,6 +44,8 @@ impl Marker {
             Some(Self::Query)
         } else if ident == "mutation" {
             Some(Self::Mutation)
+        } else if ident == "subscription" {
+            Some(Self::Subscription)
         } else if ident == "resolver" {
             Some(Self::Resolver)
         } else if ident == "entity" {
@@ -56,6 +60,7 @@ impl Marker {
     const fn fallback_site(self) -> Site {
         match self {
             Self::Entity => Site::EntitySingle,
+            Self::Subscription => Site::Subscription,
             Self::Query | Self::Mutation | Self::Resolver => Site::Resolver,
         }
     }
@@ -64,6 +69,7 @@ impl Marker {
         match self {
             Self::Query => "#[query]",
             Self::Mutation => "#[mutation]",
+            Self::Subscription => "#[subscription]",
             Self::Resolver => "#[resolver]",
             Self::Entity => "#[entity]",
         }
@@ -102,6 +108,10 @@ enum EntityMode {
 impl Target {
     fn site(&self) -> Site {
         match self {
+            Self::Root {
+                root: Root::Subscription,
+                ..
+            } => Site::Subscription,
             Self::Root { .. } | Self::Field { .. } => Site::Resolver,
             Self::Entity { mode, .. } => match mode {
                 EntityMode::Single => Site::EntitySingle,
@@ -121,6 +131,7 @@ impl Target {
                     .unwrap_or_else(|| match root {
                         Root::Query => "Query".to_owned(),
                         Root::Mutation => "Mutation".to_owned(),
+                        Root::Subscription => "Subscription".to_owned(),
                     });
                 format!("{ty}.{field}")
             }
@@ -169,7 +180,7 @@ fn target(
     let first = args.positional.first();
     let key_span = |key: &str| args.get(key).map_or_else(Span::call_site, |n| n.key.span());
     match marker {
-        Marker::Query | Marker::Mutation => {
+        Marker::Query | Marker::Mutation | Marker::Subscription => {
             let allowed: &[&str] = if free {
                 &["name", "schema", "crate"]
             } else {
@@ -206,10 +217,10 @@ fn target(
                     ));
                 }
             };
-            let root = if marker == Marker::Query {
-                Root::Query
-            } else {
-                Root::Mutation
+            let root = match marker {
+                Marker::Query => Root::Query,
+                Marker::Mutation => Root::Mutation,
+                _ => Root::Subscription,
             };
             Ok(Target::Root { root, field, span })
         }
@@ -415,9 +426,9 @@ fn check_sdl(target: &Target, f: &Func, schema: &Schema, sig_ident: &Ident, erro
                     *ty_span,
                     format!(
                         "`{ty}` is the subscription root: its fields take a subscribe resolver \
-                         returning a stream of events, which these macros do not generate; \
-                         register it with `ServerBuilder::subscription` (and map events with \
-                         `ServerBuilder::subscription_event`)"
+                         returning a stream of events, not a field resolver; use \
+                         `#[subscription]` (or `#[subscription(\"{field}\")]`) on a function \
+                         returning the stream"
                     ),
                 );
                 return;
@@ -475,12 +486,47 @@ fn check_sdl(target: &Target, f: &Func, schema: &Schema, sig_ident: &Ident, erro
             );
         }
     }
-    // Return type.
-    if let Some(ty) = f.output.value_type()
+    // Return type: a subscription's is its stream's events, when visible.
+    let subscription = matches!(
+        target,
+        Target::Root {
+            root: Root::Subscription,
+            ..
+        }
+    );
+    if subscription {
+        check_events(target, f, field, schema, errors);
+    } else if let Some(ty) = f.output.value_type()
         && let Err(e) = check::output(index, &field.ty, &Shape::of(ty))
     {
         let coord = target.coordinate(Some(schema));
         errors.spanned(ty, format!("`{coord}` returns `{}`: {e}", field.ty));
+    }
+}
+
+/// A subscription's events against its field's type: the stream's item
+/// (`impl Stream<Item = T>`, or `Result<T, E>` items) when the macro can see
+/// it. A named stream type is left to rustc and the server.
+fn check_events(
+    target: &Target,
+    f: &Func,
+    field: &FieldInfo,
+    schema: &Schema,
+    errors: &mut Errors,
+) {
+    let Some(stream) = f.output.value_type() else {
+        return;
+    };
+    let Some(item) = func::stream_item(stream) else {
+        return;
+    };
+    let event = crate::types::unwrap_first_arg(item, "Result").unwrap_or(item);
+    if let Err(e) = check::output(&schema.index, &field.ty, &Shape::of(event)) {
+        let coord = target.coordinate(Some(schema));
+        errors.spanned(
+            event,
+            format!("the events of `{coord}` are `{}`: {e}", field.ty),
+        );
     }
 }
 
@@ -564,6 +610,18 @@ fn plan_registration(
     ret_span: Span,
 ) -> Option<RegistrationPlan> {
     match target {
+        Target::Root {
+            root: Root::Subscription,
+            ..
+        } if matches!(f.output, func::Output::Unit) => {
+            errors.at(
+                ret_span,
+                "a #[subscription] function returns the subscription's source stream: \
+                 `impl Stream<Item = T>` (or `Result<impl Stream<Item = T>, E>`), whose items \
+                 are the events (`T`, or `Result<T, E>` to end with an error)",
+            );
+            None
+        }
         Target::Root { .. } | Target::Field { .. } => Some(RegistrationPlan::Standard),
         Target::Entity { mode, .. } => match mode {
             EntityMode::Single => Some(RegistrationPlan::Standard),
@@ -663,6 +721,8 @@ fn emit_registration_chain(
                 (Root::Query, true) => "try_query_async",
                 (Root::Mutation, false) => "mutation",
                 (Root::Mutation, true) => "try_mutation_async",
+                (Root::Subscription, false) => "subscription",
+                (Root::Subscription, true) => "try_subscription_async",
             };
             emit::ident(out, method, cs);
             emit::group(out, Delimiter::Parenthesis, cs, |args| {

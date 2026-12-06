@@ -57,6 +57,11 @@ pub fn mutation(attr: TokenStream, item: TokenStream) -> TokenStream {
     item::function(Marker::Mutation, attr, item)
 }
 
+/// `#[subscription]` on a function.
+pub fn subscription(attr: TokenStream, item: TokenStream) -> TokenStream {
+    item::function(Marker::Subscription, attr, item)
+}
+
 /// `#[resolver]` on a function.
 pub fn resolver(attr: TokenStream, item: TokenStream) -> TokenStream {
     item::function(Marker::Resolver, attr, item)
