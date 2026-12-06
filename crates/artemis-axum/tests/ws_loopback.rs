@@ -257,6 +257,48 @@ async fn client_complete_and_disconnects_release_sources() {
     settle(&probe).await;
 }
 
+/// Regression (`spec/asis/WsDriverAsIs.tla`, `PeerCloseAnswered`): a
+/// client's close frame was never answered — the connection dropped the
+/// socket at once, before the reply axum's WebSocket had queued was
+/// flushed, so the client saw `ResetWithoutClosingHandshake` (a browser, an
+/// unclean close with `1006`). RFC 6455 §5.5.1: "If an endpoint receives a
+/// Close frame and did not previously send a Close frame, the endpoint MUST
+/// send a Close frame in response". Its operations are still cancelled.
+#[tokio::test]
+async fn a_client_close_frame_is_answered() {
+    let (server, probe) = server();
+    let addr = serve(GraphQLWs::new(server)).await;
+    let (mut client, _) = open(addr, Some(PROTOCOL)).await;
+    send(&mut client, r#"{"type":"connection_init"}"#).await;
+    expect_text(&mut client, r#"{"type":"connection_ack"}"#).await;
+    send(
+        &mut client,
+        r#"{"id":"f","type":"subscribe","payload":{"query":"subscription { feed }"}}"#,
+    )
+    .await;
+    while probe.feeds() < 1 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    client
+        .send(Message::Close(Some(
+            tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                code: CloseCode::Normal,
+                reason: "bye".into(),
+            },
+        )))
+        .await
+        .unwrap();
+    match recv(&mut client).await {
+        Message::Close(Some(frame)) => assert_eq!(frame.code, CloseCode::Normal),
+        other => panic!("expected the close reply, got {other:?}"),
+    }
+    let end = tokio::time::timeout(Duration::from_secs(10), client.next())
+        .await
+        .expect("the server closes the TCP connection");
+    assert!(end.is_none(), "{end:?}");
+    settle(&probe).await;
+}
+
 #[tokio::test]
 async fn graceful_shutdown_closes_with_1001() {
     let (server, probe) = server();

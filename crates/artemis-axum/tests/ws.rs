@@ -345,6 +345,30 @@ mod ping_pong {
         )
         .await;
     }
+
+    /// Regression (`spec/asis/WsDriverAsIs.tla`, `ControlBounded`): a
+    /// client that stopped reading got a keep-alive `ping` queued every
+    /// interval, forever. A `ping` is no longer queued while the previous
+    /// one is unsent.
+    #[tokio::test(start_paused = true)]
+    async fn keep_alive_queues_one_ping_for_a_client_that_does_not_read() {
+        let (ws, _) = ws();
+        let ws = ws.keep_alive(Some(Duration::from_secs(1)));
+        // The socket holds one message: the ack fills it.
+        let conn = connect_with(&ws, 1);
+        conn.send(r#"{"type":"connection_init"}"#);
+        tokio::time::sleep(Duration::from_secs(100)).await;
+        conn.expect(r#"{"type":"connection_ack"}"#).await;
+        conn.expect(r#"{"type":"ping"}"#).await;
+        // Nothing else was queued: the next message is a reply to ours.
+        conn.send(r#"{"type":"ping","payload":{"sync":true}}"#);
+        conn.expect(r#"{"type":"pong","payload":{"sync":true}}"#)
+            .await;
+        // Pings resume at the interval once the client reads.
+        let at = tokio::time::Instant::now();
+        conn.expect(r#"{"type":"ping"}"#).await;
+        assert!(at.elapsed() <= Duration::from_secs(1));
+    }
 }
 
 mod operations {

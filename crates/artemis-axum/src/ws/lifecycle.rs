@@ -86,6 +86,14 @@ pub(crate) enum Phase {
     /// what was queued before the close frame is flushed, incoming messages
     /// are ignored.
     Closing(CloseKind),
+    /// The client sent a close frame first: every operation is cancelled,
+    /// nothing more is written, and the socket's own reply to the close
+    /// frame (RFC 6455 §5.5.1: "If an endpoint receives a Close frame and
+    /// did not previously send a Close frame, the endpoint MUST send a
+    /// Close frame in response"; axum's WebSocket queues it when it reads
+    /// the frame) is flushed before the socket is released, within the
+    /// close timeout.
+    Answering,
     /// The socket is gone (closed by either side, or failed). Terminal.
     Closed,
 }
@@ -121,14 +129,18 @@ pub(crate) enum Event {
     Invalid,
     /// A message over the size limit (`1009`).
     TooLarge,
-    /// The init timeout expired (armed in `AwaitingInit` only).
+    /// The init timeout expired (armed in `AwaitingInit` only: it is
+    /// dropped when `connection_init` arrives).
     InitTimeout,
-    /// The keep-alive interval elapsed (armed in `Ready` only).
-    KeepAlive,
+    /// The keep-alive interval elapsed (armed in `Ready` only), and whether
+    /// the previous keep-alive `ping` is still queued, unsent.
+    KeepAlive { ping_unsent: bool },
     /// Graceful server shutdown was signalled.
     Shutdown,
-    /// The peer closed the socket (a close frame, end of stream or an
-    /// error).
+    /// The peer sent a close frame.
+    CloseReceived,
+    /// The peer is gone without a close frame (end of stream, or a read
+    /// or write error).
     PeerClosed,
     /// Our close frame was written and flushed (or could not be).
     CloseSent,
@@ -158,18 +170,28 @@ pub(crate) enum Action {
     Close(CloseKind),
     /// Cancel every operation and release the socket.
     Release,
+    /// Cancel every operation, drop what is queued, and flush the socket's
+    /// reply to the peer's close frame.
+    Answer,
 }
 
 /// The connection's transition table. `None` for pairs that cannot happen
 /// (the driver never sends them; it treats one as a bug).
 ///
 /// Every open phase answers `ping`, ignores `pong`, and closes on an
-/// invalid or oversized message, on shutdown and when the peer goes. Before
+/// invalid or oversized message, on shutdown and when the peer goes (a
+/// close frame from the peer is answered: `Answering`). Before
 /// acknowledgement a `subscribe` is `4401` (PROTOCOL.md "Subscribe":
 /// "the server MUST close the socket with 4401: Unauthorized"), a second
 /// `connection_init` is `4429` whether or not the first was acknowledged,
-/// and a `complete` is ignored (no operation can be active). Once closing,
-/// every message is ignored until our close frame is out.
+/// a `complete` is ignored (no operation can be active), and the init
+/// timeout only runs until `connection_init` arrives, not while the init
+/// hook runs (PROTOCOL.md "ConnectionInit": the timeout is for the
+/// `ConnectionInit` message; the reference server's timer checks
+/// `ctx.connectionInitReceived`, `src/server.ts`). A keep-alive `ping` is not queued while the
+/// previous one is unsent (a client that does not read cannot grow the
+/// queue). Once closing or answering, every message is ignored until our
+/// close frame (or the socket's reply) is out.
 #[allow(clippy::match_same_arms)] // one row per protocol rule
 pub(crate) const fn transition(phase: Phase, event: Event) -> Option<(Phase, Action)> {
     use Action as A;
@@ -186,6 +208,7 @@ pub(crate) const fn transition(phase: Phase, event: Event) -> Option<(Phase, Act
         (p, E::TooLarge) if p.is_open() => close(CloseKind::TooBig),
         (p, E::Shutdown) if p.is_open() => close(CloseKind::GoingAway),
         (p, E::PeerClosed) if p.is_open() => (P::Closed, A::Release),
+        (p, E::CloseReceived) if p.is_open() => (P::Answering, A::Answer),
         // Awaiting `connection_init`.
         (P::AwaitingInit, E::Init) => (P::Initialising, A::RunHook),
         (P::AwaitingInit | P::Initialising, E::Subscribe { .. }) => close(CloseKind::Unauthorized),
@@ -218,10 +241,12 @@ pub(crate) const fn transition(phase: Phase, event: Event) -> Option<(Phase, Act
             },
         ) => (P::Ready, A::Start),
         (P::Ready, E::Complete) => (P::Ready, A::Cancel),
-        (P::Ready, E::KeepAlive) => (P::Ready, A::Ping),
-        // Closing: wait for our close frame to go out.
+        (P::Ready, E::KeepAlive { ping_unsent: false }) => (P::Ready, A::Ping),
+        (P::Ready, E::KeepAlive { ping_unsent: true }) => (P::Ready, A::None),
+        // Closing (or answering the peer's close): wait for the close frame
+        // to go out.
         (
-            P::Closing(_),
+            P::Closing(_) | P::Answering,
             E::Init
             | E::Ping
             | E::Pong
@@ -229,9 +254,10 @@ pub(crate) const fn transition(phase: Phase, event: Event) -> Option<(Phase, Act
             | E::Complete
             | E::Invalid
             | E::TooLarge
-            | E::Shutdown,
+            | E::Shutdown
+            | E::CloseReceived,
         ) => (phase, A::None),
-        (P::Closing(_), E::CloseSent | E::PeerClosed) => (P::Closed, A::Release),
+        (P::Closing(_) | P::Answering, E::CloseSent | E::PeerClosed) => (P::Closed, A::Release),
         _ => return None,
     })
 }
@@ -343,6 +369,7 @@ mod tests {
             Phase::AwaitingInit,
             Phase::Initialising,
             Phase::Ready,
+            Phase::Answering,
             Phase::Closed,
         ];
         p.extend(kinds().map(Phase::Closing));
@@ -361,8 +388,10 @@ mod tests {
             Event::Invalid,
             Event::TooLarge,
             Event::InitTimeout,
-            Event::KeepAlive,
+            Event::KeepAlive { ping_unsent: false },
+            Event::KeepAlive { ping_unsent: true },
             Event::Shutdown,
+            Event::CloseReceived,
             Event::PeerClosed,
             Event::CloseSent,
         ];
@@ -390,6 +419,7 @@ mod tests {
             let close = |k| Some((P::Closing(k), A::Close(k)));
             let open = matches!(p, P::AwaitingInit | P::Initialising | P::Ready);
             let acked = p == P::Ready;
+            let ending = matches!(p, P::Closing(_) | P::Answering);
             match e {
                 // Any open phase.
                 E::Ping if open => Some((p, A::Pong)),
@@ -398,6 +428,7 @@ mod tests {
                 E::TooLarge if open => close(K::TooBig),
                 E::Shutdown if open => close(K::GoingAway),
                 E::PeerClosed if open => Some((P::Closed, A::Release)),
+                E::CloseReceived if open => Some((P::Answering, A::Answer)),
                 // ConnectionInit
                 E::Init if p == P::AwaitingInit => Some((P::Initialising, A::RunHook)),
                 E::Init if open => close(K::TooManyInits),
@@ -417,11 +448,10 @@ mod tests {
                 E::Complete if open => Some((p, A::None)),
                 // Timers
                 E::InitTimeout if p == P::AwaitingInit => close(K::InitTimeout),
-                E::KeepAlive if acked => Some((p, A::Ping)),
-                // Closing
-                E::CloseSent | E::PeerClosed if matches!(p, P::Closing(_)) => {
-                    Some((P::Closed, A::Release))
-                }
+                E::KeepAlive { ping_unsent: false } if acked => Some((p, A::Ping)),
+                E::KeepAlive { ping_unsent: true } if acked => Some((p, A::None)),
+                // Closing, answering
+                E::CloseSent | E::PeerClosed if ending => Some((P::Closed, A::Release)),
                 E::Init
                 | E::Ping
                 | E::Pong
@@ -430,7 +460,8 @@ mod tests {
                 | E::Invalid
                 | E::TooLarge
                 | E::Shutdown
-                    if matches!(p, P::Closing(_)) =>
+                | E::CloseReceived
+                    if ending =>
                 {
                     Some((p, A::None))
                 }
@@ -444,13 +475,14 @@ mod tests {
                 defined += usize::from(spec(p, e).is_some());
             }
         }
-        assert_eq!(phases().len(), 14);
-        assert_eq!(events().len(), 18);
-        // AwaitingInit: 6 common + Init + 4 Subscribe + Complete + InitTimeout;
-        // Initialising: 6 + Init + 3 hook + 4 Subscribe + Complete;
-        // Ready: 6 + Init + 4 Subscribe + Complete + KeepAlive;
-        // Closing(k): 11 ignored (Subscribe ×4) + CloseSent + PeerClosed.
-        assert_eq!(defined, 13 + 15 + 13 + 10 * 13);
+        assert_eq!(phases().len(), 15);
+        assert_eq!(events().len(), 20);
+        // AwaitingInit: 7 common + Init + 4 Subscribe + Complete + InitTimeout;
+        // Initialising: 7 + Init + 3 hook + 4 Subscribe + Complete;
+        // Ready: 7 + Init + 4 Subscribe + Complete + 2 KeepAlive;
+        // Closing(k) and Answering: 12 ignored (Subscribe ×4) + CloseSent +
+        // PeerClosed.
+        assert_eq!(defined, 14 + 16 + 15 + 11 * 14);
     }
 
     /// Nothing leaves `Closed`, every `Closing` ends in `Closed`, and the

@@ -111,6 +111,8 @@ struct Connection<S> {
     close_timer: Option<Pin<Box<Sleep>>>,
     close_written: bool,
     needs_flush: bool,
+    /// A keep-alive `ping` is in `control`, not written yet.
+    ping_unsent: bool,
 }
 
 impl<S, E> Connection<S>
@@ -139,6 +141,7 @@ where
             close_timer: None,
             close_written: false,
             needs_flush: false,
+            ping_unsent: false,
         }
     }
 
@@ -153,6 +156,16 @@ where
         match action {
             Action::Close(kind) => self.begin_close(kind, None),
             Action::Release => self.cancel_all(),
+            Action::Answer => {
+                // Nothing more is written (axum's WebSocket refuses writes
+                // once it read a close frame); flushing sends the reply it
+                // queued.
+                self.cancel_all();
+                self.control.clear();
+                self.close = None;
+                self.needs_flush = true;
+                self.close_timer = Some(Box::pin(tokio::time::sleep(CLOSE_TIMEOUT)));
+            }
             _ => {}
         }
         action
@@ -260,12 +273,16 @@ where
             && let Some(keep_alive) = &mut self.keep_alive
             && keep_alive.poll_tick(cx).is_ready()
         {
-            if self.on(Event::KeepAlive) == Action::Ping {
-                self.control.push_back(message::ping(None));
+            let event = Event::KeepAlive {
+                ping_unsent: self.ping_unsent,
+            };
+            if self.on(event) == Action::Ping {
+                self.control.push_back(message::PING.to_owned());
+                self.ping_unsent = true;
             }
             progress = true;
         }
-        if matches!(self.phase, Phase::Closing(_))
+        if matches!(self.phase, Phase::Closing(_) | Phase::Answering)
             && let Some(timer) = &mut self.close_timer
             && timer.as_mut().poll(cx).is_ready()
         {
@@ -280,6 +297,16 @@ where
     /// Write what is queued: control replies, then operation frames, then
     /// (when closing) the close frame; flush when idle.
     fn poll_write(&mut self, cx: &mut Context<'_>) -> bool {
+        if self.phase == Phase::Answering {
+            // Only the socket's reply to the peer's close frame goes out.
+            return match Pin::new(&mut self.socket).poll_flush(cx) {
+                Poll::Ready(_) => {
+                    self.on(Event::CloseSent);
+                    true
+                }
+                Poll::Pending => false,
+            };
+        }
         let mut progress = false;
         loop {
             let closing = matches!(self.phase, Phase::Closing(_));
@@ -299,6 +326,9 @@ where
                 Poll::Ready(Ok(())) => {}
             }
             let message = if let Some(text) = self.control.pop_front() {
+                if self.ping_unsent && text == message::PING {
+                    self.ping_unsent = false;
+                }
                 Message::Text(text.into())
             } else if let Some(frame) = self.pending.take() {
                 if let Some(text) = self.accept_frame(frame) {
@@ -375,7 +405,7 @@ where
             // WebSocket-level pings are answered by the socket itself.
             Message::Ping(_) | Message::Pong(_) => return,
             Message::Close(_) => {
-                self.on(Event::PeerClosed);
+                self.on(Event::CloseReceived);
                 return;
             }
         };
@@ -394,6 +424,8 @@ where
             }
             Ok(ClientMessage::ConnectionInit(payload)) => {
                 if self.on(Event::Init) == Action::RunHook {
+                    // The init timeout is over (PROTOCOL.md "ConnectionInit").
+                    self.init_timer = None;
                     self.run_hook(payload);
                 }
             }

@@ -167,6 +167,8 @@ mod params;
 mod rejection;
 mod response;
 mod service;
+#[cfg(any(feature = "sse", feature = "ws"))]
+mod shutdown;
 #[cfg(feature = "sse")]
 mod sse;
 #[cfg(feature = "ws")]
@@ -179,3 +181,5 @@ pub use response::GraphQLResponse;
 #[cfg(feature = "sse")]
 pub use service::DEFAULT_SSE_KEEP_ALIVE;
 pub use service::{DEFAULT_BODY_LIMIT, GraphQL};
+#[cfg(any(feature = "sse", feature = "ws"))]
+pub use shutdown::Shutdown;
