@@ -39,6 +39,20 @@ pub(crate) struct DeferUsage {
     pub(crate) parent: Option<Usage>,
 }
 
+impl Drop for DeferUsage {
+    fn drop(&mut self) {
+        // Iteratively unwind parent chains so a deeply nested chain of deferred
+        // fragments cannot overflow the stack on drop.
+        let mut cur = self.parent.take();
+        while let Some(arc) = cur {
+            match Arc::try_unwrap(arc) {
+                Ok(mut inner) => cur = inner.parent.take(),
+                Err(_) => break,
+            }
+        }
+    }
+}
+
 /// Shared handle to a [`DeferUsage`], compared by pointer.
 pub(crate) type Usage = Arc<DeferUsage>;
 
@@ -263,13 +277,12 @@ impl Analysis {
             active: false,
         };
         if incremental_allowed(operation) {
-            let mut walker = AnalysisWalker {
+            analysis.active = analyse_iter(
+                &operation.selection_set,
                 fragments,
                 variables,
-                memo: HashMap::new(),
-                out: &mut analysis.subtree_active,
-            };
-            analysis.active = walker.selection_set(&operation.selection_set);
+                &mut analysis.subtree_active,
+            );
         }
         analysis
     }
@@ -280,53 +293,102 @@ impl Analysis {
     }
 }
 
-struct AnalysisWalker<'w, 'd, S> {
-    fragments: &'w HashMap<String, &'d ast::FragmentDefinition, S>,
-    variables: &'w OrderedMap<String, Value>,
-    /// Fragment name → whether it contains an active directive (`false`
-    /// while it is being walked, which also stops cycles).
-    memo: HashMap<&'d str, bool>,
-    out: &'w mut HashSet<usize>,
+enum AnalysisOwner<'d> {
+    Root,
+    Inline,
+    Field(&'d ast::Field, bool),
+    Fragment(&'d str),
 }
 
-impl<'d, S: std::hash::BuildHasher> AnalysisWalker<'_, 'd, S> {
-    fn selection_set(&mut self, ss: &'d ast::SelectionSet) -> bool {
-        let mut any = false;
-        for sel in &ss.selections {
+struct AnalysisFrame<'d> {
+    sels: &'d [ast::Selection],
+    idx: usize,
+    any: bool,
+    owner: AnalysisOwner<'d>,
+}
+
+/// Strictly iterative post-order traversal equivalent to the recursive
+/// `AnalysisWalker`: marks every field whose subtree contains an active
+/// `@defer` or `@stream`, memoising fragments (and breaking cycles with `false`).
+fn analyse_iter<'d, S: std::hash::BuildHasher>(
+    root: &'d ast::SelectionSet,
+    fragments: &HashMap<String, &'d ast::FragmentDefinition, S>,
+    variables: &OrderedMap<String, Value>,
+    out: &mut HashSet<usize>,
+) -> bool {
+    let mut memo: HashMap<&'d str, bool> = HashMap::new();
+    let mut stack: Vec<AnalysisFrame<'d>> = vec![AnalysisFrame {
+        sels: &root.selections,
+        idx: 0,
+        any: false,
+        owner: AnalysisOwner::Root,
+    }];
+
+    while let Some(top) = stack.last_mut() {
+        if let Some(sel) = top.sels.get(top.idx) {
+            top.idx += 1;
             match sel {
                 ast::Selection::Field(field) => {
-                    let mut active = active_stream(field, self.variables).is_some();
-                    if let Some(sub) = &field.selection_set
-                        && self.selection_set(sub)
-                    {
-                        self.out.insert(addr(field));
-                        active = true;
+                    let stream = active_stream(field, variables).is_some();
+                    if let Some(sub) = &field.selection_set {
+                        stack.push(AnalysisFrame {
+                            sels: &sub.selections,
+                            idx: 0,
+                            any: false,
+                            owner: AnalysisOwner::Field(field, stream),
+                        });
+                    } else {
+                        top.any |= stream;
                     }
-                    any |= active;
                 }
                 ast::Selection::InlineFragment(inline) => {
-                    any |= active_defer(&inline.directives, self.variables).is_some();
-                    any |= self.selection_set(&inline.selection_set);
+                    top.any |= active_defer(&inline.directives, variables).is_some();
+                    stack.push(AnalysisFrame {
+                        sels: &inline.selection_set.selections,
+                        idx: 0,
+                        any: false,
+                        owner: AnalysisOwner::Inline,
+                    });
                 }
                 ast::Selection::FragmentSpread(spread) => {
-                    any |= active_defer(&spread.directives, self.variables).is_some();
+                    top.any |= active_defer(&spread.directives, variables).is_some();
                     let name = spread.fragment_name.as_str();
-                    let found = if let Some(&known) = self.memo.get(name) {
-                        known
-                    } else if let Some(frag) = self.fragments.get(name) {
-                        self.memo.insert(frag.name.as_str(), false);
-                        let found = self.selection_set(&frag.selection_set);
-                        self.memo.insert(frag.name.as_str(), found);
-                        found
-                    } else {
-                        false
-                    };
-                    any |= found;
+                    if let Some(&known) = memo.get(name) {
+                        top.any |= known;
+                    } else if let Some(&frag) = fragments.get(name) {
+                        let fname = frag.name.as_str();
+                        memo.insert(fname, false);
+                        stack.push(AnalysisFrame {
+                            sels: &frag.selection_set.selections,
+                            idx: 0,
+                            any: false,
+                            owner: AnalysisOwner::Fragment(fname),
+                        });
+                    }
                 }
             }
+        } else {
+            let finished = stack.pop().expect("checked last_mut");
+            let child_active = match finished.owner {
+                AnalysisOwner::Root => return finished.any,
+                AnalysisOwner::Inline => finished.any,
+                AnalysisOwner::Field(field, stream) => {
+                    if finished.any {
+                        out.insert(addr(field));
+                    }
+                    finished.any | stream
+                }
+                AnalysisOwner::Fragment(name) => {
+                    memo.insert(name, finished.any);
+                    finished.any
+                }
+            };
+            if let Some(parent) = stack.last_mut() {
+                parent.any |= child_active;
+            }
         }
-        any
     }
+    false
 }
 
 /// What field collection needs from the execution.
@@ -366,7 +428,7 @@ pub(crate) fn collect_tagged<'a>(
         },
     };
     for (ss, tag) in inputs {
-        out.collect(env, object_type, ss, tag.as_ref(), None);
+        out.collect(env, object_type, ss, tag.as_ref());
     }
     Collected {
         fields: out.fields,
@@ -404,24 +466,11 @@ impl<'a> VisitedFrags<'a> {
     }
 }
 
-/// The fragments being expanded around a selection set, innermost first
-/// (a list on the call stack: no allocation).
-struct Expanding<'p, 'a> {
-    name: &'a str,
-    outer: Option<&'p Expanding<'p, 'a>>,
-}
-
-impl Expanding<'_, '_> {
-    fn contains(&self, name: &str) -> bool {
-        let mut at = Some(self);
-        while let Some(e) = at {
-            if e.name == name {
-                return true;
-            }
-            at = e.outer;
-        }
-        false
-    }
+struct CollectFrame<'a> {
+    sels: &'a [ast::Selection],
+    idx: usize,
+    tag: Option<Usage>,
+    pushed_frag: bool,
 }
 
 struct Collector<'a> {
@@ -456,125 +505,156 @@ impl<'a> Collector<'a> {
         env: &CollectEnv<'_, 'a>,
         object_type: &ObjectType,
         ss: &'a ast::SelectionSet,
-        tag: Option<&Usage>,
-        expanding: Option<&Expanding<'_, 'a>>,
+        root_tag: Option<&Usage>,
     ) {
-        for sel in &ss.selections {
-            match sel {
-                ast::Selection::Field(field) => {
-                    if !should_include_directives(
-                        env.schema,
-                        env.variables,
-                        env.source,
-                        &field.directives,
-                    ) {
-                        continue;
-                    }
-                    let key = field
-                        .alias
-                        .as_ref()
-                        .map_or_else(|| field.name.as_str(), ast::Name::as_str);
-                    let detail = FieldDetail {
-                        node: field,
-                        tag: tag.cloned(),
-                    };
-                    let existing = if let Some(map) = self.index.as_ref() {
-                        map.get(key).copied()
-                    } else {
-                        self.fields.iter().position(|(k, _)| *k == key)
-                    };
-                    if let Some(pos) = existing {
-                        self.fields[pos].1.push(detail);
-                    } else {
-                        let pos = self.fields.len();
-                        self.fields.push((key, vec![detail]));
-                        if let Some(map) = self.index.as_mut() {
-                            map.insert(key, pos);
-                        } else if self.fields.len() > 12 {
-                            let mut map = HashMap::with_capacity(self.fields.len() * 2);
-                            for (i, (k, _)) in self.fields.iter().enumerate() {
-                                map.insert(*k, i);
-                            }
-                            self.index = Some(map);
-                        }
-                    }
-                }
-                ast::Selection::InlineFragment(inline) => {
-                    if !should_include_directives(
-                        env.schema,
-                        env.variables,
-                        env.source,
-                        &inline.directives,
-                    ) {
-                        continue;
-                    }
-                    if let Some(tc) = &inline.type_condition
-                        && !does_fragment_type_apply(env.schema, object_type, tc.as_str())
-                    {
-                        continue;
-                    }
-                    match self.new_usage(env, &inline.directives, tag) {
-                        Some(usage) => self.collect(
-                            env,
-                            object_type,
-                            &inline.selection_set,
-                            Some(&usage),
-                            expanding,
-                        ),
-                        None => {
-                            self.collect(env, object_type, &inline.selection_set, tag, expanding);
-                        }
-                    }
-                }
-                ast::Selection::FragmentSpread(spread) => {
-                    if !should_include_directives(
-                        env.schema,
-                        env.variables,
-                        env.source,
-                        &spread.directives,
-                    ) {
-                        continue;
-                    }
-                    let name = spread.fragment_name.as_str();
-                    let Some(&frag) = env.fragments.get(name) else {
-                        continue;
-                    };
-                    if !does_fragment_type_apply(
-                        env.schema,
-                        object_type,
-                        frag.type_condition.as_str(),
-                    ) {
-                        continue;
-                    }
-                    // A deferred spread does not consult `visited` (the same
-                    // fragment may be collected again under another defer
-                    // usage), so a spread of a fragment that is being
-                    // expanded here is a cycle (only in a document that was
-                    // not validated): skip it, as `visited` skips a plain
-                    // spread of it. A cycle through a field never reaches
-                    // execution (`fragment_cycles`).
-                    if expanding.is_some_and(|e| e.contains(frag.name.as_str())) {
-                        continue;
-                    }
-                    let inner = Expanding {
-                        name: frag.name.as_str(),
-                        outer: expanding,
-                    };
-                    if let Some(usage) = self.new_usage(env, &spread.directives, tag) {
-                        self.collect(
-                            env,
-                            object_type,
-                            &frag.selection_set,
-                            Some(&usage),
-                            Some(&inner),
-                        );
-                    } else {
-                        if !self.visited.insert(frag.name.as_str()) {
+        let mut expanding: Vec<&'a str> = Vec::new();
+        let mut stack: Vec<CollectFrame<'a>> = Vec::new();
+        let mut cur_sels: &'a [ast::Selection] = &ss.selections;
+        let mut cur_idx = 0usize;
+        let mut cur_tag: Option<Usage> = root_tag.cloned();
+        let mut cur_pushed = false;
+
+        loop {
+            while cur_idx < cur_sels.len() {
+                let sel = &cur_sels[cur_idx];
+                cur_idx += 1;
+                match sel {
+                    ast::Selection::Field(field) => {
+                        if !should_include_directives(
+                            env.schema,
+                            env.variables,
+                            env.source,
+                            &field.directives,
+                        ) {
                             continue;
                         }
-                        self.collect(env, object_type, &frag.selection_set, tag, Some(&inner));
+                        let key = field
+                            .alias
+                            .as_ref()
+                            .map_or_else(|| field.name.as_str(), ast::Name::as_str);
+                        let detail = FieldDetail {
+                            node: field,
+                            tag: cur_tag.clone(),
+                        };
+                        let existing = if let Some(map) = self.index.as_ref() {
+                            map.get(key).copied()
+                        } else {
+                            self.fields.iter().position(|(k, _)| *k == key)
+                        };
+                        if let Some(pos) = existing {
+                            self.fields[pos].1.push(detail);
+                        } else {
+                            let pos = self.fields.len();
+                            self.fields.push((key, vec![detail]));
+                            if let Some(map) = self.index.as_mut() {
+                                map.insert(key, pos);
+                            } else if self.fields.len() > 12 {
+                                let mut map = HashMap::with_capacity(self.fields.len() * 2);
+                                for (i, (k, _)) in self.fields.iter().enumerate() {
+                                    map.insert(*k, i);
+                                }
+                                self.index = Some(map);
+                            }
+                        }
+                    }
+                    ast::Selection::InlineFragment(inline) => {
+                        if !should_include_directives(
+                            env.schema,
+                            env.variables,
+                            env.source,
+                            &inline.directives,
+                        ) {
+                            continue;
+                        }
+                        if let Some(tc) = &inline.type_condition
+                            && !does_fragment_type_apply(env.schema, object_type, tc.as_str())
+                        {
+                            continue;
+                        }
+                        let next_tag = self
+                            .new_usage(env, &inline.directives, cur_tag.as_ref())
+                            .or_else(|| cur_tag.clone());
+                        if cur_idx < cur_sels.len() || cur_pushed {
+                            stack.push(CollectFrame {
+                                sels: cur_sels,
+                                idx: cur_idx,
+                                tag: cur_tag,
+                                pushed_frag: cur_pushed,
+                            });
+                        }
+                        cur_sels = &inline.selection_set.selections;
+                        cur_idx = 0;
+                        cur_tag = next_tag;
+                        cur_pushed = false;
+                    }
+                    ast::Selection::FragmentSpread(spread) => {
+                        if !should_include_directives(
+                            env.schema,
+                            env.variables,
+                            env.source,
+                            &spread.directives,
+                        ) {
+                            continue;
+                        }
+                        let name = spread.fragment_name.as_str();
+                        let Some(&frag) = env.fragments.get(name) else {
+                            continue;
+                        };
+                        if !does_fragment_type_apply(
+                            env.schema,
+                            object_type,
+                            frag.type_condition.as_str(),
+                        ) {
+                            continue;
+                        }
+                        // A deferred spread does not consult `visited` (the same
+                        // fragment may be collected again under another defer
+                        // usage), so a spread of a fragment that is being
+                        // expanded here is a cycle (only in a document that was
+                        // not validated): skip it, as `visited` skips a plain
+                        // spread of it. A cycle through a field never reaches
+                        // execution (`fragment_cycles`).
+                        let fname = frag.name.as_str();
+                        if expanding.contains(&fname) {
+                            continue;
+                        }
+                        let next_tag = if let Some(usage) =
+                            self.new_usage(env, &spread.directives, cur_tag.as_ref())
+                        {
+                            Some(usage)
+                        } else {
+                            if !self.visited.insert(fname) {
+                                continue;
+                            }
+                            cur_tag.clone()
+                        };
+                        if cur_idx < cur_sels.len() || cur_pushed {
+                            stack.push(CollectFrame {
+                                sels: cur_sels,
+                                idx: cur_idx,
+                                tag: cur_tag,
+                                pushed_frag: cur_pushed,
+                            });
+                        }
+                        expanding.push(fname);
+                        cur_sels = &frag.selection_set.selections;
+                        cur_idx = 0;
+                        cur_tag = next_tag;
+                        cur_pushed = true;
                     }
                 }
+            }
+            if cur_pushed {
+                expanding.pop();
+            }
+            match stack.pop() {
+                Some(frame) => {
+                    cur_sels = frame.sels;
+                    cur_idx = frame.idx;
+                    cur_tag = frame.tag;
+                    cur_pushed = frame.pushed_frag;
+                }
+                None => break,
             }
         }
     }

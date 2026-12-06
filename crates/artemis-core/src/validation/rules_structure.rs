@@ -163,40 +163,59 @@ fn collect_subscription_root_fields<'a>(
     selection_set: &'a ast::SelectionSet,
     out: &mut SubscriptionRootFields<'a>,
 ) {
-    for sel in &selection_set.selections {
-        match sel {
-            ast::Selection::Field(field) => {
-                note_conditional(&field.directives, &mut out.conditional);
-                let response_name = field
-                    .alias
-                    .as_ref()
-                    .map_or_else(|| field.name.as_str(), ast::Name::as_str);
-                if out.seen_names.insert(response_name) {
-                    out.fields.push((response_name, field));
+    let mut stack: Vec<&'a [ast::Selection]> = Vec::new();
+    let mut cur: &'a [ast::Selection] = &selection_set.selections;
+    loop {
+        let mut i = 0;
+        while i < cur.len() {
+            let sel = &cur[i];
+            i += 1;
+            match sel {
+                ast::Selection::Field(field) => {
+                    note_conditional(&field.directives, &mut out.conditional);
+                    let response_name = field
+                        .alias
+                        .as_ref()
+                        .map_or_else(|| field.name.as_str(), ast::Name::as_str);
+                    if out.seen_names.insert(response_name) {
+                        out.fields.push((response_name, field));
+                    }
+                }
+                ast::Selection::InlineFragment(inline) => {
+                    note_conditional(&inline.directives, &mut out.conditional);
+                    let applies = inline
+                        .type_condition
+                        .as_ref()
+                        .is_none_or(|tc| ctx.schema.do_types_overlap(root_type, tc.as_str()));
+                    if applies {
+                        if i < cur.len() {
+                            stack.push(&cur[i..]);
+                        }
+                        cur = &inline.selection_set.selections;
+                        i = 0;
+                    }
+                }
+                ast::Selection::FragmentSpread(spread) => {
+                    note_conditional(&spread.directives, &mut out.conditional);
+                    let fname = spread.fragment_name.as_str();
+                    if out.visited_frags.insert(fname)
+                        && let Some(entry) = ctx.fragments.get(fname)
+                        && ctx
+                            .schema
+                            .do_types_overlap(root_type, entry.def.type_condition.as_str())
+                    {
+                        if i < cur.len() {
+                            stack.push(&cur[i..]);
+                        }
+                        cur = &entry.def.selection_set.selections;
+                        i = 0;
+                    }
                 }
             }
-            ast::Selection::InlineFragment(inline) => {
-                note_conditional(&inline.directives, &mut out.conditional);
-                let applies = inline
-                    .type_condition
-                    .as_ref()
-                    .is_none_or(|tc| ctx.schema.do_types_overlap(root_type, tc.as_str()));
-                if applies {
-                    collect_subscription_root_fields(ctx, root_type, &inline.selection_set, out);
-                }
-            }
-            ast::Selection::FragmentSpread(spread) => {
-                note_conditional(&spread.directives, &mut out.conditional);
-                let fname = spread.fragment_name.as_str();
-                if out.visited_frags.insert(fname)
-                    && let Some(entry) = ctx.fragments.get(fname)
-                    && ctx
-                        .schema
-                        .do_types_overlap(root_type, entry.def.type_condition.as_str())
-                {
-                    collect_subscription_root_fields(ctx, root_type, &entry.def.selection_set, out);
-                }
-            }
+        }
+        match stack.pop() {
+            Some(next) => cur = next,
+            None => break,
         }
     }
 }
@@ -229,49 +248,61 @@ fn no_fragment_cycles(ctx: &mut ValidationContext<'_>) {
 }
 
 fn detect_fragment_cycle<'a>(
-    frag_idx: usize,
+    start_idx: usize,
     fragments: &[(&'a str, crate::validation::FragmentEntry<'a>)],
     state: &mut [FragmentVisitState],
     spread_path: &mut Vec<&'a ast::FragmentSpread>,
     errors: &mut Vec<(String, ast::Span)>,
 ) {
-    let spreads = &fragments[frag_idx].1.spreads;
-    if spreads.is_empty() {
-        state[frag_idx] = FragmentVisitState::Visited;
+    if fragments[start_idx].1.spreads.is_empty() {
+        state[start_idx] = FragmentVisitState::Visited;
         return;
     }
 
-    state[frag_idx] = FragmentVisitState::Visiting(spread_path.len());
+    state[start_idx] = FragmentVisitState::Visiting(spread_path.len());
+    let mut stack: Vec<(usize, usize)> = vec![(start_idx, 0)];
 
-    for &(target_idx, spread) in spreads {
-        match state[target_idx] {
-            FragmentVisitState::Visiting(cycle_index) => {
-                let target_name = fragments[target_idx].0;
-                let cycle_path = &spread_path[cycle_index..];
-                let via = if cycle_path.is_empty() {
-                    String::new()
-                } else {
-                    let names: Vec<&str> = cycle_path
-                        .iter()
-                        .map(|s| s.fragment_name.as_str())
-                        .collect();
-                    format!(" via {}", names.join(", "))
-                };
-                errors.push((
-                    format!("Cannot spread fragment \"{target_name}\" within itself{via}."),
-                    spread.span,
-                ));
+    while let Some(&mut (frag_idx, ref mut next)) = stack.last_mut() {
+        let spreads = &fragments[frag_idx].1.spreads;
+        if let Some(&(target_idx, spread)) = spreads.get(*next) {
+            *next += 1;
+            match state[target_idx] {
+                FragmentVisitState::Visiting(cycle_index) => {
+                    let target_name = fragments[target_idx].0;
+                    let cycle_path = &spread_path[cycle_index..];
+                    let via = if cycle_path.is_empty() {
+                        String::new()
+                    } else {
+                        let names: Vec<&str> = cycle_path
+                            .iter()
+                            .map(|s| s.fragment_name.as_str())
+                            .collect();
+                        format!(" via {}", names.join(", "))
+                    };
+                    errors.push((
+                        format!("Cannot spread fragment \"{target_name}\" within itself{via}."),
+                        spread.span,
+                    ));
+                }
+                FragmentVisitState::Visited => {}
+                FragmentVisitState::Unvisited => {
+                    if fragments[target_idx].1.spreads.is_empty() {
+                        state[target_idx] = FragmentVisitState::Visited;
+                    } else {
+                        spread_path.push(spread);
+                        state[target_idx] = FragmentVisitState::Visiting(spread_path.len());
+                        stack.push((target_idx, 0));
+                    }
+                }
             }
-            FragmentVisitState::Visited => {}
-            FragmentVisitState::Unvisited => {
-                spread_path.push(spread);
-                detect_fragment_cycle(target_idx, fragments, state, spread_path, errors);
+        } else {
+            state[frag_idx] = FragmentVisitState::Visited;
+            stack.pop();
+            if !stack.is_empty() {
                 spread_path.pop();
             }
         }
     }
-
-    state[frag_idx] = FragmentVisitState::Visited;
 }
 
 /// 5.5.1.4 Fragments Must Be Used (`NoUnusedFragments`)

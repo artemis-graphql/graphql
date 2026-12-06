@@ -19,13 +19,16 @@ will contain the following.
   per-request registry.
 - `artemis-core`: schema building from SDL, validation, introspection, a
   runtime-agnostic executor with executor-driven dataloader dispatch,
-  subscriptions, opt-in `@defer` / `@stream`, instrumentation (opt-in depth
-  and complexity limits, field timing), and a serde-free JSON codec.
+  subscriptions, opt-in `@defer` / `@stream`, a built-in default execution
+  depth guard (`DEFAULT_MAX_DEPTH = 50`, configurable/disableable via
+  `ExecutionRequest::max_depth`), instrumentation (depth and complexity
+  limits, field timing), and a serde-free JSON codec.
 - `artemis-federation`: Apollo Federation 2 subgraphs: `@link`, the
   federation directives, `_service` and `_entities` with per-type routing.
 - `artemis-server`: the schema-first framework, with resolver, entity,
   scalar, directive, dataloader and error-mapper registration checked at
-  build time, and `list_stream` async list fields.
+  build time, `ServerBuilder::max_depth` (default `Some(DEFAULT_MAX_DEPTH)`),
+  and `list_stream` async list fields.
 - `artemis-macros` and `artemis-macros-impl`: `#[resolvers]` and the
   related attributes, plus `InputObject`, `Enum` and `Scalar` derives,
   with optional compile-time checks against the SDL.
@@ -42,6 +45,18 @@ will contain the following.
 - Guides under `docs/`, compiled as doc tests, and a README per crate.
 - Package metadata for publishing (except the licence, see
   `RELEASING.md`), a documentation build and a 1.88 MSRV check in CI.
+
+### Changed
+
+- **Default execution depth limit (`DEFAULT_MAX_DEPTH = 50`).** Operations
+  deeper than 50 nested fields (expanding fragments iteratively) are now
+  rejected by default before execution as normal GraphQL request errors across
+  `execute`, `execute_document`, `subscribe`, and `execute_incremental`
+  (including unvalidated requests), without installing any `Instrumentation`.
+  Configure or disable the guard with `ExecutionRequest::max_depth`
+  (`artemis-core`) or `ServerBuilder::max_depth` (`artemis-server`). When
+  combined with `MaxDepthInstrumentation`, both limits apply (the stricter
+  limit wins).
 
 ### Known limitations
 

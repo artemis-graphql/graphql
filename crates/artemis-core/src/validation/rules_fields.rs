@@ -369,108 +369,42 @@ impl<'a> MergeValidator<'a> {
         let mut conflicts = Vec::new();
         let (field_map, direct_frags) = self.collect_fields_and_fragment_names(parent_type, ss);
 
+        let mut tasks: Vec<ConflictTask<'a>> = Vec::new();
+        let mut batch: Vec<ConflictTask<'a>> = Vec::new();
+
         // (A) Conflicts among direct fields within this selection set.
-        self.collect_conflicts_within_map(&field_map, &mut conflicts);
+        Self::enqueue_conflicts_within_map(&field_map, &mut batch);
 
-        if direct_frags.is_empty() {
-            return conflicts;
-        }
+        if !direct_frags.is_empty() {
+            // Expand referenced fragments for comparisons.
+            let frags = self.collect_all_referenced_fragments(&direct_frags);
+            let frags_slice = self.fragments.as_slice();
 
-        // Expand referenced fragments for comparisons.
-        let frags = self.collect_all_referenced_fragments(&direct_frags);
-        let frags_slice = self.fragments.as_slice();
+            for (i, &left_idx) in frags.iter().enumerate() {
+                let (left_name, left_entry) = &frags_slice[left_idx];
+                let cached_a = self.get_fragment_fields_and_names(left_entry);
 
-        for (i, &left_idx) in frags.iter().enumerate() {
-            let (left_name, left_entry) = &frags_slice[left_idx];
-            let cached_a = self.get_fragment_fields_and_names(left_entry);
+                // (B) Conflicts between direct fields and fragment A.
+                Self::enqueue_conflicts_between_maps(false, &field_map, &cached_a.0, &mut batch);
 
-            // (B) Conflicts between direct fields and fragment A.
-            self.collect_conflicts_between_maps(false, &field_map, &cached_a.0, &mut conflicts);
-
-            // (C) Conflicts between fragment A and fragment B.
-            for &right_idx in &frags[(i + 1)..] {
-                let right_name = frags_slice[right_idx].0;
-                self.find_conflicts_between_fragments(false, left_name, right_name, &mut conflicts);
+                // (C) Conflicts between fragment A and fragment B.
+                for &right_idx in &frags[(i + 1)..] {
+                    let right_name = frags_slice[right_idx].0;
+                    batch.push(ConflictTask::FragmentPair {
+                        mutually_exclusive: false,
+                        frag_a: left_name,
+                        frag_b: right_name,
+                    });
+                }
             }
         }
 
+        tasks.extend(batch.drain(..).rev());
+        self.drain_conflict_tasks(&mut tasks, &mut batch, &mut conflicts);
         conflicts
     }
 
-    fn find_conflicts_between_fragments(
-        &mut self,
-        parent_fields_are_mutually_exclusive: bool,
-        frag_name_a: &'a str,
-        frag_name_b: &'a str,
-        conflicts: &mut Vec<Conflict>,
-    ) {
-        if frag_name_a == frag_name_b {
-            return;
-        }
-        let key = if frag_name_a <= frag_name_b {
-            (frag_name_a, frag_name_b)
-        } else {
-            (frag_name_b, frag_name_a)
-        };
-        let requested = if parent_fields_are_mutually_exclusive {
-            PairComparisonState::MutuallyExclusiveOnly
-        } else {
-            PairComparisonState::Always
-        };
-        match (self.compared_fragment_pairs.get(&key).copied(), requested) {
-            // `Always` already covers both `Always` and `MutuallyExclusiveOnly`.
-            (Some(PairComparisonState::Always), _)
-            | (
-                Some(PairComparisonState::MutuallyExclusiveOnly),
-                PairComparisonState::MutuallyExclusiveOnly,
-            ) => return,
-            // First comparison, or upgrading `MutuallyExclusiveOnly` -> `Always`.
-            (None, _)
-            | (Some(PairComparisonState::MutuallyExclusiveOnly), PairComparisonState::Always) => {
-                self.compared_fragment_pairs.insert(key, requested);
-            }
-        }
-
-        let (Some(entry_a), Some(entry_b)) = (
-            self.fragments.get(frag_name_a),
-            self.fragments.get(frag_name_b),
-        ) else {
-            return;
-        };
-
-        let cached_a = self.get_fragment_fields_and_names(entry_a);
-        let cached_b = self.get_fragment_fields_and_names(entry_b);
-
-        self.collect_conflicts_between_maps(
-            parent_fields_are_mutually_exclusive,
-            &cached_a.0,
-            &cached_b.0,
-            conflicts,
-        );
-
-        for nb in &cached_b.1 {
-            self.find_conflicts_between_fragments(
-                parent_fields_are_mutually_exclusive,
-                frag_name_a,
-                nb,
-                conflicts,
-            );
-        }
-        for na in &cached_a.1 {
-            self.find_conflicts_between_fragments(
-                parent_fields_are_mutually_exclusive,
-                na,
-                frag_name_b,
-                conflicts,
-            );
-        }
-    }
-
-    fn collect_conflicts_within_map(
-        &mut self,
-        field_map: &FieldMap<'a>,
-        conflicts: &mut Vec<Conflict>,
-    ) {
+    fn enqueue_conflicts_within_map(field_map: &FieldMap<'a>, out: &mut Vec<ConflictTask<'a>>) {
         for (response_name, entries) in field_map {
             let slice = entries.as_slice();
             if slice.len() < 2 {
@@ -478,30 +412,33 @@ impl<'a> MergeValidator<'a> {
             }
             for i in 0..slice.len() {
                 for j in (i + 1)..slice.len() {
-                    self.find_conflicts(false, response_name, &slice[i], &slice[j], conflicts);
+                    out.push(ConflictTask::FieldPair {
+                        mutually_exclusive: false,
+                        response_name,
+                        a: slice[i],
+                        b: slice[j],
+                    });
                 }
             }
         }
     }
 
-    fn collect_conflicts_between_maps(
-        &mut self,
+    fn enqueue_conflicts_between_maps(
         parent_fields_are_mutually_exclusive: bool,
         map_a: &FieldMap<'a>,
         map_b: &FieldMap<'a>,
-        conflicts: &mut Vec<Conflict>,
+        out: &mut Vec<ConflictTask<'a>>,
     ) {
         for (response_name, entries_a) in map_a {
             if let Some(entries_b) = map_b.get(response_name) {
-                for ea in entries_a.as_slice() {
-                    for eb in entries_b.as_slice() {
-                        self.find_conflicts(
-                            parent_fields_are_mutually_exclusive,
+                for &ea in entries_a.as_slice() {
+                    for &eb in entries_b.as_slice() {
+                        out.push(ConflictTask::FieldPair {
+                            mutually_exclusive: parent_fields_are_mutually_exclusive,
                             response_name,
-                            ea,
-                            eb,
-                            conflicts,
-                        );
+                            a: ea,
+                            b: eb,
+                        });
                     }
                 }
             }
@@ -509,141 +446,252 @@ impl<'a> MergeValidator<'a> {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn find_conflicts(
+    fn drain_conflict_tasks(
         &mut self,
-        parent_fields_are_mutually_exclusive: bool,
-        response_name: &str,
-        a: &FieldEntry<'a>,
-        b: &FieldEntry<'a>,
+        tasks: &mut Vec<ConflictTask<'a>>,
+        batch: &mut Vec<ConflictTask<'a>>,
         conflicts: &mut Vec<Conflict>,
     ) {
-        let are_mutually_exclusive = parent_fields_are_mutually_exclusive
-            || match (a.parent_type, b.parent_type) {
-                (Some(TypeDef::Object(pa)), Some(TypeDef::Object(pb))) => pa.name != pb.name,
-                _ => false,
-            };
-
-        if !are_mutually_exclusive {
-            let name_a = a.field.name.as_str();
-            let name_b = b.field.name.as_str();
-            if name_a != name_b {
-                conflicts.push(Conflict {
-                    reason: format!(
-                        "Fields \"{response_name}\" conflict because \"{name_a}\" and \"{name_b}\" are different fields. Use different aliases on the fields to fetch both if this was intentional."
-                    ),
-                    span: a.field.span,
-                });
-                return;
-            }
-            if !same_arguments(&a.field.arguments, &b.field.arguments) {
-                conflicts.push(Conflict {
-                    reason: format!(
-                        "Fields \"{response_name}\" conflict because they have differing arguments. Use different aliases on the fields to fetch both if this was intentional."
-                    ),
-                    span: a.field.span,
-                });
-                return;
-            }
-            // Incremental delivery: both fields stream the same way (or
-            // neither does), graphql-js `sameStreams`.
-            if self.schema.supports_incremental_delivery()
-                && !same_streams(&a.field.directives, &b.field.directives)
-            {
-                conflicts.push(Conflict {
-                    reason: format!(
-                        "Fields \"{response_name}\" conflict because they have differing stream directives. Use different aliases on the fields to fetch both if this was intentional."
-                    ),
-                    span: a.field.span,
-                });
-                return;
-            }
-        }
-
-        // Check return type compatibility (`doTypesConflict`).
-        if let (Some(def_a), Some(def_b)) = (&a.field_def, &b.field_def)
-            && do_types_conflict(self.schema, &def_a.ty, &def_b.ty)
-        {
-            conflicts.push(Conflict {
-                reason: format!(
-                    "Fields \"{response_name}\" conflict because they return conflicting types \"{}\" and \"{}\". Use different aliases on the fields to fetch both if this was intentional.",
-                    def_a.ty, def_b.ty
-                ),
-                span: a.field.span,
-            });
-            return;
-        }
-
-        // Recursively check merged sub-selection sets, preserving every
-        // sub-conflict so no cached fragment comparison is ever silently dropped.
-        if let (Some(sub_a), Some(sub_b)) = (&a.field.selection_set, &b.field.selection_set) {
-            let sub_parent_a = a
-                .field_def
-                .as_ref()
-                .and_then(|d| self.schema.get_type(d.ty.named_type()))
-                .filter(|t| t.is_composite_type());
-            let sub_parent_b = b
-                .field_def
-                .as_ref()
-                .and_then(|d| self.schema.get_type(d.ty.named_type()))
-                .filter(|t| t.is_composite_type());
-
-            let (sub_map_a, sub_frags_a) =
-                self.collect_fields_and_fragment_names(sub_parent_a, sub_a);
-            let (sub_map_b, sub_frags_b) =
-                self.collect_fields_and_fragment_names(sub_parent_b, sub_b);
-
-            let mut sub_conflicts = Vec::new();
-            self.collect_conflicts_between_maps(
-                are_mutually_exclusive,
-                &sub_map_a,
-                &sub_map_b,
-                &mut sub_conflicts,
-            );
-
-            let all_frags_a = self.collect_all_referenced_fragments(&sub_frags_a);
-            let all_frags_b = self.collect_all_referenced_fragments(&sub_frags_b);
-            let frags_slice = self.fragments.as_slice();
-
-            for &fb_idx in &all_frags_b {
-                let cached_b = self.get_fragment_fields_and_names(&frags_slice[fb_idx].1);
-                self.collect_conflicts_between_maps(
-                    are_mutually_exclusive,
-                    &sub_map_a,
-                    &cached_b.0,
-                    &mut sub_conflicts,
-                );
-            }
-            for &left_idx in &all_frags_a {
-                let (left_name, left_entry) = &frags_slice[left_idx];
-                let cached_a = self.get_fragment_fields_and_names(left_entry);
-                self.collect_conflicts_between_maps(
-                    are_mutually_exclusive,
-                    &cached_a.0,
-                    &sub_map_b,
-                    &mut sub_conflicts,
-                );
-                for &right_idx in &all_frags_b {
-                    let right_name = frags_slice[right_idx].0;
-                    self.find_conflicts_between_fragments(
-                        are_mutually_exclusive,
-                        left_name,
-                        right_name,
-                        &mut sub_conflicts,
-                    );
+        while let Some(task) = tasks.pop() {
+            match task {
+                ConflictTask::WrapSubConflicts {
+                    response_name,
+                    span,
+                    start_len,
+                } => {
+                    for sub in &mut conflicts[start_len..] {
+                        sub.reason = format!(
+                            "Fields \"{response_name}\" conflict because subfields conflict: {}",
+                            sub.reason
+                        );
+                        sub.span = span;
+                    }
                 }
-            }
+                ConflictTask::FragmentPair {
+                    mutually_exclusive,
+                    frag_a,
+                    frag_b,
+                } => {
+                    if frag_a == frag_b {
+                        continue;
+                    }
+                    let key = if frag_a <= frag_b {
+                        (frag_a, frag_b)
+                    } else {
+                        (frag_b, frag_a)
+                    };
+                    let requested = if mutually_exclusive {
+                        PairComparisonState::MutuallyExclusiveOnly
+                    } else {
+                        PairComparisonState::Always
+                    };
+                    match (self.compared_fragment_pairs.get(&key).copied(), requested) {
+                        // `Always` already covers both `Always` and `MutuallyExclusiveOnly`.
+                        (Some(PairComparisonState::Always), _)
+                        | (
+                            Some(PairComparisonState::MutuallyExclusiveOnly),
+                            PairComparisonState::MutuallyExclusiveOnly,
+                        ) => continue,
+                        // First comparison, or upgrading `MutuallyExclusiveOnly` -> `Always`.
+                        (None, _)
+                        | (
+                            Some(PairComparisonState::MutuallyExclusiveOnly),
+                            PairComparisonState::Always,
+                        ) => {
+                            self.compared_fragment_pairs.insert(key, requested);
+                        }
+                    }
 
-            for sub in sub_conflicts {
-                conflicts.push(Conflict {
-                    reason: format!(
-                        "Fields \"{response_name}\" conflict because subfields conflict: {}",
-                        sub.reason
-                    ),
-                    span: a.field.span,
-                });
+                    let (Some(entry_a), Some(entry_b)) =
+                        (self.fragments.get(frag_a), self.fragments.get(frag_b))
+                    else {
+                        continue;
+                    };
+
+                    let cached_a = self.get_fragment_fields_and_names(entry_a);
+                    let cached_b = self.get_fragment_fields_and_names(entry_b);
+
+                    batch.clear();
+                    Self::enqueue_conflicts_between_maps(
+                        mutually_exclusive,
+                        &cached_a.0,
+                        &cached_b.0,
+                        batch,
+                    );
+                    for &nb in &cached_b.1 {
+                        batch.push(ConflictTask::FragmentPair {
+                            mutually_exclusive,
+                            frag_a,
+                            frag_b: nb,
+                        });
+                    }
+                    for &na in &cached_a.1 {
+                        batch.push(ConflictTask::FragmentPair {
+                            mutually_exclusive,
+                            frag_a: na,
+                            frag_b,
+                        });
+                    }
+                    tasks.extend(batch.drain(..).rev());
+                }
+                ConflictTask::FieldPair {
+                    mutually_exclusive,
+                    response_name,
+                    a,
+                    b,
+                } => {
+                    let are_mutually_exclusive = mutually_exclusive
+                        || match (a.parent_type, b.parent_type) {
+                            (Some(TypeDef::Object(pa)), Some(TypeDef::Object(pb))) => {
+                                pa.name != pb.name
+                            }
+                            _ => false,
+                        };
+
+                    if !are_mutually_exclusive {
+                        let name_a = a.field.name.as_str();
+                        let name_b = b.field.name.as_str();
+                        if name_a != name_b {
+                            conflicts.push(Conflict {
+                                reason: format!(
+                                    "Fields \"{response_name}\" conflict because \"{name_a}\" and \"{name_b}\" are different fields. Use different aliases on the fields to fetch both if this was intentional."
+                                ),
+                                span: a.field.span,
+                            });
+                            continue;
+                        }
+                        if !same_arguments(&a.field.arguments, &b.field.arguments) {
+                            conflicts.push(Conflict {
+                                reason: format!(
+                                    "Fields \"{response_name}\" conflict because they have differing arguments. Use different aliases on the fields to fetch both if this was intentional."
+                                ),
+                                span: a.field.span,
+                            });
+                            continue;
+                        }
+                        // Incremental delivery: both fields stream the same way (or
+                        // neither does), graphql-js `sameStreams`.
+                        if self.schema.supports_incremental_delivery()
+                            && !same_streams(&a.field.directives, &b.field.directives)
+                        {
+                            conflicts.push(Conflict {
+                                reason: format!(
+                                    "Fields \"{response_name}\" conflict because they have differing stream directives. Use different aliases on the fields to fetch both if this was intentional."
+                                ),
+                                span: a.field.span,
+                            });
+                            continue;
+                        }
+                    }
+
+                    // Check return type compatibility (`doTypesConflict`).
+                    if let (Some(def_a), Some(def_b)) = (&a.field_def, &b.field_def)
+                        && do_types_conflict(self.schema, &def_a.ty, &def_b.ty)
+                    {
+                        conflicts.push(Conflict {
+                            reason: format!(
+                                "Fields \"{response_name}\" conflict because they return conflicting types \"{}\" and \"{}\". Use different aliases on the fields to fetch both if this was intentional.",
+                                def_a.ty, def_b.ty
+                            ),
+                            span: a.field.span,
+                        });
+                        continue;
+                    }
+
+                    // Iteratively check merged sub-selection sets, preserving every
+                    // sub-conflict so no cached fragment comparison is ever silently dropped.
+                    if let (Some(sub_a), Some(sub_b)) =
+                        (&a.field.selection_set, &b.field.selection_set)
+                    {
+                        let sub_parent_a = a
+                            .field_def
+                            .as_ref()
+                            .and_then(|d| self.schema.get_type(d.ty.named_type()))
+                            .filter(|t| t.is_composite_type());
+                        let sub_parent_b = b
+                            .field_def
+                            .as_ref()
+                            .and_then(|d| self.schema.get_type(d.ty.named_type()))
+                            .filter(|t| t.is_composite_type());
+
+                        let (sub_map_a, sub_frags_a) =
+                            self.collect_fields_and_fragment_names(sub_parent_a, sub_a);
+                        let (sub_map_b, sub_frags_b) =
+                            self.collect_fields_and_fragment_names(sub_parent_b, sub_b);
+
+                        batch.clear();
+                        Self::enqueue_conflicts_between_maps(
+                            are_mutually_exclusive,
+                            &sub_map_a,
+                            &sub_map_b,
+                            batch,
+                        );
+
+                        let all_frags_a = self.collect_all_referenced_fragments(&sub_frags_a);
+                        let all_frags_b = self.collect_all_referenced_fragments(&sub_frags_b);
+                        let frags_slice = self.fragments.as_slice();
+
+                        for &fb_idx in &all_frags_b {
+                            let cached_b =
+                                self.get_fragment_fields_and_names(&frags_slice[fb_idx].1);
+                            Self::enqueue_conflicts_between_maps(
+                                are_mutually_exclusive,
+                                &sub_map_a,
+                                &cached_b.0,
+                                batch,
+                            );
+                        }
+                        for &left_idx in &all_frags_a {
+                            let (left_name, left_entry) = &frags_slice[left_idx];
+                            let cached_a = self.get_fragment_fields_and_names(left_entry);
+                            Self::enqueue_conflicts_between_maps(
+                                are_mutually_exclusive,
+                                &cached_a.0,
+                                &sub_map_b,
+                                batch,
+                            );
+                            for &right_idx in &all_frags_b {
+                                let right_name = frags_slice[right_idx].0;
+                                batch.push(ConflictTask::FragmentPair {
+                                    mutually_exclusive: are_mutually_exclusive,
+                                    frag_a: left_name,
+                                    frag_b: right_name,
+                                });
+                            }
+                        }
+
+                        if !batch.is_empty() {
+                            tasks.push(ConflictTask::WrapSubConflicts {
+                                response_name,
+                                span: a.field.span,
+                                start_len: conflicts.len(),
+                            });
+                            tasks.extend(batch.drain(..).rev());
+                        }
+                    }
+                }
             }
         }
     }
+}
+
+enum ConflictTask<'a> {
+    FieldPair {
+        mutually_exclusive: bool,
+        response_name: &'a str,
+        a: FieldEntry<'a>,
+        b: FieldEntry<'a>,
+    },
+    FragmentPair {
+        mutually_exclusive: bool,
+        frag_a: &'a str,
+        frag_b: &'a str,
+    },
+    WrapSubConflicts {
+        response_name: &'a str,
+        span: ast::Span,
+        start_len: usize,
+    },
 }
 
 struct Conflict {

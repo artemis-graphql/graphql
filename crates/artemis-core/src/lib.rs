@@ -37,6 +37,7 @@
 //! ```
 
 pub mod coerce;
+mod depth;
 pub mod dispatch;
 pub mod error;
 pub mod executor;
@@ -54,6 +55,7 @@ pub mod types;
 pub mod validation;
 pub mod value;
 
+pub use depth::DEFAULT_MAX_DEPTH;
 pub use dispatch::BatchDispatcher;
 pub use error::{ErrorLocation, ErrorSink, FieldError, GraphQLError, PathSegment, SchemaError};
 pub use executor::{
