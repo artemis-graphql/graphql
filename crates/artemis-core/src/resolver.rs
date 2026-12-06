@@ -10,6 +10,9 @@ use std::sync::Arc;
 use artemis_parser as ast;
 
 use crate::error::{ErrorSink, FieldError, PathSegment};
+use crate::incremental::list_stream::{
+    AsyncListStreamer, CollectListStream, ItemStream, ListStreamResolver, SyncListStreamer,
+};
 use crate::map::OrderedMap;
 use crate::subscription::{AsyncSubscriber, EventStream, SubscriptionResolver, SyncSubscriber};
 use crate::types::{FieldDef, ObjectType, Schema};
@@ -316,6 +319,7 @@ pub struct ResolverRegistry {
     fields: OrderedMap<String, OrderedMap<String, Arc<dyn FieldResolver>>>,
     subscriptions: OrderedMap<String, OrderedMap<String, Arc<dyn SubscriptionResolver>>>,
     types: OrderedMap<String, Arc<dyn TypeResolver>>,
+    list_streams: OrderedMap<String, OrderedMap<String, Arc<dyn ListStreamResolver>>>,
 }
 
 impl std::fmt::Debug for ResolverRegistry {
@@ -332,6 +336,14 @@ impl std::fmt::Debug for ResolverRegistry {
                     .sum::<usize>(),
             )
             .field("type_resolvers", &self.types.len())
+            .field(
+                "list_stream_resolvers",
+                &self
+                    .list_streams
+                    .values()
+                    .map(OrderedMap::len)
+                    .sum::<usize>(),
+            )
             .finish()
     }
 }
@@ -472,6 +484,98 @@ impl ResolverRegistry {
         self.subscriptions.get(type_name)?.get(field_name)
     }
 
+    /// Register a [`ListStreamResolver`] for the list field
+    /// `type_name.field_name` (an async list; see
+    /// [`crate::incremental::list_stream`]).
+    ///
+    /// The field also gets a [`FieldResolver`] that collects the stream into
+    /// a list, used wherever the field is executed without an active
+    /// `@stream` (replacing any field resolver registered for it before).
+    pub fn register_list_stream(
+        &mut self,
+        type_name: impl Into<String>,
+        field_name: impl Into<String>,
+        resolver: impl ListStreamResolver + 'static,
+    ) -> &mut Self {
+        self.register_list_stream_arc(type_name, field_name, Arc::new(resolver))
+    }
+
+    /// Register an `Arc<dyn ListStreamResolver>` for `type_name.field_name`
+    /// (see [`ResolverRegistry::register_list_stream`]).
+    pub fn register_list_stream_arc(
+        &mut self,
+        type_name: impl Into<String>,
+        field_name: impl Into<String>,
+        resolver: Arc<dyn ListStreamResolver>,
+    ) -> &mut Self {
+        let type_name = type_name.into();
+        let field_name = field_name.into();
+        self.register_field(
+            type_name.clone(),
+            field_name.clone(),
+            CollectListStream(Arc::clone(&resolver)),
+        );
+        if let Some(by_field) = self.list_streams.get_mut(&type_name) {
+            by_field.insert(field_name, resolver);
+        } else {
+            let mut by_field = OrderedMap::with_capacity(1);
+            by_field.push_unique(field_name, resolver);
+            self.list_streams.push_unique(type_name, by_field);
+        }
+        self
+    }
+
+    /// Convenience helper to register a synchronous async-list closure.
+    pub fn register_list_stream_sync<F>(
+        &mut self,
+        type_name: impl Into<String>,
+        field_name: impl Into<String>,
+        f: F,
+    ) -> &mut Self
+    where
+        F: Fn(ResolveContext<'_>) -> Result<ItemStream, FieldError> + Send + Sync + 'static,
+    {
+        self.register_list_stream(type_name, field_name, SyncListStreamer(f))
+    }
+
+    /// Convenience helper to register an async async-list closure (for an
+    /// item stream that needs async setup).
+    pub fn register_list_stream_async<F, Fut>(
+        &mut self,
+        type_name: impl Into<String>,
+        field_name: impl Into<String>,
+        f: F,
+    ) -> &mut Self
+    where
+        F: Fn(ResolveContext<'_>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<ItemStream, FieldError>> + Send + 'static,
+    {
+        self.register_list_stream(type_name, field_name, AsyncListStreamer(f))
+    }
+
+    /// Look up a registered [`ListStreamResolver`] by `(type_name, field_name)`.
+    #[inline]
+    pub fn get_list_stream(
+        &self,
+        type_name: &str,
+        field_name: &str,
+    ) -> Option<&Arc<dyn ListStreamResolver>> {
+        if self.list_streams.is_empty() {
+            return None;
+        }
+        self.list_streams.get(type_name)?.get(field_name)
+    }
+
+    /// Iterate over every registered async-list field as
+    /// `(type_name, field_name)`.
+    pub fn list_stream_fields(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.list_streams.iter().flat_map(|(type_name, by_field)| {
+            by_field
+                .keys()
+                .map(move |field_name| (type_name.as_str(), field_name.as_str()))
+        })
+    }
+
     /// Register a [`TypeResolver`] for an abstract type (interface or union).
     pub fn register_type_resolver(
         &mut self,
@@ -512,6 +616,9 @@ impl ResolverRegistry {
     /// Return `true` if no field, subscription or type resolvers are registered.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.fields.is_empty() && self.subscriptions.is_empty() && self.types.is_empty()
+        self.fields.is_empty()
+            && self.subscriptions.is_empty()
+            && self.types.is_empty()
+            && self.list_streams.is_empty()
     }
 }

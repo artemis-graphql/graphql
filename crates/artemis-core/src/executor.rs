@@ -16,6 +16,7 @@ use crate::coerce::{
 };
 use crate::dispatch::{BatchDispatcher, DispatchDriver, JoinAll};
 use crate::error::{ErrorLocation, ErrorSink, GraphQLError, PathSegment};
+use crate::incremental::IncrementalParts;
 use crate::instrumentation::{
     ExecutionId, ExecutionInfo, FieldInstrumentationContext, Instrumentation,
 };
@@ -177,6 +178,15 @@ pub struct ExecutionResponse {
     pub errors: Vec<GraphQLError>,
     /// Optional response extensions map.
     pub extensions: OrderedMap<String, Value>,
+    /// Incremental delivery parts (`pending`, `incremental`, `completed`,
+    /// `hasNext`) when this response is one payload of an incremental
+    /// response ([`crate::execute_incremental`]); `None` for a complete,
+    /// single result.
+    ///
+    /// The initial payload has `data` and announces `pending` work; each
+    /// subsequent payload has no `data` and delivers results for earlier
+    /// `pending` ids. See [`crate::incremental`] for the format.
+    pub incremental: Option<Box<IncrementalParts>>,
 }
 
 impl ExecutionResponse {
@@ -186,7 +196,28 @@ impl ExecutionResponse {
             data: None,
             errors,
             extensions: OrderedMap::new(),
+            incremental: None,
         }
+    }
+
+    /// A response with `data` (and any field `errors`): a complete result.
+    pub fn new(data: Option<Value>, errors: Vec<GraphQLError>) -> Self {
+        Self {
+            data,
+            errors,
+            extensions: OrderedMap::new(),
+            incremental: None,
+        }
+    }
+
+    /// `true` unless this payload of an incremental response announces that
+    /// more payloads follow (`hasNext: true`). A complete result is always
+    /// the last.
+    #[inline]
+    pub fn is_last(&self) -> bool {
+        self.incremental
+            .as_ref()
+            .is_none_or(|parts| !parts.has_next)
     }
 
     /// Return `true` if `errors` is empty.
@@ -206,6 +237,9 @@ impl ExecutionResponse {
         }
         if let Some(data) = &self.data {
             obj.push_unique("data".to_owned(), data.clone());
+        }
+        if let Some(parts) = &self.incremental {
+            parts.push_values(&mut obj);
         }
         if !self.extensions.is_empty() {
             obj.push_unique(
@@ -232,6 +266,9 @@ impl ExecutionResponse {
         }
         if let Some(data) = &self.data {
             est += 9 + data.estimate_json_size();
+        }
+        if let Some(parts) = &self.incremental {
+            est += parts.estimate_json_size();
         }
         if !self.extensions.is_empty() {
             est += 16;
@@ -298,6 +335,10 @@ impl ExecutionResponse {
             sink.push_str("\"data\":");
             sink.write_value(data);
         }
+        if let Some(parts) = &self.incremental {
+            parts.write_json(&mut sink, first);
+            first = false;
+        }
         if !self.extensions.is_empty() {
             if !first {
                 sink.push_ascii(b',');
@@ -319,7 +360,7 @@ impl ExecutionResponse {
 
 /// Zero-allocation instrumentation state container for the common 0–1
 /// instrumentation cases.
-enum InstStates {
+pub(crate) enum InstStates {
     None,
     One(Option<Box<dyn Any + Send>>),
     Many(Vec<Option<Box<dyn Any + Send>>>),
@@ -327,7 +368,7 @@ enum InstStates {
 
 impl InstStates {
     #[inline]
-    fn start(
+    pub(crate) fn start(
         instrumentations: &[Arc<dyn Instrumentation>],
         ctx: &FieldInstrumentationContext<'_>,
     ) -> Self {
@@ -345,7 +386,7 @@ impl InstStates {
     }
 
     #[inline]
-    fn end(
+    pub(crate) fn end(
         self,
         instrumentations: &[Arc<dyn Instrumentation>],
         ctx: &FieldInstrumentationContext<'_>,
@@ -368,10 +409,10 @@ impl InstStates {
 }
 
 /// Internal sentinel indicating a non-null error bubbled up from a child.
-struct NullBubble;
+pub(crate) struct NullBubble;
 
 /// Explicit outcome of executing a single response field.
-enum FieldOutcome {
+pub(crate) enum FieldOutcome {
     /// Field resolved and completed to a response value.
     Value(Value),
     /// Unknown field selected on an unvalidated query; omit from response map.
@@ -835,14 +876,14 @@ type TypeFieldResolvers<'a> = &'a OrderedMap<String, Arc<dyn FieldResolver>>;
 
 /// Pair of `(request_override, schema_default)` resolver maps for a single GraphQL type.
 #[derive(Clone, Copy)]
-struct TypeResolvers<'a> {
+pub(crate) struct TypeResolvers<'a> {
     request: Option<TypeFieldResolvers<'a>>,
     schema: Option<TypeFieldResolvers<'a>>,
 }
 
 impl<'a> TypeResolvers<'a> {
     #[inline]
-    fn get(self, field_name: &str) -> Option<&'a Arc<dyn FieldResolver>> {
+    pub(crate) fn get(self, field_name: &str) -> Option<&'a Arc<dyn FieldResolver>> {
         self.request
             .and_then(|m| m.get(field_name))
             .or_else(|| self.schema.and_then(|m| m.get(field_name)))
@@ -850,17 +891,17 @@ impl<'a> TypeResolvers<'a> {
 }
 
 /// Shared immutable execution state for a single operation execution.
-struct ExecCtx<'a> {
-    schema: &'a Schema,
-    source: Option<&'a str>,
-    operation: &'a ast::OperationDefinition,
-    fragments: &'a HashMap<String, &'a ast::FragmentDefinition>,
-    variables: &'a OrderedMap<String, Value>,
-    data: &'a RequestData,
-    request_resolvers: Option<&'a ResolverRegistry>,
-    instrumentations: &'a [Arc<dyn Instrumentation>],
-    execution_id: ExecutionId,
-    errors: ErrorSink<'a>,
+pub(crate) struct ExecCtx<'a> {
+    pub(crate) schema: &'a Schema,
+    pub(crate) source: Option<&'a str>,
+    pub(crate) operation: &'a ast::OperationDefinition,
+    pub(crate) fragments: &'a HashMap<String, &'a ast::FragmentDefinition>,
+    pub(crate) variables: &'a OrderedMap<String, Value>,
+    pub(crate) data: &'a RequestData,
+    pub(crate) request_resolvers: Option<&'a ResolverRegistry>,
+    pub(crate) instrumentations: &'a [Arc<dyn Instrumentation>],
+    pub(crate) execution_id: ExecutionId,
+    pub(crate) errors: ErrorSink<'a>,
 }
 
 /// Execute-level hook lifecycle of one execution, as a typestate: constructing
@@ -868,13 +909,13 @@ struct ExecCtx<'a> {
 /// `on_execute_end`; dropping it unfinished (the execution future was dropped or
 /// a resolver panicked) runs `on_execute_cancelled`. Exactly one of the two
 /// closing hooks follows every start.
-struct ExecuteHooks<'i, 'a> {
+pub(crate) struct ExecuteHooks<'i, 'a> {
     info: &'i ExecutionInfo<'a>,
     instrumentations: &'i [Arc<dyn Instrumentation>],
 }
 
 impl<'i, 'a> ExecuteHooks<'i, 'a> {
-    fn start(
+    pub(crate) fn start(
         info: &'i ExecutionInfo<'a>,
         instrumentations: &'i [Arc<dyn Instrumentation>],
     ) -> Self {
@@ -887,7 +928,7 @@ impl<'i, 'a> ExecuteHooks<'i, 'a> {
         }
     }
 
-    fn finish(self, response: &mut ExecutionResponse) {
+    pub(crate) fn finish(self, response: &mut ExecutionResponse) {
         for inst in self.instrumentations {
             inst.on_execute_end(self.info, response);
         }
@@ -906,16 +947,16 @@ impl Drop for ExecuteHooks<'_, '_> {
 }
 
 impl<'a> ExecCtx<'a> {
-    fn push_error(&self, err: GraphQLError) {
+    pub(crate) fn push_error(&self, err: GraphQLError) {
         self.errors.push(err);
     }
 
-    fn location(&self, span: ast::Span) -> Option<ErrorLocation> {
+    pub(crate) fn location(&self, span: ast::Span) -> Option<ErrorLocation> {
         self.source.map(|s| ErrorLocation::from_span(s, span))
     }
 
     #[inline]
-    fn get_type_resolvers(&self, type_name: &str) -> TypeResolvers<'a> {
+    pub(crate) fn get_type_resolvers(&self, type_name: &str) -> TypeResolvers<'a> {
         TypeResolvers {
             request: self
                 .request_resolvers
@@ -924,7 +965,7 @@ impl<'a> ExecCtx<'a> {
         }
     }
 
-    fn resolve_abstract_type<'v>(
+    pub(crate) fn resolve_abstract_type<'v>(
         &self,
         abstract_type: &str,
         value: &'v Value,
@@ -1271,6 +1312,7 @@ pub(crate) async fn execute_operation<'a>(
         data,
         errors,
         extensions: OrderedMap::new(),
+        incremental: None,
     };
 
     if let Some(hooks) = hooks {
@@ -1306,7 +1348,7 @@ fn select_operation<'a>(
 
 /// Evaluate `@skip` and `@include` directives on a selection node (Section 6.3.2).
 #[inline]
-fn should_include_directives(
+pub(crate) fn should_include_directives(
     schema: &Schema,
     variables: &OrderedMap<String, Value>,
     source: Option<&str>,
@@ -1383,7 +1425,7 @@ fn fast_bool_if_arg(args: &[ast::Argument], variables: &OrderedMap<String, Value
 
 /// Determine whether a fragment type condition applies to a concrete `object_type`.
 #[inline]
-fn does_fragment_type_apply(
+pub(crate) fn does_fragment_type_apply(
     schema: &Schema,
     object_type: &ObjectType,
     fragment_type: &str,
@@ -3679,7 +3721,7 @@ async fn finish_resolved_saved_async<'a>(
 }
 
 #[inline]
-fn push_non_null_error(
+pub(crate) fn push_non_null_error(
     ctx: &ExecCtx<'_>,
     parent_type_name: &str,
     field_name: &str,
@@ -5363,6 +5405,148 @@ fn execute_introspection_plan_node<'a>(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Entry points for incremental delivery (`crate::incremental`)
+// ---------------------------------------------------------------------------
+
+/// Borrowed response path segments for an owned path (the field names are
+/// borrowed from `path`).
+fn borrowed_segments(path: &[PathSegment]) -> Vec<BorrowedPathSeg<'_>> {
+    path.iter()
+        .map(|seg| match seg {
+            PathSegment::Field(name) => BorrowedPathSeg::Field(name.as_str()),
+            PathSegment::Index(idx) => BorrowedPathSeg::Index(*idx),
+        })
+        .collect()
+}
+
+/// Execute one response field of `parent_type` (all of its merged `nodes`)
+/// against `parent_value` with the general executor, at the response
+/// `path` of the field itself: the incremental executor hands every field
+/// whose subtree has no active `@defer` / `@stream` to this function, so
+/// those subtrees run on exactly the code (and fast paths) a plain query
+/// uses. Errors go to `ctx`'s sink; directives `@defer` and `@stream` below
+/// the field are ignored (the caller guarantees none is active).
+pub(crate) async fn delegate_field<'a>(
+    ctx: &'a ExecCtx<'a>,
+    parent_type: &'a ObjectType,
+    parent_value: &'a Value,
+    response_name: &'a str,
+    nodes: &[&'a ast::Field],
+    path: &'a [PathSegment],
+) -> FieldOutcome {
+    let type_resolvers = ctx.get_type_resolvers(&parent_type.name);
+    let is_intro_obj = is_introspection_type(&parent_type.name);
+    let is_query_root = parent_type.name == ctx.schema.query_type_name();
+    let mut cf = build_collected_field(
+        ctx,
+        parent_type,
+        type_resolvers,
+        is_intro_obj,
+        is_query_root,
+        response_name,
+        nodes[0],
+    );
+    for node in &nodes[1..] {
+        cf.nodes.push(node);
+    }
+    let segments = borrowed_segments(path);
+    let mut detached: Option<PendingDetachedField<'a>> = None;
+    let step = if ctx.instrumentations.is_empty() {
+        let mut exec_path = ExecPath::Lazy(PathNode::Saved(&segments));
+        execute_field_step(
+            ctx,
+            parent_type,
+            parent_value,
+            &cf,
+            &mut exec_path,
+            &mut detached,
+        )
+    } else {
+        let mut active = ActivePathBuf::with_capacity(segments.len().max(8));
+        for seg in &segments {
+            match *seg {
+                BorrowedPathSeg::Field(name) => active.push_field(name),
+                BorrowedPathSeg::Index(idx) => active.push_index(idx),
+            }
+        }
+        let mut exec_path = ExecPath::Active(&mut active);
+        execute_field_step(
+            ctx,
+            parent_type,
+            parent_value,
+            &cf,
+            &mut exec_path,
+            &mut detached,
+        )
+    };
+    match step {
+        FieldStep::Ready(outcome) => outcome,
+        FieldStep::PendingDetached => {
+            detached
+                .take()
+                .expect("PendingDetached always populates the slot")
+                .into_boxed(ctx)
+                .await
+        }
+        FieldStep::PendingFuture(fut) => fut.await,
+    }
+}
+
+/// `CompleteValue` of `value` against `return_type` with the general
+/// executor, at response `path` (a streamed or spine list item): the value
+/// counterpart of [`delegate_field`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn delegate_complete_value<'a>(
+    ctx: &'a ExecCtx<'a>,
+    return_type: &'a TypeRef,
+    parent_type_name: &'a str,
+    field_name: &'a str,
+    nodes: &[&'a ast::Field],
+    path: &'a [PathSegment],
+    value: Value,
+) -> Result<Value, NullBubble> {
+    let segments = borrowed_segments(path);
+    let step = if ctx.instrumentations.is_empty() {
+        let mut exec_path = ExecPath::Lazy(PathNode::Saved(&segments));
+        complete_value_step(
+            ctx,
+            return_type,
+            parent_type_name,
+            field_name,
+            nodes,
+            None,
+            None,
+            &mut exec_path,
+            ValueInput::Owned(value),
+        )
+    } else {
+        let mut active = ActivePathBuf::with_capacity(segments.len().max(8));
+        for seg in &segments {
+            match *seg {
+                BorrowedPathSeg::Field(name) => active.push_field(name),
+                BorrowedPathSeg::Index(idx) => active.push_index(idx),
+            }
+        }
+        let mut exec_path = ExecPath::Active(&mut active);
+        complete_value_step(
+            ctx,
+            return_type,
+            parent_type_name,
+            field_name,
+            nodes,
+            None,
+            None,
+            &mut exec_path,
+            ValueInput::Owned(value),
+        )
+    };
+    match step {
+        StepResult::Ready(result) => result,
+        StepResult::Pending(fut) => fut.await,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5398,6 +5582,7 @@ mod tests {
             ])),
             errors: vec![err],
             extensions,
+            incremental: None,
         };
 
         assert_eq!(resp.to_json_string(), resp.to_value().to_json_string());

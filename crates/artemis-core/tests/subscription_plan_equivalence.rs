@@ -67,15 +67,22 @@ impl ScalarCoercer for UpperCoercer {
     }
 }
 
+const INCREMENTAL_MARKER: &str = "# incremental delivery";
+
 fn build_schema(sdl: &str) -> Schema {
+    // A schema whose SDL carries this marker enables `@defer` / `@stream`.
+    let incremental = sdl.contains(INCREMENTAL_MARKER);
     let names: Vec<String> = SchemaBuilder::new()
         .add_sdl(sdl)
+        .incremental_delivery(incremental)
         .build()
         .unwrap_or_else(|e| panic!("invalid test schema: {e:?}\n{sdl}"))
         .subscription_type()
         .map(|t| t.fields.keys().cloned().collect())
         .unwrap_or_default();
-    let mut builder = SchemaBuilder::new().add_sdl(sdl);
+    let mut builder = SchemaBuilder::new()
+        .add_sdl(sdl)
+        .incremental_delivery(incremental);
     if sdl.contains("scalar Upper") {
         builder = builder.scalar_coercer("Upper", UpperCoercer);
     }
@@ -691,6 +698,38 @@ async fn matrix_directives_and_variables() {
         &[r#"{"i":1}"#],
     )
     .await;
+}
+
+/// `@defer` / `@stream` never take effect in a subscription (validation
+/// only lets them in disableable): every event is the merged result, on the
+/// compiled plan (whose field collection, like the executor's, honours only
+/// `@skip` / `@include`) and on the executor alike, so such selections stay
+/// eligible.
+#[tokio::test]
+async fn matrix_incremental_directives_are_merged() {
+    let sdl = format!("{MATRIX_SDL}\n{INCREMENTAL_MARKER}\n");
+    let events = [
+        json(r#"{"leaf":{"i":1,"s":"a","b":true},"ints":[1,2,3],"leaves":[{"i":1},{"i":2}]}"#),
+        json(r#"{"leaf":null,"ints":null,"leaves":[]}"#),
+    ];
+    for on in [true, false] {
+        for query in [
+            "subscription S($on: Boolean!) { box { leaf { i ... @defer(if: $on) { s } } } }",
+            "subscription S($on: Boolean!) { box { leaf { ...F @defer(if: $on, label: \"f\") b } } } fragment F on Leaf { s b }",
+            "subscription S($on: Boolean!) { box { ints @stream(if: $on, initialCount: 1) leaves @stream(if: $on) { i } } }",
+            "subscription S($on: Boolean!) { box { leaf { ... @defer(if: $on) { ... @defer(if: $on) { i } } } ints @stream(if: $on) } }",
+            "subscription { box { leaf { ... @defer(if: false) { s } } ints @stream(if: false, initialCount: 0) } }",
+        ] {
+            check_with(
+                &sdl,
+                query,
+                &vars(&[("on", Value::Boolean(on))]),
+                &events,
+                true,
+            )
+            .await;
+        }
+    }
 }
 
 #[tokio::test]

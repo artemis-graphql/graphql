@@ -567,11 +567,7 @@ mod tests {
         let frames = OperationFrames::new("op\"1");
         let mut data = OrderedMap::new();
         data.insert("n".to_owned(), Value::Int(3));
-        let response = Response {
-            data: Some(Value::Object(data)),
-            errors: Vec::new(),
-            extensions: OrderedMap::new(),
-        };
+        let response = Response::new(Some(Value::Object(data)), Vec::new());
         let mut buf = BytesMut::new();
         let mut hint = 0;
         assert_eq!(

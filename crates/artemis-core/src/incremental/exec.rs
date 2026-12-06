@@ -1,0 +1,1256 @@
+//! Executing incremental work: the initial result, deferred grouped field
+//! sets and stream item batches, each one *execution unit*.
+//!
+//! A unit is one execution in every observable sense: its own
+//! [`ExecutionId`], execute hooks (`on_execute_start` then exactly one of
+//! `on_execute_end` / `on_execute_cancelled`), field hooks, error list and
+//! null propagation boundary. It walks only the *spine* of the operation
+//! (fields whose subtree has an active `@defer` / `@stream`, or whose nodes
+//! are deferred differently); every other field is handed whole to the
+//! general executor ([`delegate_field`]), so the work below the spine runs on
+//! the same code as a plain query.
+//!
+//! While it runs, a unit records the deferred fragments, deferred grouped
+//! field sets and streams it discovers ([`NewRecord`]). When it finishes,
+//! records whose response path is no longer reachable in its data (a null
+//! bubbled above them) are dropped on the spot, with any async item stream
+//! they own: that is how unreachable work is cancelled.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use artemis_parser as ast;
+
+use crate::coerce::coerce_argument_values;
+use crate::dispatch::JoinAll;
+use crate::error::{ErrorSink, FieldError, GraphQLError, PathSegment};
+use crate::executor::{
+    ExecCtx, ExecuteHooks, ExecutionResponse, FieldOutcome, InstStates, NullBubble,
+    delegate_complete_value, delegate_field, push_non_null_error,
+};
+use crate::incremental::list_stream::{ItemStream, ListStreamFuture};
+use crate::incremental::plan::{
+    Analysis, CollectEnv, DeferMap, DeferSet, FieldGroup, GroupedFields, Usage, active_stream,
+    build_plan, collect_tagged, directive_label,
+};
+use crate::instrumentation::{
+    ExecutionId, ExecutionInfo, FieldInstrumentationContext, Instrumentation,
+};
+use crate::map::OrderedMap;
+use crate::resolver::{BoxFuture, RequestData, ResolveContext, ResolveFuture, ResolverRegistry};
+use crate::types::{FieldDef, ObjectType, Schema, TypeDef, TypeRef};
+use crate::value::Value;
+
+/// Everything the incremental execution of one operation shares: borrowed by
+/// every unit for the life of the response.
+pub(crate) struct OpCtx<'a> {
+    pub(crate) schema: &'a Schema,
+    pub(crate) source: Option<&'a str>,
+    pub(crate) document: &'a ast::Document,
+    pub(crate) operation: &'a ast::OperationDefinition,
+    pub(crate) fragments: &'a HashMap<String, &'a ast::FragmentDefinition>,
+    pub(crate) variables: &'a OrderedMap<String, Value>,
+    pub(crate) data: &'a RequestData,
+    pub(crate) resolvers: Option<&'a ResolverRegistry>,
+    pub(crate) instrumentations: &'a [Arc<dyn Instrumentation>],
+    pub(crate) operation_name: Option<&'a str>,
+    pub(crate) analysis: &'a Analysis,
+    /// Allocates deferred fragment keys (unique within the response).
+    pub(crate) next_key: AtomicUsize,
+}
+
+/// A deferred fragment discovered by a unit.
+pub(crate) struct FragmentRecord {
+    pub(crate) key: usize,
+    pub(crate) path: Vec<PathSegment>,
+    pub(crate) label: Option<String>,
+    /// The enclosing deferred fragment, if the fragment is nested in one.
+    pub(crate) parent: Option<usize>,
+}
+
+/// A deferred grouped field set discovered by a unit: the fields of one
+/// object that belong to the same set of deferred fragments.
+pub(crate) struct GroupRecord<'a> {
+    pub(crate) fragments: Vec<usize>,
+    pub(crate) path: Vec<PathSegment>,
+    pub(crate) parent_type: &'a ObjectType,
+    pub(crate) parent_value: Value,
+    pub(crate) fields: GroupedFields<'a>,
+    pub(crate) defer_set: DeferSet,
+    pub(crate) defer_map: DeferMap,
+}
+
+/// Where a stream's remaining items come from.
+pub(crate) enum StreamSource {
+    /// The rest of a list a resolver returned whole.
+    Sync(std::vec::IntoIter<Value>),
+    /// An async list's item stream.
+    Async(ItemStream),
+}
+
+/// A stream discovered by a unit: a `@stream` list field past its
+/// `initialCount`.
+pub(crate) struct StreamRecord<'a> {
+    pub(crate) path: Vec<PathSegment>,
+    pub(crate) label: Option<String>,
+    pub(crate) source: Option<StreamSource>,
+    /// Index of the next item in the list.
+    pub(crate) next_index: usize,
+    pub(crate) item_type: &'a TypeRef,
+    pub(crate) parent_type_name: &'a str,
+    pub(crate) field_name: &'a str,
+    pub(crate) nodes: Vec<&'a ast::Field>,
+    /// `true` if items need the incremental executor (their subtree has an
+    /// active `@defer` / `@stream`).
+    pub(crate) item_spine: bool,
+}
+
+/// Work discovered by a unit.
+pub(crate) enum NewRecord<'a> {
+    Fragment(FragmentRecord),
+    Group(GroupRecord<'a>),
+    Stream(StreamRecord<'a>),
+}
+
+impl NewRecord<'_> {
+    fn path(&self) -> &[PathSegment] {
+        match self {
+            Self::Fragment(f) => &f.path,
+            Self::Group(g) => &g.path,
+            Self::Stream(s) => &s.path,
+        }
+    }
+}
+
+/// One execution unit in progress.
+struct Unit<'a> {
+    op: &'a OpCtx<'a>,
+    ctx: ExecCtx<'a>,
+    records: Mutex<Vec<NewRecord<'a>>>,
+}
+
+impl<'a> Unit<'a> {
+    fn new(op: &'a OpCtx<'a>) -> Self {
+        Self {
+            op,
+            ctx: ExecCtx {
+                schema: op.schema,
+                source: op.source,
+                operation: op.operation,
+                fragments: op.fragments,
+                variables: op.variables,
+                data: op.data,
+                request_resolvers: op.resolvers,
+                instrumentations: op.instrumentations,
+                execution_id: ExecutionId::next(),
+                errors: ErrorSink::new(op.source),
+            },
+            records: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn info(&self) -> ExecutionInfo<'a> {
+        ExecutionInfo {
+            execution_id: self.ctx.execution_id,
+            schema: self.op.schema,
+            document: self.op.document,
+            operation_name: self.op.operation_name,
+            operation_type: self.op.operation.operation_type,
+        }
+    }
+
+    fn record(&self, record: NewRecord<'a>) {
+        self.records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(record);
+    }
+
+    fn located(&self, err: FieldError, node: &ast::Field, path: Vec<PathSegment>) -> GraphQLError {
+        err.into_graphql_error(self.ctx.location(node.span), path)
+    }
+
+    /// Finish the unit: its errors and the records still reachable from
+    /// `root` (the unit's data, rooted at `root_path`; for a stream batch the
+    /// items, starting at list index `item_offset`).
+    fn finish(
+        self,
+        root_path: &[PathSegment],
+        root: Option<&Value>,
+        item_offset: Option<usize>,
+    ) -> (Vec<GraphQLError>, Vec<NewRecord<'a>>) {
+        let records = self
+            .records
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let records = records
+            .into_iter()
+            .filter(|r| {
+                root.is_some_and(|data| reachable(data, &r.path()[root_path.len()..], item_offset))
+            })
+            .collect();
+        (self.ctx.errors.into_errors(), records)
+    }
+}
+
+/// `true` if `rel` leads from `root` to a non-null value (the first segment
+/// indexes stream items from `item_offset` when set).
+fn reachable(root: &Value, rel: &[PathSegment], item_offset: Option<usize>) -> bool {
+    let mut cur = root;
+    for (i, seg) in rel.iter().enumerate() {
+        let next = match (seg, cur) {
+            (PathSegment::Field(name), Value::Object(map)) => map.get(name),
+            (PathSegment::Index(idx), Value::List(items)) => {
+                let idx = match item_offset {
+                    Some(offset) if i == 0 => idx.checked_sub(offset),
+                    _ => Some(*idx),
+                };
+                idx.and_then(|idx| items.get(idx))
+            }
+            _ => None,
+        };
+        match next {
+            Some(v) => cur = v,
+            None => return false,
+        }
+    }
+    !cur.is_null()
+}
+
+fn with_field(path: &[PathSegment], name: &str) -> Vec<PathSegment> {
+    let mut out = Vec::with_capacity(path.len() + 1);
+    out.extend_from_slice(path);
+    out.push(PathSegment::Field(name.to_owned()));
+    out
+}
+
+fn with_index(path: &[PathSegment], idx: usize) -> Vec<PathSegment> {
+    let mut out = Vec::with_capacity(path.len() + 1);
+    out.extend_from_slice(path);
+    out.push(PathSegment::Index(idx));
+    out
+}
+
+const fn null_or_bubble(field_def: &FieldDef) -> FieldOutcome {
+    if field_def.ty.is_non_null() {
+        FieldOutcome::NullBubble
+    } else {
+        FieldOutcome::Value(Value::Null)
+    }
+}
+
+async fn next_item(stream: &mut ItemStream) -> Option<Result<Value, FieldError>> {
+    std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await
+}
+
+// ---------------------------------------------------------------------------
+// Units
+// ---------------------------------------------------------------------------
+
+/// The initial result: the operation's root selection set.
+pub(crate) struct InitialDone<'a> {
+    pub(crate) response: ExecutionResponse,
+    pub(crate) records: Vec<NewRecord<'a>>,
+}
+
+/// Execute the initial result.
+pub(crate) async fn run_initial<'a>(op: &'a OpCtx<'a>, root_value: &'a Value) -> InitialDone<'a> {
+    let unit = Unit::new(op);
+    let info = unit.info();
+    let hooks =
+        (!op.instrumentations.is_empty()).then(|| ExecuteHooks::start(&info, op.instrumentations));
+    let root_type = op
+        .schema
+        .root_type(op.operation.operation_type)
+        .expect("prepare_operation checked the root type");
+    let serial = op.operation.operation_type == ast::OperationType::Mutation;
+    let result = execute_selection(
+        &unit,
+        root_type,
+        root_value,
+        &[(&op.operation.selection_set, None)],
+        &[],
+        &DeferSet::default(),
+        DeferMap::default(),
+        serial,
+    )
+    .await;
+    let data = match result {
+        Ok(map) => Value::Object(map),
+        Err(NullBubble) => Value::Null,
+    };
+    let (errors, records) = unit.finish(&[], Some(&data), None);
+    let mut response = ExecutionResponse::new(Some(data), errors);
+    if let Some(hooks) = hooks {
+        hooks.finish(&mut response);
+    }
+    InitialDone { response, records }
+}
+
+/// A finished deferred grouped field set.
+pub(crate) struct GroupDone<'a> {
+    /// The fields' data, or `None` if a null bubbled to the fragment
+    /// boundary (the fragments fail with `errors`).
+    pub(crate) data: Option<Value>,
+    pub(crate) errors: Vec<GraphQLError>,
+    pub(crate) extensions: OrderedMap<String, Value>,
+    pub(crate) records: Vec<NewRecord<'a>>,
+}
+
+/// Execute a deferred grouped field set.
+pub(crate) async fn run_group<'a>(op: &'a OpCtx<'a>, record: GroupRecord<'a>) -> GroupDone<'a> {
+    let unit = Unit::new(op);
+    let info = unit.info();
+    let hooks =
+        (!op.instrumentations.is_empty()).then(|| ExecuteHooks::start(&info, op.instrumentations));
+    let GroupRecord {
+        path,
+        parent_type,
+        parent_value,
+        fields,
+        defer_set,
+        defer_map,
+        ..
+    } = record;
+    let result = execute_fields(
+        &unit,
+        parent_type,
+        &parent_value,
+        fields,
+        &path,
+        &defer_set,
+        &defer_map,
+        false,
+    )
+    .await;
+    let data = result.ok().map(Value::Object);
+    let (errors, records) = unit.finish(&path, data.as_ref(), None);
+    let mut response = ExecutionResponse::new(data, errors);
+    if let Some(hooks) = hooks {
+        hooks.finish(&mut response);
+    }
+    GroupDone {
+        data: response.data,
+        errors: response.errors,
+        extensions: response.extensions,
+        records,
+    }
+}
+
+/// How a stream batch ended.
+pub(crate) enum BatchEnd {
+    /// More items may follow: the source is back in the record.
+    More,
+    /// The source has no more items.
+    Exhausted,
+    /// The stream ended with these errors (a non-null item error or a
+    /// source error).
+    Failed(Vec<GraphQLError>),
+}
+
+/// A finished stream item batch.
+pub(crate) struct StreamDone<'a> {
+    pub(crate) record: StreamRecord<'a>,
+    pub(crate) items: Vec<Value>,
+    pub(crate) errors: Vec<GraphQLError>,
+    pub(crate) extensions: OrderedMap<String, Value>,
+    pub(crate) end: BatchEnd,
+    pub(crate) records: Vec<NewRecord<'a>>,
+}
+
+/// Execute the next batch of a stream: every remaining item of a list, or the
+/// next item of an async list.
+#[allow(clippy::too_many_lines)]
+pub(crate) async fn run_stream_batch<'a>(
+    op: &'a OpCtx<'a>,
+    mut record: StreamRecord<'a>,
+) -> StreamDone<'a> {
+    let unit = Unit::new(op);
+    let info = unit.info();
+    let hooks =
+        (!op.instrumentations.is_empty()).then(|| ExecuteHooks::start(&info, op.instrumentations));
+    let start = record.next_index;
+    let (raw, mut end) = match record.source.take() {
+        Some(StreamSource::Sync(rest)) => (rest.collect::<Vec<_>>(), BatchEnd::Exhausted),
+        Some(StreamSource::Async(mut stream)) => match next_item(&mut stream).await {
+            None => (Vec::new(), BatchEnd::Exhausted),
+            Some(Err(err)) => {
+                let err = unit.located(err, record.nodes[0], record.path.clone());
+                (Vec::new(), BatchEnd::Failed(vec![err]))
+            }
+            Some(Ok(item)) => {
+                record.source = Some(StreamSource::Async(stream));
+                (vec![item], BatchEnd::More)
+            }
+        },
+        None => (Vec::new(), BatchEnd::Exhausted),
+    };
+
+    let results = {
+        let group: FieldGroup<'a> = record
+            .nodes
+            .iter()
+            .map(|node| crate::incremental::plan::FieldDetail { node, tag: None })
+            .collect();
+        let futs: Vec<BoxFuture<'_, Result<Value, NullBubble>>> = raw
+            .into_iter()
+            .enumerate()
+            .map(|(i, item)| {
+                complete_item(
+                    &unit,
+                    record.item_type,
+                    record.parent_type_name,
+                    record.field_name,
+                    &group,
+                    &record.nodes,
+                    record.item_spine,
+                    with_index(&record.path, start + i),
+                    item,
+                    DeferSet::default(),
+                    DeferMap::default(),
+                )
+            })
+            .collect();
+        if futs.is_empty() {
+            Vec::new()
+        } else {
+            JoinAll::new(futs).await
+        }
+    };
+    let mut items = Vec::with_capacity(results.len());
+    let mut failed_at = None;
+    for (i, result) in results.into_iter().enumerate() {
+        if let Ok(v) = result {
+            items.push(v);
+        } else {
+            failed_at = Some(start + i);
+            break;
+        }
+    }
+
+    let items_value = Value::List(items);
+    let (all_errors, records) = unit.finish(&record.path, Some(&items_value), Some(start));
+    let Value::List(items) = items_value else {
+        unreachable!("built as a list")
+    };
+    let mut errors = Vec::new();
+    if let Some(failed) = failed_at {
+        // Errors of the failed item end the stream; errors of earlier items
+        // go with them; later items were dropped.
+        let depth = record.path.len();
+        let mut terminal = Vec::new();
+        for err in all_errors {
+            match err.path.get(depth) {
+                Some(PathSegment::Index(idx)) if *idx == failed => terminal.push(err),
+                Some(PathSegment::Index(idx)) if *idx > failed => {}
+                _ => errors.push(err),
+            }
+        }
+        end = BatchEnd::Failed(terminal);
+        record.source = None;
+    } else {
+        errors = all_errors;
+    }
+    record.next_index = start + items.len();
+
+    let mut extensions = OrderedMap::new();
+    if let Some(hooks) = hooks {
+        let mut response = ExecutionResponse::new(Some(Value::List(items.clone())), errors);
+        hooks.finish(&mut response);
+        errors = response.errors;
+        extensions = response.extensions;
+    }
+    StreamDone {
+        record,
+        items,
+        errors,
+        extensions,
+        end,
+        records,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The spine
+// ---------------------------------------------------------------------------
+
+impl<'a> Unit<'a> {
+    fn collect_env(&self) -> CollectEnv<'a, 'a> {
+        CollectEnv {
+            schema: self.op.schema,
+            source: self.op.source,
+            fragments: self.op.fragments,
+            variables: self.op.variables,
+            operation: self.op.operation,
+        }
+    }
+
+    /// `true` if the general executor can run this response key whole: no
+    /// node's subtree has an active directive, no node streams, and every
+    /// node is deferred the same way (so its subfields would all land in the
+    /// current unit). Introspection fields are always delegated
+    /// (`@defer`/`@stream` inside them are ignored).
+    fn delegable(&self, group: &FieldGroup<'a>) -> bool {
+        let first = &group[0];
+        if first.node.name.as_str().starts_with("__") {
+            return true;
+        }
+        let analysis = self.op.analysis;
+        group.iter().all(|d| {
+            !analysis.subtree_active(d.node)
+                && active_stream(d.node, self.op.variables).is_none()
+                && same_tag(d.tag.as_ref(), first.tag.as_ref())
+        })
+    }
+
+    /// `true` if the items of this list field need the incremental executor.
+    fn items_need_spine(&self, group: &FieldGroup<'a>) -> bool {
+        let first = &group[0];
+        group.iter().any(|d| {
+            self.op.analysis.subtree_active(d.node) || !same_tag(d.tag.as_ref(), first.tag.as_ref())
+        })
+    }
+}
+
+fn same_tag(a: Option<&Usage>, b: Option<&Usage>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        _ => false,
+    }
+}
+
+/// Collect `inputs` for `object_type`, record the deferred fragments and
+/// grouped field sets found there, and execute the fields that belong to the
+/// current unit.
+#[allow(clippy::too_many_arguments)]
+fn execute_selection<'x, 'a: 'x>(
+    u: &'x Unit<'a>,
+    object_type: &'a ObjectType,
+    parent_value: &'x Value,
+    inputs: &[(&'a ast::SelectionSet, Option<Usage>)],
+    path: &[PathSegment],
+    defer_set: &DeferSet,
+    mut defer_map: DeferMap,
+    serial: bool,
+) -> BoxFuture<'x, Result<OrderedMap<String, Value>, NullBubble>> {
+    let env = u.collect_env();
+    let collected = collect_tagged(&env, object_type, inputs);
+    let plan = build_plan(collected.fields, defer_set);
+    for usage in collected.new_usages {
+        let key = u.op.next_key.fetch_add(1, Ordering::Relaxed);
+        let parent = usage.parent.as_ref().and_then(|p| defer_map.get(p));
+        u.record(NewRecord::Fragment(FragmentRecord {
+            key,
+            path: path.to_vec(),
+            label: usage.label.clone(),
+            parent,
+        }));
+        defer_map.insert(usage, key);
+    }
+    for (set, fields) in plan.deferred {
+        let mut fragments: Vec<usize> = set
+            .iter()
+            .filter_map(|usage| defer_map.get(usage))
+            .collect();
+        // Keys are allocated in discovery order: announce in that order
+        // (the defer set itself is ordered by address).
+        fragments.sort_unstable();
+        debug_assert!(
+            !fragments.is_empty(),
+            "a deferred grouped field set has fragments"
+        );
+        u.record(NewRecord::Group(GroupRecord {
+            fragments,
+            path: path.to_vec(),
+            parent_type: object_type,
+            parent_value: parent_value.clone(),
+            fields,
+            defer_set: set,
+            defer_map: defer_map.clone(),
+        }));
+    }
+    execute_fields(
+        u,
+        object_type,
+        parent_value,
+        plan.current,
+        path,
+        defer_set,
+        &defer_map,
+        serial,
+    )
+}
+
+/// Execute grouped fields of one object (concurrently, or serially for a
+/// mutation's root fields).
+#[allow(clippy::too_many_arguments)]
+fn execute_fields<'x, 'a: 'x>(
+    u: &'x Unit<'a>,
+    object_type: &'a ObjectType,
+    parent_value: &'x Value,
+    fields: GroupedFields<'a>,
+    path: &[PathSegment],
+    defer_set: &DeferSet,
+    defer_map: &DeferMap,
+    serial: bool,
+) -> BoxFuture<'x, Result<OrderedMap<String, Value>, NullBubble>> {
+    let mut keys = Vec::with_capacity(fields.len());
+    let mut futs = Vec::with_capacity(fields.len());
+    for (key, group) in fields {
+        keys.push(key);
+        futs.push(execute_field(
+            u,
+            object_type,
+            parent_value,
+            key,
+            group,
+            with_field(path, key),
+            defer_set.clone(),
+            defer_map.clone(),
+        ));
+    }
+    Box::pin(async move {
+        let mut map = OrderedMap::with_capacity(keys.len());
+        if serial {
+            for (key, fut) in keys.into_iter().zip(futs) {
+                match fut.await {
+                    FieldOutcome::Value(v) => map.push_unique(key.to_owned(), v),
+                    FieldOutcome::Omit => {}
+                    FieldOutcome::NullBubble => return Err(NullBubble),
+                }
+            }
+            return Ok(map);
+        }
+        let outcomes = if futs.is_empty() {
+            Vec::new()
+        } else {
+            JoinAll::new(futs).await
+        };
+        let mut bubbled = false;
+        for (key, outcome) in keys.into_iter().zip(outcomes) {
+            match outcome {
+                FieldOutcome::Value(v) => map.push_unique(key.to_owned(), v),
+                FieldOutcome::Omit => {}
+                FieldOutcome::NullBubble => bubbled = true,
+            }
+        }
+        if bubbled { Err(NullBubble) } else { Ok(map) }
+    })
+}
+
+/// Execute one response key: delegated whole when possible.
+#[allow(clippy::too_many_arguments)]
+fn execute_field<'x, 'a: 'x>(
+    u: &'x Unit<'a>,
+    parent_type: &'a ObjectType,
+    parent_value: &'x Value,
+    key: &'a str,
+    group: FieldGroup<'a>,
+    path: Vec<PathSegment>,
+    defer_set: DeferSet,
+    defer_map: DeferMap,
+) -> BoxFuture<'x, FieldOutcome> {
+    Box::pin(async move {
+        let nodes: Vec<&'a ast::Field> = group.iter().map(|d| d.node).collect();
+        if u.delegable(&group) {
+            return delegate_field(&u.ctx, parent_type, parent_value, key, &nodes, &path).await;
+        }
+        spine_field(
+            u,
+            parent_type,
+            parent_value,
+            key,
+            &group,
+            &nodes,
+            path,
+            defer_set,
+            defer_map,
+        )
+        .await
+    })
+}
+
+/// A field's resolved value before completion.
+enum Resolved {
+    Value(Value),
+    Stream(ItemStream),
+}
+
+/// An active `@stream` on a list field.
+struct StreamUsage {
+    label: Option<String>,
+    initial_count: usize,
+}
+
+/// graphql-js `getStreamUsage`: the field's active `@stream`, if any.
+fn stream_usage(
+    u: &Unit<'_>,
+    node: &ast::Field,
+    field_def: &FieldDef,
+    path: &[PathSegment],
+) -> Result<Option<StreamUsage>, Box<GraphQLError>> {
+    let op = u.op;
+    let Some(directive) = node.directives.iter().find(|d| d.name.as_str() == "stream") else {
+        return Ok(None);
+    };
+    if op.operation.operation_type == ast::OperationType::Subscription
+        || !matches!(field_def.ty.nullable_type(), TypeRef::List(_))
+    {
+        return Ok(None);
+    }
+    let Some(def) = op.schema.get_directive("stream") else {
+        return Ok(None);
+    };
+    let args = coerce_argument_values(
+        op.schema,
+        &def.arguments,
+        &directive.arguments,
+        op.variables,
+        op.source,
+    )
+    .map_err(|mut err| {
+        err.path = path.to_vec();
+        err
+    })?;
+    if args.get("if").and_then(Value::as_bool) == Some(false) {
+        return Ok(None);
+    }
+    let count = args
+        .get("initialCount")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let Ok(initial_count) = usize::try_from(count) else {
+        let mut err =
+            GraphQLError::new("initialCount must be a positive integer").with_path(path.to_vec());
+        if let Some(loc) = u.ctx.location(node.span) {
+            err = err.with_location(loc);
+        }
+        return Err(Box::new(err));
+    };
+    Ok(Some(StreamUsage {
+        label: directive_label(directive, op.variables),
+        initial_count,
+    }))
+}
+
+/// Execute a spine field: resolve it here and complete it with the spine.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn spine_field<'x, 'a: 'x>(
+    u: &'x Unit<'a>,
+    parent_type: &'a ObjectType,
+    parent_value: &'x Value,
+    key: &'a str,
+    group: &FieldGroup<'a>,
+    nodes: &[&'a ast::Field],
+    path: Vec<PathSegment>,
+    defer_set: DeferSet,
+    defer_map: DeferMap,
+) -> FieldOutcome {
+    let ctx = &u.ctx;
+    let node = nodes[0];
+    let field_name = node.name.as_str();
+    let Some(field_def) = ctx.schema.get_object_field_def(parent_type, field_name) else {
+        return FieldOutcome::Omit;
+    };
+
+    let arguments = if field_def.arguments.is_empty() {
+        OrderedMap::new()
+    } else {
+        match coerce_argument_values(
+            ctx.schema,
+            &field_def.arguments,
+            &node.arguments,
+            ctx.variables,
+            ctx.source,
+        ) {
+            Ok(args) => args,
+            Err(mut err) => {
+                err.path = path;
+                if err.locations.is_empty()
+                    && let Some(loc) = ctx.location(node.span)
+                {
+                    err.locations.push(loc);
+                }
+                ctx.push_error(*err);
+                return null_or_bubble(field_def);
+            }
+        }
+    };
+
+    let stream = match stream_usage(u, node, field_def, &path) {
+        Ok(stream) => stream,
+        Err(err) => {
+            ctx.push_error(*err);
+            return null_or_bubble(field_def);
+        }
+    };
+
+    let inst_states = if ctx.instrumentations.is_empty() {
+        InstStates::None
+    } else {
+        InstStates::start(
+            ctx.instrumentations,
+            &FieldInstrumentationContext {
+                execution_id: ctx.execution_id,
+                parent_type,
+                field_def,
+                response_name: key,
+                path: &path,
+            },
+        )
+    };
+
+    let resolved = {
+        let rctx = ResolveContext {
+            schema: ctx.schema,
+            parent: parent_value,
+            parent_type,
+            field_def,
+            field_node: node,
+            field_nodes: nodes,
+            arguments: &arguments,
+            variables: ctx.variables,
+            path: &path,
+            data: ctx.data,
+            operation: ctx.operation,
+            fragments: ctx.fragments,
+            errors: &ctx.errors,
+        };
+        let list_stream = stream.as_ref().and_then(|_| {
+            u.op.resolvers
+                .and_then(|r| r.get_list_stream(&parent_type.name, field_name))
+                .or_else(|| {
+                    ctx.schema
+                        .resolvers()
+                        .get_list_stream(&parent_type.name, field_name)
+                })
+        });
+        if let Some(list_stream) = list_stream {
+            match list_stream.resolve_stream(rctx) {
+                ListStreamFuture::Ready(r) => r.map(Resolved::Stream),
+                ListStreamFuture::Pending(fut) => fut.await.map(Resolved::Stream),
+            }
+        } else if let Some(resolver) = ctx.get_type_resolvers(&parent_type.name).get(field_name) {
+            match resolver.resolve(rctx) {
+                ResolveFuture::Ready(r) => r.map(Resolved::Value),
+                ResolveFuture::Pending(fut) => fut.await.map(Resolved::Value),
+            }
+        } else {
+            Ok(Resolved::Value(match parent_value {
+                Value::Object(map) => map.get(field_name).cloned().unwrap_or(Value::Null),
+                _ => Value::Null,
+            }))
+        }
+    };
+
+    let resolved = match resolved {
+        Ok(resolved) => {
+            if !matches!(inst_states, InstStates::None) {
+                let value = match &resolved {
+                    Resolved::Value(v) => v,
+                    Resolved::Stream(_) => &Value::Null,
+                };
+                inst_states.end(
+                    ctx.instrumentations,
+                    &FieldInstrumentationContext {
+                        execution_id: ctx.execution_id,
+                        parent_type,
+                        field_def,
+                        response_name: key,
+                        path: &path,
+                    },
+                    Ok(value),
+                );
+            }
+            resolved
+        }
+        Err(field_err) => {
+            let err = u.located(field_err, node, path);
+            if !matches!(inst_states, InstStates::None) {
+                inst_states.end(
+                    ctx.instrumentations,
+                    &FieldInstrumentationContext {
+                        execution_id: ctx.execution_id,
+                        parent_type,
+                        field_def,
+                        response_name: key,
+                        path: &err.path,
+                    },
+                    Err(&err),
+                );
+            }
+            ctx.push_error(err);
+            return null_or_bubble(field_def);
+        }
+    };
+
+    match complete(
+        u,
+        &field_def.ty,
+        &parent_type.name,
+        &field_def.name,
+        group,
+        nodes,
+        path,
+        resolved,
+        stream,
+        defer_set,
+        defer_map,
+    )
+    .await
+    {
+        Ok(v) => FieldOutcome::Value(v),
+        Err(NullBubble) => FieldOutcome::NullBubble,
+    }
+}
+
+/// `CompleteValue` on the spine.
+#[allow(clippy::too_many_arguments)]
+fn complete<'x, 'a: 'x>(
+    u: &'x Unit<'a>,
+    ty: &'a TypeRef,
+    parent_type_name: &'a str,
+    field_name: &'a str,
+    group: &'x FieldGroup<'a>,
+    nodes: &'x [&'a ast::Field],
+    path: Vec<PathSegment>,
+    resolved: Resolved,
+    stream: Option<StreamUsage>,
+    defer_set: DeferSet,
+    defer_map: DeferMap,
+) -> BoxFuture<'x, Result<Value, NullBubble>> {
+    Box::pin(async move {
+        let is_null = matches!(resolved, Resolved::Value(Value::Null));
+        if let TypeRef::NonNull(inner) = ty {
+            if is_null {
+                push_non_null_error(&u.ctx, parent_type_name, field_name, nodes[0].span, path);
+                return Err(NullBubble);
+            }
+            return complete_non_null(
+                u,
+                inner,
+                parent_type_name,
+                field_name,
+                group,
+                nodes,
+                path,
+                resolved,
+                stream,
+                defer_set,
+                defer_map,
+            )
+            .await;
+        }
+        if is_null {
+            return Ok(Value::Null);
+        }
+        Ok(complete_non_null(
+            u,
+            ty,
+            parent_type_name,
+            field_name,
+            group,
+            nodes,
+            path,
+            resolved,
+            stream,
+            defer_set,
+            defer_map,
+        )
+        .await
+        .unwrap_or(Value::Null))
+    })
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn complete_non_null<'x, 'a: 'x>(
+    u: &'x Unit<'a>,
+    ty: &'a TypeRef,
+    parent_type_name: &'a str,
+    field_name: &'a str,
+    group: &'x FieldGroup<'a>,
+    nodes: &'x [&'a ast::Field],
+    path: Vec<PathSegment>,
+    resolved: Resolved,
+    stream: Option<StreamUsage>,
+    defer_set: DeferSet,
+    defer_map: DeferMap,
+) -> BoxFuture<'x, Result<Value, NullBubble>> {
+    Box::pin(async move {
+        let ctx = &u.ctx;
+        match ty {
+            TypeRef::NonNull(inner) => {
+                complete_non_null(
+                    u,
+                    inner,
+                    parent_type_name,
+                    field_name,
+                    group,
+                    nodes,
+                    path,
+                    resolved,
+                    stream,
+                    defer_set,
+                    defer_map,
+                )
+                .await
+            }
+            TypeRef::List(inner) => {
+                complete_list(
+                    u,
+                    inner,
+                    parent_type_name,
+                    field_name,
+                    group,
+                    nodes,
+                    path,
+                    resolved,
+                    stream,
+                    defer_set,
+                    defer_map,
+                )
+                .await
+            }
+            TypeRef::Named(type_name) => {
+                let Resolved::Value(value) = resolved else {
+                    return Ok(Value::Null);
+                };
+                match ctx.schema.get_type(type_name) {
+                    Some(TypeDef::Object(obj)) => {
+                        complete_object(u, obj, value, group, path, defer_set, defer_map).await
+                    }
+                    Some(TypeDef::Interface(_) | TypeDef::Union(_)) => {
+                        let Some(concrete_name) = ctx
+                            .resolve_abstract_type(type_name, &value)
+                            .map(std::borrow::Cow::into_owned)
+                        else {
+                            let mut err = GraphQLError::new(format!(
+                                "Abstract type \"{type_name}\" must resolve to an Object type at runtime for field \"{parent_type_name}.{field_name}\"."
+                            ))
+                            .with_path(path);
+                            if let Some(loc) = ctx.location(nodes[0].span) {
+                                err = err.with_location(loc);
+                            }
+                            ctx.push_error(err);
+                            return Err(NullBubble);
+                        };
+                        if !ctx.schema.is_possible_type(type_name, &concrete_name) {
+                            let mut err = GraphQLError::new(format!(
+                                "Runtime Object type \"{concrete_name}\" is not a possible type for \"{type_name}\"."
+                            ))
+                            .with_path(path);
+                            if let Some(loc) = ctx.location(nodes[0].span) {
+                                err = err.with_location(loc);
+                            }
+                            ctx.push_error(err);
+                            return Err(NullBubble);
+                        }
+                        let Some(obj) = ctx
+                            .schema
+                            .get_type(&concrete_name)
+                            .and_then(TypeDef::as_object)
+                        else {
+                            return Ok(Value::Null);
+                        };
+                        complete_object(u, obj, value, group, path, defer_set, defer_map).await
+                    }
+                    Some(TypeDef::Scalar(_) | TypeDef::Enum(_)) => {
+                        delegate_complete_value(
+                            ctx,
+                            ty,
+                            parent_type_name,
+                            field_name,
+                            nodes,
+                            &path,
+                            value,
+                        )
+                        .await
+                    }
+                    Some(TypeDef::InputObject(_)) | None => Ok(Value::Null),
+                }
+            }
+        }
+    })
+}
+
+/// Complete an object value: collect its subfields (with their deferral)
+/// and execute those of the current unit.
+fn complete_object<'x, 'a: 'x>(
+    u: &'x Unit<'a>,
+    object_type: &'a ObjectType,
+    value: Value,
+    group: &'x FieldGroup<'a>,
+    path: Vec<PathSegment>,
+    defer_set: DeferSet,
+    defer_map: DeferMap,
+) -> BoxFuture<'x, Result<Value, NullBubble>> {
+    let inputs: Vec<(&'a ast::SelectionSet, Option<Usage>)> = group
+        .iter()
+        .filter_map(|d| d.node.selection_set.as_ref().map(|ss| (ss, d.tag.clone())))
+        .collect();
+    Box::pin(async move {
+        execute_selection(
+            u,
+            object_type,
+            &value,
+            &inputs,
+            &path,
+            &defer_set,
+            defer_map,
+            false,
+        )
+        .await
+        .map(Value::Object)
+    })
+}
+
+/// Complete one list item, on the spine or delegated.
+#[allow(clippy::too_many_arguments)]
+fn complete_item<'x, 'a: 'x>(
+    u: &'x Unit<'a>,
+    item_type: &'a TypeRef,
+    parent_type_name: &'a str,
+    field_name: &'a str,
+    group: &'x FieldGroup<'a>,
+    nodes: &'x [&'a ast::Field],
+    spine: bool,
+    path: Vec<PathSegment>,
+    item: Value,
+    defer_set: DeferSet,
+    defer_map: DeferMap,
+) -> BoxFuture<'x, Result<Value, NullBubble>> {
+    if spine {
+        complete(
+            u,
+            item_type,
+            parent_type_name,
+            field_name,
+            group,
+            nodes,
+            path,
+            Resolved::Value(item),
+            None,
+            defer_set,
+            defer_map,
+        )
+    } else {
+        Box::pin(async move {
+            delegate_complete_value(
+                &u.ctx,
+                item_type,
+                parent_type_name,
+                field_name,
+                nodes,
+                &path,
+                item,
+            )
+            .await
+        })
+    }
+}
+
+/// Complete a list on the spine, splitting off a stream at `initialCount`.
+#[allow(clippy::too_many_arguments)]
+fn complete_list<'x, 'a: 'x>(
+    u: &'x Unit<'a>,
+    item_type: &'a TypeRef,
+    parent_type_name: &'a str,
+    field_name: &'a str,
+    group: &'x FieldGroup<'a>,
+    nodes: &'x [&'a ast::Field],
+    path: Vec<PathSegment>,
+    resolved: Resolved,
+    stream: Option<StreamUsage>,
+    defer_set: DeferSet,
+    defer_map: DeferMap,
+) -> BoxFuture<'x, Result<Value, NullBubble>> {
+    Box::pin(async move {
+        let item_spine = u.items_need_spine(group);
+        let (initial, rest) = match resolved {
+            Resolved::Value(Value::List(mut items)) => match &stream {
+                Some(s) if items.len() >= s.initial_count => {
+                    let rest = items.split_off(s.initial_count);
+                    (items, Some(StreamSource::Sync(rest.into_iter())))
+                }
+                _ => (items, None),
+            },
+            Resolved::Value(_) => {
+                let mut err = GraphQLError::new(format!(
+                    "Expected Iterable, but did not find one for field \"{parent_type_name}.{field_name}\"."
+                ))
+                .with_path(path);
+                if let Some(loc) = u.ctx.location(nodes[0].span) {
+                    err = err.with_location(loc);
+                }
+                u.ctx.push_error(err);
+                return Err(NullBubble);
+            }
+            Resolved::Stream(mut source) => {
+                let initial_count = stream.as_ref().map_or(usize::MAX, |s| s.initial_count);
+                let mut items = Vec::new();
+                let mut exhausted = false;
+                while items.len() < initial_count {
+                    match next_item(&mut source).await {
+                        Some(Ok(item)) => items.push(item),
+                        Some(Err(err)) => {
+                            let err = u.located(err, nodes[0], path);
+                            u.ctx.push_error(err);
+                            return Err(NullBubble);
+                        }
+                        None => {
+                            exhausted = true;
+                            break;
+                        }
+                    }
+                }
+                (items, (!exhausted).then_some(StreamSource::Async(source)))
+            }
+        };
+
+        let futs: Vec<BoxFuture<'_, Result<Value, NullBubble>>> = initial
+            .into_iter()
+            .enumerate()
+            .map(|(i, item)| {
+                complete_item(
+                    u,
+                    item_type,
+                    parent_type_name,
+                    field_name,
+                    group,
+                    nodes,
+                    item_spine,
+                    with_index(&path, i),
+                    item,
+                    defer_set.clone(),
+                    defer_map.clone(),
+                )
+            })
+            .collect();
+        let results = if futs.is_empty() {
+            Vec::new()
+        } else {
+            JoinAll::new(futs).await
+        };
+        let mut out = Vec::with_capacity(results.len());
+        for result in results {
+            out.push(result?);
+        }
+        if let (Some(stream), Some(source)) = (stream, rest) {
+            u.record(NewRecord::Stream(StreamRecord {
+                path,
+                label: stream.label,
+                source: Some(source),
+                next_index: out.len(),
+                item_type,
+                parent_type_name,
+                field_name,
+                nodes: nodes.to_vec(),
+                item_spine,
+            }));
+        }
+        Ok(Value::List(out))
+    })
+}

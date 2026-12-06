@@ -858,6 +858,7 @@ mod tests {
             data: Some(value),
             errors: vec![crate::GraphQLError::new("boom\nhere")],
             extensions: ext,
+            incremental: None,
         };
         let mut resp_bytes = Vec::new();
         response.write_json_bytes(|chunk| resp_bytes.extend_from_slice(chunk));

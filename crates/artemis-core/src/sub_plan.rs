@@ -14,6 +14,18 @@
 //! `OrderedMap` and `Vec` buffers. Because the plan holds only compact schema
 //! indices and precomputed error locations, the subscription can also drop the
 //! parsed AST, query text, and variables after subscribing.
+//!
+//! Eligibility at a glance (anything else falls back to the executor):
+//!
+//! | Selection feature                         | Compiled? |
+//! |-------------------------------------------|-----------|
+//! | Leaf scalars/enums, objects, lists        | yes       |
+//! | Aliases, merged duplicates, `__typename`  | yes       |
+//! | Fragments, `@skip` / `@include`           | yes (resolved at subscribe time) |
+//! | `@defer` / `@stream` (disableable only)   | yes: never active in a subscription, so ignored like any other directive (merged result, as on the executor) |
+//! | Custom field resolvers (incl. async-list resolvers), field arguments | no |
+//! | Abstract types, introspection, nested lists | no      |
+//! | Active instrumentation                    | no        |
 
 use std::collections::HashMap;
 
@@ -470,6 +482,7 @@ impl CompiledSubPlan {
             data,
             errors,
             extensions: OrderedMap::new(),
+            incremental: None,
         }
     }
 }

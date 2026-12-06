@@ -266,3 +266,73 @@ async fn instrumentation_enforces_depth_and_complexity_and_records_timings() {
     assert_eq!(timing.timings().len(), 4); // user, id, friend, id
     assert!(timed_resp.extensions.contains_key("tracing"));
 }
+
+/// Loads issued by deferred fragments and streamed items dispatch (the
+/// publisher drives the request's dispatcher), and loads of sibling deferred
+/// fragments that run together batch into one wave.
+#[tokio::test]
+async fn incremental_delivery_dispatches_and_batches_deferred_loads() {
+    let profile_batches = Arc::new(AtomicUsize::new(0));
+    let profile_keys = Arc::new(AtomicUsize::new(0));
+    let registry = Arc::new(
+        LoaderRegistry::new().with(DataLoader::new(ProfileBatchLoader {
+            batch_calls: Arc::clone(&profile_batches),
+            total_keys: Arc::clone(&profile_keys),
+        })),
+    );
+    let schema = SchemaBuilder::new()
+        .add_sdl("type Query { users: [User!]! } type User { id: Int! bio: String! }")
+        .incremental_delivery(true)
+        .sync_resolver("Query", "users", |_| {
+            Ok(Value::List(
+                (1..=4_i64)
+                    .map(|id| Value::object([("id", Value::Int(id))]))
+                    .collect(),
+            ))
+        })
+        .async_resolver("User", "bio", |ctx| {
+            let id = ctx
+                .parent
+                .as_object()
+                .and_then(|o| o.get("id"))
+                .and_then(Value::as_i64)
+                .unwrap();
+            let reg = ctx.data_arc::<LoaderRegistry>().unwrap();
+            async move {
+                let loader = reg.get::<i64, ProfileBatchLoader>().unwrap();
+                let bio = loader.load(id).await.map_err(FieldError::new)?;
+                Ok(Value::String(bio.unwrap_or_default()))
+            }
+        })
+        .build()
+        .unwrap();
+    let request = ExecutionRequest::new(
+        "{ users { id ... @defer { bio } } more: users @stream(initialCount: 2) { bio } }",
+    )
+    .with_data_arc(Arc::clone(&registry))
+    .with_dispatcher(Arc::new(RegistryDispatcher(Arc::clone(&registry))));
+    let mut stream = artemis_core::execute_incremental(&schema, request)
+        .await
+        .unwrap();
+    let mut payloads = Vec::new();
+    while let Some(payload) = stream.next().await {
+        payloads.push(payload.to_json_string());
+    }
+    assert_eq!(
+        payloads[0],
+        r#"{"data":{"users":[{"id":1},{"id":2},{"id":3},{"id":4}],"more":[{"bio":"Bio for user 1"},{"bio":"Bio for user 2"}]},"pending":[{"id":"0","path":["users",0]},{"id":"1","path":["users",1]},{"id":"2","path":["users",2]},{"id":"3","path":["users",3]},{"id":"4","path":["more"]}],"hasNext":true}"#
+    );
+    // Fragments whose keys are cached complete at once; the rest wait for
+    // one wave shared by the remaining fragments and the stream batch.
+    assert_eq!(
+        payloads[1..],
+        [
+            r#"{"incremental":[{"id":"0","data":{"bio":"Bio for user 1"}},{"id":"1","data":{"bio":"Bio for user 2"}}],"completed":[{"id":"0"},{"id":"1"}],"hasNext":true}"#,
+            r#"{"incremental":[{"id":"2","data":{"bio":"Bio for user 3"}},{"id":"3","data":{"bio":"Bio for user 4"}},{"id":"4","items":[{"bio":"Bio for user 3"},{"bio":"Bio for user 4"}]}],"completed":[{"id":"2"},{"id":"3"},{"id":"4"}],"hasNext":false}"#,
+        ]
+    );
+    // One wave for the initial result (users 1, 2), one for every deferred
+    // fragment and the stream batch together (cached keys are not reloaded).
+    assert_eq!(profile_batches.load(Ordering::SeqCst), 2);
+    assert_eq!(profile_keys.load(Ordering::SeqCst), 4);
+}

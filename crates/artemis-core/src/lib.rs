@@ -37,6 +37,7 @@ pub mod coerce;
 pub mod dispatch;
 pub mod error;
 pub mod executor;
+pub mod incremental;
 pub mod instrumentation;
 pub mod introspection;
 pub mod json;
@@ -55,6 +56,7 @@ pub use executor::{
     ExecutionRequest, ExecutionResponse, SUBSCRIPTION_NEEDS_STREAM, collect_fields, execute,
     execute_document,
 };
+pub use incremental::execute_incremental;
 pub use instrumentation::{
     ExecutionId, ExecutionInfo, FieldInstrumentationContext, FieldTiming,
     FieldTimingInstrumentation, Instrumentation, MaxComplexityInstrumentation,
