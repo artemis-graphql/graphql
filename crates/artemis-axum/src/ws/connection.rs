@@ -911,7 +911,7 @@ where
             Ok(ClientMessage::Subscribe { id, params }) => self.on_subscribe(id, params),
             Ok(ClientMessage::Complete { id }) => {
                 if self.on(Event::Complete) == Action::Cancel
-                    && let Some(operation) = self.ops.remove_by_id(id.as_str())
+                    && let Some(operation) = self.ops.remove_by_id(id.as_ref())
                 {
                     let _ = operation.stage.on(OpEvent::ClientComplete);
                 }
@@ -919,9 +919,9 @@ where
         }
     }
 
-    fn on_subscribe(&mut self, id: String, params: Params) {
+    fn on_subscribe(&mut self, id: Arc<str>, params: Params) {
         let event = Event::Subscribe {
-            duplicate: self.ops.contains_id(id.as_str()),
+            duplicate: self.ops.contains_id(&id),
             at_limit: self.ops.len() >= self.config.max_operations,
         };
         match self.on(event) {
@@ -1004,8 +1004,7 @@ where
     }
 
     /// Register the operation in this connection's slot table.
-    fn start(&mut self, id: String, params: Params) {
-        let id: Arc<str> = Arc::from(id);
+    fn start(&mut self, id: Arc<str>, params: Params) {
         let mut request = params.into_request();
         request.data = self.data.clone();
         let state = if let Some(hook) = &self.config.context {

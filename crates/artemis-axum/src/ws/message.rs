@@ -6,6 +6,9 @@
 //! validation rules follow that library's `validateMessage`
 //! (`src/common.ts`).
 
+use std::borrow::Cow;
+use std::sync::Arc;
+
 use artemis_core::json::{self, TopLevel};
 use artemis_core::{GraphQLError, OrderedMap, Value};
 use artemis_server::Response;
@@ -17,7 +20,7 @@ use crate::params::Params;
 /// A message a client may send (PROTOCOL.md "Message types": the ones
 /// marked "Client -> Server" or bidirectional).
 #[derive(Debug)]
-pub(crate) enum ClientMessage {
+pub(crate) enum ClientMessage<'a> {
     /// `connection_init`, with its optional payload object.
     ConnectionInit(Option<OrderedMap<String, Value>>),
     /// `ping`, with its optional payload (echoed in the `pong`).
@@ -25,9 +28,9 @@ pub(crate) enum ClientMessage {
     /// `pong` (a reply or a unidirectional heartbeat; ignored).
     Pong,
     /// `subscribe`: a GraphQL request under a client-chosen id.
-    Subscribe { id: String, params: Params },
+    Subscribe { id: Arc<str>, params: Params },
     /// `complete`: the client stopped listening to `id`.
-    Complete { id: String },
+    Complete { id: Cow<'a, str> },
 }
 
 /// Why a client message is invalid (PROTOCOL.md "Invalid message": close
@@ -40,7 +43,153 @@ fn invalid(message: impl Into<String>) -> Invalid {
 }
 
 /// Decode one text (or binary, UTF-8) frame.
-pub(crate) fn decode(frame: &[u8]) -> Result<ClientMessage, Invalid> {
+pub(crate) fn decode(frame: &[u8]) -> Result<ClientMessage<'_>, Invalid> {
+    if let Some(fast) = decode_fast(frame) {
+        return fast;
+    }
+    decode_general(frame)
+}
+
+/// Fast paths for compact, unescaped client frames: avoids allocating a
+/// `String` for `"type"`, borrows `id` on `complete`, and decodes
+/// `subscribe`'s `payload` directly with [`json::parse_object_members`]
+/// without building an intermediate `Value::Object`.
+///
+/// Returns `None` for any frame that does not match a canonical compact shape
+/// (or fails JSON syntax inside `payload`), falling back to [`decode_general`]
+/// so every error message and edge case is identical.
+fn decode_fast(frame: &[u8]) -> Option<Result<ClientMessage<'_>, Invalid>> {
+    match frame {
+        br#"{"type":"ping"}"# => return Some(Ok(ClientMessage::Ping(None))),
+        br#"{"type":"pong"}"# => return Some(Ok(ClientMessage::Pong)),
+        br#"{"type":"connection_init"}"# => return Some(Ok(ClientMessage::ConnectionInit(None))),
+        _ => {}
+    }
+
+    // Compact `complete`: `{"id":"<plain>","type":"complete"}` or
+    // `{"type":"complete","id":"<plain>"}`.
+    if let Some(rest) = frame.strip_prefix(br#"{"id":""#)
+        && let Some(id_bytes) = rest.strip_suffix(br#"","type":"complete"}"#)
+        && let Some(id) = plain_non_empty_str(id_bytes)
+    {
+        return Some(Ok(ClientMessage::Complete {
+            id: Cow::Borrowed(id),
+        }));
+    }
+    if let Some(rest) = frame.strip_prefix(br#"{"type":"complete","id":""#)
+        && let Some(id_bytes) = rest.strip_suffix(br#""}"#)
+        && let Some(id) = plain_non_empty_str(id_bytes)
+    {
+        return Some(Ok(ClientMessage::Complete {
+            id: Cow::Borrowed(id),
+        }));
+    }
+
+    // Compact `subscribe`: `{"id":"<plain>","type":"subscribe","payload":{...}}`
+    // or `{"type":"subscribe","id":"<plain>","payload":{...}}`.
+    if !frame.ends_with(b"}") {
+        return None;
+    }
+    let (id, payload_slice) = if let Some(rest) = frame.strip_prefix(br#"{"id":""#) {
+        let quote = rest.iter().position(|&b| b == b'"')?;
+        let id = plain_non_empty_str(&rest[..quote])?;
+        let after = rest[quote..].strip_prefix(br#"","type":"subscribe","payload":"#)?;
+        (id, &after[..after.len() - 1])
+    } else {
+        let rest = frame.strip_prefix(br#"{"type":"subscribe","id":""#)?;
+        let quote = rest.iter().position(|&b| b == b'"')?;
+        let id = plain_non_empty_str(&rest[..quote])?;
+        let after = rest[quote..].strip_prefix(br#"","payload":"#)?;
+        (id, &after[..after.len() - 1])
+    };
+    if !payload_slice.starts_with(b"{") {
+        return None;
+    }
+    let params = decode_subscribe_payload_members(payload_slice)?;
+    Some(params.map(|params| ClientMessage::Subscribe {
+        id: Arc::from(id),
+        params,
+    }))
+}
+
+/// `Some(s)` when `bytes` is non-empty valid UTF-8 with no JSON string
+/// characters that require escaping (`"`, `\`, or control chars `< 0x20`).
+fn plain_non_empty_str(bytes: &[u8]) -> Option<&str> {
+    if bytes.is_empty() || bytes.iter().any(|&b| b == b'"' || b == b'\\' || b < 0x20) {
+        return None;
+    }
+    std::str::from_utf8(bytes).ok()
+}
+
+/// Decode a `subscribe` payload JSON object directly via
+/// [`json::parse_object_members`], keeping the same member-order validation
+/// semantics as [`subscribe_payload`] (repeated keys keep first position and
+/// last value). Returns `None` on JSON syntax errors (including extra
+/// top-level members after `payload`) so the caller falls back to
+/// [`decode_general`].
+fn decode_subscribe_payload_members(payload: &[u8]) -> Option<Result<Params, Invalid>> {
+    const KEYS: [&str; 4] = ["query", "operationName", "variables", "extensions"];
+    let mut slots: [Option<Value>; 4] = Default::default();
+    let mut order = [0usize; 4];
+    let mut seen = 0usize;
+    let top = json::parse_object_members(payload, |key, value| {
+        let Some(i) = KEYS.iter().position(|k| *k == key) else {
+            return;
+        };
+        if slots[i].is_none() {
+            order[seen] = i;
+            seen += 1;
+        }
+        slots[i] = Some(value);
+    })
+    .ok()?;
+    if top != TopLevel::Object {
+        return None;
+    }
+    let mut params = Params::default();
+    let mut query = None;
+    for &i in &order[..seen] {
+        let value = slots[i].take().unwrap_or(Value::Null);
+        match i {
+            0 => match value {
+                Value::String(q) => query = Some(q),
+                _ => {
+                    return Some(Err(invalid(
+                        "Subscribe message payload 'query' property must be a string",
+                    )));
+                }
+            },
+            1 => {
+                params.operation_name = match value {
+                    Value::String(name) => Some(name),
+                    Value::Null => None,
+                    _ => {
+                        return Some(Err(invalid(
+                            "Subscribe message payload 'operationName' property must be a string or null",
+                        )));
+                    }
+                };
+            }
+            2 => match record_or_null(value, "variables") {
+                Ok(v) => params.variables = v,
+                Err(e) => return Some(Err(e)),
+            },
+            _ => match record_or_null(value, "extensions") {
+                Ok(v) => params.extensions = v,
+                Err(e) => return Some(Err(e)),
+            },
+        }
+    }
+    let Some(q) = query else {
+        return Some(Err(invalid(
+            "Subscribe message payload 'query' property must be a string",
+        )));
+    };
+    params.query = q;
+    Some(Ok(params))
+}
+
+fn decode_general(frame: &[u8]) -> Result<ClientMessage<'_>, Invalid> {
     let mut kind = None;
     let mut id = None;
     let mut payload = None;
@@ -62,12 +211,12 @@ pub(crate) fn decode(frame: &[u8]) -> Result<ClientMessage, Invalid> {
         "ping" => Ok(ClientMessage::Ping(optional_object(payload)?)),
         "pong" => optional_object(payload).map(|_| ClientMessage::Pong),
         "subscribe" => {
-            let id = operation_id(id)?;
+            let id = Arc::from(operation_id(id)?);
             let params = subscribe_payload(payload)?;
             Ok(ClientMessage::Subscribe { id, params })
         }
         "complete" => Ok(ClientMessage::Complete {
-            id: operation_id(id)?,
+            id: Cow::Owned(operation_id(id)?),
         }),
         "connection_ack" | "next" | "error" => Err(invalid(format!(
             "Unexpected message of type '{kind}' from a client"
@@ -284,8 +433,8 @@ impl OperationFrames {
 mod tests {
     use super::*;
 
-    fn decoded(text: &str) -> String {
-        match decode(text.as_bytes()) {
+    fn format_decoded(res: Result<ClientMessage<'_>, Invalid>) -> String {
+        match res {
             Ok(ClientMessage::ConnectionInit(p)) => format!("init {p:?}"),
             Ok(ClientMessage::Ping(p)) => format!("ping {p:?}"),
             Ok(ClientMessage::Pong) => "pong".to_owned(),
@@ -296,6 +445,13 @@ mod tests {
             Ok(ClientMessage::Complete { id }) => format!("complete {id}"),
             Err(Invalid(message)) => format!("invalid: {message}"),
         }
+    }
+
+    fn decoded(text: &str) -> String {
+        let fast = format_decoded(decode(text.as_bytes()));
+        let general = format_decoded(decode_general(text.as_bytes()));
+        assert_eq!(fast, general, "fast path disagreed with general on: {text}");
+        fast
     }
 
     #[test]
@@ -320,6 +476,28 @@ mod tests {
             r#"subscribe x "q" Some("A") {"v": Int(1)} {}"#
         );
         assert_eq!(decoded(r#"{"id":"7","type":"complete"}"#), "complete 7");
+        assert_eq!(decoded(r#"{"type":"complete","id":"7"}"#), "complete 7");
+        // Fast-path edge cases: escaped id, trailing extra keys, repeated keys,
+        // non-object payload, invalid JSON inside payload.
+        for extra in [
+            r#"{"id":"a\"b","type":"complete"}"#,
+            r#"{"id":"1","type":"subscribe","payload":{"query":"{ a }"},"extra":1}"#,
+            r#"{"id":"1","type":"subscribe","payload":{"query":"{ a }","query":"{ b }"}}"#,
+            r#"{"id":"1","type":"subscribe","payload":{"query":1,"variables":2}}"#,
+            r#"{"id":"1","type":"subscribe","payload":{"variables":2,"query":1}}"#,
+            r#"{"type":"subscribe","id":"1","payload":{"query":"{ a }","operationName":"Q","variables":{"k":1},"extensions":{"e":true}}}"#,
+            r#"{"id":"1","type":"subscribe","payload":null}"#,
+            r#"{"id":"1","type":"subscribe","payload":{invalid}}"#,
+            r#"{"id":"","type":"complete"}"#,
+            r#"{"type":"complete","id":""}"#,
+            r#"{"id":"a\nb","type":"complete"}"#,
+        ] {
+            let _ = decoded(extra);
+        }
+        assert_eq!(
+            format_decoded(decode(b"{\"id\":\"\xff\",\"type\":\"complete\"}")),
+            format_decoded(decode_general(b"{\"id\":\"\xff\",\"type\":\"complete\"}"))
+        );
     }
 
     #[test]
