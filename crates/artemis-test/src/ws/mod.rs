@@ -284,8 +284,10 @@ impl WsClient {
     /// Send any WebSocket message.
     pub fn send_message(&self, message: Message) {
         let mut s = lock(&self.socket);
-        if let check::ClientMsg::Subscribe(id) = check::classify_client(&message) {
-            s.subscribed.insert(id);
+        if let check::ClientMsg::Subscribe(id) = check::classify_client(&message)
+            && !s.subscribed.contains(id.as_ref())
+        {
+            s.subscribed.insert(id.into_owned());
         }
         if s.client_gone {
             return;
@@ -409,9 +411,12 @@ impl WsClient {
     /// The `next` payloads of operation `id` until its `complete`. Messages
     /// for other operations are kept for later [`recv`](Self::recv)s.
     pub async fn operation(&mut self, id: &str) -> Result<Vec<TestResponse>, OperationError> {
+        if !lock(&self.socket).subscribed.contains(id) {
+            panic!("next_for({id:?}): this client never subscribed operation {id:?}");
+        }
         let mut out = Vec::new();
         loop {
-            match self.next_for(id).await? {
+            match self.next_for_subscribed(id).await? {
                 Some(r) => out.push(r),
                 None => return Ok(out),
             }
