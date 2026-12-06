@@ -5799,21 +5799,19 @@ fn finalize_stream_items(
     }))
 }
 
-/// Execute one response field of `parent_type` (all of its merged `nodes`)
-/// against `parent_value` with the general executor, at the response
-/// `path` of the field itself: the incremental executor hands every field
-/// whose subtree has no active `@defer` / `@stream` to this function, so
-/// those subtrees run on exactly the code (and fast paths) a plain query
-/// uses. Errors go to `ctx`'s sink; directives `@defer` and `@stream` below
-/// the field are ignored (the caller guarantees none is active).
-pub(crate) async fn delegate_field<'a>(
+/// Synchronous-first counterpart of [`delegate_field`]: runs
+/// `execute_field_step` for `response_name` at `[parent_path..., response_name]`
+/// with zero path `Vec` allocation (for depths `<= 3`) and zero `BoxFuture`
+/// allocation when the field completes synchronously.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn delegate_field_step<'a>(
     ctx: &'a ExecCtx<'a>,
     parent_type: &'a ObjectType,
     parent_value: &'a Value,
     response_name: &'a str,
     nodes: &[&'a ast::Field],
-    path: &'a [PathSegment],
-) -> FieldOutcome {
+    parent_path: &'a [PathSegment],
+) -> StepResult<'a, FieldOutcome> {
     let type_resolvers = ctx.get_type_resolvers(&parent_type.name);
     let is_intro_obj = is_introspection_type(&parent_type.name);
     let is_query_root = parent_type.name == ctx.schema.query_type_name();
@@ -5829,10 +5827,11 @@ pub(crate) async fn delegate_field<'a>(
     for node in &nodes[1..] {
         cf.nodes.push(node);
     }
-    let saved = saved_segments(path);
+    let saved = saved_segments(parent_path);
     let mut detached: Option<PendingDetachedField<'a>> = None;
     let step = if ctx.instrumentations.is_empty() {
-        let mut exec_path = ExecPath::Lazy(PathNode::Saved(saved.as_slice()));
+        let parent_node = PathNode::Saved(saved.as_slice());
+        let mut exec_path = ExecPath::Lazy(PathNode::Field(&parent_node, response_name));
         execute_field_step(
             ctx,
             parent_type,
@@ -5843,6 +5842,7 @@ pub(crate) async fn delegate_field<'a>(
         )
     } else {
         let mut active = ActivePathBuf::from_saved(&saved);
+        active.push_field(response_name);
         let mut exec_path = ExecPath::Active(&mut active);
         execute_field_step(
             ctx,
@@ -5854,15 +5854,14 @@ pub(crate) async fn delegate_field<'a>(
         )
     };
     match step {
-        FieldStep::Ready(outcome) => outcome,
-        FieldStep::PendingDetached => {
+        FieldStep::Ready(outcome) => StepResult::Ready(outcome),
+        FieldStep::PendingDetached => StepResult::Pending(
             detached
                 .take()
                 .expect("PendingDetached always populates the slot")
-                .into_boxed(ctx)
-                .await
-        }
-        FieldStep::PendingFuture(fut) => fut.await,
+                .into_boxed(ctx),
+        ),
+        FieldStep::PendingFuture(fut) => StepResult::Pending(fut),
     }
 }
 

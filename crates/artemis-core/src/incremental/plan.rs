@@ -60,6 +60,10 @@ pub(crate) type GroupedFields<'a> = Vec<(&'a str, FieldGroup<'a>)>;
 pub(crate) struct DeferSet(Vec<Usage>);
 
 impl DeferSet {
+    fn single(usage: Usage) -> Self {
+        Self(vec![usage])
+    }
+
     fn insert(&mut self, usage: &Usage) {
         let key = Arc::as_ptr(usage).addr();
         if let Err(pos) = self.0.binary_search_by_key(&key, |u| Arc::as_ptr(u).addr()) {
@@ -104,12 +108,21 @@ impl DeferMap {
 
 /// `getFilteredDeferUsageSet`: the defer set of one response key.
 fn filtered_defer_set(group: &FieldGroup<'_>) -> DeferSet {
+    if let [only] = group.as_slice() {
+        return match &only.tag {
+            None => DeferSet::default(),
+            Some(usage) => DeferSet::single(Arc::clone(usage)),
+        };
+    }
     let mut set = DeferSet::default();
     for detail in group {
         match &detail.tag {
             None => return DeferSet::default(),
             Some(usage) => set.insert(usage),
         }
+    }
+    if set.0.len() <= 1 {
+        return set;
     }
     let mut keep = DeferSet::default();
     'outer: for usage in set.iter() {
@@ -333,11 +346,12 @@ pub(crate) fn collect_tagged<'a>(
     object_type: &ObjectType,
     inputs: &[(&'a ast::SelectionSet, Option<Usage>)],
 ) -> Collected<'a> {
+    let est = inputs.first().map_or(0, |(ss, _)| ss.selections.len());
     let mut out = Collector {
-        fields: Vec::new(),
-        index: HashMap::new(),
+        fields: Vec::with_capacity(est),
+        index: None,
         new_usages: Vec::new(),
-        visited: HashSet::new(),
+        visited: VisitedFrags::Empty,
     };
     for (ss, tag) in inputs {
         out.collect(env, object_type, ss, tag.as_ref());
@@ -348,11 +362,41 @@ pub(crate) fn collect_tagged<'a>(
     }
 }
 
+enum VisitedFrags<'a> {
+    Empty,
+    One(&'a str),
+    Many(HashSet<&'a str>),
+}
+
+impl<'a> VisitedFrags<'a> {
+    #[inline]
+    fn insert(&mut self, name: &'a str) -> bool {
+        match self {
+            Self::Empty => {
+                *self = Self::One(name);
+                true
+            }
+            Self::One(first) => {
+                if *first == name {
+                    false
+                } else {
+                    let mut set = HashSet::with_capacity(4);
+                    set.insert(*first);
+                    set.insert(name);
+                    *self = Self::Many(set);
+                    true
+                }
+            }
+            Self::Many(set) => set.insert(name),
+        }
+    }
+}
+
 struct Collector<'a> {
     fields: GroupedFields<'a>,
-    index: HashMap<&'a str, usize>,
+    index: Option<HashMap<&'a str, usize>>,
     new_usages: Vec<Usage>,
-    visited: HashSet<&'a str>,
+    visited: VisitedFrags<'a>,
 }
 
 impl<'a> Collector<'a> {
@@ -400,11 +444,25 @@ impl<'a> Collector<'a> {
                         node: field,
                         tag: tag.cloned(),
                     };
-                    if let Some(&pos) = self.index.get(key) {
+                    let existing = if let Some(map) = self.index.as_ref() {
+                        map.get(key).copied()
+                    } else {
+                        self.fields.iter().position(|(k, _)| *k == key)
+                    };
+                    if let Some(pos) = existing {
                         self.fields[pos].1.push(detail);
                     } else {
-                        self.index.insert(key, self.fields.len());
+                        let pos = self.fields.len();
                         self.fields.push((key, vec![detail]));
+                        if let Some(map) = self.index.as_mut() {
+                            map.insert(key, pos);
+                        } else if self.fields.len() > 12 {
+                            let mut map = HashMap::with_capacity(self.fields.len() * 2);
+                            for (i, (k, _)) in self.fields.iter().enumerate() {
+                                map.insert(*k, i);
+                            }
+                            self.index = Some(map);
+                        }
                     }
                 }
                 ast::Selection::InlineFragment(inline) => {

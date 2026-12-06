@@ -30,7 +30,6 @@
 //!   [`DispatchDriver`]: a dataloader wave fires only once every running
 //!   unit has queued its keys, so loads of sibling deferred fragments batch.
 
-use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -130,7 +129,8 @@ enum Owner {
 
 #[derive(Default)]
 struct Graph<'a> {
-    fragments: HashMap<usize, Fragment>,
+    /// Fragments indexed directly by their dense discovery key (`OpCtx::next_key`).
+    fragments: Vec<Option<Fragment>>,
     groups: Vec<Group<'a>>,
     streams: Vec<StreamState<'a>>,
     next_id: usize,
@@ -142,6 +142,23 @@ struct Graph<'a> {
 }
 
 impl<'a> Graph<'a> {
+    #[inline]
+    fn frag(&self, key: usize) -> Option<&Fragment> {
+        self.fragments.get(key).and_then(Option::as_ref)
+    }
+
+    #[inline]
+    fn frag_mut(&mut self, key: usize) -> Option<&mut Fragment> {
+        self.fragments.get_mut(key).and_then(Option::as_mut)
+    }
+
+    fn insert_fragment(&mut self, key: usize, fragment: Fragment) {
+        if key >= self.fragments.len() {
+            self.fragments.resize_with(key + 1, || None);
+        }
+        self.fragments[key] = Some(fragment);
+    }
+
     fn next_id(&mut self) -> String {
         let id = self.next_id.to_string();
         self.next_id += 1;
@@ -150,7 +167,8 @@ impl<'a> Graph<'a> {
 
     fn has_next(&self) -> bool {
         self.fragments
-            .values()
+            .iter()
+            .flatten()
             .any(|f| f.attached && f.phase.owes_output())
             || self.streams.iter().any(|s| s.phase.is_live())
     }
@@ -174,15 +192,18 @@ impl<'a> Graph<'a> {
     /// come before its parent's in the document (`spec/Publisher.tla`,
     /// I-4).
     fn add_records(&mut self, records: Vec<NewRecord<'a>>, owner: Owner) {
+        if records.is_empty() {
+            return;
+        }
         let owner_fragments = match owner {
             Owner::Delivered => Vec::new(),
             Owner::Group(g) => self.groups[g].fragments.clone(),
         };
-        let mut rest = Vec::new();
+        let mut rest = Vec::with_capacity(records.len());
         for record in records {
             match record {
                 NewRecord::Fragment(f) => {
-                    self.fragments.insert(
+                    self.insert_fragment(
                         f.key,
                         Fragment {
                             parent: f.parent.or_else(|| owner_fragments.first().copied()),
@@ -212,11 +233,11 @@ impl<'a> Graph<'a> {
     }
 
     /// Add a grouped field set and count it on its fragments.
-    fn link_group(&mut self, record: GroupRecord<'a>) -> usize {
+    fn link_group(&mut self, mut record: GroupRecord<'a>) -> usize {
         let idx = self.groups.len();
-        let fragments = record.fragments.clone();
-        for key in &fragments {
-            if let Some(frag) = self.fragments.get_mut(key) {
+        let fragments = std::mem::take(&mut record.fragments);
+        for &key in &fragments {
+            if let Some(frag) = self.frag_mut(key) {
                 frag.groups.push(idx);
                 frag.pending_groups += 1;
             }
@@ -234,17 +255,19 @@ impl<'a> Graph<'a> {
     /// Attach a linked grouped field set's fragments, then start it if one
     /// of them is announced, or cancel it if none is live.
     fn place_group(&mut self, idx: usize) {
-        let fragments = self.groups[idx].fragments.clone();
-        for key in &fragments {
-            self.attach(*key);
+        let n = self.groups[idx].fragments.len();
+        for i in 0..n {
+            let key = self.groups[idx].fragments[i];
+            self.attach(key);
         }
         if self.groups[idx].phase != RecordPhase::Pending {
             return; // Started by a fragment released just now.
         }
         let mut live = false;
         let mut released = false;
-        for key in &fragments {
-            if let Some(f) = self.fragments.get(key) {
+        for i in 0..n {
+            let key = self.groups[idx].fragments[i];
+            if let Some(f) = self.frag(key) {
                 live |= f.phase.is_live();
                 released |= f.phase == RecordPhase::Executing;
             }
@@ -274,8 +297,8 @@ impl<'a> Graph<'a> {
         }
         let mut any_live = false;
         let mut any_done = false;
-        for parent in parents {
-            if let Some(frag) = self.fragments.get_mut(parent) {
+        for &parent in parents {
+            if let Some(frag) = self.frag_mut(parent) {
                 frag.child_streams.push(idx);
                 any_live |= frag.phase.is_live();
                 any_done |= frag.phase == RecordPhase::Delivered;
@@ -296,7 +319,7 @@ impl<'a> Graph<'a> {
     /// execute elsewhere is never announced, and its children wait for its
     /// nearest ancestor that has fields (or are released at once).
     fn attach(&mut self, key: usize) {
-        let Some(frag) = self.fragments.get_mut(&key) else {
+        let Some(frag) = self.frag_mut(key) else {
             return;
         };
         if frag.attached {
@@ -305,7 +328,7 @@ impl<'a> Graph<'a> {
         frag.attached = true;
         let mut parent = frag.parent;
         while let Some(p) = parent {
-            match self.fragments.get(&p) {
+            match self.frag(p) {
                 Some(f) if f.groups.is_empty() => parent = f.parent,
                 _ => break,
             }
@@ -321,17 +344,17 @@ impl<'a> Graph<'a> {
 
     /// Make `child` wait for `parent` (or follow its fate if it is final).
     fn attach_fragment(&mut self, child: usize, parent: usize) {
-        let parent_phase = self.fragments.get(&parent).map(|p| p.phase);
+        let parent_phase = self.frag(parent).map(|p| p.phase);
         match parent_phase {
             Some(RecordPhase::Pending | RecordPhase::Executing | RecordPhase::Settled) => {
-                if let Some(p) = self.fragments.get_mut(&parent) {
+                if let Some(p) = self.frag_mut(parent) {
                     p.child_fragments.push(child);
                 }
             }
             Some(RecordPhase::Delivered) => {
                 if matches!(
-                    self.fragments[&child].phase,
-                    RecordPhase::Pending | RecordPhase::Failed
+                    self.frag(child).map(|c| c.phase),
+                    Some(RecordPhase::Pending | RecordPhase::Failed)
                 ) {
                     self.release_fragment(child);
                 }
@@ -344,24 +367,24 @@ impl<'a> Graph<'a> {
 
     fn release_fragment(&mut self, key: usize) {
         let id = self.next_id();
-        let frag = self
-            .fragments
-            .get_mut(&key)
-            .expect("released fragment exists");
+        let frag = self.frag_mut(key).expect("released fragment exists");
         let failed = frag.phase == RecordPhase::Failed;
         step(&mut frag.phase, RecordEvent::Release);
-        frag.id = Some(id.clone());
-        let (path, label) = (frag.path.clone(), frag.label.clone());
+        let path = frag.path.clone();
+        let label = frag.label.take();
         if failed {
             // I-5: its failure is reported in the payload announcing it.
             let errors = std::mem::take(&mut frag.failure);
+            frag.id = Some(id.clone());
             self.payload.announce(id.clone(), path, label);
             self.payload.complete(id, errors);
             return;
         }
-        let groups = frag.groups.clone();
+        frag.id = Some(id.clone());
+        let n_groups = frag.groups.len();
         self.payload.announce(id, path, label);
-        for g in groups {
+        for i in 0..n_groups {
+            let g = self.frag(key).expect("checked above").groups[i];
             if self.groups[g].phase == RecordPhase::Pending {
                 self.start_group(g);
             }
@@ -379,7 +402,8 @@ impl<'a> Graph<'a> {
         let stream = &mut self.streams[s];
         step(&mut stream.phase, RecordEvent::Release);
         stream.id = Some(id.clone());
-        let (path, label) = (stream.path.clone(), stream.label.clone());
+        let path = std::mem::take(&mut stream.path);
+        let label = stream.label.take();
         self.payload.announce(id, path, label);
         self.to_start.push(Task::Stream(s));
     }
@@ -388,54 +412,66 @@ impl<'a> Graph<'a> {
     /// settled: deliver their data (once), then `completed`, then release
     /// its children.
     fn check_complete(&mut self, key: usize) {
-        let Some(frag) = self.fragments.get(&key) else {
+        let Some(frag) = self.frag(key) else {
             return;
         };
         if frag.phase != RecordPhase::Executing || frag.pending_groups > 0 {
             return;
         }
-        let groups = frag.groups.clone();
-        let own_id = frag.id.clone().expect("released fragments have ids");
+        let n_groups = frag.groups.len();
         let own_len = frag.path.len();
-        for g in groups {
+        for i in 0..n_groups {
+            let g = self.frag(key).expect("checked above").groups[i];
             if self.groups[g].phase != RecordPhase::Settled {
                 continue;
             }
             // graphql-js `_getBestIdAndSubPath`: the released fragment with
             // the longest path (ties keep the completing fragment).
-            let mut best_id = own_id.clone();
+            let mut best_key = key;
             let mut best_len = own_len;
-            for other in &self.groups[g].fragments {
-                if *other == key {
+            for &other in &self.groups[g].fragments {
+                if other == key {
                     continue;
                 }
                 // Only a fragment still executing: one that completed (with
                 // or without errors) takes no more data (I-3).
-                if let Some(f) = self.fragments.get(other)
+                if let Some(f) = self.frag(other)
                     && f.phase == RecordPhase::Executing
-                    && let Some(id) = &f.id
+                    && f.id.is_some()
                     && f.path.len() > best_len
                 {
                     best_len = f.path.len();
-                    best_id.clone_from(id);
+                    best_key = other;
                 }
             }
+            let best_id = self
+                .frag(best_key)
+                .expect("best fragment exists")
+                .id
+                .as_deref()
+                .expect("released fragments have ids")
+                .to_owned();
             let group = &mut self.groups[g];
             step(&mut group.phase, RecordEvent::Deliver);
-            let sub_path = group.path[best_len..].to_vec();
+            let sub_path = if best_len == group.path.len() {
+                Vec::new()
+            } else {
+                group.path[best_len..].to_vec()
+            };
             let (data, errors, extensions) =
                 group.result.take().expect("settled groups hold results");
             self.payload.deliver_data(best_id, data, sub_path, errors);
             self.payload.extend_extensions(extensions);
         }
-        let frag = self.fragments.get_mut(&key).expect("checked above");
+        let frag = self.frag_mut(key).expect("checked above");
         step(&mut frag.phase, RecordEvent::Deliver);
+        let own_id = frag.id.take().expect("released fragments have ids");
         let children = std::mem::take(&mut frag.child_fragments);
         let streams = std::mem::take(&mut frag.child_streams);
         self.payload.complete(own_id, Vec::new());
         for child in children {
             if matches!(
-                self.fragments.get(&child).map(|c| c.phase),
+                self.frag(child).map(|c| c.phase),
                 Some(RecordPhase::Pending | RecordPhase::Failed)
             ) {
                 self.release_fragment(child);
@@ -450,13 +486,13 @@ impl<'a> Graph<'a> {
 
     /// `key` failed: report it (if announced) and cancel its descendants.
     fn fail_fragment(&mut self, key: usize, errors: Vec<GraphQLError>) {
-        let Some(frag) = self.fragments.get_mut(&key) else {
+        let Some(frag) = self.frag_mut(key) else {
             return;
         };
         match frag.phase {
             RecordPhase::Executing => {
                 step(&mut frag.phase, RecordEvent::Fail);
-                let id = frag.id.clone().expect("released fragments have ids");
+                let id = frag.id.take().expect("released fragments have ids");
                 self.payload.complete(id, errors);
                 self.cancel_descendants(key);
             }
@@ -472,7 +508,7 @@ impl<'a> Graph<'a> {
     }
 
     fn cancel_fragment(&mut self, key: usize) {
-        let Some(frag) = self.fragments.get_mut(&key) else {
+        let Some(frag) = self.frag_mut(key) else {
             return;
         };
         if !frag.phase.owes_output() {
@@ -484,10 +520,10 @@ impl<'a> Graph<'a> {
     }
 
     fn cancel_descendants(&mut self, key: usize) {
-        let frag = self.fragments.get_mut(&key).expect("fragment exists");
+        let frag = self.frag_mut(key).expect("fragment exists");
         let children = std::mem::take(&mut frag.child_fragments);
         let streams = std::mem::take(&mut frag.child_streams);
-        let groups = frag.groups.clone();
+        let n_groups = frag.groups.len();
         for child in children {
             self.cancel_fragment(child);
         }
@@ -498,19 +534,20 @@ impl<'a> Graph<'a> {
             if self.streams[s].phase != RecordPhase::Pending {
                 continue;
             }
-            let parents = self.streams[s].parents.clone();
-            let any_live = parents
+            let any_live = self.streams[s]
+                .parents
                 .iter()
-                .any(|p| self.fragments.get(p).is_some_and(|f| f.phase.is_live()));
+                .any(|&p| self.frag(p).is_some_and(|f| f.phase.is_live()));
             if !any_live {
                 self.cancel_stream(s);
             }
         }
-        for g in groups {
+        for i in 0..n_groups {
+            let g = self.frag(key).expect("fragment exists").groups[i];
             let any_live = self.groups[g]
                 .fragments
                 .iter()
-                .any(|f| self.fragments.get(f).is_some_and(|f| f.phase.is_live()));
+                .any(|&f| self.frag(f).is_some_and(|f| f.phase.is_live()));
             if !any_live {
                 self.cancel_group(g);
             }
@@ -539,26 +576,37 @@ impl<'a> Graph<'a> {
         if self.groups[g].phase != RecordPhase::Executing {
             return;
         }
-        let fragments = self.groups[g].fragments.clone();
+        let n_frags = self.groups[g].fragments.len();
         match done.data {
             None => {
                 step(&mut self.groups[g].phase, RecordEvent::Fail);
                 self.payload.extend_extensions(done.extensions);
-                for key in fragments {
-                    self.fail_fragment(key, done.errors.clone());
+                let mut errors = done.errors;
+                for i in 0..n_frags {
+                    let key = self.groups[g].fragments[i];
+                    let errs = if i + 1 == n_frags {
+                        std::mem::take(&mut errors)
+                    } else {
+                        errors.clone()
+                    };
+                    self.fail_fragment(key, errs);
                 }
             }
             Some(data) => {
                 let group = &mut self.groups[g];
                 step(&mut group.phase, RecordEvent::Settle);
                 group.result = Some((data, done.errors, done.extensions));
-                self.add_records(done.records, Owner::Group(g));
-                for key in &fragments {
-                    if let Some(frag) = self.fragments.get_mut(key) {
+                if !done.records.is_empty() {
+                    self.add_records(done.records, Owner::Group(g));
+                }
+                for i in 0..n_frags {
+                    let key = self.groups[g].fragments[i];
+                    if let Some(frag) = self.frag_mut(key) {
                         frag.pending_groups -= 1;
                     }
                 }
-                for key in fragments {
+                for i in 0..n_frags {
+                    let key = self.groups[g].fragments[i];
                     self.check_complete(key);
                 }
                 // Its fragments all failed or were cancelled meanwhile.
@@ -566,7 +614,7 @@ impl<'a> Graph<'a> {
                     && !self.groups[g]
                         .fragments
                         .iter()
-                        .any(|f| self.fragments.get(f).is_some_and(|f| f.phase.is_live()))
+                        .any(|&f| self.frag(f).is_some_and(|f| f.phase.is_live()))
                 {
                     self.cancel_group(g);
                 }
