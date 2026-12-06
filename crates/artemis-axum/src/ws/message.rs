@@ -9,6 +9,8 @@
 use artemis_core::json::{self, TopLevel};
 use artemis_core::{GraphQLError, OrderedMap, Value};
 use artemis_server::Response;
+use axum::extract::ws::Utf8Bytes;
+use bytes::BytesMut;
 
 use crate::params::Params;
 
@@ -148,41 +150,51 @@ fn record_or_null(value: Value, name: &str) -> Result<OrderedMap<String, Value>,
 // ---------------------------------------------------------------------------
 // Encoding.
 
-fn with_payload(kind: &str, payload: Option<&OrderedMap<String, Value>>) -> String {
-    let mut out = String::with_capacity(24);
+/// Minimum slab size reserved when growing a connection's reusable WS frame
+/// buffer, amortizing allocation across pipelined small frames.
+const FRAME_SLAB_MIN: usize = 4096;
+
+const NEXT_SUFFIX: &str = r#"next","payload":"#;
+
+fn with_payload(kind: &str, payload: &OrderedMap<String, Value>) -> Utf8Bytes {
+    let mut out = String::with_capacity(32);
     out.push_str(r#"{"type":""#);
     out.push_str(kind);
-    out.push('"');
-    if let Some(payload) = payload {
-        out.push_str(r#","payload":"#);
-        // A borrowed map cannot be written as a `Value` without a copy;
-        // write its members one by one.
-        out.push('{');
-        for (i, (key, value)) in payload.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            write_str(&mut out, key);
-            out.push(':');
-            value.write_json(&mut out);
+    out.push_str(r#"","payload":{"#);
+    for (i, (key, value)) in payload.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
         }
-        out.push('}');
+        write_str(&mut out, key);
+        out.push(':');
+        value.write_json(&mut out);
     }
-    out.push('}');
-    out
+    out.push_str("}}");
+    Utf8Bytes::from(out)
 }
 
 /// `{"type":"connection_ack"[,"payload":{…}]}`.
-pub(crate) fn connection_ack(payload: Option<&OrderedMap<String, Value>>) -> String {
-    with_payload("connection_ack", payload)
+pub(crate) fn connection_ack(payload: Option<&OrderedMap<String, Value>>) -> Utf8Bytes {
+    match payload {
+        None => Utf8Bytes::from_static(r#"{"type":"connection_ack"}"#),
+        Some(payload) => with_payload("connection_ack", payload),
+    }
 }
 
 /// A `ping` without payload: the keep-alive.
 pub(crate) const PING: &str = r#"{"type":"ping"}"#;
 
+/// Keep-alive `ping` as static [`Utf8Bytes`] (zero allocations).
+pub(crate) const fn ping() -> Utf8Bytes {
+    Utf8Bytes::from_static(PING)
+}
+
 /// `{"type":"pong"[,"payload":{…}]}`.
-pub(crate) fn pong(payload: Option<&OrderedMap<String, Value>>) -> String {
-    with_payload("pong", payload)
+pub(crate) fn pong(payload: Option<&OrderedMap<String, Value>>) -> Utf8Bytes {
+    match payload {
+        None => Utf8Bytes::from_static(r#"{"type":"pong"}"#),
+        Some(payload) => with_payload("pong", payload),
+    }
 }
 
 /// Append `s` as a JSON string.
@@ -200,38 +212,50 @@ fn write_str(out: &mut String, s: &str) {
 }
 
 /// The frames of one operation, sharing the encoded id: built once when
-/// the operation starts, so each `next` is one allocation (the frame) on
-/// top of encoding the response into it.
+/// the operation starts, and written into a connection-owned reusable
+/// `BytesMut` slab so streamed frames allocate zero buffers.
 #[derive(Debug, Clone)]
 pub(crate) struct OperationFrames {
-    /// `{"id":"<id>","type":"`.
-    head: String,
+    /// `{"id":"<escaped_id>","type":"next","payload":`.
+    /// The common prefix `{"id":"<escaped_id>","type":"` is the slice up to
+    /// `next_head.len() - NEXT_SUFFIX.len()`.
+    next_head: Box<str>,
 }
 
 impl OperationFrames {
     pub(crate) fn new(id: &str) -> Self {
-        let mut head = String::with_capacity(id.len() + 18);
+        let mut head = String::with_capacity(id.len() + 18 + NEXT_SUFFIX.len());
         head.push_str(r#"{"id":"#);
         write_str(&mut head, id);
         head.push_str(r#","type":""#);
-        Self { head }
+        head.push_str(NEXT_SUFFIX);
+        Self {
+            next_head: head.into_boxed_str(),
+        }
     }
 
-    /// `{"id":…,"type":"next","payload":<response>}`.
-    pub(crate) fn next(&self, response: &Response) -> String {
-        let mut out = String::with_capacity(self.head.len() + 16 + response.json_size_hint());
-        out.push_str(&self.head);
-        out.push_str(r#"next","payload":"#);
-        response.write_json(&mut out);
-        out.push('}');
-        out
+    fn type_head(&self) -> &[u8] {
+        &self.next_head.as_bytes()[..self.next_head.len() - NEXT_SUFFIX.len()]
+    }
+
+    /// `{"id":…,"type":"next","payload":<response>}` written into `buf`.
+    pub(crate) fn next_into(&self, response: &Response, buf: &mut BytesMut) -> Utf8Bytes {
+        let needed = self.next_head.len() + 1 + response.json_size_hint();
+        if buf.capacity() < needed {
+            buf.reserve(needed.max(FRAME_SLAB_MIN));
+        }
+        buf.extend_from_slice(self.next_head.as_bytes());
+        response.write_json_bytes(|chunk| buf.extend_from_slice(chunk));
+        buf.extend_from_slice(b"}");
+        Utf8Bytes::try_from(buf.split().freeze()).expect("JSON frame is valid UTF-8")
     }
 
     /// `{"id":…,"type":"error","payload":[<GraphQLError>…]}` (PROTOCOL.md
     /// "Error": the payload is a list of GraphQL errors).
-    pub(crate) fn error(&self, errors: &[GraphQLError]) -> String {
-        let mut out = String::with_capacity(self.head.len() + 24 + errors.len() * 64);
-        out.push_str(&self.head);
+    pub(crate) fn error(&self, errors: &[GraphQLError]) -> Utf8Bytes {
+        let head = self.type_head();
+        let mut out = String::with_capacity(head.len() + 24 + errors.len() * 64);
+        out.push_str(std::str::from_utf8(head).expect("valid UTF-8 prefix"));
         out.push_str(r#"error","payload":["#);
         for (i, error) in errors.iter().enumerate() {
             if i > 0 {
@@ -240,15 +264,19 @@ impl OperationFrames {
             error.to_value().write_json(&mut out);
         }
         out.push_str("]}");
-        out
+        Utf8Bytes::from(out)
     }
 
-    /// `{"id":…,"type":"complete"}`.
-    pub(crate) fn complete(&self) -> String {
-        let mut out = String::with_capacity(self.head.len() + 10);
-        out.push_str(&self.head);
-        out.push_str(r#"complete"}"#);
-        out
+    /// `{"id":…,"type":"complete"}` written into `buf`.
+    pub(crate) fn complete_into(&self, buf: &mut BytesMut) -> Utf8Bytes {
+        let head = self.type_head();
+        let needed = head.len() + 10;
+        if buf.capacity() < needed {
+            buf.reserve(needed.max(FRAME_SLAB_MIN));
+        }
+        buf.extend_from_slice(head);
+        buf.extend_from_slice(br#"complete"}"#);
+        Utf8Bytes::try_from(buf.split().freeze()).expect("JSON frame is valid UTF-8")
     }
 }
 
@@ -339,7 +367,7 @@ mod tests {
             connection_ack(Some(&payload)),
             r#"{"type":"connection_ack","payload":{"a\"b":1}}"#
         );
-        assert_eq!(PING, with_payload("ping", None));
+        assert_eq!(PING, ping().as_str());
         assert_eq!(
             pong(Some(&OrderedMap::new())),
             r#"{"type":"pong","payload":{}}"#
@@ -352,17 +380,24 @@ mod tests {
             errors: Vec::new(),
             extensions: OrderedMap::new(),
         };
+        let mut buf = BytesMut::new();
         assert_eq!(
-            frames.next(&response),
+            frames.next_into(&response, &mut buf),
             r#"{"id":"op\"1","type":"next","payload":{"data":{"n":3}}}"#
         );
         assert_eq!(
             frames.error(&[GraphQLError::new("bad"), GraphQLError::new("worse")]),
             r#"{"id":"op\"1","type":"error","payload":[{"message":"bad"},{"message":"worse"}]}"#
         );
-        assert_eq!(frames.complete(), r#"{"id":"op\"1","type":"complete"}"#);
+        assert_eq!(
+            frames.complete_into(&mut buf),
+            r#"{"id":"op\"1","type":"complete"}"#
+        );
         // Every encoded frame decodes as JSON.
-        for text in [frames.next(&response), frames.complete()] {
+        for text in [
+            frames.next_into(&response, &mut buf),
+            frames.complete_into(&mut buf),
+        ] {
             assert!(json::parse(&text).is_ok(), "{text}");
         }
     }

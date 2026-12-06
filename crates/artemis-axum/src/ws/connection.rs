@@ -23,6 +23,7 @@ use std::time::Duration;
 use artemis_core::{GraphQLError, OrderedMap, RequestData, Value};
 use artemis_server::{Response as GraphQLResponse, ResponseStream};
 use axum::extract::ws::{CloseFrame, Message, Utf8Bytes};
+use bytes::BytesMut;
 use futures_core::Stream;
 use futures_sink::Sink;
 use http::request::Parts;
@@ -206,15 +207,15 @@ struct OpSlot {
 
 /// What polling one operation produced.
 enum OpOutput {
-    Next(String),
-    Complete(String),
-    Error(String),
+    Next(Utf8Bytes),
+    Complete(Utf8Bytes),
+    Error(Utf8Bytes),
     Pending,
 }
 
 impl OpSlot {
-    fn poll(&mut self, cx: &mut Context<'_>) -> OpOutput {
-        let result = std::panic::catch_unwind(AssertUnwindSafe(|| self.poll_inner(cx)));
+    fn poll(&mut self, cx: &mut Context<'_>, frame_buf: &mut BytesMut) -> OpOutput {
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| self.poll_inner(cx, frame_buf)));
         if let Ok(output) = result {
             output
         } else {
@@ -227,7 +228,7 @@ impl OpSlot {
         }
     }
 
-    fn poll_inner(&mut self, cx: &mut Context<'_>) -> OpOutput {
+    fn poll_inner(&mut self, cx: &mut Context<'_>, frame_buf: &mut BytesMut) -> OpOutput {
         if let OpState::ImmediateError(errors) = &mut self.state {
             let errors = std::mem::take(errors);
             return OpOutput::Error(self.frames.error(&errors));
@@ -252,8 +253,10 @@ impl OpSlot {
             unreachable!("state transitioned to Streaming above");
         };
         match Pin::new(stream).poll_next(cx) {
-            Poll::Ready(Some(response)) => OpOutput::Next(self.frames.next(&response)),
-            Poll::Ready(None) => OpOutput::Complete(self.frames.complete()),
+            Poll::Ready(Some(response)) => {
+                OpOutput::Next(self.frames.next_into(&response, frame_buf))
+            }
+            Poll::Ready(None) => OpOutput::Complete(self.frames.complete_into(frame_buf)),
             Poll::Pending => OpOutput::Pending,
         }
     }
@@ -432,7 +435,10 @@ struct Connection<S> {
     data: RequestData,
     ops: OpTable,
     /// Control replies, written before operation frames.
-    control: VecDeque<String>,
+    control: VecDeque<Utf8Bytes>,
+    /// Reusable slab for encoding operation frames without per-frame heap
+    /// allocation; starts empty so idle connections allocate nothing.
+    frame_buf: BytesMut,
     /// The close frame to write once `control` is out.
     close: Option<CloseFrame>,
     close_timer: Option<Pin<Box<Sleep>>>,
@@ -461,6 +467,7 @@ where
             data: RequestData::new(),
             ops: OpTable::new(),
             control: VecDeque::new(),
+            frame_buf: BytesMut::new(),
             close: None,
             close_timer: None,
             close_written: false,
@@ -632,7 +639,7 @@ where
                 ping_unsent: self.ping_unsent,
             };
             if self.on(event) == Action::Ping {
-                self.control.push_back(message::PING.to_owned());
+                self.control.push_back(message::ping());
                 self.ping_unsent = true;
             }
             progress = true;
@@ -696,10 +703,10 @@ where
             if !self.control.is_empty() {
                 match self.try_send(cx, |this| {
                     let text = this.control.pop_front().expect("checked non-empty");
-                    if this.ping_unsent && text == message::PING {
+                    if this.ping_unsent && text.as_str() == message::PING {
                         this.ping_unsent = false;
                     }
-                    Message::Text(text.into())
+                    Message::Text(text)
                 }) {
                     Poll::Pending => break,
                     Poll::Ready(Err(())) => return (true, false),
@@ -744,7 +751,7 @@ where
                 break;
             };
             if Pin::new(&mut self.socket)
-                .start_send(Message::Text(text.into()))
+                .start_send(Message::Text(text))
                 .is_err()
             {
                 return (self.socket_failed(), false);
@@ -781,11 +788,11 @@ where
 
     /// Poll ready operations until one yields a frame or none are ready.
     /// Applies `op_transition` at the moment the frame is produced.
-    fn poll_next_op(&mut self, cx: &mut Context<'_>) -> Option<String> {
+    fn poll_next_op(&mut self, cx: &mut Context<'_>) -> Option<Utf8Bytes> {
         if let Some(slot) = self.ops.single {
             let op = self.ops.slots[slot].as_mut()?;
             debug_assert!(op.stage.may_send());
-            return match op.poll(cx) {
+            return match op.poll(cx, &mut self.frame_buf) {
                 OpOutput::Next(text) => {
                     op.stage = op.stage.on(OpEvent::Next);
                     Some(text)
@@ -822,7 +829,7 @@ where
             waker_arc.queued.store(false, Ordering::SeqCst);
             let op_waker = Waker::from(Arc::clone(&waker_arc));
             let mut op_cx = Context::from_waker(&op_waker);
-            match op.poll(&mut op_cx) {
+            match op.poll(&mut op_cx, &mut self.frame_buf) {
                 OpOutput::Next(text) => {
                     op.stage = op.stage.on(OpEvent::Next);
                     // Round-robin: move this slot to the back of the ready

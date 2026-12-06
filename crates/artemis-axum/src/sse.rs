@@ -42,7 +42,7 @@ use artemis_server::stream::Stream;
 use artemis_server::{Response as GraphQLResponseBody, ResponseStream};
 use axum::body::Body;
 use axum::response::Response;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use http::{HeaderValue, StatusCode};
 use http_body::Frame;
@@ -135,13 +135,16 @@ impl SseStage {
 }
 
 /// `event: next\ndata: <response>\n\n`. The serializer escapes every
-/// control character, so the JSON is one line.
-pub(crate) fn next_event(response: &GraphQLResponseBody) -> Bytes {
-    let mut out = String::with_capacity(20 + response.json_size_hint());
-    out.push_str("event: next\ndata: ");
-    response.write_json(&mut out);
-    out.push_str("\n\n");
-    Bytes::from(out)
+/// control character, so the JSON is one line. Writes into `buf` and splits
+/// off an immutable `Bytes` frame so subsequent frames reuse the buffer once
+/// the previous frame is dropped.
+pub(crate) fn next_event_into(buf: &mut BytesMut, response: &GraphQLResponseBody) -> Bytes {
+    let needed = 20 + response.json_size_hint();
+    buf.reserve(needed);
+    buf.extend_from_slice(b"event: next\ndata: ");
+    response.write_json_bytes(|chunk| buf.extend_from_slice(chunk));
+    buf.extend_from_slice(b"\n\n");
+    buf.split().freeze()
 }
 
 /// The response body: the response stream as events.
@@ -151,6 +154,8 @@ struct EventStreamBody {
     keep_alive: Option<Duration>,
     interval: Option<Interval>,
     shutdown: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    /// Reusable framing buffer; starts empty so idle streams allocate nothing.
+    buf: BytesMut,
 }
 
 impl EventStreamBody {
@@ -160,11 +165,12 @@ impl EventStreamBody {
         match write {
             SseWrite::Nothing => None,
             SseWrite::Comment => Some(Bytes::from_static(COMMENT)),
-            SseWrite::Next => response.map(next_event),
+            SseWrite::Next => response.map(|r| next_event_into(&mut self.buf, r)),
             SseWrite::Complete => {
                 self.stream = None;
                 self.interval = None;
                 self.shutdown = None;
+                self.buf = BytesMut::new();
                 Some(Bytes::from_static(COMPLETE))
             }
         }
@@ -261,6 +267,7 @@ pub(crate) fn response(
         keep_alive,
         interval: None,
         shutdown: shutdown.map(crate::Shutdown::wait),
+        buf: BytesMut::new(),
     };
     let mut response = Response::new(Body::new(body));
     *response.status_mut() = StatusCode::OK;
@@ -316,8 +323,9 @@ mod tests {
     #[test]
     fn framing() {
         let response = GraphQLResponseBody::from_errors(vec![GraphQLError::new("a\nb")]);
+        let mut buf = BytesMut::new();
         assert_eq!(
-            next_event(&response),
+            next_event_into(&mut buf, &response),
             "event: next\ndata: {\"errors\":[{\"message\":\"a\\nb\"}]}\n\n"
         );
         assert_eq!(COMPLETE, b"event: complete\ndata:\n\n");
