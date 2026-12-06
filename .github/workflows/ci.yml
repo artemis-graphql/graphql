@@ -57,6 +57,10 @@ jobs:
       - name: Check artemis-test without optional features
         run: cargo clippy -p artemis-test --all-targets -- -D warnings
 
+      # Verify artemis-opentelemetry builds cleanly on its own (API crate only).
+      - name: Check artemis-opentelemetry standalone
+        run: cargo clippy -p artemis-opentelemetry --all-targets -- -D warnings
+
       - name: Run unit and integration tests
         run: cargo test --workspace
 

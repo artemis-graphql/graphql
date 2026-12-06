@@ -1,0 +1,48 @@
+[package]
+name = "artemis-opentelemetry"
+description = "OpenTelemetry tracing instrumentation for Artemis GraphQL servers (uses the opentelemetry API crate only)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["graphql", "opentelemetry", "tracing", "observability", "federation"]
+categories = ["web-programming", "asynchronous"]
+# The benches need the unpublished `artemis-bench` crate.
+exclude = ["benches/"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["http"]
+# Helpers for extracting incoming trace context from `http::HeaderMap` on the
+# transport side (e.g. inside `artemis_axum::GraphQL::context`).
+http = ["dep:http"]
+
+[dependencies]
+artemis-core = { workspace = true }
+artemis-parser = { workspace = true }
+http = { workspace = true, optional = true }
+opentelemetry = { workspace = true }
+
+[dev-dependencies]
+artemis-axum = { workspace = true }
+artemis-bench = { workspace = true }
+artemis-server = { workspace = true }
+axum = { workspace = true, features = ["http1", "tokio"] }
+criterion = { workspace = true }
+opentelemetry_sdk = { workspace = true }
+tokio = { workspace = true }
+tower = { workspace = true, features = ["util"] }
+
+[[bench]]
+name = "tracing"
+harness = false
+
+[[bench]]
+name = "allocs"
+harness = false

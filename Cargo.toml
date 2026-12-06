@@ -49,6 +49,7 @@ artemis-macros = { path = "crates/artemis-macros", version = "0.1.0" }
 # Exact: artemis-macros-impl is an implementation detail released in
 # lockstep with artemis-macros, with no stability promise of its own.
 artemis-macros-impl = { path = "crates/artemis-macros-impl", version = "=0.1.0" }
+artemis-opentelemetry = { path = "crates/artemis-opentelemetry", version = "0.1.0" }
 artemis-parser = { path = "crates/artemis-parser", version = "0.1.0" }
 artemis-server = { path = "crates/artemis-server", version = "0.1.0" }
 artemis-test = { path = "crates/artemis-test" }
@@ -79,6 +80,10 @@ tower = { version = "0.5", default-features = false }
 proc-macro2 = "1"
 quote = "1"
 syn = { version = "2", default-features = false, features = ["parsing", "printing", "full", "clone-impls"] }
+# OpenTelemetry API only (library dep for artemis-opentelemetry; MSRV 1.75).
+opentelemetry = { version = "0.33", default-features = false, features = ["trace"] }
+# OpenTelemetry SDK for in-memory span testing only (dev-dep; MSRV 1.75).
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "testing"] }
 # Compile-fail UI tests for macro diagnostics (dev-only).
 trybuild = "1"
 # Independent decoders for `ftv1` protobuf+base64 verification tests (dev-only).

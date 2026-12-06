@@ -41,7 +41,8 @@ crates.io before it is uploaded:
 7. `artemis-server`
 8. `artemis-codegenerator`
 9. `artemis-axum`
-10. `artemis-test`
+10. `artemis-opentelemetry`
+11. `artemis-test`
 
 `artemis-bench`, `artemis-docs` and the three examples are
 `publish = false`.
@@ -66,10 +67,12 @@ makes the earlier crate fail to package.
    ```bash
    cargo package -p artemis-parser -p artemis-dataloader -p artemis-core \
      -p artemis-federation -p artemis-macros-impl -p artemis-macros \
-     -p artemis-server -p artemis-codegenerator -p artemis-axum -p artemis-test
+     -p artemis-server -p artemis-codegenerator -p artemis-axum \
+     -p artemis-opentelemetry -p artemis-test
    cargo publish --dry-run -p artemis-parser -p artemis-dataloader -p artemis-core \
      -p artemis-federation -p artemis-macros-impl -p artemis-macros \
-     -p artemis-server -p artemis-codegenerator -p artemis-axum -p artemis-test
+     -p artemis-server -p artemis-codegenerator -p artemis-axum \
+     -p artemis-opentelemetry -p artemis-test
    ```
    Both resolve workspace members locally, so they pass before anything is
    on crates.io. A dry run of a single crate whose dependencies are not

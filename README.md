@@ -26,6 +26,7 @@ graphql-java, java-dataloader, federation-jvm and DGS play on the JVM.
 | [`artemis-macros-impl`](crates/artemis-macros-impl) | The macros' expansion logic (an implementation detail of `artemis-macros`) |
 | [`artemis-codegenerator`](crates/artemis-codegenerator) | `build.rs` code generation: Rust types and resolver traits from SDL |
 | [`artemis-axum`](crates/artemis-axum) | Transports on axum: GraphQL over HTTP, SSE, WebSocket (`graphql-transport-ws`), multipart incremental delivery |
+| [`artemis-opentelemetry`](crates/artemis-opentelemetry) | Optional OpenTelemetry tracing instrumentation (API crate only): request/phase/subscription/field spans and W3C `traceparent` propagation |
 | [`artemis-test`](crates/artemis-test) | Test helpers: in-process requests and assertions, federation, streams, HTTP/SSE/WebSocket clients |
 
 The unpublished `bench/` crate holds the shared benchmark corpora and

@@ -52,6 +52,11 @@ will contain the following.
   delivery, `ftv1` federated tracing header translation (automatic on
   `GraphQL` when enabled on the server, plus `federated_trace_request`), and
   an optional GraphiQL page.
+- `artemis-opentelemetry`: optional OpenTelemetry tracing instrumentation
+  (API crate only) emitting request, parse, validate, execute, subscribe,
+  per-event subscription, and opt-in configurable field spans following the
+  OpenTelemetry GraphQL semantic conventions, with W3C `traceparent`
+  propagation and resolver context helpers.
 - `artemis-test`: in-process requests and assertions with typed
   extraction, federation helpers, deterministic stream collection, an
   incremental payload merge, a dependency-free `block_on`, and in-process

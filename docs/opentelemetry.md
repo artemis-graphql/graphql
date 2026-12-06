@@ -1,0 +1,144 @@
+# OpenTelemetry tracing
+
+`artemis-opentelemetry` is an optional first-party crate that emits
+OpenTelemetry spans using `artemis-core`'s public `Instrumentation` hooks. It
+depends only on the `opentelemetry` API crate (no SDK or exporter dependency),
+so `artemis-core` and `artemis-server` stay free of telemetry dependencies and
+you bring whichever SDK and exporter your service uses.
+
+## Installing the instrumentation
+
+Attach `OpenTelemetryInstrumentation` to your `ServerBuilder` (or directly to
+an `ExecutionRequest`). Use `OpenTelemetryInstrumentation::global()` to read
+the global OpenTelemetry tracer, or `OpenTelemetryInstrumentation::new(tracer)`
+for an explicit `Tracer`:
+
+```rust
+use artemis_opentelemetry::{DocumentRecording, FieldSpans, OpenTelemetryInstrumentation};
+use artemis_server::{Request, Server};
+use opentelemetry::trace::TracerProvider;
+use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+
+let exporter = InMemorySpanExporter::default();
+let provider = SdkTracerProvider::builder()
+    .with_simple_exporter(exporter.clone())
+    .build();
+
+let server = Server::builder()
+    .sdl("type Query { book(id: ID!): String! }")
+    .query("book", |ctx| {
+        let id: String = ctx.arg("id")?;
+        Ok(format!("Book {id}"))
+    })
+    .instrumentation(
+        OpenTelemetryInstrumentation::new(provider.tracer("books-subgraph"))
+            .document_recording(DocumentRecording::Sanitized)
+            .field_spans(FieldSpans::NonTrivial),
+    )
+    .build()
+    .unwrap();
+
+let resp = artemis_test::block_on(
+    server.execute(Request::new(r#"query GetBook { book(id: "42") }"#)),
+);
+assert!(resp.is_ok());
+
+let spans = exporter.get_finished_spans().unwrap();
+assert!(spans.iter().any(|s| s.name == "query"));
+assert!(spans.iter().any(|s| s.name == "graphql.parse"));
+assert!(spans.iter().any(|s| s.name == "graphql.validate"));
+assert!(spans.iter().any(|s| s.name == "graphql.execute"));
+assert!(spans.iter().any(|s| s.name == "Query.book"));
+```
+
+## Span structure and semantic conventions
+
+`artemis-opentelemetry` follows the OpenTelemetry GraphQL server semantic
+conventions:
+
+| Span | Kind | Parent | Notes |
+|---|---|---|---|
+| `{graphql.operation.type}` (or `GraphQL Operation` when unknown) | `SERVER` | Incoming trace context (if present) | Sets `graphql.operation.type`, `graphql.operation.name`, and opt-in `graphql.document`. Enable `include_operation_name_in_span_name(true)` to include the operation name in the span name (off by default to avoid high span-name cardinality). |
+| `graphql.parse` | `INTERNAL` | Request span | Wraps document parsing. |
+| `graphql.validate` | `INTERNAL` | Request span | Wraps schema validation and depth/complexity guards. |
+| `graphql.execute` | `INTERNAL` | Request span | Wraps query/mutation execution. |
+| `graphql.subscribe` | `INTERNAL` | Request span | Wraps `CreateSourceEventStream` for subscriptions. |
+| `graphql.subscription.event` | `INTERNAL` | Request span | One span per yielded subscription event. |
+| `{ParentType}.{fieldName}` | `INTERNAL` | Execute / event span | Opt-in via `FieldSpans`; sets `graphql.field.parent_type`, `graphql.field.name`, `graphql.field.return_type`, and `graphql.field.path`. |
+
+### Document recording
+
+`graphql.document` is **off by default** (`DocumentRecording::Off`) because
+raw GraphQL documents can contain literal credentials, tokens, or PII:
+
+- `DocumentRecording::Off` (default): omits `graphql.document`.
+- `DocumentRecording::Sanitized`: prints the parsed AST with string, integer,
+  and float literals redacted to `?` (for example
+  `query GetBook { book(id: ?) }`), omitting the attribute on parse errors.
+- `DocumentRecording::Raw`: records the raw query string verbatim.
+
+### Opt-in field spans
+
+Per-field spans are **disabled by default** (`FieldSpans::Disabled`), which
+keeps `artemis-core` on its zero-overhead per-field fast path (`phases()`
+excludes `InstrumentationPhases::FIELD` and `field_wrapper` returns `None`).
+Choose a filter when you want resolver-level spans:
+
+- `FieldSpans::NonTrivial`: only fields backed by a custom registered resolver
+  (skips default property lookups and introspection).
+- `FieldSpans::MaxDepth(n)`: all fields up to selection depth `n`.
+- `FieldSpans::NonTrivialMaxDepth(n)`: custom-resolved fields up to depth `n`.
+- `FieldSpans::All`: every resolved field.
+- `FieldSpans::Custom(...)`: arbitrary predicate on `(parent_type, field_def, has_custom_resolver, depth)`.
+
+### Errors and cancellation
+
+Parse, validation, subscribe, execution, and field errors set the span status
+to `Error`, set `error.type`, and record `graphql.error` events (with
+`exception.message`, `graphql.error.path`, and `graphql.error.code` when
+present). Dropping an in-flight query, subscription stream, or async field
+future closes all open spans and tags them with `graphql.cancelled = true`.
+
+## Context propagation
+
+- **Inbound.** Instrumentations never read HTTP headers directly. In your
+  transport's context hook (such as `artemis_axum::GraphQL::context` or
+  `GraphQLWs::context`), extract the incoming W3C `traceparent` / `tracestate`
+  headers into a typed `ParentTraceContext` with
+  `artemis_opentelemetry::extract_http_context(&parts.headers)` (or
+  `extract_http_context_with` for a custom `TextMapPropagator`, or
+  `extract_context` for non-HTTP transports):
+
+  ```rust
+  use artemis_axum::GraphQL;
+  use artemis_opentelemetry::extract_http_context;
+  use artemis_server::Server;
+
+  let server = Server::builder()
+      .sdl("type Query { ok: Boolean! }")
+      .query("ok", |_| Ok(true))
+      .build()
+      .unwrap();
+
+  let graphql = GraphQL::new(server).context(|parts, mut request| {
+      if let Some(parent) = extract_http_context(&parts.headers) {
+          request = request.data(parent);
+      }
+      Ok(request)
+  });
+  # let _ = graphql;
+  ```
+
+  `OpenTelemetryInstrumentation` links the root GraphQL span to
+  `ParentTraceContext` (or a raw `opentelemetry::Context`) in `RequestData`,
+  falling back to an active ambient `opentelemetry::Context::current()` (for
+  example from an outer HTTP tracing middleware) or a new root trace.
+- **Outbound from resolvers.** While resolvers run, the active GraphQL span
+  context (field span if enabled, else `graphql.execute` /
+  `graphql.subscription.event` / `graphql.subscribe`) is attached to
+  `opentelemetry::Context::current()`. Resolvers can call
+  `artemis_opentelemetry::current_context()`,
+  `artemis_opentelemetry::current_span_context()`,
+  `artemis_opentelemetry::inject_current_context(...)`, or read
+  `ctx.data::<RequestTraceContext>()` to link outbound HTTP, gRPC, or database
+  calls under the GraphQL trace.
