@@ -459,6 +459,9 @@ pub struct Schema {
     pub(crate) possible_type_sets: OrderedMap<String, OrderedMap<String, ()>>,
     /// Attached field & type resolvers.
     pub(crate) resolvers: ResolverRegistry,
+    /// `true` when the schema declares the built-in `@defer` and `@stream`
+    /// directives ([`SchemaBuilder::incremental_delivery`](crate::SchemaBuilder::incremental_delivery)).
+    pub(crate) incremental_delivery: bool,
 }
 
 impl Schema {
@@ -585,6 +588,32 @@ impl Schema {
     /// All directive definitions in the schema.
     pub fn directives(&self) -> &OrderedMap<String, DirectiveDef> {
         &self.directives
+    }
+
+    /// `true` when the schema supports incremental delivery: it declares the
+    /// built-in `@defer` and `@stream` directives (opted in with
+    /// [`SchemaBuilder::incremental_delivery`](crate::SchemaBuilder::incremental_delivery)),
+    /// so documents may use them and [`crate::execute_incremental`] delivers
+    /// deferred fragments and streamed list items as separate payloads.
+    ///
+    /// ```
+    /// use artemis_core::SchemaBuilder;
+    ///
+    /// let plain = SchemaBuilder::new().add_sdl("type Query { a: Int }").build().unwrap();
+    /// assert!(!plain.supports_incremental_delivery());
+    /// assert!(plain.get_directive("defer").is_none());
+    ///
+    /// let incremental = SchemaBuilder::new()
+    ///     .add_sdl("type Query { a: Int }")
+    ///     .incremental_delivery(true)
+    ///     .build()
+    ///     .unwrap();
+    /// assert!(incremental.supports_incremental_delivery());
+    /// assert!(incremental.get_directive("stream").is_some());
+    /// ```
+    #[inline]
+    pub const fn supports_incremental_delivery(&self) -> bool {
+        self.incremental_delivery
     }
 
     /// Directives applied directly to the `schema` definition.
@@ -898,6 +927,109 @@ pub(crate) fn builtin_scalar_defs() -> Vec<ScalarType> {
             specified_by_url: None,
             directives: Vec::new(),
             coercer: None,
+        },
+    ]
+}
+
+/// Names of the incremental delivery directives (`@defer`, `@stream`) that a
+/// schema built with [`SchemaBuilder::incremental_delivery`](crate::SchemaBuilder::incremental_delivery)
+/// declares as built-ins.
+pub const INCREMENTAL_DIRECTIVES: [&str; 2] = ["defer", "stream"];
+
+/// An `InputValueDef` for a built-in directive argument.
+fn builtin_arg(
+    name: &str,
+    description: &str,
+    ty: TypeRef,
+    default: Option<(Value, ast::ValueKind)>,
+) -> InputValueDef {
+    let (default_value, default_value_ast) = match default {
+        Some((value, kind)) => (
+            Some(value),
+            Some(ast::Value::new(kind, ast::Span::new(0, 0))),
+        ),
+        None => (None, None),
+    };
+    InputValueDef {
+        name: name.to_owned(),
+        description: Some(description.to_owned()),
+        ty,
+        default_value,
+        default_value_ast,
+        deprecation: None,
+        directives: Vec::new(),
+    }
+}
+
+/// Build the incremental delivery directive definitions (`@defer`,
+/// `@stream`) as the incremental delivery proposal and graphql-js 17 declare
+/// them:
+///
+/// ```graphql
+/// directive @defer(if: Boolean! = true, label: String) on FRAGMENT_SPREAD | INLINE_FRAGMENT
+/// directive @stream(initialCount: Int! = 0, if: Boolean! = true, label: String) on FIELD
+/// ```
+pub(crate) fn incremental_directive_defs() -> Vec<DirectiveDef> {
+    use ast::DirectiveLocationKind as Loc;
+
+    let if_true = || Some((Value::Boolean(true), ast::ValueKind::Boolean(true)));
+    let mut defer_args = OrderedMap::with_capacity(2);
+    defer_args.push_unique(
+        "if".to_owned(),
+        builtin_arg(
+            "if",
+            "Deferred when true or undefined.",
+            TypeRef::non_null(TypeRef::named("Boolean")),
+            if_true(),
+        ),
+    );
+    defer_args.push_unique(
+        "label".to_owned(),
+        builtin_arg("label", "Unique name", TypeRef::named("String"), None),
+    );
+
+    let mut stream_args = OrderedMap::with_capacity(3);
+    stream_args.push_unique(
+        "initialCount".to_owned(),
+        builtin_arg(
+            "initialCount",
+            "Number of items to return immediately",
+            TypeRef::non_null(TypeRef::named("Int")),
+            Some((Value::Int(0), ast::ValueKind::Int("0".into()))),
+        ),
+    );
+    stream_args.push_unique(
+        "if".to_owned(),
+        builtin_arg(
+            "if",
+            "Stream when true or undefined.",
+            TypeRef::non_null(TypeRef::named("Boolean")),
+            if_true(),
+        ),
+    );
+    stream_args.push_unique(
+        "label".to_owned(),
+        builtin_arg("label", "Unique name", TypeRef::named("String"), None),
+    );
+
+    vec![
+        DirectiveDef {
+            name: "defer".to_owned(),
+            description: Some(
+                "Directs the executor to defer this fragment when the `if` argument is true or undefined.".to_owned(),
+            ),
+            arguments: defer_args,
+            is_repeatable: false,
+            locations: vec![Loc::FragmentSpread, Loc::InlineFragment],
+        },
+        DirectiveDef {
+            name: "stream".to_owned(),
+            description: Some(
+                "Directs the executor to stream plural fields when the `if` argument is true or undefined.".to_owned(),
+            ),
+            arguments: stream_args,
+            is_repeatable: false,
+            locations: vec![Loc::Field],
         },
     ]
 }

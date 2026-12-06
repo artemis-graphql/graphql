@@ -504,6 +504,19 @@ impl<'a> MergeValidator<'a> {
                 });
                 return;
             }
+            // Incremental delivery: both fields stream the same way (or
+            // neither does), graphql-js `sameStreams`.
+            if self.schema.supports_incremental_delivery()
+                && !same_streams(&a.field.directives, &b.field.directives)
+            {
+                conflicts.push(Conflict {
+                    reason: format!(
+                        "Fields \"{response_name}\" conflict because they have differing stream directives. Use different aliases on the fields to fetch both if this was intentional."
+                    ),
+                    span: a.field.span,
+                });
+                return;
+            }
         }
 
         // Check return type compatibility (`doTypesConflict`).
@@ -613,6 +626,21 @@ fn do_types_conflict(schema: &Schema, type_a: &TypeRef, type_b: &TypeRef) -> boo
             let b_leaf = schema.get_type(nb).is_some_and(TypeDef::is_leaf_type);
             a_leaf || b_leaf
         }
+    }
+}
+
+/// graphql-js `sameStreams`: neither field has `@stream`, or both have it
+/// with the same arguments.
+fn same_streams(a: &[ast::Directive], b: &[ast::Directive]) -> bool {
+    fn stream(dirs: &[ast::Directive]) -> Option<&[ast::Argument]> {
+        dirs.iter()
+            .find(|d| d.name.as_str() == "stream")
+            .map(|d| d.arguments.as_slice())
+    }
+    match (stream(a), stream(b)) {
+        (None, None) => true,
+        (Some(args_a), Some(args_b)) => same_arguments(args_a, args_b),
+        _ => false,
     }
 }
 

@@ -2,6 +2,7 @@
 //! the GraphQL specification.
 
 mod rules_fields;
+mod rules_incremental;
 mod rules_structure;
 mod rules_values;
 mod rules_variables;
@@ -47,6 +48,12 @@ pub fn validate_with_source(
 
     // 5.3.2 OverlappingFieldsCanBeMerged (fast-paths simple selection sets).
     rules_fields::overlapping_fields_can_be_merged(&mut ctx);
+
+    // Incremental delivery (`@defer` / `@stream`) rules: only when the schema
+    // declares the directives and the document uses one of them.
+    if ctx.saw_incremental && schema.supports_incremental_delivery() {
+        rules_incremental::check_incremental_directives(&mut ctx);
+    }
 
     ctx.errors
 }
@@ -105,6 +112,9 @@ pub(crate) struct ValidationContext<'a> {
     pub(crate) operations: OpsList<'a>,
     pub(crate) used_fragments: Vec<bool>,
     pub(crate) any_frag_var_usages: bool,
+    /// `true` once the fused walk saw a `@defer` or `@stream` directive on a
+    /// selection.
+    pub(crate) saw_incremental: bool,
     pub(crate) errors: Vec<GraphQLError>,
 }
 
@@ -160,6 +170,7 @@ impl<'a> ValidationContext<'a> {
             operations,
             used_fragments: Vec::new(),
             any_frag_var_usages: false,
+            saw_incremental: false,
             errors,
         }
     }
@@ -174,6 +185,7 @@ impl<'a> ValidationContext<'a> {
 #[allow(clippy::too_many_lines)]
 fn walk_document_fused(ctx: &mut ValidationContext<'_>) {
     let mut errors: Vec<(String, ast::Span)> = Vec::new();
+    let mut saw_incremental = false;
     let has_fragments = !ctx.fragments.is_empty();
 
     // 1. Walk all fragment definitions first so `spreads` and `var_usages` are
@@ -239,6 +251,7 @@ fn walk_document_fused(ctx: &mut ValidationContext<'_>) {
                 &mut spreads,
                 &mut usages,
                 &mut errors,
+                &mut saw_incremental,
             );
             if let Some(idx) = canonical_idx
                 && (!spreads.is_empty() || !usages.is_empty())
@@ -307,6 +320,7 @@ fn walk_document_fused(ctx: &mut ValidationContext<'_>) {
             &mut op_spreads,
             &mut op_usages,
             &mut errors,
+            &mut saw_incremental,
         );
 
         // Mark transitively referenced fragments as used (for 5.5.1.4 NoUnusedFragments)
@@ -343,9 +357,18 @@ fn walk_document_fused(ctx: &mut ValidationContext<'_>) {
         }
     }
 
+    ctx.saw_incremental = saw_incremental;
     for (msg, span) in errors {
         ctx.report(msg, span);
     }
+}
+
+/// `true` if `directives` contains `@defer` or `@stream`.
+#[inline]
+fn has_incremental_directive(directives: &[ast::Directive]) -> bool {
+    directives
+        .iter()
+        .any(|d| matches!(d.name.as_str(), "defer" | "stream"))
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -358,6 +381,7 @@ fn walk_selection_set_fused<'a>(
     spreads: &mut Vec<(usize, &'a ast::FragmentSpread)>,
     var_usages: &mut Vec<VarUsage<'a>>,
     errors: &mut Vec<(String, ast::Span)>,
+    saw_incremental: &mut bool,
 ) {
     for sel in &ss.selections {
         match sel {
@@ -370,6 +394,7 @@ fn walk_selection_set_fused<'a>(
                         var_usages,
                         errors,
                     );
+                    *saw_incremental |= has_incremental_directive(&field.directives);
                 }
 
                 let fname = field.name.as_str();
@@ -439,6 +464,7 @@ fn walk_selection_set_fused<'a>(
                         spreads,
                         var_usages,
                         errors,
+                        saw_incremental,
                     );
                 }
             }
@@ -451,6 +477,7 @@ fn walk_selection_set_fused<'a>(
                         var_usages,
                         errors,
                     );
+                    *saw_incremental |= has_incremental_directive(&inline.directives);
                 }
                 let (next_field_parent, next_spread_parent) = match &inline.type_condition {
                     Some(tc) => {
@@ -496,6 +523,7 @@ fn walk_selection_set_fused<'a>(
                     spreads,
                     var_usages,
                     errors,
+                    saw_incremental,
                 );
             }
             ast::Selection::FragmentSpread(spread) => {
@@ -507,6 +535,7 @@ fn walk_selection_set_fused<'a>(
                         var_usages,
                         errors,
                     );
+                    *saw_incremental |= has_incremental_directive(&spread.directives);
                 }
                 let sname = spread.fragment_name.as_str();
                 if let Some((frag_idx, entry)) = fragments.get_full(sname) {
