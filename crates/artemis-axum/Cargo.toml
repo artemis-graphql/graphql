@@ -71,3 +71,7 @@ required-features = ["ws", "sse"]
 name = "streaming_allocs"
 harness = false
 required-features = ["ws", "sse"]
+
+[[bench]]
+name = "incremental"
+harness = false

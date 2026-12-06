@@ -41,3 +41,7 @@ harness = false
 [[bench]]
 name = "tail_latency"
 harness = false
+
+[[bench]]
+name = "incremental"
+harness = false
