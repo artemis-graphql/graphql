@@ -17,7 +17,7 @@ use crate::error::{ErrorKind, ParseError};
 use crate::lexer::{
     Lexer, RawToken, TokenKind, decode_block_string_cow, decode_single_line_string,
 };
-use crate::span::Span;
+use crate::span::{Location, Span};
 
 /// Configuration options for the GraphQL parser.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -397,6 +397,10 @@ struct Parser<'src> {
     depth: usize,
     /// Total non-EOF lexical tokens produced by the lexer.
     token_count: usize,
+    /// Cached line boundary from the most recent parser error so subsequent
+    /// errors in source order compute their `Location` incrementally.
+    last_err_line: usize,
+    last_err_line_start: usize,
 }
 
 impl<'src> Parser<'src> {
@@ -416,6 +420,8 @@ impl<'src> Parser<'src> {
             token_limit,
             depth: 0,
             token_count,
+            last_err_line: 1,
+            last_err_line_start: 0,
         }
     }
 
@@ -434,12 +440,17 @@ impl<'src> Parser<'src> {
 
     #[inline]
     fn text(&self, tok: RawToken) -> &'src str {
-        &self.source[tok.span.as_range()]
+        &self.source[tok.start_usize()..tok.end_usize()]
     }
 
     #[inline]
-    fn current_text(&self) -> &'src str {
-        &self.source[self.current.span.as_range()]
+    fn bytes(&self, tok: RawToken) -> &'src [u8] {
+        &self.source.as_bytes()[tok.start_usize()..tok.end_usize()]
+    }
+
+    #[inline]
+    fn current_bytes(&self) -> &'src [u8] {
+        &self.source.as_bytes()[self.current.start_usize()..self.current.end_usize()]
     }
 
     #[inline]
@@ -449,7 +460,7 @@ impl<'src> Parser<'src> {
 
     #[inline]
     fn at_keyword(&self, kw: &str) -> bool {
-        self.current.kind == TokenKind::Name && self.current_text() == kw
+        self.current.kind == TokenKind::Name && self.current_bytes() == kw.as_bytes()
     }
 
     #[inline]
@@ -498,12 +509,8 @@ impl<'src> Parser<'src> {
     #[inline]
     fn name_from_tok(&self, tok: RawToken) -> Name {
         Name {
-            value: CompactStr::from_ascii_source(
-                self.source,
-                tok.span.start_usize(),
-                tok.span.end_usize(),
-            ),
-            span: tok.span,
+            value: CompactStr::from_ascii_source(self.source, tok.start_usize(), tok.end_usize()),
+            span: tok.span(),
         }
     }
 
@@ -565,7 +572,23 @@ impl<'src> Parser<'src> {
     #[inline(never)]
     fn push_error(&mut self, kind: ErrorKind, message: impl Into<String>, span: Span) {
         let source = self.source;
-        self.raise(move || ParseError::new(kind, message, span, source));
+        let mut last_line = self.last_err_line;
+        let mut last_line_start = self.last_err_line_start;
+        self.diag.raise(|| {
+            let (location, line_start) =
+                Location::from_offset_since(source, span.start_usize(), last_line, last_line_start);
+            last_line = location.line;
+            last_line_start = line_start;
+            ParseError {
+                kind,
+                message: message.into(),
+                span,
+                location,
+            }
+        });
+        self.last_err_line = last_line;
+        self.last_err_line_start = last_line_start;
+        self.lexer.sync_report(&self.diag);
     }
 
     #[cold]
@@ -574,24 +597,37 @@ impl<'src> Parser<'src> {
         if !self.diag.wants() {
             return; // Saturated: the error would be dropped; skip formatting it.
         }
-        let (kind, found) = if tok.kind == TokenKind::Eof {
-            (ErrorKind::UnexpectedEof, "<EOF>".to_owned())
+        let mut message = String::with_capacity(expected.len() + 32);
+        message.push_str("expected ");
+        message.push_str(expected);
+        message.push_str(", found ");
+        let kind = if tok.kind == TokenKind::Eof {
+            message.push_str("<EOF>");
+            ErrorKind::UnexpectedEof
         } else {
-            let desc = match tok.kind {
-                TokenKind::Name => format!("Name '{}'", self.text(tok)),
-                TokenKind::Int => format!("Int '{}'", self.text(tok)),
-                TokenKind::Float => format!("Float '{}'", self.text(tok)),
-                TokenKind::String => "String".to_owned(),
-                TokenKind::BlockString => "BlockString".to_owned(),
-                other => other.description().to_owned(),
-            };
-            (ErrorKind::UnexpectedToken, desc)
+            match tok.kind {
+                TokenKind::Name => {
+                    message.push_str("Name '");
+                    message.push_str(self.text(tok));
+                    message.push('\'');
+                }
+                TokenKind::Int => {
+                    message.push_str("Int '");
+                    message.push_str(self.text(tok));
+                    message.push('\'');
+                }
+                TokenKind::Float => {
+                    message.push_str("Float '");
+                    message.push_str(self.text(tok));
+                    message.push('\'');
+                }
+                TokenKind::String => message.push_str("String"),
+                TokenKind::BlockString => message.push_str("BlockString"),
+                other => message.push_str(other.description()),
+            }
+            ErrorKind::UnexpectedToken
         };
-        self.push_error(
-            kind,
-            format!("expected {expected}, found {found}"),
-            tok.span,
-        );
+        self.push_error(kind, message, tok.span());
     }
 
     /// Enter the body of a nested construct opened by `open` (`{` of a
@@ -621,7 +657,7 @@ impl<'src> Parser<'src> {
     #[cold]
     #[inline(never)]
     fn refuse_nested(&mut self, open: RawToken, close: TokenKind) {
-        self.recursion_limit_error(open.span);
+        self.recursion_limit_error(open.span());
         self.skip_balanced(open.kind, close);
     }
     #[cold]
@@ -653,7 +689,7 @@ impl<'src> Parser<'src> {
                 self.push_error(
                     ErrorKind::UnexpectedEof,
                     "expected a definition, found <EOF>",
-                    self.current.span,
+                    self.current.span(),
                 );
             }
             return Document {
@@ -664,6 +700,8 @@ impl<'src> Parser<'src> {
 
         let initial_cap = if self.source.len() < 512 {
             1
+        } else if self.source.len() >= 4096 {
+            (self.source.len() / 135).clamp(16, 4096)
         } else {
             (self.source.len() / 220).clamp(4, 2048)
         };
@@ -728,14 +766,14 @@ impl<'src> Parser<'src> {
 
     fn parse_described_definition(&mut self, description: StringValue) -> Option<Definition> {
         if self.at(TokenKind::Name) {
-            if self.current_text() == "extend" {
+            if self.current_bytes() == b"extend" {
                 self.push_error(
                     ErrorKind::InvalidSyntax,
                     "unexpected description, only GraphQL definitions support descriptions",
                     description.span,
                 );
                 let kw = self.advance();
-                return self.parse_extension(kw.span);
+                return self.parse_extension(kw.span());
             }
             return self.parse_keyword_definition(Some(description));
         }
@@ -754,74 +792,78 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_keyword_definition(&mut self, description: Option<StringValue>) -> Option<Definition> {
-        match self.current_text() {
-            "query" => {
+        match self.current_bytes() {
+            b"query" => {
                 let kw = self.advance();
-                self.parse_named_operation_definition(description, OperationType::Query, kw.span)
+                self.parse_named_operation_definition(description, OperationType::Query, kw.span())
                     .map(Definition::Operation)
             }
-            "mutation" => {
+            b"mutation" => {
                 let kw = self.advance();
-                self.parse_named_operation_definition(description, OperationType::Mutation, kw.span)
-                    .map(Definition::Operation)
+                self.parse_named_operation_definition(
+                    description,
+                    OperationType::Mutation,
+                    kw.span(),
+                )
+                .map(Definition::Operation)
             }
-            "subscription" => {
+            b"subscription" => {
                 let kw = self.advance();
                 self.parse_named_operation_definition(
                     description,
                     OperationType::Subscription,
-                    kw.span,
+                    kw.span(),
                 )
                 .map(Definition::Operation)
             }
-            "fragment" => {
+            b"fragment" => {
                 let kw = self.advance();
-                self.parse_fragment_definition(description, kw.span)
+                self.parse_fragment_definition(description, kw.span())
                     .map(Definition::Fragment)
             }
-            "schema" => {
+            b"schema" => {
                 let kw = self.advance();
-                self.parse_schema_definition(description, kw.span)
+                self.parse_schema_definition(description, kw.span())
                     .map(Definition::Schema)
             }
-            "scalar" => {
+            b"scalar" => {
                 let kw = self.advance();
-                self.parse_scalar_type_definition(description, kw.span)
+                self.parse_scalar_type_definition(description, kw.span())
                     .map(|t| Definition::Type(TypeDefinition::Scalar(t)))
             }
-            "type" => {
+            b"type" => {
                 let kw = self.advance();
-                self.parse_object_type_definition(description, kw.span)
+                self.parse_object_type_definition(description, kw.span())
                     .map(|t| Definition::Type(TypeDefinition::Object(t)))
             }
-            "interface" => {
+            b"interface" => {
                 let kw = self.advance();
-                self.parse_interface_type_definition(description, kw.span)
+                self.parse_interface_type_definition(description, kw.span())
                     .map(|t| Definition::Type(TypeDefinition::Interface(t)))
             }
-            "union" => {
+            b"union" => {
                 let kw = self.advance();
-                self.parse_union_type_definition(description, kw.span)
+                self.parse_union_type_definition(description, kw.span())
                     .map(|t| Definition::Type(TypeDefinition::Union(t)))
             }
-            "enum" => {
+            b"enum" => {
                 let kw = self.advance();
-                self.parse_enum_type_definition(description, kw.span)
+                self.parse_enum_type_definition(description, kw.span())
                     .map(|t| Definition::Type(TypeDefinition::Enum(t)))
             }
-            "input" => {
+            b"input" => {
                 let kw = self.advance();
-                self.parse_input_object_type_definition(description, kw.span)
+                self.parse_input_object_type_definition(description, kw.span())
                     .map(|t| Definition::Type(TypeDefinition::InputObject(t)))
             }
-            "directive" => {
+            b"directive" => {
                 let kw = self.advance();
-                self.parse_directive_definition(description, kw.span)
+                self.parse_directive_definition(description, kw.span())
                     .map(Definition::Directive)
             }
-            "extend" if description.is_none() => {
+            b"extend" if description.is_none() => {
                 let kw = self.advance();
-                self.parse_extension(kw.span)
+                self.parse_extension(kw.span())
             }
             _ => {
                 let tok = self.current;
@@ -856,9 +898,9 @@ impl<'src> Parser<'src> {
         }
         if self.at_string() {
             let next = self.peek();
-            return next.kind == TokenKind::Name && is_describable_keyword(self.text(next));
+            return next.kind == TokenKind::Name && is_describable_keyword(self.bytes(next));
         }
-        self.at(TokenKind::Name) && is_top_level_keyword(self.current_text())
+        self.at(TokenKind::Name) && is_top_level_keyword(self.current_bytes())
     }
 
     // -------------------------------------------------------------------------
@@ -915,15 +957,15 @@ impl<'src> Parser<'src> {
 
     fn parse_operation_type(&mut self) -> Option<(OperationType, Span)> {
         if self.at(TokenKind::Name) {
-            let op = match self.current_text() {
-                "query" => Some(OperationType::Query),
-                "mutation" => Some(OperationType::Mutation),
-                "subscription" => Some(OperationType::Subscription),
+            let op = match self.current_bytes() {
+                b"query" => Some(OperationType::Query),
+                b"mutation" => Some(OperationType::Mutation),
+                b"subscription" => Some(OperationType::Subscription),
                 _ => None,
             };
             if let Some(op_ty) = op {
                 let tok = self.advance();
-                return Some((op_ty, tok.span));
+                return Some((op_ty, tok.span()));
             }
         }
         let tok = self.current;
@@ -942,7 +984,7 @@ impl<'src> Parser<'src> {
             self.push_error(
                 ErrorKind::InvalidSyntax,
                 "variable definitions cannot be empty",
-                open.span.merge(close.span),
+                open.span().merge(close.span()),
             );
             return vars;
         }
@@ -969,7 +1011,7 @@ impl<'src> Parser<'src> {
             None
         };
         let dollar = self.expect(TokenKind::Dollar)?;
-        let start_span = description.as_ref().map_or(dollar.span, |d| d.span);
+        let start_span = description.as_ref().map_or(dollar.span(), |d| d.span);
         let variable = self.parse_name()?;
         self.expect(TokenKind::Colon)?;
         let ty = self.parse_type()?;
@@ -1010,40 +1052,55 @@ impl<'src> Parser<'src> {
                 self.push_error(
                     ErrorKind::InvalidSyntax,
                     "selection set cannot be empty",
-                    close.span,
+                    close.span(),
                 );
             }
             self.leave_nested();
             return Some(SelectionSet {
                 selections: Vec::new(),
-                span: open.span.merge(close.span),
+                span: open.span().merge(close.span()),
             });
         }
 
+        let mut first: Option<Selection> = None;
         let mut selections = Vec::new();
         while !self.at(TokenKind::BraceR) && !self.at(TokenKind::Eof) {
             let before = self.token_index();
             if let Some(sel) = self.parse_selection() {
-                if selections.is_empty() && self.at(TokenKind::BraceR) {
+                if !selections.is_empty() {
+                    selections.push(sel);
+                } else if let Some(f) = first.take() {
+                    if self.at(TokenKind::BraceR) {
+                        selections = vec![f, sel];
+                        break;
+                    }
+                    selections = Vec::with_capacity(8);
+                    selections.push(f);
+                    selections.push(sel);
+                } else if self.at(TokenKind::BraceR) {
                     selections = vec![sel];
                     break;
+                } else {
+                    first = Some(sel);
                 }
-                selections.push(sel);
             } else {
                 self.recover_until(before, TokenKind::BraceR, |p| {
                     p.at(TokenKind::Spread) || p.at(TokenKind::Name)
                 });
             }
         }
+        if let Some(f) = first {
+            selections = vec![f];
+        }
 
         let close_span = self
             .expect(TokenKind::BraceR)
-            .map_or(self.current.span, |t| t.span);
+            .map_or(self.current.span(), RawToken::span);
         self.leave_nested();
 
         Some(SelectionSet {
             selections,
-            span: open.span.merge(close_span),
+            span: open.span().merge(close_span),
         })
     }
 
@@ -1127,9 +1184,9 @@ impl<'src> Parser<'src> {
             self.push_error(
                 ErrorKind::InvalidSyntax,
                 "argument list cannot be empty",
-                open.span.merge(close.span),
+                open.span().merge(close.span()),
             );
-            return (Vec::new(), Some(close.span));
+            return (Vec::new(), Some(close.span()));
         }
 
         let mut args = Vec::new();
@@ -1148,7 +1205,7 @@ impl<'src> Parser<'src> {
             }
         }
 
-        let close_span = self.expect(TokenKind::ParenR).map(|t| t.span);
+        let close_span = self.expect(TokenKind::ParenR).map(RawToken::span);
         (args, close_span)
     }
 
@@ -1164,7 +1221,7 @@ impl<'src> Parser<'src> {
     fn parse_fragment_spread_or_inline(&mut self) -> Option<Selection> {
         let spread = self.advance();
 
-        if self.at(TokenKind::Name) && self.current_text() != "on" {
+        if self.at(TokenKind::Name) && self.current_bytes() != b"on" {
             let fragment_name = self.parse_name()?;
             let mut end_span = fragment_name.span;
             let directives = self.parse_directives(false);
@@ -1174,7 +1231,7 @@ impl<'src> Parser<'src> {
             return Some(Selection::FragmentSpread(FragmentSpread {
                 fragment_name,
                 directives,
-                span: spread.span.merge(end_span),
+                span: spread.span().merge(end_span),
             }));
         }
 
@@ -1186,7 +1243,7 @@ impl<'src> Parser<'src> {
 
         let directives = self.parse_directives(false);
         let selection_set = self.parse_selection_set()?;
-        let span = spread.span.merge(selection_set.span);
+        let span = spread.span().merge(selection_set.span);
 
         Some(Selection::InlineFragment(InlineFragment {
             type_condition,
@@ -1225,7 +1282,7 @@ impl<'src> Parser<'src> {
             self.push_error(
                 ErrorKind::InvalidSyntax,
                 "fragment name cannot be 'on'",
-                tok.span,
+                tok.span(),
             );
             return None;
         }
@@ -1246,7 +1303,7 @@ impl<'src> Parser<'src> {
                     return None;
                 }
                 let name = self.parse_name()?;
-                let span = dollar.span.merge(name.span);
+                let span = dollar.span().merge(name.span);
                 if const_only {
                     self.push_error(
                         ErrorKind::InvalidSyntax,
@@ -1261,10 +1318,10 @@ impl<'src> Parser<'src> {
                 Some(Value::new(
                     ValueKind::Int(CompactStr::from_ascii_source(
                         self.source,
-                        tok.span.start_usize(),
-                        tok.span.end_usize(),
+                        tok.start_usize(),
+                        tok.end_usize(),
                     )),
-                    tok.span,
+                    tok.span(),
                 ))
             }
             TokenKind::Float => {
@@ -1272,10 +1329,10 @@ impl<'src> Parser<'src> {
                 Some(Value::new(
                     ValueKind::Float(CompactStr::from_ascii_source(
                         self.source,
-                        tok.span.start_usize(),
-                        tok.span.end_usize(),
+                        tok.start_usize(),
+                        tok.end_usize(),
                     )),
-                    tok.span,
+                    tok.span(),
                 ))
             }
             TokenKind::String | TokenKind::BlockString => {
@@ -1285,13 +1342,13 @@ impl<'src> Parser<'src> {
             }
             TokenKind::Name => {
                 self.advance();
-                let kind = match self.text(tok) {
-                    "true" => ValueKind::Boolean(true),
-                    "false" => ValueKind::Boolean(false),
-                    "null" => ValueKind::Null,
+                let kind = match self.bytes(tok) {
+                    b"true" => ValueKind::Boolean(true),
+                    b"false" => ValueKind::Boolean(false),
+                    b"null" => ValueKind::Null,
                     _ => ValueKind::Enum(self.name_from_tok(tok)),
                 };
-                Some(Value::new(kind, tok.span))
+                Some(Value::new(kind, tok.span()))
             }
             TokenKind::BracketL => self.parse_list_value(const_only),
             TokenKind::BraceL => self.parse_object_value(const_only),
@@ -1324,12 +1381,12 @@ impl<'src> Parser<'src> {
 
         let close_span = self
             .expect(TokenKind::BracketR)
-            .map_or(self.current.span, |t| t.span);
+            .map_or(self.current.span(), RawToken::span);
         self.leave_nested();
 
         Some(Value::new(
             ValueKind::List(items),
-            open.span.merge(close_span),
+            open.span().merge(close_span),
         ))
     }
 
@@ -1353,12 +1410,12 @@ impl<'src> Parser<'src> {
 
         let close_span = self
             .expect(TokenKind::BraceR)
-            .map_or(self.current.span, |t| t.span);
+            .map_or(self.current.span(), RawToken::span);
         self.leave_nested();
 
         Some(Value::new(
             ValueKind::Object(fields),
-            open.span.merge(close_span),
+            open.span().merge(close_span),
         ))
     }
 
@@ -1384,7 +1441,7 @@ impl<'src> Parser<'src> {
         };
 
         if let Some(bang) = self.eat(TokenKind::Bang) {
-            let span = Span::new(base.span().start, bang.span.end);
+            let span = Span::new(base.span().start, bang.span().end);
             // Reject double non-null (`T!!`) with a clear diagnostic.
             if self.at(TokenKind::Bang) {
                 self.double_non_null_error();
@@ -1407,10 +1464,10 @@ impl<'src> Parser<'src> {
         let close = self.expect(TokenKind::BracketR);
         self.leave_nested();
         let inner = inner?;
-        let close_span = close.map_or(inner.span(), |t| t.span);
+        let close_span = close.map_or(inner.span(), RawToken::span);
         Some(Type::List {
             inner: Box::new(inner),
-            span: open.span.merge(close_span),
+            span: open.span().merge(close_span),
         })
     }
 
@@ -1421,7 +1478,7 @@ impl<'src> Parser<'src> {
         self.push_error(
             ErrorKind::InvalidSyntax,
             "unexpected '!' on already non-null type",
-            extra.span,
+            extra.span(),
         );
     }
 
@@ -1434,17 +1491,31 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_directives_nonempty(&mut self, const_only: bool) -> Vec<Directive> {
+        let mut first: Option<Directive> = None;
         let mut directives = Vec::new();
         while self.at(TokenKind::At) {
             let before = self.token_index();
             if let Some(dir) = self.parse_directive(const_only) {
-                if directives.is_empty() && !self.at(TokenKind::At) {
+                if !directives.is_empty() {
+                    directives.push(dir);
+                } else if let Some(f) = first.take() {
+                    if !self.at(TokenKind::At) {
+                        return vec![f, dir];
+                    }
+                    directives = Vec::with_capacity(4);
+                    directives.push(f);
+                    directives.push(dir);
+                } else if !self.at(TokenKind::At) {
                     return vec![dir];
+                } else {
+                    first = Some(dir);
                 }
-                directives.push(dir);
             } else if self.token_index() == before {
                 self.advance();
             }
+        }
+        if let Some(f) = first {
+            return vec![f];
         }
         directives
     }
@@ -1461,7 +1532,7 @@ impl<'src> Parser<'src> {
         Some(Directive {
             name,
             arguments,
-            span: at.span.merge(end_span),
+            span: at.span().merge(end_span),
         })
     }
 
@@ -1479,12 +1550,13 @@ impl<'src> Parser<'src> {
         }
         let tok = self.advance();
         let raw = self.text(tok);
+        let span = tok.span();
         if tok.kind == TokenKind::BlockString {
             let decoded = decode_block_string_cow(raw);
-            Some(StringValue::new(decoded, true, tok.span))
+            Some(StringValue::new(decoded, true, span))
         } else {
-            match decode_single_line_string(raw, tok.span, self.source) {
-                Ok(decoded) => Some(StringValue::new(decoded, false, tok.span)),
+            match decode_single_line_string(raw, span, self.source) {
+                Ok(decoded) => Some(StringValue::new(decoded, false, span)),
                 Err(err) => {
                     self.raise(move || err);
                     None
@@ -1523,9 +1595,9 @@ impl<'src> Parser<'src> {
             self.push_error(
                 ErrorKind::InvalidSyntax,
                 "schema root operation types block cannot be empty",
-                open.span.merge(close.span),
+                open.span().merge(close.span()),
             );
-            return Some((ops, close.span));
+            return Some((ops, close.span()));
         }
 
         while !self.at(TokenKind::BraceR) && !self.at(TokenKind::Eof) {
@@ -1535,14 +1607,14 @@ impl<'src> Parser<'src> {
             } else {
                 self.recover_until(before, TokenKind::BraceR, |p| {
                     p.at(TokenKind::Name)
-                        && matches!(p.current_text(), "query" | "mutation" | "subscription")
+                        && matches!(p.current_bytes(), b"query" | b"mutation" | b"subscription")
                 });
             }
         }
 
         let close_span = self
             .expect(TokenKind::BraceR)
-            .map_or(self.current.span, |t| t.span);
+            .map_or(self.current.span(), RawToken::span);
         Some((ops, close_span))
     }
 
@@ -1692,35 +1764,24 @@ impl<'src> Parser<'src> {
             return (Vec::new(), None);
         };
 
-        let mut fields = Vec::new();
         if self.at(TokenKind::BraceR) {
             let close = self.advance();
             self.push_error(
                 ErrorKind::InvalidSyntax,
                 "fields definition block cannot be empty",
-                open.span.merge(close.span),
+                open.span().merge(close.span()),
             );
-            return (fields, Some(close.span));
+            return (Vec::new(), Some(close.span()));
         }
 
-        while !self.at(TokenKind::BraceR) && !self.at(TokenKind::Eof) {
-            let before = self.token_index();
-            if let Some(field) = self.parse_field_definition() {
-                if fields.is_empty() && self.at(TokenKind::BraceR) {
-                    fields = vec![field];
-                    break;
-                }
-                fields.push(field);
-            } else {
-                self.recover_until(before, TokenKind::BraceR, |p| {
-                    p.at_string()
-                        || (p.at(TokenKind::Name)
-                            && matches!(p.peek().kind, TokenKind::ParenL | TokenKind::Colon))
-                });
-            }
-        }
+        let fields =
+            self.parse_delimited_items(TokenKind::BraceR, 8, Self::parse_field_definition, |p| {
+                p.at_string()
+                    || (p.at(TokenKind::Name)
+                        && matches!(p.peek().kind, TokenKind::ParenL | TokenKind::Colon))
+            });
 
-        let close_span = self.expect(TokenKind::BraceR).map(|t| t.span);
+        let close_span = self.expect(TokenKind::BraceR).map(RawToken::span);
         (fields, close_span)
     }
 
@@ -1766,28 +1827,19 @@ impl<'src> Parser<'src> {
             self.push_error(
                 ErrorKind::InvalidSyntax,
                 "arguments definition cannot be empty",
-                open.span.merge(close.span),
+                open.span().merge(close.span()),
             );
-            return (Vec::new(), Some(close.span));
+            return (Vec::new(), Some(close.span()));
         }
 
-        let mut args = Vec::new();
-        while !self.at(TokenKind::ParenR) && !self.at(TokenKind::Eof) {
-            let before = self.token_index();
-            if let Some(arg) = self.parse_input_value_definition() {
-                if args.is_empty() && self.at(TokenKind::ParenR) {
-                    args = vec![arg];
-                    break;
-                }
-                args.push(arg);
-            } else {
-                self.recover_until(before, TokenKind::ParenR, |p| {
-                    p.at_string() || (p.at(TokenKind::Name) && p.peek().kind == TokenKind::Colon)
-                });
-            }
-        }
+        let args = self.parse_delimited_items(
+            TokenKind::ParenR,
+            4,
+            Self::parse_input_value_definition,
+            |p| p.at_string() || (p.at(TokenKind::Name) && p.peek().kind == TokenKind::Colon),
+        );
 
-        let close_span = self.expect(TokenKind::ParenR).map(|t| t.span);
+        let close_span = self.expect(TokenKind::ParenR).map(RawToken::span);
         (args, close_span)
     }
 
@@ -1920,9 +1972,9 @@ impl<'src> Parser<'src> {
             self.push_error(
                 ErrorKind::InvalidSyntax,
                 "enum values definition block cannot be empty",
-                open.span.merge(close.span),
+                open.span().merge(close.span()),
             );
-            return (values, Some(close.span));
+            return (values, Some(close.span()));
         }
 
         while !self.at(TokenKind::BraceR) && !self.at(TokenKind::Eof) {
@@ -1933,12 +1985,12 @@ impl<'src> Parser<'src> {
                 self.recover_until(before, TokenKind::BraceR, |p| {
                     p.at_string()
                         || (p.at(TokenKind::Name)
-                            && !matches!(p.current_text(), "true" | "false" | "null"))
+                            && !matches!(p.current_bytes(), b"true" | b"false" | b"null"))
                 });
             }
         }
 
-        let close_span = self.expect(TokenKind::BraceR).map(|t| t.span);
+        let close_span = self.expect(TokenKind::BraceR).map(RawToken::span);
         (values, close_span)
     }
 
@@ -1963,16 +2015,16 @@ impl<'src> Parser<'src> {
 
     fn parse_enum_value_name(&mut self) -> Option<Name> {
         let tok = self.expect(TokenKind::Name)?;
-        let text = self.text(tok);
-        if matches!(text, "true" | "false" | "null") {
+        if matches!(self.bytes(tok), b"true" | b"false" | b"null") {
+            let text = self.text(tok);
             self.push_error(
                 ErrorKind::InvalidSyntax,
                 format!("enum value cannot be named '{text}'"),
-                tok.span,
+                tok.span(),
             );
             return None;
         }
-        Some(Name::new(text, tok.span))
+        Some(self.name_from_tok(tok))
     }
 
     fn parse_input_object_type_definition(
@@ -2008,29 +2060,24 @@ impl<'src> Parser<'src> {
             return (Vec::new(), None);
         };
 
-        let mut fields = Vec::new();
         if self.at(TokenKind::BraceR) {
             let close = self.advance();
             self.push_error(
                 ErrorKind::InvalidSyntax,
                 "input fields definition block cannot be empty",
-                open.span.merge(close.span),
+                open.span().merge(close.span()),
             );
-            return (fields, Some(close.span));
+            return (Vec::new(), Some(close.span()));
         }
 
-        while !self.at(TokenKind::BraceR) && !self.at(TokenKind::Eof) {
-            let before = self.token_index();
-            if let Some(field) = self.parse_input_value_definition() {
-                fields.push(field);
-            } else {
-                self.recover_until(before, TokenKind::BraceR, |p| {
-                    p.at_string() || (p.at(TokenKind::Name) && p.peek().kind == TokenKind::Colon)
-                });
-            }
-        }
+        let fields = self.parse_delimited_items(
+            TokenKind::BraceR,
+            6,
+            Self::parse_input_value_definition,
+            |p| p.at_string() || (p.at(TokenKind::Name) && p.peek().kind == TokenKind::Colon),
+        );
 
-        let close_span = self.expect(TokenKind::BraceR).map(|t| t.span);
+        let close_span = self.expect(TokenKind::BraceR).map(RawToken::span);
         (fields, close_span)
     }
 
@@ -2087,13 +2134,13 @@ impl<'src> Parser<'src> {
         if let Some(kind) = DirectiveLocationKind::from_str_name(text) {
             Some(DirectiveLocation {
                 kind,
-                span: tok.span,
+                span: tok.span(),
             })
         } else {
             self.push_error(
                 ErrorKind::InvalidSyntax,
                 format!("unknown directive location '{text}'"),
-                tok.span,
+                tok.span(),
             );
             None
         }
@@ -2113,43 +2160,43 @@ impl<'src> Parser<'src> {
             return None;
         }
 
-        match self.current_text() {
-            "schema" => {
+        match self.current_bytes() {
+            b"schema" => {
                 let kw = self.advance();
-                self.parse_schema_extension(extend_span, kw.span)
+                self.parse_schema_extension(extend_span, kw.span())
                     .map(Definition::SchemaExtension)
             }
-            "scalar" => {
+            b"scalar" => {
                 self.advance();
                 self.parse_scalar_type_extension(extend_span)
                     .map(|t| Definition::TypeExtension(TypeExtension::Scalar(t)))
             }
-            "type" => {
+            b"type" => {
                 self.advance();
                 self.parse_object_type_extension(extend_span)
                     .map(|t| Definition::TypeExtension(TypeExtension::Object(t)))
             }
-            "interface" => {
+            b"interface" => {
                 self.advance();
                 self.parse_interface_type_extension(extend_span)
                     .map(|t| Definition::TypeExtension(TypeExtension::Interface(t)))
             }
-            "union" => {
+            b"union" => {
                 self.advance();
                 self.parse_union_type_extension(extend_span)
                     .map(|t| Definition::TypeExtension(TypeExtension::Union(t)))
             }
-            "enum" => {
+            b"enum" => {
                 self.advance();
                 self.parse_enum_type_extension(extend_span)
                     .map(|t| Definition::TypeExtension(TypeExtension::Enum(t)))
             }
-            "input" => {
+            b"input" => {
                 self.advance();
                 self.parse_input_object_type_extension(extend_span)
                     .map(|t| Definition::TypeExtension(TypeExtension::InputObject(t)))
             }
-            "directive" => {
+            b"directive" => {
                 self.advance();
                 self.parse_directive_extension(extend_span)
                     .map(Definition::DirectiveExtension)
@@ -2440,6 +2487,66 @@ impl<'src> Parser<'src> {
     // Recovery Helpers
     // -------------------------------------------------------------------------
 
+    /// Parse a delimited list of items until `closing` or `Eof`, sizing 1- and
+    /// 2-element lists exactly and pre-sizing 3+ element lists to `multi_cap`
+    /// without storing an `Option` wrapper in the steady-state loop.
+    #[inline]
+    fn parse_delimited_items<T, P, R>(
+        &mut self,
+        closing: TokenKind,
+        multi_cap: usize,
+        mut parse_one: P,
+        mut is_item_start: R,
+    ) -> Vec<T>
+    where
+        P: FnMut(&mut Self) -> Option<T>,
+        R: FnMut(&mut Self) -> bool,
+    {
+        let Some(first) = self.next_delimited_item(closing, &mut parse_one, &mut is_item_start)
+        else {
+            return Vec::new();
+        };
+        if self.at(closing) {
+            return vec![first];
+        }
+        let Some(second) = self.next_delimited_item(closing, &mut parse_one, &mut is_item_start)
+        else {
+            return vec![first];
+        };
+        if self.at(closing) {
+            return vec![first, second];
+        }
+        let mut items = Vec::with_capacity(multi_cap);
+        items.push(first);
+        items.push(second);
+        while let Some(item) = self.next_delimited_item(closing, &mut parse_one, &mut is_item_start)
+        {
+            items.push(item);
+        }
+        items
+    }
+
+    #[inline]
+    fn next_delimited_item<T, P, R>(
+        &mut self,
+        closing: TokenKind,
+        parse_one: &mut P,
+        is_item_start: &mut R,
+    ) -> Option<T>
+    where
+        P: FnMut(&mut Self) -> Option<T>,
+        R: FnMut(&mut Self) -> bool,
+    {
+        while !self.at(closing) && !self.at(TokenKind::Eof) {
+            let before = self.token_index();
+            if let Some(item) = parse_one(self) {
+                return Some(item);
+            }
+            self.recover_until(before, closing, &mut *is_item_start);
+        }
+        None
+    }
+
     /// Advance past invalid tokens inside a delimited construct until reaching
     /// `closing`, `Eof`, or a token for which `is_item_start` holds, always
     /// guaranteeing forward progress past `before_index`.
@@ -2493,40 +2600,40 @@ fn is_value_start(parser: &mut Parser<'_>) -> bool {
     )
 }
 
-fn is_top_level_keyword(s: &str) -> bool {
+fn is_top_level_keyword(s: &[u8]) -> bool {
     matches!(
         s,
-        "query"
-            | "mutation"
-            | "subscription"
-            | "fragment"
-            | "schema"
-            | "scalar"
-            | "type"
-            | "interface"
-            | "union"
-            | "enum"
-            | "input"
-            | "directive"
-            | "extend"
+        b"query"
+            | b"mutation"
+            | b"subscription"
+            | b"fragment"
+            | b"schema"
+            | b"scalar"
+            | b"type"
+            | b"interface"
+            | b"union"
+            | b"enum"
+            | b"input"
+            | b"directive"
+            | b"extend"
     )
 }
 
-fn is_describable_keyword(s: &str) -> bool {
+fn is_describable_keyword(s: &[u8]) -> bool {
     matches!(
         s,
-        "schema"
-            | "scalar"
-            | "type"
-            | "interface"
-            | "union"
-            | "enum"
-            | "input"
-            | "directive"
-            | "query"
-            | "mutation"
-            | "subscription"
-            | "fragment"
+        b"schema"
+            | b"scalar"
+            | b"type"
+            | b"interface"
+            | b"union"
+            | b"enum"
+            | b"input"
+            | b"directive"
+            | b"query"
+            | b"mutation"
+            | b"subscription"
+            | b"fragment"
     )
 }
 

@@ -8,7 +8,7 @@ use std::hash::{Hash, Hasher};
 use std::ops::Deref;
 
 /// Maximum UTF-8 byte length stored inline without heap allocation.
-const INLINE_CAP: usize = 22;
+pub(crate) const INLINE_CAP: usize = 22;
 
 #[derive(Clone)]
 enum Repr {
@@ -46,13 +46,15 @@ impl CompactStr {
         let bytes = s.as_bytes();
         let len = bytes.len();
         if len <= INLINE_CAP {
-            let mut buf = [0u8; INLINE_CAP];
-            copy_short(&mut buf, bytes);
             #[allow(clippy::cast_possible_truncation)]
-            Self(Repr::Inline {
+            let mut out = Self(Repr::Inline {
                 len: len as u8,
-                buf,
-            })
+                buf: [0u8; INLINE_CAP],
+            });
+            if let Repr::Inline { buf, .. } = &mut out.0 {
+                copy_short(buf, bytes);
+            }
+            out
         } else {
             Self::new_heap(s)
         }
@@ -66,15 +68,17 @@ impl CompactStr {
         let len = end - start;
         if len <= INLINE_CAP {
             let bytes = &source.as_bytes()[start..end];
-            let mut buf = [0u8; INLINE_CAP];
-            copy_short(&mut buf, bytes);
             #[allow(clippy::cast_possible_truncation)]
-            Self(Repr::Inline {
+            let mut out = Self(Repr::Inline {
                 len: len as u8,
-                buf,
-            })
+                buf: [0u8; INLINE_CAP],
+            });
+            if let Repr::Inline { buf, .. } = &mut out.0 {
+                copy_short(buf, bytes);
+            }
+            out
         } else {
-            Self::new_heap(&source[start..end])
+            Self::new_heap_slice(source, start, end)
         }
     }
 
@@ -82,6 +86,12 @@ impl CompactStr {
     #[inline(never)]
     fn new_heap(s: &str) -> Self {
         Self(Repr::Heap(Box::<str>::from(s)))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn new_heap_slice(source: &str, start: usize, end: usize) -> Self {
+        Self(Repr::Heap(Box::<str>::from(&source[start..end])))
     }
 
     /// Return the string contents as a `&str`.
@@ -102,6 +112,16 @@ impl CompactStr {
         match &self.0 {
             Repr::Inline { len, buf } => &buf[..usize::from(*len)],
             Repr::Heap(s) => s.as_bytes(),
+        }
+    }
+
+    /// Return the inline backing buffer and byte length if stored inline,
+    /// enabling fixed-size branchless copies into staging buffers.
+    #[inline]
+    pub(crate) fn as_inline(&self) -> Option<(usize, &[u8; INLINE_CAP])> {
+        match &self.0 {
+            Repr::Inline { len, buf } => Some((usize::from(*len), buf)),
+            Repr::Heap(_) => None,
         }
     }
 
