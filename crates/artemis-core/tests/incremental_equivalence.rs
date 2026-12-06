@@ -321,6 +321,59 @@ fn defers_with_resolvers_single_leaf_and_async() {
     }
 }
 
+/// Fragment keys are handed out in discovery order, but units add their
+/// records when they finish: a unit that records a nested fragment and
+/// then waits finishes after a later unit with a higher key, so the
+/// publisher's dense fragment table (`Vec<Option<Fragment>>`, which
+/// replaced a `HashMap`) is filled out of key order, with holes.
+#[test]
+fn fragments_recorded_out_of_key_order() {
+    for over in [
+        r#"{"asyncField": {"$at": 3, "$v": "late"}, "asyncNN": {"$at": 1, "$v": "soon"}}"#,
+        r#"{"asyncField": {"$at": 1, "$v": "soon"}, "asyncNN": {"$at": 3, "$v": "late"}}"#,
+        r#"{"asyncField": {"$at": 2, "$v": {"$err": "late boom"}}, "asyncNN": {"$at": 1, "$v": null}}"#,
+    ] {
+        for q in [
+            // Unit A records `item`'s fragment, then waits on `asyncField`;
+            // unit B records `itemNN`'s (a higher key) and finishes first.
+            "{ s ... @defer { item { id ... @defer { name } } asyncField } \
+               ... @defer { itemNN { id ... @defer { name } } } }",
+            "{ s ... @defer { item { id ... @defer { name } } asyncField } \
+               ... @defer { itemNN { id ... @defer { name } } asyncNN } }",
+            "{ s ... @defer(label: \"a\") { item { ... @defer { name ... @defer { id } } } asyncField } \
+               ... @defer(label: \"b\") { itemNN { ... @defer { name } } f4 } \
+               ... @defer { f5 item { ... @defer { id } } } }",
+            "{ s ... @defer { item { ... @defer { name } } asyncField } \
+               asyncList { id ... @defer { name } } }",
+        ] {
+            chk_with(q, over);
+        }
+    }
+    // The publisher is shared by both paths, so the differential cannot
+    // see a fragment filed under the wrong key: pin the payloads (B's
+    // nested fragment, key 3, is added before A's, key 2).
+    let c = case_with(
+        "{ s ... @defer { item { id ... @defer { name } } asyncField } ... @defer { itemNN { id ... @defer { name } } } }",
+        r#"{"asyncField": {"$at": 3, "$v": "late"}}"#,
+    );
+    let (trace, _) = run(&schema(), &c, false, Mode::Eager, None);
+    let wire: Vec<&str> = trace
+        .payloads
+        .as_ref()
+        .expect("payloads")
+        .iter()
+        .map(|p| p.lines().next().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        wire,
+        [
+            r#"{"data":{"s":"s"},"pending":[{"id":"0","path":[]},{"id":"1","path":[]}],"hasNext":true}"#,
+            r#"{"pending":[{"id":"2","path":["itemNN"]}],"incremental":[{"id":"1","data":{"itemNN":{"id":"10"}}},{"id":"2","data":{"name":"ten"}}],"completed":[{"id":"1"},{"id":"2"}],"hasNext":true}"#,
+            r#"{"pending":[{"id":"3","path":["item"]}],"incremental":[{"id":"0","data":{"item":{"id":"1"},"asyncField":"late"}},{"id":"3","data":{"name":"one"}}],"completed":[{"id":"0"},{"id":"3"}],"hasNext":false}"#,
+        ]
+    );
+}
+
 #[test]
 fn single_leaf_group_resolver_errors_and_extra_errors() {
     // A resolver that reports an extra error through `ctx.errors` before
