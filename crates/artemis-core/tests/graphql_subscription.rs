@@ -21,6 +21,12 @@
 //!   sync vs async iterables, missing required `schema`/`document`
 //!   arguments) have no Rust counterpart and are not ported.
 
+/// `false`: `subscribe` chooses the compiled plan where it can.
+/// `tests/subscription_on_executor.rs` re-runs this file with `true` (its
+/// own crate-root constant; this one is then unused).
+#[allow(dead_code)]
+const FORCE_EXECUTOR: bool = false;
+
 mod support;
 
 use std::sync::Arc;
@@ -28,10 +34,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use artemis_core::{
     EventContext, EventScope, ExecutionRequest, ExecutionResponse, FieldError, RequestData,
-    ResolverRegistry, ResponseStream, Schema, SchemaBuilder, Value, subscribe, subscription,
+    ResolverRegistry, ResponseStream, Schema, SchemaBuilder, Value, subscription,
     validate_with_source,
 };
 use support::PubSub;
+use support::subscribe;
 
 // ---------------------------------------------------------------------------
 // subscribe-test.ts: the email schema

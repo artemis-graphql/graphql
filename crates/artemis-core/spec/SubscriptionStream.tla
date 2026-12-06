@@ -28,6 +28,14 @@
 \*   Executing  polls the execution:
 \*     Pending        -> Pending (its leaves keep the waker)
 \*     Ready(resp)    --ResponseReady--> Streaming, yields resp
+\*   With a compiled plan (`SubscriptionRunner::Compiled`, `Inline` below,
+\*   chosen once at subscribe time) the event is completed synchronously
+\*   inside the same poll: EventReceived and ResponseReady happen in one
+\*   step, the execution is never pending, and `executing` is never
+\*   observable between polls (`InlineNeverExecuting`). It can still panic
+\*   (a custom scalar's `serialize`, an `EventScope`), unwinding like an
+\*   executor event. It runs no instrumentation (a request with one is never
+\*   compiled), so its hooks are the model's bookkeeping only.
 \*   Completed / Errored / Cancelled -> None.
 \* The source is not polled while an event executes (backpressure: the
 \* source buffers, the stream holds at most one event).
@@ -36,7 +44,13 @@
 \* has a batch dispatcher; a source that loads through the subscription's
 \* loaders implies one: `Server::subscribe` sets it whenever the server has
 \* loaders, and a loader outside any dispatcher is RequestScope.tla's
-\* accepted `ProbeForeignLoaderStuck`).
+\* accepted `ProbeForeignLoaderStuck`). `subscribe` keeps the dispatcher
+\* only if `BatchDispatcher::is_active()` after the subscribe step; the
+\* server's lazy `RequestScope` is active once a loader was taken from it,
+\* and a source can only hold a subscription loader taken from the
+\* subscribe `Ctx` during that step, so `srcLoads => hasDispatcher` still
+\* holds (pinned by artemis-server's
+\* `tests/subscription_plan_equivalence.rs::source_loads_are_dispatched_on_both_paths`).
 EXTENDS Naturals, Sequences
 
 CONSTANT N
@@ -48,7 +62,7 @@ VARIABLE s
 vars == <<s>>
 
 TypeOK ==
-    /\ s.phase \in Phases /\ s.hasDispatcher \in BOOLEAN
+    /\ s.phase \in Phases /\ s.hasDispatcher \in BOOLEAN /\ s.inline \in BOOLEAN
     /\ s.srcAlive \in BOOLEAN /\ s.srcWaker \in BOOLEAN
     /\ s.produced \in 0..N /\ s.taken \in 0..N /\ s.ended \in BOOLEAN
     /\ s.load \in {"none", "queued", "inflight", "done"} /\ s.loadWaker \in BOOLEAN
@@ -75,9 +89,10 @@ NoUndefinedTransition == s.phase /= "none"
 
 Init ==
     \E endKind \in {"complete", "error"}, srcLoads \in BOOLEAN, panicky \in BOOLEAN,
-      hasDispatcher \in BOOLEAN :
+      hasDispatcher \in BOOLEAN, inline \in BOOLEAN :
         /\ srcLoads => hasDispatcher
-        /\ s = [hasDispatcher |-> hasDispatcher, phase |-> "created", srcAlive |-> TRUE, srcWaker |-> FALSE,
+        /\ s = [hasDispatcher |-> hasDispatcher, inline |-> inline,
+             phase |-> "created", srcAlive |-> TRUE, srcWaker |-> FALSE,
              produced |-> 0, taken |-> 0, ended |-> FALSE, endKind |-> endKind,
              srcLoads |-> srcLoads, load |-> "none", loadWaker |-> FALSE,
              exec |-> "none", execWaker |-> FALSE, panicky |-> panicky,
@@ -109,7 +124,8 @@ AfterExec(x, r) ==
 
 ExecOutcomes(x, fresh) ==
     { AfterExec(x, r) :
-        r \in (IF fresh THEN {"ready", "pending"}
+        r \in (IF fresh /\ x.inline THEN {"ready"}
+               ELSE IF fresh THEN {"ready", "pending"}
                ELSE IF x.exec = "ready" THEN {"ready"} ELSE {"pending"})
               \cup (IF x.panicky /\ x.exec /= "ready" THEN {"panic"} ELSE {}) }
 
@@ -252,6 +268,9 @@ NothingAfterTerminal ==
 \* or the stream dropped), whatever the source awaits.
 NextResolves == s.consumer = "waiting" ~> s.consumer /= "waiting"
 
+\* The compiled plan completes each event within the poll that received it.
+InlineNeverExecuting == s.inline => s.phase /= "executing" /\ s.exec = "none"
+
 \* Probes: each must be violated (reachable).
 ProbeCompleted == ~(s.phase = "completed" /\ Len(s.responses) = N)
 ProbeErrored == ~(s.phase = "errored" /\ Len(s.responses) > 1)
@@ -264,4 +283,7 @@ ProbeSourceLoadInFlight == ~(s.load = "inflight" /\ s.consumer = "waiting")
 ProbeSourceLoadDispatched == ~(s.srcLoads /\ Len(s.responses) = N)
 ProbePanicked == ~(s.panics > 0)
 ProbeFusedPoll == ~(s.lastFrom \in Terminal /\ s.lastOut = "nil")
+ProbeInlineCompleted == ~(s.inline /\ s.phase = "completed" /\ Len(s.responses) = N)
+ProbeInlinePanicked == ~(s.inline /\ s.panics > 0)
+ProbeInlineSourceLoad == ~(s.inline /\ s.srcLoads /\ Len(s.responses) = N)
 =============================================================================
