@@ -23,8 +23,8 @@ mod federation;
 use behaviour::{
     Choice, EchoInput, EchoOutput, Kind, MutationRenameArgs, Named, Node, Person, PersonRef,
     QueryEchoArgs, QueryKindArgs, QueryMatrixArgs, QueryPickArgs, QueryRawArgs, QuerySearchArgs,
-    QueryTreeArgs, QueryTypeArgs, ResolverFuture, Robot, SearchResult, SubscriptionPersonArgs,
-    Tree,
+    QueryTreeArgs, QueryTypeArgs, ResolverFuture, Robot, SearchResult, SubscriptionGreetingsArgs,
+    SubscriptionPersonArgs, Tree,
 };
 
 fn run(server: &Server, request: Request) -> String {
@@ -179,6 +179,48 @@ impl behaviour::SubscriptionResolvers for App {
             Ok(renamed),
         ])))
     }
+
+    /// Source events are people; each is mapped by `greetings_event`.
+    fn greetings(
+        &self,
+        _: &Ctx<'_>,
+        _: SubscriptionGreetingsArgs,
+    ) -> Result<EventStream<Person>, Error> {
+        let grace = Person {
+            id: "p3".into(),
+            name: "Grace".into(),
+            ..ada()
+        };
+        Ok(Box::pin(artemis_server::stream::iter([
+            Ok(ada()),
+            Ok(grace),
+        ])))
+    }
+
+    fn greetings_event(
+        &self,
+        _: &Ctx<'_>,
+        event: Person,
+        args: SubscriptionGreetingsArgs,
+    ) -> Result<String, Error> {
+        if event.id == "p3" && args.polite != Some(true) {
+            return Err(Error::new("impolite"));
+        }
+        let hello = if args.polite == Some(true) {
+            "Good day"
+        } else {
+            "Hi"
+        };
+        Ok(format!("{hello}, {}", event.name))
+    }
+
+    fn names(&self, _: &Ctx<'_>) -> Result<EventStream<Person>, Error> {
+        Ok(Box::pin(artemis_server::stream::iter([Ok(ada())])))
+    }
+
+    fn names_event(&self, _: &Ctx<'_>, event: Person) -> ResolverFuture<String> {
+        Box::pin(async move { Ok(event.name.to_uppercase()) })
+    }
 }
 
 impl behaviour::PersonResolvers for App {
@@ -258,6 +300,31 @@ impl behaviour::SubscriptionResolvers for Shared {
     ) -> Result<EventStream<Option<Person>>, Error> {
         self.0.person(ctx, args)
     }
+
+    fn greetings(
+        &self,
+        ctx: &Ctx<'_>,
+        args: SubscriptionGreetingsArgs,
+    ) -> Result<EventStream<Person>, Error> {
+        self.0.greetings(ctx, args)
+    }
+
+    fn greetings_event(
+        &self,
+        ctx: &Ctx<'_>,
+        event: Person,
+        args: SubscriptionGreetingsArgs,
+    ) -> Result<String, Error> {
+        self.0.greetings_event(ctx, event, args)
+    }
+
+    fn names(&self, ctx: &Ctx<'_>) -> Result<EventStream<Person>, Error> {
+        self.0.names(ctx)
+    }
+
+    fn names_event(&self, ctx: &Ctx<'_>, event: Person) -> ResolverFuture<String> {
+        self.0.names_event(ctx, event)
+    }
 }
 
 impl behaviour::PersonResolvers for Shared {
@@ -334,6 +401,45 @@ fn parents_are_typed_and_property_fields_need_no_resolver() {
     assert_eq!(view.id().unwrap(), "p1");
     assert_eq!(view.name().unwrap(), "Ada");
     assert_eq!(Person::try_from(view).unwrap(), ada());
+}
+
+/// Every response of `subscription`, as JSON.
+fn subscribe_all(server: &Server, subscription: &str) -> Vec<String> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut stream = server.subscribe(Request::new(subscription)).await.unwrap();
+        let mut out = Vec::new();
+        while let Some(r) = stream.next().await {
+            out.push(r.to_json_string());
+        }
+        out
+    })
+}
+
+#[test]
+fn subscription_events_are_mapped_by_the_event_method() {
+    let (server, _) = behaviour_server();
+    // Sync event step with the field's arguments (defaults applied).
+    assert_eq!(
+        subscribe_all(&server, "subscription { greetings(polite: true) }"),
+        [
+            r#"{"data":{"greetings":"Good day, Ada"}}"#,
+            r#"{"data":{"greetings":"Good day, Grace"}}"#
+        ]
+    );
+    // An event step error is a field error of that event; the subscription
+    // goes on (here it was the last event).
+    let got = subscribe_all(&server, "subscription { greetings }");
+    assert_eq!(got[0], r#"{"data":{"greetings":"Hi, Ada"}}"#);
+    assert!(got[1].contains(r#""message":"impolite""#), "{}", got[1]);
+    assert_eq!(got.len(), 2);
+    // Async event step without arguments.
+    assert_eq!(
+        subscribe_all(&server, "subscription { names }"),
+        [r#"{"data":{"names":"ADA"}}"#]
+    );
 }
 
 #[test]

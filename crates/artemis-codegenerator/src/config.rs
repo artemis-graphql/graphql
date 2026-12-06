@@ -130,6 +130,16 @@ pub(crate) enum FieldMode {
     Property,
 }
 
+/// The per-event step of a subscription field
+/// ([`Config::subscription_event`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EventStep {
+    /// The Rust type of the source events.
+    pub(crate) rust: String,
+    /// An async event method.
+    pub(crate) is_async: bool,
+}
+
 /// Code generation options.
 ///
 /// Every option names schema elements by GraphQL name; the generator
@@ -169,6 +179,7 @@ pub struct Config {
     pub(crate) renames: BTreeMap<String, String>,
     pub(crate) fields: BTreeMap<String, FieldMode>,
     pub(crate) async_entities: BTreeSet<String>,
+    pub(crate) subscription_events: BTreeMap<String, EventStep>,
     pub(crate) extra_fields: Vec<ExtraField>,
     pub(crate) derives: Vec<String>,
     pub(crate) enum_derives: Vec<String>,
@@ -185,6 +196,7 @@ impl Default for Config {
             renames: BTreeMap::new(),
             fields: BTreeMap::new(),
             async_entities: BTreeSet::new(),
+            subscription_events: BTreeMap::new(),
             extra_fields: Vec::new(),
             derives: ["Debug", "Clone", "PartialEq"].map(str::to_owned).to_vec(),
             enum_derives: ["Debug", "Clone", "Copy", "PartialEq", "Eq", "Hash"]
@@ -345,6 +357,62 @@ impl Config {
     /// ```
     pub fn property(mut self, coordinate: impl Into<String>) -> Self {
         self.fields.insert(coordinate.into(), FieldMode::Property);
+        self
+    }
+
+    /// Give subscription field `coordinate` (`Subscription.field`) a
+    /// per-event step: its subscribe method returns a stream of
+    /// `event_type` (any Rust type with `FromValue` and `IntoValue`, such
+    /// as a generated struct or one mapped with [`map_type`](Config::map_type)),
+    /// and a second method, `{field}_event`, maps each event to the
+    /// field's value with the field's arguments and the event's own
+    /// dataloaders (registered with `ServerBuilder::subscription_event`).
+    /// Without it the stream's items are the field's values.
+    ///
+    /// ```
+    /// use artemis_codegenerator::{Config, Generator};
+    ///
+    /// let code = Generator::new()
+    ///     .schema_str(
+    ///         "s.graphql",
+    ///         "type Query { a: Int } type Subscription { greeting(upper: Boolean): String! }",
+    ///     )
+    ///     .config(Config::new().subscription_event("Subscription.greeting", "crate::Name"))
+    ///     .render()?;
+    /// assert!(code.contains("-> Result<EventStream<crate::Name>, Error>;"));
+    /// assert!(code.contains("fn greeting_event("));
+    /// assert!(code.contains(".subscription_event(\"greeting\", "));
+    /// # Ok::<(), artemis_codegenerator::CodegenError>(())
+    /// ```
+    pub fn subscription_event(
+        mut self,
+        coordinate: impl Into<String>,
+        event_type: impl Into<String>,
+    ) -> Self {
+        self.subscription_events.insert(
+            coordinate.into(),
+            EventStep {
+                rust: event_type.into(),
+                is_async: false,
+            },
+        );
+        self
+    }
+
+    /// Like [`subscription_event`](Config::subscription_event), with an
+    /// async event method (returning `ResolverFuture<T>`).
+    pub fn subscription_event_async(
+        mut self,
+        coordinate: impl Into<String>,
+        event_type: impl Into<String>,
+    ) -> Self {
+        self.subscription_events.insert(
+            coordinate.into(),
+            EventStep {
+                rust: event_type.into(),
+                is_async: true,
+            },
+        );
         self
     }
 

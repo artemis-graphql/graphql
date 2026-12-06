@@ -90,23 +90,73 @@
 //! the `GraphiQL` IDE to browsers that open the endpoint, and the `graphiql`
 //! module provides the page for mounting elsewhere.
 //!
-//! # Subscriptions and incremental delivery
+//! # Subscriptions
 //!
 //! `artemis-server` executes subscriptions as streams
-//! (`Server::subscribe`), but this crate has no streaming transport yet:
-//! no WebSocket (`graphql-transport-ws`), SSE or multipart incremental
-//! delivery (`@defer` / `@stream` are not executed yet either; plan
-//! milestone 7). They will be added as sibling modules next to [`GraphQL`],
-//! negotiated from the same request decoding and `Accept` handling, each
-//! driving and closing `artemis_server::ResponseStream`, without changing
-//! the API above. A subscription operation sent over plain `POST` or `GET`
-//! today is answered at once with a request error (`400`,
-//! `application/graphql-response+json`, message
-//! `artemis_core::SUBSCRIPTION_NEEDS_STREAM`), like any other request error:
-//! `Server::execute` refuses it before any subscribe resolver runs.
+//! (`Server::subscribe`); this crate carries them over two transports,
+//! each a cargo feature:
+//!
+//! - **Server-Sent Events** (feature `sse`, on by default): the
+//!   [`GraphQL`] service answers a request whose `Accept` lists
+//!   `text/event-stream` with a `200 text/event-stream` response in the
+//!   [GraphQL over SSE] protocol's *distinct connections* mode: one `next`
+//!   event per result, then `complete`, with keep-alive comments
+//!   ([`GraphQL::sse_keep_alive`]). Any operation can be streamed (a query
+//!   or mutation is one `next`); dropping the connection drops the stream.
+//!   Only an exact `text/event-stream` range selects it, so other clients
+//!   are unaffected; [`GraphQL::sse`] turns it off. Single connection mode
+//!   is not implemented.
+//! - **WebSocket** (feature `ws`, off by default like axum's own): mount
+//!   `ws::GraphQLWs` at its own route. It speaks
+//!   [`graphql-transport-ws`][graphql-ws], with an init hook that builds
+//!   per-connection data from the `connection_init` payload and the upgrade
+//!   request, keep-alive pings, limits, graceful shutdown and a documented
+//!   backpressure policy (see the `ws` module).
+//!
+//! ```
+//! # #[cfg(feature = "sse")] {
+//! use artemis_axum::GraphQL;
+//! use artemis_server::Server;
+//! use tower::ServiceExt;
+//!
+//! let server = Server::builder()
+//!     .sdl("type Query { a: Int } type Subscription { count: Int! }")
+//!     .query("a", |_| Ok(1))
+//!     .subscription("count", |_| Ok(artemis_server::stream::iter(0..2_i64)))
+//!     .build()
+//!     .expect("valid server");
+//! let request = axum::http::Request::post("/graphql")
+//!     .header("content-type", "application/json")
+//!     .header("accept", "text/event-stream")
+//!     .body(axum::body::Body::from(r#"{"query":"subscription { count }"}"#))
+//!     .unwrap();
+//! let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+//! let body = rt.block_on(async {
+//!     let response = GraphQL::new(server).oneshot(request).await.unwrap();
+//!     assert_eq!(response.headers()["content-type"], "text/event-stream; charset=utf-8");
+//!     axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap()
+//! });
+//! assert_eq!(
+//!     body,
+//!     ":\n\n\
+//!      event: next\ndata: {\"data\":{\"count\":0}}\n\n\
+//!      event: next\ndata: {\"data\":{\"count\":1}}\n\n\
+//!      event: complete\ndata:\n\n"
+//! );
+//! # }
+//! ```
+//!
+//! Without a streaming transport (`sse(false)`, or an `Accept` without
+//! `text/event-stream`) a subscription sent over `POST` or `GET` is answered
+//! at once with a request error (`400`, `application/graphql-response+json`,
+//! message `artemis_core::SUBSCRIPTION_NEEDS_STREAM`): `Server::execute`
+//! refuses it before any subscribe resolver runs. Incremental delivery
+//! (`@defer` / `@stream`, multipart) is not implemented.
 //!
 //! [axum]: https://docs.rs/axum
 //! [GraphQL-over-HTTP]: https://graphql.github.io/graphql-over-http/draft/
+//! [GraphQL over SSE]: https://github.com/enisdenjo/graphql-sse/blob/master/PROTOCOL.md
+//! [graphql-ws]: https://github.com/enisdenjo/graphql-ws/blob/master/PROTOCOL.md
 
 mod extract;
 mod format;
@@ -117,9 +167,15 @@ mod params;
 mod rejection;
 mod response;
 mod service;
+#[cfg(feature = "sse")]
+mod sse;
+#[cfg(feature = "ws")]
+pub mod ws;
 
 pub use extract::GraphQLRequest;
 pub use format::{APPLICATION_JSON, GRAPHQL_RESPONSE_JSON, ResponseFormat};
 pub use rejection::GraphQLRejection;
 pub use response::GraphQLResponse;
+#[cfg(feature = "sse")]
+pub use service::DEFAULT_SSE_KEEP_ALIVE;
 pub use service::{DEFAULT_BODY_LIMIT, GraphQL};

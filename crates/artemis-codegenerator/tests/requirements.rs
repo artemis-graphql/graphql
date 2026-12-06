@@ -8,7 +8,8 @@
 //! Each row is generated, the builder calls the generated registration
 //! makes (`resolver`, `resolver_async`, `default_resolver`, `entity_fn`,
 //! `entity_fn_async`, and `subscription` / `subscription_async` /
-//! `try_subscription_async` for subscription root fields) are read from the code and made on a real
+//! `try_subscription_async` for subscription root fields, `subscription_event` /
+//! `subscription_event_async` for their per-event steps) are read from the code and made on a real
 //! `ServerBuilder` with the same SDL and the default
 //! `ResolverRequirements`, and `build` must succeed: codegen and the
 //! server never disagree about which resolvers are required. The row's
@@ -55,6 +56,14 @@ fn serve(sdl: &str, code: &str) -> Result<(), String> {
         b = b.subscription(a[0].clone(), |_| {
             Ok(artemis_server::stream::iter(Vec::<Value>::new()))
         });
+    }
+    // Per-event steps: the server checks that each has a subscribe
+    // resolver and is on a subscription root field.
+    for a in calls(code, "subscription_event")
+        .into_iter()
+        .chain(calls(code, "subscription_event_async"))
+    {
+        b = b.subscription_event(a[0].clone(), |_| Ok(Value::Null));
     }
     for a in calls(code, "default_resolver") {
         b = b.default_resolver(a[0].clone(), a[1].clone());
@@ -263,4 +272,34 @@ fn check(row: &Row) -> Option<String> {
         ));
     }
     serve(&sdl, &code).err()
+}
+
+/// A subscription root field with a per-event step (sync or async, with
+/// and without arguments) registers a subscribe resolver and the event
+/// step, and the server accepts both.
+#[test]
+fn event_steps_pass_the_server_startup_check() {
+    let sdl = "type Query { a: Int } type Subscription { s(x: Int): Int! t: [String] }";
+    let code = Generator::new()
+        .schema_str("s.graphql", sdl)
+        .config(
+            Config::new()
+                .subscription_event("Subscription.s", "u8")
+                .subscription_event_async("Subscription.t", "String"),
+        )
+        .render()
+        .unwrap();
+    assert_eq!(calls(&code, "subscription_event"), [["s"]]);
+    assert_eq!(calls(&code, "subscription_event_async"), [["t"]]);
+    assert_eq!(serve(sdl, &code), Ok(()));
+    // An event step alone (without its subscribe resolver) is what the
+    // server refuses, so the pairing matters.
+    let alone = Server::builder()
+        .sdl(sdl)
+        .subscription("t", |_| {
+            Ok(artemis_server::stream::iter(Vec::<Value>::new()))
+        })
+        .subscription_event("s", |_| Ok(Value::Null))
+        .build();
+    assert!(alone.is_err());
 }

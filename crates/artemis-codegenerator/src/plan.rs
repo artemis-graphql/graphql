@@ -144,6 +144,19 @@ pub(crate) struct Method {
     /// event stream (`EventStream<ret>`) and is registered as a subscribe
     /// resolver.
     pub(crate) subscription: bool,
+    /// A subscription field's per-event step (`Config::subscription_event`):
+    /// the stream carries these events, mapped by a second method.
+    pub(crate) event: Option<EventMethod>,
+}
+
+/// The per-event method of a subscription field.
+#[derive(Debug)]
+pub(crate) struct EventMethod {
+    /// The method's name (`{field}_event`).
+    pub(crate) rust: String,
+    /// The Rust type of the source events.
+    pub(crate) ty: String,
+    pub(crate) is_async: bool,
 }
 
 /// How a field-resolver trait receives its parent value.
@@ -460,6 +473,36 @@ impl<'a> Planner<'a> {
                 self.config_error(
                     format!("{option}: root fields have no parent value for the property resolver to read"),
                     None,
+                );
+            }
+        }
+        for coordinate in config.subscription_events.keys() {
+            let option = format!("subscription_event(\"{coordinate}\")");
+            let Some((type_name, field)) = coordinate.split_once('.') else {
+                self.config_error(
+                    format!("{option}: expected a field coordinate `Subscription.field`"),
+                    None,
+                );
+                continue;
+            };
+            let Some(t) = self.model.get(type_name) else {
+                self.unknown_type(&option, type_name);
+                continue;
+            };
+            if self.model.root_operation(type_name) != Some(OperationType::Subscription) {
+                self.config_error(
+                    format!(
+                        "{option}: `{type_name}` is not the subscription root; only subscription fields have a per-event step"
+                    ),
+                    None,
+                );
+                continue;
+            }
+            if t.field(field).is_none() {
+                let help = did_you_mean(field, t.fields.iter().map(|f| f.name.as_str()));
+                self.config_error(
+                    format!("{option}: type `{type_name}` has no field `{field}`"),
+                    help,
                 );
             }
         }
@@ -1348,9 +1391,28 @@ impl<'a> Planner<'a> {
                     fields,
                 });
             }
+            let rust_name = namer.claim(&rust_field_ident(&snake_case(&f.name)));
+            let event = if subscription {
+                self.config
+                    .subscription_events
+                    .get(&format!("{}.{}", t.name, f.name))
+                    .map(|step| EventMethod {
+                        rust: namer
+                            .claim(&rust_field_ident(&format!("{}_event", snake_case(&f.name)))),
+                        ty: step.rust.clone(),
+                        is_async: step.is_async,
+                    })
+            } else {
+                None
+            };
             let mut docs = Vec::new();
             push_description(&mut docs, f.description.as_ref());
-            if subscription {
+            if let Some(e) = &event {
+                docs.push(format!(
+                    "Subscribes to `{}.{}: {}`: returns the stream of its source events (`{}`), each mapped to the field's value by [`{}`](Self::{}) and executed against the subscription's selection set (an `Err` item ends the subscription with that error).",
+                    t.name, f.name, f.ty, e.ty, e.rust, e.rust
+                ));
+            } else if subscription {
                 docs.push(format!(
                     "Subscribes to `{}.{}: {}`: returns the stream of its events, each executed against the subscription's selection set (an `Err` item ends the subscription with that error).",
                     t.name, f.name, f.ty
@@ -1360,13 +1422,14 @@ impl<'a> Planner<'a> {
             }
             methods.push(Method {
                 field: f.name.clone(),
-                rust: namer.claim(&rust_field_ident(&snake_case(&f.name))),
+                rust: rust_name,
                 docs,
                 deprecated: f.deprecated.clone(),
                 args,
                 ret: self.ty(&f.ty, false),
                 is_async: self.role(t, f) == (FieldRole::Method { is_async: true }),
                 subscription,
+                event,
             });
         }
         let why = if is_root {

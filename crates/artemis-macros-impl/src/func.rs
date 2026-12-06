@@ -1,5 +1,6 @@
 //! The model of an annotated function — its parameters' roles and its
-//! return type — shared by resolvers and entity resolvers.
+//! return type — shared by resolvers, subscribe resolvers and entity
+//! resolvers.
 //!
 //! Every parameter has one role, given by a helper attribute or inferred
 //! from its type:
@@ -32,6 +33,9 @@ use crate::types::{
 pub(crate) enum Site {
     /// A field resolver (`#[query]`, `#[mutation]`, `#[resolver]`).
     Resolver,
+    /// A subscribe resolver (`#[subscription]`): like a resolver, but there
+    /// is no parent value.
+    Subscription,
     /// `#[entity]`, one representation per call.
     EntitySingle,
     /// `#[entity(batch)]`.
@@ -42,12 +46,13 @@ pub(crate) enum Site {
 
 impl Site {
     const fn is_entity(self) -> bool {
-        !matches!(self, Self::Resolver)
+        !matches!(self, Self::Resolver | Self::Subscription)
     }
 
     const fn what(self) -> &'static str {
         match self {
             Self::Resolver => "a resolver",
+            Self::Subscription => "a #[subscription] function",
             Self::EntitySingle | Self::EntityBatch => "an #[entity] function",
             Self::EntityLoader => "a dataloader-backed #[entity] function",
         }
@@ -57,10 +62,12 @@ impl Site {
 impl Site {
     /// Whether the generated call passes a parameter of role `role` at
     /// this site (`Supplied` in `spec/Params.tla`). A dataloader-backed
-    /// entity's key closure only receives the representation's key fields.
+    /// entity's key closure only receives the representation's key fields;
+    /// a subscribe resolver has no parent value.
     pub(crate) const fn admits(self, role: &Role) -> bool {
         match self {
             Self::EntityLoader => matches!(role, Role::Input { .. }),
+            Self::Subscription => !matches!(role, Role::Parent { .. }),
             Self::Resolver | Self::EntitySingle | Self::EntityBatch => true,
         }
     }
@@ -373,7 +380,9 @@ pub(crate) fn parse(sig: &mut Signature, site: Site, errors: &mut Errors) -> Fun
         }
     }
     let output = output_of(&sig.output);
-    if let Some(Type::ImplTrait(t)) = output.value_type() {
+    if let Some(Type::ImplTrait(t)) = output.value_type()
+        && (site != Site::Subscription || bounds_name(&t.bounds, "Future"))
+    {
         errors.spanned(t, "write an `async fn` instead of returning `impl Future`");
     }
     Func {
@@ -383,6 +392,67 @@ pub(crate) fn parse(sig: &mut Signature, site: Site, errors: &mut Errors) -> Fun
         params,
         output,
     }
+}
+
+/// Whether one of `bounds` is a trait named `name` (by its last segment).
+fn bounds_name<'a>(bounds: impl IntoIterator<Item = &'a syn::TypeParamBound>, name: &str) -> bool {
+    bounds.into_iter().any(|b| match b {
+        syn::TypeParamBound::Trait(t) => t.path.segments.last().is_some_and(|s| s.ident == name),
+        _ => false,
+    })
+}
+
+/// The item type of a subscription's stream type, when the macro can see
+/// it: `impl Stream<Item = T>`, `dyn Stream<Item = T>` behind `Box` /
+/// `Pin<Box<..>>`, or `BoxStream<'_, T>`. `None` for a named stream type
+/// (only rustc knows its item).
+pub(crate) fn stream_item(ty: &Type) -> Option<&Type> {
+    match ty {
+        Type::ImplTrait(t) => stream_bound_item(&t.bounds),
+        Type::TraitObject(t) => stream_bound_item(&t.bounds),
+        Type::Paren(p) => stream_item(&p.elem),
+        Type::Group(g) => stream_item(&g.elem),
+        Type::Path(p) => {
+            let last = p.path.segments.last()?;
+            let syn::PathArguments::AngleBracketed(args) = &last.arguments else {
+                return None;
+            };
+            let mut types = args.args.iter().filter_map(|a| match a {
+                syn::GenericArgument::Type(t) => Some(t),
+                _ => None,
+            });
+            if last.ident == "BoxStream" || last.ident == "LocalBoxStream" {
+                types.next()
+            } else if last.ident == "Box" || last.ident == "Pin" {
+                types.next().and_then(stream_item)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// `Item` of a `Stream<Item = T>` bound among `bounds`.
+fn stream_bound_item(
+    bounds: &syn::punctuated::Punctuated<syn::TypeParamBound, syn::Token![+]>,
+) -> Option<&Type> {
+    bounds.iter().find_map(|b| {
+        let syn::TypeParamBound::Trait(t) = b else {
+            return None;
+        };
+        let last = t.path.segments.last()?;
+        if last.ident != "Stream" {
+            return None;
+        }
+        let syn::PathArguments::AngleBracketed(args) = &last.arguments else {
+            return None;
+        };
+        args.args.iter().find_map(|a| match a {
+            syn::GenericArgument::AssocType(at) if at.ident == "Item" => Some(&at.ty),
+            _ => None,
+        })
+    })
 }
 
 /// The return type: `()`, `T` or `Result<T, E>`.
@@ -403,8 +473,13 @@ fn admit(site: Site, role: &Role, ty: &Type, uses: &mut Uses, errors: &mut Error
     if !site.admits(role) {
         errors.spanned(
             ty,
-            "a dataloader-backed #[entity] function only takes key fields (the loader does \
-             the loading): move this parameter to a resolver",
+            if site == Site::Subscription {
+                "a subscribe resolver has no parent value (it runs on the subscription root); \
+                 map each event with `ServerBuilder::subscription_event` instead"
+            } else {
+                "a dataloader-backed #[entity] function only takes key fields (the loader does \
+                 the loading): move this parameter to a resolver"
+            },
         );
         return false;
     }
@@ -1513,8 +1588,9 @@ mod tests {
     // -----------------------------------------------------------------
     // spec/Params.tla, row by row.
 
-    const SITES: [(&str, Site); 4] = [
+    const SITES: [(&str, Site); 5] = [
         ("resolver", Site::Resolver),
+        ("subscription", Site::Subscription),
         ("single", Site::EntitySingle),
         ("batch", Site::EntityBatch),
         ("loader", Site::EntityLoader),
@@ -1566,7 +1642,7 @@ mod tests {
 
     /// `Classify` in `spec/Params.tla`, transcribed.
     fn model_classify(site: &str, h: &str, t: &str) -> &'static str {
-        let entity = site != "resolver";
+        let entity = !matches!(site, "resolver" | "subscription");
         let refs = ["CtxR", "RepR", "RefPlain"];
         let context = |t: &str| match t {
             "CtxV" if !entity => "CtxV",
@@ -1638,7 +1714,10 @@ mod tests {
     /// `Admit` + `Take` in `spec/Params.tla`, transcribed: the kept roles.
     fn model_keep(site: &str, r1: &'static str, r2: &'static str) -> (&'static str, &'static str) {
         let admit = |r: &'static str| {
-            if r == "err" || (site == "loader" && r != "Input") {
+            if r == "err"
+                || (site == "loader" && r != "Input")
+                || (site == "subscription" && r == "Parent")
+            {
                 "err"
             } else {
                 r
@@ -1685,7 +1764,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(rows, 4 * 7 * 10);
+        assert_eq!(rows, 5 * 7 * 10);
     }
 
     #[test]
@@ -1723,7 +1802,7 @@ mod tests {
         }
     }
 
-    /// Every row of `spec/Params.tla` (4 sites x 70 x 70 parameter pairs):
+    /// Every row of `spec/Params.tla` (5 sites x 70 x 70 parameter pairs):
     /// `parse` keeps exactly the roles the model keeps, and reports an
     /// error exactly when it drops one.
     #[test]

@@ -5,8 +5,8 @@ use artemis_core::Value;
 use crate::config::Layout;
 use crate::paths::{Paths, Rt};
 use crate::plan::{
-    AbstractItem, ArgsItem, DefaultExpr, EnumItem, FieldItem, KeyItem, KeyShape, Method,
-    ParentParam, Plan, ScalarItem, SdlEmbed, StructItem, TraitItem, TraitKind,
+    AbstractItem, ArgsItem, DefaultExpr, EnumItem, EventMethod, FieldItem, KeyItem, KeyShape,
+    Method, ParentParam, Plan, ScalarItem, SdlEmbed, StructItem, TraitItem, TraitKind,
 };
 use crate::writer::{Code, Lit, lit};
 
@@ -979,12 +979,27 @@ impl Emitter<'_> {
             params.push(format!("args: {args}"));
         }
         let ret = if m.subscription {
-            let events = format!("{}<{}>", self.rt(Rt::EventStream), m.ret);
+            let item = m.event.as_ref().map_or(m.ret.as_str(), |e| e.ty.as_str());
+            let events = format!("{}<{item}>", self.rt(Rt::EventStream));
             self.returns(&events, m.is_async)
         } else {
             self.returns(&m.ret, m.is_async)
         };
         c.list(&format!("fn {}(", m.rust), &params, &format!(") -> {ret};"));
+    }
+
+    /// The per-event method of a subscription field.
+    fn event_signature(&self, c: &mut Code, m: &Method, e: &EventMethod) {
+        let mut params = vec![
+            "&self".to_owned(),
+            format!("ctx: &{}<'_>", self.rt(Rt::Ctx)),
+            format!("event: {}", e.ty),
+        ];
+        if let Some(args) = &m.args {
+            params.push(format!("args: {args}"));
+        }
+        let ret = self.returns(&m.ret, e.is_async);
+        c.list(&format!("fn {}(", e.rust), &params, &format!(") -> {ret};"));
     }
 
     fn returns(&self, ty: &str, is_async: bool) -> String {
@@ -997,7 +1012,9 @@ impl Emitter<'_> {
 
     fn any_async(&self) -> bool {
         self.plan.traits.iter().any(|t| match &t.kind {
-            TraitKind::Fields { methods, .. } => methods.iter().any(|m| m.is_async),
+            TraitKind::Fields { methods, .. } => methods
+                .iter()
+                .any(|m| m.is_async || m.event.as_ref().is_some_and(|e| e.is_async)),
             TraitKind::Entity { is_async, .. } => *is_async,
         })
     }
@@ -1039,6 +1056,20 @@ impl Emitter<'_> {
                     c.doc(&m.docs);
                     Self::deprecated(c, m.deprecated.as_ref());
                     self.method_signature(c, m, parent.as_ref());
+                    if let Some(e) = &m.event {
+                        c.line("");
+                        let with = if m.args.is_some() {
+                            "the field's arguments and "
+                        } else {
+                            ""
+                        };
+                        c.doc(&[format!(
+                            "Maps one event of [`{}`](Self::{}) to the value of `{}`, with {with}this event's dataloaders (an `Err` is a field error of this event's response; the subscription goes on).",
+                            m.rust, m.rust, m.field
+                        )]);
+                        Self::deprecated(c, m.deprecated.as_ref());
+                        self.event_signature(c, m, e);
+                    }
                 }
             }
             TraitKind::Entity {
@@ -1188,7 +1219,7 @@ impl Emitter<'_> {
         c.open("{");
         match &t.kind {
             TraitKind::Fields { parent, methods } => {
-                if methods.len() == 1 {
+                if methods.len() == 1 && methods[0].event.is_none() {
                     self.register_method(c, &t.type_name, parent.as_ref(), &methods[0], true, true);
                 } else {
                     c.line("builder");
@@ -1247,6 +1278,80 @@ impl Emitter<'_> {
     }
 
     fn register_method(
+        &self,
+        c: &mut Code,
+        type_name: &str,
+        parent: Option<&ParentParam>,
+        m: &Method,
+        sole: bool,
+        last: bool,
+    ) {
+        if let Some(e) = &m.event {
+            self.register_call(c, type_name, parent, m, false, false);
+            self.register_event(c, m, e, last);
+        } else {
+            self.register_call(c, type_name, parent, m, sole, last);
+        }
+    }
+
+    /// `.subscription_event(field, ..)` (or `_async`) for `m`'s event step.
+    fn register_event(&self, c: &mut Code, m: &Method, e: &EventMethod, last: bool) {
+        let call = if e.is_async {
+            "subscription_event_async"
+        } else {
+            "subscription_event"
+        };
+        let decode = format!(
+            "<{} as {}>::from_value(ctx.parent())",
+            e.ty,
+            self.rt(Rt::FromValue)
+        );
+        let body = |c: &mut Code| {
+            if e.is_async {
+                if let Some(args) = &m.args {
+                    c.line(&format!("let args = {args}::from_ctx(&ctx);"));
+                    c.line(&format!("let event = {decode};"));
+                    c.line(&format!(
+                        "let call = event.and_then(|event| Ok(resolvers.{}(&ctx, event, args?)));",
+                        e.rust
+                    ));
+                } else {
+                    c.line(&format!("let event = {decode};"));
+                    c.line(&format!(
+                        "let call = event.map(|event| resolvers.{}(&ctx, event));",
+                        e.rust
+                    ));
+                }
+                c.line("async move { call?.await }");
+            } else {
+                c.line(&format!("let event = {decode}?;"));
+                if let Some(args) = &m.args {
+                    c.line(&format!("let args = {args}::from_ctx(&ctx)?;"));
+                    c.line(&format!("resolvers.{}(&ctx, event, args)", e.rust));
+                } else {
+                    c.line(&format!("resolvers.{}(&ctx, event)", e.rust));
+                }
+            }
+        };
+        let head = format!(".{call}({}, ", lit(&m.field));
+        if last {
+            c.open(&format!("{head}move |ctx| {{"));
+            body(c);
+            c.close("})");
+        } else {
+            c.open(&format!("{head}{{"));
+            c.line(&format!(
+                "let resolvers = {}::clone(&resolvers);",
+                self.rt(Rt::Arc)
+            ));
+            c.open("move |ctx| {");
+            body(c);
+            c.close("}");
+            c.close("})");
+        }
+    }
+
+    fn register_call(
         &self,
         c: &mut Code,
         type_name: &str,

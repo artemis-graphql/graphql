@@ -50,6 +50,13 @@ bytes = "1"
 # The `Stream` trait (artemis-core's subscription streams). No default
 # features: the trait needs neither `std` nor `alloc` extras.
 futures-core = { version = "0.3", default-features = false }
+# The poll-based `Sink` trait (artemis-axum's WebSocket driver writes frames
+# through it; axum's `WebSocket` implements it). Already in every axum build
+# through futures-util.
+futures-sink = { version = "0.3", default-features = false }
+# Test and bench WebSocket clients (SinkExt / StreamExt over the client).
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+tokio-tungstenite = "0.29"
 http = "1"
 http-body = "1"
 http-body-util = "0.1"

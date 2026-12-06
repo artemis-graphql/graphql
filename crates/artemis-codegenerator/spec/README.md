@@ -26,6 +26,11 @@ other builds read it.
   `src/classify.rs`) and `tests/requirements.rs` (all 512 rows generated,
   their registrations made on a real `ServerBuilder`, which must build;
   method or struct field, sync or async and return type checked per row).
+  A subscription field's optional per-event step
+  (`Config::subscription_event`) does not change its role: it adds a
+  `subscription_event` registration next to the subscribe resolver, which
+  `tests/requirements.rs` replays too (`event_steps_pass_the_server_startup_check`:
+  the server accepts the pair and refuses an event step alone).
   The boxing rule rests on `plan::tests::components_are_exactly_the_mutually_reachable_nodes`
   (Tarjan's marking against reachability on every directed graph of up to
   4 nodes) and `boxes_only_by_value_cycles`.
@@ -42,12 +47,13 @@ other builds read it.
   6 orders).
 - [`Options.tla`](Options.tla): each `Config` option (`scalar`,
   `map_type`, `rename_type`, a field mode, `extra_field` once or twice,
-  `type_attribute`) on each kind of type (missing, built-in scalar, custom
+  `type_attribute`, `subscription_event`) on each kind of type (missing, built-in scalar, custom
   scalar, enum, input, interface, union, object, mapped object, root with
   and without a struct, subscription root). Rules: no option is accepted
   and dropped (`NoOptionIgnored`), and an option given twice replaces the
   earlier setting (`LaterReplacesEarlier`). Pinned by `tests/options.rs`,
-  which renders all 84 rows with and without the option and compares.
+  which renders all 96 rows with and without the option and compares
+  (`subscription_event` has an effect only on a subscription root field).
 - [`Output.tla`](Output.tla): one build-script run (`generate`,
   `src/output.rs`): generate, print `cargo:rerun-if-changed`, compare with
   the file, write a temporary file of this process, rename it over the
@@ -122,7 +128,7 @@ listed: each proves the model reaches that situation (every probe in each
 fixed model's `.cfg` must appear). Any other name is a bug in the code or
 in the model; drop the `grep` to see its shortest counterexample. The
 as-is models must list the rules above. Sizes: Classification 1,024 rows,
-Naming 2,744, Options 84, Output 1,044 states (as-is 5,206) with two runs;
+Naming 2,744, Options 96, Output 1,044 states (as-is 5,206) with two runs;
 each runs in seconds.
 
 ## Limits

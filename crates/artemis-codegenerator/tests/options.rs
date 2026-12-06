@@ -16,13 +16,14 @@ const SDL: &str = "scalar Json\n\
     type Query { o: O m: M n: N u: U e(i: I): E j: Json }\n\
     type Subscription { s: Int }\n";
 
-const OPTIONS: [&str; 6] = [
+const OPTIONS: [&str; 7] = [
     "scalar",
     "map_type",
     "rename_type",
     "resolve",
     "extra_field",
     "type_attribute",
+    "subscription_event",
 ];
 
 /// (target in the model, GraphQL type, a field of it)
@@ -70,6 +71,7 @@ fn apply(config: Config, option: &str, name: &str, field: &str, twice: bool) -> 
             .extra_field(name, "k", "u8"),
         "extra_field" => config.extra_field(name, "k", "u8"),
         "type_attribute" => config.type_attribute(name, "#[allow(dead_code)]"),
+        "subscription_event" => config.subscription_event(format!("{name}.{field}"), "u8"),
         _ => unreachable!(),
     }
 }
@@ -96,6 +98,7 @@ fn model(option: &str, target: &str) -> &'static str {
             t,
             "enum" | "input" | "interface" | "union" | "object" | "rootStruct"
         ),
+        ("subscription_event", t) => t == "subscription",
         _ => unreachable!(),
     };
     if ok { "effect" } else { "error" }
@@ -129,6 +132,6 @@ fn outcomes_agree_with_the_model() {
             }
         }
     }
-    assert_eq!(rows, 84);
+    assert_eq!(rows, 96);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

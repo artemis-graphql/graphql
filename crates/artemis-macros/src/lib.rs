@@ -35,6 +35,7 @@
 //! |---|---|---|
 //! | `#[query]`, `#[query("name")]` | a field of the query root type | `query` / `try_query_async` |
 //! | `#[mutation]`, `#[mutation("name")]` | a field of the mutation root type | `mutation` / `try_mutation_async` |
+//! | `#[subscription]`, `#[subscription("name")]` | the subscribe resolver of a field of the subscription root type | `subscription` / `try_subscription_async` |
 //! | `#[resolver(Type)]`, `#[resolver(Type.field)]`, `#[resolver(Type, name = "field")]` | `Type.field` | `resolver` / `try_resolver_async` |
 //! | `#[entity(Type)]` | a per-representation reference resolver | `entity_fn` / `try_entity_fn_async` |
 //! | `#[entity(Type, batch)]` | a batch reference resolver | `entity_batch` |
@@ -60,11 +61,57 @@
 //! `std::error::Error`, or `artemis_server::Error`), anything else is
 //! returned as `Ok`. The success type converts with `IntoValue`.
 //!
-//! There is no subscription attribute: a subscription field takes a
-//! subscribe resolver returning a stream of events, registered with
-//! `ServerBuilder::subscription` (next to `builder.register(..)`). A
-//! `#[resolver]` on a subscription root field is refused (at compile time
-//! with a schema path, otherwise by the server's startup verification).
+//! # Subscriptions
+//!
+//! A field of the subscription root type takes a *subscribe resolver*: it
+//! runs once per subscription, with the field's arguments, data and
+//! loaders, and returns the source stream whose items are the events.
+//! `#[subscription]` registers one: the function takes the same
+//! parameters as a `#[query]` (except `#[parent]`: there is no parent
+//! value) and returns any `Stream + Send + 'static` (`impl Stream<Item =
+//! T>`, a named stream type, a boxed stream), or `Result<S, E>` to refuse
+//! the subscription with a request error. Each item is one event, executed
+//! with the operation's selection set: `T: IntoValue`, or `Result<T, E>`
+//! to end the subscription with that error. An `async fn` sets the stream
+//! up asynchronously (connecting to a broker, say).
+//!
+//! The stream outlives the call, so it cannot borrow from the context: a
+//! sync function taking `&T` parameters (`#[data] x: &T`, `&Ctx<'_>`)
+//! returns `impl Stream<Item = T> + Send + use<>` (in edition 2024 an
+//! `impl Trait` return type otherwise captures those borrows).
+//!
+//! To map each event before it is executed (with the event's own
+//! dataloaders), register `ServerBuilder::subscription_event` for the
+//! field. A `#[resolver]` on a subscription root field is refused (at
+//! compile time with a schema path, pointing to `#[subscription]`;
+//! otherwise by the server's startup verification).
+//!
+//! ```
+//! use artemis_macros::resolvers;
+//! use artemis_server::stream::{Stream, iter};
+//! use artemis_server::Server;
+//!
+//! struct Clock;
+//!
+//! #[resolvers]
+//! impl Clock {
+//!     #[query]
+//!     fn now() -> i64 { 0 }
+//!
+//!     /// `subscription { ticks(count: 3) }` sends 0, 1, 2.
+//!     #[subscription]
+//!     fn ticks(count: i64) -> Result<impl Stream<Item = i64> + Send + 'static, std::num::TryFromIntError> {
+//!         let count = u32::try_from(count)?;
+//!         Ok(iter(0..i64::from(count)))
+//!     }
+//! }
+//!
+//! let server = Server::builder()
+//!     .sdl("type Query { now: Int! } type Subscription { ticks(count: Int!): Int! }")
+//!     .register(Clock)
+//!     .build()
+//!     .unwrap();
+//! ```
 //!
 //! ## Parameters
 //!
@@ -129,7 +176,8 @@
 //!
 //! - an unknown type or field (with "did you mean" suggestions), a
 //!   resolver on a non-object type or on the subscription root, an
-//!   `#[entity]` type without `@key`;
+//!   `#[entity]` type without `@key`, a `#[subscription]` for a field the
+//!   subscription root does not have (or a schema without one);
 //! - an unknown argument, a missing required argument (unless the
 //!   function takes `Ctx` and may read it itself), an unknown
 //!   representation field;
@@ -137,7 +185,10 @@
 //!   `Option` for a non-null field, a non-`Option` for a nullable argument
 //!   without a default, `Vec` against a non-list and vice versa, and
 //!   primitives against the wrong scalar kind (`String` for `Int`, a
-//!   primitive for an object, enum or input type);
+//!   primitive for an object, enum or input type); for a
+//!   `#[subscription]`, the events (the `Item` of `impl Stream<Item = T>`,
+//!   `Box<dyn Stream<Item = T>>`, `BoxStream<'_, T>`, unwrapping
+//!   `Result<T, E>`) against the field's type;
 //! - derive mismatches: an input object field or enum value missing from
 //!   the SDL, a required input field or an enum value without a Rust
 //!   counterpart, a type of the wrong kind.
@@ -308,6 +359,50 @@ pub fn query(attr: TokenStream, item: TokenStream) -> TokenStream {
 #[proc_macro_attribute]
 pub fn mutation(attr: TokenStream, item: TokenStream) -> TokenStream {
     artemis_macros_impl::mutation(attr.into(), item.into()).into()
+}
+
+/// Register a function as the subscribe resolver of a field of the
+/// subscription root type: it returns the subscription's source stream
+/// (each item is an event, executed with the operation's selection set). On
+/// a free function this also defines `register_<name>`. See the [crate
+/// documentation](crate#subscriptions).
+///
+/// ```
+/// use artemis_macros::{query, subscription};
+/// use artemis_server::stream::{Stream, iter};
+/// use artemis_server::{Request, Server};
+///
+/// #[query]
+/// fn ok() -> bool { true }
+///
+/// #[subscription("countdown")]
+/// async fn count_down(from: i32) -> impl Stream<Item = i32> + Send + 'static {
+///     iter((0..=from).rev())
+/// }
+///
+/// let server = Server::builder()
+///     .sdl("type Query { ok: Boolean! } type Subscription { countdown(from: Int!): Int! }")
+///     .register((register_ok, register_count_down))
+///     .build()
+///     .unwrap();
+///
+/// let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+/// let events: Vec<String> = rt.block_on(async {
+///     let mut stream = server
+///         .subscribe(Request::new("subscription { countdown(from: 2) }"))
+///         .await
+///         .unwrap();
+///     let mut out = Vec::new();
+///     while let Some(response) = stream.next().await {
+///         out.push(response.data.unwrap().to_json_string());
+///     }
+///     out
+/// });
+/// assert_eq!(events, [r#"{"countdown":2}"#, r#"{"countdown":1}"#, r#"{"countdown":0}"#]);
+/// ```
+#[proc_macro_attribute]
+pub fn subscription(attr: TokenStream, item: TokenStream) -> TokenStream {
+    artemis_macros_impl::subscription(attr.into(), item.into()).into()
 }
 
 /// Register a function as the resolver of `Type.field`:

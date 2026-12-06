@@ -3,9 +3,13 @@
 //! and the custom scalar, mutations with context and mapped errors,
 //! `_service`, `_entities`, invalid requests) gets the same response from
 //! both servers — data, errors, extensions and paths — and causes the same
-//! dataloader batches.
+//! dataloader batches; and the `stockChanged` subscription gives the same
+//! transcript over SSE and WebSocket.
 
 use std::sync::Arc;
+
+#[path = "../../subgraph/tests/support/streaming.rs"]
+mod streaming;
 
 use artemis_core::OrderedMap;
 use artemis_example_subgraph::{Inventory, USER_HEADER, Viewer};
@@ -100,6 +104,11 @@ fn cases() -> Vec<Case> {
         )),
         case("missing required argument", "{ product { sku } }", "{}"),
         case("_service", "{ _service { sdl } }", "{}"),
+        case(
+            "subscription through execute",
+            "subscription { stockChanged { sku } }",
+            "{}",
+        ),
         case(
             "_entities",
             ENTITIES,
@@ -227,4 +236,15 @@ async fn spot_checks() {
         "{body}"
     );
     assert!(USER_HEADER.starts_with("x-"));
+}
+
+/// The `stockChanged` subscription over both transports (SSE and
+/// WebSocket, on loopback, driven by `restock` over HTTP): every byte
+/// a client sees is the same as from the hand-written subgraph.
+#[tokio::test]
+async fn subscriptions_answer_like_the_hand_written_one() {
+    let expected = streaming::transcript(artemis_example_subgraph::server).await;
+    let actual = streaming::transcript(artemis_example_subgraph_macros::server).await;
+    assert_eq!(actual, expected);
+    assert_eq!(actual.len(), 15, "{actual:#?}");
 }

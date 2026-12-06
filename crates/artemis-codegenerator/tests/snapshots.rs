@@ -168,6 +168,8 @@ fn behaviour_config() -> Config {
         .resolve("Person.friend")
         .property("Person.greeting")
         .rename_type("Echo", "EchoOutput")
+        .subscription_event("Subscription.greetings", "Person")
+        .subscription_event_async("Subscription.names", "Person")
         .enum_derives([
             "Debug",
             "Clone",

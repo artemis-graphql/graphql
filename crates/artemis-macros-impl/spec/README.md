@@ -12,7 +12,8 @@ lookups.
   decision tables over every argument list of a bounded alphabet.
   `#[entity(..)]` (`decide_entity` in `src/forms.rs`: `T`, `T, batch`,
   `T, loader = L`, with a default type from `#[resolvers(T)]` also nothing
-  or `batch`); naming (`decide_naming`: `#[query]` / `#[mutation]`,
+  or `batch`); naming (`decide_naming`: `#[query]` / `#[mutation]` /
+  `#[subscription]` (one rule: `RootField`),
   `#[resolver(T)]` / `(T.field)` / `(T, name = ..)` and the helpers
   `#[arg]` / `#[key]` / `#[loader]` / `#[parent]`); and the derive options
   (`default` / `default = e` / `skip` / `name` on an input field, two enum
@@ -25,16 +26,20 @@ lookups.
   tests in `tests/implicit_states.rs`.
 - [`Params.tla`](Params.tla): parameter classification (`role` in
   `src/func.rs`) and the generated call, one row per site (resolver,
-  single, batch and dataloader-backed entity) x two parameters, each a
+  subscribe resolver, single, batch and dataloader-backed entity) x two
+  parameters, each a
   helper attribute (or none) x a type form. A parameter is kept only if
   the site's call passes it (`Site::admits`) and it does not use the
   context or representation another parameter moves (`Uses::take`).
   Rules: every parameter of an accepted function gets an argument
   (`EveryParamSupplied`), and a moved `Ctx` / `Representation` is used by
-  no other parameter (`MovedAtMostOnce`). Pinned by
-  `func::tests::classification_agrees_with_the_model` (4 x 7 x 10),
+  no other parameter (`MovedAtMostOnce`). The subscribe resolver site
+  (`#[subscription]`) classifies like a resolver and admits every role but
+  `#[parent]`: it runs on the subscription root, which has no parent value
+  (probe `ProbeRejectedSubscriptionParent`). Pinned by
+  `func::tests::classification_agrees_with_the_model` (5 x 7 x 10),
   `func::tests::uses_agree_with_the_model` (every state x use) and
-  `func::tests::pairs_agree_with_the_model` (all 19,600 rows through the
+  `func::tests::pairs_agree_with_the_model` (all 24,500 rows through the
   real `parse`).
 - [`SchemaSource.tla`](SchemaSource.tla): where a macro gets its schema
   and how long it believes it. `decide_source` (`src/sdl.rs`) over the
@@ -142,7 +147,7 @@ each `.cfg` must appear). Any other name is a bug in the code or in the
 model; drop the `grep` to see its shortest counterexample. A temporal
 violation prints `Temporal property ... was violated`. The as-is models
 (`asis/*AsIs.tla`) are expected to list the rules above. Sizes: AttrArgs
-2,954 rows, Params 19,600, SchemaSource 6,611 states (3 edits), Expansion
+2,954 rows, Params 24,500, SchemaSource 6,611 states (3 edits), Expansion
 216, InputFields 16, EntityJoin 416; each runs in seconds.
 
 ## Rerun when

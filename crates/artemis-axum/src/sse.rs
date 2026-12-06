@@ -1,0 +1,289 @@
+//! GraphQL over Server-Sent Events, distinct connections mode (feature
+//! `sse`): the `text/event-stream` response body a [`crate::GraphQL`]
+//! request negotiated with `Accept: text/event-stream` is answered with,
+//! and its lifecycle ([`SseStage`], [`SseEvent`], [`sse_transition`]).
+//!
+//! "GraphQL over SSE" is the `graphql-sse` protocol
+//! (<https://github.com/enisdenjo/graphql-sse/blob/master/PROTOCOL.md>):
+//! the response's `Content-Type` "MUST always be `text/event-stream`"; each
+//! result is a `next` event whose data is the execution result, and the
+//! stream ends with a `complete` event, sent with an empty `data:` field so
+//! that `EventSource` listeners see it. Framing follows the reference
+//! implementation's `print` (`event: <name>\ndata: <json>\n\n`;
+//! `event: complete\ndata:\n\n`) and its keep-alive (a `:` comment, first
+//! when the stream opens so headers reach the client at once, then every
+//! 12 seconds by default).
+//!
+//! The request side (negotiation, decoding, the context hook) is the HTTP
+//! request lifecycle (`src/lifecycle.rs`); this is what happens once the
+//! request reached `Reply::EventStream`: negotiating → streaming →
+//! done (or aborted, when the client goes away and the body is dropped).
+
+use std::convert::Infallible;
+use std::panic::AssertUnwindSafe;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use artemis_core::GraphQLError;
+use artemis_server::stream::Stream;
+use artemis_server::{Response as GraphQLResponseBody, ResponseStream};
+use axum::body::Body;
+use axum::response::Response;
+use bytes::Bytes;
+use http::header::{CACHE_CONTROL, CONTENT_TYPE};
+use http::{HeaderValue, StatusCode};
+use http_body::Frame;
+use tokio::time::{Instant, Interval, MissedTickBehavior};
+
+/// `Content-Type` of an event stream.
+pub(crate) const EVENT_STREAM_CONTENT_TYPE: &str = "text/event-stream; charset=utf-8";
+
+/// The keep-alive comment (and the opening one).
+const COMMENT: &[u8] = b":\n\n";
+
+/// The `complete` event.
+const COMPLETE: &[u8] = b"event: complete\ndata:\n\n";
+
+/// Where an event stream response is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SseStage {
+    /// Headers sent; the opening comment is written first.
+    Opening,
+    /// Writing one `next` per response, and keep-alive comments.
+    Streaming,
+    /// `complete` written; the body ends. Terminal.
+    Done,
+    /// The client went away (the body was dropped) before `complete`: the
+    /// response stream, and with it the source, is dropped. Terminal.
+    Aborted,
+}
+
+/// What the body observed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SseEvent {
+    /// The body was polled for the first time.
+    Polled,
+    /// The response stream yielded a response.
+    Response,
+    /// The keep-alive interval elapsed while waiting for one.
+    KeepAlive,
+    /// The response stream ended (or panicked, after a last `next`
+    /// carrying the error).
+    Ended,
+    /// The body was dropped (the client disconnected, or the server is
+    /// done with the connection).
+    Dropped,
+}
+
+/// What the body writes on a transition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SseWrite {
+    /// Nothing.
+    Nothing,
+    /// A `:` comment.
+    Comment,
+    /// `event: next` with the response.
+    Next,
+    /// `event: complete`.
+    Complete,
+}
+
+/// The event stream's transition table; `None` for pairs that cannot
+/// happen.
+#[allow(clippy::match_same_arms)] // one row per rule
+pub(crate) const fn sse_transition(
+    stage: SseStage,
+    event: SseEvent,
+) -> Option<(SseStage, SseWrite)> {
+    use SseEvent as E;
+    use SseStage as S;
+    Some(match (stage, event) {
+        (S::Opening, E::Polled) => (S::Streaming, SseWrite::Comment),
+        (S::Streaming, E::Response) => (S::Streaming, SseWrite::Next),
+        (S::Streaming, E::KeepAlive) => (S::Streaming, SseWrite::Comment),
+        (S::Streaming, E::Ended) => (S::Done, SseWrite::Complete),
+        (S::Opening | S::Streaming, E::Dropped) => (S::Aborted, SseWrite::Nothing),
+        (S::Done, E::Dropped) => (S::Done, SseWrite::Nothing),
+        _ => return None,
+    })
+}
+
+impl SseStage {
+    #[track_caller]
+    fn on(self, event: SseEvent) -> (Self, SseWrite) {
+        match sse_transition(self, event) {
+            Some(next) => next,
+            None => unreachable!("no event stream transition from {self:?} on {event:?}"),
+        }
+    }
+}
+
+/// `event: next\ndata: <response>\n\n`. The serializer escapes every
+/// control character, so the JSON is one line.
+pub(crate) fn next_event(response: &GraphQLResponseBody) -> Bytes {
+    let mut out = String::with_capacity(20 + response.json_size_hint());
+    out.push_str("event: next\ndata: ");
+    response.write_json(&mut out);
+    out.push_str("\n\n");
+    Bytes::from(out)
+}
+
+/// The response body: the response stream as events.
+struct EventStreamBody {
+    stage: SseStage,
+    stream: Option<ResponseStream>,
+    keep_alive: Option<Duration>,
+    interval: Option<Interval>,
+}
+
+impl EventStreamBody {
+    fn write(&mut self, event: SseEvent, response: Option<&GraphQLResponseBody>) -> Option<Bytes> {
+        let (stage, write) = self.stage.on(event);
+        self.stage = stage;
+        match write {
+            SseWrite::Nothing => None,
+            SseWrite::Comment => Some(Bytes::from_static(COMMENT)),
+            SseWrite::Next => response.map(next_event),
+            SseWrite::Complete => {
+                self.stream = None;
+                self.interval = None;
+                Some(Bytes::from_static(COMPLETE))
+            }
+        }
+    }
+
+    /// Poll the response stream, turning a panic into a last response
+    /// carrying an error (the stream is finished after a panic).
+    fn poll_response(&mut self, cx: &mut Context<'_>) -> Poll<Option<GraphQLResponseBody>> {
+        let Some(stream) = self.stream.as_mut() else {
+            return Poll::Ready(None);
+        };
+        if let Ok(poll) =
+            std::panic::catch_unwind(AssertUnwindSafe(|| Pin::new(&mut *stream).poll_next(cx)))
+        {
+            return poll;
+        }
+        self.stream = None;
+        Poll::Ready(Some(GraphQLResponseBody::from_errors(vec![
+            GraphQLError::new("Internal server error"),
+        ])))
+    }
+}
+
+impl http_body::Body for EventStreamBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        let this = &mut *self;
+        let data = match this.stage {
+            SseStage::Done | SseStage::Aborted => return Poll::Ready(None),
+            SseStage::Opening => {
+                if let Some(period) = this.keep_alive {
+                    let mut interval = tokio::time::interval_at(Instant::now() + period, period);
+                    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+                    this.interval = Some(interval);
+                }
+                this.write(SseEvent::Polled, None)
+            }
+            SseStage::Streaming => match this.poll_response(cx) {
+                Poll::Ready(Some(response)) => this.write(SseEvent::Response, Some(&response)),
+                Poll::Ready(None) => this.write(SseEvent::Ended, None),
+                Poll::Pending => {
+                    let tick = this
+                        .interval
+                        .as_mut()
+                        .is_some_and(|interval| interval.poll_tick(cx).is_ready());
+                    if !tick {
+                        return Poll::Pending;
+                    }
+                    this.write(SseEvent::KeepAlive, None)
+                }
+            },
+        };
+        Poll::Ready(data.map(|bytes| Ok(Frame::data(bytes))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        matches!(self.stage, SseStage::Done | SseStage::Aborted)
+    }
+}
+
+impl Drop for EventStreamBody {
+    fn drop(&mut self) {
+        // The client went away (or the response finished): the response
+        // stream, and with it the source, is dropped with the body.
+        if let Some((stage, _)) = sse_transition(self.stage, SseEvent::Dropped) {
+            self.stage = stage;
+        }
+    }
+}
+
+/// The `200 text/event-stream` response for `stream`, with a `:` comment
+/// every `keep_alive` while no event is ready.
+pub(crate) fn response(stream: ResponseStream, keep_alive: Option<Duration>) -> Response {
+    let body = EventStreamBody {
+        stage: SseStage::Opening,
+        stream: Some(stream),
+        keep_alive,
+        interval: None,
+    };
+    let mut response = Response::new(Body::new(body));
+    *response.status_mut() = StatusCode::OK;
+    let headers = response.headers_mut();
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static(EVENT_STREAM_CONTENT_TYPE),
+    );
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `spec/SseResponse.tla`'s actions as a table, for every pair.
+    #[test]
+    #[allow(clippy::match_same_arms)]
+    fn transition_agrees_with_the_model_on_every_pair() {
+        use SseEvent as E;
+        use SseStage as S;
+        let stages = [S::Opening, S::Streaming, S::Done, S::Aborted];
+        let events = [E::Polled, E::Response, E::KeepAlive, E::Ended, E::Dropped];
+        let spec = |s: SseStage, e: SseEvent| -> Option<(SseStage, SseWrite)> {
+            match (s, e) {
+                (S::Opening, E::Polled) => Some((S::Streaming, SseWrite::Comment)),
+                (S::Streaming, E::Response) => Some((S::Streaming, SseWrite::Next)),
+                (S::Streaming, E::KeepAlive) => Some((S::Streaming, SseWrite::Comment)),
+                (S::Streaming, E::Ended) => Some((S::Done, SseWrite::Complete)),
+                (S::Opening | S::Streaming, E::Dropped) => Some((S::Aborted, SseWrite::Nothing)),
+                (S::Done, E::Dropped) => Some((S::Done, SseWrite::Nothing)),
+                _ => None,
+            }
+        };
+        let mut defined = 0;
+        for s in stages {
+            for e in events {
+                assert_eq!(sse_transition(s, e), spec(s, e), "{s:?} {e:?}");
+                defined += usize::from(spec(s, e).is_some());
+            }
+        }
+        assert_eq!(defined, 7);
+    }
+
+    #[test]
+    fn framing() {
+        let response = GraphQLResponseBody::from_errors(vec![GraphQLError::new("a\nb")]);
+        assert_eq!(
+            next_event(&response),
+            "event: next\ndata: {\"errors\":[{\"message\":\"a\\nb\"}]}\n\n"
+        );
+        assert_eq!(COMPLETE, b"event: complete\ndata:\n\n");
+        assert_eq!(COMMENT, b":\n\n");
+    }
+}

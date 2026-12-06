@@ -712,6 +712,26 @@ impl SubscriptionPersonArgs {
     }
 }
 
+/// The arguments of `Subscription.greetings`.
+///
+/// Configured with a per-event step: the stream carries `Person` events, each mapped to a greeting.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubscriptionGreetingsArgs {
+    /// The argument `polite`.
+    ///
+    /// Default: `false`.
+    pub polite: Option<bool>,
+}
+
+impl SubscriptionGreetingsArgs {
+    /// Read the arguments from a resolver's context (the executor has already applied their defaults).
+    pub fn from_ctx(ctx: &Ctx<'_>) -> Result<Self, Error> {
+        Ok(Self {
+            polite: ctx.arg("polite")?,
+        })
+    }
+}
+
 // ----------------------------------------------------------------------
 // Resolver traits and registration
 // ----------------------------------------------------------------------
@@ -772,6 +792,31 @@ pub trait SubscriptionResolvers {
         ctx: &Ctx<'_>,
         args: SubscriptionPersonArgs,
     ) -> Result<EventStream<Option<Person>>, Error>;
+
+    /// Configured with a per-event step: the stream carries `Person` events, each mapped to a greeting.
+    ///
+    /// Subscribes to `Subscription.greetings: String!`: returns the stream of its source events (`Person`), each mapped to the field's value by [`greetings_event`](Self::greetings_event) and executed against the subscription's selection set (an `Err` item ends the subscription with that error).
+    fn greetings(
+        &self,
+        ctx: &Ctx<'_>,
+        args: SubscriptionGreetingsArgs,
+    ) -> Result<EventStream<Person>, Error>;
+
+    /// Maps one event of [`greetings`](Self::greetings) to the value of `greetings`, with the field's arguments and this event's dataloaders (an `Err` is a field error of this event's response; the subscription goes on).
+    fn greetings_event(
+        &self,
+        ctx: &Ctx<'_>,
+        event: Person,
+        args: SubscriptionGreetingsArgs,
+    ) -> Result<String, Error>;
+
+    /// An async per-event step without arguments.
+    ///
+    /// Subscribes to `Subscription.names: String!`: returns the stream of its source events (`Person`), each mapped to the field's value by [`names_event`](Self::names_event) and executed against the subscription's selection set (an `Err` item ends the subscription with that error).
+    fn names(&self, ctx: &Ctx<'_>) -> Result<EventStream<Person>, Error>;
+
+    /// Maps one event of [`names`](Self::names) to the value of `names`, with this event's dataloaders (an `Err` is a field error of this event's response; the subscription goes on).
+    fn names_event(&self, ctx: &Ctx<'_>, event: Person) -> ResolverFuture<String>;
 }
 
 /// Every resolver trait of the schema: [`register`] takes one value implementing all of them. A missing trait implementation is a compile error at the `register` call naming the trait.
@@ -824,6 +869,10 @@ type Mutation {
 "Subscription root fields are generated as subscribe resolvers returning event streams."
 type Subscription {
   person(id: ID!): Person
+  "Configured with a per-event step: the stream carries `Person` events, each mapped to a greeting."
+  greetings(polite: Boolean = false): String!
+  "An async per-event step without arguments."
+  names: String!
 }
 
 interface Node {
@@ -956,9 +1005,32 @@ pub fn register_subscription<R>(resolvers: Arc<R>, builder: ServerBuilder) -> Se
 where
     R: SubscriptionResolvers + Send + Sync + 'static,
 {
-    builder.subscription("person", move |ctx| {
-        resolvers.person(&ctx, SubscriptionPersonArgs::from_ctx(&ctx)?)
-    })
+    builder
+        .subscription("person", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.person(&ctx, SubscriptionPersonArgs::from_ctx(&ctx)?)
+        })
+        .subscription("greetings", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.greetings(&ctx, SubscriptionGreetingsArgs::from_ctx(&ctx)?)
+        })
+        .subscription_event("greetings", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| {
+                let event = <Person as FromValue>::from_value(ctx.parent())?;
+                let args = SubscriptionGreetingsArgs::from_ctx(&ctx)?;
+                resolvers.greetings_event(&ctx, event, args)
+            }
+        })
+        .subscription("names", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.names(&ctx)
+        })
+        .subscription_event_async("names", move |ctx| {
+            let event = <Person as FromValue>::from_value(ctx.parent());
+            let call = event.map(|event| resolvers.names_event(&ctx, event));
+            async move { call?.await }
+        })
 }
 
 /// Everything as one [`Registration`]: the schema ([`register_schema`]) and every resolver of `resolvers`.

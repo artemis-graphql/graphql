@@ -1,0 +1,875 @@
+//! `graphql-transport-ws` conformance, driven in process over an in-memory
+//! socket (`GraphQLWs::serve`), with tokio's clock paused so timeouts and
+//! keep-alives run without sleeping. "PROTOCOL.md" is `graphql-ws`'s
+//! protocol document. The same protocol over a real loopback socket with a
+//! real WebSocket client is `tests/ws_loopback.rs`.
+
+#![cfg(feature = "ws")]
+
+mod streaming_support;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use artemis_axum::ws::{ConnectionData, ConnectionRejected, GraphQLWs, Shutdown, close_code};
+use artemis_core::{GraphQLError, OrderedMap, Value};
+use axum::extract::ws::Message;
+use streaming_support::{ClientSocket, Probe, Received, User, server, socket_pair};
+use tokio::task::JoinHandle;
+
+/// A connection under test.
+struct Conn {
+    client: ClientSocket,
+    task: JoinHandle<()>,
+}
+
+fn upgrade_parts() -> http::request::Parts {
+    http::Request::get("/graphql/ws")
+        .header("x-user", "header-user")
+        .body(())
+        .unwrap()
+        .into_parts()
+        .0
+}
+
+fn connect_with(ws: &GraphQLWs, capacity: usize) -> Conn {
+    let (server_socket, client) = socket_pair(capacity);
+    let ws = ws.clone();
+    let task = tokio::spawn(async move { ws.serve(upgrade_parts(), server_socket).await });
+    Conn { client, task }
+}
+
+fn connect(ws: &GraphQLWs) -> Conn {
+    connect_with(ws, 1024)
+}
+
+impl Conn {
+    fn send(&self, text: &str) {
+        self.client.send_text(text);
+    }
+
+    /// The next message (fails after a minute of paused time).
+    async fn recv(&self) -> Received {
+        match tokio::time::timeout(Duration::from_secs(60), self.client.recv()).await {
+            Ok(Some(message)) => Received::of(message),
+            Ok(None) => panic!("the server is gone"),
+            Err(elapsed) => panic!("no message within a minute: {elapsed}"),
+        }
+    }
+
+    async fn expect(&self, expected: &str) {
+        assert_eq!(self.recv().await.text(), expected);
+    }
+
+    async fn expect_close(&self, code: u16, reason: &str) {
+        assert_eq!(self.recv().await, Received::Close(code, reason.to_owned()));
+        // The connection task ends after the close frame.
+        for _ in 0..100 {
+            if self.client.server_gone() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("the connection did not end after its close frame");
+    }
+
+    async fn init(&self) {
+        self.send(r#"{"type":"connection_init"}"#);
+        self.expect(r#"{"type":"connection_ack"}"#).await;
+    }
+
+    fn subscribe(&self, id: &str, query: &str) {
+        let mut payload = OrderedMap::new();
+        payload.insert("query".to_owned(), Value::from(query));
+        let mut message = OrderedMap::new();
+        message.insert("id".to_owned(), Value::from(id));
+        message.insert("type".to_owned(), Value::from("subscribe"));
+        message.insert("payload".to_owned(), Value::Object(payload));
+        self.send(&Value::Object(message).to_json_string());
+    }
+
+    fn complete(&self, id: &str) {
+        self.send(&format!(r#"{{"id":"{id}","type":"complete"}}"#));
+    }
+
+    /// Answer a ping: proves every message the server sent before it was
+    /// read.
+    async fn sync(&self) {
+        self.send(r#"{"type":"ping","payload":{"sync":true}}"#);
+        self.expect(r#"{"type":"pong","payload":{"sync":true}}"#)
+            .await;
+    }
+}
+
+fn next(id: &str, payload: &str) -> String {
+    format!(r#"{{"id":"{id}","type":"next","payload":{payload}}}"#)
+}
+
+fn complete(id: &str) -> String {
+    format!(r#"{{"id":"{id}","type":"complete"}}"#)
+}
+
+async fn settle(probe: &Probe) {
+    for _ in 0..1000 {
+        if probe.live() == 0 {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("{} source(s) still alive", probe.live());
+}
+
+fn ws() -> (GraphQLWs, Arc<Probe>) {
+    let (server, probe) = server();
+    (GraphQLWs::new(server), probe)
+}
+
+mod connection_init {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn is_acknowledged_without_a_hook() {
+        let (ws, _) = ws();
+        let conn = connect(&ws);
+        conn.send(r#"{"type":"connection_init","payload":{"any":"thing"}}"#);
+        conn.expect(r#"{"type":"connection_ack"}"#).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hook_sees_payload_and_upgrade_parts_and_its_data_reaches_operations() {
+        let (server, _) = server();
+        let ws = GraphQLWs::new(server).on_connection_init(|init| {
+            let header = init.parts().headers["x-user"].to_str().unwrap().to_owned();
+            let Some(Value::String(token)) = init.payload_field("token") else {
+                return Err(ConnectionRejected::default());
+            };
+            let mut ack = OrderedMap::new();
+            ack.insert("via".to_owned(), Value::from(header));
+            Ok(ConnectionData::new()
+                .data(User(token.clone()))
+                .ack_payload(ack))
+        });
+        let conn = connect(&ws);
+        conn.send(r#"{"type":"connection_init","payload":{"token":"ada"}}"#);
+        conn.expect(r#"{"type":"connection_ack","payload":{"via":"header-user"}}"#)
+            .await;
+        conn.subscribe("q", "{ me }");
+        conn.expect(&next("q", r#"{"data":{"me":"ada"}}"#)).await;
+        conn.expect(&complete("q")).await;
+        conn.subscribe("s", "subscription { me }");
+        conn.expect(&next("s", r#"{"data":{"me":"ada"}}"#)).await;
+        conn.expect(&complete("s")).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rejection_closes_with_4403_and_the_reason() {
+        let (server, _) = server();
+        let ws = GraphQLWs::new(server)
+            .on_connection_init(|_| Err(ConnectionRejected::new("bad token")));
+        let conn = connect(&ws);
+        conn.send(r#"{"type":"connection_init"}"#);
+        conn.expect_close(close_code::FORBIDDEN, "bad token").await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn async_hook_answers_pings_meanwhile_and_refuses_subscribe() {
+        let (server, _) = server();
+        let ws = GraphQLWs::new(server).on_connection_init_async(|_| async {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            Ok(ConnectionData::new().data(User("late".into())))
+        });
+        let conn = connect(&ws);
+        conn.send(r#"{"type":"connection_init"}"#);
+        conn.sync().await;
+        // The hook finishes (time auto-advances), then the ack.
+        conn.expect(r#"{"type":"connection_ack"}"#).await;
+        conn.subscribe("1", "{ me }");
+        conn.expect(&next("1", r#"{"data":{"me":"late"}}"#)).await;
+
+        let conn = connect(&ws);
+        conn.send(r#"{"type":"connection_init"}"#);
+        conn.subscribe("1", "{ me }");
+        conn.expect_close(close_code::UNAUTHORIZED, "Unauthorized")
+            .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn async_rejection_and_panics() {
+        let (server, _) = server();
+        let rejecting = GraphQLWs::new(server.clone())
+            .on_connection_init_async(|_| async { Err(ConnectionRejected::default()) });
+        let conn = connect(&rejecting);
+        conn.send(r#"{"type":"connection_init"}"#);
+        conn.expect_close(close_code::FORBIDDEN, "Forbidden").await;
+
+        let panicking = GraphQLWs::new(server.clone()).on_connection_init(|_| panic!("hook"));
+        let conn = connect(&panicking);
+        conn.send(r#"{"type":"connection_init"}"#);
+        conn.expect_close(close_code::INTERNAL_SERVER_ERROR, "Internal server error")
+            .await;
+
+        let panicking_async = GraphQLWs::new(server).on_connection_init_async(|_| async {
+            panic!("async hook");
+            #[allow(unreachable_code)]
+            Ok(ConnectionData::new())
+        });
+        let conn = connect(&panicking_async);
+        conn.send(r#"{"type":"connection_init"}"#);
+        conn.expect_close(close_code::INTERNAL_SERVER_ERROR, "Internal server error")
+            .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn times_out_with_4408() {
+        let (ws, _) = ws();
+        let ws = ws.connection_init_timeout(Duration::from_millis(500));
+        let conn = connect(&ws);
+        let started = tokio::time::Instant::now();
+        conn.expect_close(
+            close_code::CONNECTION_INITIALISATION_TIMEOUT,
+            "Connection initialisation timeout",
+        )
+        .await;
+        assert_eq!(started.elapsed(), Duration::from_millis(500));
+        // A ping does not reset it.
+        let conn = connect(&ws);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        conn.sync().await;
+        conn.expect_close(
+            close_code::CONNECTION_INITIALISATION_TIMEOUT,
+            "Connection initialisation timeout",
+        )
+        .await;
+        // Once received, it no longer applies (even while the hook runs).
+        let slow = GraphQLWs::new(server().0)
+            .connection_init_timeout(Duration::from_millis(500))
+            .on_connection_init_async(|_| async {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                Ok(ConnectionData::new())
+            });
+        let conn = connect(&slow);
+        conn.send(r#"{"type":"connection_init"}"#);
+        conn.expect(r#"{"type":"connection_ack"}"#).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_second_init_closes_with_4429() {
+        let (ws, _) = ws();
+        let conn = connect(&ws);
+        conn.init().await;
+        conn.send(r#"{"type":"connection_init"}"#);
+        conn.expect_close(
+            close_code::TOO_MANY_INITIALISATION_REQUESTS,
+            "Too many initialisation requests",
+        )
+        .await;
+        // Also while the first is being handled.
+        let (server, _) = server();
+        let slow = GraphQLWs::new(server).on_connection_init_async(|_| async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            Ok(ConnectionData::new())
+        });
+        let conn = connect(&slow);
+        conn.send(r#"{"type":"connection_init"}"#);
+        conn.send(r#"{"type":"connection_init"}"#);
+        conn.expect_close(
+            close_code::TOO_MANY_INITIALISATION_REQUESTS,
+            "Too many initialisation requests",
+        )
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn subscribe_before_ack_closes_with_4401() {
+        let (ws, probe) = ws();
+        let conn = connect(&ws);
+        conn.subscribe("1", "subscription { forever }");
+        conn.expect_close(close_code::UNAUTHORIZED, "Unauthorized")
+            .await;
+        assert_eq!(probe.live(), 0, "nothing was subscribed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn complete_before_ack_is_ignored() {
+        let (ws, _) = ws();
+        let conn = connect(&ws);
+        conn.complete("1");
+        conn.init().await;
+    }
+}
+
+mod ping_pong {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn pings_are_answered_with_their_payload_at_any_time() {
+        let (ws, _) = ws();
+        let conn = connect(&ws);
+        conn.send(r#"{"type":"ping"}"#);
+        conn.expect(r#"{"type":"pong"}"#).await;
+        conn.send(r#"{"type":"ping","payload":null}"#);
+        conn.expect(r#"{"type":"pong"}"#).await;
+        conn.init().await;
+        conn.send(r#"{"type":"ping","payload":{"n":[1,2]}}"#);
+        conn.expect(r#"{"type":"pong","payload":{"n":[1,2]}}"#)
+            .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pongs_are_ignored() {
+        let (ws, _) = ws();
+        let conn = connect(&ws);
+        conn.send(r#"{"type":"pong"}"#);
+        conn.send(r#"{"type":"pong","payload":{"x":1}}"#);
+        conn.init().await;
+        conn.send(r#"{"type":"pong"}"#);
+        conn.sync().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keep_alive_pings_once_acknowledged() {
+        let (ws, _) = ws();
+        let ws = ws.keep_alive(Some(Duration::from_secs(10)));
+        let conn = connect(&ws);
+        let start = tokio::time::Instant::now();
+        conn.init().await;
+        conn.expect(r#"{"type":"ping"}"#).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(10));
+        conn.expect(r#"{"type":"ping"}"#).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(20));
+        // Not before the ack: the init timeout fires first.
+        let conn = connect(&ws.connection_init_timeout(Duration::from_secs(30)));
+        conn.expect_close(
+            close_code::CONNECTION_INITIALISATION_TIMEOUT,
+            "Connection initialisation timeout",
+        )
+        .await;
+    }
+}
+
+mod operations {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_subscription_streams_next_then_complete() {
+        let (ws, probe) = ws();
+        let conn = connect(&ws);
+        conn.init().await;
+        conn.subscribe("a", "subscription { count(to: 3) }");
+        for n in 0..3 {
+            conn.expect(&next("a", &format!(r#"{{"data":{{"count":{n}}}}}"#)))
+                .await;
+        }
+        conn.expect(&complete("a")).await;
+        settle(&probe).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queries_and_mutations_send_one_next_then_complete() {
+        let (ws, _) = ws();
+        let conn = connect(&ws);
+        conn.init().await;
+        conn.subscribe("q", "{ hello }");
+        conn.expect(&next("q", r#"{"data":{"hello":"world"}}"#))
+            .await;
+        conn.expect(&complete("q")).await;
+        conn.subscribe("m", "mutation { incr(by: 1) }");
+        conn.expect(&next("m", r#"{"data":{"incr":2}}"#)).await;
+        conn.expect(&complete("m")).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn request_errors_are_one_error_message_without_complete() {
+        let (ws, probe) = ws();
+        let conn = connect(&ws);
+        conn.init().await;
+        conn.subscribe("v", "subscription { nope }");
+        let Received::Json(error) = conn.recv().await else {
+            panic!("expected an error message")
+        };
+        let error = error.as_object().unwrap();
+        assert_eq!(error.get("id"), Some(&Value::from("v")));
+        assert_eq!(error.get("type"), Some(&Value::from("error")));
+        let payload = error.get("payload").unwrap().as_list().unwrap();
+        assert_eq!(payload.len(), 1);
+        assert!(
+            payload[0]
+                .as_object()
+                .unwrap()
+                .get("message")
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .contains("nope")
+        );
+        conn.subscribe("p", "subscription {");
+        assert!(
+            conn.recv()
+                .await
+                .text()
+                .starts_with(r#"{"id":"p","type":"error","payload":[{"message":"#)
+        );
+        conn.subscribe("r", "subscription { refused }");
+        conn.expect(
+            r#"{"id":"r","type":"error","payload":[{"message":"not allowed","locations":[{"line":1,"column":16}],"path":["refused"],"extensions":{"code":"FORBIDDEN"}}]}"#,
+        )
+        .await;
+        conn.subscribe("x", "query($n: Int!) { hello }");
+        assert!(
+            conn.recv()
+                .await
+                .text()
+                .starts_with(r#"{"id":"x","type":"error""#)
+        );
+        // No complete for any of them; the connection is fine.
+        conn.sync().await;
+        assert_eq!(probe.live(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_source_error_ends_the_stream_with_a_response_then_complete() {
+        let (ws, _) = ws();
+        let conn = connect(&ws);
+        conn.init().await;
+        conn.subscribe("e", "subscription { late(error: true) }");
+        conn.expect(&next("e", r#"{"data":{"late":1}}"#)).await;
+        let last = conn.recv().await.text();
+        assert!(
+            last.starts_with(
+                r#"{"id":"e","type":"next","payload":{"errors":[{"message":"source failed""#
+            ),
+            "{last}"
+        );
+        conn.expect(&complete("e")).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_panicking_source_ends_with_an_error_message() {
+        let (ws, probe) = ws();
+        let conn = connect(&ws);
+        conn.init().await;
+        conn.subscribe("b", "subscription { boom }");
+        conn.expect(r#"{"id":"b","type":"error","payload":[{"message":"Internal server error"}]}"#)
+            .await;
+        settle(&probe).await;
+        conn.subscribe("b", "{ hello }");
+        conn.expect(&next("b", r#"{"data":{"hello":"world"}}"#))
+            .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_duplicate_active_id_closes_with_4409() {
+        let (ws, probe) = ws();
+        let conn = connect(&ws);
+        conn.init().await;
+        conn.subscribe("dup", "subscription { feed }");
+        conn.sync().await;
+        conn.subscribe("dup", "subscription { feed }");
+        conn.expect_close(
+            close_code::SUBSCRIBER_ALREADY_EXISTS,
+            "Subscriber for dup already exists",
+        )
+        .await;
+        settle(&probe).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ids_are_reusable_once_complete() {
+        let (ws, _) = ws();
+        let conn = connect(&ws);
+        conn.init().await;
+        for _ in 0..3 {
+            conn.subscribe("same", "subscription { count(to: 1) }");
+            conn.expect(&next("same", r#"{"data":{"count":0}}"#)).await;
+            conn.expect(&complete("same")).await;
+        }
+        // And after the client completed it.
+        conn.subscribe("same", "subscription { feed }");
+        conn.sync().await;
+        conn.complete("same");
+        conn.subscribe("same", "{ hello }");
+        conn.expect(&next("same", r#"{"data":{"hello":"world"}}"#))
+            .await;
+        conn.expect(&complete("same")).await;
+        // And after an error.
+        conn.subscribe("err", "{ nope }");
+        assert!(conn.recv().await.text().contains(r#""type":"error""#));
+        conn.subscribe("err", "{ hello }");
+        conn.expect(&next("err", r#"{"data":{"hello":"world"}}"#))
+            .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn many_concurrent_operations_interleave() {
+        let (ws, probe) = ws();
+        let conn = connect(&ws);
+        conn.init().await;
+        for i in 0..50 {
+            conn.subscribe(&format!("f{i}"), "subscription { feed }");
+        }
+        conn.sync().await;
+        while probe.feeds() < 50 {
+            tokio::task::yield_now().await;
+        }
+        for event in 0..3 {
+            assert_eq!(probe.publish(event), 50);
+            let mut seen = std::collections::BTreeSet::new();
+            for _ in 0..50 {
+                let Received::Json(message) = conn.recv().await else {
+                    panic!()
+                };
+                let message = message.as_object().unwrap();
+                assert_eq!(
+                    message.get("payload").unwrap().to_json_string(),
+                    format!(r#"{{"data":{{"feed":{event}}}}}"#)
+                );
+                seen.insert(message.get("id").unwrap().as_str().unwrap().to_owned());
+            }
+            assert_eq!(seen.len(), 50);
+        }
+        for i in 0..50 {
+            conn.complete(&format!("f{i}"));
+        }
+        settle(&probe).await;
+        conn.sync().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn operations_past_the_limit_are_refused_with_an_error() {
+        let (ws, probe) = ws();
+        let ws = ws.max_operations(2);
+        let conn = connect(&ws);
+        conn.init().await;
+        conn.subscribe("1", "subscription { feed }");
+        conn.subscribe("2", "subscription { feed }");
+        conn.subscribe("3", "subscription { feed }");
+        conn.expect(r#"{"id":"3","type":"error","payload":[{"message":"Too many operations on this connection (the limit is 2)"}]}"#)
+            .await;
+        conn.complete("1");
+        settle_to(&probe, 1).await;
+        conn.subscribe("3", "{ hello }");
+        conn.expect(&next("3", r#"{"data":{"hello":"world"}}"#))
+            .await;
+    }
+
+    async fn settle_to(probe: &Probe, live: usize) {
+        for _ in 0..1000 {
+            if probe.live() == live {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("{} sources alive, expected {live}", probe.live());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn context_hook_adds_data_or_refuses_one_operation() {
+        let (server, _) = server();
+        let ws = GraphQLWs::new(server).context(|parts, request| {
+            if request.query.contains("hello") {
+                return Err(vec![GraphQLError::new("no hellos")]);
+            }
+            let user = parts.headers["x-user"].to_str().unwrap().to_owned();
+            Ok(request.data(User(user)))
+        });
+        let conn = connect(&ws);
+        conn.init().await;
+        conn.subscribe("1", "{ hello }");
+        conn.expect(r#"{"id":"1","type":"error","payload":[{"message":"no hellos"}]}"#)
+            .await;
+        conn.subscribe("2", "{ me }");
+        conn.expect(&next("2", r#"{"data":{"me":"header-user"}}"#))
+            .await;
+        conn.expect(&complete("2")).await;
+    }
+}
+
+mod cancellation {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn client_complete_drops_the_stream_and_its_source() {
+        let (ws, probe) = ws();
+        let conn = connect(&ws);
+        conn.init().await;
+        conn.subscribe("f", "subscription { feed }");
+        conn.sync().await;
+        while probe.feeds() == 0 {
+            tokio::task::yield_now().await;
+        }
+        probe.publish(1);
+        conn.expect(&next("f", r#"{"data":{"feed":1}}"#)).await;
+        assert_eq!(probe.live(), 1);
+        conn.complete("f");
+        settle(&probe).await;
+        assert_eq!(probe.publish(2), 0, "the source is gone");
+        conn.sync().await;
+        // A complete for an unknown or finished id is ignored.
+        conn.complete("f");
+        conn.complete("never");
+        conn.sync().await;
+    }
+
+    /// PROTOCOL.md "Complete": no further events for the operation once the
+    /// server handled the client's `complete`, even one already produced
+    /// and waiting for the socket.
+    #[tokio::test(start_paused = true)]
+    async fn no_next_after_the_client_complete_even_if_one_was_queued() {
+        let (ws, probe) = ws();
+        // Room for one unread message: the ack fills it until read.
+        let conn = connect_with(&ws, 1);
+        conn.init().await;
+        conn.subscribe("f", "subscription { forever }");
+        // The first `next` fills the socket; the second is produced and
+        // waits for the socket; the source is not pulled further.
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(conn.client.unread(), 1);
+        assert_eq!(probe.pulled(), 2, "one written, one waiting");
+        conn.complete("f");
+        settle(&probe).await;
+        conn.expect(&next("f", r#"{"data":{"forever":0}}"#)).await;
+        // The queued `next` (forever: 1) was dropped.
+        conn.sync().await;
+        assert_eq!(probe.pulled(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_abrupt_disconnect_releases_every_operation() {
+        let (ws, probe) = ws();
+        let mut conn = connect(&ws);
+        conn.init().await;
+        for i in 0..10 {
+            conn.subscribe(&i.to_string(), "subscription { feed }");
+        }
+        conn.subscribe("x", "subscription { forever }");
+        conn.sync().await;
+        while probe.live() < 11 {
+            tokio::task::yield_now().await;
+        }
+        conn.client.hang_up();
+        (&mut conn.task).await.unwrap();
+        settle(&probe).await;
+        assert_eq!(probe.feeds(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_the_connection_task_releases_every_operation() {
+        let (ws, probe) = ws();
+        let conn = connect(&ws);
+        conn.init().await;
+        conn.subscribe("a", "subscription { feed }");
+        conn.sync().await;
+        while probe.live() < 1 {
+            tokio::task::yield_now().await;
+        }
+        conn.task.abort();
+        settle(&probe).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn graceful_shutdown_closes_with_1001() {
+        let (server, probe) = server();
+        let shutdown = Shutdown::new();
+        let ws = GraphQLWs::new(server).shutdown(shutdown.clone());
+        let a = connect(&ws);
+        let b = connect(&ws);
+        a.init().await;
+        a.subscribe("f", "subscription { feed }");
+        a.sync().await;
+        while probe.live() < 1 {
+            tokio::task::yield_now().await;
+        }
+        shutdown.trigger();
+        assert!(shutdown.is_triggered());
+        a.expect_close(close_code::GOING_AWAY, "Server shutting down")
+            .await;
+        b.expect_close(close_code::GOING_AWAY, "Server shutting down")
+            .await;
+        settle(&probe).await;
+        // New connections close at once.
+        let c = connect(&ws);
+        c.expect_close(close_code::GOING_AWAY, "Server shutting down")
+            .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_close_frame_ends_the_connection() {
+        let (ws, probe) = ws();
+        let conn = connect(&ws);
+        conn.init().await;
+        conn.subscribe("f", "subscription { forever }");
+        conn.client.send(Message::Close(None));
+        conn.task.await.unwrap();
+        settle(&probe).await;
+    }
+}
+
+mod backpressure {
+    use super::*;
+
+    /// A client that does not read: the server pulls one event past what
+    /// the socket holds, and no more.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_client_stops_the_source() {
+        let (ws, probe) = ws();
+        let conn = connect_with(&ws, 8);
+        conn.init().await;
+        conn.subscribe("f", "subscription { forever }");
+        for _ in 0..1000 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(conn.client.unread(), 8);
+        assert_eq!(probe.pulled(), 9, "8 in the socket, 1 waiting for it");
+        // Reading lets it go on, in order.
+        for n in 0..20 {
+            conn.expect(&next("f", &format!(r#"{{"data":{{"forever":{n}}}}}"#)))
+                .await;
+        }
+        for _ in 0..1000 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(probe.pulled(), 20 + 9);
+    }
+
+    /// With many operations, each holds at most one frame.
+    #[tokio::test(start_paused = true)]
+    async fn each_operation_holds_at_most_one_frame() {
+        let (ws, probe) = ws();
+        let conn = connect_with(&ws, 4);
+        conn.init().await;
+        for i in 0..20 {
+            conn.subscribe(&i.to_string(), "subscription { forever }");
+        }
+        for _ in 0..1000 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(conn.client.unread(), 4);
+        // Each of the 20 operations pulled at most one event that is not
+        // in the socket.
+        assert!(probe.pulled() <= 4 + 20, "{}", probe.pulled());
+    }
+
+    /// A client flooding pings without reading does not grow a queue: the
+    /// server stops reading.
+    #[tokio::test(start_paused = true)]
+    async fn ping_floods_are_not_buffered() {
+        let (ws, _) = ws();
+        let conn = connect_with(&ws, 2);
+        conn.init().await;
+        for _ in 0..1000 {
+            conn.send(r#"{"type":"ping"}"#);
+        }
+        for _ in 0..1000 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(conn.client.unread(), 2);
+        for _ in 0..1000 {
+            conn.expect(r#"{"type":"pong"}"#).await;
+        }
+    }
+}
+
+mod invalid_messages {
+    use super::*;
+
+    async fn closes_with_4400(text: &str, reason: &str) {
+        let (ws, _) = ws();
+        let conn = connect(&ws);
+        conn.init().await;
+        conn.send(text);
+        conn.expect_close(close_code::BAD_REQUEST, reason).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn close_with_4400_and_the_reason() {
+        closes_with_4400(
+            "nope",
+            "Message is not valid JSON: invalid literal at byte 0",
+        )
+        .await;
+        closes_with_4400("[]", "Message must be a JSON object").await;
+        closes_with_4400("{}", "Message is missing the 'type' property").await;
+        closes_with_4400(r#"{"type":"hello"}"#, "Invalid message 'type' property").await;
+        closes_with_4400(
+            r#"{"type":"next","id":"1","payload":{}}"#,
+            "Unexpected message of type 'next' from a client",
+        )
+        .await;
+        closes_with_4400(
+            r#"{"type":"subscribe","id":"","payload":{"query":"{a}"}}"#,
+            "Message 'id' property must not be empty",
+        )
+        .await;
+        closes_with_4400(
+            r#"{"type":"subscribe","id":"1","payload":{}}"#,
+            "Subscribe message payload 'query' property must be a string",
+        )
+        .await;
+        closes_with_4400(
+            r#"{"type":"complete"}"#,
+            "Message 'id' property must be a string",
+        )
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn before_init_too() {
+        let (ws, _) = ws();
+        let conn = connect(&ws);
+        conn.send(r#"{"type":"connection_init","payload":"x"}"#);
+        conn.expect_close(
+            close_code::BAD_REQUEST,
+            "Message 'payload' property must be an object or null",
+        )
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn binary_frames_are_read_as_text() {
+        let (ws, _) = ws();
+        let conn = connect(&ws);
+        conn.client.send(Message::Binary(
+            br#"{"type":"connection_init"}"#.to_vec().into(),
+        ));
+        conn.expect(r#"{"type":"connection_ack"}"#).await;
+        conn.client.send(Message::Binary(
+            br#"{"id":"1","type":"subscribe","payload":{"query":"{ hello }"}}"#
+                .to_vec()
+                .into(),
+        ));
+        conn.expect(&next("1", r#"{"data":{"hello":"world"}}"#))
+            .await;
+        conn.expect(&complete("1")).await;
+        conn.client.send(Message::Binary(vec![0xff, 0xfe].into()));
+        conn.expect_close(
+            close_code::BAD_REQUEST,
+            "Message is not valid JSON: invalid UTF-8 at byte 0",
+        )
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn messages_over_the_limit_close_with_1009() {
+        let (ws, probe) = ws();
+        let ws = ws.max_message_size(100);
+        let conn = connect(&ws);
+        conn.init().await;
+        conn.subscribe("ok", "subscription { feed }");
+        conn.sync().await;
+        conn.subscribe("big", &format!("{{ hello {} }}", " ".repeat(100)));
+        conn.expect_close(close_code::MESSAGE_TOO_BIG, "Message too big")
+            .await;
+        settle(&probe).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn websocket_level_pings_are_left_to_the_socket() {
+        let (ws, _) = ws();
+        let conn = connect(&ws);
+        conn.client.send(Message::Ping(vec![1].into()));
+        conn.client.send(Message::Pong(vec![1].into()));
+        conn.init().await;
+    }
+}

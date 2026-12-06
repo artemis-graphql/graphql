@@ -23,6 +23,7 @@
 //! The generated code uses only the public API of `artemis-server`: it
 //! makes the builder calls (`sdl_named`, `resolver`, `resolver_async`,
 //! `try_resolver_async`, `subscription`, `try_subscription_async`,
+//! `subscription_event`, `subscription_event_async`,
 //! `entity_fn`, `try_entity_fn_async`, `scalar_fn`, `default_resolver`) a
 //! hand-written server would.
 //!
@@ -175,8 +176,27 @@
 //! `artemis_server::EventStream<T>` is a boxed `Stream` of `Result<T,
 //! Error>` events. It is registered with `ServerBuilder::subscription`, and
 //! each event is executed against the subscription's selection set as the
-//! field's value. A per-event resolver (`ServerBuilder::subscription_event`)
-//! is not generated: map the stream instead.
+//! field's value.
+//!
+//! [`Config::subscription_event`] adds the optional per-event step: the
+//! stream then carries source events of a Rust type you name (a generated
+//! struct, a mapped type, anything with `FromValue` and `IntoValue`), and a
+//! second method, `{field}_event(&self, ctx, event, args) -> Result<T,
+//! Error>`, maps each event to the field's value with the field's
+//! arguments and the event's own dataloaders. It is registered with
+//! `ServerBuilder::subscription_event` (or `_async` with
+//! [`Config::subscription_event_async`]); an `Err` there is a field error of
+//! that event's response, and the subscription goes on.
+//!
+//! ```text
+//! // Config::new().subscription_event("Subscription.stockChanged", "crate::StockEvent")
+//! pub trait SubscriptionResolvers {
+//!     fn stock_changed(&self, ctx: &Ctx<'_>, args: SubscriptionStockChangedArgs)
+//!         -> Result<EventStream<crate::StockEvent>, Error>;
+//!     fn stock_changed_event(&self, ctx: &Ctx<'_>, event: crate::StockEvent,
+//!         args: SubscriptionStockChangedArgs) -> Result<Product, Error>;
+//! }
+//! ```
 //!
 //! ## Async methods
 //!
