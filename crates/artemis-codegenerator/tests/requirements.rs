@@ -7,7 +7,8 @@
 //!
 //! Each row is generated, the builder calls the generated registration
 //! makes (`resolver`, `resolver_async`, `default_resolver`, `entity_fn`,
-//! `entity_fn_async`) are read from the code and made on a real
+//! `entity_fn_async`, and `subscription` / `subscription_async` /
+//! `try_subscription_async` for subscription root fields) are read from the code and made on a real
 //! `ServerBuilder` with the same SDL and the default
 //! `ResolverRequirements`, and `build` must succeed: codegen and the
 //! server never disagree about which resolvers are required. The row's
@@ -45,6 +46,15 @@ fn serve(sdl: &str, code: &str) -> Result<(), String> {
         .chain(calls(code, "try_resolver_async"))
     {
         b = b.resolver(a[0].clone(), a[1].clone(), |_| Ok(Value::Null));
+    }
+    for a in calls(code, "subscription")
+        .into_iter()
+        .chain(calls(code, "subscription_async"))
+        .chain(calls(code, "try_subscription_async"))
+    {
+        b = b.subscription(a[0].clone(), |_| {
+            Ok(artemis_server::stream::iter(Vec::<Value>::new()))
+        });
     }
     for a in calls(code, "default_resolver") {
         b = b.default_resolver(a[0].clone(), a[1].clone());
@@ -219,6 +229,12 @@ fn check(row: &Row) -> Option<String> {
         Err(e) => return Some(format!("generation failed: {e}")),
     };
     let ty = SHAPES[row.shape].1;
+    // A subscription root field's method returns its event stream.
+    let ty = &if row.root == Root::Subscription {
+        format!("EventStream<{ty}>")
+    } else {
+        ty.to_owned()
+    };
     let returns = if is_async {
         format!("-> ResolverFuture<{ty}>;")
     } else {

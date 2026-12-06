@@ -40,10 +40,11 @@ pub(crate) enum Rt {
     InputObject,
     EnumValue,
     UnknownEnumValue,
+    EventStream,
 }
 
 impl Rt {
-    const ALL: [Self; 28] = [
+    const ALL: [Self; 29] = [
         Self::Option,
         Self::Vec,
         Self::String,
@@ -72,6 +73,7 @@ impl Rt {
         Self::InputObject,
         Self::EnumValue,
         Self::UnknownEnumValue,
+        Self::EventStream,
     ];
 
     /// The short name, the full path, and whether the short name needs a
@@ -114,6 +116,7 @@ impl Rt {
                 "::artemis_server::unknown_enum_value",
                 true,
             ),
+            Self::EventStream => ("EventStream", "::artemis_server::EventStream", true),
         }
     }
 }

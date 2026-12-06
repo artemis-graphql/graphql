@@ -43,9 +43,11 @@ GenExternal == ext /\ federated
 ConfigErr == mode = "property" /\ root # "none"
 
 \* `classify`: every root field is a method (the subscription root too:
-\* the server executes a subscription operation like a query, once, and
-\* requires its fields' resolvers), then the configured mode, then "no
-\* arguments, or @external".
+\* the server requires a subscribe resolver for each of its fields, so its
+\* methods return the field's `EventStream` and are registered with
+\* `ServerBuilder::subscription*` instead of `resolver*`; which builder call
+\* is a registration detail, the role is the same), then the configured
+\* mode, then "no arguments, or @external".
 Role ==
     CASE root # "none" -> "method"
       [] mode \in {"resolve", "async"} -> "method"

@@ -90,15 +90,20 @@
 //! the `GraphiQL` IDE to browsers that open the endpoint, and the `graphiql`
 //! module provides the page for mounting elsewhere.
 //!
-//! # Not yet supported
+//! # Subscriptions and incremental delivery
 //!
-//! `artemis-core` does not execute subscriptions or `@defer` / `@stream`
-//! yet (plan milestone 7), so this crate has no WebSocket
-//! (`graphql-transport-ws`), SSE or multipart incremental delivery
-//! transport. They will be added as sibling modules next to [`GraphQL`],
-//! negotiated from the same request decoding and `Accept` handling, without
-//! changing the API above. A subscription operation sent today is executed
-//! like any other request and reported by the executor as unsupported.
+//! `artemis-server` executes subscriptions as streams
+//! (`Server::subscribe`), but this crate has no streaming transport yet:
+//! no WebSocket (`graphql-transport-ws`), SSE or multipart incremental
+//! delivery (`@defer` / `@stream` are not executed yet either; plan
+//! milestone 7). They will be added as sibling modules next to [`GraphQL`],
+//! negotiated from the same request decoding and `Accept` handling, each
+//! driving and closing `artemis_server::ResponseStream`, without changing
+//! the API above. A subscription operation sent over plain `POST` or `GET`
+//! today is answered at once with a request error (`400`,
+//! `application/graphql-response+json`, message
+//! `artemis_core::SUBSCRIPTION_NEEDS_STREAM`), like any other request error:
+//! `Server::execute` refuses it before any subscribe resolver runs.
 //!
 //! [axum]: https://docs.rs/axum
 //! [GraphQL-over-HTTP]: https://graphql.github.io/graphql-over-http/draft/

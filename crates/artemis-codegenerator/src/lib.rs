@@ -22,8 +22,9 @@
 //!
 //! The generated code uses only the public API of `artemis-server`: it
 //! makes the builder calls (`sdl_named`, `resolver`, `resolver_async`,
-//! `try_resolver_async`, `entity_fn`, `try_entity_fn_async`, `scalar_fn`,
-//! `default_resolver`) a hand-written server would.
+//! `try_resolver_async`, `subscription`, `try_subscription_async`,
+//! `entity_fn`, `try_entity_fn_async`, `scalar_fn`, `default_resolver`) a
+//! hand-written server would.
 //!
 //! # Use
 //!
@@ -164,6 +165,18 @@
 //! because registration cannot see which default methods a type
 //! overrides, and registering a resolver for every field would replace
 //! the executor's property fast path for all of them.
+//!
+//! ## Subscription fields
+//!
+//! A field of the subscription root is a method too, but it subscribes
+//! rather than resolves: it returns the field's source stream,
+//! `Result<EventStream<T>, Error>` (or `ResolverFuture<EventStream<T>>`
+//! when async), where `T` is the field's type and
+//! `artemis_server::EventStream<T>` is a boxed `Stream` of `Result<T,
+//! Error>` events. It is registered with `ServerBuilder::subscription`, and
+//! each event is executed against the subscription's selection set as the
+//! field's value. A per-event resolver (`ServerBuilder::subscription_event`)
+//! is not generated: map the stream instead.
 //!
 //! ## Async methods
 //!

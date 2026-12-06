@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use artemis_core::Value;
-use artemis_parser as ast;
+use artemis_parser::{self as ast, OperationType};
 
 use crate::classify::{FieldFacts, FieldRole, classify};
 use crate::config::{Config, FieldMode, Layout};
@@ -140,6 +140,10 @@ pub(crate) struct Method {
     pub(crate) args: Option<String>,
     pub(crate) ret: String,
     pub(crate) is_async: bool,
+    /// A field of the subscription root: the method returns the field's
+    /// event stream (`EventStream<ret>`) and is registered as a subscribe
+    /// resolver.
+    pub(crate) subscription: bool,
 }
 
 /// How a field-resolver trait receives its parent value.
@@ -1324,7 +1328,9 @@ impl<'a> Planner<'a> {
             return;
         };
         let rust = &self.names[&t.name];
-        let is_root = self.model.root_operation(&t.name).is_some();
+        let root = self.model.root_operation(&t.name);
+        let is_root = root.is_some();
+        let subscription = root == Some(OperationType::Subscription);
         let mut namer = Namer::snake();
         let mut methods = Vec::new();
         for f in t.fields.iter().filter(|f| !self.is_property(t, f)) {
@@ -1344,7 +1350,14 @@ impl<'a> Planner<'a> {
             }
             let mut docs = Vec::new();
             push_description(&mut docs, f.description.as_ref());
-            docs.push(format!("Resolves `{}.{}: {}`.", t.name, f.name, f.ty));
+            if subscription {
+                docs.push(format!(
+                    "Subscribes to `{}.{}: {}`: returns the stream of its events, each executed against the subscription's selection set (an `Err` item ends the subscription with that error).",
+                    t.name, f.name, f.ty
+                ));
+            } else {
+                docs.push(format!("Resolves `{}.{}: {}`.", t.name, f.name, f.ty));
+            }
             methods.push(Method {
                 field: f.name.clone(),
                 rust: namer.claim(&rust_field_ident(&snake_case(&f.name))),
@@ -1353,6 +1366,7 @@ impl<'a> Planner<'a> {
                 args,
                 ret: self.ty(&f.ty, false),
                 is_async: self.role(t, f) == (FieldRole::Method { is_async: true }),
+                subscription,
             });
         }
         let why = if is_root {

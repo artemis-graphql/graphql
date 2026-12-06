@@ -114,7 +114,8 @@ seconds (5,476 distinct states).
   changes; a registration kind gains a schema-dependent check; or
   `artemis-core` declares a new built-in directive (`BUILTIN_DIRECTIVES`,
   pinned by `builtin_directives_match_core`).
-- `RequestScope.tla`: `Server::execute`, `Shared::new_loader_registry`,
+- `RequestScope.tla`: `Server::execute`, `Server::subscribe` or
+  `EventLoaders` (per-event scopes), `Shared::new_loader_registry`,
   `RequestScope`'s `BatchDispatcher` impl, `LoaderEntity`, or `Ctx::loader`
   change; loaders become creatable during execution; or `artemis-core`'s
   `DispatchDriver` / `artemis-dataloader`'s drop behaviour change (rerun their
@@ -138,6 +139,22 @@ seconds (5,476 distinct states).
   exhaustively) and uses two requests and three keys. It does not model
   resolver or mapper panics (nothing in the stack catches unwinds; a panic
   aborts the request future) or chains of nested waves longer than one.
+- Subscriptions (`Server::subscribe`) are not modelled separately: they
+  reuse the same scope in two places. The subscription itself gets one
+  `RequestScope` exactly as `Server::execute` builds it (and skipped under
+  the same condition); it serves loads made by the subscribe resolver and
+  lives until the response stream is dropped. Each source event is then
+  executed as its own request: `EventLoaders` (`src/subscription.rs`) builds
+  a fresh `RequestScope` (new registry from `new_loader_registry`, the
+  subscription's extensions) that becomes that event's request data and
+  `BatchDispatcher`, and is dropped when the event's response is produced.
+  An event's execution is therefore one "request" of this model, and events
+  of one subscription run one after another, never interleaved; two
+  subscriptions interleave like the model's two requests. A loader kept
+  from the subscribe-time scope and awaited in an event is the
+  `ProbeForeignLoaderStuck` case. Covered by `tests/subscriptions.rs`
+  (`every_event_gets_fresh_dataloaders`,
+  `concurrent_subscriptions_do_not_share_loaders_or_data`).
 - Not modelled because they hold no state: the error-mapping pipeline
   (`ErrorPolicy::map` is a pure fold over the cause chain: `FieldError` /
   `GraphQLError`, then mappers in registration order, per error from the

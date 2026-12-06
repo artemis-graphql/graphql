@@ -7,7 +7,9 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use artemis_server::{Ctx, EntityCtx, Error, FromValue, Representation, Request, Server, Value};
+use artemis_server::{
+    Ctx, EntityCtx, Error, EventStream, FromValue, Representation, Request, Server, Value,
+};
 
 #[allow(clippy::all, clippy::pedantic, dead_code)]
 #[rustfmt::skip]
@@ -161,8 +163,21 @@ impl behaviour::MutationResolvers for App {
 }
 
 impl behaviour::SubscriptionResolvers for App {
-    fn person(&self, _: &Ctx<'_>, args: SubscriptionPersonArgs) -> Result<Option<Person>, Error> {
-        Ok((args.id == "p1").then(ada))
+    /// Two events: the person, then a renamed copy (`None` for unknown ids).
+    fn person(
+        &self,
+        _: &Ctx<'_>,
+        args: SubscriptionPersonArgs,
+    ) -> Result<EventStream<Option<Person>>, Error> {
+        let found = (args.id == "p1").then(ada);
+        let renamed = found.clone().map(|p| Person {
+            name: "Ada L.".into(),
+            ..p
+        });
+        Ok(Box::pin(artemis_server::stream::iter([
+            Ok(found),
+            Ok(renamed),
+        ])))
     }
 }
 
@@ -236,7 +251,11 @@ impl behaviour::MutationResolvers for Shared {
 }
 
 impl behaviour::SubscriptionResolvers for Shared {
-    fn person(&self, ctx: &Ctx<'_>, args: SubscriptionPersonArgs) -> Result<Option<Person>, Error> {
+    fn person(
+        &self,
+        ctx: &Ctx<'_>,
+        args: SubscriptionPersonArgs,
+    ) -> Result<EventStream<Option<Person>>, Error> {
         self.0.person(ctx, args)
     }
 }
@@ -290,12 +309,24 @@ fn parents_are_typed_and_property_fields_need_no_resolver() {
         ),
         r#"{"data":{"rename":{"name":"Grace"}}}"#
     );
-    // The subscription root is generated like the others (PR #26 skipped
-    // it, so the server refused to start: "no resolver is registered" for
-    // every subscription field).
-    assert_eq!(
-        query(&server, r#"subscription { person(id: "p1") { name } }"#),
-        r#"{"data":{"person":{"name":"Ada"}}}"#
+    // The subscription root's methods return event streams and are
+    // registered as subscribe resolvers: one response per event.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let mut events = rt
+        .block_on(server.subscribe(Request::new(
+            r#"subscription { person(id: "p1") { name } }"#,
+        )))
+        .unwrap();
+    let mut next = || rt.block_on(events.next()).map(|r| r.to_json_string());
+    assert_eq!(next().unwrap(), r#"{"data":{"person":{"name":"Ada"}}}"#);
+    assert_eq!(next().unwrap(), r#"{"data":{"person":{"name":"Ada L."}}}"#);
+    assert_eq!(next(), None);
+    // `execute` refuses a subscription instead of running it once.
+    assert!(
+        query(&server, r#"subscription { person(id: "p1") { name } }"#)
+            .contains("subscription entry point")
     );
     // `TryFrom<PersonRef<'_>> for Person` decodes the full owned struct on demand.
     let val = artemis_server::IntoValue::into_value(ada());

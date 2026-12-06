@@ -1,0 +1,5 @@
+error: `Subscription` is the subscription root: its fields take a subscribe resolver returning a stream of events, which these macros do not generate; register it with `ServerBuilder::subscription` (and map events with `ServerBuilder::subscription_event`)
+  --> tests/ui/subscriptions.rs:17:16
+   |
+17 |     #[resolver(Subscription.ticks)]
+   |                ^^^^^^^^^^^^

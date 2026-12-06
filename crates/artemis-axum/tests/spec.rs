@@ -299,6 +299,36 @@ mod status_codes {
         .await;
     }
 
+    /// A subscription is a stream of results, which this one-shot transport
+    /// does not carry: the server answers it with a request error at once
+    /// (no subscribe resolver runs, nothing hangs), a 400 like any other.
+    #[tokio::test]
+    async fn subscription_over_post_is_a_request_error() {
+        check(
+            r#"{"query":"subscription { ticks }"}"#,
+            artemis_core::SUBSCRIPTION_NEEDS_STREAM,
+        )
+        .await;
+        check(
+            r#"{"query":"query A { hello } subscription B { ticks }","operationName":"B"}"#,
+            "subscription entry point",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn subscription_over_get_is_a_request_error() {
+        let qs = format!("query={}", enc("subscription { ticks }"));
+        for accept in [ACCEPT_GQL, ACCEPT_JSON, None] {
+            let r = get_reply(&qs, accept).await;
+            assert_eq!(r.content_type(), GQL, "{accept:?}");
+            r.assert_error(
+                StatusCode::BAD_REQUEST,
+                artemis_core::SUBSCRIPTION_NEEDS_STREAM,
+            );
+        }
+    }
+
     #[tokio::test]
     async fn field_errors_are_200() {
         for accept in [ACCEPT_GQL, ACCEPT_JSON] {

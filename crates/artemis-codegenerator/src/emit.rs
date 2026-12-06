@@ -978,7 +978,12 @@ impl Emitter<'_> {
         if let Some(args) = &m.args {
             params.push(format!("args: {args}"));
         }
-        let ret = self.returns(&m.ret, m.is_async);
+        let ret = if m.subscription {
+            let events = format!("{}<{}>", self.rt(Rt::EventStream), m.ret);
+            self.returns(&events, m.is_async)
+        } else {
+            self.returns(&m.ret, m.is_async)
+        };
         c.list(&format!("fn {}(", m.rust), &params, &format!(") -> {ret};"));
     }
 
@@ -1263,15 +1268,22 @@ impl Emitter<'_> {
         if let Some(args) = &m.args {
             inputs.push(("args", format!("{args}::from_ctx(&ctx)?")));
         }
-        let call = if !m.is_async {
-            "resolver"
-        } else if inputs.is_empty() {
-            "resolver_async"
-        } else {
-            "try_resolver_async"
+        let call = match (m.subscription, m.is_async, inputs.is_empty()) {
+            (false, false, _) => "resolver",
+            (false, true, true) => "resolver_async",
+            (false, true, false) => "try_resolver_async",
+            (true, false, _) => "subscription",
+            (true, true, true) => "subscription_async",
+            (true, true, false) => "try_subscription_async",
         };
         let receiver = if sole { "builder." } else { "." };
-        let head = format!("{receiver}{call}({}, {}, ", lit(type_name), lit(&m.field));
+        // Subscribe resolvers name only the field: the builder targets the
+        // schema's subscription root, whatever it is called.
+        let head = if m.subscription {
+            format!("{receiver}{call}({}, ", lit(&m.field))
+        } else {
+            format!("{receiver}{call}({}, {}, ", lit(type_name), lit(&m.field))
+        };
         let inline_expr = {
             let mut params = vec!["&ctx".to_owned()];
             params.extend(inputs.iter().map(|(_, e)| e.clone()));

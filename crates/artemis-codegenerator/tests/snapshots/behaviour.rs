@@ -22,9 +22,9 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use artemis_server::{
-    Ctx, Error, FromValue, FromValueRef, IntoValue, OrderedMap, Registration, ServerBuilder, Value,
-    codes, enum_value, input_field, input_field_or_else, input_field_ref, input_object,
-    unknown_enum_value,
+    Ctx, Error, EventStream, FromValue, FromValueRef, IntoValue, OrderedMap, Registration,
+    ServerBuilder, Value, codes, enum_value, input_field, input_field_or_else, input_field_ref,
+    input_object, unknown_enum_value,
 };
 
 // ----------------------------------------------------------------------
@@ -766,8 +766,12 @@ pub trait QueryResolvers {
 
 /// Resolvers of `Subscription`: every root field. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait SubscriptionResolvers {
-    /// Resolves `Subscription.person: Person`.
-    fn person(&self, ctx: &Ctx<'_>, args: SubscriptionPersonArgs) -> Result<Option<Person>, Error>;
+    /// Subscribes to `Subscription.person: Person`: returns the stream of its events, each executed against the subscription's selection set (an `Err` item ends the subscription with that error).
+    fn person(
+        &self,
+        ctx: &Ctx<'_>,
+        args: SubscriptionPersonArgs,
+    ) -> Result<EventStream<Option<Person>>, Error>;
 }
 
 /// Every resolver trait of the schema: [`register`] takes one value implementing all of them. A missing trait implementation is a compile error at the `register` call naming the trait.
@@ -817,7 +821,7 @@ type Mutation {
   rename(id: ID!, name: String!): Person
 }
 
-"artemis-server executes a subscription operation like a query: one result."
+"Subscription root fields are generated as subscribe resolvers returning event streams."
 type Subscription {
   person(id: ID!): Person
 }
@@ -952,7 +956,7 @@ pub fn register_subscription<R>(resolvers: Arc<R>, builder: ServerBuilder) -> Se
 where
     R: SubscriptionResolvers + Send + Sync + 'static,
 {
-    builder.resolver("Subscription", "person", move |ctx| {
+    builder.subscription("person", move |ctx| {
         resolvers.person(&ctx, SubscriptionPersonArgs::from_ctx(&ctx)?)
     })
 }

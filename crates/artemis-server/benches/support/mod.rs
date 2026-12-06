@@ -14,13 +14,17 @@ use std::sync::Arc;
 
 use artemis_bench::corpora::federation::{EntityMix, PRODUCTS_SDL, representations};
 use artemis_bench::corpora::graphql;
+use artemis_core::subscription::{event_stream, iter};
 use artemis_core::{
-    BatchDispatcher, BoxFuture, ExecutionRequest, ExecutionResponse, FieldError, OrderedMap,
-    ScalarCoercer, Schema, SchemaBuilder, TypeDef, Value, execute,
+    BatchDispatcher, BoxFuture, EventContext, EventScope, ExecutionRequest, ExecutionResponse,
+    FieldError, OrderedMap, RequestData, ScalarCoercer, Schema, SchemaBuilder, TypeDef, Value,
+    execute,
 };
 use artemis_dataloader::{BatchLoader, DataLoader, LoaderRegistry};
 use artemis_federation::{RepresentationEntityResolver, SubgraphBuilder};
-use artemis_server::{Error, Request, Response, Server, ServerBuilder, ToFieldError};
+use artemis_server::{
+    Error, Request, Response, ResponseStream, Server, ServerBuilder, ToFieldError, stream,
+};
 
 // ---------------------------------------------------------------------------
 // Startup
@@ -454,9 +458,42 @@ fn post_items(n: i64) -> Value {
 fn dataloader() -> Workload {
     let server = Server::builder()
         .sdl(LOADER_SDL)
+        .query("posts", |ctx| Ok(post_items(ctx.arg::<i64>("n")?)));
+    let server = server_loaders(server).build().unwrap();
+
+    let core = SchemaBuilder::new()
+        .add_sdl(LOADER_SDL)
+        .sync_resolver("Query", "posts", |ctx| {
+            Ok(post_items(
+                ctx.arg("n").and_then(Value::as_i64).unwrap_or_default(),
+            ))
+        });
+    let core = core_loaders(core).build().unwrap();
+
+    Workload {
+        name: "dataloader N+1 (100 posts, 2 levels)",
+        fields: 1 + 100 * 5,
+        server,
+        server_request: Box::new(|| Request::new(LOADER_QUERY)),
+        core: Arc::new(core),
+        core_request: Box::new(|| {
+            let reg = Arc::new(
+                LoaderRegistry::new()
+                    .with(DataLoader::new(AuthorLoader))
+                    .with(DataLoader::new(OrgLoader)),
+            );
+            ExecutionRequest::new(LOADER_QUERY)
+                .with_data_arc(Arc::clone(&reg))
+                .with_dispatcher(Arc::new(RegistryDispatcher(reg)))
+        }),
+    }
+}
+
+/// The server's loader-backed `Post.author` / `Author.org` resolvers.
+fn server_loaders(builder: ServerBuilder) -> ServerBuilder {
+    builder
         .batch_loader(AuthorLoader)
         .batch_loader(OrgLoader)
-        .query("posts", |ctx| Ok(post_items(ctx.arg::<i64>("n")?)))
         .resolver_async("Post", "author", |ctx| {
             let loader = ctx.loader::<i64, AuthorLoader>();
             let id = ctx.parent_as::<i64>("id");
@@ -467,16 +504,12 @@ fn dataloader() -> Workload {
             let id = ctx.parent_as::<i64>("id");
             async move { Ok(loader?.load(id? % 5).await?) }
         })
-        .build()
-        .unwrap();
+}
 
-    let core = SchemaBuilder::new()
-        .add_sdl(LOADER_SDL)
-        .sync_resolver("Query", "posts", |ctx| {
-            Ok(post_items(
-                ctx.arg("n").and_then(Value::as_i64).unwrap_or_default(),
-            ))
-        })
+/// The same resolvers wired by hand on core, reading a `LoaderRegistry`
+/// from the request data.
+fn core_loaders(builder: SchemaBuilder) -> SchemaBuilder {
+    builder
         .async_resolver("Post", "author", |ctx| {
             let reg = ctx.data_arc::<LoaderRegistry>();
             let id = ctx
@@ -517,26 +550,18 @@ fn dataloader() -> Workload {
                     .unwrap_or(Value::Null))
             }
         })
-        .build()
-        .unwrap();
+}
 
-    Workload {
-        name: "dataloader N+1 (100 posts, 2 levels)",
-        fields: 1 + 100 * 5,
-        server,
-        server_request: Box::new(|| Request::new(LOADER_QUERY)),
-        core: Arc::new(core),
-        core_request: Box::new(|| {
-            let reg = Arc::new(
-                LoaderRegistry::new()
-                    .with(DataLoader::new(AuthorLoader))
-                    .with(DataLoader::new(OrgLoader)),
-            );
-            ExecutionRequest::new(LOADER_QUERY)
-                .with_data_arc(Arc::clone(&reg))
-                .with_dispatcher(Arc::new(RegistryDispatcher(reg)))
-        }),
-    }
+/// A fresh loader registry (with its dispatcher) for one request or event.
+fn core_registry(data: RequestData) -> (RequestData, Arc<dyn BatchDispatcher>) {
+    let reg = Arc::new(
+        LoaderRegistry::new()
+            .with(DataLoader::new(AuthorLoader))
+            .with(DataLoader::new(OrgLoader)),
+    );
+    let mut data = data;
+    data.insert_arc(Arc::clone(&reg));
+    (data, Arc::new(RegistryDispatcher(reg)))
 }
 
 // -- custom scalars ---------------------------------------------------------
@@ -769,5 +794,177 @@ fn entities() -> Workload {
         server_request: Box::new(move || Request::new(ENTITIES_QUERY).variables(vars.clone())),
         core: Arc::new(products_core()),
         core_request: Box::new(move || ExecutionRequest::new(ENTITIES_QUERY).variables(v2.clone())),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Subscriptions
+// ---------------------------------------------------------------------------
+
+/// One subscription workload on the server and on raw core: the source is
+/// always ready, so each `next()` on an established response stream
+/// executes one event.
+pub struct SubscriptionWorkload {
+    pub name: &'static str,
+    /// Resolved fields per event.
+    pub fields: u64,
+    pub query: &'static str,
+    pub server: Server,
+    pub core: Arc<Schema>,
+    /// Core's per-event scope (fresh loaders), when the workload loads.
+    pub core_scope: Option<Arc<dyn EventScope>>,
+}
+
+impl SubscriptionWorkload {
+    pub async fn subscribe_server(&self) -> ResponseStream {
+        self.server
+            .subscribe(Request::new(self.query))
+            .await
+            .unwrap_or_else(|e| panic!("{}: {}", self.name, e.to_json_string()))
+    }
+
+    pub async fn subscribe_core(&self) -> artemis_core::ResponseStream<'static> {
+        let mut request = ExecutionRequest::new(self.query);
+        if let Some(scope) = &self.core_scope {
+            request = request.with_event_scope(Arc::clone(scope));
+        }
+        artemis_core::subscribe(Arc::clone(&self.core), request)
+            .await
+            .unwrap_or_else(|e| panic!("{}: {}", self.name, e.to_json_string()))
+    }
+
+    /// Check both paths produce the same events.
+    pub fn assert_equivalent(&self, rt: &tokio::runtime::Runtime) {
+        let (s, c) = rt.block_on(async {
+            let mut s = self.subscribe_server().await;
+            let mut c = self.subscribe_core().await;
+            (s.next().await.unwrap(), c.next().await.unwrap())
+        });
+        assert!(s.errors.is_empty(), "{}: {:?}", self.name, s.errors);
+        assert_eq!(
+            s.to_json_string(),
+            c.to_json_string(),
+            "{}: server and core events differ",
+            self.name
+        );
+    }
+
+    pub fn all() -> Vec<Self> {
+        vec![
+            subscription_plain("event small (4 fields)", 0, 4),
+            subscription_plain("event list_100 (404 fields)", 100, 404),
+            subscription_dataloader(),
+        ]
+    }
+}
+
+const EVENT_SDL: &str = r"
+type Query { x: Int }
+type Item { id: Int! title: String! score: Int! active: Boolean! }
+type Event { id: Int! title: String! score: Int! items: [Item!]! }
+type Subscription { events: Event! }
+";
+
+fn event(items: i64) -> Value {
+    Value::object([
+        ("id", Value::Int(1)),
+        ("title", Value::from("Event")),
+        ("score", Value::Int(7)),
+        (
+            "items",
+            Value::List(
+                (0..items)
+                    .map(|i| {
+                        Value::object([
+                            ("id", Value::Int(i)),
+                            ("title", Value::String(format!("Item {i}"))),
+                            ("score", Value::Int(i * 10)),
+                            ("active", Value::Boolean(i % 2 == 0)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+    ])
+}
+
+/// Events straight from the source (the event is the field's value).
+fn subscription_plain(name: &'static str, items: i64, fields: u64) -> SubscriptionWorkload {
+    let value = Arc::new(event(items));
+    let v = Arc::clone(&value);
+    let server = Server::builder()
+        .sdl(EVENT_SDL)
+        .query("x", |_| Ok(1))
+        .subscription("events", move |_| {
+            let v = Arc::clone(&v);
+            Ok(stream::iter(std::iter::repeat_with(move || (*v).clone())))
+        })
+        .build()
+        .unwrap();
+    let core = SchemaBuilder::new()
+        .add_sdl(EVENT_SDL)
+        .sync_resolver("Query", "x", |_| Ok(Value::Int(1)))
+        .sync_subscription("Subscription", "events", move |_| {
+            let v = Arc::clone(&value);
+            Ok(event_stream(iter(std::iter::repeat_with(move || {
+                Ok((*v).clone())
+            }))))
+        })
+        .build()
+        .unwrap();
+    let query = if items == 0 {
+        "subscription { events { id title score } }"
+    } else {
+        "subscription { events { id title items { id title score active } } }"
+    };
+    SubscriptionWorkload {
+        name,
+        fields,
+        query,
+        server,
+        core: Arc::new(core),
+        core_scope: None,
+    }
+}
+
+struct CoreEventLoaders;
+
+impl EventScope for CoreEventLoaders {
+    fn event_context(&self, subscription_data: &RequestData) -> EventContext {
+        let (data, dispatcher) = core_registry(subscription_data.clone());
+        EventContext {
+            data,
+            dispatcher: Some(dispatcher),
+        }
+    }
+}
+
+/// Each event is 100 posts resolved through two levels of dataloaders,
+/// with a fresh loader registry per event.
+fn subscription_dataloader() -> SubscriptionWorkload {
+    let sdl = format!("{LOADER_SDL} type Subscription {{ posts: [Post!]! }}");
+    let server = Server::builder()
+        .sdl(sdl.as_str())
+        .query("posts", |ctx| Ok(post_items(ctx.arg::<i64>("n")?)))
+        .subscription("posts", |_| {
+            Ok(stream::iter(std::iter::repeat_with(|| post_items(100))))
+        });
+    let server = server_loaders(server).build().unwrap();
+    let core = SchemaBuilder::new()
+        .add_sdl(&sdl)
+        .sync_resolver("Query", "posts", |_| Ok(Value::Null))
+        .sync_subscription("Subscription", "posts", |_| {
+            Ok(event_stream(iter(std::iter::repeat_with(|| {
+                Ok(post_items(100))
+            }))))
+        });
+    let core = core_loaders(core).build().unwrap();
+    SubscriptionWorkload {
+        name: "event dataloader (100 posts, 2 levels)",
+        fields: 1 + 100 * 5,
+        query: "subscription { posts { id author { name org { name } } } }",
+        server,
+        core: Arc::new(core),
+        core_scope: Some(Arc::new(CoreEventLoaders)),
     }
 }

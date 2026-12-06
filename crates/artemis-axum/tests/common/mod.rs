@@ -29,6 +29,7 @@ pub fn server() -> Server {
                 ext(key: String!): String
             }
             type Mutation { incr(by: Int!): Int! }
+            type Subscription { ticks: Int! }
             "#,
         )
         .query("hello", |ctx| {
@@ -48,6 +49,7 @@ pub fn server() -> Server {
                 .map(Value::to_json_string))
         })
         .mutation("incr", |ctx| Ok(ctx.arg::<i64>("by")? + 1))
+        .subscription("ticks", |_| Ok(artemis_server::stream::iter(0..3_i64)))
         .build()
         .expect("valid server")
 }

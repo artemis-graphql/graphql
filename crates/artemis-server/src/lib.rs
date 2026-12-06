@@ -30,6 +30,14 @@
 //!   [`ServerBuilder::entity_fn`], [`ServerBuilder::entity_batch`] or
 //!   [`ServerBuilder::entity_loader`] (backed by a dataloader) serve
 //!   `_entities`. Plain schemas work the same way without it.
+//! - **Subscriptions.** A subscription field gets a *subscribe resolver*
+//!   ([`ServerBuilder::subscription`]) returning a stream of events, and
+//!   optionally an event resolver ([`ServerBuilder::subscription_event`])
+//!   mapping each event; [`Server::subscribe`] returns a [`ResponseStream`]
+//!   of one response per event, executed like a query with fresh
+//!   dataloaders per event. [`Server::execute`] answers a subscription
+//!   operation with a request error. Transports (WebSocket, SSE) drive the
+//!   response stream and close it by dropping it.
 //! - **Errors.** Resolvers return [`Result<T, Error>`](Error); internal
 //!   errors are hidden from clients unless mapped ([`ToFieldError`],
 //!   [`ServerBuilder::error_mapper`]) or explicitly exposed.
@@ -102,6 +110,7 @@ mod resolver;
 mod scalar;
 mod sdl;
 mod server;
+mod subscription;
 mod value;
 
 pub use artemis_core::{FieldError, OrderedMap, PathSegment, Value};
@@ -121,6 +130,15 @@ pub use registration::Registration;
 pub use artemis_macros::{Enum, InputObject, Scalar, entity, mutation, query, resolver, resolvers};
 pub use resolver::{MapResult, PropertyResolver};
 pub use server::{Request, Response, Server};
+pub use subscription::{EventStream, IntoEvent, ResponseStream};
+
+/// Streams for subscriptions: the [`Stream`](stream::Stream) trait
+/// (`futures-core`'s) and [`iter`](stream::iter), a stream over an
+/// iterator, for sources that need no stream library.
+pub mod stream {
+    pub use artemis_core::Stream;
+    pub use artemis_core::subscription::{Iter, iter};
+}
 pub use value::{
     FromValue, FromValueRef, IntoValue, enum_value, input_field, input_field_or_else,
     input_field_ref, input_object, unknown_enum_value,

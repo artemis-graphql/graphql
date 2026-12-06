@@ -301,6 +301,61 @@ impl SchemaBuilder {
         self
     }
 
+    /// Register a [`SubscriptionResolver`](crate::SubscriptionResolver) for
+    /// the root subscription field `type_name.field_name` (see
+    /// [`ResolverRegistry::register_subscription`]).
+    pub fn subscription_resolver(
+        mut self,
+        type_name: impl Into<String>,
+        field_name: impl Into<String>,
+        resolver: impl crate::subscription::SubscriptionResolver + 'static,
+    ) -> Self {
+        self.resolvers
+            .register_subscription(type_name, field_name, resolver);
+        self
+    }
+
+    /// Register a synchronous subscribe closure for the root subscription
+    /// field `type_name.field_name`.
+    pub fn sync_subscription<F>(
+        mut self,
+        type_name: impl Into<String>,
+        field_name: impl Into<String>,
+        f: F,
+    ) -> Self
+    where
+        F: Fn(
+                crate::resolver::ResolveContext<'_>,
+            ) -> Result<crate::subscription::EventStream, crate::error::FieldError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.resolvers
+            .register_subscription_sync(type_name, field_name, f);
+        self
+    }
+
+    /// Register an async subscribe closure for the root subscription field
+    /// `type_name.field_name`.
+    pub fn async_subscription<F, Fut>(
+        mut self,
+        type_name: impl Into<String>,
+        field_name: impl Into<String>,
+        f: F,
+    ) -> Self
+    where
+        F: Fn(crate::resolver::ResolveContext<'_>) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<
+                Output = Result<crate::subscription::EventStream, crate::error::FieldError>,
+            > + Send
+            + 'static,
+    {
+        self.resolvers
+            .register_subscription_async(type_name, field_name, f);
+        self
+    }
+
     /// Register a [`TypeResolver`] for an abstract type (interface or union).
     pub fn type_resolver(
         mut self,

@@ -2,10 +2,14 @@
 //!
 //! Reports per-phase allocation counts and bytes across schema building,
 //! document validation, field collection, query execution (sync, async,
-//! introspection, instrumentation on/off), and JSON serialization.
+//! introspection, instrumentation on/off), subscriptions (one event of an
+//! established subscription vs a query executing the same selection), and
+//! JSON serialization.
 //!
 //! Run with:
 //! `cargo bench -p artemis-core --bench allocs`
+
+mod support;
 
 use std::collections::HashMap;
 use std::hint::black_box;
@@ -16,7 +20,7 @@ use artemis_bench::corpora::graphql;
 use artemis_core::{
     BatchDispatcher, BoxFuture, ExecutionRequest, FieldError, FieldTimingInstrumentation,
     Instrumentation, OrderedMap, Schema, SchemaBuilder, Value, collect_fields, execute_document,
-    validate,
+    subscribe, validate,
 };
 use artemis_dataloader::{BatchLoader, DataLoader, LoaderRegistry};
 use artemis_parser::{Definition, parse};
@@ -241,6 +245,48 @@ fn main() {
         rt.block_on(async { black_box(execute_document(&list_schema, &list_doc, &inst_req).await) })
     });
     rows.push(("execute list_100 inst_on (401 fields)", 401, r));
+
+    // Subscriptions: one event (after the first) vs the same selection as
+    // a pre-parsed, unvalidated query.
+    let broadcast = support::Broadcast::default();
+    let sub_schema = support::schema(&broadcast);
+    for (name, field, selection, fields) in [
+        ("small", "small", support::SMALL_SELECTION, 4),
+        ("list_100", "list", support::LIST_SELECTION, 404),
+    ] {
+        let doc = parse(&format!("{{ {field} {selection} }}"))
+            .into_result()
+            .unwrap();
+        let (_, r) = measure_allocs(|| {
+            rt.block_on(async { black_box(execute_document(&sub_schema, &doc, &req).await) })
+        });
+        let label: &'static str =
+            Box::leak(format!("query {name} ({fields} fields)").into_boxed_str());
+        rows.push((label, fields, r));
+        let mut stream = rt
+            .block_on(subscribe(
+                &sub_schema,
+                ExecutionRequest::new(format!("subscription {{ {field} {selection} }}")),
+            ))
+            .unwrap();
+        rt.block_on(stream.next()).unwrap();
+        let (_, r) = measure_allocs(|| rt.block_on(async { black_box(stream.next().await) }));
+        let label: &'static str =
+            Box::leak(format!("subscription event {name} ({fields} fields)").into_boxed_str());
+        rows.push((label, fields, r));
+    }
+    let (_, r) = measure_allocs(|| {
+        rt.block_on(async {
+            let mut s = subscribe(
+                &sub_schema,
+                ExecutionRequest::new("subscription { small { id title score } }"),
+            )
+            .await
+            .unwrap();
+            black_box(s.next().await)
+        })
+    });
+    rows.push(("subscribe + first event small", 1, r));
 
     let (_, r) = measure_allocs(|| black_box(list_resp.to_json_string()));
     rows.push(("serialize list_100 response", 1, r));

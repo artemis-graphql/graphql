@@ -60,6 +60,12 @@
 //! `std::error::Error`, or `artemis_server::Error`), anything else is
 //! returned as `Ok`. The success type converts with `IntoValue`.
 //!
+//! There is no subscription attribute: a subscription field takes a
+//! subscribe resolver returning a stream of events, registered with
+//! `ServerBuilder::subscription` (next to `builder.register(..)`). A
+//! `#[resolver]` on a subscription root field is refused (at compile time
+//! with a schema path, otherwise by the server's startup verification).
+//!
 //! ## Parameters
 //!
 //! | Parameter | Receives |
@@ -122,7 +128,8 @@
 //! these are compile errors, spanned on the offending Rust tokens:
 //!
 //! - an unknown type or field (with "did you mean" suggestions), a
-//!   resolver on a non-object type, an `#[entity]` type without `@key`;
+//!   resolver on a non-object type or on the subscription root, an
+//!   `#[entity]` type without `@key`;
 //! - an unknown argument, a missing required argument (unless the
 //!   function takes `Ctx` and may read it itself), an unknown
 //!   representation field;
