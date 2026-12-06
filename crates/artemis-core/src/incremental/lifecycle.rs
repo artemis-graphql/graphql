@@ -219,7 +219,8 @@ mod tests {
     };
 
     /// The publisher table, row by row (every defined pair; all others are
-    /// `None`).
+    /// `None`): `PT` in `spec/Publisher.tla`, which `Emitter::emit_with`
+    /// applies in the same step as the payload hand-over.
     #[test]
     fn publisher_table_is_pinned() {
         let rows = [

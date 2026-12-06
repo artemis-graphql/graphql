@@ -24,6 +24,17 @@
 \* A wave (`dispatch()`) resolves on its own (the batch loader's I/O,
 \* `WaveDone`), waking the task that polls it.
 \*
+\* Re-derived for PR #42's inline paths (`start_and_poll_task`): a resumed
+\* stream batch is started and polled in `start`, and when its item plan
+\* is always synchronous (no resolvers: it queues no keys) it completes
+\* there without entering `running` (`start_stream_batch`); when its
+\* source is pending it enters `running` without a second poll (its waker
+\* is registered by the first). A resolver-free deferred group completes
+\* the same way and queues no keys either. So `start` is unchanged: the
+\* stream takes its item if one is ready, whichever way it runs, and the
+\* top-of-loop wave's `!running.is_empty()` is `GRunning` (only `g` can
+\* hold keys: a unit that completed inline never queued any).
+\*
 \* `Fixes = FALSE` (asis/IncrementalDispatchAsIs.cfg) is the loop without
 \* the top-of-loop wave: an endless ready stream keeps the loop from ever
 \* reaching `wait`, so `g`'s key is never dispatched (`DeferredLoadResolves`
