@@ -28,6 +28,7 @@
 //! [`expose_internal_errors`](crate::ServerBuilder::expose_internal_errors) is
 //! on (useful in development).
 
+use std::any::TypeId;
 use std::error::Error as StdError;
 use std::fmt;
 use std::sync::Arc;
@@ -61,15 +62,98 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// `Error` deliberately does not implement [`std::error::Error`], so that
 /// every `std::error::Error` converts into it with `?`.
 pub struct Error {
-    repr: Box<Repr>,
+    inner: Box<dyn ErrorInner>,
 }
 
-enum Repr {
-    Public(FieldError),
-    Internal {
-        error: Box<dyn StdError + Send + Sync>,
-        extensions: OrderedMap<String, Value>,
-    },
+trait ErrorInner: Send + Sync {
+    fn is_internal(&self) -> bool;
+    fn as_std_error(&self) -> Option<&(dyn StdError + 'static)>;
+    fn add_extension(&mut self, key: String, value: Value);
+    fn message(&self) -> String;
+    fn fmt_debug(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result;
+    fn fmt_display(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result;
+    fn into_field_error(self: Box<Self>, policy: &ErrorPolicy) -> FieldError;
+}
+
+struct PublicError(FieldError);
+
+impl ErrorInner for PublicError {
+    fn is_internal(&self) -> bool {
+        false
+    }
+
+    fn as_std_error(&self) -> Option<&(dyn StdError + 'static)> {
+        None
+    }
+
+    fn add_extension(&mut self, key: String, value: Value) {
+        self.0.extensions.insert(key, value);
+    }
+
+    fn message(&self) -> String {
+        self.0.message.clone()
+    }
+
+    fn fmt_debug(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Error::Public").field(&self.0).finish()
+    }
+
+    fn fmt_display(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0.message)
+    }
+
+    fn into_field_error(self: Box<Self>, _policy: &ErrorPolicy) -> FieldError {
+        self.0
+    }
+}
+
+struct InternalError<E> {
+    error: E,
+    extensions: Option<Box<OrderedMap<String, Value>>>,
+}
+
+impl<E: StdError + Send + Sync + 'static> ErrorInner for InternalError<E> {
+    fn is_internal(&self) -> bool {
+        true
+    }
+
+    fn as_std_error(&self) -> Option<&(dyn StdError + 'static)> {
+        Some(&self.error)
+    }
+
+    fn add_extension(&mut self, key: String, value: Value) {
+        self.extensions
+            .get_or_insert_with(|| Box::new(OrderedMap::new()))
+            .insert(key, value);
+    }
+
+    fn message(&self) -> String {
+        self.error.to_string()
+    }
+
+    fn fmt_debug(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let empty = OrderedMap::new();
+        let extensions = self.extensions.as_deref().unwrap_or(&empty);
+        f.debug_struct("Error::Internal")
+            .field("error", &&self.error)
+            .field("extensions", extensions)
+            .finish()
+    }
+
+    fn fmt_display(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.error, f)
+    }
+
+    fn into_field_error(self: Box<Self>, policy: &ErrorPolicy) -> FieldError {
+        let Self { error, extensions } = *self;
+        let mut out = policy.map_internal(TypeId::of::<E>(), &error);
+        if let Some(extensions) = extensions {
+            for (k, v) in *extensions {
+                out.extensions.insert(k, v);
+            }
+        }
+        out
+    }
 }
 
 impl Error {
@@ -81,17 +165,18 @@ impl Error {
     /// A public error from a prepared [`FieldError`].
     pub fn public(error: FieldError) -> Self {
         Self {
-            repr: Box::new(Repr::Public(error)),
+            inner: Box::new(PublicError(error)),
         }
     }
 
     /// An internal error. Its text is hidden from clients unless a mapper
     /// claims it or internal errors are exposed.
+    #[inline]
     pub fn internal(error: impl StdError + Send + Sync + 'static) -> Self {
         Self {
-            repr: Box::new(Repr::Internal {
-                error: Box::new(error),
-                extensions: OrderedMap::new(),
+            inner: Box::new(InternalError {
+                error,
+                extensions: None,
             }),
         }
     }
@@ -110,41 +195,29 @@ impl Error {
     /// Add an extension entry. On an internal error it is sent even when the
     /// message is hidden, and overrides what a mapper produced for that key.
     pub fn with_extension(mut self, key: impl Into<String>, value: Value) -> Self {
-        match &mut *self.repr {
-            Repr::Public(e) => {
-                e.extensions.insert(key.into(), value);
-            }
-            Repr::Internal { extensions, .. } => {
-                extensions.insert(key.into(), value);
-            }
-        }
+        self.inner.add_extension(key.into(), value);
         self
     }
 
     /// `true` for an internal error.
     pub fn is_internal(&self) -> bool {
-        matches!(*self.repr, Repr::Internal { .. })
+        self.inner.is_internal()
     }
 
     /// The wrapped internal error, if it is an `E`.
     pub fn downcast_ref<E: StdError + 'static>(&self) -> Option<&E> {
-        match &*self.repr {
-            Repr::Internal { error, .. } => error.downcast_ref::<E>(),
-            Repr::Public(_) => None,
-        }
+        self.inner.as_std_error()?.downcast_ref::<E>()
     }
 
     /// The error text (for an internal error, the wrapped error's `Display`
     /// text — not what the client sees).
     pub fn message(&self) -> String {
-        match &*self.repr {
-            Repr::Public(e) => e.message.clone(),
-            Repr::Internal { error, .. } => error.to_string(),
-        }
+        self.inner.message()
     }
 }
 
 impl<E: StdError + Send + Sync + 'static> From<E> for Error {
+    #[inline]
     fn from(error: E) -> Self {
         Self::internal(error)
     }
@@ -152,23 +225,13 @@ impl<E: StdError + Send + Sync + 'static> From<E> for Error {
 
 impl fmt::Debug for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &*self.repr {
-            Repr::Public(e) => f.debug_tuple("Error::Public").field(e).finish(),
-            Repr::Internal { error, extensions } => f
-                .debug_struct("Error::Internal")
-                .field("error", error)
-                .field("extensions", extensions)
-                .finish(),
-        }
+        self.inner.fmt_debug(f)
     }
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &*self.repr {
-            Repr::Public(e) => f.write_str(&e.message),
-            Repr::Internal { error, .. } => fmt::Display::fmt(error, f),
-        }
+        self.inner.fmt_display(f)
     }
 }
 
@@ -222,11 +285,17 @@ pub type InternalErrorHook = dyn Fn(&(dyn StdError + 'static)) + Send + Sync;
 
 pub(crate) type MapperFn = dyn Fn(&(dyn StdError + 'static)) -> Option<FieldError> + Send + Sync;
 
+#[derive(Clone)]
+pub(crate) struct RegisteredMapper {
+    pub(crate) type_id: TypeId,
+    pub(crate) map: Arc<MapperFn>,
+}
+
 /// How a server turns [`Error`]s into GraphQL errors. Built by
 /// [`crate::ServerBuilder`]; see the [module documentation](self).
 #[derive(Clone, Default)]
 pub struct ErrorPolicy {
-    mappers: Vec<Arc<MapperFn>>,
+    mappers: Vec<RegisteredMapper>,
     expose_internal: bool,
     hook: Option<Arc<InternalErrorHook>>,
 }
@@ -243,7 +312,7 @@ impl fmt::Debug for ErrorPolicy {
 
 impl ErrorPolicy {
     pub(crate) fn new(
-        mappers: Vec<Arc<MapperFn>>,
+        mappers: Vec<RegisteredMapper>,
         expose_internal: bool,
         hook: Option<Arc<InternalErrorHook>>,
     ) -> Self {
@@ -261,20 +330,35 @@ impl ErrorPolicy {
 
     /// Turn `error` into the [`FieldError`] clients see.
     pub fn map(&self, error: Error) -> FieldError {
-        match *error.repr {
-            Repr::Public(e) => e,
-            Repr::Internal { error, extensions } => {
-                let mut out = self.map_internal(&*error);
-                for (k, v) in extensions.as_slice() {
-                    out.extensions.insert(k.clone(), v.clone());
-                }
-                out
-            }
-        }
+        error.inner.into_field_error(self)
     }
 
-    fn map_internal(&self, error: &(dyn StdError + 'static)) -> FieldError {
-        let mut current = Some(error);
+    fn map_internal(&self, top_type_id: TypeId, error: &(dyn StdError + 'static)) -> FieldError {
+        // Fast path for the top-level error using its stored `TypeId`: avoids
+        // `downcast_ref` virtual calls on `FieldError`, `GraphQLError`, and
+        // non-matching mappers.
+        if top_type_id == TypeId::of::<FieldError>() {
+            if let Some(fe) = error.downcast_ref::<FieldError>() {
+                return fe.clone();
+            }
+        } else if top_type_id == TypeId::of::<GraphQLError>() {
+            if let Some(ge) = error.downcast_ref::<GraphQLError>() {
+                return FieldError {
+                    message: ge.message.clone(),
+                    extensions: ge.extensions.clone(),
+                };
+            }
+        } else {
+            for mapper in &self.mappers {
+                if mapper.type_id == top_type_id
+                    && let Some(fe) = (mapper.map)(error)
+                {
+                    return fe;
+                }
+            }
+        }
+
+        let mut current = error.source();
         while let Some(e) = current {
             if let Some(fe) = e.downcast_ref::<FieldError>() {
                 return fe.clone();
@@ -286,7 +370,7 @@ impl ErrorPolicy {
                 };
             }
             for mapper in &self.mappers {
-                if let Some(fe) = mapper(e) {
+                if let Some(fe) = (mapper.map)(e) {
                     return fe;
                 }
             }
@@ -308,12 +392,15 @@ impl ErrorPolicy {
 }
 
 /// A mapper for `E` built from a closure.
-pub(crate) fn mapper_for<E, F>(f: F) -> Arc<MapperFn>
+pub(crate) fn mapper_for<E, F>(f: F) -> RegisteredMapper
 where
     E: StdError + 'static,
     F: Fn(&E) -> FieldError + Send + Sync + 'static,
 {
-    Arc::new(move |e: &(dyn StdError + 'static)| e.downcast_ref::<E>().map(&f))
+    RegisteredMapper {
+        type_id: TypeId::of::<E>(),
+        map: Arc::new(move |e: &(dyn StdError + 'static)| e.downcast_ref::<E>().map(&f)),
+    }
 }
 
 #[cfg(test)]

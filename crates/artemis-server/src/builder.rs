@@ -25,7 +25,9 @@ use crate::context::{Ctx, EntityCtx, Shared};
 use crate::diagnostics::{BuildError, Diagnostic, DiagnosticCode, hint};
 use crate::directive::{DirectiveLocation, DirectiveSite, DirectiveWiring};
 use crate::entity::{EntityBatchFn, EntityFn, LoaderEntity};
-use crate::error::{Error, ErrorPolicy, InternalErrorHook, MapperFn, ToFieldError, mapper_for};
+use crate::error::{
+    Error, ErrorPolicy, InternalErrorHook, RegisteredMapper, ToFieldError, mapper_for,
+};
 use crate::lifecycle::{
     BUILTIN_DIRECTIVES, BuildEvent, Detection, DirectiveKnowledge, Federation, Stage,
     decide_federation, transition,
@@ -132,8 +134,8 @@ impl Target {
     }
 }
 
-type MakeResolver = Box<dyn FnOnce(&Arc<ErrorPolicy>) -> Arc<dyn FieldResolver>>;
-type InstallScalar = Box<dyn FnOnce(&Arc<ErrorPolicy>, SchemaBuilder) -> SchemaBuilder>;
+type MakeResolver = Box<dyn FnOnce(&Arc<Shared>) -> Arc<dyn FieldResolver>>;
+type InstallScalar = Box<dyn FnOnce(&Arc<Shared>, SchemaBuilder) -> SchemaBuilder>;
 type InstallTypeResolver = Box<dyn FnOnce(&mut ResolverRegistry)>;
 
 struct FieldRegistration {
@@ -153,7 +155,7 @@ struct EntityRegistration {
 trait EntityFactory {
     /// The dataloader the resolver looks up, and its type.
     fn loader(&self) -> Option<(LoaderLookup<'_>, LoaderType)>;
-    fn make(self: Box<Self>, policy: &Arc<ErrorPolicy>) -> Arc<dyn EntityResolver>;
+    fn make(self: Box<Self>, shared: &Arc<Shared>) -> Arc<dyn EntityResolver>;
 }
 
 /// An entity resolver that uses no dataloader.
@@ -161,14 +163,14 @@ struct PlainEntity<F>(F);
 
 impl<F> EntityFactory for PlainEntity<F>
 where
-    F: FnOnce(&Arc<ErrorPolicy>) -> Arc<dyn EntityResolver>,
+    F: FnOnce(&Arc<Shared>) -> Arc<dyn EntityResolver>,
 {
     fn loader(&self) -> Option<(LoaderLookup<'_>, LoaderType)> {
         None
     }
 
-    fn make(self: Box<Self>, policy: &Arc<ErrorPolicy>) -> Arc<dyn EntityResolver> {
-        (self.0)(policy)
+    fn make(self: Box<Self>, shared: &Arc<Shared>) -> Arc<dyn EntityResolver> {
+        (self.0)(shared)
     }
 }
 
@@ -196,12 +198,12 @@ where
         Some((lookup, loader_type))
     }
 
-    fn make(self: Box<Self>, policy: &Arc<ErrorPolicy>) -> Arc<dyn EntityResolver> {
+    fn make(self: Box<Self>, shared: &Arc<Shared>) -> Arc<dyn EntityResolver> {
         let Self { key, name, .. } = *self;
         Arc::new(LoaderEntity::<K, L, _> {
             key,
             name,
-            policy: Arc::clone(policy),
+            shared: Arc::clone(shared),
             _types: PhantomData,
         })
     }
@@ -231,7 +233,7 @@ pub struct ServerBuilder {
     loaders: Vec<LoaderFactory>,
     app: RequestData,
     app_types: Vec<(TypeId, &'static str)>,
-    mappers: Vec<(TypeId, &'static str, Arc<MapperFn>)>,
+    mappers: Vec<(&'static str, RegisteredMapper)>,
     expose_internal: bool,
     internal_hook: Option<Arc<InternalErrorHook>>,
     instrumentations: Vec<Arc<dyn Instrumentation>>,
@@ -336,10 +338,10 @@ impl ServerBuilder {
         self.push_field(
             Target::Type(type_name.into()),
             field_name,
-            Box::new(move |policy| {
+            Box::new(move |shared| {
                 Arc::new(SyncFn {
                     f,
-                    policy: Arc::clone(policy),
+                    shared: Arc::clone(shared),
                 })
             }),
         )
@@ -362,10 +364,10 @@ impl ServerBuilder {
         self.push_field(
             Target::Type(type_name.into()),
             field_name,
-            Box::new(move |policy| {
+            Box::new(move |shared| {
                 Arc::new(AsyncFn {
                     f,
-                    policy: Arc::clone(policy),
+                    shared: Arc::clone(shared),
                 })
             }),
         )
@@ -436,10 +438,10 @@ impl ServerBuilder {
         self.push_field(
             Target::Root(op),
             field_name,
-            Box::new(move |policy| {
+            Box::new(move |shared| {
                 Arc::new(SyncFn {
                     f,
-                    policy: Arc::clone(policy),
+                    shared: Arc::clone(shared),
                 })
             }),
         )
@@ -454,10 +456,10 @@ impl ServerBuilder {
         self.push_field(
             Target::Root(op),
             field_name,
-            Box::new(move |policy| {
+            Box::new(move |shared| {
                 Arc::new(AsyncFn {
                     f,
-                    policy: Arc::clone(policy),
+                    shared: Arc::clone(shared),
                 })
             }),
         )
@@ -534,13 +536,13 @@ impl ServerBuilder {
         let registered = name.clone();
         self.scalars.push((
             name,
-            Box::new(move |policy, builder: SchemaBuilder| {
+            Box::new(move |shared, builder: SchemaBuilder| {
                 builder.scalar_coercer(
                     registered,
                     FnScalar {
                         serialize,
                         parse,
-                        policy: Arc::clone(policy),
+                        shared: Arc::clone(shared),
                     },
                 )
             }),
@@ -570,7 +572,7 @@ impl ServerBuilder {
     fn push_plain_entity(
         self,
         type_name: impl Into<String>,
-        make: impl FnOnce(&Arc<ErrorPolicy>) -> Arc<dyn EntityResolver> + 'static,
+        make: impl FnOnce(&Arc<Shared>) -> Arc<dyn EntityResolver> + 'static,
     ) -> Self {
         self.push_entity(type_name, Box::new(PlainEntity(make)))
     }
@@ -594,10 +596,10 @@ impl ServerBuilder {
         F: Fn(EntityCtx<'_>, Representation) -> Result<T, Error> + Send + Sync + 'static,
         T: IntoValue + 'static,
     {
-        self.push_plain_entity(type_name, move |policy| {
+        self.push_plain_entity(type_name, move |shared| {
             Arc::new(EntityFn {
                 f,
-                policy: Arc::clone(policy),
+                shared: Arc::clone(shared),
             })
         })
     }
@@ -611,10 +613,10 @@ impl ServerBuilder {
         Fut: Future<Output = Result<Vec<Result<T, Error>>, Error>> + Send + 'static,
         T: IntoValue + 'static,
     {
-        self.push_plain_entity(type_name, move |policy| {
+        self.push_plain_entity(type_name, move |shared| {
             Arc::new(EntityBatchFn {
                 f,
-                policy: Arc::clone(policy),
+                shared: Arc::clone(shared),
             })
         })
     }
@@ -776,8 +778,7 @@ impl ServerBuilder {
         E: StdError + 'static,
         F: Fn(&E) -> artemis_core::FieldError + Send + Sync + 'static,
     {
-        self.mappers
-            .push((TypeId::of::<E>(), type_name::<E>(), mapper_for(f)));
+        self.mappers.push((type_name::<E>(), mapper_for(f)));
         self
     }
 
@@ -1079,8 +1080,8 @@ impl ServerBuilder {
         }
         let mut seen_mappers = HashSet::new();
         let mut mappers = Vec::with_capacity(self.mappers.len());
-        for (id, name, mapper) in self.mappers {
-            if seen_mappers.insert(id) {
+        for (name, mapper) in self.mappers {
+            if seen_mappers.insert(mapper.type_id) {
                 mappers.push(mapper);
             } else {
                 v.diags.push(Diagnostic::new(
@@ -1092,14 +1093,14 @@ impl ServerBuilder {
 
         // 4. Build the executable schema with the valid registrations, so
         // schema errors are reported alongside registration errors.
-        let policy = Arc::new(ErrorPolicy::new(
-            mappers,
-            self.expose_internal,
-            self.internal_hook,
-        ));
+        let shared = Arc::new(Shared {
+            app: self.app,
+            policy: ErrorPolicy::new(mappers, self.expose_internal, self.internal_hook),
+            loaders: self.loaders,
+        });
         let mut registry = ResolverRegistry::new();
         for (t, f, make) in resolved_fields {
-            registry.register_field_arc(t, f, make(&policy));
+            registry.register_field_arc(t, f, make(&shared));
         }
         for install in type_resolvers {
             install(&mut registry);
@@ -1112,15 +1113,15 @@ impl ServerBuilder {
                 for doc in docs {
                     sb = sb.add_ast(doc);
                 }
-                let scalar_policy = Arc::clone(&policy);
+                let scalar_shared = Arc::clone(&shared);
                 sb = sb.resolvers(registry).map_schema_builder(move |mut b| {
                     for install in scalars {
-                        b = install(&scalar_policy, b);
+                        b = install(&scalar_shared, b);
                     }
                     b
                 });
                 for (t, make) in entities {
-                    sb = sb.entity_resolver_arc(t, make.make(&policy));
+                    sb = sb.entity_resolver_arc(t, make.make(&shared));
                 }
                 match sb.build() {
                     Ok(subgraph) => {
@@ -1138,7 +1139,7 @@ impl ServerBuilder {
                     sb = sb.add_ast_owned(doc);
                 }
                 for install in scalars {
-                    sb = install(&policy, sb);
+                    sb = install(&shared, sb);
                 }
                 match sb.resolvers(registry).build() {
                     Ok(schema) => built = Some((schema, None)),
@@ -1202,11 +1203,7 @@ impl ServerBuilder {
         let (schema, federation) = built.expect("schema built when there are no diagnostics");
         Ok(Server::from_inner(ServerInner {
             schema,
-            shared: Arc::new(Shared {
-                app: self.app,
-                policy,
-                loaders: self.loaders,
-            }),
+            shared,
             federation,
             instrumentations: self.instrumentations,
         }))

@@ -171,22 +171,26 @@ impl Server {
             mut data,
         } = request;
         let shared = &self.inner.shared;
-        let loaders = shared.new_loader_registry(&data);
-        let has_loaders = !loaders.is_empty();
-        let scope = Arc::new(RequestScope {
-            shared: Arc::clone(shared),
-            loaders,
-            extensions,
-        });
-        data.insert_arc(Arc::clone(&scope));
-
+        let has_loaders = !shared.loaders.is_empty();
         let mut exec = ExecutionRequest::new(query);
         exec.operation_name = operation_name;
         exec.variables = variables;
-        exec.data = data;
-        if has_loaders {
-            exec.dispatcher = Some(scope);
+        if has_loaders || !extensions.is_empty() {
+            let loaders = if has_loaders {
+                shared.new_loader_registry(&data)
+            } else {
+                artemis_dataloader::LoaderRegistry::new()
+            };
+            let scope = Arc::new(RequestScope {
+                loaders,
+                extensions,
+            });
+            data.insert_arc(Arc::clone(&scope));
+            if has_loaders {
+                exec.dispatcher = Some(scope);
+            }
         }
+        exec.data = data;
         if !self.inner.instrumentations.is_empty() {
             exec.instrumentations
                 .clone_from(&self.inner.instrumentations);

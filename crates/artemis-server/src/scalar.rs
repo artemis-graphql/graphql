@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use artemis_core::{FieldError, ScalarCoercer, Value};
 
-use crate::error::{Error, ErrorPolicy};
+use crate::context::Shared;
+use crate::error::Error;
 
 /// A [`ScalarCoercer`] from two closures (see
 /// [`crate::ServerBuilder::scalar_fn`]): `serialize` turns a resolver's
@@ -13,7 +14,7 @@ use crate::error::{Error, ErrorPolicy};
 pub(crate) struct FnScalar<S, P> {
     pub(crate) serialize: S,
     pub(crate) parse: P,
-    pub(crate) policy: Arc<ErrorPolicy>,
+    pub(crate) shared: Arc<Shared>,
 }
 
 impl<S, P> ScalarCoercer for FnScalar<S, P>
@@ -22,10 +23,10 @@ where
     P: Fn(&Value) -> Result<Value, Error> + Send + Sync,
 {
     fn serialize(&self, value: &Value) -> Result<Value, FieldError> {
-        (self.serialize)(value).map_err(|e| self.policy.map(e))
+        (self.serialize)(value).map_err(|e| self.shared.policy.map(e))
     }
 
     fn parse_value(&self, value: &Value) -> Result<Value, FieldError> {
-        (self.parse)(value).map_err(|e| self.policy.map(e))
+        (self.parse)(value).map_err(|e| self.shared.policy.map(e))
     }
 }

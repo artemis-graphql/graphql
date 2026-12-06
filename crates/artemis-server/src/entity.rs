@@ -10,14 +10,14 @@ use artemis_core::{BoxFuture, FieldError, Value};
 use artemis_dataloader::BatchLoader;
 use artemis_federation::{EntityBatchResult, EntityContext, EntityResolver, Representation};
 
-use crate::context::EntityCtx;
-use crate::error::{Error, ErrorPolicy, codes};
+use crate::context::{EntityCtx, Shared};
+use crate::error::{Error, codes};
 use crate::value::IntoValue;
 
 /// One representation at a time, synchronously.
 pub(crate) struct EntityFn<F> {
     pub(crate) f: F,
-    pub(crate) policy: Arc<ErrorPolicy>,
+    pub(crate) shared: Arc<Shared>,
 }
 
 impl<F, T> EntityResolver for EntityFn<F>
@@ -30,12 +30,12 @@ where
         ctx: EntityContext<'a>,
         representations: Vec<Representation>,
     ) -> BoxFuture<'a, EntityBatchResult> {
-        let ctx = EntityCtx::new(ctx);
+        let ctx = EntityCtx::new(ctx, &self.shared);
         let out = representations
             .into_iter()
             .map(|r| match (self.f)(ctx, r) {
                 Ok(v) => Ok(v.into_value()),
-                Err(e) => Err(self.policy.map(e)),
+                Err(e) => Err(self.shared.policy.map(e)),
             })
             .collect();
         Box::pin(std::future::ready(Ok(out)))
@@ -45,7 +45,7 @@ where
 /// A whole batch at once, asynchronously.
 pub(crate) struct EntityBatchFn<F> {
     pub(crate) f: F,
-    pub(crate) policy: Arc<ErrorPolicy>,
+    pub(crate) shared: Arc<Shared>,
 }
 
 impl<F, Fut, T> EntityResolver for EntityBatchFn<F>
@@ -59,8 +59,8 @@ where
         ctx: EntityContext<'a>,
         representations: Vec<Representation>,
     ) -> BoxFuture<'a, EntityBatchResult> {
-        let fut = (self.f)(EntityCtx::new(ctx), representations);
-        let policy = &*self.policy;
+        let fut = (self.f)(EntityCtx::new(ctx, &self.shared), representations);
+        let policy = &self.shared.policy;
         Box::pin(async move {
             let items = fut.await.map_err(|e| policy.map(e))?;
             Ok(items
@@ -85,7 +85,7 @@ where
 pub(crate) struct LoaderEntity<K, L, KF> {
     pub(crate) key: KF,
     pub(crate) name: Option<String>,
-    pub(crate) policy: Arc<ErrorPolicy>,
+    pub(crate) shared: Arc<Shared>,
     pub(crate) _types: PhantomData<fn() -> (K, L)>,
 }
 
@@ -102,14 +102,14 @@ where
         ctx: EntityContext<'a>,
         representations: Vec<Representation>,
     ) -> BoxFuture<'a, EntityBatchResult> {
-        let ctx = EntityCtx::new(ctx);
+        let ctx = EntityCtx::new(ctx, &self.shared);
         let loader = match &self.name {
             None => ctx.loader::<K, L>(),
             Some(name) => ctx.loader_named::<K, L>(name),
         };
         let loader = match loader {
             Ok(loader) => loader,
-            Err(e) => return Box::pin(std::future::ready(Err(self.policy.map(e)))),
+            Err(e) => return Box::pin(std::future::ready(Err(self.shared.policy.map(e)))),
         };
         let mut keys = Vec::with_capacity(representations.len());
         let has_key: Vec<bool> = representations
@@ -123,7 +123,7 @@ where
             })
             .collect();
         let fut = loader.load_many_ordered(keys);
-        let policy = &*self.policy;
+        let policy = &self.shared.policy;
         let type_name = ctx.type_name();
         Box::pin(async move {
             let values = fut.await.map_err(|e| policy.map(e.into()))?;

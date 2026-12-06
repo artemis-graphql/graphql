@@ -8,14 +8,14 @@ use artemis_core::{
     FieldError, FieldResolver, ResolveContext, ResolveFuture, Value, default_field_resolver,
 };
 
-use crate::context::Ctx;
-use crate::error::{Error, ErrorPolicy};
+use crate::context::{Ctx, Shared};
+use crate::error::Error;
 use crate::value::IntoValue;
 
 /// A synchronous resolver closure: `Fn(Ctx) -> Result<T, Error>`.
 pub(crate) struct SyncFn<F> {
     pub(crate) f: F,
-    pub(crate) policy: Arc<ErrorPolicy>,
+    pub(crate) shared: Arc<Shared>,
 }
 
 impl<F, T> FieldResolver for SyncFn<F>
@@ -41,9 +41,9 @@ where
 {
     #[inline]
     fn call(&self, ctx: ResolveContext<'_>) -> Result<Value, FieldError> {
-        match (self.f)(Ctx::new(ctx, &self.policy)) {
+        match (self.f)(Ctx::new(ctx, &self.shared)) {
             Ok(v) => Ok(v.into_value()),
-            Err(e) => Err(self.policy.map(e)),
+            Err(e) => Err(self.shared.policy.map(e)),
         }
     }
 }
@@ -52,7 +52,7 @@ where
 /// Error>> + Send + 'static`.
 pub(crate) struct AsyncFn<F> {
     pub(crate) f: F,
-    pub(crate) policy: Arc<ErrorPolicy>,
+    pub(crate) shared: Arc<Shared>,
 }
 
 impl<F, Fut, T> FieldResolver for AsyncFn<F>
@@ -62,8 +62,8 @@ where
     T: IntoValue,
 {
     fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
-        let fut = (self.f)(Ctx::new(ctx, &self.policy));
-        let policy = &*self.policy;
+        let fut = (self.f)(Ctx::new(ctx, &self.shared));
+        let policy = &self.shared.policy;
         ResolveFuture::pending(async move {
             match fut.await {
                 Ok(v) => Ok(v.into_value()),
@@ -73,12 +73,12 @@ where
     }
 
     fn resolve_detached(&self, ctx: ResolveContext<'_>) -> Option<ResolveFuture<'static>> {
-        let fut = (self.f)(Ctx::new(ctx, &self.policy));
-        let policy = Arc::clone(&self.policy);
+        let fut = (self.f)(Ctx::new(ctx, &self.shared));
+        let shared = Arc::clone(&self.shared);
         Some(ResolveFuture::pending(async move {
             match fut.await {
                 Ok(v) => Ok(v.into_value()),
-                Err(e) => Err(policy.map(e)),
+                Err(e) => Err(shared.policy.map(e)),
             }
         }))
     }
