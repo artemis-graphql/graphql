@@ -2991,7 +2991,7 @@ fn execute_compiled_fields_hybrid_owned<'a>(
                         .take()
                         .expect("PendingDetached always populates single_detached");
                     let slot_idx = if bubbled {
-                        0
+                        DISCARDED_SLOT
                     } else {
                         let key = match parent_map.take_entry_draining(
                             cf.response_name,
@@ -3009,7 +3009,7 @@ fn execute_compiled_fields_hybrid_owned<'a>(
                 }
                 HybridSlot::PendingFuture(fut) => {
                     let slot_idx = if bubbled {
-                        0
+                        DISCARDED_SLOT
                     } else {
                         let key = match parent_map.take_entry_draining(
                             cf.response_name,
@@ -3075,7 +3075,7 @@ fn execute_compiled_fields_hybrid_owned<'a>(
                 }
                 StepResult::Pending(fut) => {
                     let slot_idx = if bubbled {
-                        0
+                        DISCARDED_SLOT
                     } else {
                         let s = entries.len();
                         entries.push((owned_key, Value::Null));
@@ -3098,10 +3098,47 @@ fn execute_compiled_fields_hybrid_owned<'a>(
     finalize_pending_object_results(ctx, result_map, bubbled, pending, pending_detached)
 }
 
+/// Write the joined outcomes of an object's pending fields into their slots.
+///
+/// The result map is only written when no field of the object bubbled a
+/// null: once one has (`bubbled`, or a `NullBubble` among `results`), the
+/// whole object is discarded, so nothing is written. This is what makes the
+/// slot indices safe: a path that already knows the object bubbled stops
+/// building its entries and registers later pending fields under
+/// [`DISCARDED_SLOT`], which addresses nothing. The pending siblings are
+/// still awaited (as on every other path) so their own errors are reported,
+/// one per response position; their futures are dropped once joined.
+fn fill_pending_slots(
+    mut result_map: OrderedMap<String, Value>,
+    bubbled: bool,
+    slots: Vec<usize>,
+    results: Vec<FieldOutcome>,
+) -> Result<Value, NullBubble> {
+    if bubbled
+        || results
+            .iter()
+            .any(|res| matches!(res, FieldOutcome::NullBubble))
+    {
+        return Err(NullBubble);
+    }
+    for (slot_idx, res) in slots.into_iter().zip(results) {
+        if let FieldOutcome::Value(val) = res {
+            debug_assert!(slot_idx < result_map.len(), "pending slot out of range");
+            result_map.set_value_at(slot_idx, val);
+        }
+    }
+    Ok(Value::Object(result_map))
+}
+
+/// The slot of a pending field registered after its object already bubbled
+/// a null: the object's entries are no longer built, and
+/// [`fill_pending_slots`] never writes a slot once the object bubbled.
+const DISCARDED_SLOT: usize = usize::MAX;
+
 #[inline(never)]
 fn finalize_pending_futures(
     mut result_map: OrderedMap<String, Value>,
-    mut bubbled: bool,
+    bubbled: bool,
     pending: PendingFutures<'_>,
 ) -> StepResult<'_, Result<Value, NullBubble>> {
     match pending {
@@ -3132,22 +3169,7 @@ fn finalize_pending_futures(
         })),
         PendingFutures::Many { slots, futs } => StepResult::Pending(Box::pin(async move {
             let results = JoinAll::new(futs).await;
-            for (slot_idx, res) in slots.into_iter().zip(results) {
-                match res {
-                    FieldOutcome::Value(val) => {
-                        result_map.set_value_at(slot_idx, val);
-                    }
-                    FieldOutcome::Omit => {}
-                    FieldOutcome::NullBubble => {
-                        bubbled = true;
-                    }
-                }
-            }
-            if bubbled {
-                Err(NullBubble)
-            } else {
-                Ok(Value::Object(result_map))
-            }
+            fill_pending_slots(result_map, bubbled, slots, results)
         })),
     }
 }
@@ -3156,7 +3178,7 @@ fn finalize_pending_futures(
 fn finalize_pending_object_results<'a>(
     ctx: &'a ExecCtx<'a>,
     mut result_map: OrderedMap<String, Value>,
-    mut bubbled: bool,
+    bubbled: bool,
     pending: PendingObjectFields<'a>,
     detached_holder: Option<PendingDetachedField<'a>>,
 ) -> StepResult<'a, Result<Value, NullBubble>> {
@@ -3227,22 +3249,7 @@ fn finalize_pending_object_results<'a>(
         }
         PendingObjectFields::Many { slots, futs } => StepResult::Pending(Box::pin(async move {
             let results = JoinAll::new(futs).await;
-            for (slot_idx, res) in slots.into_iter().zip(results) {
-                match res {
-                    FieldOutcome::Value(val) => {
-                        result_map.set_value_at(slot_idx, val);
-                    }
-                    FieldOutcome::Omit => {}
-                    FieldOutcome::NullBubble => {
-                        bubbled = true;
-                    }
-                }
-            }
-            if bubbled {
-                Err(NullBubble)
-            } else {
-                Ok(Value::Object(result_map))
-            }
+            fill_pending_slots(result_map, bubbled, slots, results)
         })),
     }
 }

@@ -71,6 +71,15 @@ impl World {
     pub fn calls(&self) -> usize {
         self.calls.load(Ordering::SeqCst)
     }
+
+    /// Advance the clock by one tick.
+    pub fn tick(&self) {
+        self.clock.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn now_tick(&self) -> usize {
+        self.now()
+    }
 }
 
 /// Counts one live resolver future or item stream until dropped.
@@ -309,7 +318,7 @@ fn noop_cx() -> Context<'static> {
     Context::from_waker(Waker::noop())
 }
 
-fn block_on<F: Future>(fut: F, world: &World) -> F::Output {
+pub fn block_on<F: Future>(fut: F, world: &World) -> F::Output {
     let mut fut = std::pin::pin!(fut);
     let mut cx = noop_cx();
     loop {
