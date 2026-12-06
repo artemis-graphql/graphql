@@ -416,7 +416,10 @@ impl GraphQL {
         let stage = Stage::Received(method).on(Event::Negotiated(negotiation));
         let (stage, decoded) = match stage {
             Stage::DecodingQuery(_) => {
-                let decoded = decode_get(parts.uri.query());
+                let decoded = decode_get(
+                    parts.uri.query(),
+                    self.server.document_cache().map(Arc::as_ref),
+                );
                 (stage.on(query_event(&decoded)), decoded)
             }
             Stage::CheckingContentType(_) => {

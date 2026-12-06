@@ -3,8 +3,8 @@
 use std::sync::{Arc, OnceLock};
 
 use artemis_core::{
-    ExecutionRequest, ExecutionResponse, Instrumentation, OrderedMap, RequestData, Schema, Value,
-    execute,
+    DocumentCache, ExecutionRequest, ExecutionResponse, Instrumentation, OrderedMap, RequestData,
+    Schema, Value, execute,
 };
 use artemis_federation::SubgraphMetadata;
 
@@ -100,6 +100,7 @@ pub(crate) struct ServerInner {
     pub(crate) shared: Arc<Shared>,
     pub(crate) federation: Option<FederationInfo>,
     pub(crate) instrumentations: Vec<Arc<dyn Instrumentation>>,
+    pub(crate) document_cache: Option<Arc<DocumentCache>>,
     pub(crate) max_depth: Option<usize>,
 }
 
@@ -332,6 +333,12 @@ impl Server {
     /// (`None` if disabled via [`ServerBuilder::max_depth`]).
     pub fn max_depth(&self) -> Option<usize> {
         self.inner.max_depth
+    }
+
+    /// The server's built-in parse & validation [`DocumentCache`], or `None` if
+    /// disabled via [`ServerBuilder::document_cache`].
+    pub fn document_cache(&self) -> Option<&Arc<DocumentCache>> {
+        self.inner.document_cache.as_ref()
     }
 
     /// Map `error` to the GraphQL error clients would see (for transports

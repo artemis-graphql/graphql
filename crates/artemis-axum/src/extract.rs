@@ -1,6 +1,6 @@
 //! [`GraphQLRequest`]: an axum extractor for GraphQL-over-HTTP requests.
 
-use artemis_server::{Request, Server};
+use artemis_server::{DocumentCache, Request, Server};
 use axum::extract::FromRequest;
 use bytes::Bytes;
 use http::{Method, StatusCode};
@@ -13,9 +13,12 @@ use crate::response::GraphQLResponse;
 
 /// Decode a GET (or HEAD) request's parameters, rejecting mutations
 /// (`405`).
-pub(crate) fn decode_get(query_string: Option<&str>) -> Result<Params, GraphQLRejection> {
+pub(crate) fn decode_get(
+    query_string: Option<&str>,
+    cache: Option<&DocumentCache>,
+) -> Result<Params, GraphQLRejection> {
     let params = params::from_query_string(query_string.unwrap_or_default())?;
-    if params::selects_mutation(&params.query, params.operation_name.as_deref()) {
+    if params::selects_mutation(&params.query, params.operation_name.as_deref(), cache) {
         return Err(GraphQLRejection::new(
             Failure::MutationOverGet,
             "mutations cannot be executed over GET; use POST",
@@ -166,7 +169,7 @@ impl<S: Send + Sync> FromRequest<S> for GraphQLRequest {
         )));
         let (stage, decoded) = match stage {
             Stage::DecodingQuery(_) => {
-                let decoded = decode_get(req.uri().query());
+                let decoded = decode_get(req.uri().query(), None);
                 (stage.on(query_event(&decoded)), decoded)
             }
             Stage::CheckingContentType(_) => {

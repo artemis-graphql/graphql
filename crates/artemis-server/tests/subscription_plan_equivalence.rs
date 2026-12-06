@@ -233,9 +233,19 @@ fn field_resolvers_and_instrumentation_use_the_executor() {
     assert!(differential(&server, || Request::new(
         "subscription { postAdded { id price } }"
     )));
-    // Any server instrumentation (limits included) forces the executor.
-    let server = server_with_limits();
-    assert!(!differential(&server, || Request::new(
+    // Parse/validate-only instrumentations (such as the default document cache
+    // and MaxDepthInstrumentation) keep compiled subscription plans active
+    // while still enforcing their validation rules.
+    let server_limits = server_with_limits();
+    assert!(differential(&server_limits, || Request::new(
+        "subscription { postAdded { id price } }"
+    )));
+    // Execute/field instrumentations (such as FieldTimingInstrumentation) force
+    // the general executor so per-event and per-field hooks run.
+    let server_timing = self::server(false, |b| {
+        b.instrumentation(artemis_core::FieldTimingInstrumentation::new(false))
+    });
+    assert!(!differential(&server_timing, || Request::new(
         "subscription { postAdded { id price } }"
     )));
 }

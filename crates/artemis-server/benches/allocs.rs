@@ -14,7 +14,7 @@ mod support;
 use std::hint::black_box;
 
 use artemis_bench::alloc::{AllocReport, CountingAllocator, measure_allocs, print_alloc_table};
-use support::{Startup, SubscriptionWorkload, Workload};
+use support::{CacheWorkload, Startup, SubscriptionWorkload, Workload};
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
@@ -122,4 +122,52 @@ fn main() {
         drop(server_streams);
         drop(core_streams);
     }
+
+    print_document_cache_allocs(&rt);
+}
+
+fn print_document_cache_allocs(rt: &tokio::runtime::Runtime) {
+    let mut cache_rows: Vec<(String, u64, AllocReport)> = Vec::new();
+    for w in CacheWorkload::all() {
+        w.assert_equivalent(rt);
+        // Hit (already warmed by assert_equivalent).
+        let (_, hit) = measure_allocs(|| {
+            rt.block_on(async {
+                black_box(
+                    w.hit_server
+                        .execute(artemis_server::Request::new(w.query.as_str()))
+                        .await,
+                )
+            })
+        });
+        // Miss (fresh query admitted into cache).
+        let (_, miss) = measure_allocs(|| {
+            rt.block_on(async {
+                black_box(
+                    w.miss_server
+                        .execute(artemis_server::Request::new(w.miss_queries[1].as_str()))
+                        .await,
+                )
+            })
+        });
+        // Cache off.
+        let (_, off) = measure_allocs(|| {
+            rt.block_on(async {
+                black_box(
+                    w.off_server
+                        .execute(artemis_server::Request::new(w.query.as_str()))
+                        .await,
+                )
+            })
+        });
+        cache_rows.push((format!("{} (cache off)", w.name), 1, off));
+        cache_rows.push((format!("{} (cache miss)", w.name), 1, miss));
+        cache_rows.push((format!("{} (cache hit)", w.name), 1, hit));
+    }
+    println!("\n=== document cache allocation report (hit vs miss vs off) ===");
+    let cache_table: Vec<(&str, u64, AllocReport)> = cache_rows
+        .iter()
+        .map(|(n, o, r)| (n.as_str(), *o, *r))
+        .collect();
+    print_alloc_table(&cache_table);
 }

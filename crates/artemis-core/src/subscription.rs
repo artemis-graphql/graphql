@@ -90,8 +90,8 @@ use crate::executor::{
     prepare_operation,
 };
 use crate::instrumentation::{
-    Instrumentation, RequestEndContext, RequestHooks, RequestStates, SubscribeContext,
-    run_subscribe_chain, start_request_mut,
+    Instrumentation, InstrumentationPhases, RequestEndContext, RequestHooks, RequestStates,
+    SubscribeContext, active_phases, run_subscribe_chain, start_request_mut,
 };
 use crate::map::OrderedMap;
 use crate::resolver::{BoxFuture, RequestData, ResolveContext, ResolverRegistry};
@@ -600,6 +600,12 @@ impl<S: Deref<Target = Schema>> Subscription<S> {
             return;
         }
         for i in (0..self.request_started).rev() {
+            if !self.instrumentations[i]
+                .phases()
+                .contains(InstrumentationPhases::REQUEST)
+            {
+                continue;
+            }
             let ctx = RequestEndContext::new(
                 &self.schema,
                 &self.data,
@@ -615,6 +621,12 @@ impl<S: Deref<Target = Schema>> Subscription<S> {
             return;
         }
         for i in (0..self.request_started).rev() {
+            if !self.instrumentations[i]
+                .phases()
+                .contains(InstrumentationPhases::REQUEST)
+            {
+                continue;
+            }
             let ctx = RequestEndContext::new(
                 &self.schema,
                 &self.data,
@@ -933,18 +945,35 @@ pub async fn subscribe<'s, S>(schema: S, request: ExecutionRequest) -> Subscribe
 where
     S: Deref<Target = Schema> + Send + Sync + 's,
 {
-    if !request.instrumentations.is_empty() {
-        return Box::pin(subscribe_instrumented(schema, request)).await;
+    let active = if request.instrumentations.is_empty() {
+        InstrumentationPhases::NONE
+    } else {
+        active_phases(&request.instrumentations)
+    };
+    if active.intersects(
+        InstrumentationPhases::REQUEST
+            .union(InstrumentationPhases::SUBSCRIBE)
+            .union(InstrumentationPhases::EXECUTE)
+            .union(InstrumentationPhases::FIELD),
+    ) {
+        return Box::pin(subscribe_instrumented(schema, request, active)).await;
     }
-    let document = parse_query_uninstrumented(&request.query)?;
+    let (document, validated_by) = if active.contains(InstrumentationPhases::PARSE) {
+        parse_request(&schema, &request, &EMPTY_REQUEST_STATES)?
+    } else {
+        (
+            ParsedDoc::Owned(parse_query_uninstrumented(&request.query)?),
+            None,
+        )
+    };
     let (op_index, variables, has_fragments, source, root_info) = {
         let prepared = prepare_operation(
             &schema,
             &document,
-            None,
+            document.as_arc(),
             Some(&request.query),
             &request,
-            false,
+            validated_by,
             &EMPTY_REQUEST_STATES,
         )?;
         if prepared.operation.operation_type != ast::OperationType::Subscription {
@@ -954,7 +983,7 @@ where
                 return Ok(crate::incremental::response_stream(
                     schema,
                     request,
-                    ParsedDoc::Owned(document),
+                    document,
                     index,
                     variables,
                     analysis,
@@ -962,7 +991,7 @@ where
                     0,
                 ));
             }
-            let env = OperationEnv::of(&request, &EMPTY_REQUEST_STATES);
+            let env = OperationEnv::uninstrumented(&request);
             let response = execute_operation(
                 &schema,
                 &document,
@@ -987,6 +1016,7 @@ where
             prepared.operation,
             &prepared.fragments,
             &prepared.variables,
+            true,
         )
         .await?;
         (
@@ -1004,7 +1034,6 @@ where
         extensions,
         resolvers,
         dispatcher,
-        instrumentations,
         event_scope,
         ..
     } = request;
@@ -1022,14 +1051,14 @@ where
     } else {
         SubscriptionRunner::Dynamic(Arc::new(Subscription {
             schema,
-            document: ParsedDoc::Owned(document),
+            document,
             query,
             operation_name,
             data,
             extensions,
             resolvers,
             dispatcher,
-            instrumentations,
+            instrumentations: Vec::new(),
             request_states: RequestStates::None,
             request_started: 0,
             request_closed: AtomicBool::new(true),
@@ -1055,6 +1084,7 @@ where
 async fn subscribe_instrumented<'s, S>(
     schema: S,
     mut request: ExecutionRequest,
+    active: InstrumentationPhases,
 ) -> SubscribeResult<'s>
 where
     S: Deref<Target = Schema> + Send + Sync + 's,
@@ -1078,9 +1108,15 @@ where
         },
     }
 
-    let has_inst = !request.instrumentations.is_empty();
+    let has_request = active.contains(InstrumentationPhases::REQUEST);
+    let has_subscribe = active.contains(InstrumentationPhases::SUBSCRIBE);
+    let allow_compiled_plan = !active.intersects(
+        InstrumentationPhases::REQUEST
+            .union(InstrumentationPhases::EXECUTE)
+            .union(InstrumentationPhases::FIELD),
+    );
     let mut states = RequestStates::None;
-    let started = if has_inst {
+    let started = if has_request {
         match start_request_mut(&schema, &mut request, &mut states) {
             Ok(started) => started,
             Err(response) => {
@@ -1096,7 +1132,7 @@ where
     };
 
     let outcome = {
-        let request_hooks = has_inst.then(|| {
+        let request_hooks = has_request.then(|| {
             RequestHooks::new(
                 &schema,
                 &request.data,
@@ -1114,7 +1150,7 @@ where
                 }
                 SetupOutcome::Error(response)
             }
-            Ok((document, already_validated)) => {
+            Ok((document, validated_by)) => {
                 let step = {
                     match prepare_operation(
                         &schema,
@@ -1122,7 +1158,7 @@ where
                         document.as_arc(),
                         Some(&request.query),
                         &request,
-                        already_validated,
+                        validated_by,
                         &states,
                     ) {
                         Err(response) => Err(response),
@@ -1130,7 +1166,7 @@ where
                             if prepared.operation.operation_type == ast::OperationType::Subscription
                             {
                                 let has_fragments = !prepared.fragments.is_empty();
-                                let sub_res = if has_inst {
+                                let sub_res = if has_subscribe {
                                     create_source_event_stream_instrumented(
                                         &schema,
                                         &document,
@@ -1139,6 +1175,7 @@ where
                                         prepared.operation,
                                         &prepared.fragments,
                                         &prepared.variables,
+                                        allow_compiled_plan,
                                     )
                                     .await
                                 } else {
@@ -1148,6 +1185,7 @@ where
                                         prepared.operation,
                                         &prepared.fragments,
                                         &prepared.variables,
+                                        allow_compiled_plan,
                                     )
                                     .await
                                 };
@@ -1329,6 +1367,7 @@ async fn create_source_event_stream_instrumented<'d>(
     operation: &'d ast::OperationDefinition,
     fragments: &HashMap<String, &'d ast::FragmentDefinition>,
     variables: &OrderedMap<String, Value>,
+    allow_compiled_plan: bool,
 ) -> Result<(EventStream, RootFieldInfo), ExecutionResponse> {
     let sub_ctx = SubscribeContext {
         schema,
@@ -1347,9 +1386,15 @@ async fn create_source_event_stream_instrumented<'d>(
         states,
         sub_ctx,
         move || async move {
-            let (stream, info) =
-                create_source_event_stream(schema, request, operation, fragments, variables)
-                    .await?;
+            let (stream, info) = create_source_event_stream(
+                schema,
+                request,
+                operation,
+                fragments,
+                variables,
+                allow_compiled_plan,
+            )
+            .await?;
             *root_info_ref
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(info);
@@ -1432,6 +1477,7 @@ async fn create_source_event_stream<'d>(
     operation: &'d ast::OperationDefinition,
     fragments: &HashMap<String, &'d ast::FragmentDefinition>,
     variables: &OrderedMap<String, Value>,
+    allow_compiled_plan: bool,
 ) -> Result<(EventStream, RootFieldInfo), ExecutionResponse> {
     let request_error = |errors: Vec<GraphQLError>| ExecutionResponse::from_errors(errors);
     let source = Some(request.query.as_str());
@@ -1575,7 +1621,7 @@ async fn create_source_event_stream<'d>(
     // `tests/subscription_plan_equivalence.rs`.
     let probe = request.data.get::<__private::SubscriptionPlanProbe>();
     let compiled_plan = if event_is_value
-        && request.instrumentations.is_empty()
+        && allow_compiled_plan
         && single_root_field
         && !probe.is_some_and(|p| p.force_dynamic)
     {

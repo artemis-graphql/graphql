@@ -36,6 +36,7 @@
 //! );
 //! ```
 
+pub mod cache;
 pub mod coerce;
 mod depth;
 pub mod dispatch;
@@ -55,6 +56,11 @@ pub mod types;
 pub mod validation;
 pub mod value;
 
+pub use cache::{
+    DEFAULT_DOCUMENT_CACHE_MAX_BYTES, DEFAULT_DOCUMENT_CACHE_MAX_DOCUMENT_BYTES,
+    DEFAULT_DOCUMENT_CACHE_MAX_ENTRIES, DocumentCache, DocumentCacheConfig, DocumentCacheStats,
+    DocumentKey, parse_sha256_hex,
+};
 pub use depth::DEFAULT_MAX_DEPTH;
 pub use dispatch::BatchDispatcher;
 pub use error::{ErrorLocation, ErrorSink, FieldError, GraphQLError, PathSegment, SchemaError};
@@ -66,9 +72,10 @@ pub use incremental::execute_incremental;
 pub use instrumentation::{
     ExecuteContext, ExecuteControl, ExecutionId, ExecutionInfo, FieldInstrumentationContext,
     FieldTiming, FieldTimingInstrumentation, FieldWrapContext, FieldWrapper, Instrumentation,
-    MaxComplexityInstrumentation, MaxDepthInstrumentation, NextExecute, NextField, NextParse,
-    NextSubscribe, NextValidate, ParseContext, ParseResult, RequestAction, RequestContext,
-    RequestEndContext, SubscribeContext, ValidateContext, ValidateResult,
+    InstrumentationPhases, MaxComplexityInstrumentation, MaxDepthInstrumentation, NextExecute,
+    NextField, NextParse, NextSubscribe, NextValidate, ParseContext, ParseResult, RequestAction,
+    RequestContext, RequestEndContext, SubscribeContext, ValidateContext, ValidateResult,
+    ValidationCacheability,
 };
 pub use json::JsonError;
 pub use map::OrderedMap;

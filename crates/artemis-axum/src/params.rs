@@ -5,8 +5,8 @@ use std::borrow::Cow;
 
 use artemis_core::json::{self, TopLevel};
 use artemis_core::{OrderedMap, Value};
-use artemis_parser::{Definition, Lexer, OperationType, TokenKind};
-use artemis_server::Request;
+use artemis_parser::{Definition, Document, Lexer, OperationType, TokenKind};
+use artemis_server::{DocumentCache, Request};
 use http::HeaderMap;
 use http::header::CONTENT_TYPE;
 
@@ -233,15 +233,27 @@ fn percent_decode(input: &str) -> Result<Cow<'_, str>, GraphQLRejection> {
 /// `true` if `query` parses and the operation `operation_name` selects is
 /// a mutation. Unparsable documents and unknown operations return `false`:
 /// execution reports those errors itself.
-pub(crate) fn selects_mutation(query: &str, operation_name: Option<&str>) -> bool {
+pub(crate) fn selects_mutation(
+    query: &str,
+    operation_name: Option<&str>,
+    cache: Option<&DocumentCache>,
+) -> bool {
     // The server parses the document again to execute it, so parse it here
-    // only when it may hold a mutation at all.
+    // only when it may hold a mutation at all (and reuse a cached AST when
+    // available so repeat GET requests do not re-parse).
     if !may_define_mutation(query) {
         return false;
+    }
+    if let Some(doc) = cache.and_then(|c| c.peek(query)) {
+        return document_selects_mutation(&doc, operation_name);
     }
     let Ok(document) = artemis_parser::parse(query).into_result() else {
         return false;
     };
+    document_selects_mutation(&document, operation_name)
+}
+
+fn document_selects_mutation(document: &Document, operation_name: Option<&str>) -> bool {
     let mut operations = document.definitions.iter().filter_map(|d| {
         if let Definition::Operation(op) = d {
             Some(op)
@@ -483,7 +495,7 @@ mod tests {
         for doc in documents {
             for name in [None, Some("Q"), Some("M"), Some("N"), Some("mutation")] {
                 assert_eq!(
-                    selects_mutation(doc, name),
+                    selects_mutation(doc, name, None),
                     reference_selects_mutation(doc, name),
                     "{doc:?} {name:?}"
                 );
@@ -497,18 +509,34 @@ mod tests {
 
     #[test]
     fn mutation_detection() {
-        assert!(selects_mutation("mutation { a }", None));
-        assert!(!selects_mutation("{ a }", None));
-        assert!(!selects_mutation("query { mutation }", None));
+        assert!(selects_mutation("mutation { a }", None, None));
+        assert!(!selects_mutation("{ a }", None, None));
+        assert!(!selects_mutation("query { mutation }", None, None));
         assert!(selects_mutation(
             "query Q { a } mutation M { b }",
-            Some("M")
+            Some("M"),
+            None
         ));
         assert!(!selects_mutation(
             "query Q { a } mutation M { b }",
-            Some("Q")
+            Some("Q"),
+            None
         ));
-        assert!(!selects_mutation("query Q { a } mutation M { b }", None));
-        assert!(!selects_mutation("mutation {", None));
+        assert!(!selects_mutation(
+            "query Q { a } mutation M { b }",
+            None,
+            None
+        ));
+        assert!(!selects_mutation("mutation {", None, None));
+
+        // Cached AST is reused without disturbing cache hit/miss stats.
+        let cache = DocumentCache::new();
+        let multi = "query Q { a } mutation M { b }";
+        let doc = std::sync::Arc::new(artemis_parser::parse(multi).into_result().unwrap());
+        assert!(cache.insert(multi, doc));
+        assert!(selects_mutation(multi, Some("M"), Some(&cache)));
+        assert!(!selects_mutation(multi, Some("Q"), Some(&cache)));
+        assert_eq!(cache.stats().hits, 0);
+        assert_eq!(cache.stats().misses, 0);
     }
 }

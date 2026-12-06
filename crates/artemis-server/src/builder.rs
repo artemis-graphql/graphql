@@ -12,9 +12,10 @@ use std::sync::Arc;
 
 use artemis_core::incremental::ListStreamResolver;
 use artemis_core::{
-    DEFAULT_MAX_DEPTH, FieldResolver, FnTypeResolver, Instrumentation, RequestData, ResolveContext,
-    ResolveFuture, ResolverRegistry, ScalarCoercer, Schema, SchemaBuilder, Stream,
-    SubscriptionResolver, TypeDef, TypeResolver, Value, is_builtin_scalar, is_introspection_type,
+    DEFAULT_MAX_DEPTH, DocumentCache, DocumentCacheConfig, FieldResolver, FnTypeResolver,
+    Instrumentation, RequestData, ResolveContext, ResolveFuture, ResolverRegistry, ScalarCoercer,
+    Schema, SchemaBuilder, Stream, SubscriptionResolver, TypeDef, TypeResolver, Value,
+    is_builtin_scalar, is_introspection_type,
 };
 use artemis_dataloader::{BatchLoader, DataLoader, LoaderConfig};
 use artemis_federation::{
@@ -255,6 +256,20 @@ impl Default for MaxDepthSetting {
     }
 }
 
+/// How [`ServerBuilder`] configures the built-in [`DocumentCache`].
+#[derive(Default)]
+enum DocumentCacheSetting {
+    /// Enabled with [`DocumentCacheConfig::default()`].
+    #[default]
+    Default,
+    /// Disabled (`ServerBuilder::document_cache(None)`).
+    Disabled,
+    /// Enabled with an explicit [`DocumentCacheConfig`].
+    Config(DocumentCacheConfig),
+    /// Enabled using a caller-supplied shared [`DocumentCache`].
+    Shared(Arc<DocumentCache>),
+}
+
 /// Builds a [`Server`]: load SDL, register resolvers and everything else
 /// against type and field names, then [`build`](ServerBuilder::build),
 /// which verifies every registration against the schema and fails with all
@@ -284,6 +299,7 @@ pub struct ServerBuilder {
     expose_internal: bool,
     internal_hook: Option<Arc<InternalErrorHook>>,
     instrumentations: Vec<Arc<dyn Instrumentation>>,
+    document_cache: DocumentCacheSetting,
     max_depth: MaxDepthSetting,
     incremental_delivery: bool,
 }
@@ -1418,6 +1434,42 @@ impl ServerBuilder {
         self
     }
 
+    /// Configure or disable the built-in parse & validation [`DocumentCache`]
+    /// (enabled by default with [`DocumentCacheConfig::default()`]).
+    ///
+    /// Pass `Some(config)` to customize the cache's memory bounds, or `None` to
+    /// turn caching off completely (giving an uninstrumented server zero cache
+    /// overhead).
+    ///
+    /// When enabled, the cache is installed as the outermost parse/validation
+    /// instrumentation so inner document-only validators (such as
+    /// [`artemis_core::MaxDepthInstrumentation`] and
+    /// [`artemis_core::MaxComplexityInstrumentation`]) run before a document is
+    /// stored and are skipped on a hit, while per-request validation hooks
+    /// ([`artemis_core::ValidationCacheability::PerRequest`], the default for
+    /// custom instrumentations) and [`ServerBuilder::max_depth`] still run on
+    /// every hit.
+    pub fn document_cache(mut self, config: Option<DocumentCacheConfig>) -> Self {
+        self.document_cache = match config {
+            Some(cfg) => DocumentCacheSetting::Config(cfg),
+            None => DocumentCacheSetting::Disabled,
+        };
+        self
+    }
+
+    /// Use a pre-created shared [`DocumentCache`] for this server (replaces the
+    /// default cache).
+    ///
+    /// Useful when sharing the cache handle with another extension (such as
+    /// persisted operations / APQ pre-populating entries via
+    /// [`DocumentCache::insert_by_sha256`]) or inspecting
+    /// [`DocumentCache::stats`]. Do not share one `DocumentCache` across
+    /// servers with different schemas.
+    pub fn document_cache_arc(mut self, cache: Arc<DocumentCache>) -> Self {
+        self.document_cache = DocumentCacheSetting::Shared(cache);
+        self
+    }
+
     // ------------------------------------------------------------------
     // Build
     // ------------------------------------------------------------------
@@ -1938,11 +1990,26 @@ impl ServerBuilder {
             return Err(BuildError { diagnostics: diags });
         }
         let (schema, federation) = built.expect("schema built when there are no diagnostics");
+        let document_cache = match self.document_cache {
+            DocumentCacheSetting::Default => Some(Arc::new(DocumentCache::new())),
+            DocumentCacheSetting::Disabled => None,
+            DocumentCacheSetting::Config(cfg) => Some(Arc::new(DocumentCache::with_config(cfg))),
+            DocumentCacheSetting::Shared(cache) => Some(cache),
+        };
+        let instrumentations = if let Some(cache) = &document_cache {
+            let mut insts = Vec::with_capacity(self.instrumentations.len() + 1);
+            insts.push(Arc::clone(cache) as Arc<dyn Instrumentation>);
+            insts.extend(self.instrumentations);
+            insts
+        } else {
+            self.instrumentations
+        };
         Ok(Server::from_inner(ServerInner {
             schema,
             shared,
             federation,
-            instrumentations: self.instrumentations,
+            instrumentations,
+            document_cache,
             max_depth: self.max_depth.0,
         }))
     }

@@ -87,7 +87,11 @@ repository rather than run as published. Read them with this page in mind.
 - A custom `BatchDispatcher` must not report `is_active() == false` while it
   can still receive keys (#35).
 - A GET request whose document defines a mutation next to the selected
-  query is parsed twice (#20, #22, #29).
+  query is parsed twice on a cache miss (or when the server's document cache
+  is disabled, or when using the `GraphQLRequest` extractor, which decodes
+  before seeing `&Server`); with the default document cache enabled on
+  `Server`, repeat GET requests through `GraphQL` reuse the cached AST for
+  both the mutation check and execution (#20, #22, #29).
 - The macros' SDL cache keys files by modification time and size, and does
   not notice a file added to a schema directory (#25).
 - The trybuild UI tests fail when `CARGO_TARGET_DIR` is set to a custom

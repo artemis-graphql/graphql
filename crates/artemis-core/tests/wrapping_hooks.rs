@@ -21,8 +21,8 @@ use artemis_core::{
     Instrumentation, MaxDepthInstrumentation, NextExecute, NextField, NextParse, NextSubscribe,
     NextValidate, OrderedMap, ParseContext, ParseResult, RequestAction, RequestContext,
     RequestEndContext, ResolveFuture, Schema, SchemaBuilder, Stream, SubscribeContext,
-    ValidateContext, ValidateResult, Value, execute, execute_document, execute_incremental,
-    subscribe, subscription,
+    ValidateContext, ValidateResult, ValidationCacheability, Value, execute, execute_document,
+    execute_incremental, subscribe, subscription,
 };
 use artemis_parser as ast;
 use tokio::sync::Notify;
@@ -163,6 +163,10 @@ struct PhaseCounter {
 }
 
 impl Instrumentation for PhaseCounter {
+    fn validation_cacheability(&self) -> ValidationCacheability {
+        ValidationCacheability::DocumentOnly
+    }
+
     fn on_parse_start(&self, _source: &str) {
         self.parse.fetch_add(1, Ordering::SeqCst);
     }

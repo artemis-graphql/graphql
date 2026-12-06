@@ -27,7 +27,7 @@ mod support;
 use std::hint::black_box;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use support::{Startup, SubscriptionWorkload, Workload};
+use support::{CacheWorkload, Startup, SubscriptionWorkload, Workload};
 
 fn bench_startup(c: &mut Criterion) {
     let mut group = c.benchmark_group("startup");
@@ -94,5 +94,73 @@ fn bench_subscriptions(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_startup, bench_requests, bench_subscriptions);
+fn bench_document_cache(c: &mut Criterion) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let mut group = c.benchmark_group("document_cache");
+    for w in CacheWorkload::all() {
+        w.assert_equivalent(&rt);
+        // Warm up the hit server once.
+        rt.block_on(
+            w.hit_server
+                .execute(artemis_server::Request::new(w.query.as_str())),
+        );
+
+        group.bench_function(BenchmarkId::new("hit", w.name), |b| {
+            b.iter(|| {
+                rt.block_on(async {
+                    black_box(
+                        w.hit_server
+                            .execute(artemis_server::Request::new(w.query.as_str()))
+                            .await,
+                    )
+                })
+            });
+        });
+
+        let mut idx = 0usize;
+        group.bench_function(BenchmarkId::new("miss", w.name), |b| {
+            b.iter(|| {
+                // Clear before each batch wrap so every iteration is a true
+                // cache miss (parse + validate + store).
+                if idx.is_multiple_of(w.miss_queries.len())
+                    && let Some(cache) = w.miss_server.document_cache()
+                {
+                    cache.clear();
+                }
+                let q = &w.miss_queries[idx % w.miss_queries.len()];
+                idx = idx.wrapping_add(1);
+                rt.block_on(async {
+                    black_box(
+                        w.miss_server
+                            .execute(artemis_server::Request::new(q.as_str()))
+                            .await,
+                    )
+                })
+            });
+        });
+
+        group.bench_function(BenchmarkId::new("off", w.name), |b| {
+            b.iter(|| {
+                rt.block_on(async {
+                    black_box(
+                        w.off_server
+                            .execute(artemis_server::Request::new(w.query.as_str()))
+                            .await,
+                    )
+                })
+            });
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    bench_startup,
+    bench_requests,
+    bench_subscriptions,
+    bench_document_cache
+);
 criterion_main!(benches);

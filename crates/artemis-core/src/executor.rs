@@ -19,8 +19,9 @@ use crate::error::{ErrorLocation, ErrorSink, GraphQLError, PathSegment};
 use crate::incremental::IncrementalParts;
 use crate::instrumentation::{
     ExecuteContext, ExecutionId, ExecutionInfo, FieldInstrumentationContext, FieldWrapContext,
-    Instrumentation, RequestHooks, RequestStates, field_base, run_execute_chain, run_field_layer,
-    run_parse_chain, run_validate_chain, start_request_mut, start_request_ref,
+    Instrumentation, InstrumentationPhases, RequestHooks, RequestStates, active_phases, field_base,
+    needs_cached_validate, run_execute_chain, run_field_layer, run_parse_chain, run_validate_chain,
+    start_request_mut, start_request_ref,
 };
 use crate::introspection::{
     IntroFieldOp, IntroObjKind, IntroSchemaObjs, IntrospectionTarget, format_input_default_value,
@@ -424,14 +425,21 @@ impl InstStates {
         match instrumentations {
             [] => Self::None,
             [inst] => {
+                if !inst.phases().contains(InstrumentationPhases::FIELD) {
+                    return Self::None;
+                }
                 ctx.request_state = request_states.get(0);
                 Self::One(inst.on_field_start(ctx))
             }
             many => {
                 let mut states = Vec::with_capacity(many.len());
                 for (i, inst) in many.iter().enumerate() {
-                    ctx.request_state = request_states.get(i);
-                    states.push(inst.on_field_start(ctx));
+                    if inst.phases().contains(InstrumentationPhases::FIELD) {
+                        ctx.request_state = request_states.get(i);
+                        states.push(inst.on_field_start(ctx));
+                    } else {
+                        states.push(None);
+                    }
                 }
                 Self::Many(states)
             }
@@ -456,8 +464,10 @@ impl InstStates {
             }
             Self::Many(states) => {
                 for (i, (inst, state)) in instrumentations.iter().zip(states).enumerate().rev() {
-                    ctx.request_state = request_states.get(i);
-                    inst.on_field_end(ctx, state, result);
+                    if inst.phases().contains(InstrumentationPhases::FIELD) {
+                        ctx.request_state = request_states.get(i);
+                        inst.on_field_end(ctx, state, result);
+                    }
                 }
             }
         }
@@ -1082,7 +1092,9 @@ pub(crate) struct ExecCtx<'a> {
 /// Return `true` if any instrumentation provides a [`crate::FieldWrapper`].
 #[inline]
 pub(crate) fn has_any_field_wrapper(instrumentations: &[Arc<dyn Instrumentation>]) -> bool {
-    instrumentations.iter().any(|i| i.field_wrapper().is_some())
+    instrumentations
+        .iter()
+        .any(|i| i.phases().contains(InstrumentationPhases::FIELD) && i.field_wrapper().is_some())
 }
 
 impl<'a> ExecCtx<'a> {
@@ -1133,27 +1145,106 @@ pub async fn execute(schema: &Schema, request: ExecutionRequest) -> ExecutionRes
         };
         return execute_document_uninstrumented(schema, &doc, Some(&request.query), &request).await;
     }
-    Box::pin(execute_instrumented(schema, request)).await
+    let active = active_phases(&request.instrumentations);
+    if !active.intersects(
+        InstrumentationPhases::REQUEST
+            .union(InstrumentationPhases::EXECUTE)
+            .union(InstrumentationPhases::FIELD),
+    ) {
+        let (doc, validated_by) = match parse_request(schema, &request, &EMPTY_REQUEST_STATES) {
+            Ok(ok) => ok,
+            Err(response) => return response,
+        };
+        return execute_document_parse_validate_only(
+            schema,
+            &doc,
+            doc.as_arc(),
+            Some(&request.query),
+            &request,
+            validated_by,
+        )
+        .await;
+    }
+    Box::pin(execute_instrumented(schema, request, active)).await
+}
+
+async fn execute_document_parse_validate_only(
+    schema: &Schema,
+    document: &ast::Document,
+    document_arc: Option<&Arc<ast::Document>>,
+    source: Option<&str>,
+    request: &ExecutionRequest,
+    validated_by: Option<usize>,
+) -> ExecutionResponse {
+    let prepared = match prepare_operation_parts(
+        schema,
+        document,
+        document_arc,
+        source,
+        request.operation_name.as_deref(),
+        &request.variables,
+        &request.extensions,
+        &request.data,
+        &request.instrumentations,
+        request.validate,
+        request.max_depth,
+        validated_by,
+        &EMPTY_REQUEST_STATES,
+    ) {
+        Ok(prepared) => prepared,
+        Err(response) => return response,
+    };
+    if prepared.operation.operation_type == ast::OperationType::Subscription {
+        return ExecutionResponse::from_errors(vec![GraphQLError::new(SUBSCRIPTION_NEEDS_STREAM)]);
+    }
+    let root_type = schema
+        .root_type(prepared.operation.operation_type)
+        .expect("prepare_operation checked the root type");
+    let env = OperationEnv::uninstrumented(request);
+    execute_operation_body(
+        schema,
+        source,
+        prepared.operation,
+        root_type,
+        &prepared.fragments,
+        &prepared.variables,
+        &env,
+        ValueInput::Borrowed(&request.root_value),
+        ExecutionId::next(),
+        false,
+    )
+    .await
 }
 
 #[cold]
 #[inline(never)]
-async fn execute_instrumented(schema: &Schema, mut request: ExecutionRequest) -> ExecutionResponse {
+async fn execute_instrumented(
+    schema: &Schema,
+    mut request: ExecutionRequest,
+    active: InstrumentationPhases,
+) -> ExecutionResponse {
     let mut states = RequestStates::None;
-    let started = match start_request_mut(schema, &mut request, &mut states) {
-        Ok(started) => started,
-        Err(response) => return response,
+    let has_request = active.contains(InstrumentationPhases::REQUEST);
+    let started = if has_request {
+        match start_request_mut(schema, &mut request, &mut states) {
+            Ok(started) => started,
+            Err(response) => return response,
+        }
+    } else {
+        0
     };
-    let request_hooks = RequestHooks::new(
-        schema,
-        &request.data,
-        &request.extensions,
-        &request.instrumentations,
-        &states,
-        started,
-    );
+    let request_hooks = has_request.then(|| {
+        RequestHooks::new(
+            schema,
+            &request.data,
+            &request.extensions,
+            &request.instrumentations,
+            &states,
+            started,
+        )
+    });
     let mut response = match parse_request(schema, &request, &states) {
-        Ok((doc, already_validated)) => {
+        Ok((doc, validated_by)) => {
             execute_document_parts(
                 schema,
                 &doc,
@@ -1169,14 +1260,16 @@ async fn execute_instrumented(schema: &Schema, mut request: ExecutionRequest) ->
                 &request.instrumentations,
                 request.validate,
                 request.max_depth,
-                already_validated,
+                validated_by,
                 &states,
             )
             .await
         }
         Err(response) => response,
     };
-    request_hooks.finish(Some(&mut response));
+    if let Some(h) = request_hooks {
+        h.finish(Some(&mut response));
+    }
     response
 }
 
@@ -1195,22 +1288,24 @@ pub(crate) fn parse_query_uninstrumented(query: &str) -> Result<ast::Document, E
 }
 
 /// Parse `request.query`, running the parse hooks; a syntax error is a
-/// request error. Returns `(document, already_validated)`.
+/// request error. Returns `(document, validated_by)` where `validated_by` is
+/// `Some(index)` if the parse hook at `index` returned [`crate::ParseResult::validated`].
 // A request error is the response itself, returned once per request.
 #[allow(clippy::result_large_err)]
 pub(crate) fn parse_request(
     schema: &Schema,
     request: &ExecutionRequest,
     states: &RequestStates,
-) -> Result<(ParsedDoc, bool), ExecutionResponse> {
-    if request.instrumentations.is_empty() {
-        return parse_query_uninstrumented(&request.query)
-            .map(|doc| (ParsedDoc::Owned(doc), false));
+) -> Result<(ParsedDoc, Option<usize>), ExecutionResponse> {
+    if request.instrumentations.is_empty()
+        || !active_phases(&request.instrumentations).contains(InstrumentationPhases::PARSE)
+    {
+        return parse_query_uninstrumented(&request.query).map(|doc| (ParsedDoc::Owned(doc), None));
     }
 
-    let parsed = run_parse_chain(schema, request, states);
+    let (parsed, validated_by) = run_parse_chain(schema, request, states);
     match parsed.result {
-        Ok(doc) => Ok((ParsedDoc::Shared(doc), parsed.validated)),
+        Ok(doc) => Ok((ParsedDoc::Shared(doc), validated_by)),
         Err(errors) => Err(ExecutionResponse::from_errors(errors)),
     }
 }
@@ -1227,7 +1322,16 @@ pub async fn execute_document(
     if request.instrumentations.is_empty() {
         return execute_document_uninstrumented(schema, document, None, request).await;
     }
-    execute_document_instrumented(schema, document, request).await
+    let active = active_phases(&request.instrumentations);
+    if !active.intersects(
+        InstrumentationPhases::REQUEST
+            .union(InstrumentationPhases::EXECUTE)
+            .union(InstrumentationPhases::FIELD),
+    ) {
+        return execute_document_parse_validate_only(schema, document, None, None, request, None)
+            .await;
+    }
+    execute_document_instrumented(schema, document, request, active).await
 }
 
 async fn execute_document_uninstrumented(
@@ -1248,7 +1352,7 @@ async fn execute_document_uninstrumented(
         &[],
         request.validate,
         request.max_depth,
-        false,
+        None,
         &EMPTY_REQUEST_STATES,
     ) {
         Ok(prepared) => prepared,
@@ -1281,7 +1385,29 @@ async fn execute_document_instrumented(
     schema: &Schema,
     document: &ast::Document,
     request: &ExecutionRequest,
+    active: InstrumentationPhases,
 ) -> ExecutionResponse {
+    if !active.contains(InstrumentationPhases::REQUEST) {
+        return execute_document_parts(
+            schema,
+            document,
+            None,
+            None,
+            request.operation_name.as_deref(),
+            &request.variables,
+            &request.extensions,
+            &request.data,
+            &request.root_value,
+            request.resolvers.as_deref(),
+            request.dispatcher.as_ref(),
+            &request.instrumentations,
+            request.validate,
+            request.max_depth,
+            None,
+            &EMPTY_REQUEST_STATES,
+        )
+        .await;
+    }
     let (started, states, overrides) = match start_request_ref(schema, request) {
         Ok(ok) => ok,
         Err(response) => return response,
@@ -1311,7 +1437,7 @@ async fn execute_document_instrumented(
         &request.instrumentations,
         overrides.validate,
         request.max_depth,
-        false,
+        None,
         &states,
     )
     .await;
@@ -1335,7 +1461,7 @@ async fn execute_document_parts(
     instrumentations: &[Arc<dyn Instrumentation>],
     validate: bool,
     max_depth: Option<usize>,
-    already_validated: bool,
+    validated_by: Option<usize>,
     states: &RequestStates,
 ) -> ExecutionResponse {
     let prepared = match prepare_operation_parts(
@@ -1350,7 +1476,7 @@ async fn execute_document_parts(
         instrumentations,
         validate,
         max_depth,
-        already_validated,
+        validated_by,
         states,
     ) {
         Ok(prepared) => prepared,
@@ -1415,7 +1541,7 @@ pub(crate) fn prepare_operation<'d>(
     document_arc: Option<&Arc<ast::Document>>,
     source: Option<&str>,
     request: &ExecutionRequest,
-    already_validated: bool,
+    validated_by: Option<usize>,
     states: &RequestStates,
 ) -> Result<PreparedOperation<'d>, ExecutionResponse> {
     prepare_operation_parts(
@@ -1430,12 +1556,16 @@ pub(crate) fn prepare_operation<'d>(
         &request.instrumentations,
         request.validate,
         request.max_depth,
-        already_validated,
+        validated_by,
         states,
     )
 }
 
-#[allow(clippy::result_large_err, clippy::too_many_arguments)]
+#[allow(
+    clippy::result_large_err,
+    clippy::too_many_arguments,
+    clippy::too_many_lines
+)]
 fn prepare_operation_parts<'d>(
     schema: &Schema,
     document: &'d ast::Document,
@@ -1448,30 +1578,60 @@ fn prepare_operation_parts<'d>(
     instrumentations: &[Arc<dyn Instrumentation>],
     validate: bool,
     max_depth: Option<usize>,
-    already_validated: bool,
+    validated_by: Option<usize>,
     states: &RequestStates,
 ) -> Result<PreparedOperation<'d>, ExecutionResponse> {
-    let has_inst = !instrumentations.is_empty();
-
-    // 1. Validate document (if enabled and not already validated by a parse hook).
+    // 1. Validate document (if enabled). When `validated_by` is `Some(cache_idx)`,
+    // built-in validation and inner `DocumentOnly` validators are skipped, while
+    // outer and `PerRequest` validators still run.
     let mut saw_incremental = None;
-    if validate && !already_validated {
-        let (val_errors, saw) = if has_inst {
-            let res = run_validate_chain(
-                schema,
-                document,
-                document_arc,
-                source,
-                operation_name,
-                data,
-                extensions,
-                instrumentations,
-                states,
-            );
-            (res.errors, res.saw_incremental)
-        } else {
-            let (errs, saw) = validate_with_source_flags(schema, document, source);
-            (errs, Some(saw))
+    if validate {
+        let (val_errors, saw) = match validated_by {
+            None => {
+                if !instrumentations.is_empty()
+                    && active_phases(instrumentations).contains(InstrumentationPhases::VALIDATE)
+                {
+                    let res = run_validate_chain(
+                        schema,
+                        document,
+                        document_arc,
+                        source,
+                        operation_name,
+                        data,
+                        extensions,
+                        instrumentations,
+                        states,
+                        None,
+                    );
+                    (res.errors, res.saw_incremental)
+                } else {
+                    let (errs, saw) = validate_with_source_flags(schema, document, source);
+                    (errs, Some(saw))
+                }
+            }
+            Some(cache_idx) => {
+                if instrumentations
+                    .iter()
+                    .enumerate()
+                    .any(|(i, inst)| needs_cached_validate(i, inst.as_ref(), cache_idx))
+                {
+                    let res = run_validate_chain(
+                        schema,
+                        document,
+                        document_arc,
+                        source,
+                        operation_name,
+                        data,
+                        extensions,
+                        instrumentations,
+                        states,
+                        Some(cache_idx),
+                    );
+                    (res.errors, res.saw_incremental)
+                } else {
+                    (Vec::new(), None)
+                }
+            }
         };
         saw_incremental = saw;
         if !val_errors.is_empty() {
@@ -1516,7 +1676,7 @@ fn prepare_operation_parts<'d>(
     // Without validation, a fragment cycle through a field has no finite
     // expansion (see `fragment_cycles`): reject it as validation would.
     if !validate
-        && !already_validated
+        && validated_by.is_none()
         && !fragments.is_empty()
         && let Some(err) =
             crate::fragment_cycles::cycle_through_field(document, operation, &fragments, source)
@@ -1602,6 +1762,18 @@ impl<'a> OperationEnv<'a> {
             operation_name: request.operation_name.as_deref(),
         }
     }
+
+    pub(crate) fn uninstrumented(request: &'a ExecutionRequest) -> Self {
+        Self {
+            data: &request.data,
+            extensions: &request.extensions,
+            resolvers: request.resolvers.as_deref(),
+            dispatcher: request.dispatcher.as_ref(),
+            instrumentations: &[],
+            request_states: &EMPTY_REQUEST_STATES,
+            operation_name: request.operation_name.as_deref(),
+        }
+    }
 }
 
 /// Execute a prepared operation's root selection set against `root_value`
@@ -1622,10 +1794,29 @@ pub(crate) async fn execute_operation<'a>(
     let root_type = schema
         .root_type(operation.operation_type)
         .expect("prepare_operation checked the root type");
-    let has_inst = !env.instrumentations.is_empty();
+    let active = if env.instrumentations.is_empty() {
+        InstrumentationPhases::NONE
+    } else {
+        active_phases(env.instrumentations)
+    };
+    let has_execute = active.contains(InstrumentationPhases::EXECUTE);
+    let has_field = active.contains(InstrumentationPhases::FIELD);
     let execution_id = ExecutionId::next();
 
-    if !has_inst {
+    let field_env;
+    let body_env = if has_field {
+        env
+    } else {
+        field_env = OperationEnv {
+            instrumentations: &[],
+            request_states: &EMPTY_REQUEST_STATES,
+            ..*env
+        };
+        &field_env
+    };
+
+    if !has_execute {
+        let has_field_wrappers = has_field && has_any_field_wrapper(body_env.instrumentations);
         return execute_operation_body(
             schema,
             source,
@@ -1633,10 +1824,10 @@ pub(crate) async fn execute_operation<'a>(
             root_type,
             fragments,
             variables,
-            env,
+            body_env,
             root_value,
             execution_id,
-            false,
+            has_field_wrappers,
         )
         .await;
     }
@@ -1655,7 +1846,7 @@ pub(crate) async fn execute_operation<'a>(
         info: exec_info,
         variables,
     };
-    let has_field_wrappers = has_any_field_wrapper(env.instrumentations);
+    let has_field_wrappers = has_field && has_any_field_wrapper(body_env.instrumentations);
     run_execute_chain(
         env.instrumentations,
         env.request_states,
@@ -1668,7 +1859,7 @@ pub(crate) async fn execute_operation<'a>(
                 root_type,
                 fragments,
                 variables,
-                env,
+                body_env,
                 root_value,
                 execution_id,
                 has_field_wrappers,
