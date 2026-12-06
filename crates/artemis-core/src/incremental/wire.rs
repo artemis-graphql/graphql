@@ -22,7 +22,7 @@
 //! - `extensions` may appear on any payload.
 //!
 //! The executor and publisher never build these shapes directly: they hand
-//! [`PayloadBuilder`] abstract events (announce, deliver data, deliver items,
+//! `PayloadBuilder` abstract events (announce, deliver data, deliver items,
 //! complete), and this module turns a batch of events into one
 //! [`ExecutionResponse`](crate::ExecutionResponse) and serializes it. If the
 //! proposal's format changes again, this module is what changes.
