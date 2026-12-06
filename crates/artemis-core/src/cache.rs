@@ -614,10 +614,9 @@ const fn choose_shard_count(
     max_document_bytes: usize,
 ) -> usize {
     let by_entries = max_entries / MIN_ENTRIES_PER_SHARD;
-    let by_bytes = if max_document_bytes > 0 {
-        max_bytes / max_document_bytes
-    } else {
-        1
+    let by_bytes = match max_bytes.checked_div(max_document_bytes) {
+        Some(n) => n,
+        None => 1,
     };
     let cap = if by_entries < by_bytes {
         by_entries

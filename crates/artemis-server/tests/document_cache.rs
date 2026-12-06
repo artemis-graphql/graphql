@@ -328,7 +328,10 @@ async fn unvalidated_execution_request_does_not_poison_cache() {
     )
     .await;
     assert!(resp.data.is_none());
-    assert!(!resp.errors.is_empty());
+    assert!(
+        !resp.errors.is_empty(),
+        "expected a request error: {resp:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
