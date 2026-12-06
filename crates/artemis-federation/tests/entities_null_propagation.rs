@@ -7,6 +7,7 @@
 
 mod common;
 
+use artemis_test::block_on;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -170,13 +171,6 @@ fn request(query: &str, instrumented: bool) -> ExecutionRequest {
         req = req.with_instrumentation(Arc::new(Noop));
     }
     req
-}
-
-fn block_on<F: std::future::Future>(f: F) -> F::Output {
-    tokio::runtime::Builder::new_current_thread()
-        .build()
-        .expect("runtime")
-        .block_on(f)
 }
 
 fn json(r: &ExecutionResponse) -> String {

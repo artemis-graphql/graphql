@@ -123,7 +123,7 @@ fn a_fed_source_is_driven_deterministically() {
     let t = tester(&feed);
     let mut s = block_on(t.query("subscription { feed }").subscribe()).unwrap();
     // Nothing published: nothing ready, and the stream is still open.
-    assert_eq!(s.drain_ready(), [] as [artemis_test::TestResponse; 0]);
+    s.assert_nothing_ready();
     assert!(!s.is_finished());
     feed.push(1);
     feed.push(2);
@@ -319,5 +319,21 @@ fn decoding_round_trips() {
     assert_eq!(
         artemis_test::decode::response_from_json(r#"{"data":{},"oops":1}"#).unwrap_err(),
         "unexpected response key `oops`"
+    );
+}
+
+#[test]
+fn assert_nothing_ready_shows_what_was() {
+    let feed = Feed::default();
+    let t = tester(&feed);
+    let mut s = block_on(t.query("subscription { feed }").subscribe()).unwrap();
+    s.assert_nothing_ready();
+    feed.push(7);
+    let message = panic_message(|| {
+        s.assert_nothing_ready();
+    });
+    assert_eq!(
+        message,
+        "expected no response to be ready, got 1:\n  [0] {\"data\":{\"feed\":7}}\n"
     );
 }

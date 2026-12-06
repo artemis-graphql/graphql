@@ -4,12 +4,10 @@
 
 use artemis_server::{BuildError, DiagnosticCode, Request, Response, Server, Value};
 
-/// Execute `request` on a fresh current-thread runtime.
+/// Execute `request` to completion on the current thread (the server
+/// needs no async runtime).
 pub fn run(server: &Server, request: Request) -> Response {
-    tokio::runtime::Builder::new_current_thread()
-        .build()
-        .expect("runtime")
-        .block_on(server.execute(request))
+    artemis_test::block_on(server.execute(request))
 }
 
 /// Execute `query` and return the full response as JSON.

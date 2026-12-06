@@ -104,6 +104,26 @@ impl TestStream {
         out
     }
 
+    /// Assert that no response is ready now (an event that should produce
+    /// nothing, or nothing published yet). Responses that were ready are
+    /// consumed.
+    ///
+    /// # Panics
+    ///
+    /// Showing the responses that were ready.
+    #[track_caller]
+    pub fn assert_nothing_ready(&mut self) -> &mut Self {
+        let ready = self.drain_ready();
+        if !ready.is_empty() {
+            panic!(
+                "expected no response to be ready, got {}:\n{}",
+                ready.len(),
+                render(&ready)
+            );
+        }
+        self
+    }
+
     /// The next `n` responses.
     ///
     /// # Panics

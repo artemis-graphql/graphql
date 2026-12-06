@@ -11,9 +11,8 @@ use std::sync::Arc;
 #[path = "../../subgraph/tests/support/streaming.rs"]
 mod streaming;
 
-use artemis_core::OrderedMap;
 use artemis_example_subgraph::{Inventory, USER_HEADER, Viewer};
-use artemis_server::{Request, Server, Value};
+use artemis_test::{ExpectedError, TestResponse, Tester};
 
 struct Case {
     name: &'static str,
@@ -133,7 +132,7 @@ fn cases() -> Vec<Case> {
 }
 
 struct Side {
-    server: Server,
+    tester: Tester,
     inventory: Arc<Inventory>,
 }
 
@@ -141,7 +140,9 @@ impl Side {
     fn hand_written() -> Self {
         let inventory = Inventory::seeded();
         Self {
-            server: artemis_example_subgraph::server(&inventory).expect("hand-written server"),
+            tester: Tester::new(
+                artemis_example_subgraph::server(&inventory).expect("hand-written server"),
+            ),
             inventory,
         }
     }
@@ -149,27 +150,26 @@ impl Side {
     fn codegen() -> Self {
         let inventory = Inventory::seeded();
         Self {
-            server: artemis_example_subgraph_codegen::server(&inventory).expect("codegen server"),
+            tester: Tester::new(
+                artemis_example_subgraph_codegen::server(&inventory).expect("codegen server"),
+            ),
             inventory,
         }
     }
 
-    async fn run(&self, c: &Case) -> (String, usize, usize) {
+    /// The response and the product and warehouse batches it caused.
+    async fn run(&self, c: &Case) -> (TestResponse, usize, usize) {
         let (pb, wb) = (
             self.inventory.product_batches(),
             self.inventory.warehouse_batches(),
         );
-        let variables = match artemis_core::json::parse(c.variables).expect("variables JSON") {
-            Value::Object(map) => map,
-            _ => OrderedMap::new(),
-        };
-        let mut request = Request::new(c.query).variables(variables);
+        let mut request = self.tester.query(c.query).variables_json(c.variables);
         if let Some(id) = c.viewer {
             request = request.data(Viewer { id: id.to_owned() });
         }
-        let response = self.server.execute(request).await;
+        let response = request.execute().await;
         (
-            response.to_json_string(),
+            response,
             self.inventory.product_batches() - pb,
             self.inventory.warehouse_batches() - wb,
         )
@@ -181,9 +181,14 @@ async fn codegen_subgraph_answers_like_the_hand_written_one() {
     let hand = Side::hand_written();
     let codegen = Side::codegen();
     for c in cases() {
-        let expected = hand.run(&c).await;
-        let actual = codegen.run(&c).await;
-        assert_eq!(actual, expected, "case {:?}", c.name);
+        let (expected, pb, wb) = hand.run(&c).await;
+        let (actual, apb, awb) = codegen.run(&c).await;
+        assert_eq!(
+            (actual.json(), apb, awb),
+            (expected.json(), pb, wb),
+            "case {:?}",
+            c.name
+        );
     }
 }
 
@@ -201,40 +206,35 @@ async fn spot_checks() {
         let side = &side;
         async move { side.run(&c).await }
     };
-    let (body, products, warehouses) = run(
+    let (r, products, warehouses) = run(
         "{ products { sku updatedAt warehouse { code city } } }",
         "{}",
         false,
     )
     .await;
-    assert!(
-        body.starts_with(r#"{"data":{"products":[{"sku":"apollo-1","updatedAt":"2024-01-01T00:00:00Z","warehouse":{"code":"HOU","city":"Houston"}}"#),
-        "{body}"
+    r.assert_ok().assert_at(
+        "products.0",
+        r#"{"sku":"apollo-1","updatedAt":"2024-01-01T00:00:00Z","warehouse":{"code":"HOU","city":"Houston"}}"#,
     );
     assert_eq!((products, warehouses), (0, 1));
-    let (body, ..) = run(RESTOCK, r#"{"sku":"artemis-2","q":5}"#, false).await;
-    assert!(body.contains(r#""code":"UNAUTHENTICATED""#), "{body}");
-    let (body, ..) = run(RESTOCK, r#"{"sku":"nope","q":1}"#, true).await;
-    assert!(
-        body.contains(r#""message":"no product with SKU \"nope\"""#) && body.contains("NOT_FOUND"),
-        "{body}"
-    );
-    let (body, products, _) = run(
+    let (r, ..) = run(RESTOCK, r#"{"sku":"artemis-2","q":5}"#, false).await;
+    r.assert_error(ExpectedError::any().path("restock").code("UNAUTHENTICATED"));
+    let (r, ..) = run(RESTOCK, r#"{"sku":"nope","q":1}"#, true).await;
+    r.assert_error(ExpectedError::message(r#"no product with SKU "nope""#).code("NOT_FOUND"));
+    let (r, products, _) = run(
         ENTITIES,
         r#"{"r":[{"__typename":"Product","sku":"gemini-7"},{"__typename":"Product","sku":"missing"}]}"#,
         false,
     )
     .await;
-    assert_eq!(
-        body,
-        r#"{"data":{"_entities":[{"sku":"gemini-7","name":"Gemini Capsule","warehouse":{"city":"Houston"}},null]}}"#
+    r.assert_ok().assert_data(
+        r#"{"_entities":[{"sku":"gemini-7","name":"Gemini Capsule","warehouse":{"city":"Houston"}},null]}"#,
     );
     assert_eq!(products, 1);
-    let (body, ..) = run("{ _service { sdl } }", "{}", false).await;
-    assert!(
-        body.contains(r#"type Product @key(fields: \"sku\")"#),
-        "{body}"
-    );
+    // The served SDL is the shared schema file.
+    side.tester
+        .assert_subgraph_sdl(&[artemis_example_subgraph::SCHEMA])
+        .await;
     assert!(USER_HEADER.starts_with("x-"));
 }
 

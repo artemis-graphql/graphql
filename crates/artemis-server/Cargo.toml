@@ -27,6 +27,9 @@ artemis-parser = { workspace = true }
 
 [dev-dependencies]
 artemis-bench = { workspace = true }
+# Dev-only: `artemis-test` depends on this crate (a dev-dependency cycle
+# cargo resolves to the one library).
+artemis-test = { workspace = true }
 criterion = { workspace = true }
 tokio = { workspace = true }
 

@@ -1,233 +1,100 @@
-//! End-to-end: boot the example subgraph on an ephemeral loopback port and
-//! exercise it over real HTTP/1.1 with a hyper client.
+//! End-to-end: the subgraph's HTTP routes (`app`) driven in process with
+//! `artemis-test`'s `HttpTester` — GraphQL over HTTP exactly as a client
+//! sends it, without a socket — plus one boot on an ephemeral loopback
+//! port, exercised over real HTTP/1.1 with a hyper client.
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 
-use artemis_core::{Value, json};
-use artemis_example_subgraph::{Inventory, USER_HEADER, serve};
-use bytes::Bytes;
+use artemis_example_subgraph::{Inventory, SCHEMA, USER_HEADER, app, serve};
+use artemis_server::Value;
+use artemis_test::http::HttpTester;
+use artemis_test::{ExpectedError, Rep, Tester};
+use axum::Router;
+use axum::body::Body;
 use http_body_util::{BodyExt, Full};
-use hyper::{Method, Request, StatusCode};
+use hyper::StatusCode;
 use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
 use tokio::sync::oneshot;
 
 const GQL: &str = "application/graphql-response+json; charset=utf-8";
 const JSON: &str = "application/json; charset=utf-8";
 
-struct Subgraph {
-    addr: SocketAddr,
-    inventory: Arc<Inventory>,
-    client: Client<HttpConnector, Full<Bytes>>,
-    shutdown: Option<oneshot::Sender<()>>,
-    task: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
-}
-
-#[derive(Debug)]
-struct Reply {
-    status: StatusCode,
-    headers: hyper::HeaderMap,
-    body: String,
-}
-
-impl Reply {
-    fn content_type(&self) -> &str {
-        self.headers
-            .get("content-type")
-            .map_or("", |v| v.to_str().unwrap())
-    }
-
-    fn json(&self) -> Value {
-        json::parse(&self.body).unwrap_or_else(|e| panic!("{e}: {}", self.body))
-    }
-
-    fn at(&self, path: &[&str]) -> Value {
-        let mut v = self.json();
-        for key in path {
-            v = match key.parse::<usize>() {
-                Ok(i) => v.as_list().and_then(|l| l.get(i)).cloned(),
-                Err(_) => v.as_object().and_then(|o| o.get(*key)).cloned(),
-            }
-            .unwrap_or_else(|| panic!("no {key} in {}", self.body));
-        }
-        v
-    }
-
-    fn has_data(&self) -> bool {
-        self.json().as_object().unwrap().contains_key("data")
-    }
-}
-
-impl Subgraph {
-    async fn boot() -> Self {
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-            .await
-            .expect("bind loopback");
-        let addr = listener.local_addr().unwrap();
-        let inventory = Inventory::seeded();
-        let (tx, rx) = oneshot::channel::<()>();
-        let task = tokio::spawn(serve(listener, Arc::clone(&inventory), async {
-            let _ = rx.await;
-        }));
-        Self {
-            addr,
-            inventory,
-            client: Client::builder(TokioExecutor::new()).build_http(),
-            shutdown: Some(tx),
-            task: Some(task),
-        }
-    }
-
-    async fn send(&self, request: Request<Full<Bytes>>) -> Reply {
-        let response = self.client.request(request).await.expect("HTTP request");
-        let status = response.status();
-        let headers = response.headers().clone();
-        let body = response.into_body().collect().await.unwrap().to_bytes();
-        Reply {
-            status,
-            headers,
-            body: String::from_utf8(body.to_vec()).unwrap(),
-        }
-    }
-
-    async fn post(&self, body: &str, headers: &[(&str, &str)]) -> Reply {
-        let mut b = Request::builder()
-            .method(Method::POST)
-            .uri(format!("http://{}/graphql", self.addr))
-            .header("content-type", "application/json");
-        for (k, v) in headers {
-            b = b.header(*k, *v);
-        }
-        self.send(b.body(Full::from(body.to_owned())).unwrap())
-            .await
-    }
-
-    async fn get(&self, query_string: &str, headers: &[(&str, &str)]) -> Reply {
-        let mut b = Request::builder()
-            .method(Method::GET)
-            .uri(format!("http://{}/graphql?{query_string}", self.addr));
-        for (k, v) in headers {
-            b = b.header(*k, *v);
-        }
-        self.send(b.body(Full::default()).unwrap()).await
-    }
-
-    /// POST a query with variables, accepting application/graphql-response+json.
-    async fn query(&self, query: &str, variables: &str, headers: &[(&str, &str)]) -> Reply {
-        let body = format!(
-            "{{\"query\":{},\"variables\":{variables}}}",
-            Value::from(query).to_json_string()
-        );
-        let mut all = vec![("accept", "application/graphql-response+json")];
-        all.extend_from_slice(headers);
-        self.post(&body, &all).await
-    }
-
-    async fn stop(mut self) {
-        let _ = self.shutdown.take().unwrap().send(());
-        self.task.take().unwrap().await.unwrap().unwrap();
-    }
-}
-
-fn enc(s: &str) -> String {
-    s.bytes()
-        .map(|b| {
-            if b.is_ascii_alphanumeric() {
-                char::from(b).to_string()
-            } else {
-                format!("%{b:02X}")
-            }
-        })
-        .collect()
+/// The routes over a freshly seeded inventory.
+fn subgraph() -> (HttpTester<Router>, Arc<Inventory>) {
+    let inventory = Inventory::seeded();
+    let app = app(&inventory).expect("valid subgraph");
+    (HttpTester::new(app), inventory)
 }
 
 #[tokio::test]
 async fn query_with_dataloader_and_custom_scalar() {
-    let sg = Subgraph::boot().await;
-    let before = sg.inventory.warehouse_batches();
-    let r = sg
-        .query(
-            "{ products { sku name stock updatedAt warehouse { code city } } }",
-            "null",
-            &[],
-        )
+    let (http, inventory) = subgraph();
+    let before = inventory.warehouse_batches();
+    let r = http
+        .post("{ products { sku name stock updatedAt warehouse { code city } } }")
+        .send()
         .await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    r.assert_status(200);
     assert_eq!(r.content_type(), GQL);
-    assert!(r.headers.contains_key("content-length"));
-    assert_eq!(r.at(&["data", "products"]).as_list().unwrap().len(), 4);
-    assert_eq!(
-        r.at(&["data", "products", "0"]).to_json_string(),
-        r#"{"sku":"apollo-1","name":"Lunar Module","stock":3,"updatedAt":"2024-01-01T00:00:00Z","warehouse":{"code":"HOU","city":"Houston"}}"#
+    let r = r.graphql();
+    assert_eq!(r.list_at("products").len(), 4);
+    r.assert_at(
+        "products.0",
+        r#"{"sku":"apollo-1","name":"Lunar Module","stock":3,"updatedAt":"2024-01-01T00:00:00Z","warehouse":{"code":"HOU","city":"Houston"}}"#,
     );
     // Four products, two warehouses: one batch for the whole level.
-    assert_eq!(sg.inventory.warehouse_batches() - before, 1);
+    assert_eq!(inventory.warehouse_batches() - before, 1);
 
     // The scalar parses input too.
-    let r = sg
-        .query(
-            "query($s: DateTime) { products(updatedSince: $s) { sku } }",
-            r#"{"s":"2024-01-03T00:00:00Z"}"#,
-            &[],
-        )
-        .await;
-    assert_eq!(
-        r.at(&["data", "products"]).to_json_string(),
-        r#"[{"sku":"artemis-2"},{"sku":"gemini-7"}]"#
-    );
-    let r = sg
-        .query(
-            "query($s: DateTime) { products(updatedSince: $s) { sku } }",
-            r#"{"s":"yesterday"}"#,
-            &[],
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
-    assert!(
-        r.at(&["errors", "0", "message"])
-            .as_str()
-            .unwrap()
-            .contains("RFC 3339"),
-        "{}",
-        r.body
-    );
-    sg.stop().await;
+    let since = "query($s: DateTime) { products(updatedSince: $s) { sku } }";
+    http.post(since)
+        .variable("s", "2024-01-03T00:00:00Z")
+        .send()
+        .await
+        .graphql()
+        .assert_data(r#"{"products":[{"sku":"artemis-2"},{"sku":"gemini-7"}]}"#);
+    let r = http.post(since).variable("s", "yesterday").send().await;
+    r.assert_status(400);
+    r.graphql()
+        .assert_request_error()
+        .assert_error(ExpectedError::containing("RFC 3339"));
 }
 
 #[tokio::test]
 async fn mutation_with_context_and_mapped_errors() {
-    let sg = Subgraph::boot().await;
+    let (http, _) = subgraph();
     let restock =
         "mutation($sku: ID!, $q: Int!) { restock(sku: $sku, quantity: $q) { sku stock } }";
 
     // Without the header: an UNAUTHENTICATED field error (data is null).
-    let r = sg.query(restock, r#"{"sku":"artemis-2","q":5}"#, &[]).await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    assert_eq!(r.at(&["data"]), Value::Null);
-    assert_eq!(
-        r.at(&["errors", "0", "extensions", "code"]),
-        Value::from("UNAUTHENTICATED")
-    );
+    let r = http
+        .post(restock)
+        .variables_json(r#"{"sku":"artemis-2","q":5}"#)
+        .send()
+        .await;
+    r.assert_status(200);
+    r.graphql()
+        .assert_data("null")
+        .assert_error(ExpectedError::any().path("restock").code("UNAUTHENTICATED"));
 
-    let user = [(USER_HEADER, "ada")];
-    let r = sg
-        .query(restock, r#"{"sku":"artemis-2","q":5}"#, &user)
+    let r = http
+        .post(restock)
+        .variables_json(r#"{"sku":"artemis-2","q":5}"#)
+        .header(USER_HEADER, "ada")
+        .send()
         .await;
     assert_eq!(
-        r.body,
+        r.text(),
         r#"{"data":{"restock":{"sku":"artemis-2","stock":5}}}"#
     );
-    let r = sg
-        .query(
-            "{ me { id } product(sku: \"artemis-2\") { stock } }",
-            "null",
-            &user,
-        )
+    let r = http
+        .post(r#"{ me { id } product(sku: "artemis-2") { stock } }"#)
+        .header(USER_HEADER, "ada")
+        .send()
         .await;
     assert_eq!(
-        r.body,
+        r.text(),
         r#"{"data":{"me":{"id":"ada"},"product":{"stock":5}}}"#
     );
 
@@ -244,126 +111,126 @@ async fn mutation_with_context_and_mapped_errors() {
             "quantity must be positive, got 0",
         ),
     ] {
-        let r = sg.query(restock, vars, &user).await;
-        assert_eq!(r.status, StatusCode::OK);
-        assert_eq!(r.at(&["errors", "0", "message"]), Value::from(message));
-        assert_eq!(
-            r.at(&["errors", "0", "extensions", "code"]),
-            Value::from(code)
-        );
-        assert_eq!(
-            r.at(&["errors", "0", "path"]).to_json_string(),
-            r#"["restock"]"#
-        );
+        let r = http
+            .post(restock)
+            .variables_json(vars)
+            .header(USER_HEADER, "ada")
+            .send()
+            .await;
+        r.assert_status(200);
+        r.graphql()
+            .assert_errors(&[ExpectedError::message(message).path("restock").code(code)]);
     }
 
     // The context hook can reject.
-    let r = sg
-        .query("{ me { id } }", "null", &[(USER_HEADER, " ")])
-        .await;
-    assert_eq!(r.status, StatusCode::BAD_REQUEST);
-    sg.stop().await;
+    http.post("{ me { id } }")
+        .header(USER_HEADER, " ")
+        .send()
+        .await
+        .assert_status(400);
 }
 
 #[tokio::test]
 async fn federation_service_and_entities() {
-    let sg = Subgraph::boot().await;
-    let r = sg.query("{ _service { sdl } }", "null", &[]).await;
-    let sdl = r.at(&["data", "_service", "sdl"]);
-    let sdl = sdl.as_str().unwrap();
-    assert!(
-        sdl.contains("@link(url: \"https://specs.apollo.dev/federation/v2.3\""),
-        "{sdl}"
-    );
+    let (http, inventory) = subgraph();
+    let sdl = http.post("{ _service { sdl } }").send().await.graphql();
+    let sdl: String = sdl.get("_service.sdl");
     assert!(sdl.contains("type Product @key(fields: \"sku\")"), "{sdl}");
-    assert!(sdl.contains("scalar DateTime"), "{sdl}");
     assert!(!sdl.contains("_entities"), "{sdl}");
 
-    let before = sg.inventory.product_batches();
-    let r = sg
-        .query(
-            "query($r: [_Any!]!) { _entities(representations: $r) { ... on Product { sku name warehouse { city } } } }",
-            r#"{"r":[{"__typename":"Product","sku":"gemini-7"},{"__typename":"Product","sku":"missing"},{"__typename":"Product","sku":"apollo-1"}]}"#,
-            &[],
+    // The served SDL is the schema file, and the executable schema has the
+    // federation additions.
+    let tester = Tester::new(artemis_example_subgraph::server(&inventory).unwrap());
+    tester.assert_subgraph_sdl(&[SCHEMA]).await;
+
+    let before = inventory.product_batches();
+    let r = tester
+        .entities(
+            ["gemini-7", "missing", "apollo-1"].map(|sku| Rep::new("Product").field("sku", sku)),
+            "... on Product { sku name warehouse { city } }",
         )
+        .execute()
         .await;
-    assert_eq!(
-        r.body,
-        r#"{"data":{"_entities":[{"sku":"gemini-7","name":"Gemini Capsule","warehouse":{"city":"Houston"}},null,{"sku":"apollo-1","name":"Lunar Module","warehouse":{"city":"Houston"}}]}}"#
+    r.assert_ok().assert_data(
+        r#"{"_entities":[{"sku":"gemini-7","name":"Gemini Capsule","warehouse":{"city":"Houston"}},null,{"sku":"apollo-1","name":"Lunar Module","warehouse":{"city":"Houston"}}]}"#,
     );
     // Three representations, one batch.
-    assert_eq!(sg.inventory.product_batches() - before, 1);
+    assert_eq!(inventory.product_batches() - before, 1);
 
-    let r = sg
-        .query(
-            "query($r: [_Any!]!) { _entities(representations: $r) { ... on Product { sku } } }",
-            r#"{"r":[{"__typename":"Product"}]}"#,
-            &[],
+    // Over HTTP too, as the router sends it.
+    let r = http
+        .post("query($r: [_Any!]!) { _entities(representations: $r) { ... on Product { sku } } }")
+        .variable(
+            "r",
+            Value::List(vec![Rep::new("Product").field("sku", "apollo-1").into()]),
         )
+        .send()
         .await;
-    assert_eq!(
-        r.at(&["errors", "0", "extensions", "code"]),
-        Value::from("BAD_USER_INPUT"),
-        "{}",
-        r.body
-    );
-    sg.stop().await;
+    assert_eq!(r.text(), r#"{"data":{"_entities":[{"sku":"apollo-1"}]}}"#);
+
+    tester
+        .entities([Rep::new("Product")], "... on Product { sku }")
+        .execute()
+        .await
+        .assert_error(ExpectedError::any().code("BAD_USER_INPUT"));
 }
 
 #[tokio::test]
 async fn get_requests() {
-    let sg = Subgraph::boot().await;
-    let r = sg
-        .get(
-            &format!(
-                "query={}&variables={}",
-                enc("query($sku: ID!) { product(sku: $sku) { name } }"),
-                enc(r#"{"sku":"artemis-1"}"#)
-            ),
-            &[],
-        )
+    let (http, _) = subgraph();
+    let r = http
+        .get("query($sku: ID!) { product(sku: $sku) { name } }")
+        .variable("sku", "artemis-1")
+        .accept("application/json")
+        .send()
         .await;
-    assert_eq!(r.status, StatusCode::OK);
+    r.assert_status(200);
     assert_eq!(r.content_type(), JSON);
-    assert_eq!(r.body, r#"{"data":{"product":{"name":"Orion Capsule"}}}"#);
+    assert_eq!(r.text(), r#"{"data":{"product":{"name":"Orion Capsule"}}}"#);
 
-    let r = sg
-        .get(
-            &format!(
-                "query={}",
-                enc("mutation { restock(sku: \"apollo-1\", quantity: 1) { stock } }")
-            ),
-            &[(USER_HEADER, "ada")],
-        )
+    let r = http
+        .get(r#"mutation { restock(sku: "apollo-1", quantity: 1) { stock } }"#)
+        .header(USER_HEADER, "ada")
+        .send()
         .await;
-    assert_eq!(r.status, StatusCode::METHOD_NOT_ALLOWED);
-    assert_eq!(r.headers["allow"], "POST");
+    r.assert_status(405);
+    assert_eq!(r.header("allow"), Some("POST"));
     // The mutation did not run.
-    let r = sg
-        .query("{ product(sku: \"apollo-1\") { stock } }", "null", &[])
+    let r = http
+        .post(r#"{ product(sku: "apollo-1") { stock } }"#)
+        .send()
         .await;
-    assert_eq!(r.body, r#"{"data":{"product":{"stock":3}}}"#);
-    sg.stop().await;
+    assert_eq!(r.text(), r#"{"data":{"product":{"stock":3}}}"#);
 }
 
 #[tokio::test]
 async fn both_response_media_types() {
-    let sg = Subgraph::boot().await;
-    let invalid = r#"{"query":"{ product { sku } }"}"#; // missing required argument
-    let r = sg
-        .post(invalid, &[("accept", "application/graphql-response+json")])
-        .await;
-    assert_eq!((r.status, r.content_type()), (StatusCode::BAD_REQUEST, GQL));
-    assert!(!r.has_data(), "{}", r.body);
-    // A request error is 4xx for legacy clients too, labelled
-    // application/graphql-response+json (GraphQL-over-HTTP draft §5.1, §5.4).
-    let r = sg.post(invalid, &[("accept", "application/json")]).await;
-    assert_eq!((r.status, r.content_type()), (StatusCode::BAD_REQUEST, GQL));
-    assert!(!r.has_data(), "{}", r.body);
-    let r = sg.post(invalid, &[]).await;
-    assert_eq!((r.status, r.content_type()), (StatusCode::BAD_REQUEST, GQL));
+    let (http, _) = subgraph();
+    let invalid = "{ product { sku } }"; // missing required argument
+    for accept in [
+        Some("application/graphql-response+json"),
+        Some("application/json"),
+        None,
+    ] {
+        // A request error is 4xx for legacy clients too, labelled
+        // application/graphql-response+json (GraphQL-over-HTTP draft §5.1, §5.4).
+        let mut request = http.post(invalid);
+        if let Some(accept) = accept {
+            request = request.accept(accept);
+        }
+        let mut built = request.build();
+        if accept.is_none() {
+            built.headers_mut().remove("accept");
+        }
+        let r = http.send(built).await;
+        assert_eq!(
+            (r.status(), r.content_type()),
+            (StatusCode::BAD_REQUEST, GQL)
+        );
+        r.graphql().assert_request_error();
+    }
 
-    let ok = r#"{"query":"{ product(sku: \"apollo-1\") { sku } }"}"#;
+    let ok = r#"{ product(sku: "apollo-1") { sku } }"#;
     for (accept, ct) in [
         ("application/graphql-response+json", GQL),
         ("application/json", JSON),
@@ -372,31 +239,77 @@ async fn both_response_media_types() {
             GQL,
         ),
     ] {
-        let r = sg.post(ok, &[("accept", accept)]).await;
-        assert_eq!((r.status, r.content_type()), (StatusCode::OK, ct));
+        let r = http.post(ok).accept(accept).send().await;
+        assert_eq!((r.status(), r.content_type()), (StatusCode::OK, ct));
     }
 
-    let r = sg
-        .post("{", &[("accept", "application/graphql-response+json")])
-        .await;
-    assert_eq!((r.status, r.content_type()), (StatusCode::BAD_REQUEST, GQL));
-    let r = sg.post(ok, &[("accept", "text/plain")]).await;
-    assert_eq!(r.status, StatusCode::NOT_ACCEPTABLE);
-    sg.stop().await;
+    let r = http.post(ok).raw_body("{").send().await;
+    assert_eq!(
+        (r.status(), r.content_type()),
+        (StatusCode::BAD_REQUEST, GQL)
+    );
+    http.post(ok)
+        .accept("text/plain")
+        .send()
+        .await
+        .assert_status(406);
 }
 
 #[tokio::test]
 async fn health_and_routing() {
-    let sg = Subgraph::boot().await;
-    let req = Request::get(format!("http://{}/health", sg.addr))
-        .body(Full::default())
+    let (http, _) = subgraph();
+    let health = http
+        .send(http::Request::get("/health").body(Body::empty()).unwrap())
+        .await;
+    assert_eq!(health.text(), "ok");
+    let missing = http
+        .send(http::Request::get("/nope").body(Body::empty()).unwrap())
+        .await;
+    missing.assert_status(404);
+}
+
+/// `serve` on a real loopback socket: one query and the health probe over
+/// HTTP/1.1, then a graceful shutdown.
+#[tokio::test]
+async fn serves_over_loopback() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(serve(listener, Inventory::seeded(), async {
+        let _ = rx.await;
+    }));
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<bytes::Bytes>>();
+    let request = hyper::Request::post(format!("http://{addr}/graphql"))
+        .header("content-type", "application/json")
+        .header("accept", "application/graphql-response+json")
+        .body(Full::from(
+            r#"{"query":"{ product(sku: \"apollo-1\") { name } }"}"#,
+        ))
         .unwrap();
-    assert_eq!(sg.send(req).await.body, "ok");
-    let req = Request::get(format!("http://{}/nope", sg.addr))
-        .body(Full::default())
+    let response = client.request(request).await.expect("HTTP request");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], GQL);
+    // hyper frames the (exactly sized) body with a length.
+    assert!(response.headers().contains_key("content-length"));
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        &body[..],
+        br#"{"data":{"product":{"name":"Lunar Module"}}}"#
+    );
+    let health = client
+        .request(
+            hyper::Request::get(format!("http://{addr}/health"))
+                .body(Full::default())
+                .unwrap(),
+        )
+        .await
         .unwrap();
-    assert_eq!(sg.send(req).await.status, StatusCode::NOT_FOUND);
-    sg.stop().await;
+    let body = health.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], b"ok");
+    let _ = tx.send(());
+    task.await.unwrap().unwrap();
 }
 
 /// Compose the subgraph's `_service { sdl }` with Apollo's `rover` into a
@@ -406,20 +319,14 @@ async fn health_and_routing() {
 #[tokio::test]
 #[ignore = "requires the `rover` CLI and network access to download composition"]
 async fn rover_composes() {
-    let sg = Subgraph::boot().await;
-    let r = sg.query("{ _service { sdl } }", "null", &[]).await;
-    let sdl = r
-        .at(&["data", "_service", "sdl"])
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let tester = Tester::new(artemis_example_subgraph::server(&Inventory::seeded()).unwrap());
+    let sdl = tester.service_sdl().await;
     let dir = std::env::temp_dir().join(format!("artemis-example-compose-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let sdl_path = dir.join("inventory.graphql");
     std::fs::write(&sdl_path, sdl).expect("write sdl");
     let config = format!(
-        "federation_version: =2.3.2\nsubgraphs:\n  inventory:\n    routing_url: http://{}/graphql\n    schema:\n      file: {}\n",
-        sg.addr,
+        "federation_version: =2.3.2\nsubgraphs:\n  inventory:\n    routing_url: http://127.0.0.1:4001/graphql\n    schema:\n      file: {}\n",
         sdl_path.display()
     );
     let config_path = dir.join("supergraph.yaml");
@@ -443,5 +350,4 @@ async fn rover_composes() {
     let supergraph = String::from_utf8_lossy(&output.stdout);
     assert!(supergraph.contains("join__Graph"));
     assert!(supergraph.contains("INVENTORY"));
-    sg.stop().await;
 }
