@@ -92,8 +92,9 @@ tokio::runtime::Runtime::new().unwrap().block_on(async {
 });
 ```
 
-In an axum app, `ws.handler()` is the route handler: `get(ws.handler())`
-(see the `artemis-axum` crate docs and `examples/subgraph/src/main.rs`).
+`GraphQLWs` is a `tower::Service`: mount it at its own route with
+`Router::route_service("/graphql/ws", ws)` (see `routes` in
+`examples/subgraph/src/lib.rs`).
 
 ## Over SSE
 
