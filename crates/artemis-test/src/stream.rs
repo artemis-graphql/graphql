@@ -216,12 +216,12 @@ impl TestStream {
     }
 
     /// Every remaining payload of an incremental response, and their merge
-    /// into the complete result (see [`merge_incremental`]).
+    /// into the complete result (see [`crate::merge_incremental`]).
     ///
     /// # Panics
     ///
     /// If the payloads are not a well-formed incremental response (see
-    /// [`merge_incremental`]); the message shows them.
+    /// [`crate::merge_incremental`]); the message shows them.
     #[track_caller]
     pub fn collect_incremental(self) -> impl Future<Output = Incremental> {
         let location = std::panic::Location::caller();
