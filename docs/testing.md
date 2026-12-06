@@ -66,16 +66,22 @@ whole list in order.
   the protocol and merges the payloads. `next_ready()`, `drain_ready()`
   and `assert_nothing_ready()` poll without waiting, so a test can check
   that nothing was sent before an event, with no timers (see
-  [subscriptions](subscriptions.md)).
+  [subscriptions](subscriptions.md)). `assert_nothing_ready()` also fails
+  when the stream has ended: "nothing yet" means still open.
 - `block_on` is a dependency-free executor for plain `#[test]` functions.
-  The core, dataloader and server crates need no runtime. Everything also
-  works with `.await` under `#[tokio::test]`.
+  Calls may nest. It panics instead of hanging when the future is pending
+  and nothing holds its waker any more (it can never complete). The core,
+  dataloader and server crates need no runtime. Everything also works with
+  `.await` under `#[tokio::test]`.
 - With the `axum` feature, `http::HttpTester` wraps any `artemis-axum`
   service or axum `Router`. It provides `post`/`get` builders, status and
   header assertions, `graphql()` to decode the body, `sse_responses()`,
-  `sse()` for reading events as they arrive, and `multipart()`. With the
+  `sse()` for reading events as they arrive, and `multipart()`. The SSE
+  and multipart readers fail on a body that is cut short, lacks its
+  `complete` event or close delimiter, or has anything after it. With the
   `ws` feature, `ws::WsClient` speaks `graphql-transport-ws` over an
-  in-memory socket.
+  in-memory socket that checks every frame the server writes against the
+  protocol and fails the test on the first violation.
 
 The three examples' tests use all of this. `examples/subgraph/tests`
 cover the HTTP, SSE and WebSocket paths in process. The equivalence tests

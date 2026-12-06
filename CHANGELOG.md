@@ -37,7 +37,8 @@ will contain the following.
 - `artemis-test`: in-process requests and assertions with typed
   extraction, federation helpers, deterministic stream collection, an
   incremental payload merge, a dependency-free `block_on`, and in-process
-  HTTP, SSE, multipart and WebSocket clients (features `axum`, `ws`).
+  HTTP, SSE, multipart and WebSocket clients that check the protocols they
+  read (features `axum`, `ws`).
 - Guides under `docs/`, compiled as doc tests, and a README per crate.
 - Package metadata for publishing (except the licence, see
   `RELEASING.md`), a documentation build and a 1.88 MSRV check in CI.

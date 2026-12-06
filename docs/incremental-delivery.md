@@ -54,9 +54,13 @@ block_on(async {
 ```
 
 `collect_incremental` also checks the protocol. It fails if `hasNext` is
-wrong, an id is unknown or never completed, or `data` appears after the
-first payload. `artemis_test::merge_incremental` does the same check and
-merge for payloads from anywhere, for example a multipart HTTP body.
+wrong or a payload follows `hasNext: false`; an id is unknown, announced
+twice, never completed, or used after it completed; the initial payload
+carries `incremental` or `completed` entries; a later payload carries
+`data` or top-level `errors`; a field is delivered twice; or an id is
+announced at a path that is not in the data.
+`artemis_test::merge_incremental` does the same check and merge for
+payloads from anywhere, for example a multipart HTTP body.
 
 ## Over HTTP
 

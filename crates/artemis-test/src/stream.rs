@@ -49,6 +49,40 @@ use crate::response::TestResponse;
 pub struct TestStream {
     inner: ResponseStream,
     seen: usize,
+    observed: Observed,
+}
+
+/// What the test has seen of the stream (spec/TestStream.tla).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Observed {
+    /// No end seen yet: the stream may still yield.
+    Open,
+    /// The stream returned `None`, or was closed.
+    Ended,
+}
+
+/// One observation of the stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Polled {
+    /// A poll returned a response.
+    Item,
+    /// A poll returned `None`.
+    End,
+    /// A poll returned `Pending`.
+    Pending,
+    /// [`TestStream::close`].
+    Close,
+}
+
+/// The only place the observation changes. A response or `Pending` after
+/// the end is a stream that is not fused (`ResponseStream` is): reported.
+pub(crate) fn observe(observed: Observed, polled: Polled) -> Result<Observed, &'static str> {
+    match (observed, polled) {
+        (Observed::Open, Polled::Item | Polled::Pending) => Ok(Observed::Open),
+        (Observed::Open | Observed::Ended, Polled::End | Polled::Close) => Ok(Observed::Ended),
+        (Observed::Ended, Polled::Item) => Err("the stream yielded a response after it ended"),
+        (Observed::Ended, Polled::Pending) => Err("the stream was pending after it ended"),
+    }
 }
 
 impl std::fmt::Debug for TestStream {
@@ -56,6 +90,7 @@ impl std::fmt::Debug for TestStream {
         f.debug_struct("TestStream")
             .field("seen", &self.seen)
             .field("finished", &self.inner.is_finished())
+            .field("observed", &self.observed)
             .finish()
     }
 }
@@ -63,27 +98,40 @@ impl std::fmt::Debug for TestStream {
 impl TestStream {
     /// Wrap a response stream.
     pub fn new(inner: ResponseStream) -> Self {
-        Self { inner, seen: 0 }
+        Self {
+            inner,
+            seen: 0,
+            observed: Observed::Open,
+        }
+    }
+
+    /// Poll the stream and record what was seen.
+    fn poll_inner(&mut self, cx: &mut Context<'_>) -> Poll<Option<TestResponse>> {
+        let poll = Pin::new(&mut self.inner).poll_next(cx);
+        let polled = match &poll {
+            Poll::Ready(Some(_)) => Polled::Item,
+            Poll::Ready(None) => Polled::End,
+            Poll::Pending => Polled::Pending,
+        };
+        match observe(self.observed, polled) {
+            Ok(observed) => self.observed = observed,
+            Err(e) => panic!("{e} (after {} responses)", self.seen),
+        }
+        if polled == Polled::Item {
+            self.seen += 1;
+        }
+        poll.map(|r| r.map(TestResponse::new))
     }
 
     /// The next response, or `None` once the stream has ended.
     pub async fn next(&mut self) -> Option<TestResponse> {
-        let next = self.inner.next().await.map(TestResponse::new);
-        self.seen += usize::from(next.is_some());
-        next
+        std::future::poll_fn(|cx| self.poll_inner(cx)).await
     }
 
     /// Poll once without waiting: `Ready(Some)` if a response is ready
     /// now, `Ready(None)` if the stream has ended, `Pending` otherwise.
     pub fn poll_ready(&mut self) -> Poll<Option<TestResponse>> {
-        let mut cx = Context::from_waker(Waker::noop());
-        let poll = Pin::new(&mut self.inner)
-            .poll_next(&mut cx)
-            .map(|r| r.map(TestResponse::new));
-        if let Poll::Ready(Some(_)) = poll {
-            self.seen += 1;
-        }
-        poll
+        self.poll_inner(&mut Context::from_waker(Waker::noop()))
     }
 
     /// The next response if one is ready now (`None` if none is ready or
@@ -104,13 +152,15 @@ impl TestStream {
         out
     }
 
-    /// Assert that no response is ready now (an event that should produce
-    /// nothing, or nothing published yet). Responses that were ready are
-    /// consumed.
+    /// Assert that no response is ready now and the stream is still open
+    /// (an event that should produce nothing, or nothing published yet).
+    /// Responses that were ready are consumed.
     ///
     /// # Panics
     ///
-    /// Showing the responses that were ready.
+    /// Showing the responses that were ready; or if the stream has ended
+    /// (a stream that ended where it should have stayed open is not
+    /// "nothing ready").
     #[track_caller]
     pub fn assert_nothing_ready(&mut self) -> &mut Self {
         let ready = self.drain_ready();
@@ -119,6 +169,12 @@ impl TestStream {
                 "expected no response to be ready, got {}:\n{}",
                 ready.len(),
                 render(&ready)
+            );
+        }
+        if self.observed == Observed::Ended {
+            panic!(
+                "expected no response to be ready on an open stream, but the stream ended (after {} responses)",
+                self.seen
             );
         }
         self
@@ -179,6 +235,7 @@ impl TestStream {
     /// dropped).
     pub fn close(&mut self) {
         self.inner.close();
+        self.observed = observe(self.observed, Polled::Close).unwrap_or(Observed::Ended);
     }
 
     /// `true` once the stream has ended or been closed.
@@ -201,13 +258,7 @@ impl Stream for TestStream {
     type Item = TestResponse;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<TestResponse>> {
-        let poll = Pin::new(&mut self.inner)
-            .poll_next(cx)
-            .map(|r| r.map(TestResponse::new));
-        if let Poll::Ready(Some(_)) = poll {
-            self.seen += 1;
-        }
-        poll
+        self.poll_inner(cx)
     }
 }
 
@@ -238,4 +289,37 @@ pub(crate) fn render(responses: &[TestResponse]) -> String {
         out.push_str("  (nothing)\n");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// spec/TestStream.tla's observation, row by row.
+    #[test]
+    fn observe_agrees_with_the_model_on_every_pair() {
+        use Observed::{Ended, Open};
+        use Polled::{Close, End, Item, Pending};
+        let rows: [(Observed, Polled, Result<Observed, &str>); 8] = [
+            (Open, Item, Ok(Open)),
+            (Open, Pending, Ok(Open)),
+            (Open, End, Ok(Ended)),
+            (Open, Close, Ok(Ended)),
+            (Ended, End, Ok(Ended)),
+            (Ended, Close, Ok(Ended)),
+            (
+                Ended,
+                Item,
+                Err("the stream yielded a response after it ended"),
+            ),
+            (Ended, Pending, Err("the stream was pending after it ended")),
+        ];
+        for (observed, polled, expected) in rows {
+            assert_eq!(
+                observe(observed, polled),
+                expected,
+                "{observed:?} x {polled:?}"
+            );
+        }
+    }
 }

@@ -302,6 +302,11 @@ where
         let request = self.accept("multipart/mixed");
         async move {
             let response = request.send().await;
+            if response.status != StatusCode::OK {
+                panic!(
+                    "expected status 200 for a multipart response (at {location}), got {response:?}"
+                );
+            }
             let parts = response.multipart_parts_at(location);
             incremental_or_panic(parts, location)
         }
@@ -413,15 +418,37 @@ impl HttpResponse {
         }
     }
 
+    /// The events and comments of a `text/event-stream` body, in order.
+    fn sse_items(&self) -> Result<Vec<SseItem>, String> {
+        let mut decoder = SseDecoder::default();
+        decoder.push(&self.body);
+        let mut items = Vec::new();
+        while let Some(item) = decoder.next_item()? {
+            items.push(item);
+        }
+        decoder.finish()?;
+        Ok(items)
+    }
+
     /// The events of a `text/event-stream` body (keep-alive comments
     /// skipped).
+    ///
+    /// # Panics
+    ///
+    /// If the body ends inside an event (the stream was cut) or an event
+    /// is not UTF-8.
+    #[track_caller]
     pub fn sse_events(&self) -> Vec<SseEvent> {
-        let mut events = Vec::new();
-        let mut buf = self.text().to_owned();
-        while let Some(e) = take_event(&mut buf) {
-            events.extend(e);
+        match self.sse_items() {
+            Ok(items) => items
+                .into_iter()
+                .filter_map(|i| match i {
+                    SseItem::Event(e) => Some(e),
+                    SseItem::Comment => None,
+                })
+                .collect(),
+            Err(e) => panic!("{e}: {self:?}"),
         }
-        events
     }
 
     /// The GraphQL responses of a GraphQL-over-SSE body: the `next`
@@ -429,17 +456,36 @@ impl HttpResponse {
     ///
     /// # Panics
     ///
-    /// If an event is neither `next` nor a final `complete`, or its data is
-    /// not a GraphQL response.
+    /// Unless the body is a whole GraphQL-over-SSE stream (spec/SseReader.tla):
+    /// `next` events (and comments), then `complete`, then nothing; also if
+    /// the body ends inside an event, or an event's data is not a GraphQL
+    /// response.
     #[track_caller]
     pub fn sse_responses(&self) -> Vec<TestResponse> {
-        let events = self.sse_events();
+        let items = match self.sse_items() {
+            Ok(items) => items,
+            Err(e) => panic!("{e}: {self:?}"),
+        };
+        let mut state = SseState::Open;
         let mut out = Vec::new();
-        for (i, e) in events.iter().enumerate() {
-            match e.event.as_deref() {
-                Some("next") => out.push(e.graphql()),
-                Some("complete") if i + 1 == events.len() => {}
-                _ => panic!("unexpected event {i} {e:?} in {self:?}"),
+        for (i, item) in items
+            .iter()
+            .chain(std::iter::once(&SseItem::Comment))
+            .enumerate()
+        {
+            let input = if i == items.len() {
+                SseInput::End
+            } else {
+                SseInput::of(item)
+            };
+            state = match sse_transition(state, input) {
+                Ok(next) => next,
+                Err(e) => panic!("{e} (item {i}): {self:?}"),
+            };
+            if let SseItem::Event(e) = item
+                && input == SseInput::Next
+            {
+                out.push(e.graphql());
             }
         }
         out
@@ -470,11 +516,104 @@ impl SseEvent {
     }
 }
 
-/// Take one event (or a comment, as `Some(None)`) off the front of `buf`.
-#[allow(clippy::option_option)] // `Some(None)`: a comment
-fn take_event(buf: &mut String) -> Option<Option<SseEvent>> {
-    let end = buf.find("\n\n")?;
-    let raw: String = buf.drain(..end + 2).collect();
+/// An event or a comment (a block of `:` lines, or of fields this reader
+/// ignores) of an event stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SseItem {
+    Event(SseEvent),
+    Comment,
+}
+
+/// Splits event stream bytes into items. Bytes are buffered until a blank
+/// line ends the block, so a frame boundary may fall anywhere, inside a
+/// line or a multi-byte character (E-3).
+#[derive(Debug, Default)]
+struct SseDecoder {
+    buf: Vec<u8>,
+}
+
+impl SseDecoder {
+    fn push(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+
+    /// The next complete item, if the buffer holds one.
+    fn next_item(&mut self) -> Result<Option<SseItem>, String> {
+        let Some(end) = self.buf.windows(2).position(|w| w == b"\n\n") else {
+            return Ok(None);
+        };
+        let raw: Vec<u8> = self.buf.drain(..end + 2).collect();
+        let raw = String::from_utf8(raw).map_err(|e| format!("an event is not UTF-8 ({e})"))?;
+        Ok(Some(parse_block(&raw)))
+    }
+
+    /// The body ended: nothing may be left (E-1: an event cut off by the
+    /// end of the body).
+    fn finish(&self) -> Result<(), String> {
+        if self.buf.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "the body ends inside an event ({:?} left)",
+                String::from_utf8_lossy(&self.buf)
+            ))
+        }
+    }
+}
+
+/// Where a GraphQL-over-SSE stream is (spec/SseReader.tla).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SseState {
+    /// Before `complete`.
+    Open,
+    /// `complete` was read; only the end of the body may follow.
+    Completed,
+    /// The body ended after `complete`.
+    Ended,
+}
+
+/// What the reader gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SseInput {
+    /// A comment (the opening one, keep-alives).
+    Comment,
+    Next,
+    Complete,
+    /// Any other event.
+    Other,
+    /// The end of the body (at an event boundary; a cut inside an event is
+    /// the decoder's error).
+    End,
+}
+
+impl SseInput {
+    fn of(item: &SseItem) -> Self {
+        match item {
+            SseItem::Comment => Self::Comment,
+            SseItem::Event(e) => match e.event.as_deref() {
+                Some("next") => Self::Next,
+                Some("complete") => Self::Complete,
+                _ => Self::Other,
+            },
+        }
+    }
+}
+
+/// The only place the stream's state changes.
+pub(crate) fn sse_transition(state: SseState, input: SseInput) -> Result<SseState, &'static str> {
+    match (state, input) {
+        (SseState::Open, SseInput::Comment | SseInput::Next) => Ok(SseState::Open),
+        (SseState::Open, SseInput::Complete) => Ok(SseState::Completed),
+        (SseState::Open, SseInput::Other) => Err("an event that is neither `next` nor `complete`"),
+        (SseState::Open, SseInput::End) => Err("the body ended without `complete`"),
+        (SseState::Completed, SseInput::End) => Ok(SseState::Ended),
+        (SseState::Completed, _) => Err("something after `complete`"),
+        (SseState::Ended, _) => Err("the body already ended"),
+    }
+}
+
+/// Parse one block (up to and including its blank line).
+fn parse_block(raw: &str) -> SseItem {
     let mut event = None;
     let mut data: Option<String> = None;
     for line in raw.lines() {
@@ -496,12 +635,12 @@ fn take_event(buf: &mut String) -> Option<Option<SseEvent>> {
         }
     }
     if event.is_none() && data.is_none() {
-        return Some(None);
+        return SseItem::Comment;
     }
-    Some(Some(SseEvent {
+    SseItem::Event(SseEvent {
         event,
         data: data.unwrap_or_default(),
-    }))
+    })
 }
 
 /// An event stream being read as it arrives.
@@ -509,7 +648,9 @@ pub struct SseStream {
     status: StatusCode,
     headers: HeaderMap,
     body: Body,
-    buf: String,
+    decoder: SseDecoder,
+    /// The GraphQL-over-SSE state, for `next_response`.
+    state: SseState,
 }
 
 impl fmt::Debug for SseStream {
@@ -527,7 +668,8 @@ impl SseStream {
             status: parts.status,
             headers: parts.headers,
             body,
-            buf: String::new(),
+            decoder: SseDecoder::default(),
+            state: SseState::Open,
         }
     }
 
@@ -541,39 +683,70 @@ impl SseStream {
         &self.headers
     }
 
-    /// The next event (keep-alive comments skipped), or `None` once the
-    /// body ends.
-    pub async fn next_event(&mut self) -> Option<SseEvent> {
+    /// The next item, or `None` once the body ends.
+    async fn next_item(&mut self) -> Option<SseItem> {
         loop {
-            match take_event(&mut self.buf) {
-                Some(Some(e)) => return Some(e),
-                Some(None) => continue,
-                None => {}
+            match self.decoder.next_item() {
+                Ok(Some(item)) => return Some(item),
+                Ok(None) => {}
+                Err(e) => panic!("{e} ({} event stream)", self.status),
             }
-            let frame = self.body.frame().await?.expect("reading the event stream");
-            if let Ok(data) = frame.into_data() {
-                self.buf
-                    .push_str(std::str::from_utf8(&data).expect("a UTF-8 event stream"));
+            let Some(frame) = self.body.frame().await else {
+                if let Err(e) = self.decoder.finish() {
+                    panic!("{e} ({} event stream)", self.status);
+                }
+                return None;
+            };
+            if let Ok(data) = frame.expect("reading the event stream").into_data() {
+                self.decoder.push(&data);
             }
         }
     }
 
-    /// The next GraphQL response (`next` event), or `None` at `complete` or
-    /// the end of the body.
+    /// The next event (keep-alive comments skipped), or `None` once the
+    /// body ends.
     ///
     /// # Panics
     ///
-    /// On another event, or data that is not a GraphQL response.
+    /// If the body ends inside an event, or an event is not UTF-8.
+    pub async fn next_event(&mut self) -> Option<SseEvent> {
+        loop {
+            match self.next_item().await? {
+                SseItem::Event(e) => return Some(e),
+                SseItem::Comment => {}
+            }
+        }
+    }
+
+    /// The next GraphQL response (`next` event), or `None` at `complete`
+    /// (and at the end of the body after it).
+    ///
+    /// # Panics
+    ///
+    /// If the body ends without `complete` (the stream was cut, or the
+    /// response is not an event stream), on anything after `complete`, on
+    /// another event, or on data that is not a GraphQL response.
     pub async fn next_response(&mut self) -> Option<TestResponse> {
-        let event = self.next_event().await?;
-        match event.event.as_deref() {
-            Some("next") => Some(event.graphql()),
-            Some("complete") => None,
-            _ => panic!("unexpected event {event:?}"),
+        loop {
+            let item = self.next_item().await;
+            let input = item.as_ref().map_or(SseInput::End, SseInput::of);
+            self.state = match sse_transition(self.state, input) {
+                Ok(state) => state,
+                Err(e) => panic!("{e}: {} event stream, got {item:?}", self.status),
+            };
+            match (input, item) {
+                (SseInput::Next, Some(SseItem::Event(e))) => return Some(e.graphql()),
+                (SseInput::Complete | SseInput::End, _) => return None,
+                _ => {}
+            }
         }
     }
 
     /// Every remaining event, until the body ends.
+    ///
+    /// # Panics
+    ///
+    /// As [`next_event`](Self::next_event).
     pub async fn rest(mut self) -> Vec<SseEvent> {
         let mut out = Vec::new();
         while let Some(e) = self.next_event().await {
@@ -676,23 +849,113 @@ mod tests {
 
     #[test]
     fn sse_events() {
-        let mut buf = ":\n\nevent: next\ndata: {}\n\nevent: complete\ndata:\n\n".to_owned();
-        assert_eq!(take_event(&mut buf), Some(None));
+        let mut d = SseDecoder::default();
+        d.push(b":\n\nevent: next\ndata: {}\n\nevent: complete\ndata:\n\n");
+        assert_eq!(d.next_item(), Ok(Some(SseItem::Comment)));
         assert_eq!(
-            take_event(&mut buf),
-            Some(Some(SseEvent {
+            d.next_item(),
+            Ok(Some(SseItem::Event(SseEvent {
                 event: Some("next".into()),
                 data: "{}".into()
-            }))
+            })))
         );
         assert_eq!(
-            take_event(&mut buf),
-            Some(Some(SseEvent {
+            d.next_item(),
+            Ok(Some(SseItem::Event(SseEvent {
                 event: Some("complete".into()),
                 data: String::new()
-            }))
+            })))
         );
-        assert_eq!(take_event(&mut buf), None);
+        assert_eq!(d.next_item(), Ok(None));
+        assert_eq!(d.finish(), Ok(()));
+        d.push(b"event: ne");
+        assert_eq!(d.next_item(), Ok(None));
+        assert_eq!(
+            d.finish(),
+            Err("the body ends inside an event (\"event: ne\" left)".to_owned())
+        );
+    }
+
+    /// spec/SseReader.tla's reader, row by row: every (state, input) pair.
+    #[test]
+    fn sse_transition_agrees_with_the_model_on_every_pair() {
+        use SseInput::{Comment, Complete, End, Next, Other};
+        use SseState::{Completed, Ended, Open};
+        let rows: [(SseState, SseInput, Result<SseState, ()>); 15] = [
+            (Open, Comment, Ok(Open)),
+            (Open, Next, Ok(Open)),
+            (Open, Complete, Ok(Completed)),
+            (Open, Other, Err(())),
+            (Open, End, Err(())),
+            (Completed, Comment, Err(())),
+            (Completed, Next, Err(())),
+            (Completed, Complete, Err(())),
+            (Completed, Other, Err(())),
+            (Completed, End, Ok(Ended)),
+            (Ended, Comment, Err(())),
+            (Ended, Next, Err(())),
+            (Ended, Complete, Err(())),
+            (Ended, Other, Err(())),
+            (Ended, End, Err(())),
+        ];
+        for (state, input, expected) in rows {
+            assert_eq!(
+                sse_transition(state, input).map_err(|_| ()),
+                expected,
+                "{state:?} x {input:?}"
+            );
+        }
+    }
+
+    /// Every way a real GraphQL-over-SSE body can end early is reported:
+    /// cut at each byte, the body is refused unless it is whole; split
+    /// into two frames at each byte, it reads the same.
+    #[test]
+    fn a_body_cut_anywhere_is_refused_and_split_anywhere_is_read() {
+        let body = ":\n\nevent: next\ndata: {\"data\":{\"a\":\"é\"}}\n\n:\n\nevent: next\ndata: {\"data\":{\"a\":2}}\n\nevent: complete\ndata:\n\n".as_bytes();
+        let response = |bytes: &[u8]| HttpResponse {
+            status: StatusCode::OK,
+            headers: HeaderMap::new(),
+            body: Bytes::copy_from_slice(bytes),
+        };
+        assert_eq!(response(body).sse_responses().len(), 2);
+        for cut in 0..body.len() {
+            let r = response(&body[..cut]);
+            let refused = std::panic::catch_unwind(|| r.sse_responses()).is_err();
+            assert!(refused, "a body cut after {cut} bytes was accepted");
+        }
+        for split in 0..=body.len() {
+            let mut d = SseDecoder::default();
+            d.push(&body[..split]);
+            let mut items = Vec::new();
+            while let Some(i) = d.next_item().unwrap() {
+                items.push(i);
+            }
+            d.push(&body[split..]);
+            while let Some(i) = d.next_item().unwrap() {
+                items.push(i);
+            }
+            d.finish().unwrap();
+            assert_eq!(items.len(), 5, "split at {split}");
+        }
+    }
+
+    /// The same for `multipart/mixed`: a body cut before its close
+    /// delimiter is refused.
+    #[test]
+    fn a_multipart_body_cut_anywhere_is_refused() {
+        let body = "\r\n---\r\nContent-Type: application/json; charset=utf-8\r\n\r\n{\"data\":{\"a\":1},\"pending\":[{\"id\":\"0\",\"path\":[]}],\"hasNext\":true}\r\n---\r\nContent-Type: application/json; charset=utf-8\r\n\r\n{\"incremental\":[{\"id\":\"0\",\"data\":{\"b\":2}}],\"completed\":[{\"id\":\"0\"}],\"hasNext\":false}\r\n-----\r\n";
+        let ct = "multipart/mixed; boundary=\"-\"";
+        assert_eq!(parse_multipart(ct, body).unwrap().len(), 2);
+        // The close delimiter is complete once its two dashes are there;
+        // the CRLF after it is optional (RFC 2046 §5.1.1), half of it is
+        // not (anything else after the close delimiter is refused: the
+        // server writes nothing after it).
+        let whole = body.len() - 2;
+        for cut in 0..body.len() {
+            let accepted = parse_multipart(ct, &body[..cut]).is_ok();
+            assert_eq!(accepted, cut == whole, "a body cut after {cut} bytes");
+        }
     }
 
     #[test]

@@ -34,6 +34,7 @@
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::fmt;
+use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
@@ -47,6 +48,8 @@ use futures_sink::Sink;
 use crate::decode::{error_from_value, response_from_value};
 use crate::response::TestResponse;
 
+mod check;
+
 #[derive(Default)]
 struct Shared {
     to_server: VecDeque<Message>,
@@ -55,6 +58,26 @@ struct Shared {
     server_gone: bool,
     server_reader: Option<Waker>,
     client_reader: Option<Waker>,
+    /// The protocol checker (spec/WsClient.tla): sees every read and write
+    /// in the order the server did them.
+    checker: check::Checker,
+    /// Messages pushed to the client so far.
+    sent: usize,
+    /// The first violation: the index of the message it was found at, and
+    /// the description with the transcript.
+    violation: Option<(usize, String)>,
+    /// Operation ids the client sent `subscribe` for.
+    subscribed: std::collections::HashSet<String>,
+}
+
+impl Shared {
+    fn push_to_client(&mut self, message: Message) {
+        self.to_client.push_back(message);
+        self.sent += 1;
+        if let Some(w) = self.client_reader.take() {
+            w.wake();
+        }
+    }
 }
 
 type Socket = Arc<Mutex<Shared>>;
@@ -77,6 +100,16 @@ impl Stream for ServerEnd {
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let mut s = lock(&self.0);
         if let Some(m) = s.to_server.pop_front() {
+            let answering = s.checker.answers_peer_close();
+            s.checker.read(&m);
+            // axum's WebSocket (tungstenite) answers a close frame by
+            // itself when it reads one and has not sent its own: echo it.
+            if let Message::Close(frame) = &m
+                && !answering
+                && s.checker.answers_peer_close()
+            {
+                s.push_to_client(Message::Close(frame.clone().map(answer)));
+            }
             return Poll::Ready(Some(Ok(m)));
         }
         if s.client_gone {
@@ -103,10 +136,17 @@ impl Sink<Message> for ServerEnd {
         if s.client_gone {
             return Err(Gone);
         }
-        s.to_client.push_back(item);
-        if let Some(w) = s.client_reader.take() {
-            w.wake();
+        if let Err(e) = s.checker.write(&item)
+            && s.violation.is_none()
+        {
+            let at = s.sent;
+            let message = format!(
+                "graphql-transport-ws violation by the server: {e}\n{}",
+                s.checker.transcript()
+            );
+            s.violation = Some((at, message));
         }
+        s.push_to_client(item);
         Ok(())
     }
 
@@ -170,6 +210,8 @@ pub struct WsClient {
     /// arrival order.
     stash: VecDeque<WsMessage>,
     task: Option<tokio::task::JoinHandle<()>>,
+    /// Messages taken off the socket so far.
+    received: usize,
 }
 
 impl fmt::Debug for WsClient {
@@ -213,6 +255,7 @@ impl WsClient {
             socket,
             stash: VecDeque::new(),
             task: Some(task),
+            received: 0,
         }
     }
 
@@ -224,6 +267,9 @@ impl WsClient {
     /// Send any WebSocket message.
     pub fn send_message(&self, message: Message) {
         let mut s = lock(&self.socket);
+        if let check::ClientMsg::Subscribe(id) = check::classify_client(&message) {
+            s.subscribed.insert(id);
+        }
         if s.client_gone {
             return;
         }
@@ -244,29 +290,53 @@ impl WsClient {
 
     /// The next message, or `None` once the server's end is gone and every
     /// message was read.
+    ///
+    /// # Panics
+    ///
+    /// On a message the server may not send at that point of the
+    /// protocol (see [`WsClient`]); the message shows the transcript.
     pub async fn recv(&mut self) -> Option<WsMessage> {
         if let Some(m) = self.stash.pop_front() {
             return Some(m);
         }
-        std::future::poll_fn(|cx| {
-            let mut s = lock(&self.socket);
-            if let Some(m) = s.to_client.pop_front() {
-                return Poll::Ready(Some(convert(m)));
+        std::future::poll_fn(|cx| self.poll_socket(cx)).await
+    }
+
+    /// Take the next message off the socket, checking it.
+    fn poll_socket(&mut self, cx: &mut Context<'_>) -> Poll<Option<WsMessage>> {
+        let mut s = lock(&self.socket);
+        if let Some(m) = s.to_client.pop_front() {
+            let index = self.received;
+            self.received += 1;
+            if let Some((at, violation)) = &s.violation
+                && *at == index
+            {
+                let violation = violation.clone();
+                drop(s);
+                panic!("{violation}");
             }
-            if s.server_gone {
-                return Poll::Ready(None);
-            }
-            s.client_reader = Some(cx.waker().clone());
-            Poll::Pending
-        })
-        .await
+            return Poll::Ready(Some(convert(m)));
+        }
+        if s.server_gone {
+            return Poll::Ready(None);
+        }
+        s.client_reader = Some(cx.waker().clone());
+        Poll::Pending
     }
 
     /// The next message if one was sent already (no waiting).
+    ///
+    /// # Panics
+    ///
+    /// As [`recv`](Self::recv).
     pub fn try_recv(&mut self) -> Option<WsMessage> {
-        self.stash
-            .pop_front()
-            .or_else(|| lock(&self.socket).to_client.pop_front().map(convert))
+        if let Some(m) = self.stash.pop_front() {
+            return Some(m);
+        }
+        match self.poll_socket(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(m) => m,
+            Poll::Pending => None,
+        }
     }
 
     /// The next text message, as a string (a close frame as
@@ -337,25 +407,30 @@ impl WsClient {
     ///
     /// # Panics
     ///
-    /// On a message for `id` that is not a well-formed `next`, `error` or
-    /// `complete`.
-    pub async fn next_for(&mut self, id: &str) -> Result<Option<TestResponse>, OperationError> {
+    /// If this client never sent `subscribe` for `id` (nothing could
+    /// arrive: it would wait for ever); on a message for `id` that is not a
+    /// well-formed `next`, `error` or `complete`; as [`recv`](Self::recv).
+    #[track_caller]
+    pub fn next_for(
+        &mut self,
+        id: &str,
+    ) -> impl Future<Output = Result<Option<TestResponse>, OperationError>> + '_ {
+        if !lock(&self.socket).subscribed.contains(id) {
+            panic!("next_for({id:?}): this client never subscribed operation {id:?}");
+        }
+        let id = id.to_owned();
+        async move { self.next_for_subscribed(&id).await }
+    }
+
+    async fn next_for_subscribed(
+        &mut self,
+        id: &str,
+    ) -> Result<Option<TestResponse>, OperationError> {
         let mut skipped = Vec::new();
         let result = loop {
-            let message = std::future::poll_fn(|cx| {
-                let mut s = lock(&self.socket);
-                if let Some(m) = s.to_client.pop_front() {
-                    return Poll::Ready(Some(convert(m)));
-                }
-                if s.server_gone {
-                    return Poll::Ready(None);
-                }
-                s.client_reader = Some(cx.waker().clone());
-                Poll::Pending
-            });
             let message = match self.stash_position(id) {
                 Some(i) => self.stash.remove(i),
-                None => message.await,
+                None => std::future::poll_fn(|cx| self.poll_socket(cx)).await,
             };
             let Some(message) = message else {
                 break Err(OperationError::Closed(None));
@@ -420,11 +495,31 @@ impl WsClient {
     ///
     /// # Panics
     ///
-    /// If the connection task panicked.
+    /// If the connection task panicked, or if the server sent a message
+    /// it may not send at that point of the protocol (also one the test
+    /// did not read).
     pub async fn close(mut self) {
         self.hang_up();
         if let Some(task) = self.task.take() {
             task.await.expect("the connection task");
+        }
+        let violation = lock(&self.socket).violation.take();
+        if let Some((_, violation)) = violation {
+            panic!("{violation}");
+        }
+    }
+}
+
+/// The reply tungstenite sends to a close frame: the same frame, or
+/// `1002` for a code a peer may not send (RFC 6455 §7.4).
+fn answer(frame: CloseFrame) -> CloseFrame {
+    let allowed = matches!(frame.code, 1000..=1003 | 1007..=1014 | 3000..=4999);
+    if allowed {
+        frame
+    } else {
+        CloseFrame {
+            code: 1002,
+            reason: "Protocol violation".into(),
         }
     }
 }
@@ -436,5 +531,229 @@ fn convert(m: Message) -> WsMessage {
             frame.map(|CloseFrame { code, reason }| (code, reason.as_str().to_owned())),
         ),
         other => WsMessage::Other(format!("{other:?}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::block_on;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    /// A hand-driven server end: reads what the client sent and writes
+    /// whatever the test says, as a (mis)behaving server would.
+    struct FakeServer(ServerEnd);
+
+    impl FakeServer {
+        fn read(&mut self) -> Message {
+            let mut cx = Context::from_waker(Waker::noop());
+            match Pin::new(&mut self.0).poll_next(&mut cx) {
+                Poll::Ready(Some(Ok(m))) => m,
+                other => panic!("nothing to read: {other:?}"),
+            }
+        }
+
+        fn write(&mut self, text: &str) {
+            Pin::new(&mut self.0)
+                .start_send(Message::Text(text.into()))
+                .unwrap_or_else(|_| panic!("the client is gone"));
+        }
+
+        fn close(&mut self, code: u16, reason: &str) {
+            let frame = CloseFrame {
+                code,
+                reason: reason.into(),
+            };
+            let _ = Pin::new(&mut self.0).start_send(Message::Close(Some(frame)));
+        }
+    }
+
+    fn pair() -> (WsClient, FakeServer) {
+        let socket: Socket = Arc::default();
+        let server = FakeServer(ServerEnd(Arc::clone(&socket)));
+        let client = WsClient {
+            socket,
+            stash: VecDeque::new(),
+            task: None,
+            received: 0,
+        };
+        (client, server)
+    }
+
+    /// Init, ack, subscribe `1`, all read by the server.
+    fn ready() -> (WsClient, FakeServer) {
+        let (client, mut server) = pair();
+        client.send(r#"{"type":"connection_init"}"#);
+        server.read();
+        server.write(r#"{"type":"connection_ack"}"#);
+        client.subscribe("1", "subscription { a }");
+        server.read();
+        (client, server)
+    }
+
+    const NEXT_1: &str = r#"{"id":"1","type":"next","payload":{"data":{"a":1}}}"#;
+    const COMPLETE_1: &str = r#"{"id":"1","type":"complete"}"#;
+
+    fn violation(f: impl FnOnce()) -> String {
+        let payload = catch_unwind(AssertUnwindSafe(f))
+            .expect_err("the client accepted a frame the protocol forbids");
+        let message = payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+            .unwrap_or_default();
+        assert!(
+            message.contains("graphql-transport-ws violation"),
+            "unexpected panic: {message}"
+        );
+        message
+    }
+
+    /// Read everything the server wrote.
+    fn drain(client: &mut WsClient) {
+        while block_on(client.recv()).is_some() {}
+    }
+
+    #[test]
+    fn w1_next_after_complete() {
+        let (mut client, mut server) = ready();
+        server.write(NEXT_1);
+        server.write(COMPLETE_1);
+        server.write(NEXT_1);
+        drop(server);
+        assert_eq!(block_on(client.operation("1")).unwrap().len(), 1);
+        violation(|| drain(&mut client));
+    }
+
+    #[test]
+    fn w2_next_after_the_clients_complete_was_read() {
+        let (mut client, mut server) = ready();
+        server.write(NEXT_1);
+        client.complete("1");
+        server.read();
+        server.write(NEXT_1);
+        drop(server);
+        violation(|| drain(&mut client));
+    }
+
+    #[test]
+    fn w3_next_for_an_operation_never_subscribed() {
+        let (mut client, mut server) = ready();
+        server.write(r#"{"id":"2","type":"next","payload":{"data":{"a":1}}}"#);
+        drop(server);
+        violation(|| drain(&mut client));
+    }
+
+    #[test]
+    fn w4_next_before_connection_ack() {
+        let (mut client, mut server) = pair();
+        client.send(r#"{"type":"connection_init"}"#);
+        client.subscribe("1", "subscription { a }");
+        server.read();
+        server.read();
+        server.write(NEXT_1);
+        drop(server);
+        violation(|| drain(&mut client));
+    }
+
+    #[test]
+    fn w5_a_second_connection_ack() {
+        let (mut client, mut server) = ready();
+        server.write(r#"{"type":"connection_ack"}"#);
+        drop(server);
+        violation(|| drain(&mut client));
+    }
+
+    #[test]
+    fn w6_a_frame_after_the_servers_close_frame() {
+        let (mut client, mut server) = ready();
+        server.close(1001, "going away");
+        server.write(NEXT_1);
+        drop(server);
+        violation(|| drain(&mut client));
+    }
+
+    #[test]
+    fn w7_a_duplicate_subscribe_closes_with_4409() {
+        let (mut client, mut server) = ready();
+        server.write(NEXT_1);
+        client.subscribe("1", "subscription { a }");
+        server.read();
+        server.close(4400, "wrong");
+        drop(server);
+        violation(|| drain(&mut client));
+    }
+
+    #[test]
+    fn w8_a_subscribe_before_connection_init_closes_with_4401() {
+        let (mut client, mut server) = pair();
+        client.subscribe("1", "subscription { a }");
+        server.read();
+        server.close(4403, "Forbidden");
+        drop(server);
+        violation(|| drain(&mut client));
+    }
+
+    #[test]
+    fn w9_a_second_connection_init_closes_with_4429() {
+        let (mut client, mut server) = ready();
+        client.send(r#"{"type":"connection_init"}"#);
+        server.read();
+        server.close(1000, "");
+        drop(server);
+        violation(|| drain(&mut client));
+    }
+
+    #[test]
+    fn w10_nothing_is_written_after_the_clients_close_frame() {
+        let (mut client, mut server) = ready();
+        client.send_message(Message::Close(None));
+        server.read();
+        server.write(NEXT_1);
+        drop(server);
+        violation(|| drain(&mut client));
+    }
+
+    #[test]
+    fn w11_close_reports_a_violation_nobody_read() {
+        let (client, mut server) = ready();
+        server.write(r#"{"id":"9","type":"complete"}"#);
+        drop(server);
+        violation(|| block_on(client.close()));
+    }
+
+    /// WsClient.tla's first counterexample (a false alarm, W-14): `1`
+    /// refused at the operation limit, cancelled, subscribed again and
+    /// accepted. The refusal, queued first, answers the cancelled
+    /// subscribe, not the new one, which then streams.
+    #[test]
+    fn w14_a_refusal_owed_to_a_cancelled_subscribe_is_not_the_answer_to_the_next() {
+        let (mut client, mut server) = ready();
+        client.complete("1");
+        server.read();
+        client.subscribe("1", "subscription { a }");
+        server.read();
+        server.write(r#"{"id":"1","type":"error","payload":[{"message":"too many operations"}]}"#);
+        server.write(NEXT_1);
+        server.write(COMPLETE_1);
+        drop(server);
+        drain(&mut client);
+    }
+
+    /// Once a `next` for the id is written, every owed refusal has been
+    /// written: a later `error` answers the stream, and a second one is
+    /// flagged.
+    #[test]
+    fn w15_no_refusal_is_owed_once_the_id_streams() {
+        let (mut client, mut server) = ready();
+        client.complete("1");
+        server.read();
+        client.subscribe("1", "subscription { a }");
+        server.read();
+        server.write(NEXT_1);
+        server.write(r#"{"id":"1","type":"error","payload":[{"message":"boom"}]}"#);
+        server.write(r#"{"id":"1","type":"error","payload":[{"message":"boom"}]}"#);
+        drop(server);
+        violation(|| drain(&mut client));
     }
 }
