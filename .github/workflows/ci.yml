@@ -37,6 +37,8 @@ jobs:
           cargo clippy -p artemis-axum --all-targets --all-features -- -D warnings
           cargo clippy -p artemis-example-subgraph --all-targets --features graphiql -- -D warnings
           cargo clippy -p artemis-server --all-targets --features macros -- -D warnings
+          cargo clippy -p artemis-test --all-targets --features axum -- -D warnings
+          cargo clippy -p artemis-test --all-targets --features ws -- -D warnings
 
       # The workspace build unifies `artemis-server/macros` on (through
       # examples/subgraph-macros); check the default feature set alone.
@@ -49,6 +51,11 @@ jobs:
         run: |
           cargo clippy -p artemis-axum --all-targets -- -D warnings
           cargo clippy -p artemis-axum --all-targets --no-default-features -- -D warnings
+
+      # The workspace build unifies `artemis-test/ws` on (the examples'
+      # tests use it); check that it builds without axum or tokio.
+      - name: Check artemis-test without optional features
+        run: cargo clippy -p artemis-test --all-targets -- -D warnings
 
       - name: Run unit and integration tests
         run: cargo test --workspace
@@ -63,8 +70,37 @@ jobs:
           cargo test -p artemis-axum --no-default-features
           cargo test -p artemis-axum --all-features
           cargo test -p artemis-server --features macros
+          cargo test -p artemis-test
+          cargo test -p artemis-test --features axum
+          cargo test -p artemis-test --features ws
+
+      - name: Build documentation
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --workspace --no-deps --all-features
 
       - name: Verify benchmarks compile in profiling profile
         run: |
           cargo check --workspace --benches --profile profiling
           cargo check -p artemis-axum --benches --features ws,sse --profile profiling
+          cargo check -p artemis-test --benches --profile profiling
+
+  msrv:
+    name: Minimum supported Rust version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Keep in step with `rust-version` in the workspace Cargo.toml. Tests
+      # run on stable only: the trybuild snapshots are compiler-specific.
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.88.0
+
+      - uses: Swatinem/rust-cache@v2
+
+      # Compilation only: 1.88's dead-code analysis flags two items that
+      # later compilers do not, and lints are the stable job's business.
+      - name: Check every target and feature
+        env:
+          RUSTFLAGS: ""
+        run: cargo check --workspace --all-targets --all-features
