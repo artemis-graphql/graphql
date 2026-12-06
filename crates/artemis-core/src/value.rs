@@ -216,11 +216,20 @@ impl Value {
             Self::Float(_) => 12,
             Self::String(s) | Self::Enum(s) => s.len() + 2,
             Self::List(items) => {
-                let mut total = 2 + items.len().saturating_sub(1);
-                for item in items {
-                    total += item.estimate_json_size();
+                if items.is_empty() {
+                    2
+                } else if items.len() <= 4 {
+                    let mut total = 2 + items.len() - 1;
+                    for item in items {
+                        total += item.estimate_json_size();
+                    }
+                    total
+                } else {
+                    let first = items[0].estimate_json_size();
+                    let last = items[items.len() - 1].estimate_json_size();
+                    let per_item = first.max(last);
+                    2 + items.len() - 1 + per_item.saturating_mul(items.len())
                 }
-                total
             }
             Self::Object(map) => {
                 let entries = map.as_slice();
@@ -358,12 +367,65 @@ const fn chunk_needs_json_escape(w: u64) -> bool {
     (has_ctrl | has_quote | has_bs) != 0
 }
 
-/// Fast SWAR + branchless scan checking whether `bytes` contains any byte that
-/// requires JSON escaping.
+/// Check whether a 4-byte native-endian word contains any byte `< 0x20`, `"` (`0x22`), or `\` (`0x5C`).
 #[inline]
+const fn chunk4_needs_json_escape(w: u32) -> bool {
+    const LO: u32 = 0x0101_0101;
+    const HI: u32 = 0x8080_8080;
+    let has_ctrl = w.wrapping_sub(LO * 0x20) & !w & HI;
+    let q = w ^ (LO * (b'"' as u32));
+    let has_quote = q.wrapping_sub(LO) & !q & HI;
+    let bs = w ^ (LO * (b'\\' as u32));
+    let has_bs = bs.wrapping_sub(LO) & !bs & HI;
+    (has_ctrl | has_quote | has_bs) != 0
+}
+
+/// Fast SWAR + branchless scan checking whether `bytes` contains any byte that
+/// requires JSON escaping. Zero-loop fast paths cover all lengths `<= 16`.
+#[allow(clippy::inline_always)]
+#[inline(always)]
 fn bytes_need_json_escape(bytes: &[u8]) -> bool {
-    let mut i = 0usize;
     let len = bytes.len();
+    if len <= 16 {
+        if len >= 8 {
+            let w0 = u64::from_ne_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]);
+            let s = len - 8;
+            let w1 = u64::from_ne_bytes([
+                bytes[s],
+                bytes[s + 1],
+                bytes[s + 2],
+                bytes[s + 3],
+                bytes[s + 4],
+                bytes[s + 5],
+                bytes[s + 6],
+                bytes[s + 7],
+            ]);
+            return chunk_needs_json_escape(w0) || chunk_needs_json_escape(w1);
+        }
+        if len >= 4 {
+            let w0 = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            let s = len - 4;
+            let w1 = u32::from_ne_bytes([bytes[s], bytes[s + 1], bytes[s + 2], bytes[s + 3]]);
+            return chunk4_needs_json_escape(w0) || chunk4_needs_json_escape(w1);
+        }
+        if len == 0 {
+            return false;
+        }
+        return (JSON_ESCAPE[usize::from(bytes[0])]
+            | JSON_ESCAPE[usize::from(bytes[len >> 1])]
+            | JSON_ESCAPE[usize::from(bytes[len - 1])])
+            != 0;
+    }
+    bytes_need_json_escape_long(bytes)
+}
+
+#[cold]
+#[inline(never)]
+fn bytes_need_json_escape_long(bytes: &[u8]) -> bool {
+    let len = bytes.len();
+    let mut i = 0usize;
     while i + 8 <= len {
         let word = u64::from_ne_bytes([
             bytes[i],
@@ -380,12 +442,49 @@ fn bytes_need_json_escape(bytes: &[u8]) -> bool {
         }
         i += 8;
     }
-    let mut acc = 0u8;
-    while i < len {
-        acc |= JSON_ESCAPE[usize::from(bytes[i])];
-        i += 1;
+    if i < len {
+        let s = len - 8;
+        let tail = u64::from_ne_bytes([
+            bytes[s],
+            bytes[s + 1],
+            bytes[s + 2],
+            bytes[s + 3],
+            bytes[s + 4],
+            bytes[s + 5],
+            bytes[s + 6],
+            bytes[s + 7],
+        ]);
+        return chunk_needs_json_escape(tail);
     }
-    acc != 0
+    false
+}
+
+/// Inline copy avoiding libc `memcpy` PLT calls for short keys and strings
+/// (`<= 16` bytes) via overlapping fixed-width copies.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn copy_bytes_fast(dst: &mut [u8], src: &[u8]) {
+    let len = src.len();
+    debug_assert_eq!(dst.len(), len);
+    if len <= 16 {
+        if len >= 8 {
+            let s = len - 8;
+            dst[..8].copy_from_slice(&src[..8]);
+            dst[s..len].copy_from_slice(&src[s..len]);
+        } else if len >= 4 {
+            let s = len - 4;
+            dst[..4].copy_from_slice(&src[..4]);
+            dst[s..len].copy_from_slice(&src[s..len]);
+        } else if len >= 2 {
+            dst[0] = src[0];
+            dst[1] = src[1];
+            dst[len - 1] = src[len - 1];
+        } else if len == 1 {
+            dst[0] = src[0];
+        }
+        return;
+    }
+    dst.copy_from_slice(src);
 }
 
 /// Output target for [`JsonSink`]: either `&mut String` or a chunked UTF-8 byte
@@ -505,45 +604,95 @@ impl<O: JsonOut> JsonSink<O> {
     #[inline]
     pub(crate) fn write_json_string(&mut self, s: &str) {
         let bytes = s.as_bytes();
-        if !bytes_need_json_escape(bytes) {
-            let total = bytes.len() + 2;
-            if self.pos + total <= JSON_STAGE_CAP {
-                let p = self.pos;
-                self.stage[p] = b'"';
-                self.stage[p + 1..p + 1 + bytes.len()].copy_from_slice(bytes);
-                self.stage[p + 1 + bytes.len()] = b'"';
-                self.pos = p + total;
-            } else {
-                self.push_ascii(b'"');
-                self.push_str_slow(s);
-                self.push_ascii(b'"');
+        let len = bytes.len();
+        let total = len + 2;
+        if self.pos + total <= JSON_STAGE_CAP {
+            if !bytes_need_json_escape(bytes) {
+                let dst = &mut self.stage[self.pos..self.pos + total];
+                dst[0] = b'"';
+                copy_bytes_fast(&mut dst[1..=len], bytes);
+                dst[1 + len] = b'"';
+                self.pos += total;
+                return;
             }
+            self.write_json_string_escaped(s);
             return;
         }
-        self.write_json_string_escaped(s);
+        self.write_json_string_slow(s);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_json_string_slow(&mut self, s: &str) {
+        if bytes_need_json_escape(s.as_bytes()) {
+            self.write_json_string_escaped(s);
+        } else {
+            self.push_ascii(b'"');
+            self.push_str_slow(s);
+            self.push_ascii(b'"');
+        }
     }
 
     #[inline]
     pub(crate) fn write_json_key_colon(&mut self, key: &str) {
         let bytes = key.as_bytes();
-        if !bytes_need_json_escape(bytes) {
-            let total = bytes.len() + 3;
-            if self.pos + total <= JSON_STAGE_CAP {
-                let p = self.pos;
-                self.stage[p] = b'"';
-                self.stage[p + 1..p + 1 + bytes.len()].copy_from_slice(bytes);
-                self.stage[p + 1 + bytes.len()] = b'"';
-                self.stage[p + 2 + bytes.len()] = b':';
-                self.pos = p + total;
-            } else {
-                self.push_ascii(b'"');
-                self.push_str_slow(key);
-                self.push_str("\":");
+        let len = bytes.len();
+        let total = len + 3;
+        if self.pos + total <= JSON_STAGE_CAP {
+            if !bytes_need_json_escape(bytes) {
+                let dst = &mut self.stage[self.pos..self.pos + total];
+                dst[0] = b'"';
+                copy_bytes_fast(&mut dst[1..=len], bytes);
+                dst[1 + len] = b'"';
+                dst[2 + len] = b':';
+                self.pos += total;
+                return;
             }
+            self.write_json_string_escaped(key);
+            self.push_ascii(b':');
             return;
         }
-        self.write_json_string_escaped(key);
-        self.push_ascii(b':');
+        self.write_json_key_colon_slow(key);
+    }
+
+    /// Write `,"key":` in a single capacity check and slice write for subsequent
+    /// object fields.
+    #[inline]
+    fn write_json_comma_key_colon(&mut self, key: &str) {
+        let bytes = key.as_bytes();
+        let len = bytes.len();
+        let total = len + 4;
+        if self.pos + total <= JSON_STAGE_CAP {
+            if !bytes_need_json_escape(bytes) {
+                let dst = &mut self.stage[self.pos..self.pos + total];
+                dst[0] = b',';
+                dst[1] = b'"';
+                copy_bytes_fast(&mut dst[2..2 + len], bytes);
+                dst[2 + len] = b'"';
+                dst[3 + len] = b':';
+                self.pos += total;
+                return;
+            }
+            self.push_ascii(b',');
+            self.write_json_string_escaped(key);
+            self.push_ascii(b':');
+            return;
+        }
+        self.push_ascii(b',');
+        self.write_json_key_colon_slow(key);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_json_key_colon_slow(&mut self, key: &str) {
+        if bytes_need_json_escape(key.as_bytes()) {
+            self.write_json_string_escaped(key);
+            self.push_ascii(b':');
+        } else {
+            self.push_ascii(b'"');
+            self.push_str_slow(key);
+            self.push_str("\":");
+        }
     }
 
     #[cold]
@@ -609,6 +758,25 @@ impl<O: JsonOut> JsonSink<O> {
             self.pos += 2;
             return;
         }
+        if v < 10_000 {
+            let hi = (v / 100) as usize;
+            let lo = (v % 100) as usize * 2;
+            let p = self.pos;
+            if hi < 10 {
+                self.stage[p] = b'0' + (hi as u8);
+                self.stage[p + 1] = DEC_DIGITS_LUT[lo];
+                self.stage[p + 2] = DEC_DIGITS_LUT[lo + 1];
+                self.pos = p + 3;
+            } else {
+                let hi2 = hi * 2;
+                self.stage[p] = DEC_DIGITS_LUT[hi2];
+                self.stage[p + 1] = DEC_DIGITS_LUT[hi2 + 1];
+                self.stage[p + 2] = DEC_DIGITS_LUT[lo];
+                self.stage[p + 3] = DEC_DIGITS_LUT[lo + 1];
+                self.pos = p + 4;
+            }
+            return;
+        }
         let mut buf = [0u8; 20];
         let mut pos = buf.len();
         while v >= 100 {
@@ -645,20 +813,132 @@ impl<O: JsonOut> JsonSink<O> {
         self.write_u64(v as u64);
     }
 
+    #[inline]
+    pub(crate) fn write_f64(&mut self, f: f64) {
+        if !f.is_finite() {
+            self.push_str("null");
+            return;
+        }
+        if f == 0.0 {
+            if f.is_sign_negative() {
+                self.push_str("-0");
+            } else {
+                self.push_ascii(b'0');
+            }
+            return;
+        }
+        let abs = f.abs();
+        if abs < 1e13 {
+            let s10 = (abs * 10.0).round();
+            if (s10 / 10.0).to_bits() == abs.to_bits() {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let scaled = s10 as u64;
+                if scaled < 100 && !f.is_sign_negative() {
+                    if self.pos + 3 > JSON_STAGE_CAP {
+                        self.flush();
+                    }
+                    let p = self.pos;
+                    #[allow(clippy::cast_possible_truncation)]
+                    let whole = (scaled / 10) as u8;
+                    #[allow(clippy::cast_possible_truncation)]
+                    let frac = (scaled % 10) as u8;
+                    self.stage[p] = b'0' + whole;
+                    if frac != 0 {
+                        self.stage[p + 1] = b'.';
+                        self.stage[p + 2] = b'0' + frac;
+                        self.pos = p + 3;
+                    } else {
+                        self.pos = p + 1;
+                    }
+                    return;
+                }
+                if f.is_sign_negative() {
+                    self.push_ascii(b'-');
+                }
+                let whole = scaled / 10;
+                #[allow(clippy::cast_possible_truncation)]
+                let frac = (scaled % 10) as u8;
+                self.write_u64(whole);
+                if frac != 0 {
+                    if self.pos + 2 > JSON_STAGE_CAP {
+                        self.flush();
+                    }
+                    self.stage[self.pos] = b'.';
+                    self.stage[self.pos + 1] = b'0' + frac;
+                    self.pos += 2;
+                }
+                return;
+            }
+            let s100 = (abs * 100.0).round();
+            if (s100 / 100.0).to_bits() == abs.to_bits() {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let scaled = s100 as u64;
+                if !scaled.is_multiple_of(10) {
+                    if f.is_sign_negative() {
+                        self.push_ascii(b'-');
+                    }
+                    let whole = scaled / 100;
+                    #[allow(clippy::cast_possible_truncation)]
+                    let frac = (scaled % 100) as usize;
+                    self.write_u64(whole);
+                    if self.pos + 3 > JSON_STAGE_CAP {
+                        self.flush();
+                    }
+                    let idx = frac * 2;
+                    self.stage[self.pos] = b'.';
+                    self.stage[self.pos + 1] = DEC_DIGITS_LUT[idx];
+                    self.stage[self.pos + 2] = DEC_DIGITS_LUT[idx + 1];
+                    self.pos += 3;
+                    return;
+                }
+            }
+        }
+        self.write_f64_slow(f);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_f64_slow(&mut self, f: f64) {
+        struct StackFmt {
+            buf: [u8; 64],
+            len: usize,
+        }
+        impl std::fmt::Write for StackFmt {
+            fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                let bytes = s.as_bytes();
+                if self.len + bytes.len() <= self.buf.len() {
+                    self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+                    self.len += bytes.len();
+                    Ok(())
+                } else {
+                    Err(std::fmt::Error)
+                }
+            }
+        }
+        use std::fmt::Write as _;
+        let mut tmp = StackFmt {
+            buf: [0u8; 64],
+            len: 0,
+        };
+        if write!(tmp, "{f}").is_ok() {
+            if self.pos + tmp.len > JSON_STAGE_CAP {
+                self.flush();
+            }
+            self.stage[self.pos..self.pos + tmp.len].copy_from_slice(&tmp.buf[..tmp.len]);
+            self.pos += tmp.len;
+        } else {
+            self.flush();
+            let _ = write!(self.out, "{f}");
+        }
+    }
+
     pub(crate) fn write_value(&mut self, value: &Value) {
         match value {
             Value::Null => self.push_str("null"),
             Value::Boolean(true) => self.push_str("true"),
             Value::Boolean(false) => self.push_str("false"),
             Value::Int(i) => self.write_i64(*i),
-            Value::Float(f) => {
-                if f.is_finite() {
-                    self.flush();
-                    let _ = write!(self.out, "{f}");
-                } else {
-                    self.push_str("null");
-                }
-            }
+            Value::Float(f) => self.write_f64(*f),
             Value::String(s) | Value::Enum(s) => self.write_json_string(s),
             Value::List(items) => {
                 self.push_ascii(b'[');
@@ -672,12 +952,14 @@ impl<O: JsonOut> JsonSink<O> {
             }
             Value::Object(map) => {
                 self.push_ascii(b'{');
-                for (i, (k, v)) in map.as_slice().iter().enumerate() {
-                    if i > 0 {
-                        self.push_ascii(b',');
+                let slice = map.as_slice();
+                if let Some(((k0, v0), rest)) = slice.split_first() {
+                    self.write_json_key_colon(k0);
+                    self.write_value(v0);
+                    for (k, v) in rest {
+                        self.write_json_comma_key_colon(k);
+                        self.write_value(v);
                     }
-                    self.write_json_key_colon(k);
-                    self.write_value(v);
                 }
                 self.push_ascii(b'}');
             }
@@ -750,16 +1032,19 @@ mod tests {
         for byte in 0u8..=255 {
             let expected = byte < 0x20 || byte == b'"' || byte == b'\\';
             assert_eq!(JSON_ESCAPE[usize::from(byte)] != 0, expected);
-            for lane in 0..8 {
-                let mut buf = [b'a'; 8];
-                buf[lane] = byte;
-                assert_eq!(
-                    bytes_need_json_escape(&buf),
-                    expected,
-                    "byte 0x{byte:02x} at lane {lane}"
-                );
+            for len in [1usize, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 23, 24] {
+                for lane in 0..len {
+                    let mut buf = vec![b'a'; len];
+                    buf[lane] = byte;
+                    assert_eq!(
+                        bytes_need_json_escape(&buf),
+                        expected,
+                        "byte 0x{byte:02x} at lane {lane} of len {len}"
+                    );
+                }
             }
         }
+        assert!(!bytes_need_json_escape(b""));
     }
 
     #[test]
@@ -864,5 +1149,45 @@ mod tests {
         response.write_json_bytes(|chunk| resp_bytes.extend_from_slice(chunk));
         assert_eq!(resp_bytes, response.to_json_string().as_bytes());
         assert!(!resp_bytes.contains(&b'\n') && !resp_bytes.contains(&b'\r'));
+    }
+
+    #[test]
+    fn write_f64_matches_std_display_exactly() {
+        for n in -10_000_i32..=10_000 {
+            let f1 = f64::from(n) / 10.0;
+            assert_eq!(Value::Float(f1).to_json_string(), format!("{f1}"));
+            let f2 = f64::from(n) / 100.0;
+            assert_eq!(Value::Float(f2).to_json_string(), format!("{f2}"));
+        }
+        let specials = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            0.005,
+            -0.005,
+            0.05,
+            -0.05,
+            0.125,
+            std::f64::consts::PI,
+            -std::f64::consts::E,
+            1e12,
+            1e12 + 0.1,
+            1e13,
+            1e20,
+            1e300,
+            -1e300,
+            1e-10,
+            1e-300,
+            f64::MIN_POSITIVE,
+            f64::MAX,
+            f64::MIN,
+        ];
+        for f in specials {
+            assert_eq!(Value::Float(f).to_json_string(), format!("{f}"), "f={f:?}");
+        }
+        assert_eq!(Value::Float(f64::NAN).to_json_string(), "null");
+        assert_eq!(Value::Float(f64::INFINITY).to_json_string(), "null");
+        assert_eq!(Value::Float(f64::NEG_INFINITY).to_json_string(), "null");
     }
 }

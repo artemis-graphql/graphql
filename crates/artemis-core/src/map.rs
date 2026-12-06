@@ -64,7 +64,7 @@ impl HashIndex {
 #[derive(Clone)]
 enum MapIndex {
     Linear,
-    Hashed(HashIndex),
+    Hashed(Box<HashIndex>),
 }
 
 /// Insertion-ordered map preserving entry order with fast lookup.
@@ -197,11 +197,28 @@ impl<K, V> OrderedMap<K, V> {
         self.entries[idx].1 = value;
     }
 
-    /// Take the value at a known entry index, leaving `replacement` in its place
-    /// without altering keys or index state.
+    /// Consume the map and return its underlying insertion-ordered entry vector.
     #[inline]
-    pub(crate) fn replace_value_at(&mut self, idx: usize, replacement: V) -> V {
-        std::mem::replace(&mut self.entries[idx].1, replacement)
+    pub(crate) fn into_entries(self) -> Vec<(K, V)> {
+        self.entries
+    }
+
+    /// Mutate the underlying entry vector directly in place, restoring the
+    /// `Linear`/`Hashed` lookup index invariant afterwards.
+    ///
+    /// Callers must ensure keys in the resulting vector remain unique.
+    #[inline]
+    pub(crate) fn mutate_entries_unique<R>(&mut self, f: impl FnOnce(&mut Vec<(K, V)>) -> R) -> R
+    where
+        K: Eq + Hash,
+    {
+        let res = f(&mut self.entries);
+        if self.entries.len() <= INDEX_THRESHOLD {
+            self.index = MapIndex::Linear;
+        } else {
+            self.rebuild_index();
+        }
+        res
     }
 
     /// Remove all entries from the map.
@@ -232,7 +249,7 @@ impl<K: Eq + Hash, V> OrderedMap<K, V> {
         for (i, (k, _)) in self.entries.iter().enumerate() {
             table.insert_slot(hash_key(k), i);
         }
-        self.index = MapIndex::Hashed(table);
+        self.index = MapIndex::Hashed(Box::new(table));
     }
 
     #[allow(clippy::cast_possible_truncation)]

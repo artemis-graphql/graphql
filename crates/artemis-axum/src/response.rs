@@ -2,7 +2,7 @@
 
 use axum::body::Body;
 use axum::response::{IntoResponse, Response};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use http::header::CONTENT_TYPE;
 use http_body_util::Full;
 
@@ -49,11 +49,10 @@ impl GraphQLResponse {
 
 impl IntoResponse for GraphQLResponse {
     fn into_response(self) -> Response {
-        json_response(
-            self.status(),
-            self.content_format(),
-            self.response.to_json_string(),
-        )
+        let mut buf = BytesMut::with_capacity(self.response.json_size_hint());
+        self.response
+            .write_json_bytes(|chunk| buf.extend_from_slice(chunk));
+        json_response_bytes(self.status(), self.content_format(), buf.freeze())
     }
 }
 
@@ -69,6 +68,10 @@ pub(crate) fn json_response(
     // An exactly sized buffer becomes a `Bytes` without allocating the
     // shared-ownership header a partly filled one needs.
     let body = Bytes::from(body.into_boxed_str().into_boxed_bytes());
+    json_response_bytes(status, format, body)
+}
+
+fn json_response_bytes(status: http::StatusCode, format: ResponseFormat, body: Bytes) -> Response {
     let mut response = Response::new(Body::new(Full::new(body)));
     *response.status_mut() = status;
     response
