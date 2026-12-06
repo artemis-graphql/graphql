@@ -9,6 +9,7 @@
 use artemis_core::incremental::{
     CompletedResult, IncrementalParts, IncrementalResult, PendingResult,
 };
+use artemis_core::json::{self, TopLevel};
 use artemis_core::{ErrorLocation, GraphQLError, OrderedMap, PathSegment, Value};
 use artemis_server::Response;
 
@@ -25,8 +26,46 @@ use artemis_server::Response;
 /// assert_eq!(r.errors[0].path.len(), 2);
 /// ```
 pub fn response_from_json(json: &str) -> Result<Response, String> {
-    let value = Value::from_json(json).map_err(|e| format!("not JSON ({e})"))?;
-    response_from_value(value)
+    let mut data = None;
+    let mut errs = None;
+    let mut extensions = None;
+    let mut has_next = None;
+    let mut pending = None;
+    let mut incremental = None;
+    let mut completed = None;
+    let mut unexpected: Option<String> = None;
+
+    let top = json::parse_object_members(json.as_bytes(), |key, value| match key {
+        "data" => data = Some(value),
+        "errors" => errs = Some(value),
+        "extensions" => extensions = Some(value),
+        "hasNext" => has_next = Some(value),
+        "pending" => pending = Some(value),
+        "incremental" => incremental = Some(value),
+        "completed" => completed = Some(value),
+        other => {
+            if unexpected.is_none() {
+                unexpected = Some(other.to_owned());
+            }
+        }
+    })
+    .map_err(|e| format!("not JSON ({e})"))?;
+
+    if !matches!(top, TopLevel::Object) {
+        return Err("a response must be a JSON object".to_owned());
+    }
+    if let Some(key) = unexpected {
+        return Err(format!("unexpected response key `{key}`"));
+    }
+    finish_response(
+        data,
+        errs,
+        extensions,
+        has_next,
+        pending,
+        incremental,
+        completed,
+    )
 }
 
 /// Decode a response from its JSON value (see [`response_from_json`]).
@@ -35,15 +74,8 @@ pub fn response_from_value(value: Value) -> Result<Response, String> {
         return Err("a response must be a JSON object".to_owned());
     };
     let data = obj.shift_remove("data");
-    let errors = match obj.shift_remove("errors") {
-        None => Vec::new(),
-        Some(v) => errors(v, "errors")?,
-    };
-    let extensions = match obj.shift_remove("extensions") {
-        None => OrderedMap::new(),
-        Some(Value::Object(m)) => m,
-        Some(_) => return Err("`extensions` must be an object".to_owned()),
-    };
+    let errs = obj.shift_remove("errors");
+    let extensions = obj.shift_remove("extensions");
     let has_next = obj.shift_remove("hasNext");
     let pending = obj.shift_remove("pending");
     let incremental = obj.shift_remove("incremental");
@@ -51,6 +83,35 @@ pub fn response_from_value(value: Value) -> Result<Response, String> {
     if let Some(key) = obj.keys().next() {
         return Err(format!("unexpected response key `{key}`"));
     }
+    finish_response(
+        data,
+        errs,
+        extensions,
+        has_next,
+        pending,
+        incremental,
+        completed,
+    )
+}
+
+fn finish_response(
+    data: Option<Value>,
+    errs: Option<Value>,
+    extensions: Option<Value>,
+    has_next: Option<Value>,
+    pending: Option<Value>,
+    incremental: Option<Value>,
+    completed: Option<Value>,
+) -> Result<Response, String> {
+    let errors = match errs {
+        None => Vec::new(),
+        Some(v) => errors(v, "errors")?,
+    };
+    let extensions = match extensions {
+        None => OrderedMap::new(),
+        Some(Value::Object(m)) => m,
+        Some(_) => return Err("`extensions` must be an object".to_owned()),
+    };
     let mut response = Response::new(data, errors);
     response.extensions = extensions;
     if has_next.is_none() && (pending.is_some() || incremental.is_some() || completed.is_some()) {

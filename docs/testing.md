@@ -99,7 +99,10 @@ out.
 ## Overhead
 
 `cargo bench -p artemis-test --bench overhead_allocs` prints allocations
-per operation. `Tester::execute` allocates as much as `Server::execute`
-(it moves the response). `collect_incremental` clones the payloads for the
-merge, so it allocates about twice as much as draining the stream. The
-`overhead` criterion bench measures the time.
+per operation (and `--features ws --bench transports_allocs` does the same
+for the HTTP, SSE, multipart and WebSocket helpers). `Tester::execute`
+allocates as much as `Server::execute` (it moves the response).
+`collect_incremental` borrows the collected payloads and only clones the
+merged data values into the merged response (about 1.25–1.5x the
+allocations of draining the stream). The `overhead`, `transports` and
+`tail_latency` benches measure wall-clock time.

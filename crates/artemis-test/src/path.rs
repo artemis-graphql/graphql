@@ -63,36 +63,39 @@ impl fmt::Display for PathError {
 
 impl std::error::Error for PathError {}
 
-/// Follow `path` from `root`.
+/// Follow `path` from `root` without allocating on the happy path.
 pub(crate) fn lookup<'v>(root: &'v Value, path: &str) -> Result<&'v Value, PathError> {
-    let segs = segments(path);
+    if path.is_empty() {
+        return Ok(root);
+    }
     let mut current = root;
-    for (i, seg) in segs.iter().enumerate() {
-        let next = match (seg, current) {
-            (PathSegment::Field(name), Value::Object(map)) => {
-                map.get(name.as_str()).ok_or_else(|| {
-                    let keys: Vec<&str> = map.keys().map(String::as_str).collect();
-                    format!(
-                        "the object has no field `{name}` (fields: {})",
-                        keys.join(", ")
-                    )
-                })
-            }
-            (PathSegment::Index(n), Value::List(items)) => items.get(*n).ok_or_else(|| {
+    for (i, seg) in path.split('.').enumerate() {
+        let index = if !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()) {
+            seg.parse::<usize>().ok()
+        } else {
+            None
+        };
+        let next = match (index, current) {
+            (None, Value::Object(map)) => map.get(seg).ok_or_else(|| {
+                let keys: Vec<&str> = map.keys().map(String::as_str).collect();
+                format!(
+                    "the object has no field `{seg}` (fields: {})",
+                    keys.join(", ")
+                )
+            }),
+            (Some(n), Value::List(items)) => items.get(n).ok_or_else(|| {
                 format!(
                     "index {n} is out of bounds (the list has {} items)",
                     items.len()
                 )
             }),
-            (seg, other) => Err(format!(
-                "`{}` cannot be applied to {}",
-                render(std::slice::from_ref(seg)),
-                describe(other)
-            )),
+            (Some(n), other) => Err(format!("`{n}` cannot be applied to {}", describe(other))),
+            (None, other) => Err(format!("`{seg}` cannot be applied to {}", describe(other))),
         };
         match next {
             Ok(v) => current = v,
             Err(reason) => {
+                let segs = segments(path);
                 return Err(PathError {
                     path: path.to_owned(),
                     resolved: render(&segs[..i]),

@@ -84,6 +84,7 @@ jobs:
           cargo check --workspace --benches --profile profiling
           cargo check -p artemis-axum --benches --features ws,sse --profile profiling
           cargo check -p artemis-test --benches --profile profiling
+          cargo check -p artemis-test --benches --features ws --profile profiling
 
   msrv:
     name: Minimum supported Rust version

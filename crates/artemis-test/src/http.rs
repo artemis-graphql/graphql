@@ -38,6 +38,7 @@
 //! });
 //! ```
 
+use std::borrow::Cow;
 use std::convert::Infallible;
 use std::fmt;
 use std::future::Future;
@@ -418,18 +419,6 @@ impl HttpResponse {
         }
     }
 
-    /// The events and comments of a `text/event-stream` body, in order.
-    fn sse_items(&self) -> Result<Vec<SseItem>, String> {
-        let mut decoder = SseDecoder::default();
-        decoder.push(&self.body);
-        let mut items = Vec::new();
-        while let Some(item) = decoder.next_item()? {
-            items.push(item);
-        }
-        decoder.finish()?;
-        Ok(items)
-    }
-
     /// The events of a `text/event-stream` body (keep-alive comments
     /// skipped).
     ///
@@ -439,16 +428,23 @@ impl HttpResponse {
     /// is not UTF-8.
     #[track_caller]
     pub fn sse_events(&self) -> Vec<SseEvent> {
-        match self.sse_items() {
-            Ok(items) => items
-                .into_iter()
-                .filter_map(|i| match i {
-                    SseItem::Event(e) => Some(e),
-                    SseItem::Comment => None,
-                })
-                .collect(),
-            Err(e) => panic!("{e}: {self:?}"),
+        let mut pos = 0;
+        let mut events = Vec::new();
+        loop {
+            match next_sse_block(&self.body, &mut pos, 0) {
+                Ok(Some(raw)) => {
+                    if let SseItem::Event(e) = parse_block(raw) {
+                        events.push(e);
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => panic!("{e}: {self:?}"),
+            }
         }
+        if let Err(e) = finish_sse(&self.body[pos..]) {
+            panic!("{e}: {self:?}");
+        }
+        events
     }
 
     /// The GraphQL responses of a GraphQL-over-SSE body: the `next`
@@ -462,31 +458,43 @@ impl HttpResponse {
     /// response.
     #[track_caller]
     pub fn sse_responses(&self) -> Vec<TestResponse> {
-        let items = match self.sse_items() {
-            Ok(items) => items,
-            Err(e) => panic!("{e}: {self:?}"),
-        };
+        let mut pos = 0;
         let mut state = SseState::Open;
         let mut out = Vec::new();
-        for (i, item) in items
-            .iter()
-            .chain(std::iter::once(&SseItem::Comment))
-            .enumerate()
-        {
-            let input = if i == items.len() {
-                SseInput::End
-            } else {
-                SseInput::of(item)
+        let mut i = 0usize;
+        loop {
+            let block = match next_sse_block(&self.body, &mut pos, 0) {
+                Ok(Some(raw)) => raw,
+                Ok(None) => break,
+                Err(e) => panic!("{e}: {self:?}"),
             };
+            let item = parse_block_ref(block);
+            let input = SseInput::of_ref(&item);
             state = match sse_transition(state, input) {
                 Ok(next) => next,
                 Err(e) => panic!("{e} (item {i}): {self:?}"),
             };
-            if let SseItem::Event(e) = item
+            if let SseItemRef::Event { event, data } = item
                 && input == SseInput::Next
             {
-                out.push(e.graphql());
+                match response_from_json(&data) {
+                    Ok(r) => out.push(TestResponse::new(r)),
+                    Err(e) => {
+                        let ev = SseEvent {
+                            event: event.map(str::to_owned),
+                            data: data.into_owned(),
+                        };
+                        panic!("event data is not a GraphQL response ({e}): {ev:?}");
+                    }
+                }
             }
+            i += 1;
+        }
+        if let Err(e) = finish_sse(&self.body[pos..]) {
+            panic!("{e}: {self:?}");
+        }
+        if let Err(e) = sse_transition(state, SseInput::End) {
+            panic!("{e} (item {i}): {self:?}");
         }
         out
     }
@@ -524,40 +532,133 @@ enum SseItem {
     Comment,
 }
 
+/// Borrowed counterpart of [`SseItem`], avoiding String allocations on the
+/// hot path of `sse_responses` and `SseStream::next_response`.
+enum SseItemRef<'a> {
+    Event {
+        event: Option<&'a str>,
+        data: Cow<'a, str>,
+    },
+    Comment,
+}
+
+impl SseItemRef<'_> {
+    fn into_owned(self) -> SseItem {
+        match self {
+            Self::Comment => SseItem::Comment,
+            Self::Event { event, data } => SseItem::Event(SseEvent {
+                event: event.map(str::to_owned),
+                data: data.into_owned(),
+            }),
+        }
+    }
+}
+
+/// Find the offset of the first `b"\n\n"` in `bytes`, starting at `from`.
+#[inline]
+fn find_blank_line(bytes: &[u8], from: usize) -> Option<usize> {
+    let mut i = from;
+    let len = bytes.len();
+    while i + 1 < len {
+        // Scan for `\n`, then check the following byte.
+        let rel = bytes[i..len - 1].iter().position(|&b| b == b'\n')?;
+        let at = i + rel;
+        if bytes[at + 1] == b'\n' {
+            return Some(at);
+        }
+        i = at + 1;
+    }
+    None
+}
+
+/// Slice the next complete SSE block (up to and including its trailing
+/// `\n\n`) out of `bytes[*pos..]`, starting the search at `scan_from.max(*pos)`.
+fn next_sse_block<'a>(
+    bytes: &'a [u8],
+    pos: &mut usize,
+    scan_from: usize,
+) -> Result<Option<&'a str>, String> {
+    let start = scan_from.max(*pos);
+    let Some(end) = find_blank_line(bytes, start) else {
+        return Ok(None);
+    };
+    let block_start = *pos;
+    let next_pos = end + 2;
+    *pos = next_pos;
+    std::str::from_utf8(&bytes[block_start..next_pos])
+        .map(Some)
+        .map_err(|e| format!("an event is not UTF-8 ({e})"))
+}
+
+fn finish_sse(remaining: &[u8]) -> Result<(), String> {
+    if remaining.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "the body ends inside an event ({:?} left)",
+            String::from_utf8_lossy(remaining)
+        ))
+    }
+}
+
 /// Splits event stream bytes into items. Bytes are buffered until a blank
 /// line ends the block, so a frame boundary may fall anywhere, inside a
 /// line or a multi-byte character (E-3).
+///
+/// Tracks a read cursor (`pos`) and a scan high-water mark (`scanned`) so
+/// every incoming byte is scanned once and the buffer is compacted at most
+/// amortized O(1) times instead of draining on every event.
 #[derive(Debug, Default)]
 struct SseDecoder {
     buf: Vec<u8>,
+    pos: usize,
+    scanned: usize,
 }
 
 impl SseDecoder {
     fn push(&mut self, bytes: &[u8]) {
+        if self.pos == self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+            self.scanned = 0;
+        } else if self.pos >= 4096 && self.pos * 2 >= self.buf.len() {
+            let remaining = self.buf.len() - self.pos;
+            self.buf.copy_within(self.pos.., 0);
+            self.buf.truncate(remaining);
+            self.scanned = self.scanned.saturating_sub(self.pos);
+            self.pos = 0;
+        }
         self.buf.extend_from_slice(bytes);
+    }
+
+    /// The next complete block as a borrowed `&str`, if the buffer holds one.
+    fn next_block(&mut self) -> Result<Option<&str>, String> {
+        let scan_from = self.scanned.saturating_sub(1).max(self.pos);
+        match next_sse_block(&self.buf, &mut self.pos, scan_from) {
+            Ok(Some(block)) => {
+                self.scanned = self.pos;
+                Ok(Some(block))
+            }
+            Ok(None) => {
+                self.scanned = self.buf.len();
+                Ok(None)
+            }
+            Err(e) => {
+                self.scanned = self.pos;
+                Err(e)
+            }
+        }
     }
 
     /// The next complete item, if the buffer holds one.
     fn next_item(&mut self) -> Result<Option<SseItem>, String> {
-        let Some(end) = self.buf.windows(2).position(|w| w == b"\n\n") else {
-            return Ok(None);
-        };
-        let raw: Vec<u8> = self.buf.drain(..end + 2).collect();
-        let raw = String::from_utf8(raw).map_err(|e| format!("an event is not UTF-8 ({e})"))?;
-        Ok(Some(parse_block(&raw)))
+        Ok(self.next_block()?.map(parse_block))
     }
 
     /// The body ended: nothing may be left (E-1: an event cut off by the
     /// end of the body).
     fn finish(&self) -> Result<(), String> {
-        if self.buf.is_empty() {
-            Ok(())
-        } else {
-            Err(format!(
-                "the body ends inside an event ({:?} left)",
-                String::from_utf8_lossy(&self.buf)
-            ))
-        }
+        finish_sse(&self.buf[self.pos..])
     }
 }
 
@@ -587,10 +688,10 @@ pub(crate) enum SseInput {
 }
 
 impl SseInput {
-    fn of(item: &SseItem) -> Self {
+    fn of_ref(item: &SseItemRef<'_>) -> Self {
         match item {
-            SseItem::Comment => Self::Comment,
-            SseItem::Event(e) => match e.event.as_deref() {
+            SseItemRef::Comment => Self::Comment,
+            SseItemRef::Event { event, .. } => match *event {
                 Some("next") => Self::Next,
                 Some("complete") => Self::Complete,
                 _ => Self::Other,
@@ -612,10 +713,11 @@ pub(crate) fn sse_transition(state: SseState, input: SseInput) -> Result<SseStat
     }
 }
 
-/// Parse one block (up to and including its blank line).
-fn parse_block(raw: &str) -> SseItem {
-    let mut event = None;
-    let mut data: Option<String> = None;
+/// Parse one block (up to and including its blank line) without allocating
+/// when there is at most one `data:` line.
+fn parse_block_ref(raw: &str) -> SseItemRef<'_> {
+    let mut event: Option<&str> = None;
+    let mut data: Option<Cow<'_, str>> = None;
     for line in raw.lines() {
         if line.starts_with(':') || line.is_empty() {
             continue;
@@ -623,24 +725,30 @@ fn parse_block(raw: &str) -> SseItem {
         let (field, value) = line.split_once(':').unwrap_or((line, ""));
         let value = value.strip_prefix(' ').unwrap_or(value);
         match field {
-            "event" => event = Some(value.to_owned()),
+            "event" => event = Some(value),
             "data" => match &mut data {
                 Some(d) => {
-                    d.push('\n');
-                    d.push_str(value);
+                    let owned = d.to_mut();
+                    owned.push('\n');
+                    owned.push_str(value);
                 }
-                None => data = Some(value.to_owned()),
+                None => data = Some(Cow::Borrowed(value)),
             },
             _ => {}
         }
     }
     if event.is_none() && data.is_none() {
-        return SseItem::Comment;
+        return SseItemRef::Comment;
     }
-    SseItem::Event(SseEvent {
+    SseItemRef::Event {
         event,
-        data: data.unwrap_or_default(),
-    })
+        data: data.unwrap_or(Cow::Borrowed("")),
+    }
+}
+
+/// Parse one block (up to and including its blank line).
+fn parse_block(raw: &str) -> SseItem {
+    parse_block_ref(raw).into_owned()
 }
 
 /// An event stream being read as it arrives.
@@ -728,16 +836,53 @@ impl SseStream {
     /// another event, or on data that is not a GraphQL response.
     pub async fn next_response(&mut self) -> Option<TestResponse> {
         loop {
-            let item = self.next_item().await;
-            let input = item.as_ref().map_or(SseInput::End, SseInput::of);
-            self.state = match sse_transition(self.state, input) {
-                Ok(state) => state,
-                Err(e) => panic!("{e}: {} event stream, got {item:?}", self.status),
+            match self.decoder.next_block() {
+                Ok(Some(block)) => {
+                    let item = parse_block_ref(block);
+                    let input = SseInput::of_ref(&item);
+                    self.state = match sse_transition(self.state, input) {
+                        Ok(state) => state,
+                        Err(e) => {
+                            let owned = Some(item.into_owned());
+                            panic!("{e}: {} event stream, got {owned:?}", self.status);
+                        }
+                    };
+                    match (input, item) {
+                        (SseInput::Next, SseItemRef::Event { event, data }) => {
+                            match response_from_json(&data) {
+                                Ok(r) => return Some(TestResponse::new(r)),
+                                Err(e) => {
+                                    let ev = SseEvent {
+                                        event: event.map(str::to_owned),
+                                        data: data.into_owned(),
+                                    };
+                                    panic!("event data is not a GraphQL response ({e}): {ev:?}");
+                                }
+                            }
+                        }
+                        (SseInput::Complete, _) => return None,
+                        _ => {}
+                    }
+                    continue;
+                }
+                Ok(None) => {}
+                Err(e) => panic!("{e} ({} event stream)", self.status),
+            }
+            let Some(frame) = self.body.frame().await else {
+                if let Err(e) = self.decoder.finish() {
+                    panic!("{e} ({} event stream)", self.status);
+                }
+                self.state = match sse_transition(self.state, SseInput::End) {
+                    Ok(state) => state,
+                    Err(e) => {
+                        let none: Option<SseItem> = None;
+                        panic!("{e}: {} event stream, got {none:?}", self.status);
+                    }
+                };
+                return None;
             };
-            match (input, item) {
-                (SseInput::Next, Some(SseItem::Event(e))) => return Some(e.graphql()),
-                (SseInput::Complete | SseInput::End, _) => return None,
-                _ => {}
+            if let Ok(data) = frame.expect("reading the event stream").into_data() {
+                self.decoder.push(&data);
             }
         }
     }
@@ -761,6 +906,7 @@ fn parse_multipart(
     content_type: &str,
     body: &str,
 ) -> Result<Vec<artemis_server::Response>, String> {
+    const JSON_CT_PREFIX: &[u8] = b"content-type: application/json";
     let (mime, params) = content_type.split_once(';').unwrap_or((content_type, ""));
     if mime.trim() != "multipart/mixed" {
         return Err(format!(
@@ -799,8 +945,9 @@ fn parse_multipart(
             .split_once("\r\n\r\n")
             .ok_or_else(|| format!("a part has no blank line after its headers: {chunk:?}"))?;
         if !headers.lines().any(|h| {
-            h.to_ascii_lowercase()
-                .starts_with("content-type: application/json")
+            h.as_bytes()
+                .get(..JSON_CT_PREFIX.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(JSON_CT_PREFIX))
         }) {
             return Err(format!("a part is not application/json: {headers:?}"));
         }

@@ -72,3 +72,18 @@ harness = false
 [[bench]]
 name = "overhead_allocs"
 harness = false
+
+[[bench]]
+name = "transports"
+harness = false
+required-features = ["ws"]
+
+[[bench]]
+name = "transports_allocs"
+harness = false
+required-features = ["ws"]
+
+[[bench]]
+name = "tail_latency"
+harness = false
+required-features = ["ws"]

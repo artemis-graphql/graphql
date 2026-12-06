@@ -17,9 +17,10 @@
 //! are exactly those of `WsConnection.tla` (checked by `WsClient.tla`,
 //! with the control queue and operation frames it abstracts).
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, VecDeque};
 
-use artemis_core::Value;
+use artemis_core::json::DEFAULT_MAX_DEPTH;
 use axum::extract::ws::Message;
 
 /// The connection, as far as the server's frames are concerned.
@@ -47,10 +48,10 @@ pub(crate) enum Conn {
 /// A client message, as the server decodes it (artemis-axum
 /// `ws::message::decode_general`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ClientMsg {
+pub(crate) enum ClientMsg<'a> {
     Init,
-    Subscribe(String),
-    Complete(String),
+    Subscribe(Cow<'a, str>),
+    Complete(Cow<'a, str>),
     CloseFrame,
     /// `ping`, `pong`, a WebSocket ping or pong, or a message the server
     /// closes with 4400.
@@ -59,7 +60,7 @@ pub(crate) enum ClientMsg {
 
 /// What a client message does to the connection. `streaming`: the
 /// subscribed id has an operation known to be running (it wrote `next`).
-pub(crate) fn conn_read(conn: Conn, msg: &ClientMsg, streaming: bool) -> Conn {
+pub(crate) fn conn_read(conn: Conn, msg: &ClientMsg<'_>, streaming: bool) -> Conn {
     match (conn, msg) {
         (Conn::Closed, _) => Conn::Closed,
         (_, ClientMsg::CloseFrame) => Conn::PeerClosed,
@@ -94,13 +95,13 @@ pub(crate) fn conn_read(conn: Conn, msg: &ClientMsg, streaming: bool) -> Conn {
 
 /// A frame the server wrote.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ServerFrame {
+pub(crate) enum ServerFrame<'a> {
     Ack,
     /// `ping` / `pong`, or a WebSocket ping or pong.
     Control,
-    Next(String),
-    Complete(String),
-    Error(String),
+    Next(Cow<'a, str>),
+    Complete(Cow<'a, str>),
+    Error(Cow<'a, str>),
     Close(u16),
     /// Not a `graphql-transport-ws` server message.
     Unknown,
@@ -249,8 +250,9 @@ pub(crate) fn op_event(op: Op, owed: Owed, event: OpEvent) -> Result<(Op, Owed),
 pub(crate) struct Checker {
     conn: Conn,
     ops: HashMap<String, (Op, u8)>,
-    /// The last events, for messages.
-    transcript: Vec<String>,
+    /// The last events (`true` = server wrote, `false` = server read), kept as
+    /// raw messages and formatted only if a violation is reported.
+    transcript: VecDeque<(bool, Message)>,
 }
 
 impl Default for Checker {
@@ -258,7 +260,7 @@ impl Default for Checker {
         Self {
             conn: Conn::AwaitingInit,
             ops: HashMap::new(),
-            transcript: Vec::new(),
+            transcript: VecDeque::with_capacity(TRANSCRIPT),
         }
     }
 }
@@ -266,30 +268,36 @@ impl Default for Checker {
 const TRANSCRIPT: usize = 16;
 
 impl Checker {
-    fn log(&mut self, line: String) {
+    fn log(&mut self, wrote: bool, message: &Message) {
         if self.transcript.len() == TRANSCRIPT {
-            self.transcript.remove(0);
+            self.transcript.pop_front();
         }
-        self.transcript.push(line);
+        self.transcript.push_back((wrote, message.clone()));
     }
 
     /// The transcript, one event per line.
     pub(crate) fn transcript(&self) -> String {
-        self.transcript.iter().fold(String::new(), |mut out, l| {
-            out.push_str("  ");
-            out.push_str(l);
-            out.push('\n');
-            out
-        })
+        self.transcript
+            .iter()
+            .fold(String::new(), |mut out, (wrote, m)| {
+                out.push_str(if *wrote {
+                    "  server wrote  "
+                } else {
+                    "  server read   "
+                });
+                out.push_str(&show(m));
+                out.push('\n');
+                out
+            })
     }
 
     /// The server read `message`.
     pub(crate) fn read(&mut self, message: &Message) {
         let msg = classify_client(message);
-        self.log(format!("server read   {}", show(message)));
+        self.log(false, message);
         let streaming = match &msg {
             ClientMsg::Subscribe(id) => matches!(
-                self.ops.get(id.as_str()),
+                self.ops.get(id.as_ref()),
                 Some((Op::Streaming | Op::Streaming2, _))
             ),
             _ => false,
@@ -307,15 +315,18 @@ impl Checker {
     }
 
     fn op(&mut self, id: &str, event: OpEvent) -> Result<(), String> {
-        let (op, owed) = self.ops.get(id).copied().unwrap_or_default();
-        let (next, owed) = op_event(op, owed, event).map_err(|e| format!("{e} ({id:?})"))?;
-        self.ops.insert(id.to_owned(), (next, owed));
+        if let Some(slot) = self.ops.get_mut(id) {
+            *slot = op_event(slot.0, slot.1, event).map_err(|e| format!("{e} ({id:?})"))?;
+        } else {
+            let next = op_event(Op::Idle, 0, event).map_err(|e| format!("{e} ({id:?})"))?;
+            self.ops.insert(id.to_owned(), next);
+        }
         Ok(())
     }
 
     /// The server wrote `message`: `Err` with the violation.
     pub(crate) fn write(&mut self, message: &Message) -> Result<(), String> {
-        self.log(format!("server wrote  {}", show(message)));
+        self.log(true, message);
         let frame = classify_server(message);
         let write = match &frame {
             ServerFrame::Ack => Write::Ack,
@@ -351,86 +362,500 @@ fn show(message: &Message) -> String {
     }
 }
 
-fn object(message: &Message) -> Option<artemis_core::OrderedMap<String, Value>> {
-    let text = match message {
-        Message::Text(t) => t.as_str(),
-        Message::Binary(b) => std::str::from_utf8(b).ok()?,
-        _ => return None,
-    };
-    match Value::from_json(text) {
-        Ok(Value::Object(map)) => Some(map),
-        _ => None,
+/// Zero-allocation RFC 8259 JSON validator / top-level field scanner matching
+/// `artemis_core::json::parse` so `classify_client` and `classify_server`
+/// validate every message without allocating a `Value` tree for `payload`.
+struct JsonScanner<'a> {
+    bytes: &'a [u8],
+    src: &'a str,
+    pos: usize,
+    depth_left: usize,
+}
+
+impl<'a> JsonScanner<'a> {
+    const fn new(src: &'a str) -> Self {
+        Self {
+            bytes: src.as_bytes(),
+            src,
+            pos: 0,
+            depth_left: DEFAULT_MAX_DEPTH,
+        }
+    }
+
+    #[inline]
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    #[inline]
+    fn skip_ws(&mut self) {
+        while let Some(b) = self.peek() {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn finish(&mut self) -> Result<(), ()> {
+        self.skip_ws();
+        if self.pos == self.bytes.len() {
+            Ok(())
+        } else {
+            Err(())
+        }
+    }
+
+    fn string_cow(&mut self) -> Result<Cow<'a, str>, ()> {
+        if self.peek() != Some(b'"') {
+            return Err(());
+        }
+        self.pos += 1;
+        let start = self.pos;
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if b == b'"' {
+                let s = &self.src[start..self.pos];
+                self.pos += 1;
+                return Ok(Cow::Borrowed(s));
+            }
+            if b == b'\\' {
+                return self.string_escaped(start);
+            }
+            if b < 0x20 {
+                return Err(());
+            }
+            self.pos += 1;
+        }
+        Err(())
+    }
+
+    #[cold]
+    fn string_escaped(&mut self, start: usize) -> Result<Cow<'a, str>, ()> {
+        let mut out = String::from(&self.src[start..self.pos]);
+        while let Some(&b) = self.bytes.get(self.pos) {
+            match b {
+                b'"' => {
+                    self.pos += 1;
+                    return Ok(Cow::Owned(out));
+                }
+                b'\\' => {
+                    self.pos += 1;
+                    let esc = *self.bytes.get(self.pos).ok_or(())?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000C}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let code = self.hex4()?;
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                                    return Err(());
+                                }
+                                self.pos += 2;
+                                let low = self.hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return Err(());
+                                }
+                                let cp = 0x10000
+                                    + (((u32::from(code) - 0xD800) << 10)
+                                        | (u32::from(low) - 0xDC00));
+                                out.push(char::from_u32(cp).ok_or(())?);
+                            } else if (0xDC00..=0xDFFF).contains(&code) {
+                                return Err(());
+                            } else {
+                                out.push(char::from_u32(u32::from(code)).ok_or(())?);
+                            }
+                        }
+                        _ => return Err(()),
+                    }
+                }
+                0..=0x1F => return Err(()),
+                _ => {
+                    let seg_start = self.pos;
+                    self.pos += 1;
+                    while let Some(&c) = self.bytes.get(self.pos) {
+                        if c == b'"' || c == b'\\' || c < 0x20 {
+                            break;
+                        }
+                        self.pos += 1;
+                    }
+                    out.push_str(&self.src[seg_start..self.pos]);
+                }
+            }
+        }
+        Err(())
+    }
+
+    fn hex4(&mut self) -> Result<u16, ()> {
+        let slice = self.bytes.get(self.pos..self.pos + 4).ok_or(())?;
+        let mut val = 0u16;
+        for &b in slice {
+            let d = match b {
+                b'0'..=b'9' => u16::from(b - b'0'),
+                b'a'..=b'f' => u16::from(b - b'a' + 10),
+                b'A'..=b'F' => u16::from(b - b'A' + 10),
+                _ => return Err(()),
+            };
+            val = (val << 4) | d;
+        }
+        self.pos += 4;
+        Ok(val)
+    }
+
+    fn skip_string(&mut self) -> Result<(), ()> {
+        if self.peek() != Some(b'"') {
+            return Err(());
+        }
+        self.pos += 1;
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if b == b'"' {
+                self.pos += 1;
+                return Ok(());
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                let esc = *self.bytes.get(self.pos).ok_or(())?;
+                self.pos += 1;
+                match esc {
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
+                    b'u' => {
+                        let code = self.hex4()?;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                                return Err(());
+                            }
+                            self.pos += 2;
+                            let low = self.hex4()?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return Err(());
+                            }
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            return Err(());
+                        }
+                    }
+                    _ => return Err(()),
+                }
+            } else if b < 0x20 {
+                return Err(());
+            } else {
+                self.pos += 1;
+            }
+        }
+        Err(())
+    }
+
+    fn skip_number(&mut self) -> Result<(), ()> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek() {
+            Some(b'0') => self.pos += 1,
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(()),
+        }
+        let mut is_float = false;
+        if self.peek() == Some(b'.') {
+            is_float = true;
+            self.pos += 1;
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(());
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            is_float = true;
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(());
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if is_float {
+            let s = &self.src[start..self.pos];
+            if !s.parse::<f64>().is_ok_and(f64::is_finite) {
+                return Err(());
+            }
+        }
+        Ok(())
+    }
+
+    fn skip_value(&mut self) -> Result<(), ()> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b'"') => self.skip_string(),
+            Some(b'{') => self.object(|_, p| p.skip_value()),
+            Some(b'[') => self.skip_array(),
+            Some(b't') => self.expect_bytes(b"true"),
+            Some(b'f') => self.expect_bytes(b"false"),
+            Some(b'n') => self.expect_bytes(b"null"),
+            Some(b'-' | b'0'..=b'9') => self.skip_number(),
+            _ => Err(()),
+        }
+    }
+
+    fn expect_bytes(&mut self, lit: &[u8]) -> Result<(), ()> {
+        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
+            self.pos += lit.len();
+            Ok(())
+        } else {
+            Err(())
+        }
+    }
+
+    fn skip_array(&mut self) -> Result<(), ()> {
+        if self.depth_left == 0 {
+            return Err(());
+        }
+        self.depth_left -= 1;
+        self.pos += 1;
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            self.depth_left += 1;
+            return Ok(());
+        }
+        loop {
+            self.skip_value()?;
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    self.depth_left += 1;
+                    return Ok(());
+                }
+                _ => return Err(()),
+            }
+        }
+    }
+
+    fn object(
+        &mut self,
+        mut on_field: impl FnMut(Cow<'a, str>, &mut Self) -> Result<(), ()>,
+    ) -> Result<(), ()> {
+        if self.peek() != Some(b'{') || self.depth_left == 0 {
+            return Err(());
+        }
+        self.depth_left -= 1;
+        self.pos += 1;
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            self.depth_left += 1;
+            return Ok(());
+        }
+        loop {
+            self.skip_ws();
+            let key = self.string_cow()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err(());
+            }
+            self.pos += 1;
+            self.skip_ws();
+            on_field(key, self)?;
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    self.depth_left += 1;
+                    return Ok(());
+                }
+                _ => return Err(()),
+            }
+        }
     }
 }
 
-fn non_empty_id(obj: &artemis_core::OrderedMap<String, Value>) -> Option<String> {
-    match obj.get("id") {
-        Some(Value::String(id)) if !id.is_empty() => Some(id.clone()),
-        _ => None,
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PayloadShape {
+    Absent,
+    Null,
+    ValidSubscribe,
+    OtherObject,
+    Invalid,
 }
 
-fn object_or_null(v: Option<&Value>) -> bool {
-    matches!(v, None | Some(Value::Null | Value::Object(_)))
+fn scan_subscribe_payload(p: &mut JsonScanner<'_>) -> Result<bool, ()> {
+    let mut has_query = false;
+    let mut query_ok = true;
+    let mut op_name_ok = true;
+    let mut vars_ok = true;
+    let mut ext_ok = true;
+    p.object(|key, p| match key.as_ref() {
+        "query" => {
+            has_query = true;
+            query_ok = p.peek() == Some(b'"');
+            p.skip_value()
+        }
+        "operationName" => {
+            op_name_ok = matches!(p.peek(), Some(b'"' | b'n'));
+            p.skip_value()
+        }
+        "variables" => {
+            vars_ok = matches!(p.peek(), Some(b'{' | b'n'));
+            p.skip_value()
+        }
+        "extensions" => {
+            ext_ok = matches!(p.peek(), Some(b'{' | b'n'));
+            p.skip_value()
+        }
+        _ => p.skip_value(),
+    })?;
+    Ok(has_query && query_ok && op_name_ok && vars_ok && ext_ok)
 }
 
 /// The server's decoding of a client message (`decode_general`): an
 /// invalid message is `Other` (the server closes with 4400).
-pub(crate) fn classify_client(message: &Message) -> ClientMsg {
-    if matches!(message, Message::Close(_)) {
-        return ClientMsg::CloseFrame;
-    }
-    let Some(obj) = object(message) else {
-        return ClientMsg::Other;
+pub(crate) fn classify_client(message: &Message) -> ClientMsg<'_> {
+    let text = match message {
+        Message::Close(_) => return ClientMsg::CloseFrame,
+        Message::Text(t) => t.as_str(),
+        Message::Binary(b) => match std::str::from_utf8(b) {
+            Ok(s) => s,
+            Err(_) => return ClientMsg::Other,
+        },
+        _ => return ClientMsg::Other,
     };
-    match obj.get("type").and_then(Value::as_str) {
-        Some("connection_init") if object_or_null(obj.get("payload")) => ClientMsg::Init,
-        Some("subscribe") => {
-            let (Some(id), Some(Value::Object(payload))) = (non_empty_id(&obj), obj.get("payload"))
-            else {
-                return ClientMsg::Other;
-            };
-            let valid = matches!(payload.get("query"), Some(Value::String(_)))
-                && matches!(
-                    payload.get("operationName"),
-                    None | Some(Value::Null | Value::String(_))
-                )
-                && object_or_null(payload.get("variables"))
-                && object_or_null(payload.get("extensions"));
-            if valid {
-                ClientMsg::Subscribe(id)
-            } else {
-                ClientMsg::Other
+    let mut p = JsonScanner::new(text);
+    p.skip_ws();
+    let mut kind: Option<Cow<'_, str>> = None;
+    let mut id: Option<Cow<'_, str>> = None;
+    let mut payload = PayloadShape::Absent;
+    let ok = p
+        .object(|key, p| match key.as_ref() {
+            "type" => {
+                if p.peek() == Some(b'"') {
+                    kind = Some(p.string_cow()?);
+                    Ok(())
+                } else {
+                    kind = None;
+                    p.skip_value()
+                }
             }
+            "id" => {
+                if p.peek() == Some(b'"') {
+                    let s = p.string_cow()?;
+                    id = if s.is_empty() { None } else { Some(s) };
+                    Ok(())
+                } else {
+                    id = None;
+                    p.skip_value()
+                }
+            }
+            "payload" => match p.peek() {
+                Some(b'n') => {
+                    payload = PayloadShape::Null;
+                    p.skip_value()
+                }
+                Some(b'{') => {
+                    payload = if scan_subscribe_payload(p)? {
+                        PayloadShape::ValidSubscribe
+                    } else {
+                        PayloadShape::OtherObject
+                    };
+                    Ok(())
+                }
+                _ => {
+                    payload = PayloadShape::Invalid;
+                    p.skip_value()
+                }
+            },
+            _ => p.skip_value(),
+        })
+        .and_then(|()| p.finish())
+        .is_ok();
+    if !ok {
+        return ClientMsg::Other;
+    }
+    match kind.as_deref() {
+        Some("connection_init")
+            if matches!(
+                payload,
+                PayloadShape::Absent
+                    | PayloadShape::Null
+                    | PayloadShape::ValidSubscribe
+                    | PayloadShape::OtherObject
+            ) =>
+        {
+            ClientMsg::Init
         }
-        Some("complete") => non_empty_id(&obj).map_or(ClientMsg::Other, ClientMsg::Complete),
+        Some("subscribe") if payload == PayloadShape::ValidSubscribe => {
+            id.map_or(ClientMsg::Other, ClientMsg::Subscribe)
+        }
+        Some("complete") => id.map_or(ClientMsg::Other, ClientMsg::Complete),
         _ => ClientMsg::Other,
     }
 }
 
 /// A frame the server wrote.
-pub(crate) fn classify_server(message: &Message) -> ServerFrame {
-    match message {
+pub(crate) fn classify_server(message: &Message) -> ServerFrame<'_> {
+    let text = match message {
         Message::Close(frame) => {
             return ServerFrame::Close(frame.as_ref().map_or(1005, |f| f.code));
         }
         Message::Ping(_) | Message::Pong(_) => return ServerFrame::Control,
         Message::Binary(_) => return ServerFrame::Unknown,
-        Message::Text(_) => {}
-    }
-    let Some(obj) = object(message) else {
+        Message::Text(t) => t.as_str(),
+    };
+    let mut p = JsonScanner::new(text);
+    p.skip_ws();
+    let mut kind: Option<Cow<'_, str>> = None;
+    let mut id: Option<Cow<'_, str>> = None;
+    let ok = p
+        .object(|key, p| match key.as_ref() {
+            "type" => {
+                if p.peek() == Some(b'"') {
+                    kind = Some(p.string_cow()?);
+                    Ok(())
+                } else {
+                    kind = None;
+                    p.skip_value()
+                }
+            }
+            "id" => {
+                if p.peek() == Some(b'"') {
+                    id = Some(p.string_cow()?);
+                    Ok(())
+                } else {
+                    id = None;
+                    p.skip_value()
+                }
+            }
+            _ => p.skip_value(),
+        })
+        .and_then(|()| p.finish())
+        .is_ok();
+    if !ok {
         return ServerFrame::Unknown;
-    };
-    let id = || match obj.get("id") {
-        Some(Value::String(id)) => Some(id.clone()),
-        _ => None,
-    };
-    match obj.get("type").and_then(Value::as_str) {
+    }
+    match kind.as_deref() {
         Some("connection_ack") => ServerFrame::Ack,
         Some("ping" | "pong") => ServerFrame::Control,
-        Some("next") => id().map_or(ServerFrame::Unknown, ServerFrame::Next),
-        Some("complete") => id().map_or(ServerFrame::Unknown, ServerFrame::Complete),
-        Some("error") => id().map_or(ServerFrame::Unknown, ServerFrame::Error),
+        Some("next") => id.map_or(ServerFrame::Unknown, ServerFrame::Next),
+        Some("complete") => id.map_or(ServerFrame::Unknown, ServerFrame::Complete),
+        Some("error") => id.map_or(ServerFrame::Unknown, ServerFrame::Error),
         _ => ServerFrame::Unknown,
     }
 }
@@ -454,7 +879,7 @@ mod tests {
     /// `Other` never change the connection).
     #[test]
     fn conn_read_agrees_with_the_model_on_every_pair() {
-        let sub = ClientMsg::Subscribe("a".into());
+        let sub = ClientMsg::Subscribe(Cow::Borrowed("a"));
         let states = [
             AWAIT,
             INIT,
@@ -463,7 +888,7 @@ mod tests {
             Conn::Closed,
             Conn::PeerClosed,
         ];
-        let rows: [(Conn, &ClientMsg, bool, Conn); 18] = [
+        let rows: [(Conn, &ClientMsg<'_>, bool, Conn); 18] = [
             (AWAIT, &ClientMsg::Init, false, INIT),
             (AWAIT, &sub, false, expecting(4401, false, false)),
             (AWAIT, &ClientMsg::CloseFrame, false, Conn::PeerClosed),
@@ -511,7 +936,7 @@ mod tests {
             );
         }
         for conn in states {
-            for msg in [ClientMsg::Complete("a".into()), ClientMsg::Other] {
+            for msg in [ClientMsg::Complete(Cow::Borrowed("a")), ClientMsg::Other] {
                 assert_eq!(conn_read(conn, &msg, false), conn, "{conn:?} x {msg:?}");
             }
         }
@@ -695,45 +1120,75 @@ mod tests {
 
     #[test]
     fn client_messages_are_decoded_as_the_server_does() {
-        let t = |s: &str| classify_client(&Message::Text(s.into()));
-        assert_eq!(t(r#"{"type":"connection_init"}"#), ClientMsg::Init);
+        let m = |s: &str| Message::Text(s.into());
         assert_eq!(
-            t(r#"{"type":"connection_init","payload":null}"#),
+            classify_client(&m(r#"{"type":"connection_init"}"#)),
             ClientMsg::Init
         );
         assert_eq!(
-            t(r#"{"type":"connection_init","payload":1}"#),
+            classify_client(&m(r#"{"type":"connection_init","payload":null}"#)),
+            ClientMsg::Init
+        );
+        assert_eq!(
+            classify_client(&m(r#"{"type":"connection_init","payload":1}"#)),
             ClientMsg::Other
         );
         assert_eq!(
-            t(r#"{"id":"1","type":"subscribe","payload":{"query":"{a}"}}"#),
-            ClientMsg::Subscribe("1".into())
+            classify_client(&m(
+                r#"{"id":"1","type":"subscribe","payload":{"query":"{a}"}}"#
+            )),
+            ClientMsg::Subscribe(Cow::Borrowed("1"))
         );
         assert_eq!(
-            t(r#"{"id":"","type":"subscribe","payload":{"query":"{a}"}}"#),
+            classify_client(&m(
+                r#"{"id":"","type":"subscribe","payload":{"query":"{a}"}}"#
+            )),
             ClientMsg::Other
         );
         assert_eq!(
-            t(r#"{"id":"1","type":"subscribe","payload":{}}"#),
+            classify_client(&m(r#"{"id":"1","type":"subscribe","payload":{}}"#)),
             ClientMsg::Other
         );
         assert_eq!(
-            t(r#"{"id":"1","type":"subscribe","payload":{"query":"{a}","operationName":1}}"#),
+            classify_client(&m(
+                r#"{"id":"1","type":"subscribe","payload":{"query":"{a}","operationName":1}}"#
+            )),
             ClientMsg::Other
         );
         assert_eq!(
-            t(r#"{"id":"1","type":"subscribe","payload":{"query":"{a}","variables":[]}}"#),
+            classify_client(&m(
+                r#"{"id":"1","type":"subscribe","payload":{"query":"{a}","variables":[]}}"#
+            )),
             ClientMsg::Other
         );
         assert_eq!(
-            t(r#"{"id":"1","type":"complete"}"#),
-            ClientMsg::Complete("1".into())
+            classify_client(&m(r#"{"id":"1","type":"complete"}"#)),
+            ClientMsg::Complete(Cow::Borrowed("1"))
         );
-        assert_eq!(t(r#"{"type":"ping"}"#), ClientMsg::Other);
-        assert_eq!(t("not json"), ClientMsg::Other);
+        assert_eq!(classify_client(&m(r#"{"type":"ping"}"#)), ClientMsg::Other);
+        assert_eq!(classify_client(&m("not json")), ClientMsg::Other);
         assert_eq!(
             classify_client(&Message::Close(None)),
             ClientMsg::CloseFrame
+        );
+        // Escaped ids, surrogate pairs, duplicate keys, and invalid JSON.
+        assert_eq!(
+            classify_server(&m(
+                r#"{"id":"a\nb","type":"next","payload":{"data":{"x":[1,true,null,-2.5e3,"\u00e9","\ud83d\ude00"]}}}"#
+            )),
+            ServerFrame::Next(Cow::Owned("a\nb".to_owned()))
+        );
+        assert_eq!(
+            classify_server(&m(r#"{"id":"1","type":"next","payload":{"bad":1e999}}"#)),
+            ServerFrame::Unknown
+        );
+        assert_eq!(
+            classify_server(&m(r#"{"id":"1","type":"next","payload":"\ud800"}"#)),
+            ServerFrame::Unknown
+        );
+        assert_eq!(
+            classify_server(&m(r#"{"id":"1","type":"next"} trailing"#)),
+            ServerFrame::Unknown
         );
     }
 }

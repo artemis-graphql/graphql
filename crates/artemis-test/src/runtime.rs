@@ -1,5 +1,6 @@
 //! A dependency-free executor for synchronous tests.
 
+use std::cell::RefCell;
 use std::future::Future;
 use std::pin::pin;
 use std::sync::Arc;
@@ -97,6 +98,61 @@ pub(crate) fn transition(state: BlockState, event: BlockEvent) -> BlockState {
 /// the wait for a future whose waker is held: it is not a timeout.
 const RECHECK: Duration = Duration::from_millis(50);
 
+/// Maximum number of `(Arc<Signal>, Waker)` pairs retained per thread for
+/// reuse across `block_on` calls (including nested calls).
+const MAX_POOLED_SIGNALS: usize = 64;
+
+thread_local! {
+    static SIGNAL_POOL: RefCell<Vec<(Arc<Signal>, Waker)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Owns one `block_on` frame's `(Arc<Signal>, Waker)` and returns it to the
+/// thread-local pool on exit if (and only if) no external clone of the waker
+/// remains alive (`strong_count == 2`).
+struct PooledSignal {
+    pair: Option<(Arc<Signal>, Waker)>,
+}
+
+impl PooledSignal {
+    fn acquire() -> Self {
+        let pair = SIGNAL_POOL
+            .try_with(|pool| pool.borrow_mut().pop())
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| {
+                let signal = Arc::new(Signal {
+                    thread: thread::current(),
+                    woken: AtomicBool::new(false),
+                });
+                let waker = Waker::from(Arc::clone(&signal));
+                (signal, waker)
+            });
+        Self { pair: Some(pair) }
+    }
+
+    fn parts(&self) -> (&Arc<Signal>, &Waker) {
+        let (signal, waker) = self.pair.as_ref().expect("held until drop");
+        (signal, waker)
+    }
+}
+
+impl Drop for PooledSignal {
+    fn drop(&mut self) {
+        if let Some((signal, waker)) = self.pair.take() {
+            // Only recycle when no other thread or future holds a clone of
+            // this waker, so no stale wake can ever reach a later frame.
+            if Arc::strong_count(&signal) == 2 {
+                let _ = SIGNAL_POOL.try_with(|pool| {
+                    let mut pool = pool.borrow_mut();
+                    if pool.len() < MAX_POOLED_SIGNALS {
+                        pool.push((signal, waker));
+                    }
+                });
+            }
+        }
+    }
+}
+
 /// Run `future` to completion on the current thread, parking the thread
 /// while it is pending.
 ///
@@ -134,12 +190,9 @@ const RECHECK: Duration = Duration::from_millis(50);
 /// waiting for ever the call fails ("the future can never complete").
 pub fn block_on<F: Future>(future: F) -> F::Output {
     let mut future = pin!(future);
-    let signal = Arc::new(Signal {
-        thread: thread::current(),
-        woken: AtomicBool::new(false),
-    });
-    let waker = Waker::from(Arc::clone(&signal));
-    let mut cx = Context::from_waker(&waker);
+    let guard = PooledSignal::acquire();
+    let (signal, waker) = guard.parts();
+    let mut cx = Context::from_waker(waker);
     let mut state = BlockState::Polling;
     loop {
         match state {
@@ -271,6 +324,20 @@ mod tests {
             }));
         }));
         dropper.join().unwrap();
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn a_leaked_waker_is_never_recycled_into_a_later_frame() {
+        let leaked = block_on(std::future::poll_fn(|cx| Poll::Ready(cx.waker().clone())));
+        // A later `block_on` must get a fresh Signal, so waking the leaked
+        // waker cannot flip the new frame's `woken` flag and hide a stall.
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            block_on(std::future::poll_fn(|_cx| {
+                leaked.wake_by_ref();
+                Poll::<()>::Pending
+            }));
+        }));
         assert!(r.is_err());
     }
 }
