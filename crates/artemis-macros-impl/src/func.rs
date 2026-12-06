@@ -380,17 +380,35 @@ pub(crate) fn parse(sig: &mut Signature, site: Site, errors: &mut Errors) -> Fun
         }
     }
     let output = output_of(&sig.output);
-    if let Some(Type::ImplTrait(t)) = output.value_type()
-        && (site != Site::Subscription || bounds_name(&t.bounds, "Future"))
-    {
-        errors.spanned(t, "write an `async fn` instead of returning `impl Future`");
-    }
+    check_impl_return(&output, site, errors);
     Func {
         ident: sig.ident.clone(),
         is_async: sig.asyncness.is_some(),
         receiver,
         params,
         output,
+    }
+}
+
+/// An `impl Trait` return: only a subscription returns one (`impl Stream`);
+/// elsewhere an `async fn` replaces `impl Future`, and a stream belongs to
+/// `#[subscription]`.
+fn check_impl_return(output: &Output, site: Site, errors: &mut Errors) {
+    if let Some(Type::ImplTrait(t)) = output.value_type() {
+        if site != Site::Subscription && bounds_name(&t.bounds, "Stream") {
+            // Most likely `#[query]` / `#[resolver]` where `#[subscription]`
+            // was meant.
+            errors.spanned(
+                t,
+                format!(
+                    "{} returns one value, not a stream: a stream of events is returned by a \
+                 `#[subscription]` function, on a subscription root field",
+                    site.what()
+                ),
+            );
+        } else if site != Site::Subscription || bounds_name(&t.bounds, "Future") {
+            errors.spanned(t, "write an `async fn` instead of returning `impl Future`");
+        }
     }
 }
 

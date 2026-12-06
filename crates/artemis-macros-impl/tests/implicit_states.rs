@@ -122,6 +122,55 @@ fn query_row(p: Problem, method: bool) -> TokenStream {
     }
 }
 
+/// `#[subscription(..)]` (on a free function, or a method when `method`)
+/// with problem `p`: the marker PR #36 added goes through the same
+/// `function` / `resolvers` paths, so it has the same outcomes.
+fn subscription_row(p: Problem, method: bool) -> TokenStream {
+    const SUBSCRIPTIONS: &str = "../artemis-macros/tests/fixtures/subscriptions.graphql";
+    let marker_args = match p {
+        Problem::ArgsSyntax => quote!(name "ticks"),
+        Problem::ArgsKey => quote!(nmae = "x"),
+        Problem::Target => quote!(Ticks),
+        _ => quote!(),
+    };
+    let name = if p == Problem::Sdl {
+        quote!(cuont)
+    } else {
+        quote!(ticks)
+    };
+    let extra = if p == Problem::Param {
+        quote!(, s: &str)
+    } else {
+        quote!()
+    };
+    let schema = if p == Problem::Schema {
+        quote!(schema = "missing.graphql")
+    } else {
+        quote!(schema = #SUBSCRIPTIONS)
+    };
+    let item = quote! {
+        fn #name(#[data] db: &Db #extra) -> impl Stream<Item = i32> + Send + 'static { iter(0..1) }
+    };
+    if method {
+        artemis_macros_impl::resolvers(
+            schema,
+            quote! {
+                impl R {
+                    #[subscription(#marker_args)]
+                    #item
+                }
+            },
+        )
+    } else {
+        let args = if marker_args.is_empty() {
+            schema
+        } else {
+            quote!(#schema, #marker_args)
+        };
+        artemis_macros_impl::subscription(args, item)
+    }
+}
+
 /// `#[derive(InputObject)]` with problem `p` (a derive has no target).
 fn derive_row(p: Problem) -> Option<TokenStream> {
     let schema = schema_arg(p);
@@ -151,6 +200,12 @@ fn outcomes_agree_with_the_model() {
         let rows = [
             ("fn", Some(query_row(p, false)), "fn register_"),
             ("method", Some(query_row(p, true)), "Registration for R"),
+            ("fn", Some(subscription_row(p, false)), "fn register_"),
+            (
+                "method",
+                Some(subscription_row(p, true)),
+                "Registration for R",
+            ),
             ("derive", derive_row(p), "FromValue for BookFilter"),
         ];
         for (kind, out, emitted) in rows {
@@ -404,4 +459,37 @@ fn unparsable_arguments_are_reported_once() {
     );
     let errs = errors(&out);
     assert_eq!(errs.len(), 1, "{errs:#?}");
+}
+
+/// `#[subscription]` with another registration marker on one method is
+/// refused like any two markers (one registration per method), in either
+/// order.
+#[test]
+fn subscription_and_another_marker_on_one_method() {
+    for (first, second) in [
+        (quote!(subscription), quote!(query)),
+        (quote!(query), quote!(subscription)),
+        (quote!(subscription), quote!(resolver(Subscription.ticks))),
+    ] {
+        let out = artemis_macros_impl::resolvers(
+            quote!(schema = "../artemis-macros/tests/fixtures/subscriptions.graphql"),
+            quote! {
+                impl R {
+                    #[#first]
+                    #[#second]
+                    fn ticks() -> impl Stream<Item = i32> + Send + 'static { iter(0..1) }
+                }
+            },
+        );
+        assert_error(&out, "a method takes one registration attribute");
+        // The first marker is used: a `#[query]` is told the stream is
+        // `#[subscription]`'s (not to "write an async fn").
+        let errs = errors(&out);
+        assert!(!errs.iter().any(|e| e.contains("impl Future")), "{errs:#?}");
+    }
+    let out = artemis_macros_impl::query(
+        quote!(schema = "../artemis-macros/tests/fixtures/subscriptions.graphql"),
+        quote! { fn hello() -> impl Stream<Item = i32> + Send + 'static { iter(0..1) } },
+    );
+    assert_error(&out, "a resolver returns one value, not a stream");
 }
