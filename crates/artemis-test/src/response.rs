@@ -361,8 +361,10 @@ impl TestResponse {
 
 #[track_caller]
 fn parse_expected(expected: &str) -> Value {
-    Value::from_json(expected)
-        .unwrap_or_else(|e| panic!("the expected value is not JSON ({e}): {expected}"))
+    match Value::from_json(expected) {
+        Ok(v) => v,
+        Err(e) => panic!("the expected value is not JSON ({e}): {expected}"),
+    }
 }
 
 /// The first path (dotted) where `a` and `b` differ; empty if they differ

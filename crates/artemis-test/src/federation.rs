@@ -169,7 +169,7 @@ impl Tester {
                 .position(|(a, b)| a != b)
                 .unwrap_or_else(|| sdl_served.lines().count().min(expected.lines().count()));
             panic!(
-                "`_service {{ sdl }}` differs from the loaded SDL at line {} (at {location})\n  expected: {:?}\n    sdl_served: {:?}\n--- sdl_served ---\n{sdl_served}\n--- expected ---\n{expected}",
+                "`_service {{ sdl }}` differs from the loaded SDL at line {} (at {location})\n  expected: {:?}\n    served: {:?}\n--- served ---\n{sdl_served}\n--- expected ---\n{expected}",
                 line + 1,
                 expected.lines().nth(line).unwrap_or("<end>"),
                 sdl_served.lines().nth(line).unwrap_or("<end>"),
