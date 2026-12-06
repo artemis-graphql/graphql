@@ -3,16 +3,21 @@
 
 use std::any::Any;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::future::Future;
+use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use artemis_parser as ast;
 
-use crate::error::{GraphQLError, PathSegment};
-use crate::executor::ExecutionResponse;
+use crate::error::{ErrorLocation, GraphQLError, PathSegment};
+use crate::executor::{ExecutionRequest, ExecutionResponse};
 use crate::map::OrderedMap;
+use crate::resolver::{BoxFuture, RequestData, ResolveContext, ResolveFuture};
+use crate::subscription::EventStream;
 use crate::types::{FieldDef, ObjectType, Schema, TypeDef};
+use crate::validation::validate_with_source_flags;
 use crate::value::Value;
 
 /// Opaque identity of one operation execution.
@@ -34,7 +39,9 @@ impl ExecutionId {
 }
 
 /// High-level execution metadata passed to [`Instrumentation::on_execute_start`],
-/// [`Instrumentation::on_execute_end`], and [`Instrumentation::on_execute_cancelled`].
+/// [`Instrumentation::on_execute_end`], [`Instrumentation::on_execute_cancelled`],
+/// and [`Instrumentation::wrap_execute`].
+#[derive(Clone, Copy)]
 pub struct ExecutionInfo<'a> {
     /// Identity of this execution (shared with its [`FieldInstrumentationContext`]s).
     pub execution_id: ExecutionId,
@@ -46,10 +53,35 @@ pub struct ExecutionInfo<'a> {
     pub operation_name: Option<&'a str>,
     /// Operation type (`query`, `mutation`, `subscription`).
     pub operation_type: ast::OperationType,
+    pub(crate) data: &'a RequestData,
+    pub(crate) extensions: &'a OrderedMap<String, Value>,
+    pub(crate) request_state: Option<&'a (dyn Any + Send + Sync)>,
+}
+
+impl<'a> ExecutionInfo<'a> {
+    /// Request-scoped context data attached to the [`ExecutionRequest`].
+    #[inline]
+    pub const fn data(&self) -> &'a RequestData {
+        self.data
+    }
+
+    /// Request-scoped `extensions` map (for example `persistedQuery`).
+    #[inline]
+    pub const fn extensions(&self) -> &'a OrderedMap<String, Value> {
+        self.extensions
+    }
+
+    /// Retrieve this instrumentation's per-request state set in
+    /// [`Instrumentation::on_request_start`], downcast to `T`.
+    #[inline]
+    pub fn state<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
+        self.request_state.and_then(|s| s.downcast_ref::<T>())
+    }
 }
 
 /// Per-field metadata passed to [`Instrumentation::on_field_start`] and
 /// [`Instrumentation::on_field_end`].
+#[derive(Clone, Copy)]
 pub struct FieldInstrumentationContext<'a> {
     /// Identity of the execution resolving this field.
     pub execution_id: ExecutionId,
@@ -61,23 +93,1567 @@ pub struct FieldInstrumentationContext<'a> {
     pub response_name: &'a str,
     /// Response path to this field.
     pub path: &'a [PathSegment],
+    pub(crate) data: &'a RequestData,
+    pub(crate) extensions: &'a OrderedMap<String, Value>,
+    pub(crate) request_state: Option<&'a (dyn Any + Send + Sync)>,
 }
 
-/// Lifecycle hooks for tracing, field timing, complexity/depth enforcement, and
-/// custom response extensions.
+impl<'a> FieldInstrumentationContext<'a> {
+    /// Request-scoped context data attached to the [`ExecutionRequest`].
+    #[inline]
+    pub const fn data(&self) -> &'a RequestData {
+        self.data
+    }
+
+    /// Request-scoped `extensions` map.
+    #[inline]
+    pub const fn extensions(&self) -> &'a OrderedMap<String, Value> {
+        self.extensions
+    }
+
+    /// Retrieve this instrumentation's per-request state set in
+    /// [`Instrumentation::on_request_start`], downcast to `T`.
+    #[inline]
+    pub fn state<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
+        self.request_state.and_then(|s| s.downcast_ref::<T>())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-request state and wrapping hook types
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation per-request state container for the common 0–1
+/// stateful-instrumentation cases.
+#[derive(Default)]
+pub(crate) enum RequestStates {
+    #[default]
+    None,
+    One(Box<dyn Any + Send + Sync>),
+    Many(Vec<Option<Box<dyn Any + Send + Sync>>>),
+}
+
+impl RequestStates {
+    #[inline]
+    pub(crate) fn get(&self, idx: usize) -> Option<&(dyn Any + Send + Sync)> {
+        match self {
+            Self::None => None,
+            Self::One(slot) => (idx == 0).then_some(slot.as_ref()),
+            Self::Many(slots) => slots.get(idx).and_then(Option::as_deref),
+        }
+    }
+
+    #[inline]
+    fn get_mut(&mut self, idx: usize) -> Option<&mut (dyn Any + Send + Sync)> {
+        match self {
+            Self::None => None,
+            Self::One(slot) => (idx == 0).then_some(slot.as_mut()),
+            Self::Many(slots) => slots.get_mut(idx).and_then(Option::as_deref_mut),
+        }
+    }
+
+    fn take(&mut self, idx: usize) -> Option<Box<dyn Any + Send + Sync>> {
+        match self {
+            Self::One(_) if idx == 0 => match std::mem::take(self) {
+                Self::One(val) => Some(val),
+                _ => unreachable!(),
+            },
+            Self::None | Self::One(_) => None,
+            Self::Many(slots) => slots.get_mut(idx).and_then(Option::take),
+        }
+    }
+
+    fn set(&mut self, idx: usize, total: usize, value: Box<dyn Any + Send + Sync>) {
+        if idx == 0 {
+            match self {
+                Self::None | Self::One(_) => *self = Self::One(value),
+                Self::Many(slots) => slots[0] = Some(value),
+            }
+            return;
+        }
+        match std::mem::take(self) {
+            Self::None => {
+                let mut v = Vec::with_capacity(total);
+                v.resize_with(total, || None);
+                v[idx] = Some(value);
+                *self = Self::Many(v);
+            }
+            Self::One(first) => {
+                let mut v = Vec::with_capacity(total);
+                v.push(Some(first));
+                v.resize_with(total, || None);
+                v[idx] = Some(value);
+                *self = Self::Many(v);
+            }
+            Self::Many(mut v) => {
+                if idx >= v.len() {
+                    v.resize_with(idx + 1, || None);
+                }
+                v[idx] = Some(value);
+                *self = Self::Many(v);
+            }
+        }
+    }
+}
+
+pub(crate) enum MutOrCow<'a, T: Clone> {
+    Mut(&'a mut T),
+    Borrowed(&'a T),
+    Owned(T),
+}
+
+impl<T: Clone> MutOrCow<'_, T> {
+    #[inline]
+    pub(crate) fn get(&self) -> &T {
+        match self {
+            Self::Mut(v) => v,
+            Self::Borrowed(v) => v,
+            Self::Owned(v) => v,
+        }
+    }
+
+    #[inline]
+    fn get_mut(&mut self) -> &mut T {
+        if let Self::Borrowed(v) = self {
+            *self = Self::Owned((*v).clone());
+        }
+        match self {
+            Self::Mut(v) => v,
+            Self::Owned(v) => v,
+            Self::Borrowed(_) => unreachable!(),
+        }
+    }
+}
+
+/// Mutable view of a GraphQL request passed to [`Instrumentation::on_request_start`].
 ///
-/// All methods have no-op defaults so implementations only override the hooks
-/// they care about. When no instrumentations are attached to a request, the
-/// executor takes a zero-overhead fast path.
+/// Extensions can read request metadata (such as `extensions` for persisted
+/// operations or `data` for HTTP headers), mutate the request (for example
+/// substituting `query` before parsing), attach per-request state via
+/// [`RequestContext::set_state`], or short-circuit the request by returning
+/// [`RequestAction::Respond`].
+pub struct RequestContext<'a> {
+    schema: &'a Schema,
+    query: MutOrCow<'a, String>,
+    operation_name: MutOrCow<'a, Option<String>>,
+    variables: MutOrCow<'a, OrderedMap<String, Value>>,
+    extensions: MutOrCow<'a, OrderedMap<String, Value>>,
+    data: MutOrCow<'a, RequestData>,
+    validate: MutOrCow<'a, bool>,
+    states: RequestStates,
+    index: usize,
+    total: usize,
+}
+
+impl<'a> RequestContext<'a> {
+    pub(crate) fn from_mut(
+        schema: &'a Schema,
+        request: &'a mut ExecutionRequest,
+        total: usize,
+    ) -> Self {
+        Self {
+            schema,
+            query: MutOrCow::Mut(&mut request.query),
+            operation_name: MutOrCow::Mut(&mut request.operation_name),
+            variables: MutOrCow::Mut(&mut request.variables),
+            extensions: MutOrCow::Mut(&mut request.extensions),
+            data: MutOrCow::Mut(&mut request.data),
+            validate: MutOrCow::Mut(&mut request.validate),
+            states: RequestStates::None,
+            index: 0,
+            total,
+        }
+    }
+
+    pub(crate) fn from_ref(
+        schema: &'a Schema,
+        request: &'a ExecutionRequest,
+        total: usize,
+    ) -> Self {
+        Self {
+            schema,
+            query: MutOrCow::Borrowed(&request.query),
+            operation_name: MutOrCow::Borrowed(&request.operation_name),
+            variables: MutOrCow::Borrowed(&request.variables),
+            extensions: MutOrCow::Borrowed(&request.extensions),
+            data: MutOrCow::Borrowed(&request.data),
+            validate: MutOrCow::Borrowed(&request.validate),
+            states: RequestStates::None,
+            index: 0,
+            total,
+        }
+    }
+
+    pub(crate) fn into_ref_parts(self) -> (RequestStates, RequestRefOverrides<'a>) {
+        (
+            self.states,
+            RequestRefOverrides {
+                operation_name: self.operation_name,
+                variables: self.variables,
+                extensions: self.extensions,
+                data: self.data,
+                validate: *self.validate.get(),
+            },
+        )
+    }
+
+    /// The schema this request runs against.
+    #[inline]
+    pub const fn schema(&self) -> &'a Schema {
+        self.schema
+    }
+
+    /// The GraphQL document source text.
+    #[inline]
+    pub fn query(&self) -> &str {
+        self.query.get()
+    }
+
+    /// Replace the GraphQL document source text before parsing.
+    #[inline]
+    pub fn set_query(&mut self, query: impl Into<String>) {
+        *self.query.get_mut() = query.into();
+    }
+
+    /// Mutable access to the GraphQL document source text.
+    #[inline]
+    pub fn query_mut(&mut self) -> &mut String {
+        self.query.get_mut()
+    }
+
+    /// The selected operation name, if any.
+    #[inline]
+    pub fn operation_name(&self) -> Option<&str> {
+        self.operation_name.get().as_deref()
+    }
+
+    /// Set or clear the selected operation name.
+    #[inline]
+    pub fn set_operation_name(&mut self, name: Option<String>) {
+        *self.operation_name.get_mut() = name;
+    }
+
+    /// Raw operation variables.
+    #[inline]
+    pub fn variables(&self) -> &OrderedMap<String, Value> {
+        self.variables.get()
+    }
+
+    /// Mutable access to raw operation variables.
+    #[inline]
+    pub fn variables_mut(&mut self) -> &mut OrderedMap<String, Value> {
+        self.variables.get_mut()
+    }
+
+    /// Request `extensions` map (for example `persistedQuery.sha256Hash`).
+    #[inline]
+    pub fn extensions(&self) -> &OrderedMap<String, Value> {
+        self.extensions.get()
+    }
+
+    /// Mutable access to the request `extensions` map.
+    #[inline]
+    pub fn extensions_mut(&mut self) -> &mut OrderedMap<String, Value> {
+        self.extensions.get_mut()
+    }
+
+    /// Request-scoped context data (for example HTTP headers or auth claims).
+    #[inline]
+    pub fn data(&self) -> &RequestData {
+        self.data.get()
+    }
+
+    /// Mutable access to request-scoped context data.
+    #[inline]
+    pub fn data_mut(&mut self) -> &mut RequestData {
+        self.data.get_mut()
+    }
+
+    /// Whether document validation is enabled for this request.
+    #[inline]
+    pub fn validate(&self) -> bool {
+        *self.validate.get()
+    }
+
+    /// Enable or disable document validation for this request.
+    #[inline]
+    pub fn set_validate(&mut self, validate: bool) {
+        *self.validate.get_mut() = validate;
+    }
+
+    /// Attach per-request state belonging to this instrumentation.
+    ///
+    /// Every subsequent hook of this request invoked on the same
+    /// instrumentation receives this value via its `.state::<T>()` accessor,
+    /// without needing a global map keyed by [`ExecutionId`].
+    pub fn set_state<T: Send + Sync + 'static>(&mut self, state: T) {
+        self.states.set(self.index, self.total, Box::new(state));
+    }
+
+    /// Retrieve this instrumentation's per-request state, downcast to `T`.
+    #[inline]
+    pub fn state<T: Send + Sync + 'static>(&self) -> Option<&T> {
+        self.states
+            .get(self.index)
+            .and_then(|s| s.downcast_ref::<T>())
+    }
+
+    /// Mutably retrieve this instrumentation's per-request state, downcast to `T`.
+    #[inline]
+    pub fn state_mut<T: Send + Sync + 'static>(&mut self) -> Option<&mut T> {
+        self.states
+            .get_mut(self.index)
+            .and_then(|s| s.downcast_mut::<T>())
+    }
+
+    /// Remove and return this instrumentation's per-request state if it has type `T`.
+    pub fn take_state<T: Send + Sync + 'static>(&mut self) -> Option<T> {
+        let boxed = self.states.take(self.index)?;
+        match boxed.downcast::<T>() {
+            Ok(val) => Some(*val),
+            Err(orig) => {
+                self.states.set(self.index, self.total, orig);
+                None
+            }
+        }
+    }
+}
+
+/// Borrowed-or-mutated request fields returned after `on_request_start` in
+/// `execute_document` (which receives `&ExecutionRequest`).
+pub(crate) struct RequestRefOverrides<'a> {
+    pub(crate) operation_name: MutOrCow<'a, Option<String>>,
+    pub(crate) variables: MutOrCow<'a, OrderedMap<String, Value>>,
+    pub(crate) extensions: MutOrCow<'a, OrderedMap<String, Value>>,
+    pub(crate) data: MutOrCow<'a, RequestData>,
+    pub(crate) validate: bool,
+}
+
+/// Control flow returned by [`Instrumentation::on_request_start`].
+#[allow(clippy::large_enum_variant)]
+pub enum RequestAction {
+    /// Proceed to the next instrumentation and the remaining request phases.
+    Continue,
+    /// Short-circuit the request and return this response immediately without
+    /// parsing, validating, subscribing, or executing.
+    Respond(ExecutionResponse),
+}
+
+/// Read-only request metadata passed to [`Instrumentation::on_request_end`] and
+/// [`Instrumentation::on_request_cancelled`].
+pub struct RequestEndContext<'a> {
+    schema: &'a Schema,
+    data: &'a RequestData,
+    extensions: &'a OrderedMap<String, Value>,
+    state: Option<&'a (dyn Any + Send + Sync)>,
+}
+
+impl<'a> RequestEndContext<'a> {
+    pub(crate) const fn new(
+        schema: &'a Schema,
+        data: &'a RequestData,
+        extensions: &'a OrderedMap<String, Value>,
+        state: Option<&'a (dyn Any + Send + Sync)>,
+    ) -> Self {
+        Self {
+            schema,
+            data,
+            extensions,
+            state,
+        }
+    }
+
+    /// The schema this request ran against.
+    #[inline]
+    pub const fn schema(&self) -> &'a Schema {
+        self.schema
+    }
+
+    /// Request-scoped context data.
+    #[inline]
+    pub const fn data(&self) -> &'a RequestData {
+        self.data
+    }
+
+    /// Request `extensions` map.
+    #[inline]
+    pub const fn extensions(&self) -> &'a OrderedMap<String, Value> {
+        self.extensions
+    }
+
+    /// Retrieve this instrumentation's per-request state set in
+    /// [`Instrumentation::on_request_start`], downcast to `T`.
+    #[inline]
+    pub fn state<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
+        self.state.and_then(|s| s.downcast_ref::<T>())
+    }
+}
+
+/// Context passed to [`Instrumentation::wrap_parse`].
+#[derive(Clone, Copy)]
+pub struct ParseContext<'a> {
+    /// The schema this request runs against.
+    pub schema: &'a Schema,
+    /// GraphQL document source text to parse.
+    pub source: &'a str,
+    /// Selected operation name, if any.
+    pub operation_name: Option<&'a str>,
+    /// Request-scoped context data.
+    pub data: &'a RequestData,
+    /// Request `extensions` map.
+    pub extensions: &'a OrderedMap<String, Value>,
+    pub(crate) request_state: Option<&'a (dyn Any + Send + Sync)>,
+}
+
+impl<'a> ParseContext<'a> {
+    /// Retrieve this instrumentation's per-request state set in
+    /// [`Instrumentation::on_request_start`], downcast to `T`.
+    #[inline]
+    pub fn state<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
+        self.request_state.and_then(|s| s.downcast_ref::<T>())
+    }
+}
+
+/// Output of the parse phase returned by [`Instrumentation::wrap_parse`] and
+/// [`NextParse::run`].
+pub struct ParseResult {
+    /// Shared parsed AST document, or syntax/parse errors.
+    pub result: Result<Arc<ast::Document>, Vec<GraphQLError>>,
+    /// When `true`, the document is already known to be valid for this schema
+    /// (including any validation-time guards such as depth/complexity limits),
+    /// so the validation phase is skipped.
+    pub validated: bool,
+}
+
+impl ParseResult {
+    /// Return a freshly parsed (not yet validated) document.
+    #[inline]
+    pub const fn parsed(document: Arc<ast::Document>) -> Self {
+        Self {
+            result: Ok(document),
+            validated: false,
+        }
+    }
+
+    /// Return a cached document that has already passed validation and
+    /// validation-time guards; the executor will skip both parsing and
+    /// validation.
+    #[inline]
+    pub const fn validated(document: Arc<ast::Document>) -> Self {
+        Self {
+            result: Ok(document),
+            validated: true,
+        }
+    }
+
+    /// Return parse errors, aborting the request before validation or execution.
+    #[inline]
+    pub const fn errors(errors: Vec<GraphQLError>) -> Self {
+        Self {
+            result: Err(errors),
+            validated: false,
+        }
+    }
+
+    /// `true` if parsing produced a document with no errors.
+    #[inline]
+    pub const fn is_ok(&self) -> bool {
+        self.result.is_ok()
+    }
+}
+
+/// Continuation invoking the next [`Instrumentation::wrap_parse`] layer or the
+/// default GraphQL parser.
+pub struct NextParse<'a> {
+    instrumentations: &'a [Arc<dyn Instrumentation>],
+    states: &'a RequestStates,
+    index: usize,
+}
+
+impl<'a> NextParse<'a> {
+    /// Invoke the next parse wrapper or the default parser.
+    pub fn run(self, mut ctx: ParseContext<'a>) -> ParseResult {
+        if self.index >= self.instrumentations.len() {
+            return match ast::parse(ctx.source).into_result() {
+                Ok(doc) => ParseResult::parsed(Arc::new(doc)),
+                Err(parse_errs) => ParseResult::errors(
+                    parse_errs
+                        .iter()
+                        .map(GraphQLError::from_parse_error)
+                        .collect(),
+                ),
+            };
+        }
+        let inst = &self.instrumentations[self.index];
+        inst.on_parse_start(ctx.source);
+        ctx.request_state = self.states.get(self.index);
+        let result = inst.wrap_parse(
+            ctx,
+            NextParse {
+                instrumentations: self.instrumentations,
+                states: self.states,
+                index: self.index + 1,
+            },
+        );
+        match &result.result {
+            Ok(_) => inst.on_parse_end(&[]),
+            Err(errs) => inst.on_parse_end(errs),
+        }
+        result
+    }
+}
+
+/// Context passed to [`Instrumentation::wrap_validate`].
+#[derive(Clone, Copy)]
+pub struct ValidateContext<'a> {
+    /// The schema being validated against.
+    pub schema: &'a Schema,
+    /// The parsed GraphQL document.
+    pub document: &'a ast::Document,
+    /// Original document source text, if available (`None` when called via
+    /// [`crate::execute_document`]).
+    pub source: Option<&'a str>,
+    /// Selected operation name, if any.
+    pub operation_name: Option<&'a str>,
+    /// Request-scoped context data.
+    pub data: &'a RequestData,
+    /// Request `extensions` map.
+    pub extensions: &'a OrderedMap<String, Value>,
+    pub(crate) document_arc: Option<&'a Arc<ast::Document>>,
+    pub(crate) request_state: Option<&'a (dyn Any + Send + Sync)>,
+}
+
+impl<'a> ValidateContext<'a> {
+    /// Shared `Arc<ast::Document>` handle when the document was parsed (or
+    /// supplied by [`Instrumentation::wrap_parse`]), allowing a validation cache
+    /// to store it via `Arc::clone` without cloning the AST.
+    ///
+    /// Returns `None` when [`crate::execute_document`] is called directly with
+    /// a borrowed `&ast::Document`.
+    #[inline]
+    pub const fn document_arc(&self) -> Option<&'a Arc<ast::Document>> {
+        self.document_arc
+    }
+
+    /// Retrieve this instrumentation's per-request state set in
+    /// [`Instrumentation::on_request_start`], downcast to `T`.
+    #[inline]
+    pub fn state<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
+        self.request_state.and_then(|s| s.downcast_ref::<T>())
+    }
+}
+
+/// Output of the validation phase returned by [`Instrumentation::wrap_validate`]
+/// and [`NextValidate::run`].
+pub struct ValidateResult {
+    /// Validation errors (empty means the document is valid).
+    pub errors: Vec<GraphQLError>,
+    pub(crate) saw_incremental: Option<bool>,
+}
+
+impl ValidateResult {
+    /// Return a successful validation result with no errors.
+    #[inline]
+    pub const fn ok() -> Self {
+        Self {
+            errors: Vec::new(),
+            saw_incremental: None,
+        }
+    }
+
+    /// Return validation errors, aborting the request before execution.
+    #[inline]
+    pub const fn errors(errors: Vec<GraphQLError>) -> Self {
+        Self {
+            errors,
+            saw_incremental: None,
+        }
+    }
+
+    /// `true` if validation produced no errors.
+    #[inline]
+    pub fn is_ok(&self) -> bool {
+        self.errors.is_empty()
+    }
+}
+
+/// Continuation invoking the next [`Instrumentation::wrap_validate`] layer or
+/// the built-in GraphQL validator.
+pub struct NextValidate<'a> {
+    instrumentations: &'a [Arc<dyn Instrumentation>],
+    states: &'a RequestStates,
+    index: usize,
+}
+
+impl<'a> NextValidate<'a> {
+    /// Invoke the next validation wrapper or the built-in validator.
+    pub fn run(self, mut ctx: ValidateContext<'a>) -> ValidateResult {
+        if self.index >= self.instrumentations.len() {
+            let (errors, saw) = validate_with_source_flags(ctx.schema, ctx.document, ctx.source);
+            return ValidateResult {
+                errors,
+                saw_incremental: Some(saw),
+            };
+        }
+        let inst = &self.instrumentations[self.index];
+        let schema = ctx.schema;
+        let document = ctx.document;
+        inst.on_validate_start(schema, document);
+        ctx.request_state = self.states.get(self.index);
+        let mut result = inst.wrap_validate(
+            ctx,
+            NextValidate {
+                instrumentations: self.instrumentations,
+                states: self.states,
+                index: self.index + 1,
+            },
+        );
+        inst.on_validate_end(schema, document, &mut result.errors);
+        result
+    }
+}
+
+/// Context passed to [`Instrumentation::wrap_subscribe`].
+#[derive(Clone, Copy)]
+pub struct SubscribeContext<'a> {
+    /// The schema being subscribed against.
+    pub schema: &'a Schema,
+    /// The parsed GraphQL document.
+    pub document: &'a ast::Document,
+    /// Selected operation name, if any.
+    pub operation_name: Option<&'a str>,
+    /// The selected subscription operation definition.
+    pub operation: &'a ast::OperationDefinition,
+    /// Coerced operation variables.
+    pub variables: &'a OrderedMap<String, Value>,
+    /// Request-scoped context data.
+    pub data: &'a RequestData,
+    /// Request `extensions` map.
+    pub extensions: &'a OrderedMap<String, Value>,
+    pub(crate) request_state: Option<&'a (dyn Any + Send + Sync)>,
+}
+
+impl<'a> SubscribeContext<'a> {
+    /// Retrieve this instrumentation's per-request state set in
+    /// [`Instrumentation::on_request_start`], downcast to `T`.
+    #[inline]
+    pub fn state<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
+        self.request_state.and_then(|s| s.downcast_ref::<T>())
+    }
+}
+
+pub(crate) trait DynSubscribeBase<'a>: Send {
+    fn call(
+        &mut self,
+        ctx: SubscribeContext<'a>,
+    ) -> BoxFuture<'a, Result<EventStream, ExecutionResponse>>;
+}
+
+struct FnSubscribeBase<F>(Option<F>);
+
+impl<'a, F, Fut> DynSubscribeBase<'a> for FnSubscribeBase<F>
+where
+    F: FnOnce() -> Fut + Send + 'a,
+    Fut: Future<Output = Result<EventStream, ExecutionResponse>> + Send + 'a,
+{
+    fn call(
+        &mut self,
+        _ctx: SubscribeContext<'a>,
+    ) -> BoxFuture<'a, Result<EventStream, ExecutionResponse>> {
+        let f = self.0.take().expect("NextSubscribe::run called once");
+        Box::pin(f())
+    }
+}
+
+/// Continuation invoking the next [`Instrumentation::wrap_subscribe`] layer or
+/// the subscription resolver (`CreateSourceEventStream`).
+pub struct NextSubscribe<'a> {
+    instrumentations: &'a [Arc<dyn Instrumentation>],
+    states: &'a RequestStates,
+    index: usize,
+    base: &'a mut dyn DynSubscribeBase<'a>,
+}
+
+impl<'a> NextSubscribe<'a> {
+    /// Invoke the next subscribe wrapper or the underlying subscribe resolver.
+    pub fn run(
+        self,
+        mut ctx: SubscribeContext<'a>,
+    ) -> BoxFuture<'a, Result<EventStream, ExecutionResponse>> {
+        if self.index >= self.instrumentations.len() {
+            return self.base.call(ctx);
+        }
+        let inst = &self.instrumentations[self.index];
+        ctx.request_state = self.states.get(self.index);
+        inst.wrap_subscribe(
+            ctx,
+            NextSubscribe {
+                instrumentations: self.instrumentations,
+                states: self.states,
+                index: self.index + 1,
+                base: self.base,
+            },
+        )
+    }
+}
+
+/// Context passed to [`Instrumentation::wrap_execute`].
+#[derive(Clone, Copy)]
+pub struct ExecuteContext<'a> {
+    /// Execution metadata (`execution_id`, `schema`, `document`,
+    /// `operation_name`, `operation_type`, `data`, `extensions`, `state`).
+    pub info: ExecutionInfo<'a>,
+    /// Coerced operation variables.
+    pub variables: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> ExecuteContext<'a> {
+    /// Request-scoped context data.
+    #[inline]
+    pub const fn data(&self) -> &'a RequestData {
+        self.info.data()
+    }
+
+    /// Request `extensions` map.
+    #[inline]
+    pub const fn extensions(&self) -> &'a OrderedMap<String, Value> {
+        self.info.extensions()
+    }
+
+    /// Retrieve this instrumentation's per-request state set in
+    /// [`Instrumentation::on_request_start`], downcast to `T`.
+    #[inline]
+    pub fn state<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
+        self.info.state()
+    }
+}
+
+/// Control flow returned by [`Instrumentation::wrap_execute`].
+///
+/// Returning [`ExecuteControl::Continue`] (the default) passes control to the
+/// next layer without boxing a future, keeping observing-only instrumentations
+/// allocation-free on the execution boundary.
+#[allow(clippy::large_enum_variant)]
+pub enum ExecuteControl<'a> {
+    /// Pass through to the next wrapper or executor with no future allocation.
+    Continue(ExecuteContext<'a>, NextExecute<'a>),
+    /// Short-circuit this execution immediately with a complete response.
+    Respond(ExecutionResponse),
+    /// Wrap this execution asynchronously (typically calling `next.run(ctx).await`).
+    Future(BoxFuture<'a, ExecutionResponse>),
+}
+
+impl<'a> ExecuteControl<'a> {
+    /// Wrap an async future as [`ExecuteControl::Future`].
+    #[inline]
+    pub fn future<F>(fut: F) -> Self
+    where
+        F: Future<Output = ExecutionResponse> + Send + 'a,
+    {
+        Self::Future(Box::pin(fut))
+    }
+}
+
+pub(crate) trait DynExecuteBase<'a>: Send {
+    fn call(&mut self, ctx: ExecuteContext<'a>) -> BoxFuture<'a, ExecutionResponse>;
+}
+
+struct FnExecuteBase<F>(Option<F>);
+
+impl<'a, F, Fut> DynExecuteBase<'a> for FnExecuteBase<F>
+where
+    F: FnOnce() -> Fut + Send + 'a,
+    Fut: Future<Output = ExecutionResponse> + Send + 'a,
+{
+    fn call(&mut self, _ctx: ExecuteContext<'a>) -> BoxFuture<'a, ExecutionResponse> {
+        let f = self.0.take().expect("NextExecute::run called once");
+        Box::pin(f())
+    }
+}
+
+/// Continuation invoking the next [`Instrumentation::wrap_execute`] layer or
+/// the GraphQL operation executor.
+pub struct NextExecute<'a> {
+    instrumentations: &'a [Arc<dyn Instrumentation>],
+    states: &'a RequestStates,
+    index: usize,
+    base: &'a mut dyn DynExecuteBase<'a>,
+}
+
+impl<'a> NextExecute<'a> {
+    /// Invoke the next execute wrapper or the underlying executor.
+    pub fn run(self, mut ctx: ExecuteContext<'a>) -> BoxFuture<'a, ExecutionResponse> {
+        let instrumentations = self.instrumentations;
+        let states = self.states;
+        let start_index = self.index;
+        let mut base = self.base;
+        Box::pin(async move {
+            let mut guard = ExecuteHooksRange::new(ctx.info, instrumentations, states, start_index);
+            for i in start_index..instrumentations.len() {
+                guard.enter(i);
+                ctx.info.request_state = states.get(i);
+                let next = NextExecute {
+                    instrumentations,
+                    states,
+                    index: i + 1,
+                    base,
+                };
+                match instrumentations[i].wrap_execute(ctx, next) {
+                    ExecuteControl::Continue(returned_ctx, returned_next) => {
+                        ctx = returned_ctx;
+                        base = returned_next.base;
+                    }
+                    ExecuteControl::Respond(mut resp) => {
+                        guard.finish(&mut resp);
+                        return resp;
+                    }
+                    ExecuteControl::Future(fut) => {
+                        let mut resp = fut.await;
+                        guard.finish(&mut resp);
+                        return resp;
+                    }
+                }
+            }
+            let mut resp = base.call(ctx).await;
+            guard.finish(&mut resp);
+            resp
+        })
+    }
+}
+
+/// Context passed to [`FieldWrapper::wrap_field`].
+pub struct FieldWrapContext<'a> {
+    /// Identity of the execution resolving this field.
+    pub execution_id: ExecutionId,
+    /// Response field name (alias if present, otherwise field name).
+    pub response_name: &'a str,
+    /// Full resolver context for this field.
+    pub resolve: ResolveContext<'a>,
+    /// Request `extensions` map.
+    pub extensions: &'a OrderedMap<String, Value>,
+    pub(crate) request_state: Option<&'a (dyn Any + Send + Sync)>,
+}
+
+impl<'a> FieldWrapContext<'a> {
+    /// Retrieve this instrumentation's per-request state set in
+    /// [`Instrumentation::on_request_start`], downcast to `T`.
+    #[inline]
+    pub fn state<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
+        self.request_state.and_then(|s| s.downcast_ref::<T>())
+    }
+}
+
+pub(crate) trait DynFieldBase<'a>: Send {
+    fn resolve(&mut self, ctx: FieldWrapContext<'a>) -> ResolveFuture<'a>;
+}
+
+pub(crate) struct FnFieldBase<F>(pub(crate) Option<F>);
+
+pub(crate) fn field_base<'a, F>(f: F) -> FnFieldBase<F>
+where
+    F: FnOnce(FieldWrapContext<'a>) -> ResolveFuture<'a> + Send + 'a,
+{
+    FnFieldBase(Some(f))
+}
+
+impl<'a, F> DynFieldBase<'a> for FnFieldBase<F>
+where
+    F: FnOnce(FieldWrapContext<'a>) -> ResolveFuture<'a> + Send + 'a,
+{
+    fn resolve(&mut self, ctx: FieldWrapContext<'a>) -> ResolveFuture<'a> {
+        let f = self.0.take().expect("NextField::resolve called once");
+        f(ctx)
+    }
+}
+
+/// Continuation invoking the next [`FieldWrapper`] or the underlying field
+/// resolver (custom resolver, introspection resolver, or default property
+/// lookup).
+pub struct NextField<'a> {
+    instrumentations: &'a [Arc<dyn Instrumentation>],
+    states: &'a RequestStates,
+    index: usize,
+    location: Option<ErrorLocation>,
+    base: &'a mut dyn DynFieldBase<'a>,
+}
+
+impl<'a> NextField<'a> {
+    /// Invoke the next field wrapper or the underlying field resolver.
+    pub fn resolve(self, ctx: FieldWrapContext<'a>) -> ResolveFuture<'a> {
+        run_field_layer(
+            self.instrumentations,
+            self.states,
+            self.index,
+            self.location,
+            ctx,
+            self.base,
+        )
+    }
+}
+
+/// Field-level resolver interceptor returned by [`Instrumentation::field_wrapper`].
+///
+/// Implementing this trait and returning `Some(self)` from
+/// [`Instrumentation::field_wrapper`] lets an extension run code before a field
+/// resolves, short-circuit with a [`Value`] or [`FieldError`], replace the
+/// resolver, or transform its result synchronously or asynchronously.
+///
+/// Extensions that only observe fields (`on_field_start` / `on_field_end`) do
+/// not implement `FieldWrapper` and keep the executor on its fast
+/// observing-only path.
+pub trait FieldWrapper: Send + Sync {
+    /// Wrap or replace field resolution for one field.
+    fn wrap_field<'a>(
+        &'a self,
+        ctx: FieldWrapContext<'a>,
+        next: NextField<'a>,
+    ) -> ResolveFuture<'a>;
+}
+
+// ---------------------------------------------------------------------------
+// Internal lifecycle guards and phase runners
+// ---------------------------------------------------------------------------
+
+/// Runs `on_request_start` for every instrumentation in registration order and
+/// tracks how many entered so `on_request_end` / `on_request_cancelled` close
+/// them in reverse (onion) order.
+pub(crate) struct RequestHooks<'a> {
+    schema: &'a Schema,
+    data: &'a RequestData,
+    extensions: &'a OrderedMap<String, Value>,
+    instrumentations: &'a [Arc<dyn Instrumentation>],
+    states: &'a RequestStates,
+    started: usize,
+}
+
+impl<'a> RequestHooks<'a> {
+    pub(crate) fn new(
+        schema: &'a Schema,
+        data: &'a RequestData,
+        extensions: &'a OrderedMap<String, Value>,
+        instrumentations: &'a [Arc<dyn Instrumentation>],
+        states: &'a RequestStates,
+        started: usize,
+    ) -> Self {
+        Self {
+            schema,
+            data,
+            extensions,
+            instrumentations,
+            states,
+            started,
+        }
+    }
+
+    pub(crate) fn finish(self, mut response: Option<&mut ExecutionResponse>) {
+        for i in (0..self.started).rev() {
+            let ctx = RequestEndContext {
+                schema: self.schema,
+                data: self.data,
+                extensions: self.extensions,
+                state: self.states.get(i),
+            };
+            self.instrumentations[i].on_request_end(&ctx, response.as_deref_mut());
+        }
+        std::mem::forget(self);
+    }
+
+    pub(crate) fn disarm(self) {
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for RequestHooks<'_> {
+    fn drop(&mut self) {
+        for i in (0..self.started).rev() {
+            let ctx = RequestEndContext {
+                schema: self.schema,
+                data: self.data,
+                extensions: self.extensions,
+                state: self.states.get(i),
+            };
+            self.instrumentations[i].on_request_cancelled(&ctx);
+        }
+    }
+}
+
+/// Owned counterpart of [`RequestHooks`] for streaming responses
+/// ([`crate::ResponseStream`] from `subscribe` and `execute_incremental`) that
+/// outlive the setup call.
+pub(crate) struct OwnedRequestHooks<S: Deref<Target = Schema>> {
+    schema: S,
+    data: RequestData,
+    extensions: OrderedMap<String, Value>,
+    instrumentations: Vec<Arc<dyn Instrumentation>>,
+    states: RequestStates,
+    started: usize,
+    closed: bool,
+}
+
+impl<S: Deref<Target = Schema>> OwnedRequestHooks<S> {
+    pub(crate) fn new(
+        schema: S,
+        data: RequestData,
+        extensions: OrderedMap<String, Value>,
+        instrumentations: Vec<Arc<dyn Instrumentation>>,
+        states: RequestStates,
+        started: usize,
+    ) -> Self {
+        Self {
+            schema,
+            data,
+            extensions,
+            instrumentations,
+            states,
+            started,
+            closed: false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    #[inline]
+    pub(crate) fn data(&self) -> &RequestData {
+        &self.data
+    }
+
+    #[inline]
+    pub(crate) fn extensions(&self) -> &OrderedMap<String, Value> {
+        &self.extensions
+    }
+
+    #[inline]
+    pub(crate) fn instrumentations(&self) -> &[Arc<dyn Instrumentation>] {
+        &self.instrumentations
+    }
+
+    #[inline]
+    pub(crate) fn states(&self) -> &RequestStates {
+        &self.states
+    }
+
+    pub(crate) fn finish(&mut self, mut response: Option<&mut ExecutionResponse>) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        for i in (0..self.started).rev() {
+            let ctx = RequestEndContext {
+                schema: &self.schema,
+                data: &self.data,
+                extensions: &self.extensions,
+                state: self.states.get(i),
+            };
+            self.instrumentations[i].on_request_end(&ctx, response.as_deref_mut());
+        }
+    }
+
+    pub(crate) fn cancel(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        for i in (0..self.started).rev() {
+            let ctx = RequestEndContext {
+                schema: &self.schema,
+                data: &self.data,
+                extensions: &self.extensions,
+                state: self.states.get(i),
+            };
+            self.instrumentations[i].on_request_cancelled(&ctx);
+        }
+    }
+}
+
+impl<S: Deref<Target = Schema>> Drop for OwnedRequestHooks<S> {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+/// Drop guard protecting the `on_request_start` loop itself: if instrumentation
+/// `i` panics inside `on_request_start`, instrumentations `0..i` receive
+/// `on_request_cancelled` in reverse order.
+struct RequestStartGuard<'a> {
+    ctx: Option<RequestContext<'a>>,
+    instrumentations: &'a [Arc<dyn Instrumentation>],
+    started: usize,
+}
+
+impl Drop for RequestStartGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(ctx) = &self.ctx {
+            for i in (0..self.started).rev() {
+                let end_ctx = RequestEndContext {
+                    schema: ctx.schema,
+                    data: ctx.data.get(),
+                    extensions: ctx.extensions.get(),
+                    state: ctx.states.get(i),
+                };
+                self.instrumentations[i].on_request_cancelled(&end_ctx);
+            }
+        }
+    }
+}
+
+/// Run `on_request_start` across `instrumentations` for an owned
+/// [`ExecutionRequest`]. Returns `Ok(started)` if all continued, or
+/// `Err(response)` if one short-circuited (after running `on_request_end` for
+/// the outer instrumentations that already entered).
+#[allow(clippy::result_large_err)]
+pub(crate) fn start_request_mut(
+    schema: &Schema,
+    request: &mut ExecutionRequest,
+    states: &mut RequestStates,
+) -> Result<usize, ExecutionResponse> {
+    let total = request.instrumentations.len();
+    // Temporarily move the instrumentations slice out so `RequestContext` can
+    // borrow the rest of `request` mutably without aliasing `instrumentations`.
+    let instrumentations = std::mem::take(&mut request.instrumentations);
+    let result = {
+        let mut guard = RequestStartGuard {
+            ctx: Some(RequestContext::from_mut(schema, request, total)),
+            instrumentations: &instrumentations,
+            started: 0,
+        };
+        let mut short_circuit: Option<ExecutionResponse> = None;
+        for i in 0..total {
+            let ctx = guard.ctx.as_mut().expect("ctx present");
+            ctx.index = i;
+            match instrumentations[i].on_request_start(ctx) {
+                RequestAction::Continue => {
+                    guard.started = i + 1;
+                }
+                RequestAction::Respond(mut resp) => {
+                    let entered = guard.started;
+                    // Disarm before closing so a panic inside `on_request_end`
+                    // doesn't double-close with `on_request_cancelled`.
+                    guard.started = 0;
+                    let ctx = guard.ctx.as_ref().expect("ctx present");
+                    for j in (0..entered).rev() {
+                        let end_ctx = RequestEndContext {
+                            schema: ctx.schema,
+                            data: ctx.data.get(),
+                            extensions: ctx.extensions.get(),
+                            state: ctx.states.get(j),
+                        };
+                        instrumentations[j].on_request_end(&end_ctx, Some(&mut resp));
+                    }
+                    short_circuit = Some(resp);
+                    break;
+                }
+            }
+        }
+        if let Some(resp) = short_circuit {
+            Err(resp)
+        } else {
+            let entered = guard.started;
+            guard.started = 0;
+            *states = guard.ctx.take().expect("ctx present").states;
+            Ok(entered)
+        }
+    };
+    request.instrumentations = instrumentations;
+    result
+}
+
+/// Run `on_request_start` across `request.instrumentations` for a borrowed
+/// [`ExecutionRequest`] (used by [`crate::execute_document`]).
+#[allow(clippy::result_large_err)]
+pub(crate) fn start_request_ref<'a>(
+    schema: &'a Schema,
+    request: &'a ExecutionRequest,
+) -> Result<(usize, RequestStates, RequestRefOverrides<'a>), ExecutionResponse> {
+    let total = request.instrumentations.len();
+    let instrumentations = &request.instrumentations;
+    let mut guard = RequestStartGuard {
+        ctx: Some(RequestContext::from_ref(schema, request, total)),
+        instrumentations,
+        started: 0,
+    };
+    for i in 0..total {
+        let ctx = guard.ctx.as_mut().expect("ctx present");
+        ctx.index = i;
+        match instrumentations[i].on_request_start(ctx) {
+            RequestAction::Continue => {
+                guard.started = i + 1;
+            }
+            RequestAction::Respond(mut resp) => {
+                let entered = guard.started;
+                guard.started = 0;
+                let ctx = guard.ctx.as_ref().expect("ctx present");
+                for j in (0..entered).rev() {
+                    let end_ctx = RequestEndContext {
+                        schema: ctx.schema,
+                        data: ctx.data.get(),
+                        extensions: ctx.extensions.get(),
+                        state: ctx.states.get(j),
+                    };
+                    instrumentations[j].on_request_end(&end_ctx, Some(&mut resp));
+                }
+                return Err(resp);
+            }
+        }
+    }
+    let entered = guard.started;
+    guard.started = 0;
+    let (states, overrides) = guard.ctx.take().expect("ctx present").into_ref_parts();
+    Ok((entered, states, overrides))
+}
+
+/// Run the parse hook chain (`on_parse_start` / `wrap_parse` / `on_parse_end`).
+pub(crate) fn run_parse_chain<'a>(
+    schema: &'a Schema,
+    request: &'a ExecutionRequest,
+    states: &'a RequestStates,
+) -> ParseResult {
+    let ctx = ParseContext {
+        schema,
+        source: &request.query,
+        operation_name: request.operation_name.as_deref(),
+        data: &request.data,
+        extensions: &request.extensions,
+        request_state: None,
+    };
+    NextParse {
+        instrumentations: &request.instrumentations,
+        states,
+        index: 0,
+    }
+    .run(ctx)
+}
+
+/// Run the validation hook chain (`on_validate_start` / `wrap_validate` /
+/// `on_validate_end`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_validate_chain<'a>(
+    schema: &'a Schema,
+    document: &'a ast::Document,
+    document_arc: Option<&'a Arc<ast::Document>>,
+    source: Option<&'a str>,
+    operation_name: Option<&'a str>,
+    data: &'a RequestData,
+    extensions: &'a OrderedMap<String, Value>,
+    instrumentations: &'a [Arc<dyn Instrumentation>],
+    states: &'a RequestStates,
+) -> ValidateResult {
+    let ctx = ValidateContext {
+        schema,
+        document,
+        source,
+        operation_name,
+        data,
+        extensions,
+        document_arc,
+        request_state: None,
+    };
+    NextValidate {
+        instrumentations,
+        states,
+        index: 0,
+    }
+    .run(ctx)
+}
+
+/// Run the subscribe hook chain (`wrap_subscribe`).
+pub(crate) async fn run_subscribe_chain<F, Fut>(
+    instrumentations: &[Arc<dyn Instrumentation>],
+    states: &RequestStates,
+    ctx: SubscribeContext<'_>,
+    base: F,
+) -> Result<EventStream, ExecutionResponse>
+where
+    F: FnOnce() -> Fut + Send,
+    Fut: Future<Output = Result<EventStream, ExecutionResponse>> + Send,
+{
+    let mut base_holder = FnSubscribeBase(Some(base));
+    NextSubscribe {
+        instrumentations,
+        states,
+        index: 0,
+        base: &mut base_holder,
+    }
+    .run(ctx)
+    .await
+}
+
+/// Execute-level hook guard covering a contiguous slice `start_index..end_index`
+/// of instrumentations. Constructing it enters nothing; each `enter(i)` runs
+/// `on_execute_start` for `i`; `finish` runs `on_execute_end` in reverse order
+/// `(start_index..end_index).rev()` and disarms; `Drop` runs
+/// `on_execute_cancelled` in reverse order.
+pub(crate) struct ExecuteHooksRange<'a> {
+    info: ExecutionInfo<'a>,
+    instrumentations: &'a [Arc<dyn Instrumentation>],
+    states: &'a RequestStates,
+    start_index: usize,
+    end_index: usize,
+}
+
+impl<'a> ExecuteHooksRange<'a> {
+    pub(crate) fn new(
+        info: ExecutionInfo<'a>,
+        instrumentations: &'a [Arc<dyn Instrumentation>],
+        states: &'a RequestStates,
+        start_index: usize,
+    ) -> Self {
+        Self {
+            info,
+            instrumentations,
+            states,
+            start_index,
+            end_index: start_index,
+        }
+    }
+
+    pub(crate) fn enter(&mut self, index: usize) {
+        self.info.request_state = self.states.get(index);
+        self.instrumentations[index].on_execute_start(&self.info);
+        self.end_index = index + 1;
+    }
+
+    pub(crate) fn finish(mut self, response: &mut ExecutionResponse) {
+        let start = self.start_index;
+        let end = self.end_index;
+        self.end_index = start;
+        for i in (start..end).rev() {
+            self.info.request_state = self.states.get(i);
+            self.instrumentations[i].on_execute_end(&self.info, response);
+        }
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for ExecuteHooksRange<'_> {
+    fn drop(&mut self) {
+        for i in (self.start_index..self.end_index).rev() {
+            self.info.request_state = self.states.get(i);
+            self.instrumentations[i].on_execute_cancelled(&self.info);
+        }
+    }
+}
+
+/// Run the execute hook chain (`on_execute_start` / `wrap_execute` /
+/// `on_execute_end` / `on_execute_cancelled`) with zero `BoxFuture` allocation
+/// when every instrumentation returns [`ExecuteControl::Continue`] or
+/// [`ExecuteControl::Respond`].
+pub(crate) async fn run_execute_chain<F, Fut>(
+    instrumentations: &[Arc<dyn Instrumentation>],
+    states: &RequestStates,
+    ctx: ExecuteContext<'_>,
+    base: F,
+) -> ExecutionResponse
+where
+    F: FnOnce() -> Fut + Send,
+    Fut: Future<Output = ExecutionResponse> + Send,
+{
+    let mut guard = ExecuteHooksRange::new(ctx.info, instrumentations, states, 0);
+    let mut base_holder = FnExecuteBase(Some(base));
+    let mut finished = None;
+    {
+        let mut inner_ctx = ctx;
+        let mut base_ref: &mut dyn DynExecuteBase<'_> = &mut base_holder;
+        for i in 0..instrumentations.len() {
+            guard.enter(i);
+            inner_ctx.info.request_state = states.get(i);
+            let next = NextExecute {
+                instrumentations,
+                states,
+                index: i + 1,
+                base: base_ref,
+            };
+            match instrumentations[i].wrap_execute(inner_ctx, next) {
+                ExecuteControl::Continue(returned_ctx, returned_next) => {
+                    inner_ctx = returned_ctx;
+                    base_ref = returned_next.base;
+                }
+                ExecuteControl::Respond(resp) => {
+                    finished = Some(resp);
+                    break;
+                }
+                ExecuteControl::Future(fut) => {
+                    finished = Some(fut.await);
+                    break;
+                }
+            }
+        }
+    }
+    let mut resp = if let Some(resp) = finished {
+        resp
+    } else {
+        let f = base_holder
+            .0
+            .take()
+            .expect("base closure not consumed when all wrappers continued");
+        f().await
+    };
+    guard.finish(&mut resp);
+    resp
+}
+
+/// Run one layer of the field hook chain when at least one instrumentation
+/// provides a [`FieldWrapper`].
+pub(crate) fn run_field_layer<'a>(
+    instrumentations: &'a [Arc<dyn Instrumentation>],
+    states: &'a RequestStates,
+    index: usize,
+    location: Option<ErrorLocation>,
+    mut ctx: FieldWrapContext<'a>,
+    base: &'a mut dyn DynFieldBase<'a>,
+) -> ResolveFuture<'a> {
+    if index >= instrumentations.len() {
+        return base.resolve(ctx);
+    }
+    let inst = &instrumentations[index];
+    let req_state = states.get(index);
+    let execution_id = ctx.execution_id;
+    let parent_type = ctx.resolve.parent_type;
+    let field_def = ctx.resolve.field_def;
+    let response_name = ctx.response_name;
+    let path = ctx.resolve.path;
+    let data = ctx.resolve.data;
+    let extensions = ctx.extensions;
+
+    let start_ctx = FieldInstrumentationContext {
+        execution_id,
+        parent_type,
+        field_def,
+        response_name,
+        path,
+        data,
+        extensions,
+        request_state: req_state,
+    };
+    let field_state = inst.on_field_start(&start_ctx);
+
+    ctx.request_state = req_state;
+    let next = NextField {
+        instrumentations,
+        states,
+        index: index + 1,
+        location,
+        base,
+    };
+    let fut = if let Some(wrapper) = inst.field_wrapper() {
+        wrapper.wrap_field(ctx, next)
+    } else {
+        next.resolve(ctx)
+    };
+
+    fut.map(move |res| {
+        let end_ctx = FieldInstrumentationContext {
+            execution_id,
+            parent_type,
+            field_def,
+            response_name,
+            path,
+            data,
+            extensions,
+            request_state: req_state,
+        };
+        match &res {
+            Ok(val) => inst.on_field_end(&end_ctx, field_state, Ok(val)),
+            Err(err) => {
+                let gql_err = err.clone().into_graphql_error(location, path.to_vec());
+                inst.on_field_end(&end_ctx, field_state, Err(&gql_err));
+            }
+        }
+        res
+    })
+}
+
+/// Lifecycle and wrapping hooks for tracing, caching, persisted operations,
+/// depth/complexity enforcement, response extensions, and resolver interception.
+///
+/// All methods have no-op or pass-through defaults so implementations only
+/// override the hooks they care about. When no instrumentations are attached to
+/// a request, the executor takes a zero-overhead fast path.
+///
+/// # Composition order
+///
+/// Multiple instrumentations compose as an **onion** in registration order: the
+/// first registered instrumentation is outermost and the last is innermost
+/// (closest to the parser, validator, subscribe resolver, executor, or field
+/// resolver). Entering a phase (`on_*_start`, before calling `next`) runs
+/// outer-to-inner; exiting a phase (`on_*_end`, `on_*_cancelled`, after `next`
+/// returns) runs inner-to-outer.
+///
+/// # Guarantees
+///
+/// - For every instrumentation whose [`on_request_start`](Self::on_request_start)
+///   returns [`RequestAction::Continue`], exactly one of
+///   [`on_request_end`](Self::on_request_end) and
+///   [`on_request_cancelled`](Self::on_request_cancelled) runs.
+/// - For every instrumentation whose [`on_execute_start`](Self::on_execute_start)
+///   runs, exactly one of [`on_execute_end`](Self::on_execute_end) and
+///   [`on_execute_cancelled`](Self::on_execute_cancelled) runs.
 pub trait Instrumentation: Send + Sync {
+    /// Called at the start of a request, before parsing, validation,
+    /// subscription setup, or execution.
+    ///
+    /// Extensions can inspect or mutate request fields (such as reading
+    /// `extensions` and substituting `query` for persisted operations), attach
+    /// per-request state via [`RequestContext::set_state`], or return
+    /// [`RequestAction::Respond`] to short-circuit the request immediately.
+    fn on_request_start(&self, _ctx: &mut RequestContext<'_>) -> RequestAction {
+        RequestAction::Continue
+    }
+
+    /// Called when a request that entered [`Self::on_request_start`] finishes
+    /// normally (including after parse, validation, or subscribe errors, or
+    /// after an inner instrumentation short-circuited).
+    ///
+    /// For single-response requests and request-level errors, `response` is
+    /// `Some(&mut response)` so extensions can attach response `extensions`.
+    /// For completed streaming responses (subscriptions and incremental
+    /// delivery), `response` is `None`.
+    fn on_request_end(
+        &self,
+        _ctx: &RequestEndContext<'_>,
+        _response: Option<&mut ExecutionResponse>,
+    ) {
+    }
+
+    /// Called instead of [`Self::on_request_end`] when a request that entered
+    /// [`Self::on_request_start`] is cancelled before completing (future
+    /// dropped, streaming response closed/dropped early, or panic unwind).
+    fn on_request_cancelled(&self, _ctx: &RequestEndContext<'_>) {}
+
     /// Called before parsing a GraphQL query string.
     fn on_parse_start(&self, _source: &str) {}
+
+    /// Wrap, replace, or short-circuit the parse phase.
+    ///
+    /// Return [`ParseResult::validated`] to supply a cached, already-validated
+    /// `Arc<ast::Document>` and skip both parsing and validation; return
+    /// [`ParseResult::parsed`] to skip parsing while still running validation;
+    /// or call `next.run(ctx)` to delegate to inner layers and the parser.
+    fn wrap_parse<'a>(&'a self, ctx: ParseContext<'a>, next: NextParse<'a>) -> ParseResult {
+        next.run(ctx)
+    }
 
     /// Called after parsing completes (with any parse errors).
     fn on_parse_end(&self, _errors: &[GraphQLError]) {}
 
     /// Called before document validation runs.
     fn on_validate_start(&self, _schema: &Schema, _document: &ast::Document) {}
+
+    /// Wrap, replace, or short-circuit the validation phase.
+    ///
+    /// Calling `next.run(ctx)` runs inner validation wrappers, built-in
+    /// validation rules, and inner [`Self::on_validate_end`] hooks (such as
+    /// depth/complexity limits), so the returned [`ValidateResult`] reflects
+    /// all of them.
+    fn wrap_validate<'a>(
+        &'a self,
+        ctx: ValidateContext<'a>,
+        next: NextValidate<'a>,
+    ) -> ValidateResult {
+        next.run(ctx)
+    }
 
     /// Called after built-in validation rules run.
     ///
@@ -92,8 +1668,36 @@ pub trait Instrumentation: Send + Sync {
     ) {
     }
 
-    /// Called immediately before executing the selected operation.
+    /// Wrap, replace, or short-circuit subscription setup
+    /// (`CreateSourceEventStream`) for a subscription operation.
+    ///
+    /// Each event yielded by the resulting [`EventStream`] subsequently runs
+    /// through [`Self::wrap_execute`] / [`Self::on_execute_start`].
+    fn wrap_subscribe<'a>(
+        &'a self,
+        ctx: SubscribeContext<'a>,
+        next: NextSubscribe<'a>,
+    ) -> BoxFuture<'a, Result<EventStream, ExecutionResponse>> {
+        next.run(ctx)
+    }
+
+    /// Called immediately before executing the selected operation (or one
+    /// subscription event, or one incremental delivery unit).
     fn on_execute_start(&self, _info: &ExecutionInfo<'_>) {}
+
+    /// Wrap, short-circuit, or transform one operation execution.
+    ///
+    /// Return [`ExecuteControl::Continue`] to pass through with zero future
+    /// allocation, [`ExecuteControl::Respond`] to short-circuit immediately,
+    /// or [`ExecuteControl::future`] to run async code before and/or after
+    /// `next.run(ctx).await`.
+    fn wrap_execute<'a>(
+        &'a self,
+        ctx: ExecuteContext<'a>,
+        next: NextExecute<'a>,
+    ) -> ExecuteControl<'a> {
+        ExecuteControl::Continue(ctx, next)
+    }
 
     /// Called after operation execution completes, allowing extensions to be
     /// attached to the [`ExecutionResponse`].
@@ -106,6 +1710,16 @@ pub trait Instrumentation: Send + Sync {
     /// Exactly one of `on_execute_end` and `on_execute_cancelled` follows every
     /// `on_execute_start`, so per-execution state can always be released.
     fn on_execute_cancelled(&self, _info: &ExecutionInfo<'_>) {}
+
+    /// Return a [`FieldWrapper`] if this instrumentation intercepts or replaces
+    /// field resolvers.
+    ///
+    /// Returning `None` (the default) lets the executor stay on its fast
+    /// observing-only path without building a full [`ResolveContext`] for
+    /// default-resolved fields.
+    fn field_wrapper(&self) -> Option<&dyn FieldWrapper> {
+        None
+    }
 
     /// Called before resolving a field. Optional opaque state returned here is
     /// handed back to [`Instrumentation::on_field_end`].

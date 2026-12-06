@@ -1412,6 +1412,12 @@ impl ServerBuilder {
         self
     }
 
+    /// Add a shared `artemis-core` [`Instrumentation`] to every request.
+    pub fn instrumentation_arc(mut self, instrumentation: Arc<dyn Instrumentation>) -> Self {
+        self.instrumentations.push(instrumentation);
+        self
+    }
+
     // ------------------------------------------------------------------
     // Build
     // ------------------------------------------------------------------

@@ -28,10 +28,9 @@ use crate::coerce::{coerce_argument_values, serialize_leaf_value_owned};
 use crate::dispatch::JoinAll;
 use crate::error::{ErrorLocation, ErrorSink, FieldError, GraphQLError, PathSegment};
 use crate::executor::{
-    CompiledItemPlan, ExecCtx, ExecuteHooks, ExecutionResponse, FieldOutcome, InstStates,
-    NullBubble, StepResult, StreamItemsCompleted, complete_stream_items_step,
-    delegate_complete_value, delegate_complete_value_step, delegate_field_step,
-    push_non_null_error,
+    CompiledItemPlan, ExecCtx, ExecutionResponse, FieldOutcome, InstStates, NullBubble, StepResult,
+    StreamItemsCompleted, complete_stream_items_step, delegate_complete_value,
+    delegate_complete_value_step, delegate_field_step, push_non_null_error,
 };
 use crate::incremental::__private::{FastPath, IncrementalPathProbe};
 use crate::incremental::list_stream::{ItemStream, ListStreamFuture};
@@ -40,7 +39,8 @@ use crate::incremental::plan::{
     build_plan, collect_tagged, directive_label,
 };
 use crate::instrumentation::{
-    ExecutionId, ExecutionInfo, FieldInstrumentationContext, Instrumentation,
+    ExecuteContext, ExecutionId, ExecutionInfo, FieldInstrumentationContext, FieldWrapContext,
+    Instrumentation, RequestStates, field_base, run_execute_chain, run_field_layer,
 };
 use crate::map::OrderedMap;
 use crate::resolver::{BoxFuture, RequestData, ResolveContext, ResolveFuture, ResolverRegistry};
@@ -57,8 +57,11 @@ pub(crate) struct OpCtx<'a> {
     pub(crate) fragments: &'a HashMap<String, &'a ast::FragmentDefinition>,
     pub(crate) variables: &'a OrderedMap<String, Value>,
     pub(crate) data: &'a RequestData,
+    pub(crate) extensions: &'a OrderedMap<String, Value>,
     pub(crate) resolvers: Option<&'a ResolverRegistry>,
     pub(crate) instrumentations: &'a [Arc<dyn Instrumentation>],
+    pub(crate) request_states: &'a RequestStates,
+    pub(crate) has_field_wrappers: bool,
     pub(crate) operation_name: Option<&'a str>,
     pub(crate) analysis: &'a Analysis,
     /// Allocates deferred fragment keys (unique within the response).
@@ -190,8 +193,11 @@ impl<'a> Unit<'a> {
                 fragments: op.fragments,
                 variables: op.variables,
                 data: op.data,
+                extensions: op.extensions,
                 request_resolvers: op.resolvers,
                 instrumentations: op.instrumentations,
+                request_states: op.request_states,
+                has_field_wrappers: op.has_field_wrappers,
                 execution_id: ExecutionId::next(),
                 errors: ErrorSink::new(op.source),
             },
@@ -206,6 +212,9 @@ impl<'a> Unit<'a> {
             document: self.op.document,
             operation_name: self.op.operation_name,
             operation_type: self.op.operation.operation_type,
+            data: self.op.data,
+            extensions: self.op.extensions,
+            request_state: None,
         }
     }
 
@@ -305,9 +314,36 @@ pub(crate) struct InitialDone<'a> {
 /// Execute the initial result.
 pub(crate) async fn run_initial<'a>(op: &'a OpCtx<'a>, root_value: &'a Value) -> InitialDone<'a> {
     let unit = Unit::new(op);
-    let info = unit.info();
-    let hooks =
-        (!op.instrumentations.is_empty()).then(|| ExecuteHooks::start(&info, op.instrumentations));
+    if op.instrumentations.is_empty() {
+        return run_initial_body(unit, root_value).await;
+    }
+    let exec_ctx = ExecuteContext {
+        info: unit.info(),
+        variables: op.variables,
+    };
+    let records_slot = Mutex::new(Vec::new());
+    let records_ref = &records_slot;
+    let response = run_execute_chain(
+        op.instrumentations,
+        op.request_states,
+        exec_ctx,
+        move || async move {
+            let done = run_initial_body(unit, root_value).await;
+            *records_ref
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = done.records;
+            done.response
+        },
+    )
+    .await;
+    let records = records_slot
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    InitialDone { response, records }
+}
+
+async fn run_initial_body<'a>(unit: Unit<'a>, root_value: &'a Value) -> InitialDone<'a> {
+    let op = unit.op;
     let root_type = op
         .schema
         .root_type(op.operation.operation_type)
@@ -331,10 +367,7 @@ pub(crate) async fn run_initial<'a>(op: &'a OpCtx<'a>, root_value: &'a Value) ->
         Err(NullBubble) => Value::Null,
     };
     let (errors, records) = unit.finish(&[], Some(&data), None);
-    let mut response = ExecutionResponse::new(Some(data), errors);
-    if let Some(hooks) = hooks {
-        hooks.finish(&mut response);
-    }
+    let response = ExecutionResponse::new(Some(data), errors);
     InitialDone { response, records }
 }
 
@@ -373,8 +406,11 @@ pub(crate) fn start_group_step<'a>(
             fragments: op.fragments,
             variables: op.variables,
             data: op.data,
+            extensions: op.extensions,
             request_resolvers: op.resolvers,
             instrumentations: op.instrumentations,
+            request_states: op.request_states,
+            has_field_wrappers: false,
             execution_id: ExecutionId::next(),
             errors: ErrorSink::new(op.source),
         };
@@ -726,9 +762,65 @@ fn selection_set_has_no_custom_resolvers(
 /// Execute a deferred grouped field set.
 pub(crate) async fn run_group<'a>(op: &'a OpCtx<'a>, record: GroupRecord<'a>) -> GroupDone<'a> {
     let unit = Unit::new(op);
-    let info = unit.info();
-    let hooks =
-        (!op.instrumentations.is_empty()).then(|| ExecuteHooks::start(&info, op.instrumentations));
+    if op.instrumentations.is_empty() {
+        return run_group_body(unit, record).await;
+    }
+    let exec_ctx = ExecuteContext {
+        info: unit.info(),
+        variables: op.variables,
+    };
+    let GroupRecord {
+        path,
+        parent_type,
+        parent_value,
+        fields,
+        defer_set,
+        defer_map,
+        ..
+    } = record;
+    let records_slot = Mutex::new(Vec::new());
+    let records_ref = &records_slot;
+    let path_ref = &path;
+    let response = run_execute_chain(
+        op.instrumentations,
+        op.request_states,
+        exec_ctx,
+        move || async move {
+            let result = match execute_fields_step(
+                &unit,
+                parent_type,
+                parent_value.as_ref(),
+                fields,
+                path_ref,
+                &defer_set,
+                &defer_map,
+                false,
+            ) {
+                StepResult::Ready(r) => r,
+                StepResult::Pending(fut) => fut.await,
+            };
+            let data = result.ok().map(Value::Object);
+            let (errors, records) = unit.finish(path_ref, data.as_ref(), None);
+            *records_ref
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = records;
+            ExecutionResponse::new(data, errors)
+        },
+    )
+    .await;
+    let records = records_slot
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    GroupDone {
+        path,
+        data: response.data,
+        errors: response.errors,
+        extensions: response.extensions,
+        records,
+    }
+}
+
+async fn run_group_body<'a>(unit: Unit<'a>, record: GroupRecord<'a>) -> GroupDone<'a> {
     let GroupRecord {
         path,
         parent_type,
@@ -753,15 +845,11 @@ pub(crate) async fn run_group<'a>(op: &'a OpCtx<'a>, record: GroupRecord<'a>) ->
     };
     let data = result.ok().map(Value::Object);
     let (errors, records) = unit.finish(&path, data.as_ref(), None);
-    let mut response = ExecutionResponse::new(data, errors);
-    if let Some(hooks) = hooks {
-        hooks.finish(&mut response);
-    }
     GroupDone {
         path,
-        data: response.data,
-        errors: response.errors,
-        extensions: response.extensions,
+        data,
+        errors,
+        extensions: OrderedMap::new(),
         records,
     }
 }
@@ -855,8 +943,11 @@ pub(crate) fn start_stream_batch<'a>(
             fragments: op.fragments,
             variables: op.variables,
             data: op.data,
+            extensions: op.extensions,
             request_resolvers: op.resolvers,
             instrumentations: op.instrumentations,
+            request_states: op.request_states,
+            has_field_wrappers: false,
             execution_id: ExecutionId::next(),
             errors: ErrorSink::new(op.source),
         };
@@ -910,12 +1001,71 @@ pub(crate) fn start_stream_batch<'a>(
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn run_stream_batch<'a>(
     op: &'a OpCtx<'a>,
-    mut record: StreamRecord<'a>,
+    record: StreamRecord<'a>,
 ) -> StreamDone<'a> {
     let unit = Unit::new(op);
-    let info = unit.info();
-    let hooks =
-        (!op.instrumentations.is_empty()).then(|| ExecuteHooks::start(&info, op.instrumentations));
+    if op.instrumentations.is_empty() {
+        return run_stream_batch_body(unit, record).await;
+    }
+    let exec_ctx = ExecuteContext {
+        info: unit.info(),
+        variables: op.variables,
+    };
+    let record_in = Mutex::new(Some(record));
+    let record_in_ref = &record_in;
+    let out_slot = Mutex::new(None::<(StreamRecord<'a>, BatchEnd, Vec<NewRecord<'a>>)>);
+    let out_ref = &out_slot;
+    let response = run_execute_chain(
+        op.instrumentations,
+        op.request_states,
+        exec_ctx,
+        move || async move {
+            let rec = record_in_ref
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .expect("stream record present");
+            let done = run_stream_batch_body(unit, rec).await;
+            *out_ref
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some((done.record, done.end, done.records));
+            ExecutionResponse::new(Some(Value::List(done.items)), done.errors)
+        },
+    )
+    .await;
+    let items = match response.data {
+        Some(Value::List(items)) => items,
+        _ => Vec::new(),
+    };
+    let (record, end, records) = if let Some(parts) = out_slot
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    {
+        parts
+    } else {
+        // `wrap_execute` short-circuited this batch without running the stream.
+        let mut rec = record_in
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .expect("stream record still present after short-circuit");
+        rec.next_index += items.len();
+        rec.source = None;
+        (rec, BatchEnd::Exhausted, Vec::new())
+    };
+    StreamDone {
+        record,
+        items,
+        errors: response.errors,
+        extensions: response.extensions,
+        end,
+        records,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn run_stream_batch_body<'a>(unit: Unit<'a>, mut record: StreamRecord<'a>) -> StreamDone<'a> {
+    let op = unit.op;
     let start = record.next_index;
     let (raw, mut end) = match record.source.take() {
         Some(StreamSource::Sync(rest)) => (rest.collect::<Vec<_>>(), BatchEnd::Exhausted),
@@ -1043,18 +1193,11 @@ pub(crate) async fn run_stream_batch<'a>(
     }
     record.next_index = start + items.len();
 
-    let mut extensions = OrderedMap::new();
-    if let Some(hooks) = hooks {
-        let mut response = ExecutionResponse::new(Some(Value::List(items.clone())), errors);
-        hooks.finish(&mut response);
-        errors = response.errors;
-        extensions = response.extensions;
-    }
     StreamDone {
         record,
         items,
         errors,
-        extensions,
+        extensions: OrderedMap::new(),
         end,
         records,
     }
@@ -1561,19 +1704,32 @@ async fn spine_field<'x, 'a: 'x>(
         }
     };
 
-    let inst_states = if ctx.instrumentations.is_empty() {
+    let list_stream = stream.as_ref().and_then(|_| {
+        u.op.resolvers
+            .and_then(|r| r.get_list_stream(&parent_type.name, field_name))
+            .or_else(|| {
+                ctx.schema
+                    .resolvers()
+                    .get_list_stream(&parent_type.name, field_name)
+            })
+    });
+
+    let use_wrappers = ctx.has_field_wrappers && list_stream.is_none();
+
+    let inst_states = if ctx.instrumentations.is_empty() || use_wrappers {
         InstStates::None
     } else {
-        InstStates::start(
-            ctx.instrumentations,
-            &FieldInstrumentationContext {
-                execution_id: ctx.execution_id,
-                parent_type,
-                field_def,
-                response_name: key,
-                path: &path,
-            },
-        )
+        let mut inst_ctx = FieldInstrumentationContext {
+            execution_id: ctx.execution_id,
+            parent_type,
+            field_def,
+            response_name: key,
+            path: &path,
+            data: ctx.data,
+            extensions: ctx.extensions,
+            request_state: None,
+        };
+        InstStates::start(ctx.instrumentations, ctx.request_states, &mut inst_ctx)
     };
 
     let resolved = {
@@ -1592,20 +1748,40 @@ async fn spine_field<'x, 'a: 'x>(
             fragments: ctx.fragments,
             errors: &ctx.errors,
         };
-        let list_stream = stream.as_ref().and_then(|_| {
-            u.op.resolvers
-                .and_then(|r| r.get_list_stream(&parent_type.name, field_name))
-                .or_else(|| {
-                    ctx.schema
-                        .resolvers()
-                        .get_list_stream(&parent_type.name, field_name)
-                })
-        });
         if let Some(list_stream) = list_stream {
             match list_stream.resolve_stream(rctx) {
                 ListStreamFuture::Ready(r) => r.map(Resolved::Stream),
                 ListStreamFuture::Pending(fut) => fut.await.map(Resolved::Stream),
             }
+        } else if use_wrappers {
+            let resolver = ctx.get_type_resolvers(&parent_type.name).get(field_name);
+            let wrap_ctx = FieldWrapContext {
+                execution_id: ctx.execution_id,
+                response_name: key,
+                resolve: rctx,
+                extensions: ctx.extensions,
+                request_state: None,
+            };
+            let mut base = field_base(move |wctx: FieldWrapContext<'_>| {
+                if let Some(resolver) = resolver {
+                    resolver.resolve(wctx.resolve)
+                } else {
+                    ResolveFuture::Ready(crate::resolver::default_field_resolver(
+                        wctx.resolve.parent,
+                        field_name,
+                    ))
+                }
+            });
+            run_field_layer(
+                ctx.instrumentations,
+                ctx.request_states,
+                0,
+                ctx.location(node.span),
+                wrap_ctx,
+                &mut base,
+            )
+            .await
+            .map(Resolved::Value)
         } else if let Some(resolver) = ctx.get_type_resolvers(&parent_type.name).get(field_name) {
             match resolver.resolve(rctx) {
                 ResolveFuture::Ready(r) => r.map(Resolved::Value),
@@ -1626,15 +1802,20 @@ async fn spine_field<'x, 'a: 'x>(
                     Resolved::Value(v) => v,
                     Resolved::Stream(_) => &Value::Null,
                 };
+                let mut inst_ctx = FieldInstrumentationContext {
+                    execution_id: ctx.execution_id,
+                    parent_type,
+                    field_def,
+                    response_name: key,
+                    path: &path,
+                    data: ctx.data,
+                    extensions: ctx.extensions,
+                    request_state: None,
+                };
                 inst_states.end(
                     ctx.instrumentations,
-                    &FieldInstrumentationContext {
-                        execution_id: ctx.execution_id,
-                        parent_type,
-                        field_def,
-                        response_name: key,
-                        path: &path,
-                    },
+                    ctx.request_states,
+                    &mut inst_ctx,
                     Ok(value),
                 );
             }
@@ -1643,15 +1824,20 @@ async fn spine_field<'x, 'a: 'x>(
         Err(field_err) => {
             let err = u.located(field_err, node, path);
             if !matches!(inst_states, InstStates::None) {
+                let mut inst_ctx = FieldInstrumentationContext {
+                    execution_id: ctx.execution_id,
+                    parent_type,
+                    field_def,
+                    response_name: key,
+                    path: &err.path,
+                    data: ctx.data,
+                    extensions: ctx.extensions,
+                    request_state: None,
+                };
                 inst_states.end(
                     ctx.instrumentations,
-                    &FieldInstrumentationContext {
-                        execution_id: ctx.execution_id,
-                        parent_type,
-                        field_def,
-                        response_name: key,
-                        path: &err.path,
-                    },
+                    ctx.request_states,
+                    &mut inst_ctx,
                     Err(&err),
                 );
             }

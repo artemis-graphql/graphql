@@ -21,8 +21,11 @@ will contain the following.
   runtime-agnostic executor with executor-driven dataloader dispatch,
   subscriptions, opt-in `@defer` / `@stream`, a built-in default execution
   depth guard (`DEFAULT_MAX_DEPTH = 50`, configurable/disableable via
-  `ExecutionRequest::max_depth`), instrumentation (depth and complexity
-  limits, field timing), and a serde-free JSON codec.
+  `ExecutionRequest::max_depth`), extensible instrumentation (wrapping,
+  replacing and short-circuiting request, parse, validate, subscribe,
+  execute and field resolution phases, per-request state, onion
+  composition, depth and complexity limits, field timing), and a
+  serde-free JSON codec.
 - `artemis-federation`: Apollo Federation 2 subgraphs: `@link`, the
   federation directives, `_service` and `_entities` with per-type routing.
 - `artemis-server`: the schema-first framework, with resolver, entity,

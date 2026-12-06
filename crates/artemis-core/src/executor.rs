@@ -18,7 +18,9 @@ use crate::dispatch::{BatchDispatcher, DispatchDriver, JoinAll};
 use crate::error::{ErrorLocation, ErrorSink, GraphQLError, PathSegment};
 use crate::incremental::IncrementalParts;
 use crate::instrumentation::{
-    ExecutionId, ExecutionInfo, FieldInstrumentationContext, Instrumentation,
+    ExecuteContext, ExecutionId, ExecutionInfo, FieldInstrumentationContext, FieldWrapContext,
+    Instrumentation, RequestHooks, RequestStates, field_base, run_execute_chain, run_field_layer,
+    run_parse_chain, run_validate_chain, start_request_mut, start_request_ref,
 };
 use crate::introspection::{
     IntroFieldOp, IntroObjKind, IntroSchemaObjs, IntrospectionTarget, format_input_default_value,
@@ -50,6 +52,8 @@ pub struct ExecutionRequest {
     pub operation_name: Option<String>,
     /// Raw variable values (coerced against the operation's variable definitions).
     pub variables: OrderedMap<String, Value>,
+    /// Request `extensions` map (for example `persistedQuery.sha256Hash`).
+    pub extensions: OrderedMap<String, Value>,
     /// Root value passed as `parent` to top-level resolvers (defaults to `Value::Null`).
     pub root_value: Value,
     /// Request-scoped context / dependency injection container.
@@ -95,6 +99,7 @@ impl ExecutionRequest {
             query: query.into(),
             operation_name: None,
             variables: OrderedMap::new(),
+            extensions: OrderedMap::new(),
             root_value: Value::Null,
             data: RequestData::new(),
             resolvers: None,
@@ -121,6 +126,18 @@ impl ExecutionRequest {
     /// Insert a single variable value.
     pub fn variable(mut self, name: impl Into<String>, value: Value) -> Self {
         self.variables.insert(name.into(), value);
+        self
+    }
+
+    /// Set the request `extensions` map.
+    pub fn extensions(mut self, extensions: OrderedMap<String, Value>) -> Self {
+        self.extensions = extensions;
+        self
+    }
+
+    /// Insert a single request extension entry.
+    pub fn extension(mut self, name: impl Into<String>, value: Value) -> Self {
+        self.extensions.insert(name.into(), value);
         self
     }
 
@@ -399,16 +416,21 @@ pub(crate) enum InstStates {
 
 impl InstStates {
     #[inline]
-    pub(crate) fn start(
+    pub(crate) fn start<'a>(
         instrumentations: &[Arc<dyn Instrumentation>],
-        ctx: &FieldInstrumentationContext<'_>,
+        request_states: &'a RequestStates,
+        ctx: &mut FieldInstrumentationContext<'a>,
     ) -> Self {
         match instrumentations {
             [] => Self::None,
-            [inst] => Self::One(inst.on_field_start(ctx)),
+            [inst] => {
+                ctx.request_state = request_states.get(0);
+                Self::One(inst.on_field_start(ctx))
+            }
             many => {
                 let mut states = Vec::with_capacity(many.len());
-                for inst in many {
+                for (i, inst) in many.iter().enumerate() {
+                    ctx.request_state = request_states.get(i);
                     states.push(inst.on_field_start(ctx));
                 }
                 Self::Many(states)
@@ -417,21 +439,24 @@ impl InstStates {
     }
 
     #[inline]
-    pub(crate) fn end(
+    pub(crate) fn end<'a>(
         self,
         instrumentations: &[Arc<dyn Instrumentation>],
-        ctx: &FieldInstrumentationContext<'_>,
+        request_states: &'a RequestStates,
+        ctx: &mut FieldInstrumentationContext<'a>,
         result: Result<&Value, &GraphQLError>,
     ) {
         match self {
             Self::None => {}
             Self::One(state) => {
                 if let Some(inst) = instrumentations.first() {
+                    ctx.request_state = request_states.get(0);
                     inst.on_field_end(ctx, state, result);
                 }
             }
             Self::Many(states) => {
-                for (inst, state) in instrumentations.iter().zip(states) {
+                for (i, (inst, state)) in instrumentations.iter().zip(states).enumerate().rev() {
+                    ctx.request_state = request_states.get(i);
                     inst.on_field_end(ctx, state, result);
                 }
             }
@@ -1004,6 +1029,39 @@ impl<'a> TypeResolvers<'a> {
     }
 }
 
+/// Shared empty per-request state table for uninstrumented/fast paths.
+pub(crate) static EMPTY_REQUEST_STATES: RequestStates = RequestStates::None;
+
+/// Parsed AST document: owned directly on the uninstrumented fast path (zero
+/// extra `Arc` allocation) or shared via `Arc` when instrumentation is active
+/// so parse/validation caches can clone the handle in O(1).
+pub(crate) enum ParsedDoc {
+    Owned(ast::Document),
+    Shared(Arc<ast::Document>),
+}
+
+impl std::ops::Deref for ParsedDoc {
+    type Target = ast::Document;
+
+    #[inline]
+    fn deref(&self) -> &ast::Document {
+        match self {
+            Self::Owned(doc) => doc,
+            Self::Shared(doc) => doc,
+        }
+    }
+}
+
+impl ParsedDoc {
+    #[inline]
+    pub(crate) fn as_arc(&self) -> Option<&Arc<ast::Document>> {
+        match self {
+            Self::Owned(_) => None,
+            Self::Shared(arc) => Some(arc),
+        }
+    }
+}
+
 /// Shared immutable execution state for a single operation execution.
 pub(crate) struct ExecCtx<'a> {
     pub(crate) schema: &'a Schema,
@@ -1012,52 +1070,19 @@ pub(crate) struct ExecCtx<'a> {
     pub(crate) fragments: &'a HashMap<String, &'a ast::FragmentDefinition>,
     pub(crate) variables: &'a OrderedMap<String, Value>,
     pub(crate) data: &'a RequestData,
+    pub(crate) extensions: &'a OrderedMap<String, Value>,
     pub(crate) request_resolvers: Option<&'a ResolverRegistry>,
     pub(crate) instrumentations: &'a [Arc<dyn Instrumentation>],
+    pub(crate) request_states: &'a RequestStates,
+    pub(crate) has_field_wrappers: bool,
     pub(crate) execution_id: ExecutionId,
     pub(crate) errors: ErrorSink<'a>,
 }
 
-/// Execute-level hook lifecycle of one execution, as a typestate: constructing
-/// it runs `on_execute_start`; [`ExecuteHooks::finish`] consumes it and runs
-/// `on_execute_end`; dropping it unfinished (the execution future was dropped or
-/// a resolver panicked) runs `on_execute_cancelled`. Exactly one of the two
-/// closing hooks follows every start.
-pub(crate) struct ExecuteHooks<'i, 'a> {
-    info: &'i ExecutionInfo<'a>,
-    instrumentations: &'i [Arc<dyn Instrumentation>],
-}
-
-impl<'i, 'a> ExecuteHooks<'i, 'a> {
-    pub(crate) fn start(
-        info: &'i ExecutionInfo<'a>,
-        instrumentations: &'i [Arc<dyn Instrumentation>],
-    ) -> Self {
-        for inst in instrumentations {
-            inst.on_execute_start(info);
-        }
-        Self {
-            info,
-            instrumentations,
-        }
-    }
-
-    pub(crate) fn finish(self, response: &mut ExecutionResponse) {
-        for inst in self.instrumentations {
-            inst.on_execute_end(self.info, response);
-        }
-        // Finished: the cancellation hook must not run. `Self` owns only
-        // borrows, so forgetting it leaks nothing.
-        std::mem::forget(self);
-    }
-}
-
-impl Drop for ExecuteHooks<'_, '_> {
-    fn drop(&mut self) {
-        for inst in self.instrumentations {
-            inst.on_execute_cancelled(self.info);
-        }
-    }
+/// Return `true` if any instrumentation provides a [`crate::FieldWrapper`].
+#[inline]
+pub(crate) fn has_any_field_wrapper(instrumentations: &[Arc<dyn Instrumentation>]) -> bool {
+    instrumentations.iter().any(|i| i.field_wrapper().is_some())
 }
 
 impl<'a> ExecCtx<'a> {
@@ -1101,48 +1126,92 @@ impl<'a> ExecCtx<'a> {
 
 /// Parse, validate, and execute a GraphQL [`ExecutionRequest`] against a [`Schema`].
 pub async fn execute(schema: &Schema, request: ExecutionRequest) -> ExecutionResponse {
-    let doc = match parse_request(&request) {
-        Ok(doc) => doc,
-        Err(response) => return response,
-    };
-    execute_document_with_source(schema, &doc, Some(&request.query), &request).await
+    if request.instrumentations.is_empty() {
+        let doc = match parse_query_uninstrumented(&request.query) {
+            Ok(doc) => doc,
+            Err(response) => return response,
+        };
+        return execute_document_uninstrumented(schema, &doc, Some(&request.query), &request).await;
+    }
+    Box::pin(execute_instrumented(schema, request)).await
 }
 
-/// Parse `request.query`, running the parse hooks; a syntax error is a
-/// request error.
-// A request error is the response itself, returned once per request.
-#[allow(clippy::result_large_err)]
-pub(crate) fn parse_request(
-    request: &ExecutionRequest,
-) -> Result<ast::Document, ExecutionResponse> {
-    let has_inst = !request.instrumentations.is_empty();
-    if has_inst {
-        for inst in &request.instrumentations {
-            inst.on_parse_start(&request.query);
+#[cold]
+#[inline(never)]
+async fn execute_instrumented(schema: &Schema, mut request: ExecutionRequest) -> ExecutionResponse {
+    let mut states = RequestStates::None;
+    let started = match start_request_mut(schema, &mut request, &mut states) {
+        Ok(started) => started,
+        Err(response) => return response,
+    };
+    let request_hooks = RequestHooks::new(
+        schema,
+        &request.data,
+        &request.extensions,
+        &request.instrumentations,
+        &states,
+        started,
+    );
+    let mut response = match parse_request(schema, &request, &states) {
+        Ok((doc, already_validated)) => {
+            execute_document_parts(
+                schema,
+                &doc,
+                doc.as_arc(),
+                Some(&request.query),
+                request.operation_name.as_deref(),
+                &request.variables,
+                &request.extensions,
+                &request.data,
+                &request.root_value,
+                request.resolvers.as_deref(),
+                request.dispatcher.as_ref(),
+                &request.instrumentations,
+                request.validate,
+                request.max_depth,
+                already_validated,
+                &states,
+            )
+            .await
         }
-    }
+        Err(response) => response,
+    };
+    request_hooks.finish(Some(&mut response));
+    response
+}
 
-    match ast::parse(&request.query).into_result() {
-        Ok(doc) => {
-            if has_inst {
-                for inst in &request.instrumentations {
-                    inst.on_parse_end(&[]);
-                }
-            }
-            Ok(doc)
-        }
+#[allow(clippy::result_large_err)]
+pub(crate) fn parse_query_uninstrumented(query: &str) -> Result<ast::Document, ExecutionResponse> {
+    match ast::parse(query).into_result() {
+        Ok(doc) => Ok(doc),
         Err(parse_errs) => {
             let errors: Vec<GraphQLError> = parse_errs
                 .iter()
                 .map(GraphQLError::from_parse_error)
                 .collect();
-            if has_inst {
-                for inst in &request.instrumentations {
-                    inst.on_parse_end(&errors);
-                }
-            }
             Err(ExecutionResponse::from_errors(errors))
         }
+    }
+}
+
+/// Parse `request.query`, running the parse hooks; a syntax error is a
+/// request error. Returns `(document, already_validated)`.
+// A request error is the response itself, returned once per request.
+#[allow(clippy::result_large_err)]
+pub(crate) fn parse_request(
+    schema: &Schema,
+    request: &ExecutionRequest,
+    states: &RequestStates,
+) -> Result<(ParsedDoc, bool), ExecutionResponse> {
+    if request.instrumentations.is_empty() {
+        return parse_query_uninstrumented(&request.query)
+            .map(|doc| (ParsedDoc::Owned(doc), false));
+    }
+
+    let parsed = run_parse_chain(schema, request, states);
+    match parsed.result {
+        Ok(doc) => Ok((ParsedDoc::Shared(doc), parsed.validated)),
+        Err(errors) => Err(ExecutionResponse::from_errors(errors)),
     }
 }
 
@@ -1155,16 +1224,135 @@ pub async fn execute_document(
     document: &ast::Document,
     request: &ExecutionRequest,
 ) -> ExecutionResponse {
-    execute_document_with_source(schema, document, None, request).await
+    if request.instrumentations.is_empty() {
+        return execute_document_uninstrumented(schema, document, None, request).await;
+    }
+    execute_document_instrumented(schema, document, request).await
 }
 
-async fn execute_document_with_source(
+async fn execute_document_uninstrumented(
     schema: &Schema,
     document: &ast::Document,
     source: Option<&str>,
     request: &ExecutionRequest,
 ) -> ExecutionResponse {
-    let prepared = match prepare_operation(schema, document, source, request) {
+    let prepared = match prepare_operation_parts(
+        schema,
+        document,
+        None,
+        source,
+        request.operation_name.as_deref(),
+        &request.variables,
+        &request.extensions,
+        &request.data,
+        &[],
+        request.validate,
+        request.max_depth,
+        false,
+        &EMPTY_REQUEST_STATES,
+    ) {
+        Ok(prepared) => prepared,
+        Err(response) => return response,
+    };
+    if prepared.operation.operation_type == ast::OperationType::Subscription {
+        return ExecutionResponse::from_errors(vec![GraphQLError::new(SUBSCRIPTION_NEEDS_STREAM)]);
+    }
+    let root_type = schema
+        .root_type(prepared.operation.operation_type)
+        .expect("prepare_operation checked the root type");
+    let env = OperationEnv::of(request, &EMPTY_REQUEST_STATES);
+    execute_operation_body(
+        schema,
+        source,
+        prepared.operation,
+        root_type,
+        &prepared.fragments,
+        &prepared.variables,
+        &env,
+        ValueInput::Borrowed(&request.root_value),
+        ExecutionId::next(),
+        false,
+    )
+    .await
+}
+
+#[inline(never)]
+async fn execute_document_instrumented(
+    schema: &Schema,
+    document: &ast::Document,
+    request: &ExecutionRequest,
+) -> ExecutionResponse {
+    let (started, states, overrides) = match start_request_ref(schema, request) {
+        Ok(ok) => ok,
+        Err(response) => return response,
+    };
+    let data = overrides.data.get();
+    let extensions = overrides.extensions.get();
+    let request_hooks = RequestHooks::new(
+        schema,
+        data,
+        extensions,
+        &request.instrumentations,
+        &states,
+        started,
+    );
+    let mut response = execute_document_parts(
+        schema,
+        document,
+        None,
+        None,
+        overrides.operation_name.get().as_deref(),
+        overrides.variables.get(),
+        extensions,
+        data,
+        &request.root_value,
+        request.resolvers.as_deref(),
+        request.dispatcher.as_ref(),
+        &request.instrumentations,
+        overrides.validate,
+        request.max_depth,
+        false,
+        &states,
+    )
+    .await;
+    request_hooks.finish(Some(&mut response));
+    response
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_document_parts(
+    schema: &Schema,
+    document: &ast::Document,
+    document_arc: Option<&Arc<ast::Document>>,
+    source: Option<&str>,
+    operation_name: Option<&str>,
+    variables: &OrderedMap<String, Value>,
+    extensions: &OrderedMap<String, Value>,
+    data: &RequestData,
+    root_value: &Value,
+    resolvers: Option<&ResolverRegistry>,
+    dispatcher: Option<&Arc<dyn BatchDispatcher>>,
+    instrumentations: &[Arc<dyn Instrumentation>],
+    validate: bool,
+    max_depth: Option<usize>,
+    already_validated: bool,
+    states: &RequestStates,
+) -> ExecutionResponse {
+    let prepared = match prepare_operation_parts(
+        schema,
+        document,
+        document_arc,
+        source,
+        operation_name,
+        variables,
+        extensions,
+        data,
+        instrumentations,
+        validate,
+        max_depth,
+        already_validated,
+        states,
+    ) {
         Ok(prepared) => prepared,
         Err(response) => return response,
     };
@@ -1175,7 +1363,15 @@ async fn execute_document_with_source(
         // than one execution of the selection set against the root value.
         return ExecutionResponse::from_errors(vec![GraphQLError::new(SUBSCRIPTION_NEEDS_STREAM)]);
     }
-    let env = OperationEnv::of(request);
+    let env = OperationEnv {
+        data,
+        extensions,
+        resolvers,
+        dispatcher,
+        instrumentations,
+        request_states: states,
+        operation_name,
+    };
     execute_operation(
         schema,
         document,
@@ -1184,7 +1380,7 @@ async fn execute_document_with_source(
         &prepared.fragments,
         &prepared.variables,
         &env,
-        ValueInput::Borrowed(&request.root_value),
+        ValueInput::Borrowed(root_value),
     )
     .await
 }
@@ -1216,26 +1412,68 @@ pub(crate) struct PreparedOperation<'d> {
 pub(crate) fn prepare_operation<'d>(
     schema: &Schema,
     document: &'d ast::Document,
+    document_arc: Option<&Arc<ast::Document>>,
     source: Option<&str>,
     request: &ExecutionRequest,
+    already_validated: bool,
+    states: &RequestStates,
 ) -> Result<PreparedOperation<'d>, ExecutionResponse> {
-    let has_inst = !request.instrumentations.is_empty();
+    prepare_operation_parts(
+        schema,
+        document,
+        document_arc,
+        source,
+        request.operation_name.as_deref(),
+        &request.variables,
+        &request.extensions,
+        &request.data,
+        &request.instrumentations,
+        request.validate,
+        request.max_depth,
+        already_validated,
+        states,
+    )
+}
 
-    // 1. Validate document (if enabled).
+#[allow(clippy::result_large_err, clippy::too_many_arguments)]
+fn prepare_operation_parts<'d>(
+    schema: &Schema,
+    document: &'d ast::Document,
+    document_arc: Option<&Arc<ast::Document>>,
+    source: Option<&str>,
+    operation_name: Option<&str>,
+    raw_variables: &OrderedMap<String, Value>,
+    extensions: &OrderedMap<String, Value>,
+    data: &RequestData,
+    instrumentations: &[Arc<dyn Instrumentation>],
+    validate: bool,
+    max_depth: Option<usize>,
+    already_validated: bool,
+    states: &RequestStates,
+) -> Result<PreparedOperation<'d>, ExecutionResponse> {
+    let has_inst = !instrumentations.is_empty();
+
+    // 1. Validate document (if enabled and not already validated by a parse hook).
     let mut saw_incremental = None;
-    if request.validate {
-        if has_inst {
-            for inst in &request.instrumentations {
-                inst.on_validate_start(schema, document);
-            }
-        }
-        let (mut val_errors, saw) = validate_with_source_flags(schema, document, source);
-        saw_incremental = Some(saw);
-        if has_inst {
-            for inst in &request.instrumentations {
-                inst.on_validate_end(schema, document, &mut val_errors);
-            }
-        }
+    if validate && !already_validated {
+        let (val_errors, saw) = if has_inst {
+            let res = run_validate_chain(
+                schema,
+                document,
+                document_arc,
+                source,
+                operation_name,
+                data,
+                extensions,
+                instrumentations,
+                states,
+            );
+            (res.errors, res.saw_incremental)
+        } else {
+            let (errs, saw) = validate_with_source_flags(schema, document, source);
+            (errs, Some(saw))
+        };
+        saw_incremental = saw;
         if !val_errors.is_empty() {
             return Err(ExecutionResponse::from_errors(val_errors));
         }
@@ -1264,11 +1502,11 @@ pub(crate) fn prepare_operation<'d>(
     }
 
     let op_res = if let Some(ops) = &multi_ops {
-        select_operation(ops, request.operation_name.as_deref())
+        select_operation(ops, operation_name)
     } else if let Some(op) = single_op {
-        select_operation(&[op], request.operation_name.as_deref())
+        select_operation(&[op], operation_name)
     } else {
-        select_operation(&[], request.operation_name.as_deref())
+        select_operation(&[], operation_name)
     };
     let (index, operation) = match op_res {
         Ok(op) => op,
@@ -1277,7 +1515,8 @@ pub(crate) fn prepare_operation<'d>(
 
     // Without validation, a fragment cycle through a field has no finite
     // expansion (see `fragment_cycles`): reject it as validation would.
-    if !request.validate
+    if !validate
+        && !already_validated
         && !fragments.is_empty()
         && let Some(err) =
             crate::fragment_cycles::cycle_through_field(document, operation, &fragments, source)
@@ -1288,7 +1527,7 @@ pub(crate) fn prepare_operation<'d>(
     // Default stack-safety depth guard: enforced without installing any
     // instrumentation (preserving the uninstrumented execution fast path),
     // across execute, execute_document, subscribe, and execute_incremental.
-    if let Some(max_depth) = request.max_depth {
+    if let Some(max_depth) = max_depth {
         let depth = crate::depth::measure_operation_depth(operation, &fragments);
         if depth > max_depth {
             return Err(ExecutionResponse::from_errors(vec![GraphQLError::new(
@@ -1310,7 +1549,7 @@ pub(crate) fn prepare_operation<'d>(
     let variables = if operation.variable_definitions.is_empty() {
         OrderedMap::new()
     } else {
-        match coerce_variable_values(schema, operation, &request.variables, source) {
+        match coerce_variable_values(schema, operation, raw_variables, source) {
             Ok(vars) => vars,
             Err(errs) => return Err(ExecutionResponse::from_errors(errs)),
         }
@@ -1343,19 +1582,23 @@ pub(crate) fn index_fragments(
 /// and instrumentation.
 pub(crate) struct OperationEnv<'a> {
     pub(crate) data: &'a RequestData,
+    pub(crate) extensions: &'a OrderedMap<String, Value>,
     pub(crate) resolvers: Option<&'a ResolverRegistry>,
     pub(crate) dispatcher: Option<&'a Arc<dyn BatchDispatcher>>,
     pub(crate) instrumentations: &'a [Arc<dyn Instrumentation>],
+    pub(crate) request_states: &'a RequestStates,
     pub(crate) operation_name: Option<&'a str>,
 }
 
 impl<'a> OperationEnv<'a> {
-    pub(crate) fn of(request: &'a ExecutionRequest) -> Self {
+    pub(crate) fn of(request: &'a ExecutionRequest, request_states: &'a RequestStates) -> Self {
         Self {
             data: &request.data,
+            extensions: &request.extensions,
             resolvers: request.resolvers.as_deref(),
             dispatcher: request.dispatcher.as_ref(),
             instrumentations: &request.instrumentations,
+            request_states,
             operation_name: request.operation_name.as_deref(),
         }
     }
@@ -1374,24 +1617,81 @@ pub(crate) async fn execute_operation<'a>(
     fragments: &'a HashMap<String, &'a ast::FragmentDefinition>,
     variables: &'a OrderedMap<String, Value>,
     env: &'a OperationEnv<'a>,
-    root_value: ValueInput<'_>,
+    root_value: ValueInput<'a>,
 ) -> ExecutionResponse {
     let root_type = schema
         .root_type(operation.operation_type)
         .expect("prepare_operation checked the root type");
     let has_inst = !env.instrumentations.is_empty();
-
     let execution_id = ExecutionId::next();
+
+    if !has_inst {
+        return execute_operation_body(
+            schema,
+            source,
+            operation,
+            root_type,
+            fragments,
+            variables,
+            env,
+            root_value,
+            execution_id,
+            false,
+        )
+        .await;
+    }
+
     let exec_info = ExecutionInfo {
         execution_id,
         schema,
         document,
         operation_name: env.operation_name,
         operation_type: operation.operation_type,
+        data: env.data,
+        extensions: env.extensions,
+        request_state: None,
     };
+    let exec_ctx = ExecuteContext {
+        info: exec_info,
+        variables,
+    };
+    let has_field_wrappers = has_any_field_wrapper(env.instrumentations);
+    run_execute_chain(
+        env.instrumentations,
+        env.request_states,
+        exec_ctx,
+        move || {
+            execute_operation_body(
+                schema,
+                source,
+                operation,
+                root_type,
+                fragments,
+                variables,
+                env,
+                root_value,
+                execution_id,
+                has_field_wrappers,
+            )
+        },
+    )
+    .await
+}
 
-    let hooks = has_inst.then(|| ExecuteHooks::start(&exec_info, env.instrumentations));
-
+#[allow(clippy::too_many_arguments)]
+async fn execute_operation_body<'a>(
+    schema: &'a Schema,
+    source: Option<&'a str>,
+    operation: &'a ast::OperationDefinition,
+    root_type: &'a ObjectType,
+    fragments: &'a HashMap<String, &'a ast::FragmentDefinition>,
+    variables: &'a OrderedMap<String, Value>,
+    env: &'a OperationEnv<'a>,
+    root_value: ValueInput<'a>,
+    execution_id: ExecutionId,
+    has_field_wrappers: bool,
+) -> ExecutionResponse {
+    let has_inst = !env.instrumentations.is_empty();
     let ctx = ExecCtx {
         schema,
         source,
@@ -1399,8 +1699,11 @@ pub(crate) async fn execute_operation<'a>(
         fragments,
         variables,
         data: env.data,
+        extensions: env.extensions,
         request_resolvers: env.resolvers,
         instrumentations: env.instrumentations,
+        request_states: env.request_states,
+        has_field_wrappers,
         execution_id,
         errors: ErrorSink::new(source),
     };
@@ -1450,18 +1753,12 @@ pub(crate) async fn execute_operation<'a>(
 
     let errors = ctx.errors.into_errors();
 
-    let mut response = ExecutionResponse {
+    ExecutionResponse {
         data,
         errors,
         extensions: OrderedMap::new(),
         incremental: None,
-    };
-
-    if let Some(hooks) = hooks {
-        hooks.finish(&mut response);
     }
-
-    response
 }
 
 fn select_operation<'a>(
@@ -2362,7 +2659,10 @@ fn execute_compiled_fields_step<'a>(
     path: &mut ExecPath<'_, '_, 'a>,
     serial: bool,
 ) -> StepResult<'a, Result<Value, NullBubble>> {
-    if !serial && let ValueInput::Owned(Value::Object(parent_map)) = parent_value {
+    if !serial
+        && !ctx.has_field_wrappers
+        && let ValueInput::Owned(Value::Object(parent_map)) = parent_value
+    {
         match mode {
             OwnedParentMode::AllDefault => {
                 if all_leaves && ctx.instrumentations.is_empty() {
@@ -3047,14 +3347,17 @@ fn execute_compiled_fields_owned<'a, const HAS_TYPENAME: bool>(
         let step = path.with_field(cf.response_name, |field_path| {
             let inst_states = if has_inst {
                 let p = field_path.as_cow();
-                let inst_ctx = FieldInstrumentationContext {
+                let mut inst_ctx = FieldInstrumentationContext {
                     execution_id: ctx.execution_id,
                     parent_type: object_type,
                     field_def,
                     response_name: cf.response_name,
                     path: p.as_ref(),
+                    data: ctx.data,
+                    extensions: ctx.extensions,
+                    request_state: None,
                 };
-                InstStates::start(ctx.instrumentations, &inst_ctx)
+                InstStates::start(ctx.instrumentations, ctx.request_states, &mut inst_ctx)
             } else {
                 InstStates::None
             };
@@ -3677,17 +3980,34 @@ fn execute_field_step<'a>(
         }
     };
 
+    // Field wrappers: run the full onion chain (on_field_start -> wrap_field -> on_field_end)
+    // around custom resolvers, introspection, and default property lookups.
+    if ctx.has_field_wrappers {
+        return execute_field_wrapped(
+            ctx,
+            parent_type,
+            parent_value,
+            cf,
+            field_def,
+            arguments,
+            path,
+        );
+    }
+
     // Instrumentation: field start.
     let inst_states = if has_inst {
         let p = path.as_cow();
-        let inst_ctx = FieldInstrumentationContext {
+        let mut inst_ctx = FieldInstrumentationContext {
             execution_id: ctx.execution_id,
             parent_type,
             field_def,
             response_name,
             path: p.as_ref(),
+            data: ctx.data,
+            extensions: ctx.extensions,
+            request_state: None,
         };
-        InstStates::start(ctx.instrumentations, &inst_ctx)
+        InstStates::start(ctx.instrumentations, ctx.request_states, &mut inst_ctx)
     } else {
         InstStates::None
     };
@@ -3853,7 +4173,100 @@ fn execute_field_step<'a>(
     }
 }
 
+#[cold]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
+fn execute_field_wrapped<'a>(
+    ctx: &'a ExecCtx<'a>,
+    parent_type: &'a ObjectType,
+    parent_value: &Value,
+    cf: &CollectedField<'a>,
+    field_def: &'a FieldDef,
+    arguments: OrderedMap<String, Value>,
+    path: &ExecPath<'_, '_, 'a>,
+) -> FieldStep<'a> {
+    let field_node = cf.nodes.first();
+    let field_name = cf.field_name;
+    let response_name = cf.response_name;
+    let owned_parent = parent_value.clone();
+    let owned_path = path.to_vec();
+    let saved_path = path.to_saved();
+    let owned_nodes = cf.nodes.clone_ref();
+    let named_return_type = cf.named_return_type;
+    let child_selection = cf.child_selection.clone();
+    let is_introspection = cf.is_introspection;
+    let resolver = cf.resolver;
+    let location = ctx.location(field_node.span);
+    FieldStep::PendingFuture(Box::pin(async move {
+        let rctx = ResolveContext {
+            schema: ctx.schema,
+            parent: &owned_parent,
+            parent_type,
+            field_def,
+            field_node: owned_nodes.first(),
+            field_nodes: owned_nodes.as_slice(),
+            arguments: &arguments,
+            variables: ctx.variables,
+            path: &owned_path,
+            data: ctx.data,
+            operation: ctx.operation,
+            fragments: ctx.fragments,
+            errors: &ctx.errors,
+        };
+        let wrap_ctx = FieldWrapContext {
+            execution_id: ctx.execution_id,
+            response_name,
+            resolve: rctx,
+            extensions: ctx.extensions,
+            request_state: None,
+        };
+        let mut base = field_base(move |wctx: FieldWrapContext<'_>| {
+            if is_introspection
+                && let Some(intro_val) = resolve_introspection_field(
+                    wctx.resolve.schema,
+                    &wctx.resolve.parent_type.name,
+                    field_name,
+                    wctx.resolve.parent,
+                    wctx.resolve.arguments,
+                )
+            {
+                return ResolveFuture::Ready(Ok(intro_val));
+            }
+            if let Some(resolver) = resolver {
+                return resolver.resolve(wctx.resolve);
+            }
+            ResolveFuture::Ready(crate::resolver::default_field_resolver(
+                wctx.resolve.parent,
+                field_name,
+            ))
+        });
+        let field_result = run_field_layer(
+            ctx.instrumentations,
+            ctx.request_states,
+            0,
+            location,
+            wrap_ctx,
+            &mut base,
+        )
+        .await;
+        finish_resolved_saved_async(
+            ctx,
+            parent_type,
+            field_def,
+            response_name,
+            field_name,
+            owned_nodes,
+            named_return_type,
+            child_selection.as_deref(),
+            saved_path,
+            InstStates::None,
+            field_result,
+        )
+        .await
+    }))
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn finish_resolved_value_step<'a>(
     ctx: &'a ExecCtx<'a>,
     parent_type: &'a ObjectType,
@@ -3869,14 +4282,22 @@ fn finish_resolved_value_step<'a>(
             let err_path = path.to_vec();
             let gql_err = field_err.into_graphql_error(ctx.location(field_node.span), err_path);
             if !matches!(inst_states, InstStates::None) {
-                let inst_ctx = FieldInstrumentationContext {
+                let mut inst_ctx = FieldInstrumentationContext {
                     execution_id: ctx.execution_id,
                     parent_type,
                     field_def,
                     response_name: cf.response_name,
                     path: &gql_err.path,
+                    data: ctx.data,
+                    extensions: ctx.extensions,
+                    request_state: None,
                 };
-                inst_states.end(ctx.instrumentations, &inst_ctx, Err(&gql_err));
+                inst_states.end(
+                    ctx.instrumentations,
+                    ctx.request_states,
+                    &mut inst_ctx,
+                    Err(&gql_err),
+                );
             }
             ctx.push_error(gql_err);
             StepResult::Ready(if field_def.ty.is_non_null() {
@@ -3888,14 +4309,22 @@ fn finish_resolved_value_step<'a>(
         Ok(raw_value) => {
             if !matches!(inst_states, InstStates::None) {
                 let p = path.as_cow();
-                let inst_ctx = FieldInstrumentationContext {
+                let mut inst_ctx = FieldInstrumentationContext {
                     execution_id: ctx.execution_id,
                     parent_type,
                     field_def,
                     response_name: cf.response_name,
                     path: p.as_ref(),
+                    data: ctx.data,
+                    extensions: ctx.extensions,
+                    request_state: None,
                 };
-                inst_states.end(ctx.instrumentations, &inst_ctx, Ok(raw_value.as_ref()));
+                inst_states.end(
+                    ctx.instrumentations,
+                    ctx.request_states,
+                    &mut inst_ctx,
+                    Ok(raw_value.as_ref()),
+                );
             }
 
             // Ultra-fast path for leaf scalars & enums (most fields in any query!).
@@ -3977,14 +4406,22 @@ async fn finish_resolved_saved_async<'a>(
             let err_path = saved_path.to_vec();
             let gql_err = field_err.into_graphql_error(ctx.location(field_node.span), err_path);
             if !matches!(inst_states, InstStates::None) {
-                let inst_ctx = FieldInstrumentationContext {
+                let mut inst_ctx = FieldInstrumentationContext {
                     execution_id: ctx.execution_id,
                     parent_type,
                     field_def,
                     response_name,
                     path: &gql_err.path,
+                    data: ctx.data,
+                    extensions: ctx.extensions,
+                    request_state: None,
                 };
-                inst_states.end(ctx.instrumentations, &inst_ctx, Err(&gql_err));
+                inst_states.end(
+                    ctx.instrumentations,
+                    ctx.request_states,
+                    &mut inst_ctx,
+                    Err(&gql_err),
+                );
             }
             ctx.push_error(gql_err);
             if field_def.ty.is_non_null() {
@@ -3996,14 +4433,22 @@ async fn finish_resolved_saved_async<'a>(
         Ok(raw_value) => {
             if !matches!(inst_states, InstStates::None) {
                 let path_vec = saved_path.to_vec();
-                let inst_ctx = FieldInstrumentationContext {
+                let mut inst_ctx = FieldInstrumentationContext {
                     execution_id: ctx.execution_id,
                     parent_type,
                     field_def,
                     response_name,
                     path: &path_vec,
+                    data: ctx.data,
+                    extensions: ctx.extensions,
+                    request_state: None,
                 };
-                inst_states.end(ctx.instrumentations, &inst_ctx, Ok(&raw_value));
+                inst_states.end(
+                    ctx.instrumentations,
+                    ctx.request_states,
+                    &mut inst_ctx,
+                    Ok(&raw_value),
+                );
             }
 
             // Leaf scalar / enum fast path (avoids entering `complete_value_step` & path setup).
