@@ -550,6 +550,11 @@ impl GraphQLWs {
         let limit = self.config.max_message_size;
         let upgrade = upgrade
             .protocols([PROTOCOL])
+            // Client-to-server GraphQL WS messages are small control/subscribe
+            // frames; larger ones still grow `in_buffer` up to `max_message_size`.
+            // Avoiding tungstenite's 128 KiB default cuts per-connection memory
+            // and the per-read zeroing cost in `FrameCodec::read_in`.
+            .read_buffer_size(8 * 1024)
             .max_message_size(limit.saturating_mul(2))
             .max_frame_size(limit.saturating_mul(2));
         let config = Arc::clone(&self.config);

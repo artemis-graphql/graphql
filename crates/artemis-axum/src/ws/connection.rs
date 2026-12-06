@@ -9,8 +9,9 @@ use std::collections::{HashMap, VecDeque};
 use std::future::{Future, poll_fn};
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
 use artemis_core::{GraphQLError, OrderedMap, RequestData, Value};
@@ -87,8 +88,53 @@ where
     poll_fn(|cx| connection.poll(cx)).await;
 }
 
+/// Tracks whether the socket's read side has been woken since its last
+/// `Poll::Pending`, so outbound-frame polls do not re-enter
+/// `socket.poll_next` (tungstenite zeroes its read buffer before calling
+/// `read()` on every `poll_next`).
+struct ReadSignal {
+    readable: AtomicBool,
+    task: Mutex<Option<Waker>>,
+}
+
+impl ReadSignal {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            readable: AtomicBool::new(true),
+            task: Mutex::new(None),
+        })
+    }
+
+    fn set_task(&self, waker: Waker) {
+        *self
+            .task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(waker);
+    }
+}
+
+impl Wake for ReadSignal {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.readable.store(true, Ordering::Release);
+        if let Some(waker) = self
+            .task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            waker.wake_by_ref();
+        }
+    }
+}
+
 struct Connection<S> {
     socket: S,
+    read_signal: Arc<ReadSignal>,
+    last_waker: Option<Waker>,
     config: Arc<Config>,
     parts: Arc<Parts>,
     phase: Phase,
@@ -121,8 +167,11 @@ where
 {
     fn new(config: Arc<Config>, parts: Arc<Parts>, socket: S) -> Self {
         let (frames_tx, frames_rx) = unbounded_channel();
+        let read_signal = ReadSignal::new();
         Self {
             socket,
+            read_signal,
+            last_waker: None,
             init_timer: Some(Box::pin(tokio::time::sleep(config.init_timeout))),
             shutdown: config.shutdown.as_ref().map(super::Shutdown::wait),
             config,
@@ -211,14 +260,29 @@ where
     // Polling.
 
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        if !self
+            .last_waker
+            .as_ref()
+            .is_some_and(|w| w.will_wake(cx.waker()))
+        {
+            let waker = cx.waker().clone();
+            self.read_signal.set_task(waker.clone());
+            self.last_waker = Some(waker);
+        }
         for _ in 0..BUDGET {
             if self.phase == Phase::Closed {
                 return Poll::Ready(());
             }
             let mut progress = self.poll_signals(cx);
-            if self.phase.is_open() && self.control.len() < CONTROL_LIMIT {
-                match Pin::new(&mut self.socket).poll_next(cx) {
+            if self.phase.is_open()
+                && self.control.len() < CONTROL_LIMIT
+                && self.read_signal.readable.swap(false, Ordering::AcqRel)
+            {
+                let read_waker = Waker::from(Arc::clone(&self.read_signal));
+                let mut read_cx = Context::from_waker(&read_waker);
+                match Pin::new(&mut self.socket).poll_next(&mut read_cx) {
                     Poll::Ready(Some(Ok(message))) => {
+                        self.read_signal.readable.store(true, Ordering::Release);
                         self.on_message(&message);
                         progress = true;
                     }
