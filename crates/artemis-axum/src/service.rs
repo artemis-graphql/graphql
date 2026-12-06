@@ -12,12 +12,12 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use http::header::CONTENT_LENGTH;
 use http::request::Parts;
-use http::{Method, StatusCode};
+use http::{HeaderValue, Method};
 use http_body_util::{BodyExt, LengthLimitError, Limited};
 
-use crate::extract::{decode_get, unsupported_method};
-use crate::format::ResponseFormat;
-use crate::params::{self, Params};
+use crate::extract::{body_event, decode_get, early_rejection, finish_decoding, query_event};
+use crate::lifecycle::{Event, Failure, MethodKind, Reply, Stage, negotiate};
+use crate::params;
 use crate::rejection::GraphQLRejection;
 use crate::response::GraphQLResponse;
 
@@ -69,22 +69,28 @@ enum ContextHook {
 ///
 /// For each request it:
 ///
-/// 1. negotiates the response media type from `Accept`
-///    ([`ResponseFormat::negotiate`]; `406` if neither
+/// 1. negotiates the response from `Accept` (the `GraphiQL` page, with the
+///    `graphiql` feature, for a GET without `query` that prefers
+///    `text/html`; else [`ResponseFormat::negotiate`]; `406` if neither
 ///    `application/graphql-response+json` nor `application/json` is
 ///    acceptable);
-/// 2. decodes the parameters: GET from the query string (a mutation is
-///    rejected with `405` and `Allow: POST`), POST from an
+/// 2. decodes the parameters: GET and HEAD from the query string (a
+///    mutation is rejected with `405` and `Allow: POST`), POST from an
 ///    `application/json` body (`415` for another `Content-Type`, `413`
-///    over [`GraphQL::body_limit`]); other methods get `405`; malformed
-///    JSON, a missing `query` or ill-typed `variables` / `operationName` /
-///    `extensions` get `400`;
+///    over [`GraphQL::body_limit`]); other methods get `405` with
+///    `Allow: GET, HEAD, POST`; malformed JSON, a missing `query` or
+///    ill-typed `variables` / `operationName` / `extensions` get `400`;
 /// 3. runs the [context hook](GraphQL::context), if any, which can attach
 ///    request data from the HTTP request parts or reject the request;
 /// 4. executes on the server and encodes the response
-///    ([`GraphQLResponse`]): under `application/graphql-response+json` a
-///    response without `data` (a request error) is `400`, under
-///    `application/json` it is `200`.
+///    ([`GraphQLResponse`]): `200` in the negotiated media type with
+///    `data`, `400` in `application/graphql-response+json` without (a
+///    request error).
+///
+/// The first step that fails decides the response. Rejections are
+/// labelled `application/graphql-response+json` (a `406`,
+/// `application/json`); a HEAD request gets GET's status and headers
+/// without content.
 ///
 /// Cloning is cheap (reference-counted).
 #[derive(Clone)]
@@ -191,8 +197,9 @@ impl GraphQL {
         self
     }
 
-    /// Serve the `GraphiQL` IDE to browsers (`GET` with `Accept: text/html`
-    /// and no `query` parameter). On by default when the `graphiql`
+    /// Serve the `GraphiQL` IDE to browsers: a `GET` (or `HEAD`) with no
+    /// `query` parameter whose `Accept` lists `text/html` at least as high
+    /// as the GraphQL media types. On by default when the `graphiql`
     /// feature is enabled.
     #[cfg(feature = "graphiql")]
     #[must_use]
@@ -202,53 +209,100 @@ impl GraphQL {
     }
 
     /// Handle one HTTP request.
+    ///
+    /// The request goes through the explicit lifecycle in
+    /// `src/lifecycle.rs` (model-checked by `spec/HttpRequest.tla`): each
+    /// step below reports what it observed and the transition table decides
+    /// what comes next and what is sent.
     pub async fn handle<B>(&self, request: http::Request<B>) -> Response
     where
         B: http_body::Body<Data = Bytes> + Send + 'static,
         B::Error: Into<BoxError>,
     {
         let (parts, body) = request.into_parts();
-
-        #[cfg(feature = "graphiql")]
-        if self.graphiql && crate::graphiql::wants_page(&parts) {
-            return crate::graphiql::page(None).into_response();
+        if parts.method == Method::HEAD {
+            // RFC 9110 §9.3.2: the response GET would get, without content.
+            without_body(self.respond(parts, body).await)
+        } else {
+            self.respond(parts, body).await
         }
-
-        let Some(format) = ResponseFormat::negotiate(&parts.headers) else {
-            return GraphQLRejection::not_acceptable().into_response();
-        };
-        let params = match self.decode(&parts, body).await {
-            Ok(params) => params,
-            Err(rejection) => return rejection.with_format(format).into_response(),
-        };
-        let mut request = params.into_request();
-        match &self.context {
-            None => {}
-            Some(ContextHook::Sync(hook)) => match hook(&parts, request) {
-                Ok(r) => request = r,
-                Err(response) => return response,
-            },
-            Some(ContextHook::Async(hook)) => match hook(parts, request).await {
-                Ok(r) => request = r,
-                Err(response) => return response,
-            },
-        }
-        GraphQLResponse::new(self.server.execute(request).await, format).into_response()
     }
 
-    async fn decode<B>(&self, parts: &Parts, body: B) -> Result<Params, GraphQLRejection>
+    /// Whether the `GraphiQL` page may answer this request (the page is on,
+    /// a GET or HEAD whose query string has no `query`); negotiation then
+    /// decides whether it does.
+    #[allow(clippy::unused_self)]
+    fn page_candidate(&self, method: MethodKind, query_string: Option<&str>) -> bool {
+        #[cfg(feature = "graphiql")]
+        {
+            self.graphiql
+                && method == MethodKind::Safe
+                && !query_string.is_some_and(params::has_query_key)
+        }
+        #[cfg(not(feature = "graphiql"))]
+        {
+            let _ = (method, query_string);
+            false
+        }
+    }
+
+    async fn respond<B>(&self, parts: Parts, body: B) -> Response
     where
         B: http_body::Body<Data = Bytes> + Send + 'static,
         B::Error: Into<BoxError>,
     {
-        match parts.method {
-            Method::GET => decode_get(parts.uri.query()),
-            Method::POST => {
-                params::check_content_type(&parts.headers)?;
-                let body = self.read_body(parts, body).await?;
-                params::from_json_body(&body)
+        let method = MethodKind::of(&parts.method);
+        let negotiation = negotiate(
+            &parts.headers,
+            self.page_candidate(method, parts.uri.query()),
+        );
+        let stage = Stage::Received(method).on(Event::Negotiated(negotiation));
+        let (stage, decoded) = match stage {
+            Stage::DecodingQuery(_) => {
+                let decoded = decode_get(parts.uri.query());
+                (stage.on(query_event(&decoded)), decoded)
             }
-            ref method => Err(unsupported_method(method)),
+            Stage::CheckingContentType(_) => {
+                let checked = params::check_content_type(&parts.headers);
+                let stage = stage.on(Event::ContentType(checked.is_ok()));
+                if let Err(rejection) = checked {
+                    (stage, Err(rejection))
+                } else {
+                    let decoded = match self.read_body(&parts, body).await {
+                        Ok(body) => params::from_json_body(&body),
+                        Err(rejection) => Err(rejection),
+                    };
+                    (stage.on(body_event(&decoded)), decoded)
+                }
+            }
+            #[cfg(feature = "graphiql")]
+            Stage::Done(Reply::Page) => return crate::graphiql::page(None).into_response(),
+            Stage::Done(reply) => return early_rejection(reply, &parts.method).into_response(),
+            stage => unreachable!("after negotiation: {stage:?}"),
+        };
+        let (format, params) = match finish_decoding(stage, decoded) {
+            Ok(decoded) => decoded,
+            Err(rejection) => return rejection.into_response(),
+        };
+        let stage = Stage::Decoded(format);
+        let mut request = params.into_request();
+        let hooked = match &self.context {
+            None => Ok(request),
+            Some(ContextHook::Sync(hook)) => hook(&parts, request),
+            Some(ContextHook::Async(hook)) => hook(parts, request).await,
+        };
+        let stage = stage.on(Event::Context(hooked.is_ok()));
+        match hooked {
+            Ok(r) => request = r,
+            Err(response) => return response,
+        }
+        let response = self.server.execute(request).await;
+        let has_data = response.data.is_some();
+        match stage.on(Event::Executed { has_data }) {
+            Stage::Done(Reply::Executed { format, .. }) => {
+                GraphQLResponse::new(response, format).into_response()
+            }
+            stage => unreachable!("after execution: {stage:?}"),
         }
     }
 
@@ -271,11 +325,21 @@ impl GraphQL {
                 Err(GraphQLRejection::payload_too_large(self.body_limit))
             }
             Err(e) => Err(GraphQLRejection::new(
-                StatusCode::BAD_REQUEST,
+                Failure::BadRequest,
                 format!("failed to read the request body: {e}"),
             )),
         }
     }
+}
+
+/// A HEAD response: GET's status and headers, with `Content-Length` kept
+/// and no content (RFC 9110 §9.3.2).
+fn without_body(response: Response) -> Response {
+    let (mut parts, body) = response.into_parts();
+    if let Some(len) = http_body::Body::size_hint(&body).exact() {
+        parts.headers.insert(CONTENT_LENGTH, HeaderValue::from(len));
+    }
+    Response::from_parts(parts, axum::body::Body::empty())
 }
 
 impl<B> tower::Service<http::Request<B>> for GraphQL

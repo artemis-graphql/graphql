@@ -14,8 +14,6 @@
 
 use artemis_core::Value;
 use axum::response::Html;
-use http::header::ACCEPT;
-use http::request::Parts;
 
 /// Pinned `GraphiQL` version loaded by the page.
 pub const GRAPHIQL_VERSION: &str = "3.8.3";
@@ -66,36 +64,6 @@ pub fn html(endpoint: Option<&str>) -> String {
 </html>
 "#
     )
-}
-
-/// `true` for a browser navigating to the endpoint: a GET without a
-/// `query` parameter that accepts `text/html`.
-pub(crate) fn wants_page(parts: &Parts) -> bool {
-    if parts.method != http::Method::GET {
-        return false;
-    }
-    let has_query = parts.uri.query().is_some_and(|q| {
-        q.split('&')
-            .any(|pair| pair.split('=').next() == Some("query"))
-    });
-    if has_query {
-        return false;
-    }
-    parts.headers.get_all(ACCEPT).iter().any(|v| {
-        v.to_str().is_ok_and(|text| {
-            text.split(',').any(|range| {
-                let mut params = range.split(';');
-                let media = params.next().unwrap_or_default().trim();
-                media.eq_ignore_ascii_case("text/html")
-                    && !params.any(|p| {
-                        p.split_once('=').is_some_and(|(k, v)| {
-                            k.trim().eq_ignore_ascii_case("q")
-                                && crate::format::parse_q(v.trim()) == Some(0)
-                        })
-                    })
-            })
-        })
-    })
 }
 
 #[cfg(test)]

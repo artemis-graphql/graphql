@@ -4,9 +4,10 @@
 use artemis_core::{OrderedMap, Value, json};
 use artemis_parser::{Definition, OperationType};
 use artemis_server::Request;
+use http::HeaderMap;
 use http::header::CONTENT_TYPE;
-use http::{HeaderMap, StatusCode};
 
+use crate::lifecycle::Failure;
 use crate::rejection::GraphQLRejection;
 
 /// The GraphQL-over-HTTP request parameters (`query`, `operationName`,
@@ -30,14 +31,14 @@ impl Params {
 }
 
 fn bad_request(message: impl Into<String>) -> GraphQLRejection {
-    GraphQLRejection::new(StatusCode::BAD_REQUEST, message)
+    GraphQLRejection::new(Failure::BadRequest, message)
 }
 
 /// Check that a POST body is `application/json` (optionally with
 /// `charset=utf-8`).
 pub(crate) fn check_content_type(headers: &HeaderMap) -> Result<(), GraphQLRejection> {
     let unsupported =
-        |msg: &str| GraphQLRejection::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, msg.to_owned());
+        |msg: &str| GraphQLRejection::new(Failure::UnsupportedMediaType, msg.to_owned());
     let Some(value) = headers.get(CONTENT_TYPE) else {
         return Err(unsupported(
             "missing Content-Type header; send the request as application/json",
@@ -146,6 +147,19 @@ pub(crate) fn from_query_string(query_string: &str) -> Result<Params, GraphQLRej
     })
 }
 
+/// `true` if the query string has a `query` parameter, its key decoded as
+/// [`from_query_string`] decodes it (so `%71uery` counts). Keys that do not
+/// decode are not `query`.
+#[cfg(any(feature = "graphiql", test))]
+pub(crate) fn has_query_key(query_string: &str) -> bool {
+    query_string.split('&').any(|pair| {
+        let raw_key = pair.split_once('=').map_or(pair, |(k, _)| k);
+        raw_key == "query"
+            || (raw_key.bytes().any(|b| b == b'%' || b == b'+')
+                && percent_decode(raw_key).is_ok_and(|k| k == "query"))
+    })
+}
+
 fn decode_json_map(
     text: Option<&str>,
     name: &str,
@@ -228,6 +242,30 @@ mod tests {
         assert!(percent_decode("%4").is_err());
         assert!(percent_decode("%zz").is_err());
         assert!(percent_decode("%FF").is_err());
+    }
+
+    #[test]
+    fn query_key_detection() {
+        for (qs, expected) in [
+            ("query=%7Ba%7D", true),
+            ("query", true),
+            ("query=", true),
+            ("a=1&query=x", true),
+            ("%71uery=x", true),
+            ("%71%75ery=x", true),
+            ("queryx=1", false),
+            ("operationName=query", false),
+            ("%zzuery=x", false),
+            ("", false),
+        ] {
+            assert_eq!(has_query_key(qs), expected, "{qs}");
+            // It agrees with the decoder on whether `query` is present.
+            if !qs.contains("%zz") {
+                let missing =
+                    from_query_string(qs).is_err_and(|e| e.message().contains("missing \"query\""));
+                assert_eq!(missing, !expected, "{qs}");
+            }
+        }
     }
 
     #[test]

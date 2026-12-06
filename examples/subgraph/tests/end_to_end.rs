@@ -355,11 +355,13 @@ async fn both_response_media_types() {
         .await;
     assert_eq!((r.status, r.content_type()), (StatusCode::BAD_REQUEST, GQL));
     assert!(!r.has_data(), "{}", r.body);
+    // A request error is 4xx for legacy clients too, labelled
+    // application/graphql-response+json (GraphQL-over-HTTP draft §5.1, §5.4).
     let r = sg.post(invalid, &[("accept", "application/json")]).await;
-    assert_eq!((r.status, r.content_type()), (StatusCode::OK, JSON));
+    assert_eq!((r.status, r.content_type()), (StatusCode::BAD_REQUEST, GQL));
     assert!(!r.has_data(), "{}", r.body);
     let r = sg.post(invalid, &[]).await;
-    assert_eq!((r.status, r.content_type()), (StatusCode::OK, JSON));
+    assert_eq!((r.status, r.content_type()), (StatusCode::BAD_REQUEST, GQL));
 
     let ok = r#"{"query":"{ product(sku: \"apollo-1\") { sku } }"}"#;
     for (accept, ct) in [
