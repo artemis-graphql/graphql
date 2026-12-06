@@ -169,30 +169,34 @@ pub fn viewer_from_init(init: &ConnectionInit) -> Result<ConnectionData, Connect
 }
 
 /// The HTTP routes over `server`: GraphQL over HTTP and SSE at `/graphql`,
-/// GraphQL over WebSocket at `/graphql/ws` (closed with `1001` when
-/// `shutdown` is triggered), a liveness probe at `/health`. Shared by the
-/// three example subgraphs, which differ only in how `server` is built.
+/// GraphQL over WebSocket at `/graphql/ws`, a liveness probe at `/health`.
+/// When `shutdown` is triggered, WebSocket connections are closed with
+/// `1001` and event streams end with `complete`. Shared by the three
+/// example subgraphs, which differ only in how `server` is built.
 pub fn routes(server: Server, shutdown: &Shutdown) -> Router {
     let ws = GraphQLWs::new(server.clone())
         .on_connection_init(viewer_from_init)
         .keep_alive(Some(std::time::Duration::from_secs(15)))
         .shutdown(shutdown.clone());
-    let graphql = GraphQL::new(server).context(viewer_from_headers);
+    let graphql = GraphQL::new(server)
+        .context(viewer_from_headers)
+        .shutdown(shutdown.clone());
     Router::new()
         .route_service("/graphql", graphql)
         .route_service("/graphql/ws", ws)
         .route("/health", get(|| async { "ok" }))
 }
 
-/// The HTTP application (see [`routes`]); its WebSocket connections are
-/// never shut down (use [`serve`] for that).
+/// The HTTP application (see [`routes`]); its WebSocket connections and
+/// event streams are never shut down (use [`serve`] for that).
 pub fn app(inventory: &Arc<Inventory>) -> Result<Router, artemis_server::BuildError> {
     Ok(routes(server(inventory)?, &Shutdown::new()))
 }
 
 /// Serve [`routes`] over `server` on `listener` until `shutdown` resolves;
-/// then WebSocket connections are closed with `1001` and in-flight HTTP
-/// requests (and event streams) finish.
+/// then WebSocket connections are closed with `1001`, event streams end
+/// with `complete` (without that, an open subscription would keep the
+/// graceful shutdown waiting forever) and in-flight HTTP requests finish.
 pub async fn serve_with(
     listener: tokio::net::TcpListener,
     server: Server,

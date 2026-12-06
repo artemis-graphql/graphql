@@ -18,8 +18,20 @@
 //! request lifecycle (`src/lifecycle.rs`); this is what happens once the
 //! request reached `Reply::EventStream`: negotiating → streaming →
 //! done (or aborted, when the client goes away and the body is dropped).
+//! A [`crate::Shutdown`] given to the service ends a stream like its source
+//! ending would (`complete`), so that a graceful server shutdown, which
+//! waits for in-flight responses, can finish.
+//!
+//! A disconnected client is noticed by hyper, which drops the body: on
+//! HTTP/1 it watches the connection's read side while the response is
+//! written, so this does not wait for the next event or keep-alive
+//! (checked over loopback by `tests/sse.rs`, also for a half-closed
+//! connection); a peer that vanishes without closing its TCP connection is
+//! only noticed when a write fails, within a keep-alive interval plus the
+//! kernel's retransmission timeout.
 
 use std::convert::Infallible;
+use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -71,6 +83,9 @@ pub(crate) enum SseEvent {
     /// The response stream ended (or panicked, after a last `next`
     /// carrying the error).
     Ended,
+    /// The server is shutting down ([`crate::Shutdown`]); checked before
+    /// the response stream on every poll while streaming.
+    Shutdown,
     /// The body was dropped (the client disconnected, or the server is
     /// done with the connection).
     Dropped,
@@ -102,7 +117,7 @@ pub(crate) const fn sse_transition(
         (S::Opening, E::Polled) => (S::Streaming, SseWrite::Comment),
         (S::Streaming, E::Response) => (S::Streaming, SseWrite::Next),
         (S::Streaming, E::KeepAlive) => (S::Streaming, SseWrite::Comment),
-        (S::Streaming, E::Ended) => (S::Done, SseWrite::Complete),
+        (S::Streaming, E::Ended | E::Shutdown) => (S::Done, SseWrite::Complete),
         (S::Opening | S::Streaming, E::Dropped) => (S::Aborted, SseWrite::Nothing),
         (S::Done, E::Dropped) => (S::Done, SseWrite::Nothing),
         _ => return None,
@@ -135,6 +150,7 @@ struct EventStreamBody {
     stream: Option<ResponseStream>,
     keep_alive: Option<Duration>,
     interval: Option<Interval>,
+    shutdown: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
 }
 
 impl EventStreamBody {
@@ -148,6 +164,7 @@ impl EventStreamBody {
             SseWrite::Complete => {
                 self.stream = None;
                 self.interval = None;
+                self.shutdown = None;
                 Some(Bytes::from_static(COMPLETE))
             }
         }
@@ -190,6 +207,14 @@ impl http_body::Body for EventStreamBody {
                 }
                 this.write(SseEvent::Polled, None)
             }
+            SseStage::Streaming
+                if this
+                    .shutdown
+                    .as_mut()
+                    .is_some_and(|shutdown| shutdown.as_mut().poll(cx).is_ready()) =>
+            {
+                this.write(SseEvent::Shutdown, None)
+            }
             SseStage::Streaming => match this.poll_response(cx) {
                 Poll::Ready(Some(response)) => this.write(SseEvent::Response, Some(&response)),
                 Poll::Ready(None) => this.write(SseEvent::Ended, None),
@@ -224,13 +249,18 @@ impl Drop for EventStreamBody {
 }
 
 /// The `200 text/event-stream` response for `stream`, with a `:` comment
-/// every `keep_alive` while no event is ready.
-pub(crate) fn response(stream: ResponseStream, keep_alive: Option<Duration>) -> Response {
+/// every `keep_alive` while no event is ready, ended early by `shutdown`.
+pub(crate) fn response(
+    stream: ResponseStream,
+    keep_alive: Option<Duration>,
+    shutdown: Option<&crate::Shutdown>,
+) -> Response {
     let body = EventStreamBody {
         stage: SseStage::Opening,
         stream: Some(stream),
         keep_alive,
         interval: None,
+        shutdown: shutdown.map(crate::Shutdown::wait),
     };
     let mut response = Response::new(Body::new(body));
     *response.status_mut() = StatusCode::OK;
@@ -254,13 +284,20 @@ mod tests {
         use SseEvent as E;
         use SseStage as S;
         let stages = [S::Opening, S::Streaming, S::Done, S::Aborted];
-        let events = [E::Polled, E::Response, E::KeepAlive, E::Ended, E::Dropped];
+        let events = [
+            E::Polled,
+            E::Response,
+            E::KeepAlive,
+            E::Ended,
+            E::Shutdown,
+            E::Dropped,
+        ];
         let spec = |s: SseStage, e: SseEvent| -> Option<(SseStage, SseWrite)> {
             match (s, e) {
                 (S::Opening, E::Polled) => Some((S::Streaming, SseWrite::Comment)),
                 (S::Streaming, E::Response) => Some((S::Streaming, SseWrite::Next)),
                 (S::Streaming, E::KeepAlive) => Some((S::Streaming, SseWrite::Comment)),
-                (S::Streaming, E::Ended) => Some((S::Done, SseWrite::Complete)),
+                (S::Streaming, E::Ended | E::Shutdown) => Some((S::Done, SseWrite::Complete)),
                 (S::Opening | S::Streaming, E::Dropped) => Some((S::Aborted, SseWrite::Nothing)),
                 (S::Done, E::Dropped) => Some((S::Done, SseWrite::Nothing)),
                 _ => None,
@@ -273,7 +310,7 @@ mod tests {
                 defined += usize::from(spec(s, e).is_some());
             }
         }
-        assert_eq!(defined, 7);
+        assert_eq!(defined, 8);
     }
 
     #[test]

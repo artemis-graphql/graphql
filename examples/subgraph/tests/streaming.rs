@@ -43,3 +43,17 @@ async fn subscriptions_over_sse_and_websocket() {
         r#"{"id":"c","type":"error","payload":[{"message":"ID cannot represent a non-string and non-integer value","locations":[{"line":1,"column":34}]}]}"#
     );
 }
+
+/// Regression: `serve`'s graceful shutdown waited forever for an open
+/// `stockChanged` event stream (a subscription never ends by itself); the
+/// shared `Shutdown` now ends it with `complete`, and the server stops.
+#[tokio::test]
+async fn shutdown_ends_open_event_streams() {
+    let side = streaming::Booted::boot(artemis_example_subgraph::server).await;
+    let sse = side.sse(streaming::STOCK_CHANGED).await;
+    side.wait_subscribers(1).await;
+    let inventory = std::sync::Arc::clone(&side.inventory);
+    side.stop().await;
+    assert_eq!(sse.rest().await, ["event: complete\ndata:\n\n"]);
+    assert_eq!(inventory.subscribers(), 0);
+}

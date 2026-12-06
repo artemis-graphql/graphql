@@ -9,7 +9,7 @@ mod streaming_support;
 
 use std::time::Duration;
 
-use artemis_axum::GraphQL;
+use artemis_axum::{GraphQL, Shutdown};
 use axum::body::Body;
 use axum::response::IntoResponse;
 use bytes::Bytes;
@@ -438,6 +438,42 @@ mod lifecycle {
         drop(probe);
     }
 
+    /// Regression (`spec/asis/SseResponseAsIs.tla`, `ShutdownEnds`): an
+    /// open event stream had no way to end but its source, so
+    /// `axum::serve`'s graceful shutdown, which waits for in-flight
+    /// responses, waited forever. A triggered [`Shutdown`] now ends it with
+    /// `complete` (dropping the source), and a stream opened afterwards
+    /// ends at once.
+    #[tokio::test]
+    async fn shutdown_ends_open_streams_with_complete() {
+        let (server, probe) = server();
+        let shutdown = Shutdown::new();
+        let service = GraphQL::new(server).shutdown(shutdown.clone());
+        let mut reply = Reply::of(
+            service.clone(),
+            post(r#"{"query":"subscription { feed }"}"#, "text/event-stream"),
+        )
+        .await;
+        assert_eq!(reply.frame().await.as_deref(), Some(":\n\n"));
+        probe.publish(1);
+        assert!(reply.frame().await.unwrap().starts_with("event: next"));
+        shutdown.trigger();
+        assert_eq!(
+            reply.frame().await.as_deref(),
+            Some("event: complete\ndata:\n\n")
+        );
+        assert_eq!(reply.frame().await, None);
+        assert_eq!(probe.live(), 0, "the source is dropped at once");
+        drop(reply);
+        let reply = Reply::of(
+            service,
+            post(r#"{"query":"subscription { feed }"}"#, "text/event-stream"),
+        )
+        .await;
+        assert_eq!(reply.text().await, ":\n\nevent: complete\ndata:\n\n");
+        settle(&probe).await;
+    }
+
     /// The client goes away: the body is dropped, and with it the response
     /// stream and the source.
     #[tokio::test]
@@ -532,5 +568,96 @@ mod loopback {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("the source was not released after the client disconnected");
+    }
+
+    /// Regression (`spec/asis/SseResponseAsIs.tla`, `ShutdownEnds`), over
+    /// a real server: `axum::serve`'s graceful shutdown finishes although
+    /// a subscription's event stream is open, once the [`Shutdown`] given
+    /// to the service is triggered from the same signal.
+    #[tokio::test]
+    async fn graceful_shutdown_finishes_with_an_open_stream() {
+        let (server, probe) = server();
+        let shutdown = Shutdown::new();
+        let app = axum::Router::new()
+            .route_service("/graphql", GraphQL::new(server).shutdown(shutdown.clone()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let serving = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = stopped.await;
+                    shutdown.trigger();
+                })
+                .await
+        });
+        let client: Client<_, Body> = Client::builder(TokioExecutor::new()).build_http::<Body>();
+        let request = Request::post(format!("http://{addr}/graphql"))
+            .header("content-type", "application/json")
+            .header("accept", "text/event-stream")
+            .body(Body::from(r#"{"query":"subscription { feed }"}"#))
+            .unwrap();
+        let mut body = client.request(request).await.unwrap().into_body();
+        let mut read = String::new();
+        while read != ":\n\n" {
+            let frame = body.frame().await.unwrap().unwrap();
+            read.push_str(std::str::from_utf8(&frame.into_data().unwrap()).unwrap());
+        }
+        stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), serving)
+            .await
+            .expect("graceful shutdown finished")
+            .unwrap()
+            .unwrap();
+        let rest = body.collect().await.unwrap().to_bytes();
+        assert_eq!(rest, "event: complete\ndata:\n\n");
+        assert_eq!(probe.live(), 0);
+    }
+
+    /// When the server notices a client that went away while nothing is
+    /// written (no event, no keep-alive): hyper watches the read side of
+    /// an HTTP/1 connection while it writes a response, so a closed (or
+    /// even half-closed) connection drops the body, its response stream and
+    /// the source at once, not at the next write.
+    #[tokio::test]
+    async fn a_disconnect_is_noticed_without_a_write() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (server, probe) = server();
+        let app = axum::Router::new()
+            .route_service("/graphql", GraphQL::new(server).sse_keep_alive(None));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        for half_close in [true, false] {
+            let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let body = r#"{"query":"subscription { feed }"}"#;
+            let request = format!(
+                "POST /graphql HTTP/1.1\r\nhost: test\r\ncontent-type: application/json\r\n\
+                 accept: text/event-stream\r\ncontent-length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            tcp.write_all(request.as_bytes()).await.unwrap();
+            let mut head = Vec::new();
+            // The opening comment (in a chunk: `3\r\n:\n\n\r\n`).
+            while !head.windows(3).any(|w| w == b":\n\n") {
+                let mut buf = [0; 512];
+                let n = tcp.read(&mut buf).await.unwrap();
+                assert!(n > 0);
+                head.extend_from_slice(&buf[..n]);
+            }
+            assert_eq!(probe.live(), 1);
+            if half_close {
+                tcp.shutdown().await.unwrap();
+            } else {
+                drop(tcp);
+            }
+            for _ in 0..500 {
+                if probe.live() == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(probe.live(), 0, "half_close: {half_close}");
+        }
     }
 }

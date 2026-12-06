@@ -102,8 +102,9 @@
 //!   [GraphQL over SSE] protocol's *distinct connections* mode: one `next`
 //!   event per result, then `complete`, with keep-alive comments
 //!   ([`GraphQL::sse_keep_alive`]). Any operation can be streamed (a query
-//!   or mutation is one `next`); dropping the connection drops the stream.
-//!   Only an exact `text/event-stream` range selects it, so other clients
+//!   or mutation is one `next`); dropping the connection drops the stream,
+//!   and a `Shutdown` given to `GraphQL::shutdown` ends every stream with
+//!   `complete` so that a graceful server shutdown can finish. Only an exact `text/event-stream` range selects it, so other clients
 //!   are unaffected; [`GraphQL::sse`] turns it off. Single connection mode
 //!   is not implemented.
 //! - **WebSocket** (feature `ws`, off by default like axum's own): mount
@@ -167,6 +168,8 @@ mod params;
 mod rejection;
 mod response;
 mod service;
+#[cfg(any(feature = "sse", feature = "ws"))]
+mod shutdown;
 #[cfg(feature = "sse")]
 mod sse;
 #[cfg(feature = "ws")]
@@ -179,3 +182,5 @@ pub use response::GraphQLResponse;
 #[cfg(feature = "sse")]
 pub use service::DEFAULT_SSE_KEEP_ALIVE;
 pub use service::{DEFAULT_BODY_LIMIT, GraphQL};
+#[cfg(any(feature = "sse", feature = "ws"))]
+pub use shutdown::Shutdown;

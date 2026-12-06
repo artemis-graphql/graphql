@@ -40,7 +40,7 @@ OpStages == {"none", "registered", "streaming"}
 TaskStates == {"idle", "setup", "emitting", "waiting", "finished", "aborted"}
 Kinds == {"next", "error", "complete"}
 Codes == {0, 1001, 1009, 4400, 4401, 4403, 4408, 4409, 4429, 4500}
-Phases == {"awaitingInit", "initialising", "ready", "closing", "closed"}
+Phases == {"awaitingInit", "initialising", "ready", "closing", "answering", "closed"}
 
 VARIABLES
     phase,      \* the connection's Phase
@@ -115,7 +115,7 @@ Init_ ==
        /\ phase' = "initialising"
        /\ UNCHANGED <<code, acked, ops, nextSerial, task, events, chan, cancelled, last, owner, bad>>
     \/ /\ phase \in {"initialising", "ready"} /\ Close(4429)
-    \/ /\ phase \in {"closing", "closed"} /\ Stay
+    \/ /\ phase \in {"closing", "answering", "closed"} /\ Stay
 
 HookAccepts ==
     /\ phase = "initialising"
@@ -140,7 +140,7 @@ Subscribe(id) ==
        /\ owner' = [owner EXCEPT ![nextSerial] = id]
        /\ nextSerial' = nextSerial + 1
        /\ UNCHANGED <<phase, code, acked, events, chan, cancelled, last, bad>>
-    \/ /\ phase \in {"closing", "closed"} /\ Stay
+    \/ /\ phase \in {"closing", "answering", "closed"} /\ Stay
 
 \* Action::Cancel: the operation's task is aborted; frames it queued stay in
 \* the channel and are dropped when taken.
@@ -151,7 +151,7 @@ ClientComplete(id) ==
        /\ cancelled' = cancelled \cup {ops[id].serial}
        /\ UNCHANGED <<phase, code, acked, nextSerial, events, chan, last, owner, bad>>
     \/ /\ phase = "ready" /\ ops[id].stage = "none" /\ Stay
-    \/ /\ phase \in {"awaitingInit", "initialising", "closing", "closed"} /\ Stay
+    \/ /\ phase \in {"awaitingInit", "initialising", "closing", "answering", "closed"} /\ Stay
 
 Invalid == \/ (Open /\ Close(4400)) \/ (~Open /\ Stay)
 TooLarge == \/ (Open /\ Close(1009)) \/ (~Open /\ Stay)
@@ -165,9 +165,19 @@ PeerCloses ==
     /\ CancelAll
     /\ UNCHANGED <<code, acked, nextSerial, events, last, owner, bad>>
 
-\* Our close frame is out (or the close timeout gave up on the peer).
+\* The peer's close frame (Event::CloseReceived, Action::Answer): every
+\* operation is cancelled and nothing more is written; the socket's reply
+\* is flushed (CloseSent).
+PeerCloseFrame ==
+    /\ Open
+    /\ phase' = "answering"
+    /\ CancelAll
+    /\ UNCHANGED <<code, acked, nextSerial, events, last, owner, bad>>
+
+\* Our close frame (or, answering, the socket's reply) is out, or the close
+\* timeout gave up on the peer.
 CloseSent ==
-    /\ phase = "closing"
+    /\ phase \in {"closing", "answering"}
     /\ phase' = "closed"
     /\ UNCHANGED <<code, acked, ops, nextSerial, task, events, chan, cancelled, last, owner, bad>>
 
@@ -225,7 +235,7 @@ Write ==
 Next ==
     \/ Init_ \/ HookAccepts \/ HookRejects \/ HookPanics
     \/ \E id \in Ids : Subscribe(id) \/ ClientComplete(id)
-    \/ Invalid \/ TooLarge \/ Shutdown \/ InitTimeout \/ PeerCloses \/ CloseSent
+    \/ Invalid \/ TooLarge \/ Shutdown \/ InitTimeout \/ PeerCloses \/ PeerCloseFrame \/ CloseSent
     \/ \E s \in Serials : TaskStep(s)
     \/ Write
 
@@ -240,7 +250,7 @@ OneFrameQueuedPerOp ==
     \A s \in Serials : Cardinality({f \in chan : f.serial = s}) <= 1
 OpsOnlyWhenReady == Active /= {} => phase = "ready"
 ClosingReleasesAll ==
-    phase \in {"closing", "closed"} => (Active = {} /\ Running = {} /\ chan = {})
+    phase \in {"closing", "answering", "closed"} => (Active = {} /\ Running = {} /\ chan = {})
 \* A cancelled operation's task never runs again (its source is dropped).
 CancelledStaysDead == \A s \in cancelled : task[s] \in {"aborted", "finished"}
 CloseCodeMatches ==
@@ -254,6 +264,7 @@ ProbeDroppedQueuedFrame ==
     ~(\E f \in chan : f.serial \in cancelled /\ phase = "ready")
 ProbeIdReused == ~(\E i \in Ids : ops[i].serial > 1 /\ ops[i].serial - 1 \in last)
 ProbeStreaming == ~(\E i \in Ids : ops[i].stage = "streaming")
+ProbeAnswering == ~(phase = "answering" /\ cancelled /= {})
 Probe4401 == code /= 4401
 Probe4403 == code /= 4403
 Probe4408 == code /= 4408

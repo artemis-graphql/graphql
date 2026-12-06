@@ -56,11 +56,14 @@
 //!   [`ConnectionData`] attached to every operation (and an optional ack
 //!   payload), or rejects the connection (`4403`, with its reason). No
 //!   `connection_init` within [`GraphQLWs::connection_init_timeout`] is
-//!   `4408`, a second one `4429`, a `subscribe` before the ack `4401`.
+//!   `4408` (the timeout ends when `connection_init` arrives, as in the
+//!   reference server: it does not bound the hook), a second one `4429`, a
+//!   `subscribe` before the ack `4401`.
 //! - **`ping` / `pong`** in both directions, with optional payloads: a
 //!   `ping` is answered with a `pong` echoing its payload, at any time; a
 //!   `pong` is ignored. With [`GraphQLWs::keep_alive`] the server sends a
-//!   `ping` at that interval once acknowledged.
+//!   `ping` at that interval once acknowledged (none while the previous one
+//!   is still unsent: a client that does not read gets one).
 //! - **`subscribe`** runs any operation through [`Server::subscribe`]: a
 //!   subscription streams one `next` per event then `complete`; a query or
 //!   mutation sends one `next` then `complete`. A request error (parse,
@@ -80,8 +83,13 @@
 //!   `4400: <reason>`. Binary frames are read as UTF-8 text (as the
 //!   reference server does); the server only sends text. A message over
 //!   [`GraphQLWs::max_message_size`] closes with `1009`.
-//! - **Shutdown.** When the socket closes for any reason, every running
-//!   operation is cancelled and its resources released. Triggering the
+//! - **Closing.** When the socket closes for any reason, every running
+//!   operation is cancelled and its resources released. A close frame from
+//!   the client is answered with a close frame (RFC 6455 §5.5.1; axum's
+//!   WebSocket writes the reply, the connection flushes it) before the
+//!   socket is released. A close frame of the server's is flushed before
+//!   the socket is released, without waiting for the client's reply; both
+//!   give up on a client that does not read after 5 seconds. Triggering the
 //!   [`Shutdown`] given to [`GraphQLWs::shutdown`] closes every connection
 //!   with `1001 Going Away`.
 //!
@@ -110,6 +118,8 @@
 
 mod connection;
 pub(crate) mod lifecycle;
+
+pub use crate::Shutdown;
 pub(crate) mod message;
 
 use std::convert::Infallible;
@@ -283,69 +293,6 @@ impl Default for ConnectionRejected {
     }
 }
 
-/// A graceful-shutdown signal shared by connections: when
-/// [triggered](Shutdown::trigger), every connection of the [`GraphQLWs`]
-/// services it was given to cancels its operations and closes with
-/// `1001 Going Away`, and new connections close at once. Cloning shares the
-/// signal.
-///
-/// Upgraded connections outlive `axum::serve`'s own graceful shutdown;
-/// trigger this from the same signal:
-///
-/// ```no_run
-/// use artemis_axum::ws::{GraphQLWs, Shutdown};
-/// # async fn ctrl_c() {}
-/// # async fn run(server: artemis_server::Server, listener: tokio::net::TcpListener) {
-/// let shutdown = Shutdown::new();
-/// let app = axum::Router::new()
-///     .route_service("/graphql/ws", GraphQLWs::new(server).shutdown(shutdown.clone()));
-/// axum::serve(listener, app)
-///     .with_graceful_shutdown(async move {
-///         ctrl_c().await; // e.g. `tokio::signal::ctrl_c()`
-///         shutdown.trigger();
-///     })
-///     .await
-///     .unwrap();
-/// # }
-/// ```
-#[derive(Debug, Clone)]
-pub struct Shutdown {
-    sender: Arc<tokio::sync::watch::Sender<bool>>,
-}
-
-impl Default for Shutdown {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Shutdown {
-    /// A signal not yet triggered.
-    pub fn new() -> Self {
-        Self {
-            sender: Arc::new(tokio::sync::watch::channel(false).0),
-        }
-    }
-
-    /// Close every connection with `1001`.
-    pub fn trigger(&self) {
-        self.sender.send_replace(true);
-    }
-
-    /// Whether [`trigger`](Self::trigger) was called.
-    pub fn is_triggered(&self) -> bool {
-        *self.sender.borrow()
-    }
-
-    /// Resolves once triggered.
-    pub(crate) fn wait(&self) -> BoxFuture<()> {
-        let mut receiver = self.sender.subscribe();
-        Box::pin(async move {
-            let _ = receiver.wait_for(|triggered| *triggered).await;
-        })
-    }
-}
-
 /// The configuration shared by a [`GraphQLWs`] service's connections.
 pub(crate) struct Config {
     pub(crate) server: Server,
@@ -453,7 +400,11 @@ impl GraphQLWs {
     /// like validating a token remotely); see
     /// [`on_connection_init`](Self::on_connection_init). While it runs,
     /// `ping`s are answered and a `subscribe` closes the connection with
-    /// `4401`.
+    /// `4401`. The [init timeout](Self::connection_init_timeout) is over
+    /// once `connection_init` arrived, so it does not bound the hook (as in
+    /// the `graphql-ws` reference server): if the hook can hang (a remote
+    /// lookup), bound it yourself, e.g. with `tokio::time::timeout`,
+    /// rejecting the connection when it expires.
     ///
     /// ```
     /// use artemis_axum::ws::{ConnectionData, ConnectionRejected, GraphQLWs};

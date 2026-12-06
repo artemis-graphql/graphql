@@ -177,10 +177,8 @@ pub(crate) fn connection_ack(payload: Option<&OrderedMap<String, Value>>) -> Str
     with_payload("connection_ack", payload)
 }
 
-/// `{"type":"ping"[,"payload":{…}]}`.
-pub(crate) fn ping(payload: Option<&OrderedMap<String, Value>>) -> String {
-    with_payload("ping", payload)
-}
+/// A `ping` without payload: the keep-alive.
+pub(crate) const PING: &str = r#"{"type":"ping"}"#;
 
 /// `{"type":"pong"[,"payload":{…}]}`.
 pub(crate) fn pong(payload: Option<&OrderedMap<String, Value>>) -> String {
@@ -341,7 +339,7 @@ mod tests {
             connection_ack(Some(&payload)),
             r#"{"type":"connection_ack","payload":{"a\"b":1}}"#
         );
-        assert_eq!(ping(None), r#"{"type":"ping"}"#);
+        assert_eq!(PING, with_payload("ping", None));
         assert_eq!(
             pong(Some(&OrderedMap::new())),
             r#"{"type":"pong","payload":{}}"#

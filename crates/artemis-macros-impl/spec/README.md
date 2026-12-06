@@ -66,7 +66,14 @@ lookups.
   `register_*` function / `Registration` impl / (placeholder) `FromValue`
   and `IntoValue` impls are always emitted, so the macro's errors are the
   only ones. Pinned by `tests/implicit_states.rs`
-  `outcomes_agree_with_the_model` (each kind x each single problem).
+  `outcomes_agree_with_the_model` (each kind x each single problem; the
+  `fn` and `method` rows run with both `#[query]` and `#[subscription]`,
+  whose new paths, a subscribe resolver site and a plan refusing a unit
+  return, go through the same `function` / `resolvers` code).
+  `subscription_and_another_marker_on_one_method` checks `#[subscription]`
+  with `#[query]` or `#[resolver]` on one method (one marker per method),
+  and that a field resolver returning `impl Stream` is pointed to
+  `#[subscription]`, not told to "write an `async fn`".
 - [`InputFields.tla`](InputFields.tla): `check::input`, whether a Rust
   type can receive an argument or input field, against what reaches it at
   run time (after artemis-core's coercion fills SDL defaults). Unchanged;
