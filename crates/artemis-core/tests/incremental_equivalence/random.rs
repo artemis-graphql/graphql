@@ -1018,7 +1018,6 @@ fn randomised_differential() {
     let mut eligible = 0u64;
     let mut incremental = 0u64;
     let mut request_errors = 0u64;
-    let mut panicked = 0u64;
     for i in 0..cases {
         let case_seed = seed.wrapping_add(i);
         let case = random_case(case_seed);
@@ -1049,12 +1048,7 @@ fn randomised_differential() {
             );
         }
         let c = case.case(&case.op, &case.root);
-        let Ok((trace, probe)) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            super::harness::run(&schema, &c, false, Mode::Eager, None)
-        })) else {
-            panicked += 1;
-            continue;
-        };
+        let (trace, probe) = super::harness::run(&schema, &c, false, Mode::Eager, None);
         let t = Taken::of(&probe);
         if t.any() {
             eligible += 1;
@@ -1077,7 +1071,7 @@ fn randomised_differential() {
     }
     eprintln!(
         "incremental random differential: seed {seed:#x}, {cases} cases, {incremental} incremental, \
-         {request_errors} request errors, {panicked} panicked on both paths (pre-existing executor bug), \
+         {request_errors} request errors, \
          {eligible} took a fast path; fast paths taken (eager runs): {:?}",
         super::harness::ALL_PATHS
             .iter()

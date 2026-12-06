@@ -470,10 +470,7 @@ pub const ALL_PATHS: [FastPath; 6] = [
 ];
 
 /// Run `case` on both paths in `mode`: `Err` describes the first
-/// difference.
-/// Runs where both paths panicked with the same message.
-pub static BOTH_PANICKED: AtomicUsize = AtomicUsize::new(0);
-
+/// difference, or a panic on either path (a panic is never agreement).
 pub fn compare(
     schema: &Schema,
     case: &Case,
@@ -493,13 +490,6 @@ pub fn compare(
     };
     let (fast, probe, general, general_probe) = match (guarded(false), guarded(true)) {
         (Ok((f, p)), Ok((g, gp))) => (f, p, g, gp),
-        // A panic on both paths, with the same message, is agreement: the
-        // plain executor panics on `{ list { obj { nonNull async listStream } } }`
-        // (`OrderedMap::set_value_at`, pre-existing on the base of PR #42).
-        (Err(a), Err(b)) if a == b => {
-            BOTH_PANICKED.fetch_add(1, Ordering::SeqCst);
-            return Ok(Taken::default());
-        }
         (Err(m), _) => return Err(format!("the fast path panicked: {m}")),
         (_, Err(m)) => return Err(format!("the general path panicked: {m}")),
     };
