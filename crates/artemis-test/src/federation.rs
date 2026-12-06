@@ -1,7 +1,7 @@
 //! Federation helpers: `_entities` with representations, `_service { sdl }`
 //! and a check that the served SDL is the loaded one.
 
-use artemis_core::{TypeDef, Value};
+use artemis_core::{OrderedMap, TypeDef, Value};
 
 use crate::response::TestResponse;
 use crate::tester::{TestRequest, Tester};
@@ -21,27 +21,27 @@ use crate::tester::{TestRequest, Tester};
 #[derive(Debug, Clone, PartialEq)]
 #[must_use]
 pub struct Rep {
-    fields: Vec<(String, Value)>,
+    fields: OrderedMap<String, Value>,
 }
 
 impl Rep {
     /// A representation of the entity type `typename`.
     pub fn new(typename: &str) -> Self {
-        Self {
-            fields: vec![("__typename".to_owned(), Value::from(typename))],
-        }
+        let mut fields = OrderedMap::with_capacity(2);
+        fields.insert("__typename".to_owned(), Value::from(typename));
+        Self { fields }
     }
 
     /// Add a key (or `@requires`d) field; nested keys take a
     /// [`Value::object`].
     pub fn field(mut self, name: impl Into<String>, value: impl Into<Value>) -> Self {
-        self.fields.push((name.into(), value.into()));
+        self.fields.insert(name.into(), value.into());
         self
     }
 
     /// The representation as a GraphQL value.
     pub fn into_value(self) -> Value {
-        Value::object(self.fields)
+        Value::Object(self.fields)
     }
 }
 
