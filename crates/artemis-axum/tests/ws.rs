@@ -644,19 +644,19 @@ mod cancellation {
         let conn = connect_with(&ws, 1);
         conn.init().await;
         conn.subscribe("f", "subscription { forever }");
-        // The first `next` fills the socket; the second is produced and
-        // waits for the socket; the source is not pulled further.
+        // The first `next` fills the socket; the source is not pulled further
+        // while the socket is full (zero ahead-of-socket buffering).
         for _ in 0..100 {
             tokio::task::yield_now().await;
         }
         assert_eq!(conn.client.unread(), 1);
-        assert_eq!(probe.pulled(), 2, "one written, one waiting");
+        assert_eq!(probe.pulled(), 1, "one written, none buffered ahead");
         conn.complete("f");
         settle(&probe).await;
         conn.expect(&next("f", r#"{"data":{"forever":0}}"#)).await;
-        // The queued `next` (forever: 1) was dropped.
+        // No further `next` is produced or sent after `complete`.
         conn.sync().await;
-        assert_eq!(probe.pulled(), 2);
+        assert_eq!(probe.pulled(), 1);
     }
 
     #[tokio::test(start_paused = true)]
@@ -733,8 +733,8 @@ mod cancellation {
 mod backpressure {
     use super::*;
 
-    /// A client that does not read: the server pulls one event past what
-    /// the socket holds, and no more.
+    /// A client that does not read: the server pulls only what the socket
+    /// accepts, and no more.
     #[tokio::test(start_paused = true)]
     async fn a_slow_client_stops_the_source() {
         let (ws, probe) = ws();
@@ -745,7 +745,7 @@ mod backpressure {
             tokio::task::yield_now().await;
         }
         assert_eq!(conn.client.unread(), 8);
-        assert_eq!(probe.pulled(), 9, "8 in the socket, 1 waiting for it");
+        assert_eq!(probe.pulled(), 8, "8 in the socket, none buffered ahead");
         // Reading lets it go on, in order.
         for n in 0..20 {
             conn.expect(&next("f", &format!(r#"{{"data":{{"forever":{n}}}}}"#)))
@@ -754,7 +754,42 @@ mod backpressure {
         for _ in 0..1000 {
             tokio::task::yield_now().await;
         }
-        assert_eq!(probe.pulled(), 20 + 9);
+        assert_eq!(probe.pulled(), 20 + 8);
+    }
+
+    /// A fast operation (`forever`) never starves another operation (`feed`)
+    /// or control replies (`ping` -> `pong`).
+    #[tokio::test(start_paused = true)]
+    async fn fast_operation_does_not_starve_peers_or_control() {
+        let (ws, probe) = ws();
+        let conn = connect_with(&ws, 16);
+        conn.init().await;
+        conn.subscribe("fast", "subscription { forever }");
+        conn.subscribe("slow", "subscription { feed }");
+        // Drain until `feed` is registered (bounded by a few frames).
+        while probe.feeds() < 1 {
+            let _ = conn.recv().await;
+        }
+        assert_eq!(probe.publish(42), 1);
+        conn.send(r#"{"type":"ping","payload":{"k":1}}"#);
+        let mut saw_feed = false;
+        let mut saw_pong = false;
+        for _ in 0..64 {
+            let msg = conn.recv().await.text();
+            if msg == next("slow", r#"{"data":{"feed":42}}"#) {
+                saw_feed = true;
+            } else if msg == r#"{"type":"pong","payload":{"k":1}}"# {
+                saw_pong = true;
+            }
+            if saw_feed && saw_pong {
+                break;
+            }
+        }
+        assert!(saw_feed, "feed operation was starved by forever");
+        assert!(saw_pong, "pong control reply was starved by forever");
+        conn.complete("fast");
+        conn.complete("slow");
+        settle(&probe).await;
     }
 
     /// With many operations, each holds at most one frame.

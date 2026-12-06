@@ -140,20 +140,20 @@ streaming transports. "§" is the
 - [`WsConnection.tla`](WsConnection.tla) models one `graphql-transport-ws`
   connection (`src/ws/connection.rs`) and its operations, driven by
   `ws::lifecycle::transition` (`Phase` × `Event`) and `op_transition`
-  (`OpStage` × `OpEvent`). The connection is one task; each operation is a
-  task that queues one frame at a time and waits until the connection
-  accepted it. The client may send anything at any time, tasks interleave
-  freely, timers fire and the peer may vanish. It checks
-  `NoFrameAfterCancel` (graphql-ws PROTOCOL.md "Complete": no frame of an
-  operation the client completed is written, even one already queued),
-  `NoFrameAfterLast`, `OneFrameQueuedPerOp` (the backpressure policy),
-  `OpsOnlyWhenReady` (4401), `ClosingReleasesAll`, `NextOnlyAfterAck`,
-  `CancelledStaysDead` and `CloseCodeMatches`; 12 probes reach every close
-  code, a dropped queued frame and an id reused after complete. Replacing
-  the write-time liveness check (same id, same serial, stage may send)
-  with `TRUE` makes `NoFrameAfterCancel` fail on a 7-state trace (subscribe,
-  next queued, client complete, write). A close frame from the peer leads
-  to `answering` (`PeerCloseFrame`, probe `ProbeAnswering`). Pinned by
+  (`OpStage` × `OpEvent`). The connection is one task that owns and polls
+  every active operation's stream directly only once the socket is ready
+  (no per-operation task or frame queue): removing an operation on a
+  client's `complete` or on close drops its stream synchronously, so zero
+  frames are buffered ahead per operation and no frame of a cancelled
+  operation can be sent. The client may send anything at any time, active
+  operations may be polled in any order, timers fire and the peer may
+  vanish. It checks `NoFrameAfterCancel` (graphql-ws PROTOCOL.md
+  "Complete": once the server handled the client's `complete`, no frame of
+  that operation is written), `NoFrameAfterLast`, `OpsOnlyWhenReady`
+  (4401), `ClosingReleasesAll`, `NextOnlyAfterAck`, `CancelledStaysDead`
+  and `CloseCodeMatches`; 13 probes reach every close code, cancelling a
+  streaming operation, answering a peer close frame (`PeerCloseFrame`,
+  `ProbeAnswering`), and id reuse after complete. Pinned by
   `ws::lifecycle::tests` (15 × 20 connection pairs, 199 defined; 4 × 5
   operation pairs, 10 defined); `tests/ws.rs` and `tests/ws_loopback.rs`
   run the protocol.
@@ -168,12 +168,12 @@ streaming transports. "§" is the
   itself* when it reads the peer's close frame and only sends on a flush,
   the init timer, the async init hook, the keep-alive interval, the close
   timeout, a vanished peer (end of stream, failing writes), and one
-  operation whose frame waits for the sink. It checks `CloseOnce` (one
-  close frame of ours, nothing after it), `ControlBounded` (the control
-  queue never exceeds `CONTROL_LIMIT` + the ack + one keep-alive `ping`,
-  whatever the client does), `PeerCloseAnswered` (RFC 6455 §5.5.1: "If an
-  endpoint receives a Close frame and did not previously send a Close
-  frame, the endpoint MUST send a Close frame in response"), and two
+  operation polled directly when the sink is ready. It checks `CloseOnce`
+  (one close frame of ours, nothing after it), `ControlBounded` (the
+  control queue never exceeds `CONTROL_LIMIT` + the ack + one keep-alive
+  `ping`, whatever the client does), `PeerCloseAnswered` (RFC 6455 §5.5.1:
+  "If an endpoint receives a Close frame and did not previously send a
+  Close frame, the endpoint MUST send a Close frame in response"), and two
   temporal properties under fairness for timers and the socket (and strong
   fairness for writes to a client that reads infinitely often):
   `ClosingEnds` (closing or answering always ends: the close timeout) and
@@ -182,8 +182,8 @@ streaming transports. "§" is the
   reads). Seven probes reach an answered close, our close flushed, the
   read gate closed, a keep-alive tick while a ping is unsent, the close
   timeout giving up, a client `complete` honoured while the sink is blocked
-  (reading never stops on operation frames), and an operation that ran to
-  its end.
+  (reading never stops on operations), and an operation that ran to its
+  end.
 - [`asis/WsDriverAsIs.tla`](asis/WsDriverAsIs.tla): `WsDriver.tla` for the
   driver as PR #36 wrote it. It reports:
   - `PeerCloseAnswered` (W-1, 3 steps: the client sends a close frame, the
@@ -231,7 +231,7 @@ violated`. The as-is models are expected to list `RequestErrorIsNot2xx`,
 `PeerCloseAnswered`, `ControlBounded` (`WsDriverAsIs`) and the temporal
 `ShutdownEnds` (`SseResponseAsIs`). Distinct states: `HttpRequest.tla`
 43,088, `Negotiation.tla` 32,768, `SseResponse.tla` 550 (as-is 508),
-`WsConnection.tla` 114,163 (about a minute), `WsDriver.tla` 165,944 (as-is
+`WsConnection.tla` 4,691, `WsDriver.tla` 153,768 (as-is
 223,194; a few seconds each, with 4 client messages and 3 keep-alive
 ticks); the others take seconds.
 

@@ -5,40 +5,37 @@
 \* event)` (each operation). "PROTOCOL.md" is graphql-ws's protocol
 \* document.
 \*
-\* The connection task is one process: it reads client messages, runs the
-\* timers and the init hook, and writes frames. Each operation is a task of
-\* its own that produces one frame at a time into a channel and waits until
-\* the connection accepted it (`Notify`) before pulling its next event. The
-\* connection picks queued frames in any order (tasks run concurrently) and,
-\* at the moment of writing, keeps a frame only if the operation that made
-\* it (same id, same serial) is still registered or streaming.
+\* The connection task runs everything: it reads client messages, runs the
+\* timers and the init hook, and polls every active operation's stream directly
+\* only after the socket reports ready (no per-operation task or frame queue).
+\* Because an operation is removed and dropped synchronously on a client's
+\* `complete` (or when the connection closes), zero frames are buffered ahead
+\* per operation and no frame of a cancelled operation can be sent.
 \*
 \* The model lets the client send any message at any time (including after
 \* the server started closing), the timers fire, the hook answer either
-\* way, tasks interleave arbitrarily with the connection, and the peer
-\* disappear. It checks:
+\* way, active operations be polled in any order, and the peer disappear.
+\* It checks:
 \*   NoFrameAfterCancel   PROTOCOL.md "Complete": once the server handled
 \*                        the client's complete, no frame of that operation
-\*                        is written, even one already queued.
+\*                        is written.
 \*   NoFrameAfterLast     nothing follows an operation's complete or error.
-\*   OneFrameQueuedPerOp  backpressure: an operation holds at most one frame
-\*                        the socket has not taken.
 \*   OpsOnlyWhenReady     operations exist only on an acknowledged
 \*                        connection (4401 before).
 \*   ClosingReleasesAll   once closing or closed, no operation is
 \*                        registered and every source is dropped.
 \*   NextOnlyAfterAck     no operation frame is written before connection_ack.
+\*   CancelledStaysDead   a cancelled operation's stream never runs again.
 \*   CloseCodeMatches     each close code is sent for its reason only.
-\* Probes (expected to be listed as violated) show every close code, a
-\* dropped queued frame and id reuse are reachable.
+\* Probes (expected to be listed as violated) show every close code, cancelling
+\* a streaming operation and id reuse are reachable.
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS Ids, MaxSerial, MaxEvents, MaxOps
 
 Serials == 1..MaxSerial
 OpStages == {"none", "registered", "streaming"}
-TaskStates == {"idle", "setup", "emitting", "waiting", "finished", "aborted"}
-Kinds == {"next", "error", "complete"}
+OpStates == {"idle", "setup", "streaming", "finished", "cancelled"}
 Codes == {0, 1001, 1009, 4400, 4401, 4403, 4408, 4409, 4429, 4500}
 Phases == {"awaitingInit", "initialising", "ready", "closing", "answering", "closed"}
 
@@ -48,18 +45,15 @@ VARIABLES
     acked,      \* connection_ack was written
     ops,        \* id -> [serial, stage]: the connection's operation table
     nextSerial, \* the serial the next operation gets
-    task,       \* serial -> its task's state
+    opState,    \* serial -> its in-connection stream state
     events,     \* serial -> events its source produced so far
-    chan,       \* frames produced by tasks, not yet taken by the connection
     cancelled,  \* serials cancelled (client complete or connection closing)
     last,       \* serials whose complete / error was written
-    owner,      \* serial -> the id it was registered under
     bad         \* [cancel, last, ack]: a write the properties forbid
 
-vars == <<phase, code, acked, ops, nextSerial, task, events, chan, cancelled, last, owner, bad>>
+vars == <<phase, code, acked, ops, nextSerial, opState, events, cancelled, last, bad>>
 
 None == [serial |-> 0, stage |-> "none"]
-Frame(id, s, k) == [id |-> id, serial |-> s, kind |-> k]
 
 TypeOK ==
     /\ phase \in Phases
@@ -67,43 +61,38 @@ TypeOK ==
     /\ acked \in BOOLEAN
     /\ ops \in [Ids -> [serial : 0..MaxSerial, stage : OpStages]]
     /\ nextSerial \in 1..(MaxSerial + 1)
-    /\ task \in [Serials -> TaskStates]
+    /\ opState \in [Serials -> OpStates]
     /\ events \in [Serials -> 0..MaxEvents]
-    /\ chan \subseteq [id : Ids, serial : Serials, kind : Kinds]
     /\ cancelled \subseteq Serials
     /\ last \subseteq Serials
-    /\ owner \in [Serials -> Ids \cup {"?"}]
     /\ bad \in [cancel : BOOLEAN, last : BOOLEAN, ack : BOOLEAN]
 
 Init ==
     /\ phase = "awaitingInit" /\ code = 0 /\ acked = FALSE
     /\ ops = [i \in Ids |-> None]
     /\ nextSerial = 1
-    /\ task = [s \in Serials |-> "idle"]
+    /\ opState = [s \in Serials |-> "idle"]
     /\ events = [s \in Serials |-> 0]
-    /\ chan = {}
     /\ cancelled = {} /\ last = {}
-    /\ owner = [s \in Serials |-> "?"]
     /\ bad = [cancel |-> FALSE, last |-> FALSE, ack |-> FALSE]
 
 Open == phase \in {"awaitingInit", "initialising", "ready"}
 Active == {i \in Ids : ops[i].stage /= "none"}
-Running == {s \in Serials : task[s] \in {"setup", "emitting", "waiting"}}
+Running == {s \in Serials : opState[s] \in {"setup", "streaming"}}
 
-\* cancel_all: every operation's task is aborted (its response stream and
-\* source dropped), frames already produced are discarded.
+\* cancel_all: every active operation is dropped synchronously with its
+\* response stream and source.
 CancelAll ==
     /\ ops' = [i \in Ids |-> None]
-    /\ task' = [s \in Serials |-> IF task[s] \in {"setup", "emitting", "waiting"}
-                                    THEN "aborted" ELSE task[s]]
+    /\ opState' = [s \in Serials |-> IF opState[s] \in {"setup", "streaming"}
+                                     THEN "cancelled" ELSE opState[s]]
     /\ cancelled' = cancelled \cup {ops[i].serial : i \in Active}
-    /\ chan' = {}
 
 \* Begin closing with `c` (Action::Close).
 Close(c) ==
     /\ phase' = "closing" /\ code' = c
     /\ CancelAll
-    /\ UNCHANGED <<acked, nextSerial, events, last, owner, bad>>
+    /\ UNCHANGED <<acked, nextSerial, events, last, bad>>
 
 Stay == UNCHANGED vars
 
@@ -113,14 +102,14 @@ Stay == UNCHANGED vars
 Init_ ==
     \/ /\ phase = "awaitingInit"
        /\ phase' = "initialising"
-       /\ UNCHANGED <<code, acked, ops, nextSerial, task, events, chan, cancelled, last, owner, bad>>
+       /\ UNCHANGED <<code, acked, ops, nextSerial, opState, events, cancelled, last, bad>>
     \/ /\ phase \in {"initialising", "ready"} /\ Close(4429)
     \/ /\ phase \in {"closing", "answering", "closed"} /\ Stay
 
 HookAccepts ==
     /\ phase = "initialising"
     /\ phase' = "ready" /\ acked' = TRUE   \* the ack is queued first
-    /\ UNCHANGED <<code, ops, nextSerial, task, events, chan, cancelled, last, owner, bad>>
+    /\ UNCHANGED <<code, ops, nextSerial, opState, events, cancelled, last, bad>>
 HookRejects == phase = "initialising" /\ Close(4403)
 HookPanics == phase = "initialising" /\ Close(4500)
 
@@ -136,20 +125,18 @@ Subscribe(id) ==
        /\ Cardinality(Active) < MaxOps
        /\ nextSerial <= MaxSerial
        /\ ops' = [ops EXCEPT ![id] = [serial |-> nextSerial, stage |-> "registered"]]
-       /\ task' = [task EXCEPT ![nextSerial] = "setup"]
-       /\ owner' = [owner EXCEPT ![nextSerial] = id]
+       /\ opState' = [opState EXCEPT ![nextSerial] = "setup"]
        /\ nextSerial' = nextSerial + 1
-       /\ UNCHANGED <<phase, code, acked, events, chan, cancelled, last, bad>>
+       /\ UNCHANGED <<phase, code, acked, events, cancelled, last, bad>>
     \/ /\ phase \in {"closing", "answering", "closed"} /\ Stay
 
-\* Action::Cancel: the operation's task is aborted; frames it queued stay in
-\* the channel and are dropped when taken.
+\* Action::Cancel: the operation slot and its stream are dropped synchronously.
 ClientComplete(id) ==
     \/ /\ phase = "ready" /\ ops[id].stage /= "none"
        /\ ops' = [ops EXCEPT ![id] = None]
-       /\ task' = [task EXCEPT ![ops[id].serial] = "aborted"]
+       /\ opState' = [opState EXCEPT ![ops[id].serial] = "cancelled"]
        /\ cancelled' = cancelled \cup {ops[id].serial}
-       /\ UNCHANGED <<phase, code, acked, nextSerial, events, chan, last, owner, bad>>
+       /\ UNCHANGED <<phase, code, acked, nextSerial, events, last, bad>>
     \/ /\ phase = "ready" /\ ops[id].stage = "none" /\ Stay
     \/ /\ phase \in {"awaitingInit", "initialising", "closing", "answering", "closed"} /\ Stay
 
@@ -158,12 +145,12 @@ TooLarge == \/ (Open /\ Close(1009)) \/ (~Open /\ Stay)
 Shutdown == \/ (Open /\ Close(1001)) \/ (~Open /\ Stay)
 InitTimeout == phase = "awaitingInit" /\ Close(4408)
 
-\* The peer goes away (close frame, end of stream, error): Action::Release.
+\* The peer goes away (end of stream, error): Action::Release.
 PeerCloses ==
     /\ phase /= "closed"
     /\ phase' = "closed"
     /\ CancelAll
-    /\ UNCHANGED <<code, acked, nextSerial, events, last, owner, bad>>
+    /\ UNCHANGED <<code, acked, nextSerial, events, last, bad>>
 
 \* The peer's close frame (Event::CloseReceived, Action::Answer): every
 \* operation is cancelled and nothing more is written; the socket's reply
@@ -172,72 +159,55 @@ PeerCloseFrame ==
     /\ Open
     /\ phase' = "answering"
     /\ CancelAll
-    /\ UNCHANGED <<code, acked, nextSerial, events, last, owner, bad>>
+    /\ UNCHANGED <<code, acked, nextSerial, events, last, bad>>
 
 \* Our close frame (or, answering, the socket's reply) is out, or the close
 \* timeout gave up on the peer.
 CloseSent ==
     /\ phase \in {"closing", "answering"}
     /\ phase' = "closed"
-    /\ UNCHANGED <<code, acked, ops, nextSerial, task, events, chan, cancelled, last, owner, bad>>
+    /\ UNCHANGED <<code, acked, ops, nextSerial, opState, events, cancelled, last, bad>>
 
 -----------------------------------------------------------------------------
-\* Operation tasks (OperationTask::run): the hook and Server::subscribe,
-\* then one frame per response, each after the previous one was accepted.
+\* In-connection operation polling (Connection::poll_next_op): only while
+\* `phase = "ready"`, once the socket is ready, pulling and writing atomically.
 
-TaskStep(s) ==
-    /\ s \in Running
-    /\ LET id == owner[s] IN
-         \/ /\ task[s] = "setup"
-               /\ \/ /\ chan' = chan \cup {Frame(id, s, "error")}   \* request error
-                     /\ task' = [task EXCEPT ![s] = "finished"]
-                     /\ UNCHANGED events
-                  \/ /\ task' = [task EXCEPT ![s] = "emitting"]       \* subscribed
-                     /\ UNCHANGED <<chan, events>>
-            \/ /\ task[s] = "emitting"
-               /\ \/ /\ events[s] < MaxEvents
-                     /\ chan' = chan \cup {Frame(id, s, "next")}
-                     /\ events' = [events EXCEPT ![s] = @ + 1]
-                     /\ task' = [task EXCEPT ![s] = "waiting"]
-                  \/ /\ chan' = chan \cup {Frame(id, s, "complete")}   \* source ended
-                     /\ task' = [task EXCEPT ![s] = "finished"]
-                     /\ UNCHANGED events
-                  \/ /\ chan' = chan \cup {Frame(id, s, "error")}      \* a panic
-                     /\ task' = [task EXCEPT ![s] = "finished"]
-                     /\ UNCHANGED events
-    /\ UNCHANGED <<phase, code, acked, ops, nextSerial, cancelled, last, owner, bad>>
-
------------------------------------------------------------------------------
-\* The connection writes one queued frame (Connection::accept_frame): only
-\* while open and only if its operation is still the one that made it and
-\* may send; a next lets the task go on, a complete or error frees the id.
-
-Write ==
+PollOp(id) ==
     /\ phase = "ready"
-    /\ \E f \in chan :
-         /\ chan' = chan \ {f}
-         /\ LET live == ops[f.id].serial = f.serial /\ ops[f.id].stage /= "none" IN
-            IF live THEN
-              /\ bad' = [cancel |-> bad.cancel \/ f.serial \in cancelled,
-                         last |-> bad.last \/ f.serial \in last,
-                         ack |-> bad.ack \/ ~acked]
-              /\ IF f.kind = "next"
-                 THEN /\ ops' = [ops EXCEPT ![f.id].stage = "streaming"]
-                      /\ task' = [task EXCEPT ![f.serial] =
-                                    IF @ = "waiting" THEN "emitting" ELSE @]
-                      /\ UNCHANGED last
-                 ELSE /\ ops' = [ops EXCEPT ![f.id] = None]
-                      /\ last' = last \cup {f.serial}
-                      /\ UNCHANGED task
-            ELSE UNCHANGED <<ops, task, last, bad>>   \* dropped
-    /\ UNCHANGED <<phase, code, acked, nextSerial, events, cancelled, owner>>
+    /\ ops[id].stage /= "none"
+    /\ LET s == ops[id].serial IN
+       \/ /\ opState[s] = "setup"
+          /\ \/ \* Context hook or Server::subscribe failed -> error frame, slot removed.
+                /\ bad' = [cancel |-> bad.cancel \/ s \in cancelled,
+                           last |-> bad.last \/ s \in last,
+                           ack |-> bad.ack \/ ~acked]
+                /\ ops' = [ops EXCEPT ![id] = None]
+                /\ opState' = [opState EXCEPT ![s] = "finished"]
+                /\ last' = last \cup {s}
+                /\ UNCHANGED events
+             \/ \* Subscribed -> streaming.
+                /\ opState' = [opState EXCEPT ![s] = "streaming"]
+                /\ UNCHANGED <<ops, events, last, bad>>
+       \/ /\ opState[s] = "streaming"
+          /\ bad' = [cancel |-> bad.cancel \/ s \in cancelled,
+                     last |-> bad.last \/ s \in last,
+                     ack |-> bad.ack \/ ~acked]
+          /\ \/ \* A response -> next frame.
+                /\ events[s] < MaxEvents
+                /\ ops' = [ops EXCEPT ![id].stage = "streaming"]
+                /\ events' = [events EXCEPT ![s] = @ + 1]
+                /\ UNCHANGED <<opState, last>>
+             \/ \* Source ended (complete) or panicked (error) -> slot removed.
+                /\ ops' = [ops EXCEPT ![id] = None]
+                /\ opState' = [opState EXCEPT ![s] = "finished"]
+                /\ last' = last \cup {s}
+                /\ UNCHANGED events
+    /\ UNCHANGED <<phase, code, acked, nextSerial, cancelled>>
 
 Next ==
     \/ Init_ \/ HookAccepts \/ HookRejects \/ HookPanics
-    \/ \E id \in Ids : Subscribe(id) \/ ClientComplete(id)
+    \/ \E id \in Ids : Subscribe(id) \/ ClientComplete(id) \/ PollOp(id)
     \/ Invalid \/ TooLarge \/ Shutdown \/ InitTimeout \/ PeerCloses \/ PeerCloseFrame \/ CloseSent
-    \/ \E s \in Serials : TaskStep(s)
-    \/ Write
 
 Spec == Init /\ [][Next]_vars
 
@@ -246,13 +216,11 @@ Spec == Init /\ [][Next]_vars
 NoFrameAfterCancel == ~bad.cancel
 NoFrameAfterLast == ~bad.last
 NextOnlyAfterAck == ~bad.ack
-OneFrameQueuedPerOp ==
-    \A s \in Serials : Cardinality({f \in chan : f.serial = s}) <= 1
 OpsOnlyWhenReady == Active /= {} => phase = "ready"
 ClosingReleasesAll ==
-    phase \in {"closing", "answering", "closed"} => (Active = {} /\ Running = {} /\ chan = {})
-\* A cancelled operation's task never runs again (its source is dropped).
-CancelledStaysDead == \A s \in cancelled : task[s] \in {"aborted", "finished"}
+    phase \in {"closing", "answering", "closed"} => (Active = {} /\ Running = {})
+\* A cancelled operation's stream never runs again (its source is dropped).
+CancelledStaysDead == \A s \in cancelled : opState[s] \in {"cancelled", "finished"}
 CloseCodeMatches ==
     /\ (code = 4401) => ~acked
     /\ (code = 4409) => acked
@@ -260,8 +228,8 @@ CloseCodeMatches ==
     /\ (code = 4408) => ~acked
     /\ (phase \in {"awaitingInit", "initialising", "ready"}) => code = 0
 
-ProbeDroppedQueuedFrame ==
-    ~(\E f \in chan : f.serial \in cancelled /\ phase = "ready")
+ProbeCancelWhileStreaming ==
+    ~(\E s \in cancelled : events[s] > 0 /\ phase = "ready")
 ProbeIdReused == ~(\E i \in Ids : ops[i].serial > 1 /\ ops[i].serial - 1 \in last)
 ProbeStreaming == ~(\E i \in Ids : ops[i].stage = "streaming")
 ProbeAnswering == ~(phase = "answering" /\ cancelled /= {})
