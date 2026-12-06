@@ -91,3 +91,34 @@ async fn divergence_1_compiled_items_complete_every_item_of_a_failing_list() {
     assert_eq!(fast, general);
     assert_eq!((fast_calls, general_calls), (4, 4));
 }
+
+/// Divergence 2: list items off the spine were completed one boxed future
+/// at a time on the general incremental path, so a suspended item's errors
+/// came before the synchronous errors of the items after it. `execute` and
+/// the compiled item plan complete every item as far as it goes first, then
+/// the suspended ones: the error order differed between the two paths (and
+/// between the general path and `execute`). The general path now completes
+/// such items as `execute` does.
+#[tokio::test]
+async fn divergence_2_general_path_orders_item_errors_like_execute() {
+    let schema = SchemaBuilder::new()
+        .add_sdl("type Item { a: String b: Int } type Query { items: [Item] s: String }")
+        .incremental_delivery(true)
+        .async_resolver("Item", "a", |_| async {
+            Err(artemis_core::FieldError::new("async a"))
+        })
+        .build()
+        .unwrap();
+    let root = r#"{"s": "s", "items": [{"b": "x"}, {"b": "y"}]}"#;
+    let expected = r#"{"errors":[{"message":"Int cannot represent non-integer value: \"x\"","locations":[{"line":1,"column":43}],"path":["items",0,"b"]},{"message":"Int cannot represent non-integer value: \"y\"","locations":[{"line":1,"column":43}],"path":["items",1,"b"]},{"message":"async a","locations":[{"line":1,"column":41}],"path":["items",0,"a"]},{"message":"async a","locations":[{"line":1,"column":41}],"path":["items",1,"a"]}],"data":{"s":"s","items":[{"a":null,"b":null},{"a":null,"b":null}]}}"#;
+    let query = "{ s items @stream(initialCount: 9) {    a b } }";
+    let (fast, _) = payloads(&schema, query, root, false).await;
+    let (general, _) = payloads(&schema, query, root, true).await;
+    assert_eq!(fast, [expected]);
+    assert_eq!(general, [expected]);
+    let mut request = ExecutionRequest::new(
+        query.replace("@stream(initialCount: 9)", "                        "),
+    );
+    request.root_value = Value::from_json(root).unwrap();
+    assert_eq!(execute(&schema, request).await.to_json_string(), expected);
+}

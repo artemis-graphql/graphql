@@ -5959,8 +5959,33 @@ pub(crate) async fn delegate_complete_value<'a>(
     path: &'a [PathSegment],
     value: Value,
 ) -> Result<Value, NullBubble> {
+    match delegate_complete_value_step(
+        ctx,
+        return_type,
+        parent_type_name,
+        field_name,
+        nodes,
+        path,
+        value,
+    ) {
+        StepResult::Ready(result) => result,
+        StepResult::Pending(fut) => fut.await,
+    }
+}
+
+/// Synchronous-first [`delegate_complete_value`]: completes `value` as far
+/// as it goes without waiting.
+pub(crate) fn delegate_complete_value_step<'a>(
+    ctx: &'a ExecCtx<'a>,
+    return_type: &'a TypeRef,
+    parent_type_name: &'a str,
+    field_name: &'a str,
+    nodes: &[&'a ast::Field],
+    path: &'a [PathSegment],
+    value: Value,
+) -> StepResult<'a, Result<Value, NullBubble>> {
     let saved = saved_segments(path);
-    let step = if ctx.instrumentations.is_empty() {
+    if ctx.instrumentations.is_empty() {
         let mut exec_path = ExecPath::Lazy(PathNode::Saved(saved.as_slice()));
         complete_value_step(
             ctx,
@@ -5987,10 +6012,6 @@ pub(crate) async fn delegate_complete_value<'a>(
             &mut exec_path,
             ValueInput::Owned(value),
         )
-    };
-    match step {
-        StepResult::Ready(result) => result,
-        StepResult::Pending(fut) => fut.await,
     }
 }
 

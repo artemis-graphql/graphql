@@ -30,7 +30,8 @@ use crate::error::{ErrorLocation, ErrorSink, FieldError, GraphQLError, PathSegme
 use crate::executor::{
     CompiledItemPlan, ExecCtx, ExecuteHooks, ExecutionResponse, FieldOutcome, InstStates,
     NullBubble, StepResult, StreamItemsCompleted, complete_stream_items_step,
-    delegate_complete_value, delegate_field_step, push_non_null_error,
+    delegate_complete_value, delegate_complete_value_step, delegate_field_step,
+    push_non_null_error,
 };
 use crate::incremental::__private::{FastPath, IncrementalPathProbe};
 use crate::incremental::list_stream::{ItemStream, ListStreamFuture};
@@ -953,6 +954,31 @@ pub(crate) async fn run_stream_batch<'a>(
             items: raw,
             failed_at: None,
         }
+    } else if !record.item_spine {
+        let paths: Vec<Vec<PathSegment>> = (0..raw.len())
+            .map(|i| with_index(&record.path, start + i))
+            .collect();
+        let results = complete_delegated_items(
+            &unit.ctx,
+            record.item_type,
+            record.parent_type_name,
+            record.field_name,
+            &record.nodes,
+            &paths,
+            raw,
+        )
+        .await;
+        let mut items = Vec::with_capacity(results.len());
+        let mut failed_at = None;
+        for (i, result) in results.into_iter().enumerate() {
+            if let Ok(v) = result {
+                items.push(v);
+            } else {
+                failed_at = Some(start + i);
+                break;
+            }
+        }
+        StreamItemsCompleted { items, failed_at }
     } else {
         let group: FieldGroup<'a> = record
             .nodes
@@ -1890,6 +1916,51 @@ fn complete_item<'x, 'a: 'x>(
     }
 }
 
+/// Complete list items whose subtrees are off the spine the way `execute`
+/// completes a list: each item as far as it goes without waiting, in order,
+/// then the suspended ones together (so errors are raised in the same order
+/// as `execute`'s).
+async fn complete_delegated_items<'x, 'a: 'x>(
+    ctx: &'x ExecCtx<'a>,
+    item_type: &'a TypeRef,
+    parent_type_name: &'a str,
+    field_name: &'a str,
+    nodes: &'x [&'a ast::Field],
+    paths: &'x [Vec<PathSegment>],
+    items: Vec<Value>,
+) -> Vec<Result<Value, NullBubble>> {
+    let mut results: Vec<Result<Value, NullBubble>> = Vec::with_capacity(items.len());
+    let mut pending_slots: Vec<usize> = Vec::new();
+    let mut pending_futs: Vec<BoxFuture<'x, Result<Value, NullBubble>>> = Vec::new();
+    for (i, item) in items.into_iter().enumerate() {
+        match delegate_complete_value_step(
+            ctx,
+            item_type,
+            parent_type_name,
+            field_name,
+            nodes,
+            &paths[i],
+            item,
+        ) {
+            StepResult::Ready(result) => results.push(result),
+            StepResult::Pending(fut) => {
+                pending_slots.push(i);
+                pending_futs.push(fut);
+                results.push(Ok(Value::Null));
+            }
+        }
+    }
+    if !pending_futs.is_empty() {
+        for (slot, result) in pending_slots
+            .into_iter()
+            .zip(JoinAll::new(pending_futs).await)
+        {
+            results[slot] = result;
+        }
+    }
+    results
+}
+
 /// Complete a list on the spine, splitting off a stream at `initialCount`.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn complete_list<'x, 'a: 'x>(
@@ -1977,6 +2048,24 @@ fn complete_list<'x, 'a: 'x>(
             done.items
         } else if initial.is_empty() {
             Vec::new()
+        } else if !item_spine {
+            let paths: Vec<Vec<PathSegment>> =
+                (0..initial.len()).map(|i| with_index(&path, i)).collect();
+            let results = complete_delegated_items(
+                &u.ctx,
+                item_type,
+                parent_type_name,
+                field_name,
+                nodes,
+                &paths,
+                initial,
+            )
+            .await;
+            let mut out = Vec::with_capacity(results.len());
+            for result in results {
+                out.push(result?);
+            }
+            out
         } else {
             let futs: Vec<BoxFuture<'_, Result<Value, NullBubble>>> = initial
                 .into_iter()
