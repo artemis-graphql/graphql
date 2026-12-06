@@ -298,12 +298,168 @@ pub(crate) struct EntitiesResolver {
     pub(crate) metadata: Arc<SubgraphMetadata>,
 }
 
-struct Batch<'r> {
+/// The entity type a batch resolves: what its slots must be filled with.
+#[derive(Clone, Copy)]
+struct BatchEntity<'r> {
     type_name: &'r str,
-    is_interface: bool,
+    kind: EntityKind,
+}
+
+struct Batch<'r> {
+    entity: BatchEntity<'r>,
     resolver: &'r Arc<dyn EntityResolver>,
     indices: Vec<usize>,
     representations: Vec<Representation>,
+}
+
+/// What a batch's result means for one of its representation slots: the
+/// events of the slot machine (`SlotEvent` in `spec/Entities.tla`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SlotEvent {
+    /// The resolver failed the whole batch.
+    BatchFailed,
+    /// The resolver returned a different number of results than it was given
+    /// representations.
+    WrongCount,
+    /// `Ok(Value::Null)`: not found.
+    Null,
+    /// `Err(..)` for this representation.
+    ItemError,
+    /// `Ok` with something other than an object or null.
+    NotAnObject,
+    /// An object without `__typename`.
+    NoTypename,
+    /// An object whose `__typename` is a possible type of the representation's
+    /// type (the type itself for an object entity, an implementation for an
+    /// entity interface).
+    PossibleType,
+    /// An object whose `__typename` is anything else.
+    ImpossibleType,
+}
+
+/// Where a representation slot ends up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SlotOutcome {
+    /// The returned object, as is.
+    Entity,
+    /// The returned object, with `__typename` set to the entity type.
+    EntityFillTypename,
+    /// `null` without an error.
+    NotFound,
+    /// `null`, with exactly one error at the slot's index.
+    Failed,
+}
+
+/// The slot transition table: every `(EntityKind, SlotEvent)` pair is decided
+/// here (`SlotTable` in `spec/Entities.tla`, pinned by
+/// `settle_agrees_with_the_model`). A slot is settled exactly once, after
+/// its batch completes; slots that fail routing are `Failed` before any batch
+/// starts.
+pub(crate) const fn settle(kind: EntityKind, event: SlotEvent) -> SlotOutcome {
+    match (kind, event) {
+        (_, SlotEvent::PossibleType) => SlotOutcome::Entity,
+        (EntityKind::Object, SlotEvent::NoTypename) => SlotOutcome::EntityFillTypename,
+        (_, SlotEvent::Null) => SlotOutcome::NotFound,
+        (EntityKind::Interface, SlotEvent::NoTypename)
+        | (
+            _,
+            SlotEvent::BatchFailed
+            | SlotEvent::WrongCount
+            | SlotEvent::ItemError
+            | SlotEvent::NotAnObject
+            | SlotEvent::ImpossibleType,
+        ) => SlotOutcome::Failed,
+    }
+}
+
+impl BatchEntity<'_> {
+    /// Classify one item of a batch result that has the right length.
+    fn classify(self, schema: &Schema, item: &Result<Value, FieldError>) -> SlotEvent {
+        match item {
+            Err(_) => SlotEvent::ItemError,
+            Ok(Value::Null) => SlotEvent::Null,
+            Ok(Value::Object(map)) => match map.get("__typename") {
+                None => SlotEvent::NoTypename,
+                Some(Value::String(t)) if self.admits(schema, t) => SlotEvent::PossibleType,
+                Some(_) => SlotEvent::ImpossibleType,
+            },
+            Ok(_) => SlotEvent::NotAnObject,
+        }
+    }
+
+    fn admits(self, schema: &Schema, type_name: &str) -> bool {
+        match self.kind {
+            EntityKind::Object => type_name == self.type_name,
+            EntityKind::Interface => schema.is_possible_type(self.type_name, type_name),
+        }
+    }
+
+    /// The error of a slot that settles as [`SlotOutcome::Failed`] on an item.
+    #[cold]
+    fn item_error(self, event: SlotEvent, item: Result<Value, FieldError>) -> FieldError {
+        let type_name = self.type_name;
+        match (event, item) {
+            (_, Err(e)) => e,
+            (SlotEvent::NoTypename, _) => FieldError::new(format!(
+                "Entity resolver for interface \"{type_name}\" must return objects with a \"__typename\""
+            )),
+            (SlotEvent::ImpossibleType, Ok(Value::Object(map))) => {
+                let returned = map
+                    .get("__typename")
+                    .map(Value::to_json_string)
+                    .unwrap_or_default();
+                let expected = match self.kind {
+                    EntityKind::Object => format!("\"{type_name}\""),
+                    EntityKind::Interface => format!("an implementation of \"{type_name}\""),
+                };
+                FieldError::new(format!(
+                    "Entity resolver for \"{type_name}\" returned an object with __typename \
+                     {returned}, but a representation of \"{type_name}\" must resolve to {expected}"
+                ))
+            }
+            _ => FieldError::new(format!(
+                "Entity resolver for \"{type_name}\" must return an object or null"
+            )),
+        }
+    }
+}
+
+/// The response list of one `_entities` call and the only writer of it.
+///
+/// Every slot starts `null`; [`Slots::settle_item`] and [`Slots::fail`] apply
+/// the [`settle`] table, so a slot is either filled with an entity, left
+/// `null` (not found), or left `null` with exactly one error.
+struct Slots<'c, 'a> {
+    out: Vec<Value>,
+    ctx: &'c ResolveContext<'a>,
+}
+
+impl Slots<'_, '_> {
+    fn settle_item(
+        &mut self,
+        idx: usize,
+        entity: BatchEntity<'_>,
+        item: Result<Value, FieldError>,
+    ) {
+        let event = entity.classify(self.ctx.schema, &item);
+        match (settle(entity.kind, event), item) {
+            (SlotOutcome::Entity, Ok(value)) => self.out[idx] = value,
+            (SlotOutcome::EntityFillTypename, Ok(Value::Object(mut map))) => {
+                map.insert(
+                    "__typename".to_owned(),
+                    Value::String(entity.type_name.to_owned()),
+                );
+                self.out[idx] = Value::Object(map);
+            }
+            (SlotOutcome::NotFound, _) => {}
+            (SlotOutcome::Failed, item) => self.fail(idx, entity.item_error(event, item)),
+            (outcome, _) => unreachable!("{event:?} cannot settle as {outcome:?}"),
+        }
+    }
+
+    fn fail(&self, idx: usize, error: FieldError) {
+        self.ctx.add_error_at(&[PathSegment::Index(idx)], error);
+    }
 }
 
 impl FieldResolver for EntitiesResolver {
@@ -313,18 +469,19 @@ impl FieldResolver for EntitiesResolver {
                 "_entities requires a list of representations",
             )));
         };
-        let mut out = vec![Value::Null; reps.len()];
+        let n = reps.len();
         let mut batches: Vec<Batch<'a>> = Vec::new();
         for (i, rep) in reps.iter().enumerate() {
             match self.route(rep) {
-                Ok((type_name, is_interface, resolver)) => {
-                    let pos = if let Some(p) = batches.iter().position(|b| b.type_name == type_name)
+                Ok((entity, resolver)) => {
+                    let pos = if let Some(p) = batches
+                        .iter()
+                        .position(|b| b.entity.type_name == entity.type_name)
                     {
                         p
                     } else {
                         batches.push(Batch {
-                            type_name,
-                            is_interface,
+                            entity,
                             resolver,
                             indices: Vec::new(),
                             representations: Vec::new(),
@@ -337,11 +494,12 @@ impl FieldResolver for EntitiesResolver {
                         fields: rep.as_object().cloned().unwrap_or_default(),
                     });
                 }
+                // Routing failure: the slot is Failed before any batch starts.
                 Err(err) => ctx.add_error_at(&[PathSegment::Index(i)], err),
             }
         }
         if batches.is_empty() {
-            return ResolveFuture::ready(Ok(Value::List(out)));
+            return ResolveFuture::ready(Ok(Value::List(vec![Value::Null; n])));
         }
 
         let schema = ctx.schema;
@@ -352,44 +510,54 @@ impl FieldResolver for EntitiesResolver {
         for batch in batches {
             let ectx = EntityContext {
                 schema,
-                type_name: batch.type_name,
+                type_name: batch.entity.type_name,
                 data,
                 variables,
             };
             futures.push(batch.resolver.resolve_entities(ectx, batch.representations));
-            metas.push((batch.type_name, batch.is_interface, batch.indices));
+            metas.push((batch.entity, batch.indices));
         }
 
         ResolveFuture::pending(async move {
             let results = JoinAll::new(futures).await;
-            for ((type_name, is_interface, indices), result) in metas.into_iter().zip(results) {
+            let mut slots = Slots {
+                out: vec![Value::Null; n],
+                ctx: &ctx,
+            };
+            for ((entity, indices), result) in metas.into_iter().zip(results) {
                 match result {
                     Ok(values) if values.len() == indices.len() => {
-                        for (idx, value) in indices.into_iter().zip(values) {
-                            match value.and_then(|v| finish_entity(v, type_name, is_interface)) {
-                                Ok(v) => out[idx] = v,
-                                Err(e) => ctx.add_error_at(&[PathSegment::Index(idx)], e),
-                            }
+                        for (idx, item) in indices.into_iter().zip(values) {
+                            slots.settle_item(idx, entity, item);
                         }
                     }
                     Ok(values) => {
                         let err = FieldError::new(format!(
-                            "Entity resolver for \"{type_name}\" returned {} results for {} representations",
+                            "Entity resolver for \"{}\" returned {} results for {} representations",
+                            entity.type_name,
                             values.len(),
                             indices.len()
                         ));
+                        debug_assert_eq!(
+                            settle(entity.kind, SlotEvent::WrongCount),
+                            SlotOutcome::Failed
+                        );
                         for idx in indices {
-                            ctx.add_error_at(&[PathSegment::Index(idx)], err.clone());
+                            slots.fail(idx, err.clone());
                         }
                     }
                     Err(err) => {
+                        debug_assert_eq!(
+                            settle(entity.kind, SlotEvent::BatchFailed),
+                            SlotOutcome::Failed
+                        );
                         for idx in indices {
-                            ctx.add_error_at(&[PathSegment::Index(idx)], err.clone());
+                            slots.fail(idx, err.clone());
                         }
                     }
                 }
             }
-            Ok(Value::List(out))
+            Ok(Value::List(slots.out))
         })
     }
 }
@@ -398,7 +566,7 @@ impl EntitiesResolver {
     fn route<'s>(
         &'s self,
         rep: &Value,
-    ) -> Result<(&'s str, bool, &'s Arc<dyn EntityResolver>), FieldError> {
+    ) -> Result<(BatchEntity<'s>, &'s Arc<dyn EntityResolver>), FieldError> {
         coerce_any(rep)?;
         let typename = rep
             .as_object()
@@ -424,49 +592,46 @@ impl EntitiesResolver {
             .with_extension("code", Value::from("MISSING_ENTITY_RESOLVER")));
         };
         Ok((
-            entity.name.as_str(),
-            entity.kind == EntityKind::Interface,
+            BatchEntity {
+                type_name: entity.name.as_str(),
+                kind: entity.kind,
+            },
             resolver,
         ))
     }
 }
 
-/// Validate an entity resolver result and ensure it carries `__typename`.
-fn finish_entity(value: Value, type_name: &str, is_interface: bool) -> Result<Value, FieldError> {
-    match value {
-        Value::Null => Ok(Value::Null),
-        Value::Object(mut map) => {
-            if !map.contains_key("__typename") {
-                if is_interface {
-                    return Err(FieldError::new(format!(
-                        "Entity resolver for interface \"{type_name}\" must return objects with a \"__typename\""
-                    )));
-                }
-                map.insert("__typename".to_owned(), Value::String(type_name.to_owned()));
-            }
-            Ok(Value::Object(map))
-        }
-        _ => Err(FieldError::new(format!(
-            "Entity resolver for \"{type_name}\" must return an object or null"
-        ))),
-    }
+/// Runtime-agnostic join over boxed futures, preserving input order.
+///
+/// Each child is one [`JoinSlot`]; the join itself is `Polling` until every
+/// slot is `Ready`, then `Done` (polling it again is a contract violation).
+/// Same shape as `artemis_core`'s internal join.
+struct JoinAll<'a, T> {
+    state: JoinState<'a, T>,
 }
 
-/// Runtime-agnostic join over boxed futures, preserving input order.
-struct JoinAll<'a, T> {
-    futures: Vec<Option<BoxFuture<'a, T>>>,
-    results: Vec<Option<T>>,
-    remaining: usize,
+enum JoinState<'a, T> {
+    Polling {
+        slots: Vec<JoinSlot<'a, T>>,
+        /// Number of `Pending` slots.
+        remaining: usize,
+    },
+    Done,
+}
+
+enum JoinSlot<'a, T> {
+    Pending(BoxFuture<'a, T>),
+    Ready(T),
 }
 
 impl<'a, T> JoinAll<'a, T> {
     fn new(futures: Vec<BoxFuture<'a, T>>) -> Self {
         let remaining = futures.len();
-        let results = futures.iter().map(|_| None).collect();
         Self {
-            futures: futures.into_iter().map(Some).collect(),
-            results,
-            remaining,
+            state: JoinState::Polling {
+                slots: futures.into_iter().map(JoinSlot::Pending).collect(),
+                remaining,
+            },
         }
     }
 }
@@ -477,26 +642,33 @@ impl<T> Future for JoinAll<'_, T> {
     type Output = Vec<T>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Vec<T>> {
-        let this = &mut *self;
-        for (slot, result) in this.futures.iter_mut().zip(this.results.iter_mut()) {
-            if let Some(fut) = slot
+        let JoinState::Polling { slots, remaining } = &mut self.state else {
+            panic!("JoinAll polled after completion");
+        };
+        for slot in slots.iter_mut() {
+            if let JoinSlot::Pending(fut) = slot
                 && let Poll::Ready(v) = fut.as_mut().poll(cx)
             {
-                *result = Some(v);
-                *slot = None;
-                this.remaining -= 1;
+                *slot = JoinSlot::Ready(v);
+                *remaining -= 1;
             }
         }
-        if this.remaining == 0 {
-            Poll::Ready(
-                this.results
-                    .iter_mut()
-                    .map(|r| r.take().expect("every future completed"))
-                    .collect(),
-            )
-        } else {
-            Poll::Pending
+        if *remaining > 0 {
+            return Poll::Pending;
         }
+        let JoinState::Polling { slots, .. } = std::mem::replace(&mut self.state, JoinState::Done)
+        else {
+            unreachable!("checked above");
+        };
+        Poll::Ready(
+            slots
+                .into_iter()
+                .map(|slot| match slot {
+                    JoinSlot::Ready(v) => v,
+                    JoinSlot::Pending(_) => unreachable!("remaining counts pending slots"),
+                })
+                .collect(),
+        )
     }
 }
 
@@ -529,16 +701,78 @@ mod tests {
         assert!(Representation::new(Value::object([("id", Value::Int(1))])).is_none());
     }
 
+    /// `SlotTable` in `spec/Entities.tla`, row by row.
+    const SPEC_SLOT_TABLE: [(EntityKind, SlotEvent, SlotOutcome); 16] = {
+        use EntityKind::{Interface, Object};
+        use SlotEvent::*;
+        use SlotOutcome::*;
+        [
+            (Object, BatchFailed, Failed),
+            (Object, WrongCount, Failed),
+            (Object, Null, NotFound),
+            (Object, ItemError, Failed),
+            (Object, NotAnObject, Failed),
+            (Object, NoTypename, EntityFillTypename),
+            (Object, PossibleType, Entity),
+            (Object, ImpossibleType, Failed),
+            (Interface, BatchFailed, Failed),
+            (Interface, WrongCount, Failed),
+            (Interface, Null, NotFound),
+            (Interface, ItemError, Failed),
+            (Interface, NotAnObject, Failed),
+            (Interface, NoTypename, Failed),
+            (Interface, PossibleType, Entity),
+            (Interface, ImpossibleType, Failed),
+        ]
+    };
+
     #[test]
-    fn finish_entity_fills_typename() {
-        let v = finish_entity(Value::object([("id", Value::Int(1))]), "P", false).unwrap();
+    fn settle_agrees_with_the_model() {
+        for (kind, event, outcome) in SPEC_SLOT_TABLE {
+            assert_eq!(settle(kind, event), outcome, "{kind:?} x {event:?}");
+        }
+        // Every pair is listed once.
+        let mut seen = std::collections::HashSet::new();
+        for (kind, event, _) in SPEC_SLOT_TABLE {
+            assert!(seen.insert((kind as u8, event as u8)));
+        }
+        assert_eq!(seen.len(), 2 * 8);
+    }
+
+    #[test]
+    fn classify_items() {
+        let schema = artemis_core::SchemaBuilder::new()
+            .add_sdl(
+                "type Query { a: Int } interface I { id: ID } type C implements I { id: ID } type X { id: ID }",
+            )
+            .build()
+            .unwrap();
+        let obj = BatchEntity {
+            type_name: "C",
+            kind: EntityKind::Object,
+        };
+        let iface = BatchEntity {
+            type_name: "I",
+            kind: EntityKind::Interface,
+        };
+        let typed = |t: &str| Ok(Value::object([("__typename", Value::from(t))]));
+        let c = |e: BatchEntity<'_>, item| e.classify(&schema, &item);
+        assert_eq!(c(obj, Ok(Value::Null)), SlotEvent::Null);
+        assert_eq!(c(obj, Err(FieldError::new("x"))), SlotEvent::ItemError);
+        assert_eq!(c(obj, Ok(Value::Int(1))), SlotEvent::NotAnObject);
         assert_eq!(
-            v.as_object().unwrap().get("__typename"),
-            Some(&Value::from("P"))
+            c(obj, Ok(Value::object([("id", Value::Int(1))]))),
+            SlotEvent::NoTypename
         );
-        assert!(finish_entity(Value::object([("id", Value::Int(1))]), "I", true).is_err());
-        assert_eq!(finish_entity(Value::Null, "P", false).unwrap(), Value::Null);
-        assert!(finish_entity(Value::Int(1), "P", false).is_err());
+        assert_eq!(c(obj, typed("C")), SlotEvent::PossibleType);
+        assert_eq!(c(obj, typed("X")), SlotEvent::ImpossibleType);
+        assert_eq!(
+            c(obj, Ok(Value::object([("__typename", Value::Int(1))]))),
+            SlotEvent::ImpossibleType
+        );
+        assert_eq!(c(iface, typed("C")), SlotEvent::PossibleType);
+        assert_eq!(c(iface, typed("X")), SlotEvent::ImpossibleType);
+        assert_eq!(c(iface, typed("I")), SlotEvent::ImpossibleType);
     }
 
     #[test]

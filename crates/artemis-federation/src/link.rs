@@ -66,50 +66,53 @@ pub struct LinkUrl {
 impl LinkUrl {
     /// Parse a link URL.
     pub fn parse(url: &str) -> Result<Self, Diagnostic> {
-        let invalid = |why: &str| {
+        let (identity, name, version) = split_link_url(url).map_err(|why| {
             Diagnostic::new(
                 ErrorCode::InvalidLinkIdentifier,
                 format!("Invalid @link url \"{url}\": {why}"),
             )
-        };
-        let Some((scheme, rest)) = url.split_once("://") else {
-            return Err(invalid("expected an absolute URL"));
-        };
-        if scheme.is_empty()
-            || !scheme
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'+')
-        {
-            return Err(invalid("invalid scheme"));
-        }
-        let rest = rest.split(['?', '#']).next().unwrap_or_default();
-        let rest = rest.trim_end_matches('/');
-        let mut segments: Vec<&str> = rest.split('/').collect();
-        if segments.first().is_none_or(|host| host.is_empty()) {
-            return Err(invalid("missing host"));
-        }
-        let version = match segments.last().copied().and_then(Version::parse) {
-            Some(v) if segments.len() > 1 => {
-                segments.pop();
-                Some(v)
-            }
-            _ => None,
-        };
-        let name = if segments.len() > 1 {
-            segments
-                .last()
-                .filter(|s| is_graphql_name(s))
-                .map(|s| (*s).to_owned())
-        } else {
-            None
-        };
+        })?;
         Ok(Self {
             url: url.to_owned(),
-            identity: format!("{scheme}://{}", segments.join("/")),
-            name,
+            identity: identity.to_owned(),
+            name: name.map(str::to_owned),
             version,
         })
     }
+}
+
+/// Split a link URL into its identity (the URL without its version segment,
+/// query, or fragment), its spec name segment, and its version, borrowing
+/// from `url`. Shared by [`LinkUrl::parse`] and the allocation-free
+/// [`UrlKind`] classification, so the two always agree.
+fn split_link_url(url: &str) -> Result<(&str, Option<&str>, Option<Version>), &'static str> {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return Err("expected an absolute URL");
+    };
+    if scheme.is_empty()
+        || !scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+')
+    {
+        return Err("invalid scheme");
+    }
+    let rest = rest.split(['?', '#']).next().unwrap_or_default();
+    let rest = rest.trim_end_matches('/');
+    if rest.split('/').next().is_none_or(str::is_empty) {
+        return Err("missing host");
+    }
+    let (path, version) = match rest.rsplit_once('/') {
+        Some((before, last)) => match Version::parse(last) {
+            Some(v) => (before, Some(v)),
+            None => (rest, None),
+        },
+        None => (rest, None),
+    };
+    let name = path
+        .rsplit_once('/')
+        .map(|(_, last)| last)
+        .filter(|s| is_graphql_name(s));
+    Ok((&url[..scheme.len() + 3 + path.len()], name, version))
 }
 
 /// One `@link(import:)` entry: a directive (`@key`) or type (`FieldSet`)
@@ -308,6 +311,64 @@ fn parse_imports(value: &ast::Value) -> Result<Vec<LinkImport>, String> {
     Ok(out)
 }
 
+/// Which spec a schema-level directive application's `url:` argument names.
+///
+/// Only the link and federation specs matter to `@link` resolution: an
+/// application of either must be a link, while any other directive with a
+/// `url:` argument may be the user's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UrlKind {
+    /// `https://specs.apollo.dev/link/vX.Y`.
+    LinkSpec,
+    /// `https://specs.apollo.dev/federation/vX.Y`.
+    Federation,
+    /// Any other URL, a non-string `url:`, or none.
+    Other,
+}
+
+impl UrlKind {
+    fn of(directive: &ast::Directive) -> (Self, Option<&str>) {
+        let url = directive
+            .arguments
+            .iter()
+            .find_map(|a| match &a.value.kind {
+                ast::ValueKind::String(s) if a.name.as_str() == "url" => Some(s.value.as_str()),
+                _ => None,
+            });
+        let kind = match url.and_then(|u| split_link_url(u).ok()) {
+            Some((LINK_SPEC_IDENTITY, ..)) => Self::LinkSpec,
+            Some((crate::spec::FEDERATION_SPEC_IDENTITY, ..)) => Self::Federation,
+            _ => Self::Other,
+        };
+        (kind, url)
+    }
+}
+
+/// What one schema-level directive application is, once the link directive's
+/// name is known: the transition table of the collection pass of
+/// [`Links::collect`] (`Classify` in `spec/LinkResolution.tla`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ApplicationRole {
+    /// An application of the link directive: parse it as a [`Link`].
+    Link,
+    /// An application of the link or federation spec under another name: an
+    /// error, never skipped (it would silently turn a federation v2 subgraph
+    /// into a v1 one).
+    Misnamed,
+    /// Some other schema directive.
+    Other,
+}
+
+/// Classify an application named `is_link_name ? <link directive> : <other>`
+/// whose `url:` names `url`.
+pub(crate) const fn classify_application(is_link_name: bool, url: UrlKind) -> ApplicationRole {
+    match (is_link_name, url) {
+        (true, _) => ApplicationRole::Link,
+        (false, UrlKind::LinkSpec | UrlKind::Federation) => ApplicationRole::Misnamed,
+        (false, UrlKind::Other) => ApplicationRole::Other,
+    }
+}
+
 /// Every `@link` applied to `schema` definitions and extensions in `docs`,
 /// plus the local name of the `@link` directive itself.
 #[derive(Debug, Clone, Default)]
@@ -321,8 +382,11 @@ pub struct Links {
 impl Links {
     /// Collect links from the schema definitions/extensions of `docs`.
     ///
-    /// The link directive's own name is `link` unless the link spec is
-    /// itself linked under another name (`@mylink(url: ".../link/v1.0", as: "mylink")`).
+    /// The link directive is `@link` unless the link spec is itself linked
+    /// with `as:` (`@mylink(url: ".../link/v1.0", as: "mylink")`); the
+    /// application that links the link spec must already use that name.
+    /// An application of the link or federation spec under any other name is
+    /// reported as [`ErrorCode::InvalidLinkDirectiveUsage`].
     pub fn collect(docs: &[ast::Document], diagnostics: &mut Vec<Diagnostic>) -> Self {
         let schema_directives = || {
             docs.iter().flat_map(|doc| {
@@ -334,29 +398,31 @@ impl Links {
             })
         };
 
+        // Bootstrap: the first link-spec application names the link
+        // directive after its own `as:` (default `link`).
         let mut directive_name = "link".to_owned();
         for dir in schema_directives() {
-            let url = dir.arguments.iter().find_map(|a| match &a.value.kind {
-                ast::ValueKind::String(s) if a.name.as_str() == "url" => Some(s.value.as_str()),
-                _ => None,
-            });
-            if let Some(url) = url
-                && let Ok(parsed) = LinkUrl::parse(url)
-                && parsed.identity == LINK_SPEC_IDENTITY
-            {
-                dir.name.as_str().clone_into(&mut directive_name);
+            if UrlKind::of(dir).0 == UrlKind::LinkSpec {
+                bootstrap_name(dir).clone_into(&mut directive_name);
                 break;
             }
         }
 
         let mut links = Vec::new();
         for dir in schema_directives() {
-            if dir.name.as_str() != directive_name {
-                continue;
-            }
-            match Link::from_directive(dir) {
-                Ok(link) => links.push(link),
-                Err(d) => diagnostics.push(d),
+            let (url_kind, url) = UrlKind::of(dir);
+            match classify_application(dir.name.as_str() == directive_name, url_kind) {
+                ApplicationRole::Link => match Link::from_directive(dir) {
+                    Ok(link) => links.push(link),
+                    Err(d) => diagnostics.push(d),
+                },
+                ApplicationRole::Misnamed => diagnostics.push(misnamed(
+                    dir,
+                    url.unwrap_or_default(),
+                    url_kind,
+                    &directive_name,
+                )),
+                ApplicationRole::Other => {}
             }
         }
         Self {
@@ -371,6 +437,42 @@ impl Links {
             .iter()
             .filter(move |l| l.url.identity == identity)
     }
+}
+
+/// The link directive's name according to the application that links the
+/// link spec: its `as:` argument, or `link`.
+fn bootstrap_name(dir: &ast::Directive) -> &str {
+    dir.arguments
+        .iter()
+        .find_map(|a| match &a.value.kind {
+            ast::ValueKind::String(s) if a.name.as_str() == "as" => Some(s.value.as_str()),
+            _ => None,
+        })
+        .unwrap_or("link")
+}
+
+#[cold]
+fn misnamed(dir: &ast::Directive, url: &str, kind: UrlKind, link_name: &str) -> Diagnostic {
+    let name = dir.name.as_str();
+    let message = if kind == UrlKind::LinkSpec && link_name == bootstrap_name(dir) {
+        if link_name == "link" {
+            format!(
+                "@{name}(url: \"{url}\") must be applied as @link: without an as: argument \
+                 the link directive keeps its name"
+            )
+        } else {
+            format!(
+                "@{name}(url: \"{url}\", as: \"{link_name}\") must be applied as \
+                 @{link_name}: its as: argument renames the link directive"
+            )
+        }
+    } else {
+        format!(
+            "@{name}(url: \"{url}\") links a spec, but the link directive of this schema is \
+             @{link_name}"
+        )
+    };
+    Diagnostic::new(ErrorCode::InvalidLinkDirectiveUsage, message)
 }
 
 /// `true` if `s` is a valid GraphQL name (`/[_A-Za-z][_0-9A-Za-z]*/`).
@@ -420,6 +522,14 @@ mod tests {
         assert_eq!(u.name, None);
         assert_eq!(u.version, None);
 
+        let u = LinkUrl::parse("https://h.dev//v1.0").unwrap();
+        assert_eq!((u.identity.as_str(), u.name), ("https://h.dev/", None));
+        let u = LinkUrl::parse("https://h.dev/v1.0").unwrap();
+        assert_eq!(u.identity, "https://h.dev");
+        assert_eq!(u.version, Some(Version::new(1, 0)));
+        let u = LinkUrl::parse("https://v1.0").unwrap();
+        assert_eq!((u.identity.as_str(), u.version), ("https://v1.0", None));
+        assert!(LinkUrl::parse("https://").is_err());
         assert!(LinkUrl::parse("federation/v2.3").is_err());
         assert!(LinkUrl::parse("https:///v2.0").is_err());
     }
@@ -492,6 +602,62 @@ mod tests {
             err(r#"@link(url: "https://a.dev/s/v1.0", bogus: 1)"#).code,
             ErrorCode::InvalidLinkDirectiveUsage
         );
+    }
+
+    /// `Classify` in `spec/LinkResolution.tla`, row by row.
+    const SPEC_CLASSIFY: [(bool, UrlKind, ApplicationRole); 6] = [
+        (true, UrlKind::LinkSpec, ApplicationRole::Link),
+        (true, UrlKind::Federation, ApplicationRole::Link),
+        (true, UrlKind::Other, ApplicationRole::Link),
+        (false, UrlKind::LinkSpec, ApplicationRole::Misnamed),
+        (false, UrlKind::Federation, ApplicationRole::Misnamed),
+        (false, UrlKind::Other, ApplicationRole::Other),
+    ];
+
+    #[test]
+    fn classify_application_agrees_with_the_model() {
+        for (is_link_name, url, role) in SPEC_CLASSIFY {
+            assert_eq!(
+                classify_application(is_link_name, url),
+                role,
+                "{is_link_name} x {url:?}"
+            );
+        }
+    }
+
+    /// `BootstrapName` in `spec/LinkResolution.tla`, and the abstraction of an
+    /// application to `(name, UrlKind, as)` that the model ranges over.
+    #[test]
+    fn bootstrap_and_url_kind_agree_with_the_model() {
+        let dir = |src: &str| {
+            let doc = ast::parse_type_system(&format!("extend schema {src}"))
+                .into_result()
+                .expect("parse");
+            let ast::Definition::SchemaExtension(ext) = &doc.definitions[0] else {
+                panic!("expected schema extension");
+            };
+            ext.directives[0].clone()
+        };
+        let d = dir(r#"@lk(url: "https://specs.apollo.dev/link/v1.0", as: "lk")"#);
+        assert_eq!(
+            (UrlKind::of(&d).0, bootstrap_name(&d)),
+            (UrlKind::LinkSpec, "lk")
+        );
+        let d = dir(r#"@lk(url: "https://specs.apollo.dev/link/v1.0")"#);
+        assert_eq!(
+            (UrlKind::of(&d).0, bootstrap_name(&d)),
+            (UrlKind::LinkSpec, "link")
+        );
+        let d = dir(r#"@link(url: "https://specs.apollo.dev/federation/v2.3")"#);
+        assert_eq!(UrlKind::of(&d).0, UrlKind::Federation);
+        for other in [
+            r#"@link(url: "https://example.com/x/v1.0")"#,
+            r#"@link(url: "not a url")"#,
+            "@link(url: 1)",
+            "@tag(name: \"x\")",
+        ] {
+            assert_eq!(UrlKind::of(&dir(other)).0, UrlKind::Other, "{other}");
+        }
     }
 
     #[test]
