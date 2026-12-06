@@ -39,10 +39,14 @@ use stream::{
 };
 
 const THROUGHPUT_FRAMES: i64 = 50_000;
+const LARGE_FRAMES: i64 = 2_000;
+const LARGE_ITEMS: i64 = 100;
 const LATENCY_SAMPLES: usize = 10_000;
 const LOOPBACK_SAMPLES: usize = 3_000;
 const SETUP_SAMPLES: usize = 2_000;
 const LOOPBACK_SETUP_SAMPLES: usize = 300;
+const CONTROL_SAMPLES: usize = 10_000;
+const CHURN_SAMPLES: usize = 2_000;
 const CONNECTIONS: usize = 1_000;
 const OPERATIONS: usize = 100;
 const FAN_OUT_ROUNDS: usize = 50;
@@ -57,6 +61,12 @@ struct Bench {
 
 fn count_query() -> String {
     format!("subscription {{ count(to: {THROUGHPUT_FRAMES}) }}")
+}
+
+fn large_query() -> String {
+    format!(
+        "subscription {{ items(to: {LARGE_FRAMES}, size: {LARGE_ITEMS}) {{ id name price tags }} }}"
+    )
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -79,20 +89,19 @@ fn print_throughput(rows: &[(&str, usize, Duration)]) {
     }
 }
 
-async fn throughput(b: &Bench) {
-    let query = count_query();
+async fn throughput_for(b: &Bench, title: &str, query: &str) {
     let mut rows = Vec::new();
 
     let t = Instant::now();
-    let n = direct_all(&b.server, &query, false).await;
+    let n = direct_all(&b.server, query, false).await;
     rows.push(("Server::subscribe (pull)", n, t.elapsed()));
     let t = Instant::now();
-    let n = direct_all(&b.server, &query, true).await;
+    let n = direct_all(&b.server, query, true).await;
     rows.push(("Server::subscribe (pull + JSON)", n, t.elapsed()));
 
     let client = ws_connect(&b.ws, 64).await;
     let t = Instant::now();
-    client.send_text(&subscribe("1", &query));
+    client.send_text(&subscribe("1", query));
     let mut n = 0;
     loop {
         let frame = ws_text(&client).await;
@@ -105,7 +114,7 @@ async fn throughput(b: &Bench) {
 
     let mut client = ws_loopback(b.addr).await;
     let t = Instant::now();
-    ws_loopback_send(&mut client, &subscribe("1", &query)).await;
+    ws_loopback_send(&mut client, &subscribe("1", query)).await;
     let mut n = 0;
     while !is_complete(&ws_loopback_frame(&mut client).await) {
         n += 1;
@@ -113,7 +122,7 @@ async fn throughput(b: &Bench) {
     rows.push(("WebSocket loopback", n, t.elapsed()));
 
     let t = Instant::now();
-    let mut sse = sse_open(&b.http, &query).await;
+    let mut sse = sse_open(&b.http, query).await;
     let mut n = 0;
     while let Some(event) = sse.event().await {
         if !event.starts_with(b"event: complete") {
@@ -124,7 +133,7 @@ async fn throughput(b: &Bench) {
 
     let http = http_client();
     let t = Instant::now();
-    let mut sse = sse_loopback(&http, b.addr, &query).await;
+    let mut sse = sse_loopback(&http, b.addr, query).await;
     let mut n = 0;
     while let Some(event) = sse.event().await {
         if !event.starts_with(b"event: complete") {
@@ -133,8 +142,40 @@ async fn throughput(b: &Bench) {
     }
     rows.push(("SSE loopback", n, t.elapsed()));
 
-    println!("\n== Throughput: subscription {{ count(to: {THROUGHPUT_FRAMES}) }}\n");
+    println!("\n== Throughput: {title}\n");
     print_throughput(&rows);
+    print_breakdown(&rows);
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn print_breakdown(rows: &[(&str, usize, Duration)]) {
+    let ns = |i: usize| rows[i].2.as_secs_f64() * 1e9 / rows[i].1 as f64;
+    let pull = ns(0);
+    let json = ns(1);
+    let ws_in = ns(2);
+    let ws_lb = ns(3);
+    let sse_in = ns(4);
+    let sse_lb = ns(5);
+    println!(
+        "\n  breakdown (ns/frame): execute {pull:.0} | +JSON {:.0} | WS +transport {:.0} (+loopback {:.0}) | SSE +transport {:.0} (+loopback {:.0})",
+        json - pull,
+        ws_in - json,
+        ws_lb - ws_in,
+        sse_in - json,
+        sse_lb - sse_in,
+    );
+}
+
+async fn throughput(b: &Bench) {
+    let small = count_query();
+    throughput_for(b, &small, &small).await;
+    let large = large_query();
+    throughput_for(
+        b,
+        &format!("items(to: {LARGE_FRAMES}, size: {LARGE_ITEMS})"),
+        &large,
+    )
+    .await;
 }
 
 /// Publish one event and time until `frame` returns, `samples` times.
@@ -270,6 +311,32 @@ async fn setup(b: &Bench) {
 
     println!("\n== Connection setup\n");
     print_latency_table(&rows);
+
+    let mut ctrl_rows = Vec::new();
+    let client = ws_connect(&b.ws, 16).await;
+    let mut r = LatencyRecorder::new();
+    for _ in 0..CONTROL_SAMPLES {
+        let t = Instant::now();
+        client.send_text(r#"{"type":"ping"}"#);
+        std::hint::black_box(ws_text(&client).await);
+        r.record(t.elapsed());
+    }
+    ctrl_rows.push(("WebSocket in process: ping -> pong", r.summary()));
+
+    let sub = subscribe("1", "{ hello }");
+    let mut r = LatencyRecorder::new();
+    for _ in 0..CHURN_SAMPLES {
+        let t = Instant::now();
+        client.send_text(&sub);
+        std::hint::black_box(ws_text(&client).await); // next
+        std::hint::black_box(ws_text(&client).await); // complete
+        r.record(t.elapsed());
+    }
+    ctrl_rows.push(("WebSocket in process: subscribe { hello }", r.summary()));
+    drop(client);
+
+    println!("\n== Control & operation churn (in process)\n");
+    print_latency_table(&ctrl_rows);
 }
 
 async fn scale(b: &Bench) {

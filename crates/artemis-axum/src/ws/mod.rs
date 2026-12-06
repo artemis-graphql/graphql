@@ -95,17 +95,18 @@
 //!
 //! # Backpressure
 //!
-//! Each operation runs in its own task and pulls its next event from its
-//! [`artemis_server::ResponseStream`] only after the socket accepted the
-//! previous frame (the frame was handed to the socket after it reported
-//! ready, `Sink::poll_ready`). A slow client therefore stalls the socket,
-//! which stalls every operation's next pull, which stalls each source
-//! (`ResponseStream` never buffers): the server holds at most one encoded
-//! frame per operation plus the socket's own bounded write buffer, and the
-//! source's buffering (a bounded channel, a lagging broadcast) decides what
-//! happens upstream. While the socket cannot take frames the server also
-//! stops reading once a few control replies (`pong`s) are queued, so a
-//! client that floods pings without reading cannot grow a queue either.
+//! Every operation on a connection is polled directly by the connection task,
+//! and only after the socket reports ready (`Sink::poll_ready`). A slow client
+//! therefore stalls the socket, which stalls every operation's next pull,
+//! which stalls each source (`ResponseStream` never buffers): the server
+//! buffers zero encoded frames per operation ahead of the socket's own bounded
+//! write buffer, and the source's buffering (a bounded channel, a lagging
+//! broadcast) decides what happens upstream. Control replies are written
+//! before operation frames, ready operations are polled round-robin so no
+//! single operation can starve another, and while the socket cannot take
+//! frames the server stops reading once a few control replies (`pong`s) are
+//! queued, so a client that floods pings without reading cannot grow a queue
+//! either.
 //!
 //! # Without the tower service
 //!
@@ -327,8 +328,8 @@ impl Clone for Config {
 /// It answers a WebSocket upgrade request (`GET` with `Upgrade:
 /// websocket`, or an HTTP/2 extended `CONNECT`); anything else is rejected
 /// by axum's upgrade extractor (`405`, `400` or `426`). Each connection
-/// runs in its own task, each operation in another. Cloning is cheap
-/// (reference-counted).
+/// runs in its own task, polling its active operations directly. Cloning is
+/// cheap (reference-counted).
 #[derive(Clone)]
 pub struct GraphQLWs {
     config: Arc<Config>,
@@ -509,8 +510,7 @@ impl GraphQLWs {
     /// Run the `graphql-transport-ws` protocol on an upgraded socket until
     /// it closes. `parts` are the upgrade request's (for the hooks); the
     /// caller has selected the `graphql-transport-ws` subprotocol (see
-    /// [`PROTOCOL`]). Requires a tokio runtime (timers, and a task per
-    /// operation).
+    /// [`PROTOCOL`]). Requires a tokio runtime (for timers).
     ///
     /// ```
     /// use artemis_axum::ws::{GraphQLWs, PROTOCOL};
@@ -536,7 +536,9 @@ impl GraphQLWs {
     where
         S: Stream<Item = Result<Message, E>> + Sink<Message> + Unpin + Send + 'static,
     {
-        connection::run(Arc::clone(&self.config), Arc::new(parts), socket, true).await;
+        let parts =
+            (self.config.init.is_some() || self.config.context.is_some()).then(|| Arc::new(parts));
+        connection::run(Arc::clone(&self.config), parts, socket, true).await;
     }
 
     /// Handle one HTTP request: upgrade it and serve the connection.
@@ -550,10 +552,15 @@ impl GraphQLWs {
         let limit = self.config.max_message_size;
         let upgrade = upgrade
             .protocols([PROTOCOL])
+            // Client-to-server GraphQL WS messages are small control/subscribe
+            // frames; larger ones still grow `in_buffer` up to `max_message_size`.
+            // Avoiding tungstenite's 128 KiB default cuts per-connection memory
+            // and the per-read zeroing cost in `FrameCodec::read_in`.
+            .read_buffer_size(8 * 1024)
             .max_message_size(limit.saturating_mul(2))
             .max_frame_size(limit.saturating_mul(2));
         let config = Arc::clone(&self.config);
-        let parts = Arc::new(parts);
+        let parts = (config.init.is_some() || config.context.is_some()).then(|| Arc::new(parts));
         upgrade.on_upgrade(move |socket| connection::run(config, parts, socket, offered))
     }
 }

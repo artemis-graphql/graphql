@@ -42,7 +42,7 @@ use artemis_server::stream::Stream;
 use artemis_server::{Response as GraphQLResponseBody, ResponseStream};
 use axum::body::Body;
 use axum::response::Response;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use http::{HeaderValue, StatusCode};
 use http_body::Frame;
@@ -135,22 +135,49 @@ impl SseStage {
 }
 
 /// `event: next\ndata: <response>\n\n`. The serializer escapes every
-/// control character, so the JSON is one line.
-pub(crate) fn next_event(response: &GraphQLResponseBody) -> Bytes {
-    let mut out = String::with_capacity(20 + response.json_size_hint());
-    out.push_str("event: next\ndata: ");
-    response.write_json(&mut out);
-    out.push_str("\n\n");
-    Bytes::from(out)
+/// control character, so the JSON is one line. Writes into `buf` and splits
+/// off an immutable `Bytes` frame so subsequent frames reuse the buffer once
+/// the previous frame is dropped. `frame_hint` avoids walking the response
+/// tree with `json_size_hint` on every frame after the first.
+pub(crate) fn next_event_into(
+    buf: &mut BytesMut,
+    frame_hint: &mut u32,
+    response: &GraphQLResponseBody,
+) -> Bytes {
+    let needed = if *frame_hint == 0 {
+        20 + response.json_size_hint()
+    } else {
+        *frame_hint as usize
+    };
+    buf.reserve(needed);
+    buf.extend_from_slice(b"event: next\ndata: ");
+    response.write_json_bytes(|chunk| buf.extend_from_slice(chunk));
+    buf.extend_from_slice(b"\n\n");
+    let frame = buf.split().freeze();
+    let len = u32::try_from(frame.len()).unwrap_or(u32::MAX);
+    *frame_hint = (*frame_hint).max(len);
+    frame
+}
+
+/// Keep-alive timer state for an event stream: avoids storing a ~144-byte
+/// `tokio::time::Interval` inline when keep-alive is disabled.
+enum KeepAlive {
+    Off,
+    Pending(Duration),
+    Active(Box<Interval>),
 }
 
 /// The response body: the response stream as events.
 struct EventStreamBody {
     stage: SseStage,
+    /// Largest frame written so far; packs into `stage`'s padding and avoids
+    /// re-walking `json_size_hint` per frame.
+    frame_hint: u32,
     stream: Option<ResponseStream>,
-    keep_alive: Option<Duration>,
-    interval: Option<Interval>,
-    shutdown: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    keep_alive: KeepAlive,
+    shutdown: Option<Box<crate::shutdown::ShutdownWait>>,
+    /// Reusable framing buffer; starts empty so idle streams allocate nothing.
+    buf: BytesMut,
 }
 
 impl EventStreamBody {
@@ -160,11 +187,14 @@ impl EventStreamBody {
         match write {
             SseWrite::Nothing => None,
             SseWrite::Comment => Some(Bytes::from_static(COMMENT)),
-            SseWrite::Next => response.map(next_event),
+            SseWrite::Next => {
+                response.map(|r| next_event_into(&mut self.buf, &mut self.frame_hint, r))
+            }
             SseWrite::Complete => {
                 self.stream = None;
-                self.interval = None;
+                self.keep_alive = KeepAlive::Off;
                 self.shutdown = None;
+                self.buf = BytesMut::new();
                 Some(Bytes::from_static(COMPLETE))
             }
         }
@@ -200,10 +230,10 @@ impl http_body::Body for EventStreamBody {
         let data = match this.stage {
             SseStage::Done | SseStage::Aborted => return Poll::Ready(None),
             SseStage::Opening => {
-                if let Some(period) = this.keep_alive {
+                if let KeepAlive::Pending(period) = this.keep_alive {
                     let mut interval = tokio::time::interval_at(Instant::now() + period, period);
                     interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
-                    this.interval = Some(interval);
+                    this.keep_alive = KeepAlive::Active(Box::new(interval));
                 }
                 this.write(SseEvent::Polled, None)
             }
@@ -211,7 +241,7 @@ impl http_body::Body for EventStreamBody {
                 if this
                     .shutdown
                     .as_mut()
-                    .is_some_and(|shutdown| shutdown.as_mut().poll(cx).is_ready()) =>
+                    .is_some_and(|shutdown| Pin::new(&mut **shutdown).poll(cx).is_ready()) =>
             {
                 this.write(SseEvent::Shutdown, None)
             }
@@ -219,10 +249,10 @@ impl http_body::Body for EventStreamBody {
                 Poll::Ready(Some(response)) => this.write(SseEvent::Response, Some(&response)),
                 Poll::Ready(None) => this.write(SseEvent::Ended, None),
                 Poll::Pending => {
-                    let tick = this
-                        .interval
-                        .as_mut()
-                        .is_some_and(|interval| interval.poll_tick(cx).is_ready());
+                    let tick = match &mut this.keep_alive {
+                        KeepAlive::Active(interval) => interval.poll_tick(cx).is_ready(),
+                        KeepAlive::Off | KeepAlive::Pending(_) => false,
+                    };
                     if !tick {
                         return Poll::Pending;
                     }
@@ -258,9 +288,10 @@ pub(crate) fn response(
     let body = EventStreamBody {
         stage: SseStage::Opening,
         stream: Some(stream),
-        keep_alive,
-        interval: None,
-        shutdown: shutdown.map(crate::Shutdown::wait),
+        keep_alive: keep_alive.map_or(KeepAlive::Off, KeepAlive::Pending),
+        shutdown: shutdown.map(|s| Box::new(s.wait())),
+        buf: BytesMut::new(),
+        frame_hint: 0,
     };
     let mut response = Response::new(Body::new(body));
     *response.status_mut() = StatusCode::OK;
@@ -316,8 +347,10 @@ mod tests {
     #[test]
     fn framing() {
         let response = GraphQLResponseBody::from_errors(vec![GraphQLError::new("a\nb")]);
+        let mut buf = BytesMut::new();
+        let mut hint = 0;
         assert_eq!(
-            next_event(&response),
+            next_event_into(&mut buf, &mut hint, &response),
             "event: next\ndata: {\"errors\":[{\"message\":\"a\\nb\"}]}\n\n"
         );
         assert_eq!(COMPLETE, b"event: complete\ndata:\n\n");
