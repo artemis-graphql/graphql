@@ -97,6 +97,8 @@ impl Kind {
 pub(crate) struct IndexedField {
     pub(crate) name: String,
     pub(crate) has_arguments: bool,
+    /// `true` if the field's type is a list (`[T]` or `[T]!`).
+    pub(crate) is_list: bool,
     pub(crate) directives: Vec<String>,
 }
 
@@ -136,6 +138,11 @@ fn field_list(fields: &[ast::FieldDefinition]) -> impl Iterator<Item = IndexedFi
     fields.iter().map(|f| IndexedField {
         name: f.name.value.as_str().to_owned(),
         has_arguments: !f.arguments.is_empty(),
+        is_list: match &f.ty {
+            ast::Type::List { .. } => true,
+            ast::Type::NonNull { inner, .. } => matches!(**inner, ast::Type::List { .. }),
+            ast::Type::Named(_) => false,
+        },
         directives: f
             .directives
             .iter()

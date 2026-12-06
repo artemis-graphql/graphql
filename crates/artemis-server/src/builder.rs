@@ -10,6 +10,7 @@ use std::marker::PhantomData;
 use std::path::Path;
 use std::sync::Arc;
 
+use artemis_core::incremental::ListStreamResolver;
 use artemis_core::{
     FieldResolver, FnTypeResolver, Instrumentation, RequestData, ResolveContext, ResolveFuture,
     ResolverRegistry, ScalarCoercer, Schema, SchemaBuilder, Stream, SubscriptionResolver, TypeDef,
@@ -40,7 +41,9 @@ use crate::resolver::{AsyncFn, PropertyResolver, SyncFn, TryAsyncFn};
 use crate::scalar::FnScalar;
 use crate::sdl::{Kind, SchemaIndex, SdlSource, read_path};
 use crate::server::{FederationInfo, Server, ServerInner};
-use crate::subscription::{IntoEvent, SubscribeAsyncFn, SubscribeFn};
+use crate::subscription::{
+    IntoEvent, ListStreamAsyncFn, ListStreamFn, SubscribeAsyncFn, SubscribeFn,
+};
 use crate::value::IntoValue;
 
 /// Whether the server builds a federation subgraph.
@@ -139,6 +142,13 @@ impl Target {
 }
 
 type MakeResolver = Box<dyn FnOnce(&Arc<Shared>) -> Arc<dyn FieldResolver>>;
+type MakeListStream = Box<dyn FnOnce(&Arc<Shared>) -> Arc<dyn ListStreamResolver>>;
+
+/// How a field registration's resolver is made.
+enum Make {
+    Field(MakeResolver),
+    ListStream(MakeListStream),
+}
 type MakeSubscriber = Box<dyn FnOnce(&Arc<Shared>) -> Arc<dyn SubscriptionResolver>>;
 type InstallScalar = Box<dyn FnOnce(&Arc<Shared>, SchemaBuilder) -> SchemaBuilder>;
 type InstallTypeResolver = Box<dyn FnOnce(&mut ResolverRegistry)>;
@@ -151,13 +161,16 @@ enum FieldKind {
     /// The per-event step of a root subscription field
     /// ([`ServerBuilder::subscription_event`]).
     SubscriptionEvent,
+    /// An async-list resolver ([`ServerBuilder::list_stream`]): on a list
+    /// field that is not a root subscription field.
+    ListStream,
 }
 
 struct FieldRegistration {
     target: Target,
     field: String,
     kind: FieldKind,
-    make: MakeResolver,
+    make: Make,
 }
 
 /// A subscribe resolver registration.
@@ -261,6 +274,7 @@ pub struct ServerBuilder {
     expose_internal: bool,
     internal_hook: Option<Arc<InternalErrorHook>>,
     instrumentations: Vec<Arc<dyn Instrumentation>>,
+    incremental_delivery: bool,
 }
 
 impl ServerBuilder {
@@ -362,9 +376,164 @@ impl ServerBuilder {
             target,
             field: field.into(),
             kind,
-            make,
+            make: Make::Field(make),
         });
         self
+    }
+
+    // ------------------------------------------------------------------
+    // Incremental delivery
+    // ------------------------------------------------------------------
+
+    /// Enable incremental delivery: the schema defines `@defer` and
+    /// `@stream`, and [`Server::execute_incremental`] (and
+    /// [`Server::subscribe`], for queries and mutations) answers operations
+    /// using them with a stream of payloads (see
+    /// [`artemis_core::incremental`]). Off by default: the directives do not
+    /// exist and validation rejects them. [`Server::execute`] always returns
+    /// the complete, merged result.
+    ///
+    /// ```
+    /// use artemis_server::{Request, Server};
+    ///
+    /// let server = Server::builder()
+    ///     .sdl("type Query { fast: String! slow: String! }")
+    ///     .incremental_delivery(true)
+    ///     .query("fast", |_| Ok("now"))
+    ///     .query("slow", |_| Ok("later"))
+    ///     .build()
+    ///     .unwrap();
+    ///
+    /// let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    /// rt.block_on(async {
+    ///     let mut stream = server
+    ///         .execute_incremental(Request::new("{ fast ... @defer { slow } }"))
+    ///         .await
+    ///         .unwrap();
+    ///     assert_eq!(
+    ///         stream.next().await.unwrap().to_json_string(),
+    ///         r#"{"data":{"fast":"now"},"pending":[{"id":"0","path":[]}],"hasNext":true}"#
+    ///     );
+    ///     assert_eq!(
+    ///         stream.next().await.unwrap().to_json_string(),
+    ///         r#"{"incremental":[{"id":"0","data":{"slow":"later"}}],"completed":[{"id":"0"}],"hasNext":false}"#
+    ///     );
+    /// });
+    /// ```
+    pub fn incremental_delivery(mut self, enabled: bool) -> Self {
+        self.incremental_delivery = enabled;
+        self
+    }
+
+    fn push_list_stream(
+        mut self,
+        target: Target,
+        field: impl Into<String>,
+        make: MakeListStream,
+    ) -> Self {
+        self.fields.push(FieldRegistration {
+            target,
+            field: field.into(),
+            kind: FieldKind::ListStream,
+            make: Make::ListStream(make),
+        });
+        self
+    }
+
+    /// Register an async-list resolver for the list field
+    /// `type_name.field_name`: it returns a stream of the list's items
+    /// instead of the whole list (the graphql-js async iterable).
+    ///
+    /// With an active `@stream` on the field, the first `initialCount`
+    /// items go in the initial result and every later item in its own
+    /// payload as the stream produces it; the stream is dropped as soon as
+    /// the client goes away or the list's place in the response disappears.
+    /// Everywhere else the stream is collected into the list.
+    ///
+    /// Items are values ([`IntoValue`]) or `Result<T, E>` with
+    /// `E: Into<Error>`; an `Err` item ends the list with a field error at
+    /// the list field, mapped and masked by the error policy. The stream is
+    /// `'static`: take what it needs (a dataloader, application data) from
+    /// the [`Ctx`] first. Counts as the field's resolver for
+    /// [`ResolverRequirements`] and duplicate checks.
+    ///
+    /// ```
+    /// use artemis_server::{Server, stream};
+    ///
+    /// let server = Server::builder()
+    ///     .sdl("type Query { numbers(to: Int!): [Int!]! }")
+    ///     .list_stream("Query", "numbers", |ctx| {
+    ///         let to: i64 = ctx.arg("to")?;
+    ///         Ok(stream::iter(1..=to))
+    ///     })
+    ///     .build()
+    ///     .unwrap();
+    /// ```
+    pub fn list_stream<F, S>(
+        self,
+        type_name: impl Into<String>,
+        field_name: impl Into<String>,
+        f: F,
+    ) -> Self
+    where
+        F: Fn(Ctx<'_>) -> Result<S, Error> + Send + Sync + 'static,
+        S: Stream + Send + 'static,
+        S::Item: IntoEvent,
+    {
+        self.push_list_stream(
+            Target::Type(type_name.into()),
+            field_name,
+            Box::new(move |shared| {
+                Arc::new(ListStreamFn {
+                    f,
+                    shared: Arc::clone(shared),
+                    _stream: PhantomData,
+                })
+            }),
+        )
+    }
+
+    /// Register an async-list resolver whose setup awaits (see
+    /// [`list_stream`](Self::list_stream)).
+    pub fn list_stream_async<F, Fut, S>(
+        self,
+        type_name: impl Into<String>,
+        field_name: impl Into<String>,
+        f: F,
+    ) -> Self
+    where
+        F: Fn(Ctx<'_>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<S, Error>> + Send + 'static,
+        S: Stream + Send + 'static,
+        S::Item: IntoEvent,
+    {
+        self.push_list_stream(
+            Target::Type(type_name.into()),
+            field_name,
+            Box::new(move |shared| {
+                Arc::new(ListStreamAsyncFn {
+                    f,
+                    shared: Arc::clone(shared),
+                    _stream: PhantomData,
+                })
+            }),
+        )
+    }
+
+    /// Register any `artemis-core` [`ListStreamResolver`] for the list
+    /// field `type_name.field_name` (the escape hatch).
+    pub fn list_stream_resolver(
+        self,
+        type_name: impl Into<String>,
+        field_name: impl Into<String>,
+        resolver: impl ListStreamResolver + 'static,
+    ) -> Self {
+        let resolver: Arc<dyn ListStreamResolver> = Arc::new(resolver);
+        self.push_list_stream(
+            Target::Type(type_name.into()),
+            field_name,
+            Box::new(move |_| resolver),
+        )
     }
 
     /// Register a synchronous resolver for `type_name.field_name`.
@@ -1339,7 +1508,8 @@ impl ServerBuilder {
             keep.push(
                 count == 1
                     && v.check_field(type_name, &reg.field)
-                    && v.check_field_kind(type_name, &reg.field, reg.kind),
+                    && v.check_field_kind(type_name, &reg.field, reg.kind)
+                    && (reg.kind != FieldKind::ListStream || v.check_list(type_name, &reg.field)),
             );
         }
 
@@ -1620,7 +1790,14 @@ impl ServerBuilder {
         });
         let mut registry = ResolverRegistry::new();
         for (t, f, make) in resolved_fields {
-            registry.register_field_arc(t, f, make(&shared));
+            match make {
+                Make::Field(make) => {
+                    registry.register_field_arc(t, f, make(&shared));
+                }
+                Make::ListStream(make) => {
+                    registry.register_list_stream_arc(t, f, make(&shared));
+                }
+            }
         }
         for (t, f, make) in resolved_subscribers {
             registry.register_subscription_arc(t, f, make(&shared));
@@ -1635,7 +1812,9 @@ impl ServerBuilder {
                 let mut sb = SubgraphBuilder::new()
                     .add_transformed(transformed.expect("a linked subgraph has its transform"));
                 let scalar_shared = Arc::clone(&shared);
+                let incremental = self.incremental_delivery;
                 sb = sb.resolvers(registry).map_schema_builder(move |mut b| {
+                    b = b.incremental_delivery(incremental);
                     for install in scalars {
                         b = install(&scalar_shared, b);
                     }
@@ -1662,7 +1841,11 @@ impl ServerBuilder {
                 for install in scalars {
                     sb = install(&shared, sb);
                 }
-                match sb.resolvers(registry).build() {
+                match sb
+                    .resolvers(registry)
+                    .incremental_delivery(self.incremental_delivery)
+                    .build()
+                {
                     Ok(schema) => built = Some((schema, None)),
                     Err(e) => diags.extend(
                         e.errors
@@ -1952,7 +2135,7 @@ impl<'a> Verifier<'a> {
         }
         let on_subscription_root = self.index.root(OperationType::Subscription) == Some(type_name);
         let (code, message) = match (kind, on_subscription_root) {
-            (FieldKind::Resolver, true) => (
+            (FieldKind::Resolver | FieldKind::ListStream, true) => (
                 DiagnosticCode::SubscriptionFieldResolver,
                 "this is a root subscription field, whose values come from a source stream: \
                  register a subscribe resolver with ServerBuilder::subscription (and, to map each \
@@ -1968,6 +2151,29 @@ impl<'a> Verifier<'a> {
         self.diags
             .push(Diagnostic::new(code, message).at(format!("{type_name}.{field}")));
         false
+    }
+
+    /// `true` if `type_name.field` (a known object field) is a list field.
+    fn check_list(&mut self, type_name: &str, field: &str) -> bool {
+        if !self.known {
+            return true;
+        }
+        let is_list = self
+            .index
+            .get(type_name)
+            .and_then(|t| t.field(field))
+            .is_some_and(|f| f.is_list);
+        if !is_list {
+            self.diags.push(
+                Diagnostic::new(
+                    DiagnosticCode::NotAListField,
+                    "async-list resolvers produce the items of a list field; this field's type \
+                     is not a list (register a field resolver instead)",
+                )
+                .at(format!("{type_name}.{field}")),
+            );
+        }
+        is_list
     }
 
     /// `true` if `type_name` is the subscription root (where subscribe

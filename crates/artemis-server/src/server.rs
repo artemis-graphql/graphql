@@ -182,7 +182,9 @@ impl Server {
     ///   event (mapped by the field's event resolver, if any), executed
     ///   like a query: field errors and null propagation per event.
     /// - A **query** or **mutation** executes now; its response is the only
-    ///   item of the stream.
+    ///   item of the stream, or, with an active `@defer` / `@stream`, it
+    ///   executes like [`Server::execute_incremental`] (initial result, then
+    ///   subsequent payloads).
     /// - A request error (parse, validation, variables, arguments, or the
     ///   subscribe resolver failing, with its error mapped and masked like
     ///   any resolver error) is `Err`: no stream is created.
@@ -235,6 +237,34 @@ impl Server {
             exec.event_scope = Some(Arc::clone(scope));
         }
         artemis_core::subscribe(ServerSchema(Arc::clone(&self.inner)), exec).await
+    }
+
+    /// Execute a query or mutation with incremental delivery (`@defer`,
+    /// `@stream`; enable it with
+    /// [`ServerBuilder::incremental_delivery`](crate::ServerBuilder::incremental_delivery)):
+    /// the stream yields the initial result and then one payload per batch
+    /// of deferred fragments and streamed items (see
+    /// [`artemis_core::incremental`] for the format). Without an active
+    /// directive it yields the single complete response, the same as
+    /// [`Server::execute`]'s. A request error (including a subscription
+    /// operation: use [`Server::subscribe`]) is `Err`.
+    ///
+    /// The request scope (dataloaders, request data and extensions) lives
+    /// until the last payload: deferred fragments and streamed items load
+    /// through the same dataloaders as the initial result (keys cached
+    /// there are not loaded again), and loads made by sibling deferred
+    /// fragments running together batch into one wave. Errors in deferred
+    /// and streamed fields go through the error policy like any other
+    /// resolver error.
+    ///
+    /// Dropping (or [closing](artemis_core::ResponseStream::close)) the
+    /// stream cancels all pending work at once, including async-list item
+    /// streams (see [`ServerBuilder::list_stream`](crate::ServerBuilder::list_stream)).
+    /// The stream is `'static` and `Send` and keeps the server alive.
+    #[allow(clippy::result_large_err)] // the request error is the response itself
+    pub async fn execute_incremental(&self, request: Request) -> Result<ResponseStream, Response> {
+        let exec = self.execution_request(request);
+        artemis_core::execute_incremental(ServerSchema(Arc::clone(&self.inner)), exec).await
     }
 
     /// Turn `request` into `artemis-core`'s request with its request scope

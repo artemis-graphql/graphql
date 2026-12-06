@@ -61,6 +61,12 @@ TLA+ specifications for the state machines in `artemis-server`.
   the request's registry (injected as app or request data, kept from another
   request, or used by a spawned task after the request ended). That is
   accepted and documented on `Ctx::loader`.
+  `Server::execute_incremental` (`@defer` / `@stream`) keeps the same scope
+  until the last payload: every execution unit loads through it and one
+  `DispatchDriver` drives all running units, so for this model an incremental
+  response is one request whose execution arrives over more waves (see the
+  header of `RequestScope.tla`). A model of the composition is follow-up
+  work.
 - [`SubscriptionScope.tla`](SubscriptionScope.tla) models the dataloader
   scopes of `Server::subscribe` (`execution_request` and `EventLoaders`,
   `src/server.rs` and `src/subscription.rs`) composed with `artemis-core`'s

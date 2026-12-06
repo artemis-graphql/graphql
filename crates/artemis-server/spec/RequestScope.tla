@@ -21,6 +21,18 @@
 \*   4. When execution finishes (or the request future is dropped) the scope
 \*      is dropped; a loader whose last handle goes aborts its queued keys.
 \*
+\* Server::execute_incremental (and Server::subscribe for a query or
+\* mutation with an active @defer / @stream) uses the same scope for the
+\* whole response: steps 1-2 run once, the scope moves into the response
+\* stream, and every execution unit (the initial result, each deferred
+\* grouped field set, each stream batch) loads through it. Step 3 is one
+\* DispatchDriver over all units running at the time (it starts a wave when
+\* all of them are Pending), so units are, for this model, one execution
+\* tree whose levels arrive over several waves. Step 4 happens when the
+\* last payload was taken or the stream is dropped (at any point, mid-wave
+\* included). The model's properties are stated per request and carry over;
+\* checking the incremental composition explicitly is follow-up work.
+\*
 \* Two requests run interleaved on one task. Keys are tagged with the request
 \* whose loader holds them:
 \*   "a"  a field resolver's load (level 1)
