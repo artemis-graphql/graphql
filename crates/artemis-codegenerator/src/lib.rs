@@ -232,12 +232,14 @@
 //! # Ok::<(), artemis_codegenerator::CodegenError>(())
 //! ```
 
+mod classify;
 mod config;
 mod emit;
 mod error;
 mod generator;
 mod model;
 pub mod naming;
+mod output;
 mod paths;
 mod plan;
 mod source;

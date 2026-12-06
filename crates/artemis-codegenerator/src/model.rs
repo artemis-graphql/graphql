@@ -86,7 +86,8 @@ pub(crate) struct Field {
     pub(crate) ty: TypeRef,
     pub(crate) ty_pos: Pos,
     pub(crate) deprecated: Option<String>,
-    /// Federation `@external`: its value comes from the representation.
+    /// Federation `@external` in a federation subgraph: its value comes
+    /// from the representation (always `false` outside one).
     pub(crate) external: bool,
     pub(crate) pos: Pos,
 }
@@ -691,6 +692,14 @@ impl Builder<'_> {
                 if self.model.get(name).is_some_and(|t| t.kind == Kind::Object) {
                     self.model.roots[i] = Some(name.to_owned());
                 }
+            }
+        }
+        // `@external` means something only in a federation subgraph: in a
+        // plain schema (one that declares the directive itself) the server
+        // treats it as any other directive, and so does classification.
+        if !self.model.federated {
+            for f in self.model.types.iter_mut().flat_map(|t| &mut t.fields) {
+                f.external = false;
             }
         }
         if self.model.federated
