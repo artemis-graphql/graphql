@@ -880,7 +880,7 @@ where
     let (op_index, variables, has_fragments, source, root_info) = {
         let prepared = prepare_operation(&schema, &document, Some(&request.query), &request)?;
         if prepared.operation.operation_type != ast::OperationType::Subscription {
-            if let Some(analysis) = crate::incremental::analyse(&schema, &prepared) {
+            if let Some(analysis) = crate::incremental::analyse(&schema, &prepared, &request.data) {
                 let index = prepared.index;
                 let variables = prepared.variables;
                 return Ok(crate::incremental::response_stream(

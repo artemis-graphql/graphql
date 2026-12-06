@@ -40,6 +40,35 @@
 \*        its shared failure"), instead of vanishing (the new
 \*        `RecordPhase::Failed`).
 \*
+\* PR #42 (re-derived for this model, PR #43):
+\*   - `start_and_poll_task` starts a released unit and polls it once in
+\*     the same poll; resolver-free deferred grouped field sets and stream
+\*     batches whose items complete synchronously finish right there,
+\*     without a future (`start_group_step`, `start_stream_batch`), and the
+\*     publisher's poll first polls the units already running, then starts
+\*     the new ones in `to_start` order. That is `StartAndPoll` below: the
+\*     units that finish are handled in `running` order, then started
+\*     order, and a unit that finished when it was started never enters
+\*     `running` (`inl` records that it happened: `ProbeFinishedWhenStarted`).
+\*     A stream batch whose source was already polled pending is not
+\*     polled a second time; it finishes in a later step like any running
+\*     unit. Inline units record nothing (no nested `@defer` or `@stream`
+\*     runs in them); a boxed unit whose work is synchronous also finishes
+\*     in its first poll, records and all, so any started unit may finish
+\*     in the step that starts it, as before.
+\*   - `Emitter::emit_with` changes the publisher phase (`PT`,
+\*     `publisher_transition`) and hands the payload over under one lock,
+\*     so they are one step here (`EmitPayload`); the consumer takes it
+\*     (`Take`, `Taken` after the last payload) or drops the stream
+\*     (`Cancel`). `PT` is pinned row by row by
+\*     `lifecycle::tests::publisher_table_is_pinned`; `PhaseAgrees` checks
+\*     the phase against the loop.
+\*   - The fragment table is keyed by name here; the code's dense
+\*     `Vec<Option<Fragment>>` indexed by discovery key (filled out of key
+\*     order when a unit that recorded a fragment finishes after a later
+\*     one) is pinned by `tests/incremental_equivalence.rs`
+\*     (`fragments_recorded_out_of_key_order`).
+\*
 \* Scenarios. `sc` is chosen once, in Init, among query shapes that each
 \* exercise one part of the graph (fragments, groups and streams are named
 \* after the query; `Disc(u)` is what unit `u` records, in the order the
@@ -141,6 +170,19 @@ RT(p, e) ==
       [] p \in {"Pending", "Executing", "Settled"} /\ e = "Cancel" -> "Cancelled"
       [] Fixes /\ p = "Failed" /\ e = "Cancel" -> "Cancelled"
       [] p \in {"Delivered", "Errored", "Cancelled"} /\ e = "Cancel" -> p
+      [] OTHER -> "invalid"
+
+\* publisher_transition (src/incremental/lifecycle.rs); "invalid" is None
+\* (`emit_with` / `transition` panic on it). `Panic` is not modelled.
+PT(p, e) ==
+    CASE p = "Initial" /\ e = "InitialWithPending" -> "Outstanding"
+      [] p = "Outstanding" /\ e = "Payload" -> "Outstanding"
+      [] p = "Initial" /\ e = "InitialComplete" -> "Draining"
+      [] p = "Outstanding" /\ e = "LastPayload" -> "Draining"
+      [] p = "Draining" /\ e = "Taken" -> "Completed"
+      [] p \in {"Initial", "Outstanding", "Draining"} /\ e = "Cancel" -> "Cancelled"
+      [] p \in {"Initial", "Outstanding", "Draining"} /\ e = "Panic" -> "Failed"
+      [] p \in {"Completed", "Cancelled", "Failed"} /\ e = "Cancel" -> p
       [] OTHER -> "invalid"
 
 \* RecordPhase::is_live. A Failed fragment (I-5) runs nothing and holds no
@@ -495,30 +537,35 @@ Untagged(e) == [k |-> e.k, r |-> e.r, via |-> e.via, err |-> e.err, pn |-> 0]
 
 \* Hand a payload over: its entries go to the log, `next` is where the
 \* loop resumes after the consumer takes it.
-EmitPayload(G, hasNext, next) ==
+EmitPayload(G, hasNext, next, ev) ==
     LET n == s.payloads + 1
         es == [i \in 1..Len(G.pl) |-> Untagged(G.pl[i])]
-    IN s' = [s EXCEPT !.G = [G EXCEPT !.pl = <<>>], !.log = @ \o Tag(es, n),
+        ph == PT(s.ph, ev)
+    IN s' = [s EXCEPT !.G = [G EXCEPT !.pl = <<>>, !.err = @ \/ ph = "invalid"],
+                      !.log = @ \o Tag(es, n),
                       !.payloads = n, !.hasNext = Append(@, hasNext),
-                      !.pc = "emitted", !.after = next]
+                      !.pc = "emitted", !.after = next, !.ph = ph]
 
 Init ==
     \E sc \in Scenarios :
         s = [sc |-> sc, G |-> EmptyGraph, pc |-> "init", after |-> "-",
-             running |-> <<>>, log |-> <<>>, payloads |-> 0, hasNext |-> <<>>]
+             running |-> <<>>, log |-> <<>>, payloads |-> 0, hasNext |-> <<>>,
+             ph |-> "Initial", inl |-> FALSE]
 
 \* run_initial finished: add its records, then the single result or the
 \* initial payload.
 InitialDone ==
     /\ s.pc = "init"
     /\ LET G == AddRecords(s.sc, EmptyGraph, Disc(s.sc, "init"), None)
-       IN IF HasNext(G) THEN EmitPayload(G, TRUE, "top")
-          ELSE EmitPayload(G, FALSE, "last")
+       IN IF HasNext(G) THEN EmitPayload(G, TRUE, "top", "InitialWithPending")
+          ELSE EmitPayload(G, FALSE, "last", "InitialComplete")
 
 \* The consumer polls again: the payload was taken (YieldOnce resumes).
 Take ==
     /\ s.pc = "emitted"
-    /\ s' = [s EXCEPT !.pc = IF s.after = "last" THEN "done" ELSE s.after, !.after = "-"]
+    /\ s' = [s EXCEPT !.pc = IF s.after = "last" THEN "done" ELSE s.after, !.after = "-",
+                      !.ph = IF s.after = "last" THEN PT(@, "Taken") ELSE @,
+                      !.G.err = @ \/ (s.after = "last" /\ PT(s.ph, "Taken") = "invalid")]
 
 \* Top of the loop: resumed streams whose record still executes restart.
 Top ==
@@ -553,7 +600,8 @@ StartAndPoll ==
           \E oc \in [sel -> Outcomes] :
              /\ \A i \in sel : ValidOutcome(s.sc, G1, run[i], oc[i])
              /\ LET r == Finish(G1, run, sel, oc)
-                IN s' = [s EXCEPT !.G = r.G, !.running = r.running]
+                IN s' = [s EXCEPT !.G = r.G, !.running = r.running,
+                                  !.inl = @ \/ \E i \in sel : i > Len(s.running)]
 
 StartDone ==
     /\ s.pc = "start" /\ s.G.toStart = <<>> /\ ~s.G.err
@@ -563,7 +611,8 @@ Decide ==
     /\ s.pc = "decide"
     /\ LET G == s.G IN
        IF G.pl /= <<>> \/ ~HasNext(G)
-       THEN EmitPayload(G, HasNext(G), IF HasNext(G) THEN "top" ELSE "last")
+       THEN EmitPayload(G, HasNext(G), IF HasNext(G) THEN "top" ELSE "last",
+                        IF HasNext(G) THEN "Payload" ELSE "LastPayload")
        ELSE IF G.resume /= <<>> THEN s' = [s EXCEPT !.pc = "top"]
        ELSE IF s.running = <<>>
             THEN s' = [s EXCEPT !.G.err = TRUE]   \* assert!: pending but nothing runs
@@ -582,8 +631,8 @@ Wait ==
 \* every running unit and every record go with it.
 Drop ==
     /\ s.pc \notin {"done", "dropped"}
-    /\ s' = [s EXCEPT !.pc = "dropped", !.running = <<>>,
-                      !.G = [EmptyGraph EXCEPT !.err = s.G.err]]
+    /\ s' = [s EXCEPT !.pc = "dropped", !.running = <<>>, !.ph = PT(@, "Cancel"),
+                      !.G = [EmptyGraph EXCEPT !.err = s.G.err \/ PT(s.ph, "Cancel") = "invalid"]]
 
 Finished == (s.pc \in {"done", "dropped"} \/ s.G.err) /\ UNCHANGED vars
 
@@ -605,6 +654,8 @@ TypeOK ==
     /\ s.pc \in {"init", "top", "start", "decide", "wait", "emitted", "done", "dropped"}
     /\ s.after \in {"-", "top", "last"}
     /\ s.payloads \in 0..12
+    /\ s.ph \in {"Initial", "Outstanding", "Draining", "Completed", "Cancelled", "Failed", "invalid"}
+    /\ s.inl \in BOOLEAN
     /\ \A f \in AllFrags : s.G.fph[f] \in {None, "Pending", "Executing", "Delivered", "Errored", "Cancelled", "Failed"}
     /\ \A x \in AllGroups : s.G.gph[x] \in {None, "Pending", "Executing", "Settled", "Delivered", "Errored", "Cancelled"}
     /\ \A x \in AllStreams : s.G.sph[x] \in {None, "Pending", "Executing", "Delivered", "Errored", "Cancelled"}
@@ -728,6 +779,19 @@ ProbeOrphanCancelled ==
 ProbeDroppedMidStream ==
     ~(s.pc = "dropped" /\ s.payloads > 1)
 ProbeWaited == s.pc /= "wait"
+\* A unit finished in the poll that started it (inline, PR #42).
+ProbeFinishedWhenStarted == ~s.inl
+
+\* The publisher phase (`emit_with`, `publisher_transition`) follows the
+\* loop: Initial before the first payload, Outstanding while more is to
+\* come, Draining once the last payload is handed over, Completed once it
+\* was taken, Cancelled once dropped.
+PhaseAgrees ==
+    CASE s.pc = "init" -> s.ph = "Initial"
+      [] s.pc = "done" -> s.ph = "Completed"
+      [] s.pc = "dropped" -> s.ph = "Cancelled"
+      [] s.pc = "emitted" /\ s.after = "last" -> s.ph = "Draining"
+      [] OTHER -> s.ph = "Outstanding"
 \* The last payload is never empty either (`{"hasNext":false}` alone): the
 \* last unit to finish always puts its `completed` in it.
 LastPayloadNotEmpty ==

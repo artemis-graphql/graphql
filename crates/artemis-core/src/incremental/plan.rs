@@ -112,8 +112,8 @@ impl DeferMap {
 }
 
 /// `getFilteredDeferUsageSet`: the defer set of one response key.
-fn filtered_defer_set(group: &FieldGroup<'_>) -> DeferSet {
-    if let [only] = group.as_slice() {
+fn filtered_defer_set(group: &FieldGroup<'_>, general: bool) -> DeferSet {
+    if !general && let [only] = group.as_slice() {
         return match &only.tag {
             None => DeferSet::default(),
             Some(usage) => DeferSet::single(Arc::clone(usage)),
@@ -126,7 +126,7 @@ fn filtered_defer_set(group: &FieldGroup<'_>) -> DeferSet {
             Some(usage) => set.insert(usage),
         }
     }
-    if set.0.len() <= 1 {
+    if !general && set.0.len() <= 1 {
         return set;
     }
     let mut keep = DeferSet::default();
@@ -153,11 +153,12 @@ pub(crate) struct ExecutionPlan<'a> {
 pub(crate) fn build_plan<'a>(
     grouped: GroupedFields<'a>,
     current_set: &DeferSet,
+    general: bool,
 ) -> ExecutionPlan<'a> {
     let mut current = Vec::with_capacity(grouped.len());
     let mut deferred: Vec<(DeferSet, GroupedFields<'a>)> = Vec::new();
     for (key, group) in grouped {
-        let set = filtered_defer_set(&group);
+        let set = filtered_defer_set(&group, general);
         if set.same(current_set) {
             current.push((key, group));
             continue;
@@ -335,6 +336,8 @@ pub(crate) struct CollectEnv<'e, 'a> {
     pub(crate) fragments: &'e HashMap<String, &'a ast::FragmentDefinition>,
     pub(crate) variables: &'a OrderedMap<String, Value>,
     pub(crate) operation: &'a ast::OperationDefinition,
+    /// No collection shortcuts (test support: the general path).
+    pub(crate) general: bool,
 }
 
 /// Collected fields of one object plus the defer usages first found there.
@@ -354,9 +357,13 @@ pub(crate) fn collect_tagged<'a>(
     let est = inputs.first().map_or(0, |(ss, _)| ss.selections.len());
     let mut out = Collector {
         fields: Vec::with_capacity(est),
-        index: None,
+        index: env.general.then(HashMap::new),
         new_usages: Vec::new(),
-        visited: VisitedFrags::Empty,
+        visited: if env.general {
+            VisitedFrags::Many(HashSet::new())
+        } else {
+            VisitedFrags::Empty
+        },
     };
     for (ss, tag) in inputs {
         out.collect(env, object_type, ss, tag.as_ref());

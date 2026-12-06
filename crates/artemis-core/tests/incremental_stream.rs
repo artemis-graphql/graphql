@@ -31,14 +31,22 @@
 //!   with a variable.
 //! - Expected JSON uses Artemis' key order.
 
+/// `false`: the incremental executor takes its fast paths where it can.
+/// `tests/incremental_on_general.rs` re-runs this file with `true` (its own
+/// crate-root constant; this one is then unused).
+#[allow(dead_code)]
+const FORCE_GENERAL: bool = false;
+
+mod incremental_support;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use artemis_core::incremental::{ItemStream, item_stream};
 use artemis_core::{
     ExecutionInfo, ExecutionRequest, ExecutionResponse, FieldError, Instrumentation, OrderedMap,
-    SchemaBuilder, Value, execute, execute_incremental, subscription,
+    SchemaBuilder, Value, execute, subscription,
 };
+use incremental_support::execute_incremental;
 
 const SDL: &str = r"
 type Friend { id: ID name: String nonNullName: String! }

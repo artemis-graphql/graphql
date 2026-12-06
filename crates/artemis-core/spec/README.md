@@ -112,10 +112,27 @@ This directory holds TLA+ specifications for the explicit state machines in
   `NoEmptyPayload`, `LastPayloadNotEmpty`); only live records run, and a
   cancelled or dropped one holds no task (`RunningAreLive`,
   `CancelledHoldsNothing`, `DroppedOwnsNothing`); no panic (`NoPanic`); and
-  that the stream ends (`Terminates`). 59,769 distinct states with
-  `MaxBatches = 2` (items per stream), all 11 probes reached.
+  that the stream ends (`Terminates`). Re-derived for PR #42's inline
+  paths (PR #43): `start_and_poll_task` starts a released unit and polls
+  it once in the same poll, where resolver-free grouped field sets and
+  synchronous stream batches finish without a future; the poll handles
+  the running units' completions first, then the started ones in order,
+  and an inline unit never enters `running`. That is the model's
+  `StartAndPoll` (`ProbeFinishedWhenStarted` shows it happens).
+  `Emitter::emit_with` changes the publisher phase and hands the payload
+  over under one lock: the model now carries the phase, `PT(p, e)` is
+  `publisher_transition`, pinned row by row by
+  `lifecycle::tests::publisher_table_is_pinned`, and `PhaseAgrees` checks
+  it against the loop (Draining once the last payload is out, Completed
+  once taken, Cancelled once dropped). The dense fragment table
+  (`Vec<Option<Fragment>>` by discovery key, filled out of key order when
+  a unit that recorded a fragment finishes after a later one) is keyed by
+  name in the model and pinned by `tests/incremental_equivalence.rs`
+  `fragments_recorded_out_of_key_order`. 89,694 distinct states with
+  `MaxBatches = 2` (items per stream; 59,769 before the phase and the
+  inline flag), all 12 probes reached.
   [`asis/PublisherAsIs.cfg`](asis/PublisherAsIs.cfg) runs the same module
-  with `Fixes = FALSE` (PR #39's code); 59,554 states. It violates:
+  with `Fixes = FALSE` (PR #39's code); 89,366 states (59,554 before PR #43 added the phase). It violates:
   - `NoPanic` (I-1): a fragment failing in the poll that released it
     cancelled one of its grouped field sets after the loop had queued it to
     start; `task_future` panicked on the missing record. Reproduced by

@@ -30,8 +30,10 @@ use crate::error::{ErrorLocation, ErrorSink, FieldError, GraphQLError, PathSegme
 use crate::executor::{
     CompiledItemPlan, ExecCtx, ExecuteHooks, ExecutionResponse, FieldOutcome, InstStates,
     NullBubble, StepResult, StreamItemsCompleted, complete_stream_items_step,
-    delegate_complete_value, delegate_field_step, push_non_null_error,
+    delegate_complete_value, delegate_complete_value_step, delegate_field_step,
+    push_non_null_error,
 };
+use crate::incremental::__private::{FastPath, IncrementalPathProbe};
 use crate::incremental::list_stream::{ItemStream, ListStreamFuture};
 use crate::incremental::plan::{
     Analysis, CollectEnv, DeferMap, DeferSet, FieldGroup, GroupedFields, Usage, active_stream,
@@ -61,6 +63,29 @@ pub(crate) struct OpCtx<'a> {
     pub(crate) analysis: &'a Analysis,
     /// Allocates deferred fragment keys (unique within the response).
     pub(crate) next_key: AtomicUsize,
+    /// Every fast path off (test support: `__private::IncrementalPathProbe`).
+    pub(crate) general: bool,
+    pub(crate) probe: Option<&'a IncrementalPathProbe>,
+}
+
+impl OpCtx<'_> {
+    #[inline]
+    pub(crate) fn hit(&self, path: FastPath) {
+        if let Some(probe) = self.probe {
+            probe.hit(path);
+        }
+    }
+
+    /// `true` if `start_stream_batch` completes a batch of `record` inline
+    /// when its source is ready.
+    pub(crate) fn inline_stream_batch(&self, record: &StreamRecord<'_>) -> bool {
+        !self.general
+            && self.instrumentations.is_empty()
+            && record
+                .item_plan
+                .as_ref()
+                .is_some_and(CompiledItemPlan::is_always_sync)
+    }
 }
 
 /// A deferred fragment discovered by a unit.
@@ -335,11 +360,12 @@ pub(crate) fn start_group_step<'a>(
     op: &'a OpCtx<'a>,
     mut record: GroupRecord<'a>,
 ) -> StepResult<'a, GroupDone<'a>> {
-    if !op.instrumentations.is_empty() {
+    if op.general || !op.instrumentations.is_empty() {
         return StepResult::Pending(Box::pin(run_group(op, record)));
     }
 
     if group_has_no_custom_resolvers(op, record.parent_type, &record.fields) {
+        op.hit(FastPath::InlineGroup);
         let ctx = ExecCtx {
             schema: op.schema,
             source: op.source,
@@ -471,6 +497,7 @@ pub(crate) fn start_group_step<'a>(
                 errors: &errors,
             };
             if let Some(resolved) = resolver.resolve_detached_borrowed(rctx) {
+                op.hit(FastPath::SingleLeafGroup);
                 let parent_type_name = record.parent_type.name.as_str();
                 let path = std::mem::take(&mut record.path);
                 let span = node.span;
@@ -770,12 +797,7 @@ pub(crate) fn start_stream_batch<'a>(
     mut record: StreamRecord<'a>,
     cx: &mut Context<'_>,
 ) -> StepResult<'a, StreamDone<'a>> {
-    if !op.instrumentations.is_empty()
-        || !record
-            .item_plan
-            .as_ref()
-            .is_some_and(CompiledItemPlan::is_always_sync)
-    {
+    if !op.inline_stream_batch(&record) {
         return StepResult::Pending(Box::pin(run_stream_batch(op, record)));
     }
 
@@ -809,8 +831,10 @@ pub(crate) fn start_stream_batch<'a>(
         .item_plan
         .as_ref()
         .expect("checked always-sync plan above");
+    op.hit(FastPath::InlineStreamBatch);
     let mut all_errors = Vec::new();
     let StreamItemsCompleted { items, failed_at } = if plan.is_leaf() {
+        op.hit(FastPath::LeafItems);
         plan.complete_leaf_items(
             op.source,
             record.parent_type_name,
@@ -910,6 +934,7 @@ pub(crate) async fn run_stream_batch<'a>(
     };
 
     let StreamItemsCompleted { items, failed_at } = if let Some(plan) = record.item_plan.as_ref() {
+        op.hit(FastPath::CompiledItems);
         match complete_stream_items_step(
             &unit.ctx,
             plan,
@@ -929,6 +954,31 @@ pub(crate) async fn run_stream_batch<'a>(
             items: raw,
             failed_at: None,
         }
+    } else if !record.item_spine {
+        let paths: Vec<Vec<PathSegment>> = (0..raw.len())
+            .map(|i| with_index(&record.path, start + i))
+            .collect();
+        let results = complete_delegated_items(
+            &unit.ctx,
+            record.item_type,
+            record.parent_type_name,
+            record.field_name,
+            &record.nodes,
+            &paths,
+            raw,
+        )
+        .await;
+        let mut items = Vec::with_capacity(results.len());
+        let mut failed_at = None;
+        for (i, result) in results.into_iter().enumerate() {
+            if let Ok(v) = result {
+                items.push(v);
+            } else {
+                failed_at = Some(start + i);
+                break;
+            }
+        }
+        StreamItemsCompleted { items, failed_at }
     } else {
         let group: FieldGroup<'a> = record
             .nodes
@@ -1022,6 +1072,7 @@ impl<'a> Unit<'a> {
             fragments: self.op.fragments,
             variables: self.op.variables,
             operation: self.op.operation,
+            general: self.op.general,
         }
     }
 
@@ -1077,7 +1128,7 @@ fn execute_root_selection_step<'x, 'a: 'x>(
 ) -> StepResult<'x, Result<OrderedMap<String, Value>, NullBubble>> {
     let env = u.collect_env();
     let collected = collect_tagged(&env, object_type, inputs);
-    let plan = build_plan(collected.fields, defer_set);
+    let plan = build_plan(collected.fields, defer_set, u.op.general);
     for usage in collected.new_usages {
         let key = u.op.next_key.fetch_add(1, Ordering::Relaxed);
         let parent = usage.parent.as_ref().and_then(|p| defer_map.get(p));
@@ -1104,7 +1155,7 @@ fn execute_root_selection_step<'x, 'a: 'x>(
             !fragments.is_empty(),
             "a deferred grouped field set has fragments"
         );
-        let has_spine = fields.iter().any(|(_, fg)| !u.delegable(fg));
+        let has_spine = u.op.general || fields.iter().any(|(_, fg)| !u.delegable(fg));
         let (group_defer_set, group_defer_map) = if has_spine {
             (set, defer_map.clone())
         } else {
@@ -1114,7 +1165,12 @@ fn execute_root_selection_step<'x, 'a: 'x>(
             fragments,
             path: path.to_vec(),
             parent_type: object_type,
-            parent_value: ParentValue::Borrowed(root_value),
+            parent_value: if u.op.general {
+                ParentValue::Shared(Arc::new(root_value.clone()))
+            } else {
+                u.op.hit(FastPath::BorrowedParent);
+                ParentValue::Borrowed(root_value)
+            },
             fields,
             defer_set: group_defer_set,
             defer_map: group_defer_map,
@@ -1147,7 +1203,7 @@ async fn execute_owned_selection<'x, 'a: 'x>(
 ) -> Result<OrderedMap<String, Value>, NullBubble> {
     let env = u.collect_env();
     let collected = collect_tagged(&env, object_type, inputs);
-    let plan = build_plan(collected.fields, defer_set);
+    let plan = build_plan(collected.fields, defer_set, u.op.general);
     for usage in collected.new_usages {
         let key = u.op.next_key.fetch_add(1, Ordering::Relaxed);
         let parent = usage.parent.as_ref().and_then(|p| defer_map.get(p));
@@ -1190,7 +1246,7 @@ async fn execute_owned_selection<'x, 'a: 'x>(
             !fragments.is_empty(),
             "a deferred grouped field set has fragments"
         );
-        let has_spine = fields.iter().any(|(_, fg)| !u.delegable(fg));
+        let has_spine = u.op.general || fields.iter().any(|(_, fg)| !u.delegable(fg));
         let (group_defer_set, group_defer_map) = if has_spine {
             (set, defer_map.clone())
         } else {
@@ -1860,6 +1916,51 @@ fn complete_item<'x, 'a: 'x>(
     }
 }
 
+/// Complete list items whose subtrees are off the spine the way `execute`
+/// completes a list: each item as far as it goes without waiting, in order,
+/// then the suspended ones together (so errors are raised in the same order
+/// as `execute`'s).
+async fn complete_delegated_items<'x, 'a: 'x>(
+    ctx: &'x ExecCtx<'a>,
+    item_type: &'a TypeRef,
+    parent_type_name: &'a str,
+    field_name: &'a str,
+    nodes: &'x [&'a ast::Field],
+    paths: &'x [Vec<PathSegment>],
+    items: Vec<Value>,
+) -> Vec<Result<Value, NullBubble>> {
+    let mut results: Vec<Result<Value, NullBubble>> = Vec::with_capacity(items.len());
+    let mut pending_slots: Vec<usize> = Vec::new();
+    let mut pending_futs: Vec<BoxFuture<'x, Result<Value, NullBubble>>> = Vec::new();
+    for (i, item) in items.into_iter().enumerate() {
+        match delegate_complete_value_step(
+            ctx,
+            item_type,
+            parent_type_name,
+            field_name,
+            nodes,
+            &paths[i],
+            item,
+        ) {
+            StepResult::Ready(result) => results.push(result),
+            StepResult::Pending(fut) => {
+                pending_slots.push(i);
+                pending_futs.push(fut);
+                results.push(Ok(Value::Null));
+            }
+        }
+    }
+    if !pending_futs.is_empty() {
+        for (slot, result) in pending_slots
+            .into_iter()
+            .zip(JoinAll::new(pending_futs).await)
+        {
+            results[slot] = result;
+        }
+    }
+    results
+}
+
 /// Complete a list on the spine, splitting off a stream at `initialCount`.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn complete_list<'x, 'a: 'x>(
@@ -1923,9 +2024,10 @@ fn complete_list<'x, 'a: 'x>(
         };
 
         let will_stream = stream.is_some() && rest.is_some();
-        let item_plan = (!item_spine && (!initial.is_empty() || will_stream))
+        let item_plan = (!u.op.general && !item_spine && (!initial.is_empty() || will_stream))
             .then(|| CompiledItemPlan::new(&u.ctx, item_type, nodes));
         let out = if let Some(plan) = item_plan.as_ref() {
+            u.op.hit(FastPath::CompiledItems);
             let done = match complete_stream_items_step(
                 &u.ctx,
                 plan,
@@ -1946,6 +2048,24 @@ fn complete_list<'x, 'a: 'x>(
             done.items
         } else if initial.is_empty() {
             Vec::new()
+        } else if !item_spine {
+            let paths: Vec<Vec<PathSegment>> =
+                (0..initial.len()).map(|i| with_index(&path, i)).collect();
+            let results = complete_delegated_items(
+                &u.ctx,
+                item_type,
+                parent_type_name,
+                field_name,
+                nodes,
+                &paths,
+                initial,
+            )
+            .await;
+            let mut out = Vec::with_capacity(results.len());
+            for result in results {
+                out.push(result?);
+            }
+            out
         } else {
             let futs: Vec<BoxFuture<'_, Result<Value, NullBubble>>> = initial
                 .into_iter()
