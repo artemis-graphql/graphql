@@ -27,7 +27,8 @@ use crate::coerce::coerce_argument_values;
 use crate::dispatch::JoinAll;
 use crate::error::{ErrorSink, FieldError, GraphQLError, PathSegment};
 use crate::executor::{
-    ExecCtx, ExecuteHooks, ExecutionResponse, FieldOutcome, InstStates, NullBubble,
+    CompiledItemPlan, ExecCtx, ExecuteHooks, ExecutionResponse, FieldOutcome, InstStates,
+    NullBubble, StepResult, StreamItemsCompleted, complete_stream_items_step,
     delegate_complete_value, delegate_field, push_non_null_error,
 };
 use crate::incremental::list_stream::{ItemStream, ListStreamFuture};
@@ -105,6 +106,8 @@ pub(crate) struct StreamRecord<'a> {
     /// `true` if items need the incremental executor (their subtree has an
     /// active `@defer` / `@stream`).
     pub(crate) item_spine: bool,
+    /// Pre-compiled item completion plan when `!item_spine`.
+    pub(crate) item_plan: Option<CompiledItemPlan<'a>>,
 }
 
 /// Work discovered by a unit.
@@ -388,7 +391,27 @@ pub(crate) async fn run_stream_batch<'a>(
         None => (Vec::new(), BatchEnd::Exhausted),
     };
 
-    let results = {
+    let StreamItemsCompleted { items, failed_at } = if let Some(plan) = record.item_plan.as_ref() {
+        match complete_stream_items_step(
+            &unit.ctx,
+            plan,
+            record.item_type,
+            record.parent_type_name,
+            record.field_name,
+            &record.nodes,
+            &record.path,
+            start,
+            raw,
+        ) {
+            StepResult::Ready(done) => done,
+            StepResult::Pending(fut) => fut.await,
+        }
+    } else if raw.is_empty() {
+        StreamItemsCompleted {
+            items: raw,
+            failed_at: None,
+        }
+    } else {
         let group: FieldGroup<'a> = record
             .nodes
             .iter()
@@ -413,22 +436,19 @@ pub(crate) async fn run_stream_batch<'a>(
                 )
             })
             .collect();
-        if futs.is_empty() {
-            Vec::new()
-        } else {
-            JoinAll::new(futs).await
+        let results = JoinAll::new(futs).await;
+        let mut items = Vec::with_capacity(results.len());
+        let mut failed_at = None;
+        for (i, result) in results.into_iter().enumerate() {
+            if let Ok(v) = result {
+                items.push(v);
+            } else {
+                failed_at = Some(start + i);
+                break;
+            }
         }
+        StreamItemsCompleted { items, failed_at }
     };
-    let mut items = Vec::with_capacity(results.len());
-    let mut failed_at = None;
-    for (i, result) in results.into_iter().enumerate() {
-        if let Ok(v) = result {
-            items.push(v);
-        } else {
-            failed_at = Some(start + i);
-            break;
-        }
-    }
 
     let items_value = Value::List(items);
     let (all_errors, records) = unit.finish(&record.path, Some(&items_value), Some(start));
@@ -1153,7 +1173,7 @@ fn complete_item<'x, 'a: 'x>(
 }
 
 /// Complete a list on the spine, splitting off a stream at `initialCount`.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn complete_list<'x, 'a: 'x>(
     u: &'x Unit<'a>,
     item_type: &'a TypeRef,
@@ -1172,8 +1192,12 @@ fn complete_list<'x, 'a: 'x>(
         let (initial, rest) = match resolved {
             Resolved::Value(Value::List(mut items)) => match &stream {
                 Some(s) if items.len() >= s.initial_count => {
-                    let rest = items.split_off(s.initial_count);
-                    (items, Some(StreamSource::Sync(rest.into_iter())))
+                    if s.initial_count == 0 {
+                        (Vec::new(), Some(StreamSource::Sync(items.into_iter())))
+                    } else {
+                        let rest = items.split_off(s.initial_count);
+                        (items, Some(StreamSource::Sync(rest.into_iter())))
+                    }
                 }
                 _ => (items, None),
             },
@@ -1210,34 +1234,57 @@ fn complete_list<'x, 'a: 'x>(
             }
         };
 
-        let futs: Vec<BoxFuture<'_, Result<Value, NullBubble>>> = initial
-            .into_iter()
-            .enumerate()
-            .map(|(i, item)| {
-                complete_item(
-                    u,
-                    item_type,
-                    parent_type_name,
-                    field_name,
-                    group,
-                    nodes,
-                    item_spine,
-                    with_index(&path, i),
-                    item,
-                    defer_set.clone(),
-                    defer_map.clone(),
-                )
-            })
-            .collect();
-        let results = if futs.is_empty() {
+        let will_stream = stream.is_some() && rest.is_some();
+        let item_plan = (!item_spine && (!initial.is_empty() || will_stream))
+            .then(|| CompiledItemPlan::new(&u.ctx, item_type, nodes));
+        let out = if let Some(plan) = item_plan.as_ref() {
+            let done = match complete_stream_items_step(
+                &u.ctx,
+                plan,
+                item_type,
+                parent_type_name,
+                field_name,
+                nodes,
+                &path,
+                0,
+                initial,
+            ) {
+                StepResult::Ready(done) => done,
+                StepResult::Pending(fut) => fut.await,
+            };
+            if done.failed_at.is_some() {
+                return Err(NullBubble);
+            }
+            done.items
+        } else if initial.is_empty() {
             Vec::new()
         } else {
-            JoinAll::new(futs).await
+            let futs: Vec<BoxFuture<'_, Result<Value, NullBubble>>> = initial
+                .into_iter()
+                .enumerate()
+                .map(|(i, item)| {
+                    complete_item(
+                        u,
+                        item_type,
+                        parent_type_name,
+                        field_name,
+                        group,
+                        nodes,
+                        item_spine,
+                        with_index(&path, i),
+                        item,
+                        defer_set.clone(),
+                        defer_map.clone(),
+                    )
+                })
+                .collect();
+            let results = JoinAll::new(futs).await;
+            let mut out = Vec::with_capacity(results.len());
+            for result in results {
+                out.push(result?);
+            }
+            out
         };
-        let mut out = Vec::with_capacity(results.len());
-        for result in results {
-            out.push(result?);
-        }
         if let (Some(stream), Some(source)) = (stream, rest) {
             u.record(NewRecord::Stream(StreamRecord {
                 path,
@@ -1249,6 +1296,7 @@ fn complete_list<'x, 'a: 'x>(
                 field_name,
                 nodes: nodes.to_vec(),
                 item_spine,
+                item_plan,
             }));
         }
         Ok(Value::List(out))

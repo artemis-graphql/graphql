@@ -423,7 +423,7 @@ pub(crate) enum FieldOutcome {
 
 /// Result of an execution step that completes synchronously whenever possible
 /// and only boxes an async future when a resolver or child actually suspends.
-enum StepResult<'a, T> {
+pub(crate) enum StepResult<'a, T> {
     Ready(T),
     Pending(BoxFuture<'a, T>),
 }
@@ -1543,7 +1543,7 @@ fn collect_fields_inner<'a, S: std::hash::BuildHasher>(
 
 #[inline]
 fn build_collected_field<'a>(
-    ctx: &'a ExecCtx<'a>,
+    ctx: &ExecCtx<'a>,
     object_type: &'a ObjectType,
     type_resolvers: TypeResolvers<'a>,
     is_intro_obj: bool,
@@ -1634,7 +1634,7 @@ fn has_any_custom_resolver(collected: &[CollectedField<'_>]) -> bool {
 /// collected fields (bounded by `max_depth` to guarantee termination even on
 /// unvalidated cyclic fragments).
 fn precompile_object_children<'a>(
-    ctx: &'a ExecCtx<'a>,
+    ctx: &ExecCtx<'a>,
     collected: &mut [CollectedField<'a>],
     max_depth: usize,
 ) {
@@ -1687,7 +1687,7 @@ impl<'a> VisitedFrags<'a> {
 }
 
 fn collect_compiled_fields<'a>(
-    ctx: &'a ExecCtx<'a>,
+    ctx: &ExecCtx<'a>,
     object_type: &'a ObjectType,
     selection_sets: &[&'a ast::SelectionSet],
 ) -> Vec<CollectedField<'a>> {
@@ -1718,7 +1718,7 @@ fn collect_compiled_fields<'a>(
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn collect_compiled_fields_inner<'a>(
-    ctx: &'a ExecCtx<'a>,
+    ctx: &ExecCtx<'a>,
     object_type: &'a ObjectType,
     type_resolvers: TypeResolvers<'a>,
     is_intro_obj: bool,
@@ -5420,6 +5420,348 @@ fn borrowed_segments(path: &[PathSegment]) -> Vec<BorrowedPathSeg<'_>> {
         .collect()
 }
 
+/// Zero-allocation saved path for depths `<= 3`, spilling to the heap only
+/// for deeper paths.
+fn saved_segments(path: &[PathSegment]) -> SavedPath<'_> {
+    if path.len() <= 3 {
+        let mut segs = [BorrowedPathSeg::Index(0); 3];
+        for (slot, seg) in segs.iter_mut().zip(path) {
+            *slot = match seg {
+                PathSegment::Field(name) => BorrowedPathSeg::Field(name.as_str()),
+                PathSegment::Index(idx) => BorrowedPathSeg::Index(*idx),
+            };
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        SavedPath::Inline {
+            len: path.len() as u8,
+            segs,
+        }
+    } else {
+        SavedPath::Heap(borrowed_segments(path))
+    }
+}
+
+/// Pre-compiled item completion plan for a streamed list whose item subtrees
+/// contain no active `@defer` / `@stream`. Built once when the stream is
+/// created and reused across the initial items and every subsequent batch
+/// (sharing `complete_list_step`'s compiled fields and owned-parent paths).
+pub(crate) struct CompiledItemPlan<'a>(CompiledItemPlanInner<'a>);
+
+enum CompiledItemPlanInner<'a> {
+    Object {
+        item_non_null: bool,
+        object_type: &'a ObjectType,
+        collected: Vec<CollectedField<'a>>,
+        mode: OwnedParentMode,
+        has_custom: bool,
+    },
+    Leaf {
+        item_non_null: bool,
+        type_def: &'a TypeDef,
+    },
+    General {
+        pre_resolved: Option<&'a TypeDef>,
+    },
+}
+
+impl<'a> CompiledItemPlan<'a> {
+    pub(crate) fn new(
+        ctx: &ExecCtx<'a>,
+        item_type: &'a TypeRef,
+        field_nodes: &[&'a ast::Field],
+    ) -> Self {
+        let item_non_null = item_type.is_non_null();
+        let nullable = item_type.nullable_type();
+        if let TypeRef::Named(type_name) = nullable
+            && let Some(type_def) = ctx.schema.get_type(type_name)
+        {
+            return Self(match type_def {
+                TypeDef::Object(object_type) => {
+                    let mut collected = with_sub_selection_sets(field_nodes, |sub_sets| {
+                        collect_compiled_fields(ctx, object_type, sub_sets)
+                    });
+                    precompile_object_children(ctx, &mut collected, 8);
+                    let mode =
+                        classify_owned_parent_mode(&collected, !ctx.instrumentations.is_empty());
+                    let has_custom = has_any_custom_resolver(&collected);
+                    CompiledItemPlanInner::Object {
+                        item_non_null,
+                        object_type,
+                        collected,
+                        mode,
+                        has_custom,
+                    }
+                }
+                TypeDef::Scalar(_) | TypeDef::Enum(_) => CompiledItemPlanInner::Leaf {
+                    item_non_null,
+                    type_def,
+                },
+                _ => CompiledItemPlanInner::General {
+                    pre_resolved: Some(type_def),
+                },
+            });
+        }
+        Self(CompiledItemPlanInner::General { pre_resolved: None })
+    }
+}
+
+/// Completed items of one non-spine stream batch (or initial list prefix).
+pub(crate) struct StreamItemsCompleted {
+    pub(crate) items: Vec<Value>,
+    /// Absolute list index of the first item that failed with a non-null error
+    /// bubbling out of it (`items` holds every item before it).
+    pub(crate) failed_at: Option<usize>,
+}
+
+/// Complete a batch of non-spine streamed list items starting at `start_index`,
+/// reusing `plan` across items and batches and avoiding per-item future boxing
+/// and path allocations when items complete synchronously.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(crate) fn complete_stream_items_step<'a>(
+    ctx: &'a ExecCtx<'a>,
+    plan: &'a CompiledItemPlan<'a>,
+    item_type: &'a TypeRef,
+    parent_type_name: &'a str,
+    field_name: &'a str,
+    field_nodes: &'a [&'a ast::Field],
+    path: &'a [PathSegment],
+    start_index: usize,
+    mut raw: Vec<Value>,
+) -> StepResult<'a, StreamItemsCompleted> {
+    if raw.is_empty() {
+        return StepResult::Ready(StreamItemsCompleted {
+            items: raw,
+            failed_at: None,
+        });
+    }
+
+    let saved = saved_segments(path);
+    let mut active_buf = if !ctx.instrumentations.is_empty()
+        || (raw.len() > 1
+            && matches!(
+                plan.0,
+                CompiledItemPlanInner::Object {
+                    has_custom: true,
+                    ..
+                }
+            )) {
+        Some(ActivePathBuf::from_saved(&saved))
+    } else {
+        None
+    };
+    let mut loop_path = if let Some(buf) = active_buf.as_mut() {
+        ExecPath::Active(buf)
+    } else {
+        ExecPath::Lazy(PathNode::Saved(saved.as_slice()))
+    };
+
+    match &plan.0 {
+        CompiledItemPlanInner::Leaf {
+            item_non_null,
+            type_def,
+        } => {
+            for (i, slot) in raw.iter_mut().enumerate() {
+                let item = std::mem::replace(slot, Value::Null);
+                let abs_idx = start_index + i;
+                if item.is_null() {
+                    if *item_non_null {
+                        loop_path.with_index(abs_idx, |item_path| {
+                            push_non_null_error(
+                                ctx,
+                                parent_type_name,
+                                field_name,
+                                field_nodes[0].span,
+                                item_path.to_vec(),
+                            );
+                        });
+                        raw.truncate(i);
+                        return StepResult::Ready(StreamItemsCompleted {
+                            items: raw,
+                            failed_at: Some(abs_idx),
+                        });
+                    }
+                    continue;
+                }
+                match serialize_leaf_value_owned(type_def, item) {
+                    Ok(val) => *slot = val,
+                    Err(err) => {
+                        loop_path.with_index(abs_idx, |item_path| {
+                            ctx.push_error(err.into_graphql_error(
+                                ctx.location(field_nodes[0].span),
+                                item_path.to_vec(),
+                            ));
+                        });
+                        if *item_non_null {
+                            raw.truncate(i);
+                            return StepResult::Ready(StreamItemsCompleted {
+                                items: raw,
+                                failed_at: Some(abs_idx),
+                            });
+                        }
+                    }
+                }
+            }
+            StepResult::Ready(StreamItemsCompleted {
+                items: raw,
+                failed_at: None,
+            })
+        }
+        CompiledItemPlanInner::Object {
+            item_non_null,
+            object_type,
+            collected,
+            mode,
+            ..
+        } => {
+            let mut first_failed: Option<usize> = None;
+            let mut pending_slots: Vec<usize> = Vec::new();
+            let mut pending_futs: Vec<BoxFuture<'a, Result<Value, NullBubble>>> = Vec::new();
+            for (i, slot) in raw.iter_mut().enumerate() {
+                let item = std::mem::replace(slot, Value::Null);
+                let abs_idx = start_index + i;
+                let step = loop_path.with_index(abs_idx, |item_path| {
+                    if item.is_null() {
+                        if *item_non_null {
+                            push_non_null_error(
+                                ctx,
+                                parent_type_name,
+                                field_name,
+                                field_nodes[0].span,
+                                item_path.to_vec(),
+                            );
+                            return StepResult::Ready(Err(NullBubble));
+                        }
+                        return StepResult::Ready(Ok(Value::Null));
+                    }
+                    execute_compiled_fields_step(
+                        ctx,
+                        object_type,
+                        ValueInput::Owned(item),
+                        collected,
+                        *mode,
+                        item_path,
+                        false,
+                    )
+                });
+                match step {
+                    StepResult::Ready(Ok(val)) => *slot = val,
+                    StepResult::Ready(Err(NullBubble)) => {
+                        if *item_non_null {
+                            first_failed = Some(i);
+                            break;
+                        }
+                    }
+                    StepResult::Pending(fut) => {
+                        pending_slots.push(i);
+                        pending_futs.push(fut);
+                    }
+                }
+            }
+            finalize_stream_items(
+                raw,
+                start_index,
+                first_failed,
+                *item_non_null,
+                pending_slots,
+                pending_futs,
+            )
+        }
+        CompiledItemPlanInner::General { pre_resolved } => {
+            let mut first_failed: Option<usize> = None;
+            let mut pending_slots: Vec<usize> = Vec::new();
+            let mut pending_futs: Vec<BoxFuture<'a, Result<Value, NullBubble>>> = Vec::new();
+            for (i, slot) in raw.iter_mut().enumerate() {
+                let item = std::mem::replace(slot, Value::Null);
+                let abs_idx = start_index + i;
+                let step = loop_path.with_index(abs_idx, |item_path| {
+                    complete_value_step(
+                        ctx,
+                        item_type,
+                        parent_type_name,
+                        field_name,
+                        field_nodes,
+                        *pre_resolved,
+                        None,
+                        item_path,
+                        ValueInput::Owned(item),
+                    )
+                });
+                match step {
+                    StepResult::Ready(Ok(val)) => *slot = val,
+                    StepResult::Ready(Err(NullBubble)) => {
+                        first_failed = Some(i);
+                        break;
+                    }
+                    StepResult::Pending(fut) => {
+                        pending_slots.push(i);
+                        pending_futs.push(fut);
+                    }
+                }
+            }
+            // `complete_value_step` already turns nullable item bubbles into `Ok(Value::Null)`.
+            finalize_stream_items(
+                raw,
+                start_index,
+                first_failed,
+                true,
+                pending_slots,
+                pending_futs,
+            )
+        }
+    }
+}
+
+fn finalize_stream_items(
+    mut raw: Vec<Value>,
+    start_index: usize,
+    first_failed: Option<usize>,
+    fail_on_bubble: bool,
+    pending_slots: Vec<usize>,
+    pending_futs: Vec<BoxFuture<'_, Result<Value, NullBubble>>>,
+) -> StepResult<'_, StreamItemsCompleted> {
+    if pending_futs.is_empty() {
+        if let Some(fail_i) = first_failed {
+            raw.truncate(fail_i);
+            return StepResult::Ready(StreamItemsCompleted {
+                items: raw,
+                failed_at: Some(start_index + fail_i),
+            });
+        }
+        return StepResult::Ready(StreamItemsCompleted {
+            items: raw,
+            failed_at: None,
+        });
+    }
+    StepResult::Pending(Box::pin(async move {
+        let results = JoinAll::new(pending_futs).await;
+        let mut fail_rel = first_failed;
+        for (slot_i, res) in pending_slots.into_iter().zip(results) {
+            match res {
+                Ok(val) => raw[slot_i] = val,
+                Err(NullBubble) => {
+                    if fail_on_bubble {
+                        fail_rel = Some(fail_rel.map_or(slot_i, |cur| cur.min(slot_i)));
+                    } else {
+                        raw[slot_i] = Value::Null;
+                    }
+                }
+            }
+        }
+        if let Some(fail_i) = fail_rel {
+            raw.truncate(fail_i);
+            StreamItemsCompleted {
+                items: raw,
+                failed_at: Some(start_index + fail_i),
+            }
+        } else {
+            StreamItemsCompleted {
+                items: raw,
+                failed_at: None,
+            }
+        }
+    }))
+}
+
 /// Execute one response field of `parent_type` (all of its merged `nodes`)
 /// against `parent_value` with the general executor, at the response
 /// `path` of the field itself: the incremental executor hands every field
@@ -5450,10 +5792,10 @@ pub(crate) async fn delegate_field<'a>(
     for node in &nodes[1..] {
         cf.nodes.push(node);
     }
-    let segments = borrowed_segments(path);
+    let saved = saved_segments(path);
     let mut detached: Option<PendingDetachedField<'a>> = None;
     let step = if ctx.instrumentations.is_empty() {
-        let mut exec_path = ExecPath::Lazy(PathNode::Saved(&segments));
+        let mut exec_path = ExecPath::Lazy(PathNode::Saved(saved.as_slice()));
         execute_field_step(
             ctx,
             parent_type,
@@ -5463,13 +5805,7 @@ pub(crate) async fn delegate_field<'a>(
             &mut detached,
         )
     } else {
-        let mut active = ActivePathBuf::with_capacity(segments.len().max(8));
-        for seg in &segments {
-            match *seg {
-                BorrowedPathSeg::Field(name) => active.push_field(name),
-                BorrowedPathSeg::Index(idx) => active.push_index(idx),
-            }
-        }
+        let mut active = ActivePathBuf::from_saved(&saved);
         let mut exec_path = ExecPath::Active(&mut active);
         execute_field_step(
             ctx,
@@ -5506,9 +5842,9 @@ pub(crate) async fn delegate_complete_value<'a>(
     path: &'a [PathSegment],
     value: Value,
 ) -> Result<Value, NullBubble> {
-    let segments = borrowed_segments(path);
+    let saved = saved_segments(path);
     let step = if ctx.instrumentations.is_empty() {
-        let mut exec_path = ExecPath::Lazy(PathNode::Saved(&segments));
+        let mut exec_path = ExecPath::Lazy(PathNode::Saved(saved.as_slice()));
         complete_value_step(
             ctx,
             return_type,
@@ -5521,13 +5857,7 @@ pub(crate) async fn delegate_complete_value<'a>(
             ValueInput::Owned(value),
         )
     } else {
-        let mut active = ActivePathBuf::with_capacity(segments.len().max(8));
-        for seg in &segments {
-            match *seg {
-                BorrowedPathSeg::Field(name) => active.push_field(name),
-                BorrowedPathSeg::Index(idx) => active.push_index(idx),
-            }
-        }
+        let mut active = ActivePathBuf::from_saved(&saved);
         let mut exec_path = ExecPath::Active(&mut active);
         complete_value_step(
             ctx,
