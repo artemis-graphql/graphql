@@ -12,17 +12,6 @@
 
 use std::collections::HashSet;
 
-/// Rust keywords (strict, reserved and edition-specific, through the 2024
-/// edition), which need a raw identifier (`r#type`) as a field or method
-/// name.
-const KEYWORDS: &[&str] = &[
-    "abstract", "as", "async", "await", "become", "box", "break", "const", "continue", "crate",
-    "do", "dyn", "else", "enum", "extern", "false", "final", "fn", "for", "gen", "if", "impl",
-    "in", "let", "loop", "macro", "match", "mod", "move", "mut", "override", "priv", "pub", "ref",
-    "return", "self", "Self", "static", "struct", "super", "trait", "true", "try", "type",
-    "typeof", "unsafe", "unsized", "use", "virtual", "where", "while", "yield",
-];
-
 /// Keywords that cannot be raw identifiers; they get a trailing `_`.
 const NOT_RAW: &[&str] = &["self", "Self", "super", "crate"];
 
@@ -33,38 +22,131 @@ const NOT_RAW: &[&str] = &["self", "Self", "super", "crate"];
 /// assert!(!artemis_codegenerator::naming::is_keyword("kind"));
 /// ```
 pub fn is_keyword(word: &str) -> bool {
-    KEYWORDS.contains(&word)
+    matches!(
+        word,
+        "abstract"
+            | "as"
+            | "async"
+            | "await"
+            | "become"
+            | "box"
+            | "break"
+            | "const"
+            | "continue"
+            | "crate"
+            | "do"
+            | "dyn"
+            | "else"
+            | "enum"
+            | "extern"
+            | "false"
+            | "final"
+            | "fn"
+            | "for"
+            | "gen"
+            | "if"
+            | "impl"
+            | "in"
+            | "let"
+            | "loop"
+            | "macro"
+            | "match"
+            | "mod"
+            | "move"
+            | "mut"
+            | "override"
+            | "priv"
+            | "pub"
+            | "ref"
+            | "return"
+            | "self"
+            | "Self"
+            | "static"
+            | "struct"
+            | "super"
+            | "trait"
+            | "true"
+            | "try"
+            | "type"
+            | "typeof"
+            | "unsafe"
+            | "unsized"
+            | "use"
+            | "virtual"
+            | "where"
+            | "while"
+            | "yield"
+    )
 }
 
-/// Split a GraphQL name into words: at underscores, at a lower-case letter
-/// or digit followed by an upper-case letter, and before the last capital
-/// of an acronym followed by a lower-case letter (`HTTPStatus` → `HTTP`,
-/// `Status`). Leading underscores are returned separately.
-fn words(name: &str) -> (usize, Vec<String>) {
-    let leading = name.len() - name.trim_start_matches('_').len();
-    let chars: Vec<char> = name[leading..].chars().collect();
-    let mut words = Vec::new();
-    let mut current = String::new();
-    for (i, &c) in chars.iter().enumerate() {
-        if c == '_' {
-            if !current.is_empty() {
-                words.push(std::mem::take(&mut current));
+/// Call `emit` for each word of `name` without intermediate allocations:
+/// splits at underscores, at a lower-case letter or digit followed by an
+/// upper-case letter, and before the last capital of an acronym followed
+/// by a lower-case letter (`HTTPStatus` → `HTTP`, `Status`).
+fn for_each_word(name: &str, mut emit: impl FnMut(&str)) {
+    let rest = name.trim_start_matches('_');
+    if rest.is_ascii() {
+        let bytes = rest.as_bytes();
+        let mut start = 0;
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'_' {
+                if start < i {
+                    emit(&rest[start..i]);
+                }
+                i += 1;
+                start = i;
+                continue;
             }
+            if b.is_ascii_uppercase() && start < i {
+                let prev = bytes[i - 1];
+                let next_lower = bytes.get(i + 1).is_some_and(u8::is_ascii_lowercase);
+                if prev.is_ascii_lowercase()
+                    || prev.is_ascii_digit()
+                    || (prev.is_ascii_uppercase() && next_lower)
+                {
+                    emit(&rest[start..i]);
+                    start = i;
+                }
+            }
+            i += 1;
+        }
+        if start < bytes.len() {
+            emit(&rest[start..]);
+        }
+        return;
+    }
+    let chars: Vec<(usize, char)> = rest.char_indices().collect();
+    let mut start = 0;
+    for (idx, &(byte_pos, c)) in chars.iter().enumerate() {
+        if c == '_' {
+            if start < byte_pos {
+                emit(&rest[start..byte_pos]);
+            }
+            start = byte_pos + c.len_utf8();
             continue;
         }
-        if c.is_uppercase() && !current.is_empty() {
-            let prev = chars[i - 1];
-            let next_lower = chars.get(i + 1).is_some_and(|n| n.is_lowercase());
+        if c.is_uppercase() && start < byte_pos {
+            let prev = chars[idx - 1].1;
+            let next_lower = chars.get(idx + 1).is_some_and(|&(_, n)| n.is_lowercase());
             if prev.is_lowercase() || prev.is_ascii_digit() || (prev.is_uppercase() && next_lower) {
-                words.push(std::mem::take(&mut current));
+                emit(&rest[start..byte_pos]);
+                start = byte_pos;
             }
         }
-        current.push(c);
     }
-    if !current.is_empty() {
-        words.push(current);
+    if start < rest.len() {
+        emit(&rest[start..]);
     }
-    (leading, words)
+}
+
+#[cfg(test)]
+fn words(name: &str) -> (usize, Vec<String>) {
+    let leading = name.len() - name.trim_start_matches('_').len();
+    let mut out = Vec::new();
+    for_each_word(name, |w| out.push(w.to_owned()));
+    (leading, out)
 }
 
 /// `UpperCamelCase` for types and enum variants.
@@ -78,18 +160,27 @@ fn words(name: &str) -> (usize, Vec<String>) {
 /// assert_eq!(pascal_case("Domain0Entity"), "Domain0Entity");
 /// ```
 pub fn pascal_case(name: &str) -> String {
-    let (_, words) = words(name);
     let mut out = String::with_capacity(name.len());
-    for word in words {
-        let mut chars = word.chars();
-        if let Some(first) = chars.next() {
-            out.extend(first.to_uppercase());
-            out.extend(chars.flat_map(char::to_lowercase));
+    for_each_word(name, |word| {
+        if word.is_ascii() {
+            let bytes = word.as_bytes();
+            if let Some((&first, tail)) = bytes.split_first() {
+                out.push(first.to_ascii_uppercase() as char);
+                for &b in tail {
+                    out.push(b.to_ascii_lowercase() as char);
+                }
+            }
+        } else {
+            let mut chars = word.chars();
+            if let Some(first) = chars.next() {
+                out.extend(first.to_uppercase());
+                out.extend(chars.flat_map(char::to_lowercase));
+            }
         }
-    }
+    });
     if out.is_empty() {
         out.push_str("Value");
-    } else if out.starts_with(|c: char| c.is_ascii_digit()) {
+    } else if out.as_bytes()[0].is_ascii_digit() {
         out.insert(0, 'N');
     }
     out
@@ -108,17 +199,22 @@ pub fn pascal_case(name: &str) -> String {
 /// assert_eq!(snake_case("_internal"), "internal");
 /// ```
 pub fn snake_case(name: &str) -> String {
-    let (_, words) = words(name);
     let mut out = String::with_capacity(name.len() + 4);
-    for (i, word) in words.iter().enumerate() {
-        if i > 0 {
+    for_each_word(name, |word| {
+        if !out.is_empty() {
             out.push('_');
         }
-        out.extend(word.chars().flat_map(char::to_lowercase));
-    }
+        if word.is_ascii() {
+            for &b in word.as_bytes() {
+                out.push(b.to_ascii_lowercase() as char);
+            }
+        } else {
+            out.extend(word.chars().flat_map(char::to_lowercase));
+        }
+    });
     if out.is_empty() {
         "value".clone_into(&mut out);
-    } else if out.starts_with(|c: char| c.is_ascii_digit()) {
+    } else if out.as_bytes()[0].is_ascii_digit() {
         out.insert(0, '_');
     }
     out

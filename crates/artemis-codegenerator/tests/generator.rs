@@ -176,9 +176,9 @@ fn configuration_maps_types_scalars_and_fields() {
     );
     // `resolve` moves a field to the trait; `property` keeps one with
     // arguments on the struct, served by the default resolver.
-    assert!(
-        code.contains("fn title(&self, ctx: &Ctx<'_>, parent: WebPage) -> Result<String, Error>;")
-    );
+    assert!(code.contains(
+        "fn title(&self, ctx: &Ctx<'_>, parent: WebPageRef<'_>) -> Result<String, Error>;"
+    ));
     assert!(code.contains("pub links: Vec<WebPage>,"));
     assert!(
         code.contains(r#".default_resolver("Page", "links")"#),

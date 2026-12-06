@@ -39,7 +39,7 @@ pub struct CaseStudy {
 
 impl IntoValue for CaseStudy {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("caseNumber", self.case_number.into_value()),
             ("description", self.description.into_value()),
         ])
@@ -71,7 +71,7 @@ pub struct DeprecatedProduct {
 
 impl IntoValue for DeprecatedProduct {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("sku", self.sku.into_value()),
             ("package", self.package.into_value()),
             ("reason", self.reason.into_value()),
@@ -103,7 +103,7 @@ pub struct Inventory {
 
 impl IntoValue for Inventory {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("deprecatedProducts", self.deprecated_products.into_value()),
         ])
@@ -143,7 +143,7 @@ pub struct Product {
 
 impl IntoValue for Product {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("sku", self.sku.into_value()),
             ("package", self.package.into_value()),
@@ -185,7 +185,7 @@ pub struct ProductDimension {
 
 impl IntoValue for ProductDimension {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("size", self.size.into_value()),
             ("weight", self.weight.into_value()),
             ("unit", self.unit.into_value()),
@@ -215,7 +215,10 @@ pub struct ProductResearch {
 
 impl IntoValue for ProductResearch {
     fn into_value(self) -> Value {
-        Value::object([("study", self.study.into_value()), ("outcome", self.outcome.into_value())])
+        Value::object_unique([
+            ("study", self.study.into_value()),
+            ("outcome", self.outcome.into_value()),
+        ])
     }
 }
 
@@ -238,7 +241,7 @@ pub struct ProductVariation {
 
 impl IntoValue for ProductVariation {
     fn into_value(self) -> Value {
-        Value::object([("id", self.id.into_value())])
+        Value::object_unique([("id", self.id.into_value())])
     }
 }
 
@@ -268,7 +271,7 @@ pub struct User {
 
 impl IntoValue for User {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("averageProductsCreatedPerYear", self.average_products_created_per_year.into_value()),
             ("email", self.email.into_value()),
             ("name", self.name.into_value()),
@@ -674,8 +677,7 @@ where
     R: InventoryEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Inventory", move |ctx, representation| {
-        let key = InventoryKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, InventoryKey::from_representation(&representation)?)
     })
 }
 
@@ -685,8 +687,7 @@ where
     R: ProductEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Product", move |ctx, representation| {
-        let key = ProductKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, ProductKey::from_representation(&representation)?)
     })
 }
 
@@ -699,8 +700,7 @@ where
     R: ProductResearchEntity + Send + Sync + 'static,
 {
     builder.entity_fn("ProductResearch", move |ctx, representation| {
-        let key = ProductResearchKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, ProductResearchKey::from_representation(&representation)?)
     })
 }
 
@@ -710,17 +710,14 @@ pub fn register_query<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBui
 where
     R: QueryResolvers + Send + Sync + 'static,
 {
-    let builder = builder.resolver("Query", "product", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryProductArgs::from_ctx(&ctx)?;
-            resolvers.product(&ctx, args)
-        }
-    });
-    builder.resolver("Query", "deprecatedProduct", move |ctx| {
-        let args = QueryDeprecatedProductArgs::from_ctx(&ctx)?;
-        resolvers.deprecated_product(&ctx, args)
-    })
+    builder
+        .resolver("Query", "product", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.product(&ctx, QueryProductArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "deprecatedProduct", move |ctx| {
+            resolvers.deprecated_product(&ctx, QueryDeprecatedProductArgs::from_ctx(&ctx)?)
+        })
 }
 
 /// Register the resolvers of [`UserEntity`] with `builder`.
@@ -758,10 +755,11 @@ fn key_field<T: FromValue>(
     type_name: &str,
     field: &str,
 ) -> Result<T, Error> {
-    if object.contains_key(field) {
-        input_field(object, type_name, field)
-    } else {
-        Err(missing_key(type_name))
+    match object.get(field) {
+        Some(v) => T::from_value(v).map_err(|e| {
+            Error::new(format!("{type_name}.{field}: {e}")).with_code(codes::BAD_USER_INPUT)
+        }),
+        None => Err(missing_key(type_name)),
     }
 }
 

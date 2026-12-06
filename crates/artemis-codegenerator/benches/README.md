@@ -15,18 +15,23 @@ byte-identical responses without errors for every workload.
 
 ## What the runtime comparison measures
 
-Both sides make the same builder calls (`resolver`, `resolver_async`,
-`entity_fn_async`) over the same typed store and dataloaders; the
-generated side is the checked-in `tests/snapshots/bench_runtime.rs`. The
-difference is the typed layer, and it is not zero:
+Both sides make the same builder calls (`resolver`, `resolver_async` /
+`try_resolver_async`, `entity_fn_async` / `try_entity_fn_async`) over
+the same typed store and dataloaders; the generated side is the
+checked-in `tests/snapshots/bench_runtime.rs`. The difference is the
+typed layer:
 
-- **Typed parents.** A resolver method receives its parent decoded into
-  the generated struct, every field of it: for `Product.label` that is
-  4 fields (3 strings) where the dynamic resolver reads the 2 it needs.
-  Per call: +2 allocations here.
+- **Borrowed typed parents.** A resolver method receives a lightweight
+  `Copy` view (`{Type}Ref<'_>`) wrapping the parent `OrderedMap`, reading
+  fields on demand — borrowing `&str`/`&Value` via `input_field_ref` with
+  zero allocations, decoding primitives/enums in place, and avoiding
+  decoding unused fields (or `TryFrom<{Type}Ref<'_>>` when the full
+  owned struct is needed).
 - **Boxed async futures.** An async method returns `ResolverFuture<T>`,
   a `Pin<Box<dyn Future>>` (see the crate docs for why): +1 allocation
-  per async call.
+  per async call, while `try_resolver_async` / `try_entity_fn_async`
+  avoid an extra wrapper future around fallible sync setup.
 - **Arguments and results** decode and encode through structs instead of
-  values; for root fields this is at parity (the dynamic side clones the
-  filter value, the generated side decodes it into `ProductFilter`).
+  raw `Value`s; generated structs build `Value::Object` via
+  `Value::object_unique` (skipping per-field duplicate-key scans) and
+  apply input defaults directly via `input_field_or_else`.

@@ -37,7 +37,7 @@ pub struct T {
 
 impl IntoValue for T {
     fn into_value(self) -> Value {
-        Value::object([("id", self.id.into_value())])
+        Value::object_unique([("id", self.id.into_value())])
     }
 }
 
@@ -115,8 +115,7 @@ where
     R: TEntity + Send + Sync + 'static,
 {
     builder.entity_fn("T", move |ctx, representation| {
-        let key = TKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, TKey::from_representation(&representation)?)
     })
 }
 
@@ -140,10 +139,11 @@ fn key_field<T: FromValue>(
     type_name: &str,
     field: &str,
 ) -> Result<T, Error> {
-    if object.contains_key(field) {
-        input_field(object, type_name, field)
-    } else {
-        Err(missing_key(type_name))
+    match object.get(field) {
+        Some(v) => T::from_value(v).map_err(|e| {
+            Error::new(format!("{type_name}.{field}: {e}")).with_code(codes::BAD_USER_INPUT)
+        }),
+        None => Err(missing_key(type_name)),
     }
 }
 

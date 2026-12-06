@@ -20,8 +20,9 @@
 
 use std::sync::Arc;
 use artemis_server::{
-    Ctx, EntityCtx, Error, FromValue, IntoValue, OrderedMap, Registration, Representation,
-    ServerBuilder, Value, codes, enum_value, input_field, input_object, unknown_enum_value,
+    Ctx, EntityCtx, Error, FromValue, FromValueRef, IntoValue, OrderedMap, Registration,
+    Representation, ServerBuilder, Value, codes, enum_value, input_field, input_field_ref,
+    input_object, unknown_enum_value,
 };
 
 // ----------------------------------------------------------------------
@@ -96,8 +97,8 @@ pub enum ProductLookup {
 impl IntoValue for ProductLookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Sku(v) => Value::object([("sku", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Sku(v) => Value::object_unique([("sku", v.into_value())]),
         }
     }
 }
@@ -131,7 +132,7 @@ pub struct Money {
 
 impl IntoValue for Money {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("amount", self.amount.into_value()),
             ("currency", self.currency.into_value()),
             ("formatted", self.formatted.into_value()),
@@ -171,7 +172,7 @@ pub struct Product {
 
 impl IntoValue for Product {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("sku", self.sku.into_value()),
             ("title", self.title.into_value()),
@@ -184,7 +185,65 @@ impl IntoValue for Product {
 
 impl FromValue for Product {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Product")?;
+        Self::try_from(ProductRef::from_value_ref(value)?)
+    }
+}
+
+/// A borrowed view of a [`Product`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct ProductRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> ProductRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Product", "id")
+    }
+
+    /// Read the field `sku`.
+    pub fn sku(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Product", "sku")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Product", "title")
+    }
+
+    /// Read the field `description`.
+    pub fn description(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Product", "description")
+    }
+
+    /// Read the field `inStock`.
+    pub fn in_stock(self) -> Result<bool, Error> {
+        input_field(self.object, "Product", "inStock")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Product", "createdAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for ProductRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Product")? })
+    }
+}
+
+impl<'a> From<ProductRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: ProductRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl TryFrom<ProductRef<'_>> for Product {
+    type Error = Error;
+
+    fn try_from(value: ProductRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
         Ok(Self {
             id: input_field(object, "Product", "id")?,
             sku: input_field(object, "Product", "sku")?,
@@ -237,7 +296,7 @@ impl FromValue for Node {
         let object = input_object(value, "Node")?;
         match object.get("__typename").and_then(Value::as_str) {
             Some("Product") => Product::from_value(value).map(Self::Product),
-            other => Err(Error::internal_message(format!("{other:?} is not a type of Node"))),
+            other => Err(unknown_abstract_type("Node", other)),
         }
     }
 }
@@ -343,7 +402,12 @@ impl QueryProductsArgs {
 /// Resolvers of `Product`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait ProductResolvers {
     /// Resolves `Product.price: Money!`.
-    fn price(&self, ctx: &Ctx<'_>, parent: Product, args: ProductPriceArgs) -> Result<Money, Error>;
+    fn price(
+        &self,
+        ctx: &Ctx<'_>,
+        parent: ProductRef<'_>,
+        args: ProductPriceArgs,
+    ) -> Result<Money, Error>;
 }
 
 /// The reference resolver of entity `Product`: resolves `_entities` representations of it by key. Return `None` for an entity that does not exist.
@@ -437,7 +501,7 @@ where
     R: ProductResolvers + Send + Sync + 'static,
 {
     builder.resolver("Product", "price", move |ctx| {
-        let parent = Product::from_value(ctx.parent())?;
+        let parent = ProductRef::from_value_ref(ctx.parent())?;
         let args = ProductPriceArgs::from_ctx(&ctx)?;
         resolvers.price(&ctx, parent, args)
     })
@@ -449,8 +513,7 @@ where
     R: ProductEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Product", move |ctx, representation| {
-        let key = ProductKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, ProductKey::from_representation(&representation)?)
     })
 }
 
@@ -459,17 +522,14 @@ pub fn register_query<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBui
 where
     R: QueryResolvers + Send + Sync + 'static,
 {
-    let builder = builder.resolver("Query", "product", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryProductArgs::from_ctx(&ctx)?;
-            resolvers.product(&ctx, args)
-        }
-    });
-    builder.resolver("Query", "products", move |ctx| {
-        let args = QueryProductsArgs::from_ctx(&ctx)?;
-        resolvers.products(&ctx, args)
-    })
+    builder
+        .resolver("Query", "product", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.product(&ctx, QueryProductArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "products", move |ctx| {
+            resolvers.products(&ctx, QueryProductsArgs::from_ctx(&ctx)?)
+        })
 }
 
 /// Everything as one [`Registration`]: the schema ([`register_schema`]) and every resolver of `resolvers`.
@@ -498,16 +558,23 @@ fn with_typename(value: Value, typename: &str) -> Value {
     }
 }
 
+/// The error for an interface or union value whose `__typename` is not a member.
+#[cold]
+fn unknown_abstract_type(type_name: &str, found: Option<&str>) -> Error {
+    Error::internal_message(format!("{found:?} is not a type of {type_name}"))
+}
+
 /// Key field `field`: present (even when nullable) and of the right type.
 fn key_field<T: FromValue>(
     object: &OrderedMap<String, Value>,
     type_name: &str,
     field: &str,
 ) -> Result<T, Error> {
-    if object.contains_key(field) {
-        input_field(object, type_name, field)
-    } else {
-        Err(missing_key(type_name))
+    match object.get(field) {
+        Some(v) => T::from_value(v).map_err(|e| {
+            Error::new(format!("{type_name}.{field}: {e}")).with_code(codes::BAD_USER_INPUT)
+        }),
+        None => Err(missing_key(type_name)),
     }
 }
 

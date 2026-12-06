@@ -20,8 +20,9 @@
 
 use std::sync::Arc;
 use artemis_server::{
-    Ctx, EntityCtx, Error, FromValue, IntoValue, OrderedMap, Registration, Representation,
-    ServerBuilder, Value, codes, enum_value, input_field, input_object, unknown_enum_value,
+    Ctx, EntityCtx, Error, FromValue, FromValueRef, IntoValue, OrderedMap, Registration,
+    Representation, ServerBuilder, Value, codes, enum_value, input_field, input_field_or_else,
+    input_field_ref, input_object, unknown_enum_value,
 };
 
 // ----------------------------------------------------------------------
@@ -1092,7 +1093,7 @@ pub struct Domain0Filter {
 
 impl IntoValue for Domain0Filter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("statuses", self.statuses.into_value()),
             ("search", self.search.into_value()),
             ("minScore", self.min_score.into_value()),
@@ -1106,11 +1107,11 @@ impl FromValue for Domain0Filter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain0Filter")?;
         Ok(Self {
-            statuses: input_field_or_default(object, "Domain0Filter", "statuses", || Value::List(vec![Value::Enum("ACTIVE".to_owned())]))?,
+            statuses: input_field_or_else(object, "Domain0Filter", "statuses", || Some(vec![Domain0Status::Active]))?,
             search: input_field(object, "Domain0Filter", "search")?,
-            min_score: input_field_or_default(object, "Domain0Filter", "minScore", || Value::Float(0.0))?,
-            limit: input_field_or_default(object, "Domain0Filter", "limit", || Value::Int(25))?,
-            include_archived: input_field_or_default(object, "Domain0Filter", "includeArchived", || Value::Boolean(false))?,
+            min_score: input_field_or_else(object, "Domain0Filter", "minScore", || Some(0.0))?,
+            limit: input_field_or_else(object, "Domain0Filter", "limit", || Some(25))?,
+            include_archived: input_field_or_else(object, "Domain0Filter", "includeArchived", || Some(false))?,
         })
     }
 }
@@ -1127,8 +1128,8 @@ pub enum Domain0Lookup {
 impl IntoValue for Domain0Lookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Slug(v) => Value::object([("slug", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Slug(v) => Value::object_unique([("slug", v.into_value())]),
         }
     }
 }
@@ -1170,7 +1171,7 @@ pub struct Domain10Filter {
 
 impl IntoValue for Domain10Filter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("statuses", self.statuses.into_value()),
             ("search", self.search.into_value()),
             ("minScore", self.min_score.into_value()),
@@ -1184,11 +1185,11 @@ impl FromValue for Domain10Filter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain10Filter")?;
         Ok(Self {
-            statuses: input_field_or_default(object, "Domain10Filter", "statuses", || Value::List(vec![Value::Enum("ACTIVE".to_owned())]))?,
+            statuses: input_field_or_else(object, "Domain10Filter", "statuses", || Some(vec![Domain10Status::Active]))?,
             search: input_field(object, "Domain10Filter", "search")?,
-            min_score: input_field_or_default(object, "Domain10Filter", "minScore", || Value::Float(0.0))?,
-            limit: input_field_or_default(object, "Domain10Filter", "limit", || Value::Int(25))?,
-            include_archived: input_field_or_default(object, "Domain10Filter", "includeArchived", || Value::Boolean(false))?,
+            min_score: input_field_or_else(object, "Domain10Filter", "minScore", || Some(0.0))?,
+            limit: input_field_or_else(object, "Domain10Filter", "limit", || Some(25))?,
+            include_archived: input_field_or_else(object, "Domain10Filter", "includeArchived", || Some(false))?,
         })
     }
 }
@@ -1205,8 +1206,8 @@ pub enum Domain10Lookup {
 impl IntoValue for Domain10Lookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Slug(v) => Value::object([("slug", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Slug(v) => Value::object_unique([("slug", v.into_value())]),
         }
     }
 }
@@ -1248,7 +1249,7 @@ pub struct Domain11Filter {
 
 impl IntoValue for Domain11Filter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("statuses", self.statuses.into_value()),
             ("search", self.search.into_value()),
             ("minScore", self.min_score.into_value()),
@@ -1262,11 +1263,11 @@ impl FromValue for Domain11Filter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain11Filter")?;
         Ok(Self {
-            statuses: input_field_or_default(object, "Domain11Filter", "statuses", || Value::List(vec![Value::Enum("ACTIVE".to_owned())]))?,
+            statuses: input_field_or_else(object, "Domain11Filter", "statuses", || Some(vec![Domain11Status::Active]))?,
             search: input_field(object, "Domain11Filter", "search")?,
-            min_score: input_field_or_default(object, "Domain11Filter", "minScore", || Value::Float(0.0))?,
-            limit: input_field_or_default(object, "Domain11Filter", "limit", || Value::Int(25))?,
-            include_archived: input_field_or_default(object, "Domain11Filter", "includeArchived", || Value::Boolean(false))?,
+            min_score: input_field_or_else(object, "Domain11Filter", "minScore", || Some(0.0))?,
+            limit: input_field_or_else(object, "Domain11Filter", "limit", || Some(25))?,
+            include_archived: input_field_or_else(object, "Domain11Filter", "includeArchived", || Some(false))?,
         })
     }
 }
@@ -1283,8 +1284,8 @@ pub enum Domain11Lookup {
 impl IntoValue for Domain11Lookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Slug(v) => Value::object([("slug", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Slug(v) => Value::object_unique([("slug", v.into_value())]),
         }
     }
 }
@@ -1326,7 +1327,7 @@ pub struct Domain12Filter {
 
 impl IntoValue for Domain12Filter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("statuses", self.statuses.into_value()),
             ("search", self.search.into_value()),
             ("minScore", self.min_score.into_value()),
@@ -1340,11 +1341,11 @@ impl FromValue for Domain12Filter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain12Filter")?;
         Ok(Self {
-            statuses: input_field_or_default(object, "Domain12Filter", "statuses", || Value::List(vec![Value::Enum("ACTIVE".to_owned())]))?,
+            statuses: input_field_or_else(object, "Domain12Filter", "statuses", || Some(vec![Domain12Status::Active]))?,
             search: input_field(object, "Domain12Filter", "search")?,
-            min_score: input_field_or_default(object, "Domain12Filter", "minScore", || Value::Float(0.0))?,
-            limit: input_field_or_default(object, "Domain12Filter", "limit", || Value::Int(25))?,
-            include_archived: input_field_or_default(object, "Domain12Filter", "includeArchived", || Value::Boolean(false))?,
+            min_score: input_field_or_else(object, "Domain12Filter", "minScore", || Some(0.0))?,
+            limit: input_field_or_else(object, "Domain12Filter", "limit", || Some(25))?,
+            include_archived: input_field_or_else(object, "Domain12Filter", "includeArchived", || Some(false))?,
         })
     }
 }
@@ -1361,8 +1362,8 @@ pub enum Domain12Lookup {
 impl IntoValue for Domain12Lookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Slug(v) => Value::object([("slug", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Slug(v) => Value::object_unique([("slug", v.into_value())]),
         }
     }
 }
@@ -1404,7 +1405,7 @@ pub struct Domain13Filter {
 
 impl IntoValue for Domain13Filter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("statuses", self.statuses.into_value()),
             ("search", self.search.into_value()),
             ("minScore", self.min_score.into_value()),
@@ -1418,11 +1419,11 @@ impl FromValue for Domain13Filter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain13Filter")?;
         Ok(Self {
-            statuses: input_field_or_default(object, "Domain13Filter", "statuses", || Value::List(vec![Value::Enum("ACTIVE".to_owned())]))?,
+            statuses: input_field_or_else(object, "Domain13Filter", "statuses", || Some(vec![Domain13Status::Active]))?,
             search: input_field(object, "Domain13Filter", "search")?,
-            min_score: input_field_or_default(object, "Domain13Filter", "minScore", || Value::Float(0.0))?,
-            limit: input_field_or_default(object, "Domain13Filter", "limit", || Value::Int(25))?,
-            include_archived: input_field_or_default(object, "Domain13Filter", "includeArchived", || Value::Boolean(false))?,
+            min_score: input_field_or_else(object, "Domain13Filter", "minScore", || Some(0.0))?,
+            limit: input_field_or_else(object, "Domain13Filter", "limit", || Some(25))?,
+            include_archived: input_field_or_else(object, "Domain13Filter", "includeArchived", || Some(false))?,
         })
     }
 }
@@ -1439,8 +1440,8 @@ pub enum Domain13Lookup {
 impl IntoValue for Domain13Lookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Slug(v) => Value::object([("slug", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Slug(v) => Value::object_unique([("slug", v.into_value())]),
         }
     }
 }
@@ -1482,7 +1483,7 @@ pub struct Domain14Filter {
 
 impl IntoValue for Domain14Filter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("statuses", self.statuses.into_value()),
             ("search", self.search.into_value()),
             ("minScore", self.min_score.into_value()),
@@ -1496,11 +1497,11 @@ impl FromValue for Domain14Filter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain14Filter")?;
         Ok(Self {
-            statuses: input_field_or_default(object, "Domain14Filter", "statuses", || Value::List(vec![Value::Enum("ACTIVE".to_owned())]))?,
+            statuses: input_field_or_else(object, "Domain14Filter", "statuses", || Some(vec![Domain14Status::Active]))?,
             search: input_field(object, "Domain14Filter", "search")?,
-            min_score: input_field_or_default(object, "Domain14Filter", "minScore", || Value::Float(0.0))?,
-            limit: input_field_or_default(object, "Domain14Filter", "limit", || Value::Int(25))?,
-            include_archived: input_field_or_default(object, "Domain14Filter", "includeArchived", || Value::Boolean(false))?,
+            min_score: input_field_or_else(object, "Domain14Filter", "minScore", || Some(0.0))?,
+            limit: input_field_or_else(object, "Domain14Filter", "limit", || Some(25))?,
+            include_archived: input_field_or_else(object, "Domain14Filter", "includeArchived", || Some(false))?,
         })
     }
 }
@@ -1517,8 +1518,8 @@ pub enum Domain14Lookup {
 impl IntoValue for Domain14Lookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Slug(v) => Value::object([("slug", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Slug(v) => Value::object_unique([("slug", v.into_value())]),
         }
     }
 }
@@ -1560,7 +1561,7 @@ pub struct Domain15Filter {
 
 impl IntoValue for Domain15Filter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("statuses", self.statuses.into_value()),
             ("search", self.search.into_value()),
             ("minScore", self.min_score.into_value()),
@@ -1574,11 +1575,11 @@ impl FromValue for Domain15Filter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain15Filter")?;
         Ok(Self {
-            statuses: input_field_or_default(object, "Domain15Filter", "statuses", || Value::List(vec![Value::Enum("ACTIVE".to_owned())]))?,
+            statuses: input_field_or_else(object, "Domain15Filter", "statuses", || Some(vec![Domain15Status::Active]))?,
             search: input_field(object, "Domain15Filter", "search")?,
-            min_score: input_field_or_default(object, "Domain15Filter", "minScore", || Value::Float(0.0))?,
-            limit: input_field_or_default(object, "Domain15Filter", "limit", || Value::Int(25))?,
-            include_archived: input_field_or_default(object, "Domain15Filter", "includeArchived", || Value::Boolean(false))?,
+            min_score: input_field_or_else(object, "Domain15Filter", "minScore", || Some(0.0))?,
+            limit: input_field_or_else(object, "Domain15Filter", "limit", || Some(25))?,
+            include_archived: input_field_or_else(object, "Domain15Filter", "includeArchived", || Some(false))?,
         })
     }
 }
@@ -1595,8 +1596,8 @@ pub enum Domain15Lookup {
 impl IntoValue for Domain15Lookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Slug(v) => Value::object([("slug", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Slug(v) => Value::object_unique([("slug", v.into_value())]),
         }
     }
 }
@@ -1638,7 +1639,7 @@ pub struct Domain16Filter {
 
 impl IntoValue for Domain16Filter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("statuses", self.statuses.into_value()),
             ("search", self.search.into_value()),
             ("minScore", self.min_score.into_value()),
@@ -1652,11 +1653,11 @@ impl FromValue for Domain16Filter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain16Filter")?;
         Ok(Self {
-            statuses: input_field_or_default(object, "Domain16Filter", "statuses", || Value::List(vec![Value::Enum("ACTIVE".to_owned())]))?,
+            statuses: input_field_or_else(object, "Domain16Filter", "statuses", || Some(vec![Domain16Status::Active]))?,
             search: input_field(object, "Domain16Filter", "search")?,
-            min_score: input_field_or_default(object, "Domain16Filter", "minScore", || Value::Float(0.0))?,
-            limit: input_field_or_default(object, "Domain16Filter", "limit", || Value::Int(25))?,
-            include_archived: input_field_or_default(object, "Domain16Filter", "includeArchived", || Value::Boolean(false))?,
+            min_score: input_field_or_else(object, "Domain16Filter", "minScore", || Some(0.0))?,
+            limit: input_field_or_else(object, "Domain16Filter", "limit", || Some(25))?,
+            include_archived: input_field_or_else(object, "Domain16Filter", "includeArchived", || Some(false))?,
         })
     }
 }
@@ -1673,8 +1674,8 @@ pub enum Domain16Lookup {
 impl IntoValue for Domain16Lookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Slug(v) => Value::object([("slug", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Slug(v) => Value::object_unique([("slug", v.into_value())]),
         }
     }
 }
@@ -1716,7 +1717,7 @@ pub struct Domain17Filter {
 
 impl IntoValue for Domain17Filter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("statuses", self.statuses.into_value()),
             ("search", self.search.into_value()),
             ("minScore", self.min_score.into_value()),
@@ -1730,11 +1731,11 @@ impl FromValue for Domain17Filter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain17Filter")?;
         Ok(Self {
-            statuses: input_field_or_default(object, "Domain17Filter", "statuses", || Value::List(vec![Value::Enum("ACTIVE".to_owned())]))?,
+            statuses: input_field_or_else(object, "Domain17Filter", "statuses", || Some(vec![Domain17Status::Active]))?,
             search: input_field(object, "Domain17Filter", "search")?,
-            min_score: input_field_or_default(object, "Domain17Filter", "minScore", || Value::Float(0.0))?,
-            limit: input_field_or_default(object, "Domain17Filter", "limit", || Value::Int(25))?,
-            include_archived: input_field_or_default(object, "Domain17Filter", "includeArchived", || Value::Boolean(false))?,
+            min_score: input_field_or_else(object, "Domain17Filter", "minScore", || Some(0.0))?,
+            limit: input_field_or_else(object, "Domain17Filter", "limit", || Some(25))?,
+            include_archived: input_field_or_else(object, "Domain17Filter", "includeArchived", || Some(false))?,
         })
     }
 }
@@ -1751,8 +1752,8 @@ pub enum Domain17Lookup {
 impl IntoValue for Domain17Lookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Slug(v) => Value::object([("slug", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Slug(v) => Value::object_unique([("slug", v.into_value())]),
         }
     }
 }
@@ -1794,7 +1795,7 @@ pub struct Domain18Filter {
 
 impl IntoValue for Domain18Filter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("statuses", self.statuses.into_value()),
             ("search", self.search.into_value()),
             ("minScore", self.min_score.into_value()),
@@ -1808,11 +1809,11 @@ impl FromValue for Domain18Filter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain18Filter")?;
         Ok(Self {
-            statuses: input_field_or_default(object, "Domain18Filter", "statuses", || Value::List(vec![Value::Enum("ACTIVE".to_owned())]))?,
+            statuses: input_field_or_else(object, "Domain18Filter", "statuses", || Some(vec![Domain18Status::Active]))?,
             search: input_field(object, "Domain18Filter", "search")?,
-            min_score: input_field_or_default(object, "Domain18Filter", "minScore", || Value::Float(0.0))?,
-            limit: input_field_or_default(object, "Domain18Filter", "limit", || Value::Int(25))?,
-            include_archived: input_field_or_default(object, "Domain18Filter", "includeArchived", || Value::Boolean(false))?,
+            min_score: input_field_or_else(object, "Domain18Filter", "minScore", || Some(0.0))?,
+            limit: input_field_or_else(object, "Domain18Filter", "limit", || Some(25))?,
+            include_archived: input_field_or_else(object, "Domain18Filter", "includeArchived", || Some(false))?,
         })
     }
 }
@@ -1829,8 +1830,8 @@ pub enum Domain18Lookup {
 impl IntoValue for Domain18Lookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Slug(v) => Value::object([("slug", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Slug(v) => Value::object_unique([("slug", v.into_value())]),
         }
     }
 }
@@ -1872,7 +1873,7 @@ pub struct Domain19Filter {
 
 impl IntoValue for Domain19Filter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("statuses", self.statuses.into_value()),
             ("search", self.search.into_value()),
             ("minScore", self.min_score.into_value()),
@@ -1886,11 +1887,11 @@ impl FromValue for Domain19Filter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain19Filter")?;
         Ok(Self {
-            statuses: input_field_or_default(object, "Domain19Filter", "statuses", || Value::List(vec![Value::Enum("ACTIVE".to_owned())]))?,
+            statuses: input_field_or_else(object, "Domain19Filter", "statuses", || Some(vec![Domain19Status::Active]))?,
             search: input_field(object, "Domain19Filter", "search")?,
-            min_score: input_field_or_default(object, "Domain19Filter", "minScore", || Value::Float(0.0))?,
-            limit: input_field_or_default(object, "Domain19Filter", "limit", || Value::Int(25))?,
-            include_archived: input_field_or_default(object, "Domain19Filter", "includeArchived", || Value::Boolean(false))?,
+            min_score: input_field_or_else(object, "Domain19Filter", "minScore", || Some(0.0))?,
+            limit: input_field_or_else(object, "Domain19Filter", "limit", || Some(25))?,
+            include_archived: input_field_or_else(object, "Domain19Filter", "includeArchived", || Some(false))?,
         })
     }
 }
@@ -1907,8 +1908,8 @@ pub enum Domain19Lookup {
 impl IntoValue for Domain19Lookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Slug(v) => Value::object([("slug", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Slug(v) => Value::object_unique([("slug", v.into_value())]),
         }
     }
 }
@@ -1950,7 +1951,7 @@ pub struct Domain1Filter {
 
 impl IntoValue for Domain1Filter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("statuses", self.statuses.into_value()),
             ("search", self.search.into_value()),
             ("minScore", self.min_score.into_value()),
@@ -1964,11 +1965,11 @@ impl FromValue for Domain1Filter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain1Filter")?;
         Ok(Self {
-            statuses: input_field_or_default(object, "Domain1Filter", "statuses", || Value::List(vec![Value::Enum("ACTIVE".to_owned())]))?,
+            statuses: input_field_or_else(object, "Domain1Filter", "statuses", || Some(vec![Domain1Status::Active]))?,
             search: input_field(object, "Domain1Filter", "search")?,
-            min_score: input_field_or_default(object, "Domain1Filter", "minScore", || Value::Float(0.0))?,
-            limit: input_field_or_default(object, "Domain1Filter", "limit", || Value::Int(25))?,
-            include_archived: input_field_or_default(object, "Domain1Filter", "includeArchived", || Value::Boolean(false))?,
+            min_score: input_field_or_else(object, "Domain1Filter", "minScore", || Some(0.0))?,
+            limit: input_field_or_else(object, "Domain1Filter", "limit", || Some(25))?,
+            include_archived: input_field_or_else(object, "Domain1Filter", "includeArchived", || Some(false))?,
         })
     }
 }
@@ -1985,8 +1986,8 @@ pub enum Domain1Lookup {
 impl IntoValue for Domain1Lookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Slug(v) => Value::object([("slug", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Slug(v) => Value::object_unique([("slug", v.into_value())]),
         }
     }
 }
@@ -2028,7 +2029,7 @@ pub struct Domain20Filter {
 
 impl IntoValue for Domain20Filter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("statuses", self.statuses.into_value()),
             ("search", self.search.into_value()),
             ("minScore", self.min_score.into_value()),
@@ -2042,11 +2043,11 @@ impl FromValue for Domain20Filter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain20Filter")?;
         Ok(Self {
-            statuses: input_field_or_default(object, "Domain20Filter", "statuses", || Value::List(vec![Value::Enum("ACTIVE".to_owned())]))?,
+            statuses: input_field_or_else(object, "Domain20Filter", "statuses", || Some(vec![Domain20Status::Active]))?,
             search: input_field(object, "Domain20Filter", "search")?,
-            min_score: input_field_or_default(object, "Domain20Filter", "minScore", || Value::Float(0.0))?,
-            limit: input_field_or_default(object, "Domain20Filter", "limit", || Value::Int(25))?,
-            include_archived: input_field_or_default(object, "Domain20Filter", "includeArchived", || Value::Boolean(false))?,
+            min_score: input_field_or_else(object, "Domain20Filter", "minScore", || Some(0.0))?,
+            limit: input_field_or_else(object, "Domain20Filter", "limit", || Some(25))?,
+            include_archived: input_field_or_else(object, "Domain20Filter", "includeArchived", || Some(false))?,
         })
     }
 }
@@ -2063,8 +2064,8 @@ pub enum Domain20Lookup {
 impl IntoValue for Domain20Lookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Slug(v) => Value::object([("slug", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Slug(v) => Value::object_unique([("slug", v.into_value())]),
         }
     }
 }
@@ -2106,7 +2107,7 @@ pub struct Domain21Filter {
 
 impl IntoValue for Domain21Filter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("statuses", self.statuses.into_value()),
             ("search", self.search.into_value()),
             ("minScore", self.min_score.into_value()),
@@ -2120,11 +2121,11 @@ impl FromValue for Domain21Filter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain21Filter")?;
         Ok(Self {
-            statuses: input_field_or_default(object, "Domain21Filter", "statuses", || Value::List(vec![Value::Enum("ACTIVE".to_owned())]))?,
+            statuses: input_field_or_else(object, "Domain21Filter", "statuses", || Some(vec![Domain21Status::Active]))?,
             search: input_field(object, "Domain21Filter", "search")?,
-            min_score: input_field_or_default(object, "Domain21Filter", "minScore", || Value::Float(0.0))?,
-            limit: input_field_or_default(object, "Domain21Filter", "limit", || Value::Int(25))?,
-            include_archived: input_field_or_default(object, "Domain21Filter", "includeArchived", || Value::Boolean(false))?,
+            min_score: input_field_or_else(object, "Domain21Filter", "minScore", || Some(0.0))?,
+            limit: input_field_or_else(object, "Domain21Filter", "limit", || Some(25))?,
+            include_archived: input_field_or_else(object, "Domain21Filter", "includeArchived", || Some(false))?,
         })
     }
 }
@@ -2141,8 +2142,8 @@ pub enum Domain21Lookup {
 impl IntoValue for Domain21Lookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Slug(v) => Value::object([("slug", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Slug(v) => Value::object_unique([("slug", v.into_value())]),
         }
     }
 }
@@ -2184,7 +2185,7 @@ pub struct Domain22Filter {
 
 impl IntoValue for Domain22Filter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("statuses", self.statuses.into_value()),
             ("search", self.search.into_value()),
             ("minScore", self.min_score.into_value()),
@@ -2198,11 +2199,11 @@ impl FromValue for Domain22Filter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain22Filter")?;
         Ok(Self {
-            statuses: input_field_or_default(object, "Domain22Filter", "statuses", || Value::List(vec![Value::Enum("ACTIVE".to_owned())]))?,
+            statuses: input_field_or_else(object, "Domain22Filter", "statuses", || Some(vec![Domain22Status::Active]))?,
             search: input_field(object, "Domain22Filter", "search")?,
-            min_score: input_field_or_default(object, "Domain22Filter", "minScore", || Value::Float(0.0))?,
-            limit: input_field_or_default(object, "Domain22Filter", "limit", || Value::Int(25))?,
-            include_archived: input_field_or_default(object, "Domain22Filter", "includeArchived", || Value::Boolean(false))?,
+            min_score: input_field_or_else(object, "Domain22Filter", "minScore", || Some(0.0))?,
+            limit: input_field_or_else(object, "Domain22Filter", "limit", || Some(25))?,
+            include_archived: input_field_or_else(object, "Domain22Filter", "includeArchived", || Some(false))?,
         })
     }
 }
@@ -2219,8 +2220,8 @@ pub enum Domain22Lookup {
 impl IntoValue for Domain22Lookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Slug(v) => Value::object([("slug", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Slug(v) => Value::object_unique([("slug", v.into_value())]),
         }
     }
 }
@@ -2262,7 +2263,7 @@ pub struct Domain23Filter {
 
 impl IntoValue for Domain23Filter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("statuses", self.statuses.into_value()),
             ("search", self.search.into_value()),
             ("minScore", self.min_score.into_value()),
@@ -2276,11 +2277,11 @@ impl FromValue for Domain23Filter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain23Filter")?;
         Ok(Self {
-            statuses: input_field_or_default(object, "Domain23Filter", "statuses", || Value::List(vec![Value::Enum("ACTIVE".to_owned())]))?,
+            statuses: input_field_or_else(object, "Domain23Filter", "statuses", || Some(vec![Domain23Status::Active]))?,
             search: input_field(object, "Domain23Filter", "search")?,
-            min_score: input_field_or_default(object, "Domain23Filter", "minScore", || Value::Float(0.0))?,
-            limit: input_field_or_default(object, "Domain23Filter", "limit", || Value::Int(25))?,
-            include_archived: input_field_or_default(object, "Domain23Filter", "includeArchived", || Value::Boolean(false))?,
+            min_score: input_field_or_else(object, "Domain23Filter", "minScore", || Some(0.0))?,
+            limit: input_field_or_else(object, "Domain23Filter", "limit", || Some(25))?,
+            include_archived: input_field_or_else(object, "Domain23Filter", "includeArchived", || Some(false))?,
         })
     }
 }
@@ -2297,8 +2298,8 @@ pub enum Domain23Lookup {
 impl IntoValue for Domain23Lookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Slug(v) => Value::object([("slug", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Slug(v) => Value::object_unique([("slug", v.into_value())]),
         }
     }
 }
@@ -2340,7 +2341,7 @@ pub struct Domain24Filter {
 
 impl IntoValue for Domain24Filter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("statuses", self.statuses.into_value()),
             ("search", self.search.into_value()),
             ("minScore", self.min_score.into_value()),
@@ -2354,11 +2355,11 @@ impl FromValue for Domain24Filter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain24Filter")?;
         Ok(Self {
-            statuses: input_field_or_default(object, "Domain24Filter", "statuses", || Value::List(vec![Value::Enum("ACTIVE".to_owned())]))?,
+            statuses: input_field_or_else(object, "Domain24Filter", "statuses", || Some(vec![Domain24Status::Active]))?,
             search: input_field(object, "Domain24Filter", "search")?,
-            min_score: input_field_or_default(object, "Domain24Filter", "minScore", || Value::Float(0.0))?,
-            limit: input_field_or_default(object, "Domain24Filter", "limit", || Value::Int(25))?,
-            include_archived: input_field_or_default(object, "Domain24Filter", "includeArchived", || Value::Boolean(false))?,
+            min_score: input_field_or_else(object, "Domain24Filter", "minScore", || Some(0.0))?,
+            limit: input_field_or_else(object, "Domain24Filter", "limit", || Some(25))?,
+            include_archived: input_field_or_else(object, "Domain24Filter", "includeArchived", || Some(false))?,
         })
     }
 }
@@ -2375,8 +2376,8 @@ pub enum Domain24Lookup {
 impl IntoValue for Domain24Lookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Slug(v) => Value::object([("slug", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Slug(v) => Value::object_unique([("slug", v.into_value())]),
         }
     }
 }
@@ -2418,7 +2419,7 @@ pub struct Domain2Filter {
 
 impl IntoValue for Domain2Filter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("statuses", self.statuses.into_value()),
             ("search", self.search.into_value()),
             ("minScore", self.min_score.into_value()),
@@ -2432,11 +2433,11 @@ impl FromValue for Domain2Filter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain2Filter")?;
         Ok(Self {
-            statuses: input_field_or_default(object, "Domain2Filter", "statuses", || Value::List(vec![Value::Enum("ACTIVE".to_owned())]))?,
+            statuses: input_field_or_else(object, "Domain2Filter", "statuses", || Some(vec![Domain2Status::Active]))?,
             search: input_field(object, "Domain2Filter", "search")?,
-            min_score: input_field_or_default(object, "Domain2Filter", "minScore", || Value::Float(0.0))?,
-            limit: input_field_or_default(object, "Domain2Filter", "limit", || Value::Int(25))?,
-            include_archived: input_field_or_default(object, "Domain2Filter", "includeArchived", || Value::Boolean(false))?,
+            min_score: input_field_or_else(object, "Domain2Filter", "minScore", || Some(0.0))?,
+            limit: input_field_or_else(object, "Domain2Filter", "limit", || Some(25))?,
+            include_archived: input_field_or_else(object, "Domain2Filter", "includeArchived", || Some(false))?,
         })
     }
 }
@@ -2453,8 +2454,8 @@ pub enum Domain2Lookup {
 impl IntoValue for Domain2Lookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Slug(v) => Value::object([("slug", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Slug(v) => Value::object_unique([("slug", v.into_value())]),
         }
     }
 }
@@ -2496,7 +2497,7 @@ pub struct Domain3Filter {
 
 impl IntoValue for Domain3Filter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("statuses", self.statuses.into_value()),
             ("search", self.search.into_value()),
             ("minScore", self.min_score.into_value()),
@@ -2510,11 +2511,11 @@ impl FromValue for Domain3Filter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain3Filter")?;
         Ok(Self {
-            statuses: input_field_or_default(object, "Domain3Filter", "statuses", || Value::List(vec![Value::Enum("ACTIVE".to_owned())]))?,
+            statuses: input_field_or_else(object, "Domain3Filter", "statuses", || Some(vec![Domain3Status::Active]))?,
             search: input_field(object, "Domain3Filter", "search")?,
-            min_score: input_field_or_default(object, "Domain3Filter", "minScore", || Value::Float(0.0))?,
-            limit: input_field_or_default(object, "Domain3Filter", "limit", || Value::Int(25))?,
-            include_archived: input_field_or_default(object, "Domain3Filter", "includeArchived", || Value::Boolean(false))?,
+            min_score: input_field_or_else(object, "Domain3Filter", "minScore", || Some(0.0))?,
+            limit: input_field_or_else(object, "Domain3Filter", "limit", || Some(25))?,
+            include_archived: input_field_or_else(object, "Domain3Filter", "includeArchived", || Some(false))?,
         })
     }
 }
@@ -2531,8 +2532,8 @@ pub enum Domain3Lookup {
 impl IntoValue for Domain3Lookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Slug(v) => Value::object([("slug", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Slug(v) => Value::object_unique([("slug", v.into_value())]),
         }
     }
 }
@@ -2574,7 +2575,7 @@ pub struct Domain4Filter {
 
 impl IntoValue for Domain4Filter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("statuses", self.statuses.into_value()),
             ("search", self.search.into_value()),
             ("minScore", self.min_score.into_value()),
@@ -2588,11 +2589,11 @@ impl FromValue for Domain4Filter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain4Filter")?;
         Ok(Self {
-            statuses: input_field_or_default(object, "Domain4Filter", "statuses", || Value::List(vec![Value::Enum("ACTIVE".to_owned())]))?,
+            statuses: input_field_or_else(object, "Domain4Filter", "statuses", || Some(vec![Domain4Status::Active]))?,
             search: input_field(object, "Domain4Filter", "search")?,
-            min_score: input_field_or_default(object, "Domain4Filter", "minScore", || Value::Float(0.0))?,
-            limit: input_field_or_default(object, "Domain4Filter", "limit", || Value::Int(25))?,
-            include_archived: input_field_or_default(object, "Domain4Filter", "includeArchived", || Value::Boolean(false))?,
+            min_score: input_field_or_else(object, "Domain4Filter", "minScore", || Some(0.0))?,
+            limit: input_field_or_else(object, "Domain4Filter", "limit", || Some(25))?,
+            include_archived: input_field_or_else(object, "Domain4Filter", "includeArchived", || Some(false))?,
         })
     }
 }
@@ -2609,8 +2610,8 @@ pub enum Domain4Lookup {
 impl IntoValue for Domain4Lookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Slug(v) => Value::object([("slug", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Slug(v) => Value::object_unique([("slug", v.into_value())]),
         }
     }
 }
@@ -2652,7 +2653,7 @@ pub struct Domain5Filter {
 
 impl IntoValue for Domain5Filter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("statuses", self.statuses.into_value()),
             ("search", self.search.into_value()),
             ("minScore", self.min_score.into_value()),
@@ -2666,11 +2667,11 @@ impl FromValue for Domain5Filter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain5Filter")?;
         Ok(Self {
-            statuses: input_field_or_default(object, "Domain5Filter", "statuses", || Value::List(vec![Value::Enum("ACTIVE".to_owned())]))?,
+            statuses: input_field_or_else(object, "Domain5Filter", "statuses", || Some(vec![Domain5Status::Active]))?,
             search: input_field(object, "Domain5Filter", "search")?,
-            min_score: input_field_or_default(object, "Domain5Filter", "minScore", || Value::Float(0.0))?,
-            limit: input_field_or_default(object, "Domain5Filter", "limit", || Value::Int(25))?,
-            include_archived: input_field_or_default(object, "Domain5Filter", "includeArchived", || Value::Boolean(false))?,
+            min_score: input_field_or_else(object, "Domain5Filter", "minScore", || Some(0.0))?,
+            limit: input_field_or_else(object, "Domain5Filter", "limit", || Some(25))?,
+            include_archived: input_field_or_else(object, "Domain5Filter", "includeArchived", || Some(false))?,
         })
     }
 }
@@ -2687,8 +2688,8 @@ pub enum Domain5Lookup {
 impl IntoValue for Domain5Lookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Slug(v) => Value::object([("slug", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Slug(v) => Value::object_unique([("slug", v.into_value())]),
         }
     }
 }
@@ -2730,7 +2731,7 @@ pub struct Domain6Filter {
 
 impl IntoValue for Domain6Filter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("statuses", self.statuses.into_value()),
             ("search", self.search.into_value()),
             ("minScore", self.min_score.into_value()),
@@ -2744,11 +2745,11 @@ impl FromValue for Domain6Filter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain6Filter")?;
         Ok(Self {
-            statuses: input_field_or_default(object, "Domain6Filter", "statuses", || Value::List(vec![Value::Enum("ACTIVE".to_owned())]))?,
+            statuses: input_field_or_else(object, "Domain6Filter", "statuses", || Some(vec![Domain6Status::Active]))?,
             search: input_field(object, "Domain6Filter", "search")?,
-            min_score: input_field_or_default(object, "Domain6Filter", "minScore", || Value::Float(0.0))?,
-            limit: input_field_or_default(object, "Domain6Filter", "limit", || Value::Int(25))?,
-            include_archived: input_field_or_default(object, "Domain6Filter", "includeArchived", || Value::Boolean(false))?,
+            min_score: input_field_or_else(object, "Domain6Filter", "minScore", || Some(0.0))?,
+            limit: input_field_or_else(object, "Domain6Filter", "limit", || Some(25))?,
+            include_archived: input_field_or_else(object, "Domain6Filter", "includeArchived", || Some(false))?,
         })
     }
 }
@@ -2765,8 +2766,8 @@ pub enum Domain6Lookup {
 impl IntoValue for Domain6Lookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Slug(v) => Value::object([("slug", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Slug(v) => Value::object_unique([("slug", v.into_value())]),
         }
     }
 }
@@ -2808,7 +2809,7 @@ pub struct Domain7Filter {
 
 impl IntoValue for Domain7Filter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("statuses", self.statuses.into_value()),
             ("search", self.search.into_value()),
             ("minScore", self.min_score.into_value()),
@@ -2822,11 +2823,11 @@ impl FromValue for Domain7Filter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain7Filter")?;
         Ok(Self {
-            statuses: input_field_or_default(object, "Domain7Filter", "statuses", || Value::List(vec![Value::Enum("ACTIVE".to_owned())]))?,
+            statuses: input_field_or_else(object, "Domain7Filter", "statuses", || Some(vec![Domain7Status::Active]))?,
             search: input_field(object, "Domain7Filter", "search")?,
-            min_score: input_field_or_default(object, "Domain7Filter", "minScore", || Value::Float(0.0))?,
-            limit: input_field_or_default(object, "Domain7Filter", "limit", || Value::Int(25))?,
-            include_archived: input_field_or_default(object, "Domain7Filter", "includeArchived", || Value::Boolean(false))?,
+            min_score: input_field_or_else(object, "Domain7Filter", "minScore", || Some(0.0))?,
+            limit: input_field_or_else(object, "Domain7Filter", "limit", || Some(25))?,
+            include_archived: input_field_or_else(object, "Domain7Filter", "includeArchived", || Some(false))?,
         })
     }
 }
@@ -2843,8 +2844,8 @@ pub enum Domain7Lookup {
 impl IntoValue for Domain7Lookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Slug(v) => Value::object([("slug", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Slug(v) => Value::object_unique([("slug", v.into_value())]),
         }
     }
 }
@@ -2886,7 +2887,7 @@ pub struct Domain8Filter {
 
 impl IntoValue for Domain8Filter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("statuses", self.statuses.into_value()),
             ("search", self.search.into_value()),
             ("minScore", self.min_score.into_value()),
@@ -2900,11 +2901,11 @@ impl FromValue for Domain8Filter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain8Filter")?;
         Ok(Self {
-            statuses: input_field_or_default(object, "Domain8Filter", "statuses", || Value::List(vec![Value::Enum("ACTIVE".to_owned())]))?,
+            statuses: input_field_or_else(object, "Domain8Filter", "statuses", || Some(vec![Domain8Status::Active]))?,
             search: input_field(object, "Domain8Filter", "search")?,
-            min_score: input_field_or_default(object, "Domain8Filter", "minScore", || Value::Float(0.0))?,
-            limit: input_field_or_default(object, "Domain8Filter", "limit", || Value::Int(25))?,
-            include_archived: input_field_or_default(object, "Domain8Filter", "includeArchived", || Value::Boolean(false))?,
+            min_score: input_field_or_else(object, "Domain8Filter", "minScore", || Some(0.0))?,
+            limit: input_field_or_else(object, "Domain8Filter", "limit", || Some(25))?,
+            include_archived: input_field_or_else(object, "Domain8Filter", "includeArchived", || Some(false))?,
         })
     }
 }
@@ -2921,8 +2922,8 @@ pub enum Domain8Lookup {
 impl IntoValue for Domain8Lookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Slug(v) => Value::object([("slug", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Slug(v) => Value::object_unique([("slug", v.into_value())]),
         }
     }
 }
@@ -2964,7 +2965,7 @@ pub struct Domain9Filter {
 
 impl IntoValue for Domain9Filter {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("statuses", self.statuses.into_value()),
             ("search", self.search.into_value()),
             ("minScore", self.min_score.into_value()),
@@ -2978,11 +2979,11 @@ impl FromValue for Domain9Filter {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain9Filter")?;
         Ok(Self {
-            statuses: input_field_or_default(object, "Domain9Filter", "statuses", || Value::List(vec![Value::Enum("ACTIVE".to_owned())]))?,
+            statuses: input_field_or_else(object, "Domain9Filter", "statuses", || Some(vec![Domain9Status::Active]))?,
             search: input_field(object, "Domain9Filter", "search")?,
-            min_score: input_field_or_default(object, "Domain9Filter", "minScore", || Value::Float(0.0))?,
-            limit: input_field_or_default(object, "Domain9Filter", "limit", || Value::Int(25))?,
-            include_archived: input_field_or_default(object, "Domain9Filter", "includeArchived", || Value::Boolean(false))?,
+            min_score: input_field_or_else(object, "Domain9Filter", "minScore", || Some(0.0))?,
+            limit: input_field_or_else(object, "Domain9Filter", "limit", || Some(25))?,
+            include_archived: input_field_or_else(object, "Domain9Filter", "includeArchived", || Some(false))?,
         })
     }
 }
@@ -2999,8 +3000,8 @@ pub enum Domain9Lookup {
 impl IntoValue for Domain9Lookup {
     fn into_value(self) -> Value {
         match self {
-            Self::Id(v) => Value::object([("id", v.into_value())]),
-            Self::Slug(v) => Value::object([("slug", v.into_value())]),
+            Self::Id(v) => Value::object_unique([("id", v.into_value())]),
+            Self::Slug(v) => Value::object_unique([("slug", v.into_value())]),
         }
     }
 }
@@ -3034,7 +3035,7 @@ pub struct Domain0Connection {
 
 impl IntoValue for Domain0Connection {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("totalCount", self.total_count.into_value()),
             ("pageInfo", self.page_info.into_value()),
             ("edges", self.edges.into_value()),
@@ -3064,7 +3065,10 @@ pub struct Domain0Edge {
 
 impl IntoValue for Domain0Edge {
     fn into_value(self) -> Value {
-        Value::object([("cursor", self.cursor.into_value()), ("node", self.node.into_value())])
+        Value::object_unique([
+            ("cursor", self.cursor.into_value()),
+            ("node", self.node.into_value()),
+        ])
     }
 }
 
@@ -3105,7 +3109,7 @@ pub struct Domain0Entity {
 
 impl IntoValue for Domain0Entity {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("slug", self.slug.into_value()),
             ("title", self.title.into_value()),
@@ -3121,7 +3125,80 @@ impl IntoValue for Domain0Entity {
 
 impl FromValue for Domain0Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Domain0Entity")?;
+        Self::try_from(Domain0EntityRef::from_value_ref(value)?)
+    }
+}
+
+/// A borrowed view of a [`Domain0Entity`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain0EntityRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> Domain0EntityRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain0Entity", "id")
+    }
+
+    /// Read the field `slug`.
+    pub fn slug(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain0Entity", "slug")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain0Entity", "title")
+    }
+
+    /// Read the field `summary`.
+    pub fn summary(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Domain0Entity", "summary")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<Domain0Status, Error> {
+        input_field(self.object, "Domain0Entity", "status")
+    }
+
+    /// Read the field `score`.
+    pub fn score(self) -> Result<f64, Error> {
+        input_field(self.object, "Domain0Entity", "score")
+    }
+
+    /// Read the field `metadata`.
+    pub fn metadata(self) -> Result<Option<&'a Value>, Error> {
+        input_field_ref(self.object, "Domain0Entity", "metadata")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain0Entity", "createdAt")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain0Entity", "updatedAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for Domain0EntityRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Domain0Entity")? })
+    }
+}
+
+impl<'a> From<Domain0EntityRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: Domain0EntityRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl TryFrom<Domain0EntityRef<'_>> for Domain0Entity {
+    type Error = Error;
+
+    fn try_from(value: Domain0EntityRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
         Ok(Self {
             id: input_field(object, "Domain0Entity", "id")?,
             slug: input_field(object, "Domain0Entity", "slug")?,
@@ -3149,7 +3226,7 @@ pub struct Domain10Connection {
 
 impl IntoValue for Domain10Connection {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("totalCount", self.total_count.into_value()),
             ("pageInfo", self.page_info.into_value()),
             ("edges", self.edges.into_value()),
@@ -3179,7 +3256,10 @@ pub struct Domain10Edge {
 
 impl IntoValue for Domain10Edge {
     fn into_value(self) -> Value {
-        Value::object([("cursor", self.cursor.into_value()), ("node", self.node.into_value())])
+        Value::object_unique([
+            ("cursor", self.cursor.into_value()),
+            ("node", self.node.into_value()),
+        ])
     }
 }
 
@@ -3220,7 +3300,7 @@ pub struct Domain10Entity {
 
 impl IntoValue for Domain10Entity {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("slug", self.slug.into_value()),
             ("title", self.title.into_value()),
@@ -3236,7 +3316,80 @@ impl IntoValue for Domain10Entity {
 
 impl FromValue for Domain10Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Domain10Entity")?;
+        Self::try_from(Domain10EntityRef::from_value_ref(value)?)
+    }
+}
+
+/// A borrowed view of a [`Domain10Entity`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain10EntityRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> Domain10EntityRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain10Entity", "id")
+    }
+
+    /// Read the field `slug`.
+    pub fn slug(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain10Entity", "slug")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain10Entity", "title")
+    }
+
+    /// Read the field `summary`.
+    pub fn summary(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Domain10Entity", "summary")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<Domain10Status, Error> {
+        input_field(self.object, "Domain10Entity", "status")
+    }
+
+    /// Read the field `score`.
+    pub fn score(self) -> Result<f64, Error> {
+        input_field(self.object, "Domain10Entity", "score")
+    }
+
+    /// Read the field `metadata`.
+    pub fn metadata(self) -> Result<Option<&'a Value>, Error> {
+        input_field_ref(self.object, "Domain10Entity", "metadata")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain10Entity", "createdAt")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain10Entity", "updatedAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for Domain10EntityRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Domain10Entity")? })
+    }
+}
+
+impl<'a> From<Domain10EntityRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: Domain10EntityRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl TryFrom<Domain10EntityRef<'_>> for Domain10Entity {
+    type Error = Error;
+
+    fn try_from(value: Domain10EntityRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
         Ok(Self {
             id: input_field(object, "Domain10Entity", "id")?,
             slug: input_field(object, "Domain10Entity", "slug")?,
@@ -3264,7 +3417,7 @@ pub struct Domain11Connection {
 
 impl IntoValue for Domain11Connection {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("totalCount", self.total_count.into_value()),
             ("pageInfo", self.page_info.into_value()),
             ("edges", self.edges.into_value()),
@@ -3294,7 +3447,10 @@ pub struct Domain11Edge {
 
 impl IntoValue for Domain11Edge {
     fn into_value(self) -> Value {
-        Value::object([("cursor", self.cursor.into_value()), ("node", self.node.into_value())])
+        Value::object_unique([
+            ("cursor", self.cursor.into_value()),
+            ("node", self.node.into_value()),
+        ])
     }
 }
 
@@ -3335,7 +3491,7 @@ pub struct Domain11Entity {
 
 impl IntoValue for Domain11Entity {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("slug", self.slug.into_value()),
             ("title", self.title.into_value()),
@@ -3351,7 +3507,80 @@ impl IntoValue for Domain11Entity {
 
 impl FromValue for Domain11Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Domain11Entity")?;
+        Self::try_from(Domain11EntityRef::from_value_ref(value)?)
+    }
+}
+
+/// A borrowed view of a [`Domain11Entity`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain11EntityRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> Domain11EntityRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain11Entity", "id")
+    }
+
+    /// Read the field `slug`.
+    pub fn slug(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain11Entity", "slug")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain11Entity", "title")
+    }
+
+    /// Read the field `summary`.
+    pub fn summary(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Domain11Entity", "summary")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<Domain11Status, Error> {
+        input_field(self.object, "Domain11Entity", "status")
+    }
+
+    /// Read the field `score`.
+    pub fn score(self) -> Result<f64, Error> {
+        input_field(self.object, "Domain11Entity", "score")
+    }
+
+    /// Read the field `metadata`.
+    pub fn metadata(self) -> Result<Option<&'a Value>, Error> {
+        input_field_ref(self.object, "Domain11Entity", "metadata")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain11Entity", "createdAt")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain11Entity", "updatedAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for Domain11EntityRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Domain11Entity")? })
+    }
+}
+
+impl<'a> From<Domain11EntityRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: Domain11EntityRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl TryFrom<Domain11EntityRef<'_>> for Domain11Entity {
+    type Error = Error;
+
+    fn try_from(value: Domain11EntityRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
         Ok(Self {
             id: input_field(object, "Domain11Entity", "id")?,
             slug: input_field(object, "Domain11Entity", "slug")?,
@@ -3379,7 +3608,7 @@ pub struct Domain12Connection {
 
 impl IntoValue for Domain12Connection {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("totalCount", self.total_count.into_value()),
             ("pageInfo", self.page_info.into_value()),
             ("edges", self.edges.into_value()),
@@ -3409,7 +3638,10 @@ pub struct Domain12Edge {
 
 impl IntoValue for Domain12Edge {
     fn into_value(self) -> Value {
-        Value::object([("cursor", self.cursor.into_value()), ("node", self.node.into_value())])
+        Value::object_unique([
+            ("cursor", self.cursor.into_value()),
+            ("node", self.node.into_value()),
+        ])
     }
 }
 
@@ -3450,7 +3682,7 @@ pub struct Domain12Entity {
 
 impl IntoValue for Domain12Entity {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("slug", self.slug.into_value()),
             ("title", self.title.into_value()),
@@ -3466,7 +3698,80 @@ impl IntoValue for Domain12Entity {
 
 impl FromValue for Domain12Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Domain12Entity")?;
+        Self::try_from(Domain12EntityRef::from_value_ref(value)?)
+    }
+}
+
+/// A borrowed view of a [`Domain12Entity`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain12EntityRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> Domain12EntityRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain12Entity", "id")
+    }
+
+    /// Read the field `slug`.
+    pub fn slug(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain12Entity", "slug")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain12Entity", "title")
+    }
+
+    /// Read the field `summary`.
+    pub fn summary(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Domain12Entity", "summary")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<Domain12Status, Error> {
+        input_field(self.object, "Domain12Entity", "status")
+    }
+
+    /// Read the field `score`.
+    pub fn score(self) -> Result<f64, Error> {
+        input_field(self.object, "Domain12Entity", "score")
+    }
+
+    /// Read the field `metadata`.
+    pub fn metadata(self) -> Result<Option<&'a Value>, Error> {
+        input_field_ref(self.object, "Domain12Entity", "metadata")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain12Entity", "createdAt")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain12Entity", "updatedAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for Domain12EntityRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Domain12Entity")? })
+    }
+}
+
+impl<'a> From<Domain12EntityRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: Domain12EntityRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl TryFrom<Domain12EntityRef<'_>> for Domain12Entity {
+    type Error = Error;
+
+    fn try_from(value: Domain12EntityRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
         Ok(Self {
             id: input_field(object, "Domain12Entity", "id")?,
             slug: input_field(object, "Domain12Entity", "slug")?,
@@ -3494,7 +3799,7 @@ pub struct Domain13Connection {
 
 impl IntoValue for Domain13Connection {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("totalCount", self.total_count.into_value()),
             ("pageInfo", self.page_info.into_value()),
             ("edges", self.edges.into_value()),
@@ -3524,7 +3829,10 @@ pub struct Domain13Edge {
 
 impl IntoValue for Domain13Edge {
     fn into_value(self) -> Value {
-        Value::object([("cursor", self.cursor.into_value()), ("node", self.node.into_value())])
+        Value::object_unique([
+            ("cursor", self.cursor.into_value()),
+            ("node", self.node.into_value()),
+        ])
     }
 }
 
@@ -3565,7 +3873,7 @@ pub struct Domain13Entity {
 
 impl IntoValue for Domain13Entity {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("slug", self.slug.into_value()),
             ("title", self.title.into_value()),
@@ -3581,7 +3889,80 @@ impl IntoValue for Domain13Entity {
 
 impl FromValue for Domain13Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Domain13Entity")?;
+        Self::try_from(Domain13EntityRef::from_value_ref(value)?)
+    }
+}
+
+/// A borrowed view of a [`Domain13Entity`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain13EntityRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> Domain13EntityRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain13Entity", "id")
+    }
+
+    /// Read the field `slug`.
+    pub fn slug(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain13Entity", "slug")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain13Entity", "title")
+    }
+
+    /// Read the field `summary`.
+    pub fn summary(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Domain13Entity", "summary")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<Domain13Status, Error> {
+        input_field(self.object, "Domain13Entity", "status")
+    }
+
+    /// Read the field `score`.
+    pub fn score(self) -> Result<f64, Error> {
+        input_field(self.object, "Domain13Entity", "score")
+    }
+
+    /// Read the field `metadata`.
+    pub fn metadata(self) -> Result<Option<&'a Value>, Error> {
+        input_field_ref(self.object, "Domain13Entity", "metadata")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain13Entity", "createdAt")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain13Entity", "updatedAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for Domain13EntityRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Domain13Entity")? })
+    }
+}
+
+impl<'a> From<Domain13EntityRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: Domain13EntityRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl TryFrom<Domain13EntityRef<'_>> for Domain13Entity {
+    type Error = Error;
+
+    fn try_from(value: Domain13EntityRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
         Ok(Self {
             id: input_field(object, "Domain13Entity", "id")?,
             slug: input_field(object, "Domain13Entity", "slug")?,
@@ -3609,7 +3990,7 @@ pub struct Domain14Connection {
 
 impl IntoValue for Domain14Connection {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("totalCount", self.total_count.into_value()),
             ("pageInfo", self.page_info.into_value()),
             ("edges", self.edges.into_value()),
@@ -3639,7 +4020,10 @@ pub struct Domain14Edge {
 
 impl IntoValue for Domain14Edge {
     fn into_value(self) -> Value {
-        Value::object([("cursor", self.cursor.into_value()), ("node", self.node.into_value())])
+        Value::object_unique([
+            ("cursor", self.cursor.into_value()),
+            ("node", self.node.into_value()),
+        ])
     }
 }
 
@@ -3680,7 +4064,7 @@ pub struct Domain14Entity {
 
 impl IntoValue for Domain14Entity {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("slug", self.slug.into_value()),
             ("title", self.title.into_value()),
@@ -3696,7 +4080,80 @@ impl IntoValue for Domain14Entity {
 
 impl FromValue for Domain14Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Domain14Entity")?;
+        Self::try_from(Domain14EntityRef::from_value_ref(value)?)
+    }
+}
+
+/// A borrowed view of a [`Domain14Entity`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain14EntityRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> Domain14EntityRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain14Entity", "id")
+    }
+
+    /// Read the field `slug`.
+    pub fn slug(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain14Entity", "slug")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain14Entity", "title")
+    }
+
+    /// Read the field `summary`.
+    pub fn summary(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Domain14Entity", "summary")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<Domain14Status, Error> {
+        input_field(self.object, "Domain14Entity", "status")
+    }
+
+    /// Read the field `score`.
+    pub fn score(self) -> Result<f64, Error> {
+        input_field(self.object, "Domain14Entity", "score")
+    }
+
+    /// Read the field `metadata`.
+    pub fn metadata(self) -> Result<Option<&'a Value>, Error> {
+        input_field_ref(self.object, "Domain14Entity", "metadata")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain14Entity", "createdAt")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain14Entity", "updatedAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for Domain14EntityRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Domain14Entity")? })
+    }
+}
+
+impl<'a> From<Domain14EntityRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: Domain14EntityRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl TryFrom<Domain14EntityRef<'_>> for Domain14Entity {
+    type Error = Error;
+
+    fn try_from(value: Domain14EntityRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
         Ok(Self {
             id: input_field(object, "Domain14Entity", "id")?,
             slug: input_field(object, "Domain14Entity", "slug")?,
@@ -3724,7 +4181,7 @@ pub struct Domain15Connection {
 
 impl IntoValue for Domain15Connection {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("totalCount", self.total_count.into_value()),
             ("pageInfo", self.page_info.into_value()),
             ("edges", self.edges.into_value()),
@@ -3754,7 +4211,10 @@ pub struct Domain15Edge {
 
 impl IntoValue for Domain15Edge {
     fn into_value(self) -> Value {
-        Value::object([("cursor", self.cursor.into_value()), ("node", self.node.into_value())])
+        Value::object_unique([
+            ("cursor", self.cursor.into_value()),
+            ("node", self.node.into_value()),
+        ])
     }
 }
 
@@ -3795,7 +4255,7 @@ pub struct Domain15Entity {
 
 impl IntoValue for Domain15Entity {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("slug", self.slug.into_value()),
             ("title", self.title.into_value()),
@@ -3811,7 +4271,80 @@ impl IntoValue for Domain15Entity {
 
 impl FromValue for Domain15Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Domain15Entity")?;
+        Self::try_from(Domain15EntityRef::from_value_ref(value)?)
+    }
+}
+
+/// A borrowed view of a [`Domain15Entity`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain15EntityRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> Domain15EntityRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain15Entity", "id")
+    }
+
+    /// Read the field `slug`.
+    pub fn slug(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain15Entity", "slug")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain15Entity", "title")
+    }
+
+    /// Read the field `summary`.
+    pub fn summary(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Domain15Entity", "summary")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<Domain15Status, Error> {
+        input_field(self.object, "Domain15Entity", "status")
+    }
+
+    /// Read the field `score`.
+    pub fn score(self) -> Result<f64, Error> {
+        input_field(self.object, "Domain15Entity", "score")
+    }
+
+    /// Read the field `metadata`.
+    pub fn metadata(self) -> Result<Option<&'a Value>, Error> {
+        input_field_ref(self.object, "Domain15Entity", "metadata")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain15Entity", "createdAt")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain15Entity", "updatedAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for Domain15EntityRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Domain15Entity")? })
+    }
+}
+
+impl<'a> From<Domain15EntityRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: Domain15EntityRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl TryFrom<Domain15EntityRef<'_>> for Domain15Entity {
+    type Error = Error;
+
+    fn try_from(value: Domain15EntityRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
         Ok(Self {
             id: input_field(object, "Domain15Entity", "id")?,
             slug: input_field(object, "Domain15Entity", "slug")?,
@@ -3839,7 +4372,7 @@ pub struct Domain16Connection {
 
 impl IntoValue for Domain16Connection {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("totalCount", self.total_count.into_value()),
             ("pageInfo", self.page_info.into_value()),
             ("edges", self.edges.into_value()),
@@ -3869,7 +4402,10 @@ pub struct Domain16Edge {
 
 impl IntoValue for Domain16Edge {
     fn into_value(self) -> Value {
-        Value::object([("cursor", self.cursor.into_value()), ("node", self.node.into_value())])
+        Value::object_unique([
+            ("cursor", self.cursor.into_value()),
+            ("node", self.node.into_value()),
+        ])
     }
 }
 
@@ -3910,7 +4446,7 @@ pub struct Domain16Entity {
 
 impl IntoValue for Domain16Entity {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("slug", self.slug.into_value()),
             ("title", self.title.into_value()),
@@ -3926,7 +4462,80 @@ impl IntoValue for Domain16Entity {
 
 impl FromValue for Domain16Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Domain16Entity")?;
+        Self::try_from(Domain16EntityRef::from_value_ref(value)?)
+    }
+}
+
+/// A borrowed view of a [`Domain16Entity`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain16EntityRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> Domain16EntityRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain16Entity", "id")
+    }
+
+    /// Read the field `slug`.
+    pub fn slug(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain16Entity", "slug")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain16Entity", "title")
+    }
+
+    /// Read the field `summary`.
+    pub fn summary(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Domain16Entity", "summary")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<Domain16Status, Error> {
+        input_field(self.object, "Domain16Entity", "status")
+    }
+
+    /// Read the field `score`.
+    pub fn score(self) -> Result<f64, Error> {
+        input_field(self.object, "Domain16Entity", "score")
+    }
+
+    /// Read the field `metadata`.
+    pub fn metadata(self) -> Result<Option<&'a Value>, Error> {
+        input_field_ref(self.object, "Domain16Entity", "metadata")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain16Entity", "createdAt")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain16Entity", "updatedAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for Domain16EntityRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Domain16Entity")? })
+    }
+}
+
+impl<'a> From<Domain16EntityRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: Domain16EntityRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl TryFrom<Domain16EntityRef<'_>> for Domain16Entity {
+    type Error = Error;
+
+    fn try_from(value: Domain16EntityRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
         Ok(Self {
             id: input_field(object, "Domain16Entity", "id")?,
             slug: input_field(object, "Domain16Entity", "slug")?,
@@ -3954,7 +4563,7 @@ pub struct Domain17Connection {
 
 impl IntoValue for Domain17Connection {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("totalCount", self.total_count.into_value()),
             ("pageInfo", self.page_info.into_value()),
             ("edges", self.edges.into_value()),
@@ -3984,7 +4593,10 @@ pub struct Domain17Edge {
 
 impl IntoValue for Domain17Edge {
     fn into_value(self) -> Value {
-        Value::object([("cursor", self.cursor.into_value()), ("node", self.node.into_value())])
+        Value::object_unique([
+            ("cursor", self.cursor.into_value()),
+            ("node", self.node.into_value()),
+        ])
     }
 }
 
@@ -4025,7 +4637,7 @@ pub struct Domain17Entity {
 
 impl IntoValue for Domain17Entity {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("slug", self.slug.into_value()),
             ("title", self.title.into_value()),
@@ -4041,7 +4653,80 @@ impl IntoValue for Domain17Entity {
 
 impl FromValue for Domain17Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Domain17Entity")?;
+        Self::try_from(Domain17EntityRef::from_value_ref(value)?)
+    }
+}
+
+/// A borrowed view of a [`Domain17Entity`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain17EntityRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> Domain17EntityRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain17Entity", "id")
+    }
+
+    /// Read the field `slug`.
+    pub fn slug(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain17Entity", "slug")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain17Entity", "title")
+    }
+
+    /// Read the field `summary`.
+    pub fn summary(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Domain17Entity", "summary")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<Domain17Status, Error> {
+        input_field(self.object, "Domain17Entity", "status")
+    }
+
+    /// Read the field `score`.
+    pub fn score(self) -> Result<f64, Error> {
+        input_field(self.object, "Domain17Entity", "score")
+    }
+
+    /// Read the field `metadata`.
+    pub fn metadata(self) -> Result<Option<&'a Value>, Error> {
+        input_field_ref(self.object, "Domain17Entity", "metadata")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain17Entity", "createdAt")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain17Entity", "updatedAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for Domain17EntityRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Domain17Entity")? })
+    }
+}
+
+impl<'a> From<Domain17EntityRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: Domain17EntityRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl TryFrom<Domain17EntityRef<'_>> for Domain17Entity {
+    type Error = Error;
+
+    fn try_from(value: Domain17EntityRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
         Ok(Self {
             id: input_field(object, "Domain17Entity", "id")?,
             slug: input_field(object, "Domain17Entity", "slug")?,
@@ -4069,7 +4754,7 @@ pub struct Domain18Connection {
 
 impl IntoValue for Domain18Connection {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("totalCount", self.total_count.into_value()),
             ("pageInfo", self.page_info.into_value()),
             ("edges", self.edges.into_value()),
@@ -4099,7 +4784,10 @@ pub struct Domain18Edge {
 
 impl IntoValue for Domain18Edge {
     fn into_value(self) -> Value {
-        Value::object([("cursor", self.cursor.into_value()), ("node", self.node.into_value())])
+        Value::object_unique([
+            ("cursor", self.cursor.into_value()),
+            ("node", self.node.into_value()),
+        ])
     }
 }
 
@@ -4140,7 +4828,7 @@ pub struct Domain18Entity {
 
 impl IntoValue for Domain18Entity {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("slug", self.slug.into_value()),
             ("title", self.title.into_value()),
@@ -4156,7 +4844,80 @@ impl IntoValue for Domain18Entity {
 
 impl FromValue for Domain18Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Domain18Entity")?;
+        Self::try_from(Domain18EntityRef::from_value_ref(value)?)
+    }
+}
+
+/// A borrowed view of a [`Domain18Entity`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain18EntityRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> Domain18EntityRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain18Entity", "id")
+    }
+
+    /// Read the field `slug`.
+    pub fn slug(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain18Entity", "slug")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain18Entity", "title")
+    }
+
+    /// Read the field `summary`.
+    pub fn summary(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Domain18Entity", "summary")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<Domain18Status, Error> {
+        input_field(self.object, "Domain18Entity", "status")
+    }
+
+    /// Read the field `score`.
+    pub fn score(self) -> Result<f64, Error> {
+        input_field(self.object, "Domain18Entity", "score")
+    }
+
+    /// Read the field `metadata`.
+    pub fn metadata(self) -> Result<Option<&'a Value>, Error> {
+        input_field_ref(self.object, "Domain18Entity", "metadata")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain18Entity", "createdAt")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain18Entity", "updatedAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for Domain18EntityRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Domain18Entity")? })
+    }
+}
+
+impl<'a> From<Domain18EntityRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: Domain18EntityRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl TryFrom<Domain18EntityRef<'_>> for Domain18Entity {
+    type Error = Error;
+
+    fn try_from(value: Domain18EntityRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
         Ok(Self {
             id: input_field(object, "Domain18Entity", "id")?,
             slug: input_field(object, "Domain18Entity", "slug")?,
@@ -4184,7 +4945,7 @@ pub struct Domain19Connection {
 
 impl IntoValue for Domain19Connection {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("totalCount", self.total_count.into_value()),
             ("pageInfo", self.page_info.into_value()),
             ("edges", self.edges.into_value()),
@@ -4214,7 +4975,10 @@ pub struct Domain19Edge {
 
 impl IntoValue for Domain19Edge {
     fn into_value(self) -> Value {
-        Value::object([("cursor", self.cursor.into_value()), ("node", self.node.into_value())])
+        Value::object_unique([
+            ("cursor", self.cursor.into_value()),
+            ("node", self.node.into_value()),
+        ])
     }
 }
 
@@ -4255,7 +5019,7 @@ pub struct Domain19Entity {
 
 impl IntoValue for Domain19Entity {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("slug", self.slug.into_value()),
             ("title", self.title.into_value()),
@@ -4271,7 +5035,80 @@ impl IntoValue for Domain19Entity {
 
 impl FromValue for Domain19Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Domain19Entity")?;
+        Self::try_from(Domain19EntityRef::from_value_ref(value)?)
+    }
+}
+
+/// A borrowed view of a [`Domain19Entity`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain19EntityRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> Domain19EntityRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain19Entity", "id")
+    }
+
+    /// Read the field `slug`.
+    pub fn slug(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain19Entity", "slug")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain19Entity", "title")
+    }
+
+    /// Read the field `summary`.
+    pub fn summary(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Domain19Entity", "summary")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<Domain19Status, Error> {
+        input_field(self.object, "Domain19Entity", "status")
+    }
+
+    /// Read the field `score`.
+    pub fn score(self) -> Result<f64, Error> {
+        input_field(self.object, "Domain19Entity", "score")
+    }
+
+    /// Read the field `metadata`.
+    pub fn metadata(self) -> Result<Option<&'a Value>, Error> {
+        input_field_ref(self.object, "Domain19Entity", "metadata")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain19Entity", "createdAt")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain19Entity", "updatedAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for Domain19EntityRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Domain19Entity")? })
+    }
+}
+
+impl<'a> From<Domain19EntityRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: Domain19EntityRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl TryFrom<Domain19EntityRef<'_>> for Domain19Entity {
+    type Error = Error;
+
+    fn try_from(value: Domain19EntityRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
         Ok(Self {
             id: input_field(object, "Domain19Entity", "id")?,
             slug: input_field(object, "Domain19Entity", "slug")?,
@@ -4299,7 +5136,7 @@ pub struct Domain1Connection {
 
 impl IntoValue for Domain1Connection {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("totalCount", self.total_count.into_value()),
             ("pageInfo", self.page_info.into_value()),
             ("edges", self.edges.into_value()),
@@ -4329,7 +5166,10 @@ pub struct Domain1Edge {
 
 impl IntoValue for Domain1Edge {
     fn into_value(self) -> Value {
-        Value::object([("cursor", self.cursor.into_value()), ("node", self.node.into_value())])
+        Value::object_unique([
+            ("cursor", self.cursor.into_value()),
+            ("node", self.node.into_value()),
+        ])
     }
 }
 
@@ -4370,7 +5210,7 @@ pub struct Domain1Entity {
 
 impl IntoValue for Domain1Entity {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("slug", self.slug.into_value()),
             ("title", self.title.into_value()),
@@ -4386,7 +5226,80 @@ impl IntoValue for Domain1Entity {
 
 impl FromValue for Domain1Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Domain1Entity")?;
+        Self::try_from(Domain1EntityRef::from_value_ref(value)?)
+    }
+}
+
+/// A borrowed view of a [`Domain1Entity`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain1EntityRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> Domain1EntityRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain1Entity", "id")
+    }
+
+    /// Read the field `slug`.
+    pub fn slug(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain1Entity", "slug")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain1Entity", "title")
+    }
+
+    /// Read the field `summary`.
+    pub fn summary(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Domain1Entity", "summary")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<Domain1Status, Error> {
+        input_field(self.object, "Domain1Entity", "status")
+    }
+
+    /// Read the field `score`.
+    pub fn score(self) -> Result<f64, Error> {
+        input_field(self.object, "Domain1Entity", "score")
+    }
+
+    /// Read the field `metadata`.
+    pub fn metadata(self) -> Result<Option<&'a Value>, Error> {
+        input_field_ref(self.object, "Domain1Entity", "metadata")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain1Entity", "createdAt")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain1Entity", "updatedAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for Domain1EntityRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Domain1Entity")? })
+    }
+}
+
+impl<'a> From<Domain1EntityRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: Domain1EntityRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl TryFrom<Domain1EntityRef<'_>> for Domain1Entity {
+    type Error = Error;
+
+    fn try_from(value: Domain1EntityRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
         Ok(Self {
             id: input_field(object, "Domain1Entity", "id")?,
             slug: input_field(object, "Domain1Entity", "slug")?,
@@ -4414,7 +5327,7 @@ pub struct Domain20Connection {
 
 impl IntoValue for Domain20Connection {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("totalCount", self.total_count.into_value()),
             ("pageInfo", self.page_info.into_value()),
             ("edges", self.edges.into_value()),
@@ -4444,7 +5357,10 @@ pub struct Domain20Edge {
 
 impl IntoValue for Domain20Edge {
     fn into_value(self) -> Value {
-        Value::object([("cursor", self.cursor.into_value()), ("node", self.node.into_value())])
+        Value::object_unique([
+            ("cursor", self.cursor.into_value()),
+            ("node", self.node.into_value()),
+        ])
     }
 }
 
@@ -4485,7 +5401,7 @@ pub struct Domain20Entity {
 
 impl IntoValue for Domain20Entity {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("slug", self.slug.into_value()),
             ("title", self.title.into_value()),
@@ -4501,7 +5417,80 @@ impl IntoValue for Domain20Entity {
 
 impl FromValue for Domain20Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Domain20Entity")?;
+        Self::try_from(Domain20EntityRef::from_value_ref(value)?)
+    }
+}
+
+/// A borrowed view of a [`Domain20Entity`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain20EntityRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> Domain20EntityRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain20Entity", "id")
+    }
+
+    /// Read the field `slug`.
+    pub fn slug(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain20Entity", "slug")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain20Entity", "title")
+    }
+
+    /// Read the field `summary`.
+    pub fn summary(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Domain20Entity", "summary")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<Domain20Status, Error> {
+        input_field(self.object, "Domain20Entity", "status")
+    }
+
+    /// Read the field `score`.
+    pub fn score(self) -> Result<f64, Error> {
+        input_field(self.object, "Domain20Entity", "score")
+    }
+
+    /// Read the field `metadata`.
+    pub fn metadata(self) -> Result<Option<&'a Value>, Error> {
+        input_field_ref(self.object, "Domain20Entity", "metadata")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain20Entity", "createdAt")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain20Entity", "updatedAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for Domain20EntityRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Domain20Entity")? })
+    }
+}
+
+impl<'a> From<Domain20EntityRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: Domain20EntityRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl TryFrom<Domain20EntityRef<'_>> for Domain20Entity {
+    type Error = Error;
+
+    fn try_from(value: Domain20EntityRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
         Ok(Self {
             id: input_field(object, "Domain20Entity", "id")?,
             slug: input_field(object, "Domain20Entity", "slug")?,
@@ -4529,7 +5518,7 @@ pub struct Domain21Connection {
 
 impl IntoValue for Domain21Connection {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("totalCount", self.total_count.into_value()),
             ("pageInfo", self.page_info.into_value()),
             ("edges", self.edges.into_value()),
@@ -4559,7 +5548,10 @@ pub struct Domain21Edge {
 
 impl IntoValue for Domain21Edge {
     fn into_value(self) -> Value {
-        Value::object([("cursor", self.cursor.into_value()), ("node", self.node.into_value())])
+        Value::object_unique([
+            ("cursor", self.cursor.into_value()),
+            ("node", self.node.into_value()),
+        ])
     }
 }
 
@@ -4600,7 +5592,7 @@ pub struct Domain21Entity {
 
 impl IntoValue for Domain21Entity {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("slug", self.slug.into_value()),
             ("title", self.title.into_value()),
@@ -4616,7 +5608,80 @@ impl IntoValue for Domain21Entity {
 
 impl FromValue for Domain21Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Domain21Entity")?;
+        Self::try_from(Domain21EntityRef::from_value_ref(value)?)
+    }
+}
+
+/// A borrowed view of a [`Domain21Entity`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain21EntityRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> Domain21EntityRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain21Entity", "id")
+    }
+
+    /// Read the field `slug`.
+    pub fn slug(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain21Entity", "slug")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain21Entity", "title")
+    }
+
+    /// Read the field `summary`.
+    pub fn summary(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Domain21Entity", "summary")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<Domain21Status, Error> {
+        input_field(self.object, "Domain21Entity", "status")
+    }
+
+    /// Read the field `score`.
+    pub fn score(self) -> Result<f64, Error> {
+        input_field(self.object, "Domain21Entity", "score")
+    }
+
+    /// Read the field `metadata`.
+    pub fn metadata(self) -> Result<Option<&'a Value>, Error> {
+        input_field_ref(self.object, "Domain21Entity", "metadata")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain21Entity", "createdAt")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain21Entity", "updatedAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for Domain21EntityRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Domain21Entity")? })
+    }
+}
+
+impl<'a> From<Domain21EntityRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: Domain21EntityRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl TryFrom<Domain21EntityRef<'_>> for Domain21Entity {
+    type Error = Error;
+
+    fn try_from(value: Domain21EntityRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
         Ok(Self {
             id: input_field(object, "Domain21Entity", "id")?,
             slug: input_field(object, "Domain21Entity", "slug")?,
@@ -4644,7 +5709,7 @@ pub struct Domain22Connection {
 
 impl IntoValue for Domain22Connection {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("totalCount", self.total_count.into_value()),
             ("pageInfo", self.page_info.into_value()),
             ("edges", self.edges.into_value()),
@@ -4674,7 +5739,10 @@ pub struct Domain22Edge {
 
 impl IntoValue for Domain22Edge {
     fn into_value(self) -> Value {
-        Value::object([("cursor", self.cursor.into_value()), ("node", self.node.into_value())])
+        Value::object_unique([
+            ("cursor", self.cursor.into_value()),
+            ("node", self.node.into_value()),
+        ])
     }
 }
 
@@ -4715,7 +5783,7 @@ pub struct Domain22Entity {
 
 impl IntoValue for Domain22Entity {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("slug", self.slug.into_value()),
             ("title", self.title.into_value()),
@@ -4731,7 +5799,80 @@ impl IntoValue for Domain22Entity {
 
 impl FromValue for Domain22Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Domain22Entity")?;
+        Self::try_from(Domain22EntityRef::from_value_ref(value)?)
+    }
+}
+
+/// A borrowed view of a [`Domain22Entity`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain22EntityRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> Domain22EntityRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain22Entity", "id")
+    }
+
+    /// Read the field `slug`.
+    pub fn slug(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain22Entity", "slug")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain22Entity", "title")
+    }
+
+    /// Read the field `summary`.
+    pub fn summary(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Domain22Entity", "summary")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<Domain22Status, Error> {
+        input_field(self.object, "Domain22Entity", "status")
+    }
+
+    /// Read the field `score`.
+    pub fn score(self) -> Result<f64, Error> {
+        input_field(self.object, "Domain22Entity", "score")
+    }
+
+    /// Read the field `metadata`.
+    pub fn metadata(self) -> Result<Option<&'a Value>, Error> {
+        input_field_ref(self.object, "Domain22Entity", "metadata")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain22Entity", "createdAt")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain22Entity", "updatedAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for Domain22EntityRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Domain22Entity")? })
+    }
+}
+
+impl<'a> From<Domain22EntityRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: Domain22EntityRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl TryFrom<Domain22EntityRef<'_>> for Domain22Entity {
+    type Error = Error;
+
+    fn try_from(value: Domain22EntityRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
         Ok(Self {
             id: input_field(object, "Domain22Entity", "id")?,
             slug: input_field(object, "Domain22Entity", "slug")?,
@@ -4759,7 +5900,7 @@ pub struct Domain23Connection {
 
 impl IntoValue for Domain23Connection {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("totalCount", self.total_count.into_value()),
             ("pageInfo", self.page_info.into_value()),
             ("edges", self.edges.into_value()),
@@ -4789,7 +5930,10 @@ pub struct Domain23Edge {
 
 impl IntoValue for Domain23Edge {
     fn into_value(self) -> Value {
-        Value::object([("cursor", self.cursor.into_value()), ("node", self.node.into_value())])
+        Value::object_unique([
+            ("cursor", self.cursor.into_value()),
+            ("node", self.node.into_value()),
+        ])
     }
 }
 
@@ -4830,7 +5974,7 @@ pub struct Domain23Entity {
 
 impl IntoValue for Domain23Entity {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("slug", self.slug.into_value()),
             ("title", self.title.into_value()),
@@ -4846,7 +5990,80 @@ impl IntoValue for Domain23Entity {
 
 impl FromValue for Domain23Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Domain23Entity")?;
+        Self::try_from(Domain23EntityRef::from_value_ref(value)?)
+    }
+}
+
+/// A borrowed view of a [`Domain23Entity`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain23EntityRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> Domain23EntityRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain23Entity", "id")
+    }
+
+    /// Read the field `slug`.
+    pub fn slug(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain23Entity", "slug")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain23Entity", "title")
+    }
+
+    /// Read the field `summary`.
+    pub fn summary(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Domain23Entity", "summary")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<Domain23Status, Error> {
+        input_field(self.object, "Domain23Entity", "status")
+    }
+
+    /// Read the field `score`.
+    pub fn score(self) -> Result<f64, Error> {
+        input_field(self.object, "Domain23Entity", "score")
+    }
+
+    /// Read the field `metadata`.
+    pub fn metadata(self) -> Result<Option<&'a Value>, Error> {
+        input_field_ref(self.object, "Domain23Entity", "metadata")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain23Entity", "createdAt")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain23Entity", "updatedAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for Domain23EntityRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Domain23Entity")? })
+    }
+}
+
+impl<'a> From<Domain23EntityRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: Domain23EntityRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl TryFrom<Domain23EntityRef<'_>> for Domain23Entity {
+    type Error = Error;
+
+    fn try_from(value: Domain23EntityRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
         Ok(Self {
             id: input_field(object, "Domain23Entity", "id")?,
             slug: input_field(object, "Domain23Entity", "slug")?,
@@ -4874,7 +6091,7 @@ pub struct Domain24Connection {
 
 impl IntoValue for Domain24Connection {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("totalCount", self.total_count.into_value()),
             ("pageInfo", self.page_info.into_value()),
             ("edges", self.edges.into_value()),
@@ -4904,7 +6121,10 @@ pub struct Domain24Edge {
 
 impl IntoValue for Domain24Edge {
     fn into_value(self) -> Value {
-        Value::object([("cursor", self.cursor.into_value()), ("node", self.node.into_value())])
+        Value::object_unique([
+            ("cursor", self.cursor.into_value()),
+            ("node", self.node.into_value()),
+        ])
     }
 }
 
@@ -4945,7 +6165,7 @@ pub struct Domain24Entity {
 
 impl IntoValue for Domain24Entity {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("slug", self.slug.into_value()),
             ("title", self.title.into_value()),
@@ -4961,7 +6181,80 @@ impl IntoValue for Domain24Entity {
 
 impl FromValue for Domain24Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Domain24Entity")?;
+        Self::try_from(Domain24EntityRef::from_value_ref(value)?)
+    }
+}
+
+/// A borrowed view of a [`Domain24Entity`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain24EntityRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> Domain24EntityRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain24Entity", "id")
+    }
+
+    /// Read the field `slug`.
+    pub fn slug(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain24Entity", "slug")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain24Entity", "title")
+    }
+
+    /// Read the field `summary`.
+    pub fn summary(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Domain24Entity", "summary")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<Domain24Status, Error> {
+        input_field(self.object, "Domain24Entity", "status")
+    }
+
+    /// Read the field `score`.
+    pub fn score(self) -> Result<f64, Error> {
+        input_field(self.object, "Domain24Entity", "score")
+    }
+
+    /// Read the field `metadata`.
+    pub fn metadata(self) -> Result<Option<&'a Value>, Error> {
+        input_field_ref(self.object, "Domain24Entity", "metadata")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain24Entity", "createdAt")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain24Entity", "updatedAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for Domain24EntityRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Domain24Entity")? })
+    }
+}
+
+impl<'a> From<Domain24EntityRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: Domain24EntityRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl TryFrom<Domain24EntityRef<'_>> for Domain24Entity {
+    type Error = Error;
+
+    fn try_from(value: Domain24EntityRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
         Ok(Self {
             id: input_field(object, "Domain24Entity", "id")?,
             slug: input_field(object, "Domain24Entity", "slug")?,
@@ -4989,7 +6282,7 @@ pub struct Domain2Connection {
 
 impl IntoValue for Domain2Connection {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("totalCount", self.total_count.into_value()),
             ("pageInfo", self.page_info.into_value()),
             ("edges", self.edges.into_value()),
@@ -5019,7 +6312,10 @@ pub struct Domain2Edge {
 
 impl IntoValue for Domain2Edge {
     fn into_value(self) -> Value {
-        Value::object([("cursor", self.cursor.into_value()), ("node", self.node.into_value())])
+        Value::object_unique([
+            ("cursor", self.cursor.into_value()),
+            ("node", self.node.into_value()),
+        ])
     }
 }
 
@@ -5060,7 +6356,7 @@ pub struct Domain2Entity {
 
 impl IntoValue for Domain2Entity {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("slug", self.slug.into_value()),
             ("title", self.title.into_value()),
@@ -5076,7 +6372,80 @@ impl IntoValue for Domain2Entity {
 
 impl FromValue for Domain2Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Domain2Entity")?;
+        Self::try_from(Domain2EntityRef::from_value_ref(value)?)
+    }
+}
+
+/// A borrowed view of a [`Domain2Entity`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain2EntityRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> Domain2EntityRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain2Entity", "id")
+    }
+
+    /// Read the field `slug`.
+    pub fn slug(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain2Entity", "slug")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain2Entity", "title")
+    }
+
+    /// Read the field `summary`.
+    pub fn summary(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Domain2Entity", "summary")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<Domain2Status, Error> {
+        input_field(self.object, "Domain2Entity", "status")
+    }
+
+    /// Read the field `score`.
+    pub fn score(self) -> Result<f64, Error> {
+        input_field(self.object, "Domain2Entity", "score")
+    }
+
+    /// Read the field `metadata`.
+    pub fn metadata(self) -> Result<Option<&'a Value>, Error> {
+        input_field_ref(self.object, "Domain2Entity", "metadata")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain2Entity", "createdAt")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain2Entity", "updatedAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for Domain2EntityRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Domain2Entity")? })
+    }
+}
+
+impl<'a> From<Domain2EntityRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: Domain2EntityRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl TryFrom<Domain2EntityRef<'_>> for Domain2Entity {
+    type Error = Error;
+
+    fn try_from(value: Domain2EntityRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
         Ok(Self {
             id: input_field(object, "Domain2Entity", "id")?,
             slug: input_field(object, "Domain2Entity", "slug")?,
@@ -5104,7 +6473,7 @@ pub struct Domain3Connection {
 
 impl IntoValue for Domain3Connection {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("totalCount", self.total_count.into_value()),
             ("pageInfo", self.page_info.into_value()),
             ("edges", self.edges.into_value()),
@@ -5134,7 +6503,10 @@ pub struct Domain3Edge {
 
 impl IntoValue for Domain3Edge {
     fn into_value(self) -> Value {
-        Value::object([("cursor", self.cursor.into_value()), ("node", self.node.into_value())])
+        Value::object_unique([
+            ("cursor", self.cursor.into_value()),
+            ("node", self.node.into_value()),
+        ])
     }
 }
 
@@ -5175,7 +6547,7 @@ pub struct Domain3Entity {
 
 impl IntoValue for Domain3Entity {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("slug", self.slug.into_value()),
             ("title", self.title.into_value()),
@@ -5191,7 +6563,80 @@ impl IntoValue for Domain3Entity {
 
 impl FromValue for Domain3Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Domain3Entity")?;
+        Self::try_from(Domain3EntityRef::from_value_ref(value)?)
+    }
+}
+
+/// A borrowed view of a [`Domain3Entity`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain3EntityRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> Domain3EntityRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain3Entity", "id")
+    }
+
+    /// Read the field `slug`.
+    pub fn slug(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain3Entity", "slug")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain3Entity", "title")
+    }
+
+    /// Read the field `summary`.
+    pub fn summary(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Domain3Entity", "summary")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<Domain3Status, Error> {
+        input_field(self.object, "Domain3Entity", "status")
+    }
+
+    /// Read the field `score`.
+    pub fn score(self) -> Result<f64, Error> {
+        input_field(self.object, "Domain3Entity", "score")
+    }
+
+    /// Read the field `metadata`.
+    pub fn metadata(self) -> Result<Option<&'a Value>, Error> {
+        input_field_ref(self.object, "Domain3Entity", "metadata")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain3Entity", "createdAt")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain3Entity", "updatedAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for Domain3EntityRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Domain3Entity")? })
+    }
+}
+
+impl<'a> From<Domain3EntityRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: Domain3EntityRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl TryFrom<Domain3EntityRef<'_>> for Domain3Entity {
+    type Error = Error;
+
+    fn try_from(value: Domain3EntityRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
         Ok(Self {
             id: input_field(object, "Domain3Entity", "id")?,
             slug: input_field(object, "Domain3Entity", "slug")?,
@@ -5219,7 +6664,7 @@ pub struct Domain4Connection {
 
 impl IntoValue for Domain4Connection {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("totalCount", self.total_count.into_value()),
             ("pageInfo", self.page_info.into_value()),
             ("edges", self.edges.into_value()),
@@ -5249,7 +6694,10 @@ pub struct Domain4Edge {
 
 impl IntoValue for Domain4Edge {
     fn into_value(self) -> Value {
-        Value::object([("cursor", self.cursor.into_value()), ("node", self.node.into_value())])
+        Value::object_unique([
+            ("cursor", self.cursor.into_value()),
+            ("node", self.node.into_value()),
+        ])
     }
 }
 
@@ -5290,7 +6738,7 @@ pub struct Domain4Entity {
 
 impl IntoValue for Domain4Entity {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("slug", self.slug.into_value()),
             ("title", self.title.into_value()),
@@ -5306,7 +6754,80 @@ impl IntoValue for Domain4Entity {
 
 impl FromValue for Domain4Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Domain4Entity")?;
+        Self::try_from(Domain4EntityRef::from_value_ref(value)?)
+    }
+}
+
+/// A borrowed view of a [`Domain4Entity`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain4EntityRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> Domain4EntityRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain4Entity", "id")
+    }
+
+    /// Read the field `slug`.
+    pub fn slug(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain4Entity", "slug")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain4Entity", "title")
+    }
+
+    /// Read the field `summary`.
+    pub fn summary(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Domain4Entity", "summary")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<Domain4Status, Error> {
+        input_field(self.object, "Domain4Entity", "status")
+    }
+
+    /// Read the field `score`.
+    pub fn score(self) -> Result<f64, Error> {
+        input_field(self.object, "Domain4Entity", "score")
+    }
+
+    /// Read the field `metadata`.
+    pub fn metadata(self) -> Result<Option<&'a Value>, Error> {
+        input_field_ref(self.object, "Domain4Entity", "metadata")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain4Entity", "createdAt")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain4Entity", "updatedAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for Domain4EntityRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Domain4Entity")? })
+    }
+}
+
+impl<'a> From<Domain4EntityRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: Domain4EntityRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl TryFrom<Domain4EntityRef<'_>> for Domain4Entity {
+    type Error = Error;
+
+    fn try_from(value: Domain4EntityRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
         Ok(Self {
             id: input_field(object, "Domain4Entity", "id")?,
             slug: input_field(object, "Domain4Entity", "slug")?,
@@ -5334,7 +6855,7 @@ pub struct Domain5Connection {
 
 impl IntoValue for Domain5Connection {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("totalCount", self.total_count.into_value()),
             ("pageInfo", self.page_info.into_value()),
             ("edges", self.edges.into_value()),
@@ -5364,7 +6885,10 @@ pub struct Domain5Edge {
 
 impl IntoValue for Domain5Edge {
     fn into_value(self) -> Value {
-        Value::object([("cursor", self.cursor.into_value()), ("node", self.node.into_value())])
+        Value::object_unique([
+            ("cursor", self.cursor.into_value()),
+            ("node", self.node.into_value()),
+        ])
     }
 }
 
@@ -5405,7 +6929,7 @@ pub struct Domain5Entity {
 
 impl IntoValue for Domain5Entity {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("slug", self.slug.into_value()),
             ("title", self.title.into_value()),
@@ -5421,7 +6945,80 @@ impl IntoValue for Domain5Entity {
 
 impl FromValue for Domain5Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Domain5Entity")?;
+        Self::try_from(Domain5EntityRef::from_value_ref(value)?)
+    }
+}
+
+/// A borrowed view of a [`Domain5Entity`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain5EntityRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> Domain5EntityRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain5Entity", "id")
+    }
+
+    /// Read the field `slug`.
+    pub fn slug(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain5Entity", "slug")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain5Entity", "title")
+    }
+
+    /// Read the field `summary`.
+    pub fn summary(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Domain5Entity", "summary")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<Domain5Status, Error> {
+        input_field(self.object, "Domain5Entity", "status")
+    }
+
+    /// Read the field `score`.
+    pub fn score(self) -> Result<f64, Error> {
+        input_field(self.object, "Domain5Entity", "score")
+    }
+
+    /// Read the field `metadata`.
+    pub fn metadata(self) -> Result<Option<&'a Value>, Error> {
+        input_field_ref(self.object, "Domain5Entity", "metadata")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain5Entity", "createdAt")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain5Entity", "updatedAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for Domain5EntityRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Domain5Entity")? })
+    }
+}
+
+impl<'a> From<Domain5EntityRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: Domain5EntityRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl TryFrom<Domain5EntityRef<'_>> for Domain5Entity {
+    type Error = Error;
+
+    fn try_from(value: Domain5EntityRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
         Ok(Self {
             id: input_field(object, "Domain5Entity", "id")?,
             slug: input_field(object, "Domain5Entity", "slug")?,
@@ -5449,7 +7046,7 @@ pub struct Domain6Connection {
 
 impl IntoValue for Domain6Connection {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("totalCount", self.total_count.into_value()),
             ("pageInfo", self.page_info.into_value()),
             ("edges", self.edges.into_value()),
@@ -5479,7 +7076,10 @@ pub struct Domain6Edge {
 
 impl IntoValue for Domain6Edge {
     fn into_value(self) -> Value {
-        Value::object([("cursor", self.cursor.into_value()), ("node", self.node.into_value())])
+        Value::object_unique([
+            ("cursor", self.cursor.into_value()),
+            ("node", self.node.into_value()),
+        ])
     }
 }
 
@@ -5520,7 +7120,7 @@ pub struct Domain6Entity {
 
 impl IntoValue for Domain6Entity {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("slug", self.slug.into_value()),
             ("title", self.title.into_value()),
@@ -5536,7 +7136,80 @@ impl IntoValue for Domain6Entity {
 
 impl FromValue for Domain6Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Domain6Entity")?;
+        Self::try_from(Domain6EntityRef::from_value_ref(value)?)
+    }
+}
+
+/// A borrowed view of a [`Domain6Entity`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain6EntityRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> Domain6EntityRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain6Entity", "id")
+    }
+
+    /// Read the field `slug`.
+    pub fn slug(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain6Entity", "slug")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain6Entity", "title")
+    }
+
+    /// Read the field `summary`.
+    pub fn summary(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Domain6Entity", "summary")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<Domain6Status, Error> {
+        input_field(self.object, "Domain6Entity", "status")
+    }
+
+    /// Read the field `score`.
+    pub fn score(self) -> Result<f64, Error> {
+        input_field(self.object, "Domain6Entity", "score")
+    }
+
+    /// Read the field `metadata`.
+    pub fn metadata(self) -> Result<Option<&'a Value>, Error> {
+        input_field_ref(self.object, "Domain6Entity", "metadata")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain6Entity", "createdAt")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain6Entity", "updatedAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for Domain6EntityRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Domain6Entity")? })
+    }
+}
+
+impl<'a> From<Domain6EntityRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: Domain6EntityRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl TryFrom<Domain6EntityRef<'_>> for Domain6Entity {
+    type Error = Error;
+
+    fn try_from(value: Domain6EntityRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
         Ok(Self {
             id: input_field(object, "Domain6Entity", "id")?,
             slug: input_field(object, "Domain6Entity", "slug")?,
@@ -5564,7 +7237,7 @@ pub struct Domain7Connection {
 
 impl IntoValue for Domain7Connection {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("totalCount", self.total_count.into_value()),
             ("pageInfo", self.page_info.into_value()),
             ("edges", self.edges.into_value()),
@@ -5594,7 +7267,10 @@ pub struct Domain7Edge {
 
 impl IntoValue for Domain7Edge {
     fn into_value(self) -> Value {
-        Value::object([("cursor", self.cursor.into_value()), ("node", self.node.into_value())])
+        Value::object_unique([
+            ("cursor", self.cursor.into_value()),
+            ("node", self.node.into_value()),
+        ])
     }
 }
 
@@ -5635,7 +7311,7 @@ pub struct Domain7Entity {
 
 impl IntoValue for Domain7Entity {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("slug", self.slug.into_value()),
             ("title", self.title.into_value()),
@@ -5651,7 +7327,80 @@ impl IntoValue for Domain7Entity {
 
 impl FromValue for Domain7Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Domain7Entity")?;
+        Self::try_from(Domain7EntityRef::from_value_ref(value)?)
+    }
+}
+
+/// A borrowed view of a [`Domain7Entity`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain7EntityRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> Domain7EntityRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain7Entity", "id")
+    }
+
+    /// Read the field `slug`.
+    pub fn slug(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain7Entity", "slug")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain7Entity", "title")
+    }
+
+    /// Read the field `summary`.
+    pub fn summary(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Domain7Entity", "summary")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<Domain7Status, Error> {
+        input_field(self.object, "Domain7Entity", "status")
+    }
+
+    /// Read the field `score`.
+    pub fn score(self) -> Result<f64, Error> {
+        input_field(self.object, "Domain7Entity", "score")
+    }
+
+    /// Read the field `metadata`.
+    pub fn metadata(self) -> Result<Option<&'a Value>, Error> {
+        input_field_ref(self.object, "Domain7Entity", "metadata")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain7Entity", "createdAt")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain7Entity", "updatedAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for Domain7EntityRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Domain7Entity")? })
+    }
+}
+
+impl<'a> From<Domain7EntityRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: Domain7EntityRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl TryFrom<Domain7EntityRef<'_>> for Domain7Entity {
+    type Error = Error;
+
+    fn try_from(value: Domain7EntityRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
         Ok(Self {
             id: input_field(object, "Domain7Entity", "id")?,
             slug: input_field(object, "Domain7Entity", "slug")?,
@@ -5679,7 +7428,7 @@ pub struct Domain8Connection {
 
 impl IntoValue for Domain8Connection {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("totalCount", self.total_count.into_value()),
             ("pageInfo", self.page_info.into_value()),
             ("edges", self.edges.into_value()),
@@ -5709,7 +7458,10 @@ pub struct Domain8Edge {
 
 impl IntoValue for Domain8Edge {
     fn into_value(self) -> Value {
-        Value::object([("cursor", self.cursor.into_value()), ("node", self.node.into_value())])
+        Value::object_unique([
+            ("cursor", self.cursor.into_value()),
+            ("node", self.node.into_value()),
+        ])
     }
 }
 
@@ -5750,7 +7502,7 @@ pub struct Domain8Entity {
 
 impl IntoValue for Domain8Entity {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("slug", self.slug.into_value()),
             ("title", self.title.into_value()),
@@ -5766,7 +7518,80 @@ impl IntoValue for Domain8Entity {
 
 impl FromValue for Domain8Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Domain8Entity")?;
+        Self::try_from(Domain8EntityRef::from_value_ref(value)?)
+    }
+}
+
+/// A borrowed view of a [`Domain8Entity`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain8EntityRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> Domain8EntityRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain8Entity", "id")
+    }
+
+    /// Read the field `slug`.
+    pub fn slug(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain8Entity", "slug")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain8Entity", "title")
+    }
+
+    /// Read the field `summary`.
+    pub fn summary(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Domain8Entity", "summary")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<Domain8Status, Error> {
+        input_field(self.object, "Domain8Entity", "status")
+    }
+
+    /// Read the field `score`.
+    pub fn score(self) -> Result<f64, Error> {
+        input_field(self.object, "Domain8Entity", "score")
+    }
+
+    /// Read the field `metadata`.
+    pub fn metadata(self) -> Result<Option<&'a Value>, Error> {
+        input_field_ref(self.object, "Domain8Entity", "metadata")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain8Entity", "createdAt")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain8Entity", "updatedAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for Domain8EntityRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Domain8Entity")? })
+    }
+}
+
+impl<'a> From<Domain8EntityRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: Domain8EntityRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl TryFrom<Domain8EntityRef<'_>> for Domain8Entity {
+    type Error = Error;
+
+    fn try_from(value: Domain8EntityRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
         Ok(Self {
             id: input_field(object, "Domain8Entity", "id")?,
             slug: input_field(object, "Domain8Entity", "slug")?,
@@ -5794,7 +7619,7 @@ pub struct Domain9Connection {
 
 impl IntoValue for Domain9Connection {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("totalCount", self.total_count.into_value()),
             ("pageInfo", self.page_info.into_value()),
             ("edges", self.edges.into_value()),
@@ -5824,7 +7649,10 @@ pub struct Domain9Edge {
 
 impl IntoValue for Domain9Edge {
     fn into_value(self) -> Value {
-        Value::object([("cursor", self.cursor.into_value()), ("node", self.node.into_value())])
+        Value::object_unique([
+            ("cursor", self.cursor.into_value()),
+            ("node", self.node.into_value()),
+        ])
     }
 }
 
@@ -5865,7 +7693,7 @@ pub struct Domain9Entity {
 
 impl IntoValue for Domain9Entity {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("id", self.id.into_value()),
             ("slug", self.slug.into_value()),
             ("title", self.title.into_value()),
@@ -5881,7 +7709,80 @@ impl IntoValue for Domain9Entity {
 
 impl FromValue for Domain9Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Domain9Entity")?;
+        Self::try_from(Domain9EntityRef::from_value_ref(value)?)
+    }
+}
+
+/// A borrowed view of a [`Domain9Entity`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain9EntityRef<'a> {
+    object: &'a OrderedMap<String, Value>,
+}
+
+impl<'a> Domain9EntityRef<'a> {
+    /// Read the field `id`.
+    pub fn id(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain9Entity", "id")
+    }
+
+    /// Read the field `slug`.
+    pub fn slug(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain9Entity", "slug")
+    }
+
+    /// Read the field `title`.
+    pub fn title(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain9Entity", "title")
+    }
+
+    /// Read the field `summary`.
+    pub fn summary(self) -> Result<Option<&'a str>, Error> {
+        input_field_ref(self.object, "Domain9Entity", "summary")
+    }
+
+    /// Read the field `status`.
+    pub fn status(self) -> Result<Domain9Status, Error> {
+        input_field(self.object, "Domain9Entity", "status")
+    }
+
+    /// Read the field `score`.
+    pub fn score(self) -> Result<f64, Error> {
+        input_field(self.object, "Domain9Entity", "score")
+    }
+
+    /// Read the field `metadata`.
+    pub fn metadata(self) -> Result<Option<&'a Value>, Error> {
+        input_field_ref(self.object, "Domain9Entity", "metadata")
+    }
+
+    /// Read the field `createdAt`.
+    pub fn created_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain9Entity", "createdAt")
+    }
+
+    /// Read the field `updatedAt`.
+    pub fn updated_at(self) -> Result<&'a str, Error> {
+        input_field_ref(self.object, "Domain9Entity", "updatedAt")
+    }
+}
+
+impl<'a> FromValueRef<'a> for Domain9EntityRef<'a> {
+    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+        Ok(Self { object: input_object(value, "Domain9Entity")? })
+    }
+}
+
+impl<'a> From<Domain9EntityRef<'a>> for &'a OrderedMap<String, Value> {
+    fn from(value: Domain9EntityRef<'a>) -> Self {
+        value.object
+    }
+}
+
+impl TryFrom<Domain9EntityRef<'_>> for Domain9Entity {
+    type Error = Error;
+
+    fn try_from(value: Domain9EntityRef<'_>) -> Result<Self, Error> {
+        let object = value.object;
         Ok(Self {
             id: input_field(object, "Domain9Entity", "id")?,
             slug: input_field(object, "Domain9Entity", "slug")?,
@@ -5911,7 +7812,7 @@ pub struct PageInfo {
 
 impl IntoValue for PageInfo {
     fn into_value(self) -> Value {
-        Value::object([
+        Value::object_unique([
             ("hasNextPage", self.has_next_page.into_value()),
             ("hasPreviousPage", self.has_previous_page.into_value()),
             ("startCursor", self.start_cursor.into_value()),
@@ -6237,7 +8138,7 @@ impl FromValue for Node {
             Some("Domain7Entity") => Domain7Entity::from_value(value).map(Self::Domain7Entity),
             Some("Domain8Entity") => Domain8Entity::from_value(value).map(Self::Domain8Entity),
             Some("Domain9Entity") => Domain9Entity::from_value(value).map(Self::Domain9Entity),
-            other => Err(Error::internal_message(format!("{other:?} is not a type of Node"))),
+            other => Err(unknown_abstract_type("Node", other)),
         }
     }
 }
@@ -8035,7 +9936,7 @@ pub trait Domain0EntityResolvers {
     fn tags(
         &self,
         ctx: &Ctx<'_>,
-        parent: Domain0Entity,
+        parent: Domain0EntityRef<'_>,
         args: Domain0EntityTagsArgs,
     ) -> Result<Vec<String>, Error>;
 }
@@ -8056,7 +9957,7 @@ pub trait Domain10EntityResolvers {
     fn tags(
         &self,
         ctx: &Ctx<'_>,
-        parent: Domain10Entity,
+        parent: Domain10EntityRef<'_>,
         args: Domain10EntityTagsArgs,
     ) -> Result<Vec<String>, Error>;
 }
@@ -8077,7 +9978,7 @@ pub trait Domain11EntityResolvers {
     fn tags(
         &self,
         ctx: &Ctx<'_>,
-        parent: Domain11Entity,
+        parent: Domain11EntityRef<'_>,
         args: Domain11EntityTagsArgs,
     ) -> Result<Vec<String>, Error>;
 }
@@ -8098,7 +9999,7 @@ pub trait Domain12EntityResolvers {
     fn tags(
         &self,
         ctx: &Ctx<'_>,
-        parent: Domain12Entity,
+        parent: Domain12EntityRef<'_>,
         args: Domain12EntityTagsArgs,
     ) -> Result<Vec<String>, Error>;
 }
@@ -8119,7 +10020,7 @@ pub trait Domain13EntityResolvers {
     fn tags(
         &self,
         ctx: &Ctx<'_>,
-        parent: Domain13Entity,
+        parent: Domain13EntityRef<'_>,
         args: Domain13EntityTagsArgs,
     ) -> Result<Vec<String>, Error>;
 }
@@ -8140,7 +10041,7 @@ pub trait Domain14EntityResolvers {
     fn tags(
         &self,
         ctx: &Ctx<'_>,
-        parent: Domain14Entity,
+        parent: Domain14EntityRef<'_>,
         args: Domain14EntityTagsArgs,
     ) -> Result<Vec<String>, Error>;
 }
@@ -8161,7 +10062,7 @@ pub trait Domain15EntityResolvers {
     fn tags(
         &self,
         ctx: &Ctx<'_>,
-        parent: Domain15Entity,
+        parent: Domain15EntityRef<'_>,
         args: Domain15EntityTagsArgs,
     ) -> Result<Vec<String>, Error>;
 }
@@ -8182,7 +10083,7 @@ pub trait Domain16EntityResolvers {
     fn tags(
         &self,
         ctx: &Ctx<'_>,
-        parent: Domain16Entity,
+        parent: Domain16EntityRef<'_>,
         args: Domain16EntityTagsArgs,
     ) -> Result<Vec<String>, Error>;
 }
@@ -8203,7 +10104,7 @@ pub trait Domain17EntityResolvers {
     fn tags(
         &self,
         ctx: &Ctx<'_>,
-        parent: Domain17Entity,
+        parent: Domain17EntityRef<'_>,
         args: Domain17EntityTagsArgs,
     ) -> Result<Vec<String>, Error>;
 }
@@ -8224,7 +10125,7 @@ pub trait Domain18EntityResolvers {
     fn tags(
         &self,
         ctx: &Ctx<'_>,
-        parent: Domain18Entity,
+        parent: Domain18EntityRef<'_>,
         args: Domain18EntityTagsArgs,
     ) -> Result<Vec<String>, Error>;
 }
@@ -8245,7 +10146,7 @@ pub trait Domain19EntityResolvers {
     fn tags(
         &self,
         ctx: &Ctx<'_>,
-        parent: Domain19Entity,
+        parent: Domain19EntityRef<'_>,
         args: Domain19EntityTagsArgs,
     ) -> Result<Vec<String>, Error>;
 }
@@ -8266,7 +10167,7 @@ pub trait Domain1EntityResolvers {
     fn tags(
         &self,
         ctx: &Ctx<'_>,
-        parent: Domain1Entity,
+        parent: Domain1EntityRef<'_>,
         args: Domain1EntityTagsArgs,
     ) -> Result<Vec<String>, Error>;
 }
@@ -8287,7 +10188,7 @@ pub trait Domain20EntityResolvers {
     fn tags(
         &self,
         ctx: &Ctx<'_>,
-        parent: Domain20Entity,
+        parent: Domain20EntityRef<'_>,
         args: Domain20EntityTagsArgs,
     ) -> Result<Vec<String>, Error>;
 }
@@ -8308,7 +10209,7 @@ pub trait Domain21EntityResolvers {
     fn tags(
         &self,
         ctx: &Ctx<'_>,
-        parent: Domain21Entity,
+        parent: Domain21EntityRef<'_>,
         args: Domain21EntityTagsArgs,
     ) -> Result<Vec<String>, Error>;
 }
@@ -8329,7 +10230,7 @@ pub trait Domain22EntityResolvers {
     fn tags(
         &self,
         ctx: &Ctx<'_>,
-        parent: Domain22Entity,
+        parent: Domain22EntityRef<'_>,
         args: Domain22EntityTagsArgs,
     ) -> Result<Vec<String>, Error>;
 }
@@ -8350,7 +10251,7 @@ pub trait Domain23EntityResolvers {
     fn tags(
         &self,
         ctx: &Ctx<'_>,
-        parent: Domain23Entity,
+        parent: Domain23EntityRef<'_>,
         args: Domain23EntityTagsArgs,
     ) -> Result<Vec<String>, Error>;
 }
@@ -8371,7 +10272,7 @@ pub trait Domain24EntityResolvers {
     fn tags(
         &self,
         ctx: &Ctx<'_>,
-        parent: Domain24Entity,
+        parent: Domain24EntityRef<'_>,
         args: Domain24EntityTagsArgs,
     ) -> Result<Vec<String>, Error>;
 }
@@ -8392,7 +10293,7 @@ pub trait Domain2EntityResolvers {
     fn tags(
         &self,
         ctx: &Ctx<'_>,
-        parent: Domain2Entity,
+        parent: Domain2EntityRef<'_>,
         args: Domain2EntityTagsArgs,
     ) -> Result<Vec<String>, Error>;
 }
@@ -8413,7 +10314,7 @@ pub trait Domain3EntityResolvers {
     fn tags(
         &self,
         ctx: &Ctx<'_>,
-        parent: Domain3Entity,
+        parent: Domain3EntityRef<'_>,
         args: Domain3EntityTagsArgs,
     ) -> Result<Vec<String>, Error>;
 }
@@ -8434,7 +10335,7 @@ pub trait Domain4EntityResolvers {
     fn tags(
         &self,
         ctx: &Ctx<'_>,
-        parent: Domain4Entity,
+        parent: Domain4EntityRef<'_>,
         args: Domain4EntityTagsArgs,
     ) -> Result<Vec<String>, Error>;
 }
@@ -8455,7 +10356,7 @@ pub trait Domain5EntityResolvers {
     fn tags(
         &self,
         ctx: &Ctx<'_>,
-        parent: Domain5Entity,
+        parent: Domain5EntityRef<'_>,
         args: Domain5EntityTagsArgs,
     ) -> Result<Vec<String>, Error>;
 }
@@ -8476,7 +10377,7 @@ pub trait Domain6EntityResolvers {
     fn tags(
         &self,
         ctx: &Ctx<'_>,
-        parent: Domain6Entity,
+        parent: Domain6EntityRef<'_>,
         args: Domain6EntityTagsArgs,
     ) -> Result<Vec<String>, Error>;
 }
@@ -8497,7 +10398,7 @@ pub trait Domain7EntityResolvers {
     fn tags(
         &self,
         ctx: &Ctx<'_>,
-        parent: Domain7Entity,
+        parent: Domain7EntityRef<'_>,
         args: Domain7EntityTagsArgs,
     ) -> Result<Vec<String>, Error>;
 }
@@ -8518,7 +10419,7 @@ pub trait Domain8EntityResolvers {
     fn tags(
         &self,
         ctx: &Ctx<'_>,
-        parent: Domain8Entity,
+        parent: Domain8EntityRef<'_>,
         args: Domain8EntityTagsArgs,
     ) -> Result<Vec<String>, Error>;
 }
@@ -8539,7 +10440,7 @@ pub trait Domain9EntityResolvers {
     fn tags(
         &self,
         ctx: &Ctx<'_>,
-        parent: Domain9Entity,
+        parent: Domain9EntityRef<'_>,
         args: Domain9EntityTagsArgs,
     ) -> Result<Vec<String>, Error>;
 }
@@ -10316,7 +12217,7 @@ where
     R: Domain0EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain0Entity", "tags", move |ctx| {
-        let parent = Domain0Entity::from_value(ctx.parent())?;
+        let parent = Domain0EntityRef::from_value_ref(ctx.parent())?;
         let args = Domain0EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -10328,8 +12229,7 @@ where
     R: Domain0EntityEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Domain0Entity", move |ctx, representation| {
-        let key = Domain0EntityKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, Domain0EntityKey::from_representation(&representation)?)
     })
 }
 
@@ -10339,7 +12239,7 @@ where
     R: Domain10EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain10Entity", "tags", move |ctx| {
-        let parent = Domain10Entity::from_value(ctx.parent())?;
+        let parent = Domain10EntityRef::from_value_ref(ctx.parent())?;
         let args = Domain10EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -10354,8 +12254,7 @@ where
     R: Domain10EntityEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Domain10Entity", move |ctx, representation| {
-        let key = Domain10EntityKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, Domain10EntityKey::from_representation(&representation)?)
     })
 }
 
@@ -10365,7 +12264,7 @@ where
     R: Domain11EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain11Entity", "tags", move |ctx| {
-        let parent = Domain11Entity::from_value(ctx.parent())?;
+        let parent = Domain11EntityRef::from_value_ref(ctx.parent())?;
         let args = Domain11EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -10380,8 +12279,7 @@ where
     R: Domain11EntityEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Domain11Entity", move |ctx, representation| {
-        let key = Domain11EntityKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, Domain11EntityKey::from_representation(&representation)?)
     })
 }
 
@@ -10391,7 +12289,7 @@ where
     R: Domain12EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain12Entity", "tags", move |ctx| {
-        let parent = Domain12Entity::from_value(ctx.parent())?;
+        let parent = Domain12EntityRef::from_value_ref(ctx.parent())?;
         let args = Domain12EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -10406,8 +12304,7 @@ where
     R: Domain12EntityEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Domain12Entity", move |ctx, representation| {
-        let key = Domain12EntityKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, Domain12EntityKey::from_representation(&representation)?)
     })
 }
 
@@ -10417,7 +12314,7 @@ where
     R: Domain13EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain13Entity", "tags", move |ctx| {
-        let parent = Domain13Entity::from_value(ctx.parent())?;
+        let parent = Domain13EntityRef::from_value_ref(ctx.parent())?;
         let args = Domain13EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -10432,8 +12329,7 @@ where
     R: Domain13EntityEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Domain13Entity", move |ctx, representation| {
-        let key = Domain13EntityKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, Domain13EntityKey::from_representation(&representation)?)
     })
 }
 
@@ -10443,7 +12339,7 @@ where
     R: Domain14EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain14Entity", "tags", move |ctx| {
-        let parent = Domain14Entity::from_value(ctx.parent())?;
+        let parent = Domain14EntityRef::from_value_ref(ctx.parent())?;
         let args = Domain14EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -10458,8 +12354,7 @@ where
     R: Domain14EntityEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Domain14Entity", move |ctx, representation| {
-        let key = Domain14EntityKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, Domain14EntityKey::from_representation(&representation)?)
     })
 }
 
@@ -10469,7 +12364,7 @@ where
     R: Domain15EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain15Entity", "tags", move |ctx| {
-        let parent = Domain15Entity::from_value(ctx.parent())?;
+        let parent = Domain15EntityRef::from_value_ref(ctx.parent())?;
         let args = Domain15EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -10484,8 +12379,7 @@ where
     R: Domain15EntityEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Domain15Entity", move |ctx, representation| {
-        let key = Domain15EntityKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, Domain15EntityKey::from_representation(&representation)?)
     })
 }
 
@@ -10495,7 +12389,7 @@ where
     R: Domain16EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain16Entity", "tags", move |ctx| {
-        let parent = Domain16Entity::from_value(ctx.parent())?;
+        let parent = Domain16EntityRef::from_value_ref(ctx.parent())?;
         let args = Domain16EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -10510,8 +12404,7 @@ where
     R: Domain16EntityEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Domain16Entity", move |ctx, representation| {
-        let key = Domain16EntityKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, Domain16EntityKey::from_representation(&representation)?)
     })
 }
 
@@ -10521,7 +12414,7 @@ where
     R: Domain17EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain17Entity", "tags", move |ctx| {
-        let parent = Domain17Entity::from_value(ctx.parent())?;
+        let parent = Domain17EntityRef::from_value_ref(ctx.parent())?;
         let args = Domain17EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -10536,8 +12429,7 @@ where
     R: Domain17EntityEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Domain17Entity", move |ctx, representation| {
-        let key = Domain17EntityKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, Domain17EntityKey::from_representation(&representation)?)
     })
 }
 
@@ -10547,7 +12439,7 @@ where
     R: Domain18EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain18Entity", "tags", move |ctx| {
-        let parent = Domain18Entity::from_value(ctx.parent())?;
+        let parent = Domain18EntityRef::from_value_ref(ctx.parent())?;
         let args = Domain18EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -10562,8 +12454,7 @@ where
     R: Domain18EntityEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Domain18Entity", move |ctx, representation| {
-        let key = Domain18EntityKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, Domain18EntityKey::from_representation(&representation)?)
     })
 }
 
@@ -10573,7 +12464,7 @@ where
     R: Domain19EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain19Entity", "tags", move |ctx| {
-        let parent = Domain19Entity::from_value(ctx.parent())?;
+        let parent = Domain19EntityRef::from_value_ref(ctx.parent())?;
         let args = Domain19EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -10588,8 +12479,7 @@ where
     R: Domain19EntityEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Domain19Entity", move |ctx, representation| {
-        let key = Domain19EntityKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, Domain19EntityKey::from_representation(&representation)?)
     })
 }
 
@@ -10599,7 +12489,7 @@ where
     R: Domain1EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain1Entity", "tags", move |ctx| {
-        let parent = Domain1Entity::from_value(ctx.parent())?;
+        let parent = Domain1EntityRef::from_value_ref(ctx.parent())?;
         let args = Domain1EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -10611,8 +12501,7 @@ where
     R: Domain1EntityEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Domain1Entity", move |ctx, representation| {
-        let key = Domain1EntityKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, Domain1EntityKey::from_representation(&representation)?)
     })
 }
 
@@ -10622,7 +12511,7 @@ where
     R: Domain20EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain20Entity", "tags", move |ctx| {
-        let parent = Domain20Entity::from_value(ctx.parent())?;
+        let parent = Domain20EntityRef::from_value_ref(ctx.parent())?;
         let args = Domain20EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -10637,8 +12526,7 @@ where
     R: Domain20EntityEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Domain20Entity", move |ctx, representation| {
-        let key = Domain20EntityKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, Domain20EntityKey::from_representation(&representation)?)
     })
 }
 
@@ -10648,7 +12536,7 @@ where
     R: Domain21EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain21Entity", "tags", move |ctx| {
-        let parent = Domain21Entity::from_value(ctx.parent())?;
+        let parent = Domain21EntityRef::from_value_ref(ctx.parent())?;
         let args = Domain21EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -10663,8 +12551,7 @@ where
     R: Domain21EntityEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Domain21Entity", move |ctx, representation| {
-        let key = Domain21EntityKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, Domain21EntityKey::from_representation(&representation)?)
     })
 }
 
@@ -10674,7 +12561,7 @@ where
     R: Domain22EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain22Entity", "tags", move |ctx| {
-        let parent = Domain22Entity::from_value(ctx.parent())?;
+        let parent = Domain22EntityRef::from_value_ref(ctx.parent())?;
         let args = Domain22EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -10689,8 +12576,7 @@ where
     R: Domain22EntityEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Domain22Entity", move |ctx, representation| {
-        let key = Domain22EntityKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, Domain22EntityKey::from_representation(&representation)?)
     })
 }
 
@@ -10700,7 +12586,7 @@ where
     R: Domain23EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain23Entity", "tags", move |ctx| {
-        let parent = Domain23Entity::from_value(ctx.parent())?;
+        let parent = Domain23EntityRef::from_value_ref(ctx.parent())?;
         let args = Domain23EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -10715,8 +12601,7 @@ where
     R: Domain23EntityEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Domain23Entity", move |ctx, representation| {
-        let key = Domain23EntityKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, Domain23EntityKey::from_representation(&representation)?)
     })
 }
 
@@ -10726,7 +12611,7 @@ where
     R: Domain24EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain24Entity", "tags", move |ctx| {
-        let parent = Domain24Entity::from_value(ctx.parent())?;
+        let parent = Domain24EntityRef::from_value_ref(ctx.parent())?;
         let args = Domain24EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -10741,8 +12626,7 @@ where
     R: Domain24EntityEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Domain24Entity", move |ctx, representation| {
-        let key = Domain24EntityKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, Domain24EntityKey::from_representation(&representation)?)
     })
 }
 
@@ -10752,7 +12636,7 @@ where
     R: Domain2EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain2Entity", "tags", move |ctx| {
-        let parent = Domain2Entity::from_value(ctx.parent())?;
+        let parent = Domain2EntityRef::from_value_ref(ctx.parent())?;
         let args = Domain2EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -10764,8 +12648,7 @@ where
     R: Domain2EntityEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Domain2Entity", move |ctx, representation| {
-        let key = Domain2EntityKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, Domain2EntityKey::from_representation(&representation)?)
     })
 }
 
@@ -10775,7 +12658,7 @@ where
     R: Domain3EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain3Entity", "tags", move |ctx| {
-        let parent = Domain3Entity::from_value(ctx.parent())?;
+        let parent = Domain3EntityRef::from_value_ref(ctx.parent())?;
         let args = Domain3EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -10787,8 +12670,7 @@ where
     R: Domain3EntityEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Domain3Entity", move |ctx, representation| {
-        let key = Domain3EntityKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, Domain3EntityKey::from_representation(&representation)?)
     })
 }
 
@@ -10798,7 +12680,7 @@ where
     R: Domain4EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain4Entity", "tags", move |ctx| {
-        let parent = Domain4Entity::from_value(ctx.parent())?;
+        let parent = Domain4EntityRef::from_value_ref(ctx.parent())?;
         let args = Domain4EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -10810,8 +12692,7 @@ where
     R: Domain4EntityEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Domain4Entity", move |ctx, representation| {
-        let key = Domain4EntityKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, Domain4EntityKey::from_representation(&representation)?)
     })
 }
 
@@ -10821,7 +12702,7 @@ where
     R: Domain5EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain5Entity", "tags", move |ctx| {
-        let parent = Domain5Entity::from_value(ctx.parent())?;
+        let parent = Domain5EntityRef::from_value_ref(ctx.parent())?;
         let args = Domain5EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -10833,8 +12714,7 @@ where
     R: Domain5EntityEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Domain5Entity", move |ctx, representation| {
-        let key = Domain5EntityKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, Domain5EntityKey::from_representation(&representation)?)
     })
 }
 
@@ -10844,7 +12724,7 @@ where
     R: Domain6EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain6Entity", "tags", move |ctx| {
-        let parent = Domain6Entity::from_value(ctx.parent())?;
+        let parent = Domain6EntityRef::from_value_ref(ctx.parent())?;
         let args = Domain6EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -10856,8 +12736,7 @@ where
     R: Domain6EntityEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Domain6Entity", move |ctx, representation| {
-        let key = Domain6EntityKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, Domain6EntityKey::from_representation(&representation)?)
     })
 }
 
@@ -10867,7 +12746,7 @@ where
     R: Domain7EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain7Entity", "tags", move |ctx| {
-        let parent = Domain7Entity::from_value(ctx.parent())?;
+        let parent = Domain7EntityRef::from_value_ref(ctx.parent())?;
         let args = Domain7EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -10879,8 +12758,7 @@ where
     R: Domain7EntityEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Domain7Entity", move |ctx, representation| {
-        let key = Domain7EntityKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, Domain7EntityKey::from_representation(&representation)?)
     })
 }
 
@@ -10890,7 +12768,7 @@ where
     R: Domain8EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain8Entity", "tags", move |ctx| {
-        let parent = Domain8Entity::from_value(ctx.parent())?;
+        let parent = Domain8EntityRef::from_value_ref(ctx.parent())?;
         let args = Domain8EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -10902,8 +12780,7 @@ where
     R: Domain8EntityEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Domain8Entity", move |ctx, representation| {
-        let key = Domain8EntityKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, Domain8EntityKey::from_representation(&representation)?)
     })
 }
 
@@ -10913,7 +12790,7 @@ where
     R: Domain9EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain9Entity", "tags", move |ctx| {
-        let parent = Domain9Entity::from_value(ctx.parent())?;
+        let parent = Domain9EntityRef::from_value_ref(ctx.parent())?;
         let args = Domain9EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -10925,8 +12802,7 @@ where
     R: Domain9EntityEntity + Send + Sync + 'static,
 {
     builder.entity_fn("Domain9Entity", move |ctx, representation| {
-        let key = Domain9EntityKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
+        resolvers.resolve_reference(&ctx, Domain9EntityKey::from_representation(&representation)?)
     })
 }
 
@@ -10935,357 +12811,208 @@ pub fn register_query<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBui
 where
     R: QueryResolvers + Send + Sync + 'static,
 {
-    let builder = builder.resolver("Query", "domain0", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain0Args::from_ctx(&ctx)?;
-            resolvers.domain0(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain0List", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain0ListArgs::from_ctx(&ctx)?;
-            resolvers.domain0_list(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain1", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain1Args::from_ctx(&ctx)?;
-            resolvers.domain1(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain1List", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain1ListArgs::from_ctx(&ctx)?;
-            resolvers.domain1_list(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain2", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain2Args::from_ctx(&ctx)?;
-            resolvers.domain2(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain2List", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain2ListArgs::from_ctx(&ctx)?;
-            resolvers.domain2_list(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain3", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain3Args::from_ctx(&ctx)?;
-            resolvers.domain3(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain3List", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain3ListArgs::from_ctx(&ctx)?;
-            resolvers.domain3_list(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain4", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain4Args::from_ctx(&ctx)?;
-            resolvers.domain4(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain4List", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain4ListArgs::from_ctx(&ctx)?;
-            resolvers.domain4_list(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain5", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain5Args::from_ctx(&ctx)?;
-            resolvers.domain5(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain5List", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain5ListArgs::from_ctx(&ctx)?;
-            resolvers.domain5_list(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain6", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain6Args::from_ctx(&ctx)?;
-            resolvers.domain6(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain6List", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain6ListArgs::from_ctx(&ctx)?;
-            resolvers.domain6_list(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain7", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain7Args::from_ctx(&ctx)?;
-            resolvers.domain7(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain7List", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain7ListArgs::from_ctx(&ctx)?;
-            resolvers.domain7_list(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain8", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain8Args::from_ctx(&ctx)?;
-            resolvers.domain8(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain8List", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain8ListArgs::from_ctx(&ctx)?;
-            resolvers.domain8_list(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain9", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain9Args::from_ctx(&ctx)?;
-            resolvers.domain9(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain9List", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain9ListArgs::from_ctx(&ctx)?;
-            resolvers.domain9_list(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain10", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain10Args::from_ctx(&ctx)?;
-            resolvers.domain10(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain10List", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain10ListArgs::from_ctx(&ctx)?;
-            resolvers.domain10_list(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain11", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain11Args::from_ctx(&ctx)?;
-            resolvers.domain11(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain11List", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain11ListArgs::from_ctx(&ctx)?;
-            resolvers.domain11_list(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain12", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain12Args::from_ctx(&ctx)?;
-            resolvers.domain12(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain12List", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain12ListArgs::from_ctx(&ctx)?;
-            resolvers.domain12_list(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain13", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain13Args::from_ctx(&ctx)?;
-            resolvers.domain13(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain13List", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain13ListArgs::from_ctx(&ctx)?;
-            resolvers.domain13_list(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain14", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain14Args::from_ctx(&ctx)?;
-            resolvers.domain14(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain14List", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain14ListArgs::from_ctx(&ctx)?;
-            resolvers.domain14_list(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain15", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain15Args::from_ctx(&ctx)?;
-            resolvers.domain15(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain15List", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain15ListArgs::from_ctx(&ctx)?;
-            resolvers.domain15_list(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain16", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain16Args::from_ctx(&ctx)?;
-            resolvers.domain16(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain16List", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain16ListArgs::from_ctx(&ctx)?;
-            resolvers.domain16_list(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain17", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain17Args::from_ctx(&ctx)?;
-            resolvers.domain17(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain17List", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain17ListArgs::from_ctx(&ctx)?;
-            resolvers.domain17_list(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain18", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain18Args::from_ctx(&ctx)?;
-            resolvers.domain18(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain18List", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain18ListArgs::from_ctx(&ctx)?;
-            resolvers.domain18_list(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain19", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain19Args::from_ctx(&ctx)?;
-            resolvers.domain19(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain19List", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain19ListArgs::from_ctx(&ctx)?;
-            resolvers.domain19_list(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain20", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain20Args::from_ctx(&ctx)?;
-            resolvers.domain20(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain20List", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain20ListArgs::from_ctx(&ctx)?;
-            resolvers.domain20_list(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain21", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain21Args::from_ctx(&ctx)?;
-            resolvers.domain21(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain21List", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain21ListArgs::from_ctx(&ctx)?;
-            resolvers.domain21_list(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain22", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain22Args::from_ctx(&ctx)?;
-            resolvers.domain22(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain22List", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain22ListArgs::from_ctx(&ctx)?;
-            resolvers.domain22_list(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain23", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain23Args::from_ctx(&ctx)?;
-            resolvers.domain23(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain23List", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain23ListArgs::from_ctx(&ctx)?;
-            resolvers.domain23_list(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain24", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain24Args::from_ctx(&ctx)?;
-            resolvers.domain24(&ctx, args)
-        }
-    });
-    let builder = builder.resolver("Query", "domain24List", {
-        let resolvers = Arc::clone(&resolvers);
-        move |ctx| {
-            let args = QueryDomain24ListArgs::from_ctx(&ctx)?;
-            resolvers.domain24_list(&ctx, args)
-        }
-    });
-    builder.resolver("Query", "health", move |ctx| resolvers.health(&ctx))
+    builder
+        .resolver("Query", "domain0", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain0(&ctx, QueryDomain0Args::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain0List", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain0_list(&ctx, QueryDomain0ListArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain1", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain1(&ctx, QueryDomain1Args::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain1List", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain1_list(&ctx, QueryDomain1ListArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain2", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain2(&ctx, QueryDomain2Args::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain2List", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain2_list(&ctx, QueryDomain2ListArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain3", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain3(&ctx, QueryDomain3Args::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain3List", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain3_list(&ctx, QueryDomain3ListArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain4", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain4(&ctx, QueryDomain4Args::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain4List", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain4_list(&ctx, QueryDomain4ListArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain5", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain5(&ctx, QueryDomain5Args::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain5List", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain5_list(&ctx, QueryDomain5ListArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain6", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain6(&ctx, QueryDomain6Args::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain6List", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain6_list(&ctx, QueryDomain6ListArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain7", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain7(&ctx, QueryDomain7Args::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain7List", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain7_list(&ctx, QueryDomain7ListArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain8", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain8(&ctx, QueryDomain8Args::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain8List", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain8_list(&ctx, QueryDomain8ListArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain9", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain9(&ctx, QueryDomain9Args::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain9List", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain9_list(&ctx, QueryDomain9ListArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain10", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain10(&ctx, QueryDomain10Args::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain10List", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain10_list(&ctx, QueryDomain10ListArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain11", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain11(&ctx, QueryDomain11Args::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain11List", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain11_list(&ctx, QueryDomain11ListArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain12", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain12(&ctx, QueryDomain12Args::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain12List", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain12_list(&ctx, QueryDomain12ListArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain13", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain13(&ctx, QueryDomain13Args::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain13List", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain13_list(&ctx, QueryDomain13ListArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain14", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain14(&ctx, QueryDomain14Args::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain14List", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain14_list(&ctx, QueryDomain14ListArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain15", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain15(&ctx, QueryDomain15Args::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain15List", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain15_list(&ctx, QueryDomain15ListArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain16", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain16(&ctx, QueryDomain16Args::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain16List", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain16_list(&ctx, QueryDomain16ListArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain17", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain17(&ctx, QueryDomain17Args::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain17List", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain17_list(&ctx, QueryDomain17ListArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain18", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain18(&ctx, QueryDomain18Args::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain18List", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain18_list(&ctx, QueryDomain18ListArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain19", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain19(&ctx, QueryDomain19Args::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain19List", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain19_list(&ctx, QueryDomain19ListArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain20", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain20(&ctx, QueryDomain20Args::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain20List", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain20_list(&ctx, QueryDomain20ListArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain21", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain21(&ctx, QueryDomain21Args::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain21List", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain21_list(&ctx, QueryDomain21ListArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain22", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain22(&ctx, QueryDomain22Args::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain22List", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain22_list(&ctx, QueryDomain22ListArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain23", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain23(&ctx, QueryDomain23Args::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain23List", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain23_list(&ctx, QueryDomain23ListArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain24", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain24(&ctx, QueryDomain24Args::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "domain24List", {
+            let resolvers = Arc::clone(&resolvers);
+            move |ctx| resolvers.domain24_list(&ctx, QueryDomain24ListArgs::from_ctx(&ctx)?)
+        })
+        .resolver("Query", "health", move |ctx| resolvers.health(&ctx))
 }
 
 /// Everything as one [`Registration`]: the schema ([`register_schema`]) and every resolver of `resolvers`.
@@ -11351,20 +13078,6 @@ pub fn register<R: Resolvers>(resolvers: R) -> impl Registration {
     }
 }
 
-/// Input field `field`, or `default` when it is absent.
-fn input_field_or_default<T: FromValue>(
-    object: &OrderedMap<String, Value>,
-    type_name: &str,
-    field: &str,
-    default: fn() -> Value,
-) -> Result<T, Error> {
-    if object.contains_key(field) {
-        input_field(object, type_name, field)
-    } else {
-        T::from_value(&default())
-    }
-}
-
 /// An object value with `__typename` set (how the executor resolves an interface or union to its concrete type).
 fn with_typename(value: Value, typename: &str) -> Value {
     match value {
@@ -11376,16 +13089,23 @@ fn with_typename(value: Value, typename: &str) -> Value {
     }
 }
 
+/// The error for an interface or union value whose `__typename` is not a member.
+#[cold]
+fn unknown_abstract_type(type_name: &str, found: Option<&str>) -> Error {
+    Error::internal_message(format!("{found:?} is not a type of {type_name}"))
+}
+
 /// Key field `field`: present (even when nullable) and of the right type.
 fn key_field<T: FromValue>(
     object: &OrderedMap<String, Value>,
     type_name: &str,
     field: &str,
 ) -> Result<T, Error> {
-    if object.contains_key(field) {
-        input_field(object, type_name, field)
-    } else {
-        Err(missing_key(type_name))
+    match object.get(field) {
+        Some(v) => T::from_value(v).map_err(|e| {
+            Error::new(format!("{type_name}.{field}: {e}")).with_code(codes::BAD_USER_INPUT)
+        }),
+        None => Err(missing_key(type_name)),
     }
 }
 

@@ -247,15 +247,15 @@ fn description(d: Option<&ast::StringValue>) -> Option<String> {
 
 /// Federation directive names: from a federation `@link` (imports,
 /// renames and the namespace prefix), or the unprefixed v1 names.
-fn federation_names(docs: &[ast::Document]) -> (FederationNames, bool) {
-    let schema_directives = docs
-        .iter()
-        .flat_map(|d| &d.definitions)
-        .flat_map(|def| match def {
-            ast::Definition::Schema(s) => s.directives.as_slice(),
-            ast::Definition::SchemaExtension(s) => s.directives.as_slice(),
-            _ => &[],
-        });
+fn federation_names(docs: &[(usize, ast::Document)]) -> (FederationNames, bool) {
+    let schema_directives =
+        docs.iter()
+            .flat_map(|(_, d)| &d.definitions)
+            .flat_map(|def| match def {
+                ast::Definition::Schema(s) => s.directives.as_slice(),
+                ast::Definition::SchemaExtension(s) => s.directives.as_slice(),
+                _ => &[],
+            });
     let mut names = FederationNames::default();
     let mut linked = false;
     for directive in schema_directives {
@@ -358,8 +358,7 @@ impl Model {
         if !diags.is_empty() {
             return (Self::default(), diags);
         }
-        let documents: Vec<_> = docs.iter().map(|(_, d)| d.clone()).collect();
-        let (names, linked) = federation_names(&documents);
+        let (names, linked) = federation_names(&docs);
         let mut b = Builder {
             model: Self {
                 federated: linked,
@@ -713,25 +712,36 @@ impl Builder<'_> {
         self.check_references();
     }
 
-    fn check_type(&mut self, ty: &TypeRef, pos: Pos, output: bool, owner: &str) {
+    fn check_type(
+        &self,
+        ty: &TypeRef,
+        pos: Pos,
+        output: bool,
+        owner: impl FnOnce() -> String,
+        diags: &mut Vec<Diagnostic>,
+    ) {
         let name = ty.base();
         let (what, ok) = match self.model.get(name) {
             None => {
-                let message = format!("`{owner}` refers to unknown type `{name}`");
-                let help = self.suggest(name);
-                let d = self.error(pos, message);
-                d.help = help;
+                let owner = owner();
+                let mut d = Diagnostic::new(
+                    location(self.sources, pos),
+                    format!("`{owner}` refers to unknown type `{name}`"),
+                );
+                d.help = self.suggest(name);
+                diags.push(d);
                 return;
             }
             Some(t) if output => ("an output", t.kind.is_output()),
             Some(t) => ("an input", t.kind.is_input()),
         };
         if !ok {
+            let owner = owner();
             let kind = self.model.get(name).map_or("", |t| t.kind.describe());
-            self.error(
-                pos,
+            diags.push(Diagnostic::new(
+                location(self.sources, pos),
                 format!("`{owner}` must have {what} type, but `{name}` is {kind}"),
-            );
+            ));
         }
     }
 
@@ -740,57 +750,85 @@ impl Builder<'_> {
     }
 
     fn check_references(&mut self) {
-        let mut checks: Vec<(TypeRef, Pos, bool, String)> = Vec::new();
-        let mut kinds: Vec<(String, Pos, Kind, String)> = Vec::new();
+        let mut new_diags = Vec::new();
         for t in &self.model.types {
             for f in &t.fields {
-                let owner = format!("{}.{}", t.name, f.name);
-                checks.push((f.ty.clone(), f.ty_pos, true, owner.clone()));
+                self.check_type(
+                    &f.ty,
+                    f.ty_pos,
+                    true,
+                    || format!("{}.{}", t.name, f.name),
+                    &mut new_diags,
+                );
                 for a in &f.args {
-                    checks.push((
-                        a.ty.clone(),
+                    self.check_type(
+                        &a.ty,
                         a.ty_pos,
                         false,
-                        format!("{owner}({}:)", a.name),
-                    ));
+                        || format!("{}.{}({}:)", t.name, f.name, a.name),
+                        &mut new_diags,
+                    );
                 }
             }
             for v in &t.input_fields {
-                checks.push((
-                    v.ty.clone(),
+                self.check_type(
+                    &v.ty,
                     v.ty_pos,
                     false,
-                    format!("{}.{}", t.name, v.name),
-                ));
+                    || format!("{}.{}", t.name, v.name),
+                    &mut new_diags,
+                );
             }
             for (m, pos) in &t.members {
-                kinds.push((m.clone(), *pos, Kind::Object, t.name.clone()));
+                match self.model.get(m).map(|d| d.kind) {
+                    Some(Kind::Object) => {}
+                    Some(k) => {
+                        new_diags.push(Diagnostic::new(
+                            location(self.sources, *pos),
+                            format!(
+                                "`{}` refers to `{m}` as {}, but it is {}",
+                                t.name,
+                                Kind::Object.describe(),
+                                k.describe()
+                            ),
+                        ));
+                    }
+                    None => {
+                        let mut d = Diagnostic::new(
+                            location(self.sources, *pos),
+                            format!("`{}` refers to unknown type `{m}`", t.name),
+                        );
+                        d.help = self.suggest(m);
+                        new_diags.push(d);
+                    }
+                }
             }
             for (i, pos) in &t.implements {
-                kinds.push((i.clone(), *pos, Kind::Interface, t.name.clone()));
+                match self.model.get(i).map(|d| d.kind) {
+                    Some(Kind::Interface) => {}
+                    Some(k) => {
+                        new_diags.push(Diagnostic::new(
+                            location(self.sources, *pos),
+                            format!(
+                                "`{}` refers to `{i}` as {}, but it is {}",
+                                t.name,
+                                Kind::Interface.describe(),
+                                k.describe()
+                            ),
+                        ));
+                    }
+                    None => {
+                        let mut d = Diagnostic::new(
+                            location(self.sources, *pos),
+                            format!("`{}` refers to unknown type `{i}`", t.name),
+                        );
+                        d.help = self.suggest(i);
+                        new_diags.push(d);
+                    }
+                }
             }
         }
-        for (ty, pos, output, owner) in checks {
-            self.check_type(&ty, pos, output, &owner);
-        }
-        for (name, pos, kind, owner) in kinds {
-            match self.model.get(&name).map(|t| t.kind) {
-                Some(k) if k == kind => {}
-                Some(k) => {
-                    let message = format!(
-                        "`{owner}` refers to `{name}` as {}, but it is {}",
-                        kind.describe(),
-                        k.describe()
-                    );
-                    self.error(pos, message);
-                }
-                None => {
-                    let help = self.suggest(&name);
-                    self.error(pos, format!("`{owner}` refers to unknown type `{name}`"))
-                        .help = help;
-                }
-            }
-        }
+        self.diags.extend(new_diags);
     }
 }
 

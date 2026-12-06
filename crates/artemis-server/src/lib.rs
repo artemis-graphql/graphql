@@ -122,6 +122,6 @@ pub use artemis_macros::{Enum, InputObject, Scalar, entity, mutation, query, res
 pub use resolver::{MapResult, PropertyResolver};
 pub use server::{Request, Response, Server};
 pub use value::{
-    FromValue, IntoValue, enum_value, input_field, input_field_or_else, input_object,
-    unknown_enum_value,
+    FromValue, FromValueRef, IntoValue, enum_value, input_field, input_field_or_else,
+    input_field_ref, input_object, unknown_enum_value,
 };
