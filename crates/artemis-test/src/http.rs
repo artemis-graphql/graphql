@@ -980,6 +980,9 @@ fn percent_encode(s: &str) -> String {
 }
 
 #[cfg(test)]
+mod equivalence;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

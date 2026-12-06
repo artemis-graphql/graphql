@@ -235,6 +235,9 @@ impl TestResponse {
 }
 
 #[cfg(test)]
+mod equivalence;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

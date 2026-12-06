@@ -862,6 +862,9 @@ pub(crate) fn classify_server(message: &Message) -> ServerFrame<'_> {
 }
 
 #[cfg(test)]
+mod equivalence;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

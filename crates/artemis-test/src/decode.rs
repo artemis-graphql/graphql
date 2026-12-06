@@ -294,6 +294,9 @@ fn completed_result(v: Value) -> Result<CompletedResult, String> {
 }
 
 #[cfg(test)]
+pub(crate) mod equivalence;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
