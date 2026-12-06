@@ -20,9 +20,10 @@
 mod stream;
 
 use std::hint::black_box;
+use std::time::Duration;
 
-use artemis_axum::GraphQL;
 use artemis_axum::ws::GraphQLWs;
+use artemis_axum::{GraphQL, Shutdown};
 use artemis_bench::alloc::{
     AllocReport, AllocSnapshot, CountingAllocator, measure_allocs, print_alloc_table,
 };
@@ -35,6 +36,9 @@ static ALLOC: CountingAllocator = CountingAllocator;
 
 const SHORT: u64 = 1_000;
 const LONG: u64 = 2_000;
+const LARGE_SHORT: u64 = 100;
+const LARGE_LONG: u64 = 200;
+const LARGE_ITEMS: u64 = 100;
 const IDLE_CONNECTIONS: usize = 1_000;
 const IDLE_OPERATIONS: usize = 100;
 
@@ -42,6 +46,10 @@ type Run<'a> = Box<dyn Fn(&str) -> usize + 'a>;
 
 fn count(to: u64) -> String {
     format!("subscription {{ count(to: {to}) }}")
+}
+
+fn items(to: u64) -> String {
+    format!("subscription {{ items(to: {to}, size: {LARGE_ITEMS}) {{ id name price tags }} }}")
 }
 
 /// `long` minus `short`, field by field.
@@ -134,6 +142,66 @@ fn main() {
     println!("\n=== per streamed frame: count(to: {LONG}) minus count(to: {SHORT}) ===");
     print_alloc_table(&rows);
 
+    let (large_short, large_long) = (items(LARGE_SHORT), items(LARGE_LONG));
+    let mut large_rows = Vec::new();
+    for (name, run) in &runs {
+        // Warm up large frame plan.
+        black_box(run(&large_short));
+        let (n, short) = measure_allocs(|| black_box(run(&large_short)));
+        assert_eq!(n as u64, LARGE_SHORT, "{name} (large)");
+        let (n, long) = measure_allocs(|| black_box(run(&large_long)));
+        assert_eq!(n as u64, LARGE_LONG, "{name} (large)");
+        large_rows.push((*name, LARGE_LONG - LARGE_SHORT, minus(long, short)));
+    }
+    println!(
+        "\n=== per large streamed frame (100 items): items(to: {LARGE_LONG}) minus items(to: {LARGE_SHORT}) ==="
+    );
+    print_alloc_table(&large_rows);
+
+    // Control and operation setup/teardown allocs on an open WS connection.
+    let mut ctrl_rows = Vec::new();
+    {
+        let client = rt.block_on(ws_connect(&ws, 16));
+        // Warm up.
+        for _ in 0..3 {
+            rt.block_on(async {
+                client.send_text(r#"{"type":"ping"}"#);
+                black_box(ws_text(&client).await);
+            });
+        }
+        let ((), ping_rep) = measure_allocs(|| {
+            rt.block_on(async {
+                for _ in 0..100 {
+                    client.send_text(r#"{"type":"ping"}"#);
+                    black_box(ws_text(&client).await);
+                }
+            });
+        });
+        ctrl_rows.push(("WebSocket in process: ping -> pong", 100, ping_rep));
+
+        let sub = subscribe("1", "{ hello }");
+        for _ in 0..3 {
+            rt.block_on(async {
+                client.send_text(&sub);
+                black_box(ws_text(&client).await);
+                black_box(ws_text(&client).await);
+            });
+        }
+        let ((), sub_rep) = measure_allocs(|| {
+            rt.block_on(async {
+                for _ in 0..100 {
+                    client.send_text(&sub);
+                    black_box(ws_text(&client).await);
+                    black_box(ws_text(&client).await);
+                }
+            });
+        });
+        ctrl_rows.push(("WebSocket in process: subscribe { hello }", 100, sub_rep));
+        drop(client);
+    }
+    println!("\n=== incoming control & single-result operation (per op, open connection) ===");
+    print_alloc_table(&ctrl_rows);
+
     println!("\n=== memory held while idle (live heap bytes) ===");
     rt.block_on(idle(&server, &probe, &ws, &http));
 }
@@ -155,7 +223,7 @@ async fn idle(server: &Server, probe: &Probe, ws: &GraphQLWs, http: &GraphQL) {
             per(before, after, IDLE_CONNECTIONS)
         );
         drop(clients);
-        for _ in 0..10 {
+        for _ in 0..IDLE_CONNECTIONS * 2 {
             tokio::task::yield_now().await;
         }
 
@@ -211,5 +279,54 @@ async fn idle(server: &Server, probe: &Probe, ws: &GraphQLWs, http: &GraphQL) {
             per(before, after, IDLE_CONNECTIONS)
         );
         drop(direct);
+        wait_feeds(probe, 0).await;
     }
+    idle_prod(server, probe).await;
+}
+
+async fn idle_prod(server: &Server, probe: &Probe) {
+    // Idle memory with keep-alive and graceful shutdown armed.
+    let shutdown = Shutdown::new();
+    let ws_prod = GraphQLWs::new(server.clone())
+        .keep_alive(Some(Duration::from_secs(30)))
+        .shutdown(shutdown.clone());
+    let http_prod = GraphQL::new(server.clone())
+        .sse_keep_alive(Some(Duration::from_secs(12)))
+        .shutdown(shutdown);
+
+    let before = AllocSnapshot::current();
+    let mut clients = Vec::with_capacity(IDLE_CONNECTIONS);
+    for _ in 0..IDLE_CONNECTIONS {
+        clients.push(ws_connect(&ws_prod, 16).await);
+    }
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    let after = AllocSnapshot::current();
+    println!(
+        "{:<52} {:>10.0} bytes",
+        "WebSocket in process (keep_alive+shutdown), /conn",
+        per(before, after, IDLE_CONNECTIONS)
+    );
+    drop(clients);
+    for _ in 0..IDLE_CONNECTIONS * 2 {
+        tokio::task::yield_now().await;
+    }
+
+    let before = AllocSnapshot::current();
+    let mut streams = Vec::with_capacity(IDLE_CONNECTIONS);
+    for _ in 0..IDLE_CONNECTIONS {
+        let mut sse = sse_open(&http_prod, "subscription { feed }").await;
+        sse.opened().await;
+        streams.push(sse);
+    }
+    wait_feeds(probe, IDLE_CONNECTIONS).await;
+    let after = AllocSnapshot::current();
+    println!(
+        "{:<52} {:>10.0} bytes",
+        "SSE in process (keep_alive+shutdown), /response",
+        per(before, after, IDLE_CONNECTIONS)
+    );
+    drop(streams);
+    wait_feeds(probe, 0).await;
 }

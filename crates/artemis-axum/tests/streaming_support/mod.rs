@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use artemis_server::stream::Stream;
-use artemis_server::{Error, Server};
+use artemis_server::{Error, Server, Value};
 use tokio::sync::mpsc;
 
 /// What the subscription sources report.
@@ -126,8 +126,10 @@ pub struct User(pub String);
 pub const SDL: &str = r"
 type Query { hello: String! me: String }
 type Mutation { incr(by: Int!): Int! }
+type Item { id: ID! name: String! price: Float! tags: [String!]! }
 type Subscription {
   count(to: Int!): Int!
+  items(to: Int!, size: Int!): [Item!]!
   forever: Int!
   feed: Int!
   refused: Int!
@@ -136,6 +138,39 @@ type Subscription {
   late(error: Boolean!): Int
 }
 ";
+
+#[allow(clippy::cast_precision_loss)]
+fn item(i: i64) -> Value {
+    Value::object([
+        ("id", Value::from(i.to_string())),
+        ("name", Value::from(format!("Item {i}"))),
+        ("price", Value::Float(i as f64 * 1.25)),
+        (
+            "tags",
+            Value::List(vec![Value::from("new"), Value::from("sale")]),
+        ),
+    ])
+}
+
+/// Yields `remaining` identical batches of `items` (a pre-built list, so
+/// large-frame benchmarks isolate serialization and transport framing
+/// rather than resolver allocation).
+pub struct BatchStream {
+    remaining: i64,
+    batch: Value,
+}
+
+impl Stream for BatchStream {
+    type Item = Value;
+
+    fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Value>> {
+        if self.remaining <= 0 {
+            return Poll::Ready(None);
+        }
+        self.remaining -= 1;
+        Poll::Ready(Some(self.batch.clone()))
+    }
+}
 
 /// The streaming test server and its probe.
 pub fn server() -> (Server, Arc<Probe>) {
@@ -151,6 +186,22 @@ pub fn server() -> (Server, Arc<Probe>) {
                 let to: i64 = ctx.arg("to")?;
                 Ok(Tracked::new(
                     artemis_server::stream::iter(0..to),
+                    &probe,
+                    false,
+                ))
+            }
+        })
+        .subscription("items", {
+            let probe = Arc::clone(&probe);
+            move |ctx| {
+                let to: i64 = ctx.arg("to")?;
+                let size: i64 = ctx.arg("size")?;
+                let batch = Value::List((0..size).map(item).collect());
+                Ok(Tracked::new(
+                    BatchStream {
+                        remaining: to,
+                        batch,
+                    },
                     &probe,
                     false,
                 ))
