@@ -1,7 +1,7 @@
 //! Federation helpers: `_entities` with representations, `_service { sdl }`
 //! and a check that the served SDL is the loaded one.
 
-use artemis_core::{OrderedMap, TypeDef, Value};
+use artemis_core::{TypeDef, Value};
 
 use crate::response::TestResponse;
 use crate::tester::{TestRequest, Tester};
@@ -21,27 +21,29 @@ use crate::tester::{TestRequest, Tester};
 #[derive(Debug, Clone, PartialEq)]
 #[must_use]
 pub struct Rep {
-    fields: OrderedMap<String, Value>,
+    /// In the order added, repeats included (`Debug` and `==` show them;
+    /// `into_value` keeps a repeated key's first position and last value).
+    fields: Vec<(String, Value)>,
 }
 
 impl Rep {
     /// A representation of the entity type `typename`.
     pub fn new(typename: &str) -> Self {
-        let mut fields = OrderedMap::with_capacity(2);
-        fields.insert("__typename".to_owned(), Value::from(typename));
-        Self { fields }
+        Self {
+            fields: vec![("__typename".to_owned(), Value::from(typename))],
+        }
     }
 
     /// Add a key (or `@requires`d) field; nested keys take a
     /// [`Value::object`].
     pub fn field(mut self, name: impl Into<String>, value: impl Into<Value>) -> Self {
-        self.fields.insert(name.into(), value.into());
+        self.fields.push((name.into(), value.into()));
         self
     }
 
     /// The representation as a GraphQL value.
     pub fn into_value(self) -> Value {
-        Value::Object(self.fields)
+        Value::object(self.fields)
     }
 }
 
@@ -229,5 +231,27 @@ impl TestResponse {
     #[track_caller]
     pub fn entities(&self) -> &[Value] {
         self.list_at("_entities")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// PR #47 stored the fields in an `OrderedMap`, which changed `Rep`'s
+    /// (public, derived) `Debug` output, and made two representations
+    /// built with different repeated keys compare equal.
+    #[test]
+    fn debug_and_eq_show_the_fields_as_added() {
+        let rep = Rep::new("Product").field("sku", "a").field("sku", "b");
+        assert_eq!(
+            format!("{rep:?}"),
+            r#"Rep { fields: [("__typename", String("Product")), ("sku", String("a")), ("sku", String("b"))] }"#
+        );
+        assert_ne!(rep, Rep::new("Product").field("sku", "b"));
+        assert_eq!(
+            rep.into_value().to_json_string(),
+            r#"{"__typename":"Product","sku":"b"}"#
+        );
     }
 }
