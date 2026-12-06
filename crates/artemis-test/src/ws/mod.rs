@@ -41,6 +41,7 @@ use std::task::{Context, Poll, Waker};
 
 use artemis_axum::ws::GraphQLWs;
 use artemis_core::Value;
+use artemis_core::json::{self, TopLevel};
 use axum::extract::ws::{CloseFrame, Message};
 use futures_core::Stream;
 use futures_sink::Sink;
@@ -202,11 +203,60 @@ pub enum OperationError {
     Closed(Option<WsMessage>),
 }
 
+enum ParsedOpMsg {
+    Next(Value),
+    Complete,
+    Error(Value),
+    Other,
+}
+
+fn parse_op_message(text: &str) -> Option<(Option<String>, ParsedOpMsg)> {
+    #[derive(Clone, Copy)]
+    enum Kind {
+        Next,
+        Complete,
+        Error,
+        Other,
+    }
+    let mut id: Option<String> = None;
+    let mut kind = Kind::Other;
+    let mut payload = Value::Null;
+    let top = json::parse_object_members(text.as_bytes(), |key, value| match key {
+        "id" => {
+            id = match value {
+                Value::String(s) => Some(s),
+                _ => None,
+            };
+        }
+        "type" => {
+            kind = match value {
+                Value::String(ref s) if s == "next" => Kind::Next,
+                Value::String(ref s) if s == "complete" => Kind::Complete,
+                Value::String(ref s) if s == "error" => Kind::Error,
+                _ => Kind::Other,
+            };
+        }
+        "payload" => payload = value,
+        _ => {}
+    })
+    .ok()?;
+    if !matches!(top, TopLevel::Object) {
+        return None;
+    }
+    let parsed = match kind {
+        Kind::Next => ParsedOpMsg::Next(payload),
+        Kind::Complete => ParsedOpMsg::Complete,
+        Kind::Error => ParsedOpMsg::Error(payload),
+        Kind::Other => ParsedOpMsg::Other,
+    };
+    Some((id, parsed))
+}
+
 struct Stashed {
     message: WsMessage,
-    /// Already-parsed top-level JSON object (so `next_for` never parses a
+    /// Already-parsed operation message (so `next_for` never parses a
     /// stashed message twice).
-    parsed: Option<artemis_core::OrderedMap<String, Value>>,
+    parsed: Option<ParsedOpMsg>,
 }
 
 /// A `graphql-transport-ws` client connected to a [`GraphQLWs`] over an
@@ -448,14 +498,6 @@ impl WsClient {
         &mut self,
         id: &str,
     ) -> Result<Option<TestResponse>, OperationError> {
-        #[derive(Clone, Copy)]
-        enum Kind {
-            Next,
-            Complete,
-            Error,
-            Other,
-        }
-
         loop {
             let (message, parsed) = if let Some(stashed) = self.pop_stashed_for(id) {
                 (stashed.message, stashed.parsed)
@@ -471,37 +513,27 @@ impl WsClient {
                 }
                 continue;
             };
-            let mut obj = match parsed {
-                Some(obj) => obj,
-                None => match Value::from_json(text) {
-                    Ok(Value::Object(obj)) => obj,
-                    _ => panic!("not a JSON message: {text}"),
-                },
-            };
-            let msg_id = obj.get("id").and_then(Value::as_str);
-            if msg_id != Some(id) {
-                let other_id = msg_id.map(str::to_owned);
-                self.push_stash(message, other_id, Some(obj));
-                continue;
-            }
-            let kind = match obj.get("type").and_then(Value::as_str) {
-                Some("next") => Kind::Next,
-                Some("complete") => Kind::Complete,
-                Some("error") => Kind::Error,
-                _ => Kind::Other,
-            };
-            match kind {
-                Kind::Next => {
-                    let payload = obj.shift_remove("payload").unwrap_or(Value::Null);
-                    match response_from_value(payload) {
-                        Ok(r) => return Ok(Some(TestResponse::new(r))),
-                        Err(e) => panic!("`next` payload is not a GraphQL response ({e}): {text}"),
-                    }
+            let parsed = if let Some(p) = parsed {
+                p
+            } else {
+                let Some((msg_id, parsed)) = parse_op_message(text) else {
+                    panic!("not a JSON message: {text}");
+                };
+                if msg_id.as_deref() != Some(id) {
+                    self.push_stash(message, msg_id, Some(parsed));
+                    continue;
                 }
-                Kind::Complete => return Ok(None),
-                Kind::Error => {
-                    let errors = match obj.shift_remove("payload") {
-                        Some(Value::List(errors)) => errors
+                parsed
+            };
+            match parsed {
+                ParsedOpMsg::Next(payload) => match response_from_value(payload) {
+                    Ok(r) => return Ok(Some(TestResponse::new(r))),
+                    Err(e) => panic!("`next` payload is not a GraphQL response ({e}): {text}"),
+                },
+                ParsedOpMsg::Complete => return Ok(None),
+                ParsedOpMsg::Error(payload) => {
+                    let errors = match payload {
+                        Value::List(errors) => errors
                             .into_iter()
                             .map(error_from_value)
                             .collect::<Result<Vec<_>, _>>()
@@ -512,17 +544,12 @@ impl WsClient {
                         artemis_server::Response::from_errors(errors),
                     ))));
                 }
-                Kind::Other => panic!("unexpected message for operation {id:?}: {text}"),
+                ParsedOpMsg::Other => panic!("unexpected message for operation {id:?}: {text}"),
             }
         }
     }
 
-    fn push_stash(
-        &mut self,
-        message: WsMessage,
-        id: Option<String>,
-        parsed: Option<artemis_core::OrderedMap<String, Value>>,
-    ) {
+    fn push_stash(&mut self, message: WsMessage, id: Option<String>, parsed: Option<ParsedOpMsg>) {
         let seq = self.stash_head + self.stash.len();
         self.stash.push_back(Some(Stashed { message, parsed }));
         self.stashed_count += 1;
