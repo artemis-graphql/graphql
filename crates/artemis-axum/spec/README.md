@@ -60,20 +60,31 @@ streaming transports. "§" is the
     method, `Content-Type`, size, JSON, parameters) keeps its `4xx`. Probes
     `ProbeSubscriptionStreams`, `ProbeStreamedRequestError`,
     `ProbeStreamRejected`.
+  - `MultipartRespectsAccept`, `MultipartHasData` (incremental delivery,
+    `GraphQL::multipart`, modelled by `mixedOn`): a request whose `Accept`
+    lists `multipart/mixed` exactly, ranked at least as high as the GraphQL
+    types and above `text/event-stream`, is executed by
+    `Server::execute_incremental` (`Delivery::Multipart`) and answered
+    `200 multipart/mixed` (`Reply::Multipart`) when it has payloads; a
+    request error (a subscription among them) has none and is one GraphQL
+    response, `400 application/graphql-response+json`, as without
+    multipart. Probes `ProbeMultipart`, `ProbeMultipartRequestError`.
 
   Pinned by `lifecycle::tests::transition_agrees_with_the_model_on_every_pair`
-  (all 31 × 27 `(Stage, Event)` pairs, 75 defined) and
+  (all 37 × 28 `(Stage, Event)` pairs, 99 defined) and
   `lifecycle::tests::reply_table_agrees_with_the_model` (every `Reply`).
 - [`Negotiation.tla`](Negotiation.tla) is the decision table for the
   response media type (`lifecycle::negotiate`, also behind
   `ResponseFormat::negotiate`): one scan of every `Accept` header gives each
   type the quality of its most specific matching range (RFC 9110 §12.5.1),
   then `decide` picks the page, `application/graphql-response+json`,
-  `application/json`, an event stream (feature `sse`) or `406`. Rows: each of `application/graphql-response+json`,
+  `application/json`, an event stream (feature `sse`), a `multipart/mixed`
+  response (incremental delivery) or `406`. Rows: each of `application/graphql-response+json`,
   `application/json`, `application/*`, `*/*` and `text/html` unlisted or
-  listed with one of three qualities, `text/event-stream` likewise, an
-  unrelated range or not, whether the page may be served and whether event
-  streams are on. It checks that the choice is acceptable and the
+  listed with one of three qualities, `text/event-stream` and
+  `multipart/mixed` likewise, an unrelated range or not, whether the page
+  may be served, whether event streams are on and whether multipart
+  responses are on. It checks that the choice is acceptable and the
   highest priority, that the page is only served when `text/html` ranks at
   least as high as both GraphQL types, that `406` is sent exactly when
   nothing supported is acceptable, that no `Accept` means `application/json`,
@@ -81,9 +92,14 @@ streaming transports. "§" is the
   does not accept JSON). An event stream is only chosen from an exact
   `text/event-stream` range (`StreamOnlyWhenListed`: `*/*` never opens a
   stream, so clients that do not ask for one are unaffected), and wins a
-  tie with the GraphQL types. Pinned by
+  tie with the GraphQL types and with `multipart/mixed`. Multipart is the
+  same (`MultipartOnlyWhenListed`): only an exact `multipart/mixed` range,
+  so `*/*` clients get the merged result of a query with `@defer` /
+  `@stream` in one JSON response; it wins a tie with the GraphQL types
+  (clients such as Apollo Client send
+  `multipart/mixed;deferSpec=20220824, application/json`). Pinned by
   `lifecycle::tests::negotiation_agrees_with_the_model`, which builds a real
-  header for each of the 32,768 rows (in two orders) and runs it through
+  header for each of the 262,144 rows (in two orders) and runs it through
   `negotiate`; header syntax the model abstracts (several headers, case,
   parameters, charsets, malformed ranges and q-values) is
   `lifecycle::tests::negotiation_parses_headers`.
@@ -217,8 +233,8 @@ npx --yes tla@0.0.11 -continue asis/NegotiationAsIs.tla | grep "is violated" | s
 ```
 
 Invariants named `Probe*` are reachability probes and are *supposed* to be
-listed: each proves the model reaches that outcome (all 16 in
-`HttpRequest.cfg`, all 8 in `Negotiation.cfg`, all 4 in `SseResponse.cfg`,
+listed: each proves the model reaches that outcome (all 18 in
+`HttpRequest.cfg`, all 10 in `Negotiation.cfg`, all 4 in `SseResponse.cfg`,
 all 13 in `WsConnection.cfg`, all 7 in `WsDriver.cfg`). The checker reports
 only the first invariant a state violates, in `.cfg` order, so rules come
 before probes there. Any other name is a bug in

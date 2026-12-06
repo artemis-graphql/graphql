@@ -164,6 +164,7 @@ mod format;
 #[cfg(feature = "graphiql")]
 pub mod graphiql;
 mod lifecycle;
+mod multipart;
 mod params;
 mod rejection;
 mod response;
