@@ -37,6 +37,7 @@
 //! | `#[mutation]`, `#[mutation("name")]` | a field of the mutation root type | `mutation` / `try_mutation_async` |
 //! | `#[subscription]`, `#[subscription("name")]` | the subscribe resolver of a field of the subscription root type | `subscription` / `try_subscription_async` |
 //! | `#[resolver(Type)]`, `#[resolver(Type.field)]`, `#[resolver(Type, name = "field")]` | `Type.field` | `resolver` / `try_resolver_async` |
+//! | `stream` last on any of `#[query]`, `#[mutation]`, `#[resolver]`: `#[query(stream)]`, `#[resolver(Type.field, stream)]` | the async-list resolver of a list field | `list_stream` / `list_stream_async` |
 //! | `#[entity(Type)]` | a per-representation reference resolver | `entity_fn` / `try_entity_fn_async` |
 //! | `#[entity(Type, batch)]` | a batch reference resolver | `entity_batch` |
 //! | `#[entity(Type, loader = L)]` | a dataloader-backed reference resolver | `entity_loader` / `entity_loader_named` (`loader_name = "..."`) |
@@ -60,6 +61,68 @@
 //! through the server's error mapping (`E: Into<Error>`: any
 //! `std::error::Error`, or `artemis_server::Error`), anything else is
 //! returned as `Ok`. The success type converts with `IntoValue`.
+//!
+//! # Async lists
+//!
+//! A list field can return its items as a stream (an *async-list
+//! resolver*): with `@stream` (incremental delivery) the first
+//! `initialCount` items go in the initial result and every later item in
+//! its own payload as the stream produces it; everywhere else the stream is
+//! collected into the list. Add `stream`, last, to the marker:
+//! `#[query(stream)]`, `#[query("name", stream)]`, `#[mutation(stream)]`,
+//! `#[resolver(Product.reviews, stream)]` (`#[resolver(stream)]` in
+//! `#[resolvers(Product)]`: `stream` is a keyword, never a type name). The
+//! function takes the same parameters as any resolver (arguments, data,
+//! loaders, `#[parent]`, the context) and returns any `Stream + Send +
+//! 'static`, or `Result<S, E>` to fail the field. Each item is one list
+//! item: `T: IntoValue`, or `Result<T, E>` to end the list with a field
+//! error (mapped by the server's error mapping). An `async fn` sets the
+//! stream up asynchronously. As for subscriptions, the stream outlives the
+//! call: a sync function borrowing data returns `impl Stream<Item = T> +
+//! Send + use<>`.
+//!
+//! The expansion is `ServerBuilder::list_stream` (sync) or
+//! `list_stream_async`. `#[query(stream)]` and `#[mutation(stream)]` name
+//! the root type: the schema's when a schema path is given, else `Query` /
+//! `Mutation`. With a schema path, the field must be a list and the items
+//! (the `Item` of `impl Stream<Item = T>`, `Box<dyn Stream<Item = T>>`,
+//! `BoxStream<'_, T>`, unwrapping `Result<T, E>`) must match its item
+//! type, nullability included; without one, the server's startup
+//! verification refuses `stream` on a field that is not a list
+//! (`NOT_A_LIST_FIELD`).
+//!
+//! A field resolver (no `stream`) returning `impl Stream` is a compile
+//! error that says what the field can do: a list field may stream its
+//! items (add `stream`), a subscription root field takes
+//! `#[subscription]`, and any other field returns one value.
+//!
+//! ```
+//! use artemis_macros::resolvers;
+//! use artemis_server::stream::{Stream, iter};
+//! use artemis_server::{Request, Server};
+//!
+//! struct Numbers;
+//!
+//! #[resolvers]
+//! impl Numbers {
+//!     /// `{ numbers(to: 3) @stream(initialCount: 1) }` sends 1, then 2 and 3.
+//!     #[query(stream)]
+//!     fn numbers(to: i64) -> impl Stream<Item = i64> + Send + 'static {
+//!         iter(1..=to)
+//!     }
+//! }
+//!
+//! let server = Server::builder()
+//!     .sdl("type Query { numbers(to: Int!): [Int!]! }")
+//!     .incremental_delivery(true)
+//!     .register(Numbers)
+//!     .build()
+//!     .unwrap();
+//!
+//! let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+//! let response = rt.block_on(server.execute(Request::new("{ numbers(to: 3) }")));
+//! assert_eq!(response.to_json_string(), r#"{"data":{"numbers":[1,2,3]}}"#);
+//! ```
 //!
 //! # Subscriptions
 //!
@@ -177,7 +240,8 @@
 //! - an unknown type or field (with "did you mean" suggestions), a
 //!   resolver on a non-object type or on the subscription root, an
 //!   `#[entity]` type without `@key`, a `#[subscription]` for a field the
-//!   subscription root does not have (or a schema without one);
+//!   subscription root does not have (or a schema without one), `stream`
+//!   on a field that is not a list;
 //! - an unknown argument, a missing required argument (unless the
 //!   function takes `Ctx` and may read it itself), an unknown
 //!   representation field;
@@ -188,7 +252,8 @@
 //!   primitive for an object, enum or input type); for a
 //!   `#[subscription]`, the events (the `Item` of `impl Stream<Item = T>`,
 //!   `Box<dyn Stream<Item = T>>`, `BoxStream<'_, T>`, unwrapping
-//!   `Result<T, E>`) against the field's type;
+//!   `Result<T, E>`) against the field's type, and for an async-list
+//!   resolver the items against the list's item type;
 //! - derive mismatches: an input object field or enum value missing from
 //!   the SDL, a required input field or an enum value without a Rust
 //!   counterpart, a type of the wrong kind.
@@ -308,7 +373,10 @@ pub fn resolvers(attr: TokenStream, item: TokenStream) -> TokenStream {
 }
 
 /// Register a function as the resolver of a field of the query root type;
-/// on a free function this also defines `register_<name>`.
+/// on a free function this also defines `register_<name>`. With `stream`
+/// (`#[query(stream)]`, `#[query("name", stream)]`) the function returns a
+/// stream of a list field's items (see the [crate
+/// documentation](crate#async-lists)).
 ///
 /// ```
 /// use artemis_macros::query;
@@ -408,7 +476,10 @@ pub fn subscription(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// Register a function as the resolver of `Type.field`:
 /// `#[resolver(Type.field)]`, `#[resolver(Type)]` (field named after the
 /// function) or `#[resolver(Type, name = "field")]`; on a free function
-/// this also defines `register_<name>`.
+/// this also defines `register_<name>`. With `stream` last
+/// (`#[resolver(Shelf.books, stream)]`) it is the async-list resolver of a
+/// list field: the function returns a stream of its items (see the [crate
+/// documentation](crate#async-lists)).
 ///
 /// ```
 /// use artemis_macros::{query, resolver};
@@ -429,6 +500,42 @@ pub fn subscription(attr: TokenStream, item: TokenStream) -> TokenStream {
 ///     .register((register_me, register_full_name))
 ///     .build()
 ///     .unwrap();
+/// ```
+///
+/// An async-list resolver of a field with a parent, set up asynchronously:
+///
+/// ```
+/// use std::sync::Arc;
+/// use artemis_macros::{query, resolver};
+/// use artemis_server::stream::{Stream, iter};
+/// use artemis_server::{Request, Server, Value};
+///
+/// struct Catalog { books: Vec<(&'static str, &'static str)> }
+///
+/// #[query]
+/// fn shelf() -> Value { Value::object([("label", Value::from("A"))]) }
+///
+/// #[resolver(Shelf.books, stream)]
+/// async fn shelf_books(
+///     #[parent("label")] label: String,
+///     #[data] catalog: Arc<Catalog>,
+/// ) -> impl Stream<Item = String> + Send + 'static {
+///     let titles: Vec<String> = catalog.books.iter()
+///         .filter(|(shelf, _)| *shelf == label)
+///         .map(|(_, title)| (*title).to_owned())
+///         .collect();
+///     iter(titles)
+/// }
+///
+/// let server = Server::builder()
+///     .sdl("type Query { shelf: Shelf! } type Shelf { label: String! books: [String!]! }")
+///     .app_data(Catalog { books: vec![("A", "Dune"), ("B", "Emma"), ("A", "Ulysses")] })
+///     .register((register_shelf, register_shelf_books))
+///     .build()
+///     .unwrap();
+/// # let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+/// # let response = rt.block_on(server.execute(Request::new("{ shelf { books } }")));
+/// # assert_eq!(response.to_json_string(), r#"{"data":{"shelf":{"books":["Dune","Ulysses"]}}}"#);
 /// ```
 #[proc_macro_attribute]
 pub fn resolver(attr: TokenStream, item: TokenStream) -> TokenStream {

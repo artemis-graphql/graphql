@@ -1,0 +1,19 @@
+type Query {
+  numbers(to: Int!): [Int!]!
+  words(prefix: String): [String]
+  shelves: [Shelf!]!
+  count: Int!
+}
+
+type Mutation {
+  log(n: Int!): [Int!]!
+}
+
+type Shelf {
+  label: String!
+  books(first: Int): [Book!]!
+}
+
+type Book {
+  title: String!
+}

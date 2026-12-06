@@ -98,6 +98,66 @@ pub(crate) const fn decide_naming(rule: NameRule, pos1: Pos1, name_key: bool) ->
     }
 }
 
+/// A positional argument of a marker that may stream its list's items
+/// (`#[query]`, `#[mutation]`, `#[resolver]`), as [`decide_stream`] sees
+/// it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum MarkerSym {
+    /// A string literal: `"productBySku"`.
+    Str,
+    /// A single identifier other than `stream`: `Product`.
+    Type,
+    /// A dotted pair: `Product.reviews`.
+    Dotted,
+    /// The `stream` keyword.
+    Stream,
+}
+
+impl MarkerSym {
+    pub(crate) fn of(p: &Positional) -> Self {
+        match p {
+            Positional::Str(_) => Self::Str,
+            Positional::Path(p) if p.len() == 1 && p[0] == "stream" => Self::Stream,
+            Positional::Path(p) if p.len() == 1 => Self::Type,
+            Positional::Path(_) => Self::Dotted,
+        }
+    }
+
+    const fn pos1(self) -> Pos1 {
+        match self {
+            Self::Str => Pos1::Str,
+            Self::Type | Self::Stream => Pos1::Type,
+            Self::Dotted => Pos1::Dotted,
+        }
+    }
+}
+
+/// Why the positional arguments of a streaming marker are rejected.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum StreamError {
+    /// `stream` given twice.
+    Twice,
+    /// A second positional argument that is not `stream`.
+    Form,
+}
+
+/// `spec/AttrArgs.tla` `StreamSplit`: the `stream` keyword, given last,
+/// marks an async-list resolver and is split off; what is left names the
+/// field ([`decide_naming`]). `pos` has at most two items (`Args::check`
+/// rejects more first). `stream` is a keyword: it never names a type
+/// (`#[resolver(stream)]` in `#[resolvers(Product)]` streams a field of
+/// `Product`).
+pub(crate) const fn decide_stream(pos: &[MarkerSym]) -> Result<(Pos1, bool), StreamError> {
+    match pos {
+        [] => Ok((Pos1::None, false)),
+        [MarkerSym::Stream] => Ok((Pos1::None, true)),
+        [first] => Ok((first.pos1(), false)),
+        [MarkerSym::Stream, MarkerSym::Stream] => Err(StreamError::Twice),
+        [first, MarkerSym::Stream] => Ok((first.pos1(), true)),
+        _ => Err(StreamError::Form),
+    }
+}
+
 /// A positional argument of `#[entity]`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum EntitySym {
@@ -238,6 +298,41 @@ mod tests {
                     decide_naming(NameRule::Resolver { default_type: true }, pos1, key),
                     want
                 );
+            }
+        }
+    }
+
+    /// `Split` in `spec/AttrArgs.tla` for every positional list of up to two
+    /// symbols (21 rows).
+    #[test]
+    fn stream_agrees_with_the_model() {
+        use MarkerSym::{Dotted, Str, Stream, Type};
+        let syms = [Str, Type, Dotted, Stream];
+        let mut lists: Vec<Vec<MarkerSym>> = vec![vec![]];
+        for a in syms {
+            lists.push(vec![a]);
+            for b in syms {
+                lists.push(vec![a, b]);
+            }
+        }
+        assert_eq!(lists.len(), 21);
+        for pos in &lists {
+            // The model, transcribed (`Split`, then the first symbol as
+            // `decide_naming` sees it).
+            let want = match pos.as_slice() {
+                [] => Ok((Pos1::None, false)),
+                [Stream] => Ok((Pos1::None, true)),
+                [a] => Ok((a.pos1(), false)),
+                [a, Stream] if *a != Stream => Ok((a.pos1(), true)),
+                [Stream, Stream] => Err(StreamError::Twice),
+                _ => Err(StreamError::Form),
+            };
+            assert_eq!(decide_stream(pos), want, "{pos:?}");
+            // `stream` is split off whenever it is given, and never left
+            // as the name or type.
+            if let Ok((p1, stream)) = decide_stream(pos) {
+                assert_eq!(stream, pos.contains(&Stream), "{pos:?}");
+                assert!(p1 != Pos1::Type || pos.first() == Some(&Type), "{pos:?}");
             }
         }
     }

@@ -46,9 +46,11 @@ enum Problem {
     Param,
     Schema,
     Sdl,
+    /// A stream-returning function returns nothing (`planErr`).
+    Plan,
 }
 
-const PROBLEMS: [Problem; 7] = [
+const PROBLEMS: [Problem; 8] = [
     Problem::None,
     Problem::ArgsSyntax,
     Problem::ArgsKey,
@@ -56,6 +58,7 @@ const PROBLEMS: [Problem; 7] = [
     Problem::Param,
     Problem::Schema,
     Problem::Sdl,
+    Problem::Plan,
 ];
 
 /// The message each problem is reported with.
@@ -68,6 +71,7 @@ fn marker(p: Problem) -> &'static str {
         Problem::Param => "converted into owned values",
         Problem::Schema => "does not exist",
         Problem::Sdl => "has no field `cuont`",
+        Problem::Plan => "`impl Stream<Item = T>`",
     }
 }
 
@@ -80,8 +84,11 @@ fn schema_arg(p: Problem) -> TokenStream {
 }
 
 /// `#[query(..)]` (on a free function, or a method when `method`) with
-/// problem `p`.
-fn query_row(p: Problem, method: bool) -> TokenStream {
+/// problem `p` (a field resolver has no plan problem).
+fn query_row(p: Problem, method: bool) -> Option<TokenStream> {
+    if p == Problem::Plan {
+        return None;
+    }
     let marker_args = match p {
         Problem::ArgsSyntax => quote!(name "count"),
         Problem::ArgsKey => quote!(nmae = "x"),
@@ -99,7 +106,7 @@ fn query_row(p: Problem, method: bool) -> TokenStream {
         quote!()
     };
     let schema = schema_arg(p);
-    if method {
+    Some(if method {
         artemis_macros_impl::resolvers(
             schema,
             quote! {
@@ -119,6 +126,48 @@ fn query_row(p: Problem, method: bool) -> TokenStream {
             args,
             quote! { fn #name(#[data] db: &Db #extra) -> i32 { 1 } },
         )
+    })
+}
+
+/// `#[query(stream)]` (an async-list resolver; on a free function, or a
+/// method when `method`) with problem `p`: `stream` goes through the same
+/// `function` / `resolvers` paths, with the plan refusing a unit return.
+fn stream_row(p: Problem, method: bool) -> TokenStream {
+    let marker_args = match p {
+        Problem::ArgsSyntax => quote!(name "titles", stream),
+        Problem::ArgsKey => quote!(stream, nmae = "x"),
+        Problem::Target => quote!(Titles, stream),
+        _ => quote!(stream),
+    };
+    let name = if p == Problem::Sdl {
+        quote!(cuont)
+    } else {
+        quote!(titles)
+    };
+    let extra = if p == Problem::Param {
+        quote!(, s: &str)
+    } else {
+        quote!()
+    };
+    let ret = if p == Problem::Plan {
+        quote!()
+    } else {
+        quote!(-> impl Stream<Item = String> + Send + use<>)
+    };
+    let item = quote! { fn #name(#[data] db: &Db #extra) #ret { iter([]) } };
+    let schema = schema_arg(p);
+    if method {
+        artemis_macros_impl::resolvers(
+            schema,
+            quote! {
+                impl R {
+                    #[query(#marker_args)]
+                    #item
+                }
+            },
+        )
+    } else {
+        artemis_macros_impl::query(quote!(#schema, #marker_args), item)
     }
 }
 
@@ -148,8 +197,13 @@ fn subscription_row(p: Problem, method: bool) -> TokenStream {
     } else {
         quote!(schema = #SUBSCRIPTIONS)
     };
+    let ret = if p == Problem::Plan {
+        quote!()
+    } else {
+        quote!(-> impl Stream<Item = i32> + Send + 'static)
+    };
     let item = quote! {
-        fn #name(#[data] db: &Db #extra) -> impl Stream<Item = i32> + Send + 'static { iter(0..1) }
+        fn #name(#[data] db: &Db #extra) #ret { iter(0..1) }
     };
     if method {
         artemis_macros_impl::resolvers(
@@ -173,6 +227,9 @@ fn subscription_row(p: Problem, method: bool) -> TokenStream {
 
 /// `#[derive(InputObject)]` with problem `p` (a derive has no target).
 fn derive_row(p: Problem) -> Option<TokenStream> {
+    if p == Problem::Plan {
+        return None;
+    }
     let schema = schema_arg(p);
     let container = match p {
         Problem::ArgsSyntax => quote!(#[graphql(#schema name "BookFilter")]),
@@ -198,8 +255,10 @@ fn derive_row(p: Problem) -> Option<TokenStream> {
 fn outcomes_agree_with_the_model() {
     for p in PROBLEMS {
         let rows = [
-            ("fn", Some(query_row(p, false)), "fn register_"),
-            ("method", Some(query_row(p, true)), "Registration for R"),
+            ("fn", query_row(p, false), "fn register_"),
+            ("method", query_row(p, true), "Registration for R"),
+            ("fn", Some(stream_row(p, false)), "fn register_"),
+            ("method", Some(stream_row(p, true)), "Registration for R"),
             ("fn", Some(subscription_row(p, false)), "fn register_"),
             (
                 "method",
@@ -491,5 +550,74 @@ fn subscription_and_another_marker_on_one_method() {
         quote!(schema = "../artemis-macros/tests/fixtures/subscriptions.graphql"),
         quote! { fn hello() -> impl Stream<Item = i32> + Send + 'static { iter(0..1) } },
     );
+    assert_error(
+        &out,
+        "`Query.hello` is not a list and not a subscription field",
+    );
+}
+
+/// `StreamHint` in `spec/Expansion.tla`, row by row: a field resolver
+/// (no `stream`) returning `impl Stream` is told what its field can do,
+/// with one error per problem.
+#[test]
+fn stream_hints_agree_with_the_model() {
+    const SUBSCRIPTIONS: &str = "../artemis-macros/tests/fixtures/subscriptions.graphql";
+    let item = |name: TokenStream| {
+        quote! { fn #name() -> impl Stream<Item = String> + Send + 'static { iter([]) } }
+    };
+    // (streamed, expansion, the one expected message)
+    let rows = [
+        (
+            "unknown",
+            artemis_macros_impl::query(quote!(), item(quote!(titles))),
+            "a resolver returns one value, not a stream: a list field may return a stream of \
+             its items with `stream` (#[query(\"titles\", stream)]); a stream of events is \
+             returned by a `#[subscription]` function, on a subscription root field",
+        ),
+        (
+            "unknown",
+            artemis_macros_impl::resolver(quote!(Book.titles), item(quote!(titles))),
+            "(#[resolver(Book.titles, stream)])",
+        ),
+        (
+            "list",
+            artemis_macros_impl::query(quote!(schema = #SCHEMA), item(quote!(titles))),
+            "`Query.titles` is a list field, which may stream its items: add `stream` \
+             (#[query(\"titles\", stream)]) to register this function as its async-list \
+             resolver",
+        ),
+        (
+            "subscriptionRoot",
+            artemis_macros_impl::resolver(
+                quote!(schema = #SUBSCRIPTIONS, Subscription.ticks),
+                item(quote!(ticks)),
+            ),
+            "`Subscription` is the subscription root",
+        ),
+        (
+            "single",
+            artemis_macros_impl::query(quote!(schema = #SCHEMA), item(quote!(count))),
+            "`Query.count` is not a list and not a subscription field, so its resolver returns \
+             one value, not a stream",
+        ),
+    ];
+    for (streamed, out, want) in rows {
+        let errs = errors(&out);
+        assert_eq!(errs.len(), 1, "{streamed}: {errs:#?}");
+        assert!(errs[0].contains(want), "{streamed}: {errs:#?}");
+        // HintAddStreamOnlyForLists / HintOneValueOnlyForSingles /
+        // HintSpecificWhenKnown.
+        let add = errs[0].contains("add `stream`");
+        let one = errs[0].contains("is not a list and not a subscription field");
+        let either = errs[0].contains("a resolver returns one value, not a stream");
+        assert!(!add || streamed == "list", "{streamed}: {errs:#?}");
+        assert!(!either || streamed == "unknown", "{streamed}: {errs:#?}");
+        assert!(!one || streamed != "unknown", "{streamed}: {errs:#?}");
+    }
+    // An unknown field with a schema: the SDL error, and the hint naming
+    // both ways (the field is unknown).
+    let out = artemis_macros_impl::query(quote!(schema = #SCHEMA), item(quote!(cuont)));
+    assert_error(&out, "has no field `cuont`");
     assert_error(&out, "a resolver returns one value, not a stream");
+    assert_eq!(errors(&out).len(), 2);
 }

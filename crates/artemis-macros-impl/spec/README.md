@@ -12,22 +12,31 @@ lookups.
   decision tables over every argument list of a bounded alphabet.
   `#[entity(..)]` (`decide_entity` in `src/forms.rs`: `T`, `T, batch`,
   `T, loader = L`, with a default type from `#[resolvers(T)]` also nothing
-  or `batch`); naming (`decide_naming`: `#[query]` / `#[mutation]` /
-  `#[subscription]` (one rule: `RootField`),
+  or `batch`); naming (`decide_stream`, then `decide_naming`: `#[query]` /
+  `#[mutation]` / `#[subscription]` (one rule: `RootField`),
   `#[resolver(T)]` / `(T.field)` / `(T, name = ..)` and the helpers
-  `#[arg]` / `#[key]` / `#[loader]` / `#[parent]`); and the derive options
+  `#[arg]` / `#[key]` / `#[loader]` / `#[parent]`, over every positional
+  list of up to two of a string, `T`, `T.f` and the `stream` keyword:
+  `#[query]`, `#[mutation]` and `#[resolver]` take a trailing `stream`, an
+  async-list resolver, split off first); and the derive options
   (`default` / `default = e` / `skip` / `name` on an input field, two enum
   variants with one GraphQL name). Keys given twice are rejected by
-  `Args::check` (`src/args.rs`). Rules: `batch` is never a type name,
-  every option given is honoured or the attribute rejected, no key is
+  `Args::check` (`src/args.rs`). Rules: `batch` and `stream` are never type
+  names (`StreamIsNeverAType`: `#[resolver(stream)]` in
+  `#[resolvers(Product)]` streams a field of `Product`), every option given
+  is honoured or the attribute rejected (`StreamHonoured`), only the
+  markers that take `stream` stream (`StreamOnlyWhereItStreams`), no key is
   given twice, no name given two ways, no two variants share a name.
   Pinned by `forms::tests::entity_agrees_with_the_model` (13 positional
-  lists x 8), `forms::tests::naming_agrees_with_the_model` and the derive
-  tests in `tests/implicit_states.rs`.
+  lists x 8), `forms::tests::naming_agrees_with_the_model`,
+  `forms::tests::stream_agrees_with_the_model` (21 positional lists),
+  `item::tests::naming_rows_agree_with_the_model` (all 504 naming rows of
+  the markers through the real `target`) and the derive tests in
+  `tests/implicit_states.rs`.
 - [`Params.tla`](Params.tla): parameter classification (`role` in
   `src/func.rs`) and the generated call, one row per site (resolver,
-  subscribe resolver, single, batch and dataloader-backed entity) x two
-  parameters, each a
+  subscribe resolver, async-list resolver, single, batch and
+  dataloader-backed entity) x two parameters, each a
   helper attribute (or none) x a type form. A parameter is kept only if
   the site's call passes it (`Site::admits`) and it does not use the
   context or representation another parameter moves (`Uses::take`).
@@ -36,10 +45,12 @@ lookups.
   no other parameter (`MovedAtMostOnce`). The subscribe resolver site
   (`#[subscription]`) classifies like a resolver and admits every role but
   `#[parent]`: it runs on the subscription root, which has no parent value
-  (probe `ProbeRejectedSubscriptionParent`). Pinned by
-  `func::tests::classification_agrees_with_the_model` (5 x 7 x 10),
-  `func::tests::uses_agree_with_the_model` (every state x use) and
-  `func::tests::pairs_agree_with_the_model` (all 24,500 rows through the
+  (probe `ProbeRejectedSubscriptionParent`). The async-list resolver site
+  (`stream`) classifies like a resolver and admits every role, `#[parent]`
+  included: it runs on the list field's parent (probe `ProbeStreamParent`).
+  Pinned by `func::tests::classification_agrees_with_the_model` (6 x 7 x
+  10), `func::tests::uses_agree_with_the_model` (every state x use) and
+  `func::tests::pairs_agree_with_the_model` (all 29,400 rows through the
   real `parse`).
 - [`SchemaSource.tla`](SchemaSource.tla): where a macro gets its schema
   and how long it believes it. `decide_source` (`src/sdl.rs`) over the
@@ -60,7 +71,9 @@ lookups.
   when something is wrong, per kind (free function, `#[resolvers]` method,
   derive) and set of problems (arguments that do not parse, an unknown
   key, a wrong target, a wrong parameter or field, a schema that cannot
-  load, a mismatch with the SDL). Rules: every independent problem is
+  load, a mismatch with the SDL, a stream-returning function returning
+  nothing), for each marker (field, subscribe and async-list resolver).
+  Rules: every independent problem is
   reported in the same build, nothing is invented from arguments that did
   not parse, the emitted item has no helper attributes left, and the
   `register_*` function / `Registration` impl / (placeholder) `FromValue`
@@ -69,11 +82,23 @@ lookups.
   `outcomes_agree_with_the_model` (each kind x each single problem; the
   `fn` and `method` rows run with both `#[query]` and `#[subscription]`,
   whose new paths, a subscribe resolver site and a plan refusing a unit
-  return, go through the same `function` / `resolvers` code).
-  `subscription_and_another_marker_on_one_method` checks `#[subscription]`
-  with `#[query]` or `#[resolver]` on one method (one marker per method),
-  and that a field resolver returning `impl Stream` is pointed to
-  `#[subscription]`, not told to "write an `async fn`".
+  return, go through the same `function` / `resolvers` code), and now
+  with `#[query(stream)]` too, including its plan refusing a unit return
+  (`PlanErrorsReported`). `subscription_and_another_marker_on_one_method`
+  checks `#[subscription]` with `#[query]` or `#[resolver]` on one method
+  (one marker per method). A second table, `StreamHint`, is the
+  diagnostic of a field resolver (no `stream`) returning `impl Stream`
+  (PR #37's M-1, `decide_stream_hint` in `src/item.rs`), by what its field
+  is: a list field is told to add `stream`, a field of the subscription
+  root gets only the SDL check's error pointing to `#[subscription]`, any
+  other field that it returns one value, and an unknown field (no schema,
+  or no such field) both ways; with no target (arguments that do not
+  parse) it says nothing (`NoSpuriousTargetError`). Rules: the hint never
+  points the wrong way (`HintAddStreamOnlyForLists`,
+  `HintOneValueOnlyForSingles`, `HintSpecificWhenKnown`) and adds no second
+  error (`HintOneErrorOnSubscriptionRoot`). Pinned by
+  `item::tests::stream_hint_agrees_with_the_model` and, through the
+  expansion, `stream_hints_agree_with_the_model`.
 - [`InputFields.tla`](InputFields.tla): `check::input`, whether a Rust
   type can receive an argument or input field, against what reaches it at
   run time (after artemis-core's coercion fills SDL defaults). Unchanged;
@@ -154,12 +179,13 @@ each `.cfg` must appear). Any other name is a bug in the code or in the
 model; drop the `grep` to see its shortest counterexample. A temporal
 violation prints `Temporal property ... was violated`. The as-is models
 (`asis/*AsIs.tla`) are expected to list the rules above. Sizes: AttrArgs
-2,954 rows, Params 24,500, SchemaSource 6,611 states (3 edits), Expansion
-216, InputFields 16, EntityJoin 416; each runs in seconds.
+3,386 rows, Params 29,400, SchemaSource 6,611 states (3 edits), Expansion
+988, InputFields 16, EntityJoin 416; each runs in seconds.
 
 ## Rerun when
 
-- `AttrArgs.tla`: `decide_entity` / `decide_naming` (`src/forms.rs`) or
+- `AttrArgs.tla`: `decide_entity` / `decide_stream` / `decide_naming`
+  (`src/forms.rs`), `split_stream` / `target` (`src/item.rs`) or
   `Args::check` / `Args::name` (`src/args.rs`) change; a marker or helper
   attribute gains an argument; a derive gains a field or variant option.
 - `Params.tla`: `role`, `context`, `loader`, `batch_input`,
@@ -170,8 +196,9 @@ violation prints `Temporal property ... was violated`. The as-is models
 - `SchemaSource.tla`: `decide_source`, `crate_schema`, `load_cached` or
   `Loaded::tracking` (`src/sdl.rs`) change; a new schema origin is
   added; Cargo starts or stops fingerprinting `[package.metadata]`.
-- `Expansion.tla`: `function` / `resolvers` (`src/item.rs`) or `finish` /
-  `fallback` (`src/derive.rs`) change how errors short-circuit.
+- `Expansion.tla`: `function` / `resolvers` / `plan_registration`
+  (`src/item.rs`) or `finish` / `fallback` (`src/derive.rs`) change how
+  errors short-circuit; `decide_stream_hint` / `misplaced_stream` change.
 - `InputFields.tla`: `check::input` or `input_field` /
   `input_field_or_else` / `FromValue::absent` change, or artemis-core's
   input coercion stops filling defaults.

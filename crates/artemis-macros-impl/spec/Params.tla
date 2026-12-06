@@ -14,7 +14,12 @@
 \* and batch sites and `entity_loader_closure` for the dataloader-backed
 \* site, as before. The subscription site (`#[subscription]`, a subscribe
 \* resolver) classifies like a resolver but has no parent value: its call
-\* passes every resolver role except `Parent`.
+\* passes every resolver role except `Parent`. The stream site (`stream` on
+\* `#[query]` / `#[mutation]` / `#[resolver]`, an async-list resolver
+\* registered with `ServerBuilder::list_stream*`) is a resolver whose
+\* function returns a stream of the list's items: it runs on the list
+\* field's parent, so its call passes every resolver role, `Parent`
+\* included.
 \*
 \* Pinned by func::tests::classification_agrees_with_the_model (every
 \* site x helper x type), func::tests::uses_agree_with_the_model (every
@@ -25,7 +30,7 @@
 \* no `FromValue`) are spanned on the parameter's type and not modelled.
 EXTENDS Integers, Sequences, FiniteSets
 
-Sites == {"resolver", "subscription", "single", "batch", "loader"}
+Sites == {"resolver", "subscription", "stream", "single", "batch", "loader"}
 Helpers == {"none", "arg", "key", "data", "loader", "parent", "ctx"}
 \* CtxV `Ctx<'_>`, CtxR `&Ctx<'_>`, ECtx `EntityCtx<'_>` (Copy), RepV
 \* `Representation`, RepR `&Representation`, VecRep `Vec<Representation>`,
@@ -38,7 +43,7 @@ VARIABLES site, p1, p2, r1, r2, accepted
 
 vars == <<site, p1, p2, r1, r2, accepted>>
 
-IsEntity(s) == s \notin {"resolver", "subscription"}
+IsEntity(s) == s \notin {"resolver", "subscription", "stream"}
 
 \* `context`.
 Context(s, t) ==
@@ -135,6 +140,8 @@ MovedAtMostOnce == accepted => (Moves(r1) \cap UsesOf(r2) = {} /\ Moves(r2) \cap
 Probe(s) == ~(accepted /\ site = s)
 ProbeResolver == Probe("resolver")
 ProbeSubscription == Probe("subscription")
+ProbeStream == Probe("stream")
+ProbeStreamParent == ~(accepted /\ site = "stream" /\ r1 = "Parent")
 ProbeSingle == Probe("single")
 ProbeBatch == Probe("batch")
 ProbeLoader == Probe("loader")

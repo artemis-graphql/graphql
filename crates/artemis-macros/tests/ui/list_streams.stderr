@@ -1,0 +1,65 @@
+error: `Query.count` is `Int!`, not a list: `stream` makes an async-list resolver, which returns a list field's items one by one; remove `stream` to return the value
+  --> tests/ui/list_streams.rs:15:13
+   |
+15 |     #[query(stream)]
+   |             ^^^^^^
+
+error: the items of `Query.numbers: [Int!]!` are `Int!`: `Int` is a built-in scalar and the Rust type is a string; use an integer type such as `i32` or `i64`
+  --> tests/ui/list_streams.rs:22:54
+   |
+22 |     fn numbers(to: i32) -> impl Stream<Item = Result<String, std::fmt::Error>> + Send + 'static {
+   |                                                      ^^^^^^
+
+error: the items of `Shelf.books: [Book!]!` are `Book!`: the field is non-null (`Book!`) and the Rust type is an `Option`: return the value itself, or make the field nullable in the SDL
+  --> tests/ui/list_streams.rs:29:55
+   |
+29 |     fn books() -> std::pin::Pin<Box<dyn Stream<Item = Option<i32>> + Send>> {
+   |                                                       ^^^^^^^^^^^
+
+error: an async-list resolver (`stream`) returns a stream of the list's items: `impl Stream<Item = T>` (or `Result<impl Stream<Item = T>, E>`), whose items are the list's items (`T`, or `Result<T, E>` to end the list with an error)
+  --> tests/ui/list_streams.rs:35:8
+   |
+35 |     fn log(n: i32) {}
+   |        ^^^
+
+error: `Query.words` is a list field, which may stream its items: add `stream` (#[query("words", stream)]) to register this function as its async-list resolver
+  --> tests/ui/list_streams.rs:39:19
+   |
+39 |     fn words() -> impl Stream<Item = Option<String>> + Send + 'static {
+   |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `Shelf.label` is not a list and not a subscription field, so its resolver returns one value, not a stream (only a list field streams its items, with `stream`; a stream of events belongs to a `#[subscription]` function)
+  --> tests/ui/list_streams.rs:45:19
+   |
+45 |     fn label() -> impl Stream<Item = String> + Send + 'static {
+   |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: name the field's type: #[resolver(Product.reviews, stream)] (`stream` is a keyword, not a type)
+  --> tests/ui/list_streams.rs:52:4
+   |
+52 | fn reviews() -> Iter<std::ops::Range<i32>> {
+   |    ^^^^^^^
+
+error: `stream` is given twice for #[query]
+  --> tests/ui/list_streams.rs:57:17
+   |
+57 | #[query(stream, stream)]
+   |                 ^^^^^^
+
+error: unexpected argument for #[query]
+  --> tests/ui/list_streams.rs:64:14
+   |
+64 | #[query("a", "b")]
+   |              ^^^
+
+error: #[subscription] takes the field name as a string: #[subscription]("productBySku") or #[subscription](name = "productBySku")
+  --> tests/ui/list_streams.rs:70:16
+   |
+70 | #[subscription(stream)]
+   |                ^^^^^^
+
+error: a resolver returns one value, not a stream: a list field may return a stream of its items with `stream` (#[query("unknown", stream)]); a stream of events is returned by a `#[subscription]` function, on a subscription root field
+  --> tests/ui/list_streams.rs:77:17
+   |
+77 | fn unknown() -> impl Stream<Item = i32> + Send + 'static {
+   |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
