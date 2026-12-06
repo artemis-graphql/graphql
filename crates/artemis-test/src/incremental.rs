@@ -473,6 +473,9 @@ fn navigate_two<'v>(
 }
 
 #[cfg(test)]
+mod equivalence;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

@@ -36,15 +36,58 @@ The explicit machine is `runtime::BlockState` (`Polling`, `Parked`,
 never unparks it. Pinned by
 `runtime::tests::transition_agrees_with_the_model_on_every_pair`.
 
-- Checked: `WakeNotLost`, `StallSound`, `DoneMeansFired` (invariants),
-  `NoParkWithoutWaker` (action), `StallNoticed`, `Terminates` (temporal).
-  Probes: `ProbeNestedDone`, `ProbeParkedThenDone`, `ProbeStalledF`,
-  `ProbeStalledG`, `ProbeSpuriousPark`.
-- Bounds: one spurious unpark (`MaxSpurious = 1`), one nesting level.
-- Fixed: 181 distinct states (543 for the temporal check); every probe
-  reached, nothing else violated.
-- As-is (159 states): `WakeNotLost` (B-1), `NoParkWithoutWaker` (B-2),
-  `StallNoticed` and `Terminates` violated.
+The pool PR #47 added (`runtime::PooledSignal`, a per-thread stack of at
+most 64 `(Arc<Signal>, Waker)` pairs) is modelled too: every frame takes
+its pair from the pool (a fresh one when it is empty) and gives it back
+when it returns or unwinds from the stall panic, after which the test may
+catch the panic and call `block_on` again (`MaxRounds` top-level calls in
+sequence). A future may keep a clone of its waker after it completed, and
+the outer frame's registration is left behind when the inner frame's
+panic unwinds through it; whoever holds such a clone wakes or drops it at
+any time. `block_on` sees clones only through the reference count, so
+"held" as the code sees it is the future's registration or any clone.
+`PoolCheck = TRUE` is the code: a pair is recycled only when
+`strong_count == 2` (no clone left) and the pool has room. Pair ids are
+reused once a pair is gone (`MaxSignals` bounds how many exist at once;
+TLC stops with an error if it is too small). Pinned by
+`runtime::pool_tests::release_agrees_with_the_model_on_every_row`.
+
+- Checked: `WakeNotLost`, `StallSound`, `DoneMeansFired`, `PoolClean` (a
+  pooled pair has no clone, is not in use and is pooled once),
+  `Exclusive` (nested frames never share a pair), `NoStrayClone` (a
+  parked frame's pair has no clone but its future's) (invariants),
+  `NoParkWithoutWaker` (action), `StallNoticed`, `Terminates`
+  (temporal). Probes: `ProbeNestedDone`, `ProbeParkedThenDone`,
+  `ProbeStalledF`, `ProbeStalledG`, `ProbeSpuriousPark`, and for the
+  pool `ProbeReusedDone` (a later call completes on a recycled pair),
+  `ProbeStaleFlag` (a recycled pair arrives with its `woken` flag set:
+  cleared before the first poll), `ProbeCloneNotPooled`, `ProbePoolFull`
+  (a pair dropped because the pool is full), `ProbeStrayCloneLater` (a
+  clone from an earlier call is still out while a later call runs).
+- Bounds: one spurious unpark (`MaxSpurious = 1`), one nesting level,
+  two top-level calls (`MaxRounds = 2`), a pool of one (`MaxPool = 1`, so
+  the full-pool path is taken; also run with `MaxPool = 2`,
+  `MaxSignals = 7`: 83,898 states, the same result), `MaxSignals = 6`
+  (7 and 8 give the same state count).
+- Fixed: 79,904 distinct states (239,712 for the temporal check); every
+  probe reached, nothing else violated.
+- As-is (`asis/BlockOnAsIs.cfg`, PR #45's loop, one call: 1,097 states):
+  `WakeNotLost` (B-1), `NoParkWithoutWaker` (B-2), `StallNoticed` and
+  `Terminates` violated.
+- Pool without the count check (`asis/BlockOnPoolUnchecked.cfg`,
+  `PoolCheck = FALSE`, a pair recycled with a clone still out):
+  `PoolClean`, `NoStrayClone` and `NoParkWithoutWaker` violated (a stray
+  clone counts as "held", so a future nobody can wake parks instead of
+  stalling until the stray clone goes; and its wake repolls a later
+  frame). This is the bug `runtime::tests::a_leaked_waker_is_never_recycled_into_a_later_frame`
+  pins.
+- Not modelled: threads. The pool is a `thread_local!` and a pair is
+  created with `thread::current()`, so a pooled pair only ever unparks
+  the thread that created it (`pool_tests::pairs_stay_on_their_thread`);
+  the count is read once, and a clone dropped on another thread
+  concurrently with that read leaves the pair either recycled (the clone
+  was already gone) or dropped (it was not): both are `Release` rows
+  (`pool_tests::clones_woken_and_dropped_on_other_threads_never_reach_a_later_frame`).
 
 ### `TestStream.tla`: what `TestStream` reports (src/stream.rs)
 
@@ -212,6 +255,7 @@ From this directory:
 ```sh
 npx --yes tla@0.0.11 -continue -deadlock BlockOn.tla | grep violated | sort | uniq -c
 npx --yes tla@0.0.11 -continue -deadlock -config asis/BlockOnAsIs.cfg BlockOn.tla | grep violated | sort | uniq -c
+npx --yes tla@0.0.11 -continue -deadlock -config asis/BlockOnPoolUnchecked.cfg BlockOn.tla | grep violated | sort | uniq -c
 npx --yes tla@0.0.11 -continue -deadlock TestStream.tla | grep violated | sort | uniq -c
 npx --yes tla@0.0.11 -continue -deadlock -config asis/TestStreamAsIs.cfg TestStream.tla | grep violated | sort | uniq -c
 npx --yes tla@0.0.11 -continue -deadlock IncrementalMerge.tla | grep violated | sort | uniq -c
@@ -237,7 +281,8 @@ done
 
 ## Rerun when
 
-- `runtime::transition`, `block_on`'s loop or `RECHECK` changes (BlockOn).
+- `runtime::transition`, `block_on`'s loop, `RECHECK` or `PooledSignal`
+  changes (BlockOn).
 - `stream::observe` or a `TestStream` method that polls changes
   (TestStream).
 - `incremental::payload_transition`, `id_transition` or the checks in

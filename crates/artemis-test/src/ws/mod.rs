@@ -50,6 +50,8 @@ use crate::decode::{error_from_value, response_from_value};
 use crate::response::TestResponse;
 
 mod check;
+#[cfg(test)]
+mod equivalence;
 
 #[derive(Default)]
 struct Shared {
