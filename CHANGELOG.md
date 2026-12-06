@@ -21,17 +21,22 @@ will contain the following.
   runtime-agnostic executor with executor-driven dataloader dispatch,
   subscriptions, opt-in `@defer` / `@stream`, a built-in default execution
   depth guard (`DEFAULT_MAX_DEPTH = 50`, configurable/disableable via
-  `ExecutionRequest::max_depth`), extensible instrumentation (wrapping,
-  replacing and short-circuiting request, parse, validate, subscribe,
-  execute and field resolution phases, per-request state, onion
-  composition, depth and complexity limits, field timing), and a
+  `ExecutionRequest::max_depth`), a bounded sharded parse & validation cache
+  (`DocumentCache` with TinyLFU doorkeeper + Count-Min Sketch + CLOCK eviction,
+  source and SHA-256 keys), extensible instrumentation (wrapping, replacing
+  and short-circuiting request, parse, validate, subscribe, execute and field
+  resolution phases, per-request state, phase narrowing via
+  `InstrumentationPhases`, `ValidationCacheability` for safe validation reuse,
+  onion composition, depth and complexity limits, field timing), and a
   serde-free JSON codec.
 - `artemis-federation`: Apollo Federation 2 subgraphs: `@link`, the
   federation directives, `_service` and `_entities` with per-type routing.
 - `artemis-server`: the schema-first framework, with resolver, entity,
   scalar, directive, dataloader and error-mapper registration checked at
   build time, `ServerBuilder::max_depth` (default `Some(DEFAULT_MAX_DEPTH)`),
-  and `list_stream` async list fields.
+  a default-on parse & validation `DocumentCache` (configurable/disableable
+  via `ServerBuilder::document_cache` / `document_cache_arc`, inspectable via
+  `Server::document_cache`), and `list_stream` async list fields.
 - `artemis-macros` and `artemis-macros-impl`: `#[resolvers]` and the
   related attributes, plus `InputObject`, `Enum` and `Scalar` derives,
   with optional compile-time checks against the SDL.
@@ -51,6 +56,17 @@ will contain the following.
 
 ### Changed
 
+- **Default parse & validation document cache.** `Server` now enables a
+  bounded, sharded `DocumentCache` by default (`1,024` entries, `4 MiB` total
+  source bytes, `64 KiB` max document size), skipping lexing/parsing and
+  built-in validation on repeated documents across queries, mutations,
+  subscriptions, and `@defer`/`@stream` requests. Custom `Instrumentation`
+  implementations default to `ValidationCacheability::PerRequest` so
+  request-dependent validation hooks still run on cache hits; pure
+  document-only validators (`MaxDepthInstrumentation`,
+  `MaxComplexityInstrumentation`, or custom rules opting into
+  `ValidationCacheability::DocumentOnly`) are skipped on hits. Configure or
+  disable via `ServerBuilder::document_cache` / `document_cache_arc`.
 - **Default execution depth limit (`DEFAULT_MAX_DEPTH = 50`).** Operations
   deeper than 50 nested fields (expanding fragments iteratively) are now
   rejected by default before execution as normal GraphQL request errors across

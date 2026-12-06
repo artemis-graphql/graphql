@@ -17,6 +17,8 @@ these guides is compiled and run as a doc test of the unpublished
   in process and over multipart HTTP.
 - [Instrumentation and limits](limits.md): depth and complexity limits,
   transport limits, custom instrumentation.
+- [Document cache](document-cache.md): built-in parse and validation caching,
+  memory bounds, eviction, and request-dependent validation rules.
 - [Testing with `artemis-test`](testing.md).
 - [Performance and profiling](performance.md).
 - [Model-checked state machines](specs.md): the TLA+ specs and how to

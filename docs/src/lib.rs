@@ -39,6 +39,8 @@ pub mod subscriptions {}
 pub mod incremental_delivery {}
 #[doc = include_str!("../limits.md")]
 pub mod limits {}
+#[doc = include_str!("../document-cache.md")]
+pub mod document_cache {}
 #[doc = include_str!("../testing.md")]
 pub mod testing {}
 #[doc = include_str!("../performance.md")]

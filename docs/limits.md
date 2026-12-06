@@ -131,7 +131,8 @@ assert!(matches!(resolvers, Some(Value::List(l)) if l.len() == 1));
 
 The same hook can block introspection, which has no switch of its own:
 push an error from `on_validate_end` when the document selects `__schema`
-or `__type`.
+or `__type` (see [document cache](document-cache.md#rule-for-request-dependent-validation-hooks)
+for how custom validation hooks interact with the default document cache).
 
 ## Wrapping phases, short-circuiting and per-request state
 
@@ -168,11 +169,14 @@ without a global map keyed by `ExecutionId`:
   even before its first poll). Likewise, every `on_execute_start` is closed
   by exactly one of `on_execute_end` and `on_execute_cancelled`, inner to
   outer (`on_execute_cancelled` before `on_request_cancelled`).
-- **Fast paths.** A server with no instrumentation takes the zero-overhead
-  fast path. Observing-only instrumentations (returning `None` from
-  `field_wrapper()` and `ExecuteControl::Continue` from `wrap_execute`)
-  keep the executor on its allocation-free observing path without
-  constructing `ResolveContext` for default fields or boxing execution
+- **Fast paths.** A server with no instrumentation (or only parse/validate
+  instrumentations such as the default `DocumentCache`,
+  `MaxDepthInstrumentation`, and `MaxComplexityInstrumentation`, which narrow
+  `Instrumentation::phases()`) keeps the zero-overhead execution, field, and
+  compiled subscription fast paths. Observing-only instrumentations (returning
+  `None` from `field_wrapper()` and `ExecuteControl::Continue` from
+  `wrap_execute`) keep the executor on its allocation-free observing path
+  without constructing `ResolveContext` for default fields or boxing execution
   futures.
 
 The example below combines per-request state, `on_request_start`

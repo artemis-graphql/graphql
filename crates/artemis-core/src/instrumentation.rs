@@ -2,6 +2,7 @@
 //! and field timing instrumentations.
 
 use std::any::Any;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::future::Future;
 use std::ops::Deref;
@@ -19,6 +20,115 @@ use crate::subscription::EventStream;
 use crate::types::{FieldDef, ObjectType, Schema, TypeDef};
 use crate::validation::validate_with_source_flags;
 use crate::value::Value;
+
+/// Bitset of execution phases an [`Instrumentation`] participates in.
+///
+/// Returned by [`Instrumentation::phases`]. Defaults to
+/// [`InstrumentationPhases::ALL`] so existing implementations keep working
+/// unchanged; narrowing this bitset lets the executor keep its zero-overhead
+/// fast paths for phases that no installed instrumentation observes (for
+/// example, a parse/validation cache or depth/complexity guard that does not
+/// touch execution, field resolution, or compiled subscription plans).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct InstrumentationPhases(u8);
+
+impl InstrumentationPhases {
+    /// No phases.
+    pub const NONE: Self = Self(0);
+    /// Request lifecycle hooks (`on_request_start`, `on_request_end`,
+    /// `on_request_cancelled`).
+    pub const REQUEST: Self = Self(1 << 0);
+    /// Parse hooks (`on_parse_start`, `wrap_parse`, `on_parse_end`).
+    pub const PARSE: Self = Self(1 << 1);
+    /// Validation hooks (`on_validate_start`, `wrap_validate`, `on_validate_end`).
+    pub const VALIDATE: Self = Self(1 << 2);
+    /// Subscription setup hook (`wrap_subscribe`).
+    pub const SUBSCRIBE: Self = Self(1 << 3);
+    /// Operation execution hooks (`on_execute_start`, `wrap_execute`,
+    /// `on_execute_end`, `on_execute_cancelled`).
+    pub const EXECUTE: Self = Self(1 << 4);
+    /// Per-field hooks (`on_field_start`, `on_field_end`, `field_wrapper`).
+    pub const FIELD: Self = Self(1 << 5);
+    /// All phases (the default for [`Instrumentation::phases`]).
+    pub const ALL: Self = Self(
+        Self::REQUEST.0
+            | Self::PARSE.0
+            | Self::VALIDATE.0
+            | Self::SUBSCRIBE.0
+            | Self::EXECUTE.0
+            | Self::FIELD.0,
+    );
+
+    /// Combine two phase sets.
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Remove `other` from this phase set.
+    #[inline]
+    pub const fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+    /// `true` if every bit in `other` is set in `self`.
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// `true` if any bit in `other` is set in `self`.
+    #[inline]
+    pub const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+
+    /// `true` if no phases are enabled.
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+/// Declares whether an [`Instrumentation`]'s validation hooks depend solely on
+/// `(schema, document)` or may depend on per-request inputs.
+///
+/// Returned by [`Instrumentation::validation_cacheability`]. Defaults to
+/// [`ValidationCacheability::PerRequest`] so that a parse & validation cache
+/// (such as [`crate::DocumentCache`]) can never accidentally bypass a custom
+/// per-request authorization or policy rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ValidationCacheability {
+    /// Validation depends solely on `(schema, document)` and produces the same
+    /// accept/reject result for every request against the same schema (for
+    /// example [`MaxDepthInstrumentation`] and [`MaxComplexityInstrumentation`]).
+    ///
+    /// When an outer parse hook returns [`ParseResult::validated`], inner
+    /// `DocumentOnly` hooks are skipped because the cached document already
+    /// passed them before being stored.
+    DocumentOnly,
+    /// Validation may depend on per-request inputs (`ValidateContext::data`,
+    /// `extensions`, `operation_name`, per-request state, or dynamic policy).
+    ///
+    /// Even when a parse hook returns [`ParseResult::validated`], `PerRequest`
+    /// hooks still run during the validation phase (with the built-in GraphQL
+    /// validator and inner `DocumentOnly` hooks skipped) so a cache hit cannot
+    /// let a request through that these hooks would reject.
+    #[default]
+    PerRequest,
+}
+
+/// Union of [`Instrumentation::phases`] across a slice of instrumentations.
+#[inline]
+pub(crate) fn active_phases(
+    instrumentations: &[Arc<dyn Instrumentation>],
+) -> InstrumentationPhases {
+    let mut mask = 0u8;
+    for inst in instrumentations {
+        mask |= inst.phases().0;
+    }
+    InstrumentationPhases(mask)
+}
 
 /// Opaque identity of one operation execution.
 ///
@@ -568,12 +678,21 @@ pub struct NextParse<'a> {
     instrumentations: &'a [Arc<dyn Instrumentation>],
     states: &'a RequestStates,
     index: usize,
+    validated_by: &'a Cell<Option<usize>>,
 }
 
 impl<'a> NextParse<'a> {
     /// Invoke the next parse wrapper or the default parser.
     pub fn run(self, mut ctx: ParseContext<'a>) -> ParseResult {
-        if self.index >= self.instrumentations.len() {
+        let mut idx = self.index;
+        while idx < self.instrumentations.len()
+            && !self.instrumentations[idx]
+                .phases()
+                .contains(InstrumentationPhases::PARSE)
+        {
+            idx += 1;
+        }
+        if idx >= self.instrumentations.len() {
             return match ast::parse(ctx.source).into_result() {
                 Ok(doc) => ParseResult::parsed(Arc::new(doc)),
                 Err(parse_errs) => ParseResult::errors(
@@ -584,17 +703,21 @@ impl<'a> NextParse<'a> {
                 ),
             };
         }
-        let inst = &self.instrumentations[self.index];
+        let inst = &self.instrumentations[idx];
         inst.on_parse_start(ctx.source);
-        ctx.request_state = self.states.get(self.index);
+        ctx.request_state = self.states.get(idx);
         let result = inst.wrap_parse(
             ctx,
             NextParse {
                 instrumentations: self.instrumentations,
                 states: self.states,
-                index: self.index + 1,
+                index: idx + 1,
+                validated_by: self.validated_by,
             },
         );
+        if result.validated && self.validated_by.get().is_none() {
+            self.validated_by.set(Some(idx));
+        }
         match &result.result {
             Ok(_) => inst.on_parse_end(&[]),
             Err(errs) => inst.on_parse_end(errs),
@@ -621,6 +744,7 @@ pub struct ValidateContext<'a> {
     pub extensions: &'a OrderedMap<String, Value>,
     pub(crate) document_arc: Option<&'a Arc<ast::Document>>,
     pub(crate) request_state: Option<&'a (dyn Any + Send + Sync)>,
+    pub(crate) already_validated: bool,
 }
 
 impl<'a> ValidateContext<'a> {
@@ -640,6 +764,14 @@ impl<'a> ValidateContext<'a> {
     #[inline]
     pub fn state<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
         self.request_state.and_then(|s| s.downcast_ref::<T>())
+    }
+
+    /// `true` when the document was served from a parse hook as
+    /// [`ParseResult::validated`] and this validation pass is running only
+    /// per-request or outer hooks (the built-in GraphQL validator is skipped).
+    #[inline]
+    pub const fn already_validated(&self) -> bool {
+        self.already_validated
     }
 }
 
@@ -677,35 +809,77 @@ impl ValidateResult {
     }
 }
 
+/// Whether instrumentation `index` must run during validation when an outer
+/// parse hook at `validated_by` returned [`ParseResult::validated`].
+///
+/// - The cache layer itself (`index == validated_by`) is skipped on its own hit.
+/// - Layers without [`InstrumentationPhases::VALIDATE`] are always skipped.
+/// - Any layer *outer* to the cache (`index < validated_by`) runs because the
+///   cache could not observe its errors when storing the entry.
+/// - Any layer *inner* to the cache (`index > validated_by`) runs iff it is
+///   [`ValidationCacheability::PerRequest`]; [`ValidationCacheability::DocumentOnly`]
+///   layers already passed before the entry was stored.
+#[inline]
+pub(crate) fn needs_cached_validate(
+    index: usize,
+    inst: &dyn Instrumentation,
+    validated_by: usize,
+) -> bool {
+    if index == validated_by {
+        return false;
+    }
+    if !inst.phases().contains(InstrumentationPhases::VALIDATE) {
+        return false;
+    }
+    index < validated_by || inst.validation_cacheability() == ValidationCacheability::PerRequest
+}
+
 /// Continuation invoking the next [`Instrumentation::wrap_validate`] layer or
 /// the built-in GraphQL validator.
 pub struct NextValidate<'a> {
     instrumentations: &'a [Arc<dyn Instrumentation>],
     states: &'a RequestStates,
     index: usize,
+    validated_by: Option<usize>,
 }
 
 impl<'a> NextValidate<'a> {
     /// Invoke the next validation wrapper or the built-in validator.
     pub fn run(self, mut ctx: ValidateContext<'a>) -> ValidateResult {
-        if self.index >= self.instrumentations.len() {
+        let mut idx = self.index;
+        while idx < self.instrumentations.len() {
+            let inst = self.instrumentations[idx].as_ref();
+            let run = match self.validated_by {
+                Some(cache_idx) => needs_cached_validate(idx, inst, cache_idx),
+                None => inst.phases().contains(InstrumentationPhases::VALIDATE),
+            };
+            if run {
+                break;
+            }
+            idx += 1;
+        }
+        if idx >= self.instrumentations.len() {
+            if self.validated_by.is_some() {
+                return ValidateResult::ok();
+            }
             let (errors, saw) = validate_with_source_flags(ctx.schema, ctx.document, ctx.source);
             return ValidateResult {
                 errors,
                 saw_incremental: Some(saw),
             };
         }
-        let inst = &self.instrumentations[self.index];
+        let inst = &self.instrumentations[idx];
         let schema = ctx.schema;
         let document = ctx.document;
         inst.on_validate_start(schema, document);
-        ctx.request_state = self.states.get(self.index);
+        ctx.request_state = self.states.get(idx);
         let mut result = inst.wrap_validate(
             ctx,
             NextValidate {
                 instrumentations: self.instrumentations,
                 states: self.states,
-                index: self.index + 1,
+                index: idx + 1,
+                validated_by: self.validated_by,
             },
         );
         inst.on_validate_end(schema, document, &mut result.errors);
@@ -780,17 +954,25 @@ impl<'a> NextSubscribe<'a> {
         self,
         mut ctx: SubscribeContext<'a>,
     ) -> BoxFuture<'a, Result<EventStream, ExecutionResponse>> {
-        if self.index >= self.instrumentations.len() {
+        let mut idx = self.index;
+        while idx < self.instrumentations.len()
+            && !self.instrumentations[idx]
+                .phases()
+                .contains(InstrumentationPhases::SUBSCRIBE)
+        {
+            idx += 1;
+        }
+        if idx >= self.instrumentations.len() {
             return self.base.call(ctx);
         }
-        let inst = &self.instrumentations[self.index];
-        ctx.request_state = self.states.get(self.index);
+        let inst = &self.instrumentations[idx];
+        ctx.request_state = self.states.get(idx);
         inst.wrap_subscribe(
             ctx,
             NextSubscribe {
                 instrumentations: self.instrumentations,
                 states: self.states,
-                index: self.index + 1,
+                index: idx + 1,
                 base: self.base,
             },
         )
@@ -890,6 +1072,12 @@ impl<'a> NextExecute<'a> {
         Box::pin(async move {
             let mut guard = ExecuteHooksRange::new(ctx.info, instrumentations, states, start_index);
             for i in start_index..instrumentations.len() {
+                if !instrumentations[i]
+                    .phases()
+                    .contains(InstrumentationPhases::EXECUTE)
+                {
+                    continue;
+                }
                 guard.enter(i);
                 ctx.info.request_state = states.get(i);
                 let next = NextExecute {
@@ -1047,6 +1235,12 @@ impl<'a> RequestHooks<'a> {
 
     pub(crate) fn finish(self, mut response: Option<&mut ExecutionResponse>) {
         for i in (0..self.started).rev() {
+            if !self.instrumentations[i]
+                .phases()
+                .contains(InstrumentationPhases::REQUEST)
+            {
+                continue;
+            }
             let ctx = RequestEndContext {
                 schema: self.schema,
                 data: self.data,
@@ -1066,6 +1260,12 @@ impl<'a> RequestHooks<'a> {
 impl Drop for RequestHooks<'_> {
     fn drop(&mut self) {
         for i in (0..self.started).rev() {
+            if !self.instrumentations[i]
+                .phases()
+                .contains(InstrumentationPhases::REQUEST)
+            {
+                continue;
+            }
             let ctx = RequestEndContext {
                 schema: self.schema,
                 data: self.data,
@@ -1141,6 +1341,12 @@ impl<S: Deref<Target = Schema>> OwnedRequestHooks<S> {
         }
         self.closed = true;
         for i in (0..self.started).rev() {
+            if !self.instrumentations[i]
+                .phases()
+                .contains(InstrumentationPhases::REQUEST)
+            {
+                continue;
+            }
             let ctx = RequestEndContext {
                 schema: &self.schema,
                 data: &self.data,
@@ -1157,6 +1363,12 @@ impl<S: Deref<Target = Schema>> OwnedRequestHooks<S> {
         }
         self.closed = true;
         for i in (0..self.started).rev() {
+            if !self.instrumentations[i]
+                .phases()
+                .contains(InstrumentationPhases::REQUEST)
+            {
+                continue;
+            }
             let ctx = RequestEndContext {
                 schema: &self.schema,
                 data: &self.data,
@@ -1187,6 +1399,12 @@ impl Drop for RequestStartGuard<'_> {
     fn drop(&mut self) {
         if let Some(ctx) = &self.ctx {
             for i in (0..self.started).rev() {
+                if !self.instrumentations[i]
+                    .phases()
+                    .contains(InstrumentationPhases::REQUEST)
+                {
+                    continue;
+                }
                 let end_ctx = RequestEndContext {
                     schema: ctx.schema,
                     data: ctx.data.get(),
@@ -1221,6 +1439,13 @@ pub(crate) fn start_request_mut(
         };
         let mut short_circuit: Option<ExecutionResponse> = None;
         for i in 0..total {
+            if !instrumentations[i]
+                .phases()
+                .contains(InstrumentationPhases::REQUEST)
+            {
+                guard.started = i + 1;
+                continue;
+            }
             let ctx = guard.ctx.as_mut().expect("ctx present");
             ctx.index = i;
             match instrumentations[i].on_request_start(ctx) {
@@ -1234,6 +1459,12 @@ pub(crate) fn start_request_mut(
                     guard.started = 0;
                     let ctx = guard.ctx.as_ref().expect("ctx present");
                     for j in (0..entered).rev() {
+                        if !instrumentations[j]
+                            .phases()
+                            .contains(InstrumentationPhases::REQUEST)
+                        {
+                            continue;
+                        }
                         let end_ctx = RequestEndContext {
                             schema: ctx.schema,
                             data: ctx.data.get(),
@@ -1275,6 +1506,13 @@ pub(crate) fn start_request_ref<'a>(
         started: 0,
     };
     for i in 0..total {
+        if !instrumentations[i]
+            .phases()
+            .contains(InstrumentationPhases::REQUEST)
+        {
+            guard.started = i + 1;
+            continue;
+        }
         let ctx = guard.ctx.as_mut().expect("ctx present");
         ctx.index = i;
         match instrumentations[i].on_request_start(ctx) {
@@ -1286,6 +1524,12 @@ pub(crate) fn start_request_ref<'a>(
                 guard.started = 0;
                 let ctx = guard.ctx.as_ref().expect("ctx present");
                 for j in (0..entered).rev() {
+                    if !instrumentations[j]
+                        .phases()
+                        .contains(InstrumentationPhases::REQUEST)
+                    {
+                        continue;
+                    }
                     let end_ctx = RequestEndContext {
                         schema: ctx.schema,
                         data: ctx.data.get(),
@@ -1304,12 +1548,15 @@ pub(crate) fn start_request_ref<'a>(
     Ok((entered, states, overrides))
 }
 
-/// Run the parse hook chain (`on_parse_start` / `wrap_parse` / `on_parse_end`).
+/// Run the parse hook chain (`on_parse_start` / `wrap_parse` / `on_parse_end`),
+/// returning the parse result together with the index of the layer that marked
+/// it validated (when `result.validated` is `true`).
 pub(crate) fn run_parse_chain<'a>(
     schema: &'a Schema,
     request: &'a ExecutionRequest,
     states: &'a RequestStates,
-) -> ParseResult {
+) -> (ParseResult, Option<usize>) {
+    let validated_by = Cell::new(None);
     let ctx = ParseContext {
         schema,
         source: &request.query,
@@ -1318,16 +1565,21 @@ pub(crate) fn run_parse_chain<'a>(
         extensions: &request.extensions,
         request_state: None,
     };
-    NextParse {
+    let res = NextParse {
         instrumentations: &request.instrumentations,
         states,
         index: 0,
+        validated_by: &validated_by,
     }
-    .run(ctx)
+    .run(ctx);
+    (res, validated_by.get())
 }
 
 /// Run the validation hook chain (`on_validate_start` / `wrap_validate` /
-/// `on_validate_end`).
+/// `on_validate_end`). When `validated_by` is `Some(cache_idx)`, the built-in
+/// validator and inner [`ValidationCacheability::DocumentOnly`] hooks are
+/// skipped while outer and [`ValidationCacheability::PerRequest`] hooks still
+/// run.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_validate_chain<'a>(
     schema: &'a Schema,
@@ -1339,6 +1591,7 @@ pub(crate) fn run_validate_chain<'a>(
     extensions: &'a OrderedMap<String, Value>,
     instrumentations: &'a [Arc<dyn Instrumentation>],
     states: &'a RequestStates,
+    validated_by: Option<usize>,
 ) -> ValidateResult {
     let ctx = ValidateContext {
         schema,
@@ -1349,11 +1602,13 @@ pub(crate) fn run_validate_chain<'a>(
         extensions,
         document_arc,
         request_state: None,
+        already_validated: validated_by.is_some(),
     };
     NextValidate {
         instrumentations,
         states,
         index: 0,
+        validated_by,
     }
     .run(ctx)
 }
@@ -1420,6 +1675,12 @@ impl<'a> ExecuteHooksRange<'a> {
         let end = self.end_index;
         self.end_index = start;
         for i in (start..end).rev() {
+            if !self.instrumentations[i]
+                .phases()
+                .contains(InstrumentationPhases::EXECUTE)
+            {
+                continue;
+            }
             self.info.request_state = self.states.get(i);
             self.instrumentations[i].on_execute_end(&self.info, response);
         }
@@ -1430,6 +1691,12 @@ impl<'a> ExecuteHooksRange<'a> {
 impl Drop for ExecuteHooksRange<'_> {
     fn drop(&mut self) {
         for i in (self.start_index..self.end_index).rev() {
+            if !self.instrumentations[i]
+                .phases()
+                .contains(InstrumentationPhases::EXECUTE)
+            {
+                continue;
+            }
             self.info.request_state = self.states.get(i);
             self.instrumentations[i].on_execute_cancelled(&self.info);
         }
@@ -1457,6 +1724,12 @@ where
         let mut inner_ctx = ctx;
         let mut base_ref: &mut dyn DynExecuteBase<'_> = &mut base_holder;
         for i in 0..instrumentations.len() {
+            if !instrumentations[i]
+                .phases()
+                .contains(InstrumentationPhases::EXECUTE)
+            {
+                continue;
+            }
             guard.enter(i);
             inner_ctx.info.request_state = states.get(i);
             let next = NextExecute {
@@ -1504,11 +1777,19 @@ pub(crate) fn run_field_layer<'a>(
     mut ctx: FieldWrapContext<'a>,
     base: &'a mut dyn DynFieldBase<'a>,
 ) -> ResolveFuture<'a> {
-    if index >= instrumentations.len() {
+    let mut idx = index;
+    while idx < instrumentations.len()
+        && !instrumentations[idx]
+            .phases()
+            .contains(InstrumentationPhases::FIELD)
+    {
+        idx += 1;
+    }
+    if idx >= instrumentations.len() {
         return base.resolve(ctx);
     }
-    let inst = &instrumentations[index];
-    let req_state = states.get(index);
+    let inst = &instrumentations[idx];
+    let req_state = states.get(idx);
     let execution_id = ctx.execution_id;
     let parent_type = ctx.resolve.parent_type;
     let field_def = ctx.resolve.field_def;
@@ -1533,7 +1814,7 @@ pub(crate) fn run_field_layer<'a>(
     let next = NextField {
         instrumentations,
         states,
-        index: index + 1,
+        index: idx + 1,
         location,
         base,
     };
@@ -1591,6 +1872,31 @@ pub(crate) fn run_field_layer<'a>(
 ///   runs, exactly one of [`on_execute_end`](Self::on_execute_end) and
 ///   [`on_execute_cancelled`](Self::on_execute_cancelled) runs.
 pub trait Instrumentation: Send + Sync {
+    /// Execution phases this instrumentation participates in.
+    ///
+    /// Defaults to [`InstrumentationPhases::ALL`]. Narrowing this to the phases
+    /// actually overridden lets the executor stay on its zero-overhead fast
+    /// paths for phases no installed instrumentation observes (for example,
+    /// keeping compiled subscription plans and field-resolution fast paths
+    /// active when only parse/validation hooks are attached).
+    fn phases(&self) -> InstrumentationPhases {
+        InstrumentationPhases::ALL
+    }
+
+    /// Declares whether this instrumentation's validation hooks depend solely
+    /// on `(schema, document)` or may depend on per-request inputs.
+    ///
+    /// Defaults to [`ValidationCacheability::PerRequest`] so that a parse &
+    /// validation cache (such as [`crate::DocumentCache`]) can never silently
+    /// bypass a request-dependent validation rule (for example rejecting
+    /// introspection for unauthenticated callers). Override to
+    /// [`ValidationCacheability::DocumentOnly`] if your validation rule is a
+    /// pure function of `(schema, document)` and may be skipped on a validated
+    /// cache hit.
+    fn validation_cacheability(&self) -> ValidationCacheability {
+        ValidationCacheability::PerRequest
+    }
+
     /// Called at the start of a request, before parsing, validation,
     /// subscription setup, or execution.
     ///
@@ -1777,6 +2083,14 @@ impl MaxDepthInstrumentation {
 }
 
 impl Instrumentation for MaxDepthInstrumentation {
+    fn phases(&self) -> InstrumentationPhases {
+        InstrumentationPhases::VALIDATE
+    }
+
+    fn validation_cacheability(&self) -> ValidationCacheability {
+        ValidationCacheability::DocumentOnly
+    }
+
     fn on_validate_end(
         &self,
         _schema: &Schema,
@@ -1990,6 +2304,14 @@ fn extract_limit_arg(field: &ast::Field) -> Option<LimitArg> {
 }
 
 impl Instrumentation for MaxComplexityInstrumentation {
+    fn phases(&self) -> InstrumentationPhases {
+        InstrumentationPhases::VALIDATE
+    }
+
+    fn validation_cacheability(&self) -> ValidationCacheability {
+        ValidationCacheability::DocumentOnly
+    }
+
     fn on_validate_end(
         &self,
         schema: &Schema,
@@ -2395,6 +2717,10 @@ impl FieldTimingInstrumentation {
 }
 
 impl Instrumentation for FieldTimingInstrumentation {
+    fn phases(&self) -> InstrumentationPhases {
+        InstrumentationPhases::EXECUTE.union(InstrumentationPhases::FIELD)
+    }
+
     fn on_field_start(
         &self,
         _ctx: &FieldInstrumentationContext<'_>,

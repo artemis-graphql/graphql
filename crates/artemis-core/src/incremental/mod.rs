@@ -103,7 +103,10 @@ use crate::executor::{
     ExecutionRequest, ExecutionResponse, OperationEnv, ParsedDoc, ValueInput, execute_operation,
     has_any_field_wrapper, index_fragments, parse_request, prepare_operation,
 };
-use crate::instrumentation::{OwnedRequestHooks, RequestHooks, RequestStates, start_request_mut};
+use crate::instrumentation::{
+    InstrumentationPhases, OwnedRequestHooks, RequestHooks, RequestStates, active_phases,
+    start_request_mut,
+};
 use crate::map::OrderedMap;
 use crate::subscription::{ResponseStream, SubscribeResult};
 use crate::types::Schema;
@@ -156,9 +159,10 @@ where
         Error(ExecutionResponse),
     }
 
-    let has_inst = !request.instrumentations.is_empty();
+    let has_request = !request.instrumentations.is_empty()
+        && active_phases(&request.instrumentations).contains(InstrumentationPhases::REQUEST);
     let mut states = RequestStates::None;
-    let started = if has_inst {
+    let started = if has_request {
         match start_request_mut(&schema, &mut request, &mut states) {
             Ok(started) => started,
             Err(response) => {
@@ -174,7 +178,7 @@ where
     };
 
     let branch = {
-        let request_hooks = has_inst.then(|| {
+        let request_hooks = has_request.then(|| {
             RequestHooks::new(
                 &schema,
                 &request.data,
@@ -192,14 +196,14 @@ where
                 }
                 Branch::Error(response)
             }
-            Ok((document, already_validated)) => {
+            Ok((document, validated_by)) => {
                 let step = match prepare_operation(
                     &schema,
                     &document,
                     document.as_arc(),
                     Some(&request.query),
                     &request,
-                    already_validated,
+                    validated_by,
                     &states,
                 ) {
                     Err(response) => Err(response),
@@ -339,7 +343,15 @@ where
             };
             let fragments = index_fragments(&document);
             let probe = owned_hooks.data().get::<__private::IncrementalPathProbe>();
-            let instrumentations = owned_hooks.instrumentations();
+            let raw_insts = owned_hooks.instrumentations();
+            let instrumentations: &[_] = if !raw_insts.is_empty()
+                && active_phases(raw_insts)
+                    .intersects(InstrumentationPhases::EXECUTE.union(InstrumentationPhases::FIELD))
+            {
+                raw_insts
+            } else {
+                &[]
+            };
             let has_field_wrappers = has_any_field_wrapper(instrumentations);
             let op = OpCtx {
                 schema: owned_hooks.schema(),
