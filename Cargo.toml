@@ -35,6 +35,7 @@ return_self_not_must_use = "allow"
 artemis-bench = { path = "bench" }
 artemis-core = { path = "crates/artemis-core" }
 artemis-dataloader = { path = "crates/artemis-dataloader" }
+artemis-federation = { path = "crates/artemis-federation" }
 artemis-parser = { path = "crates/artemis-parser" }
 criterion = { version = "0.5", features = ["html_reports"] }
 hdrhistogram = "7.5"

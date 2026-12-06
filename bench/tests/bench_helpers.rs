@@ -75,3 +75,23 @@ fn dataloader_corpora_are_deterministic() {
         "zipf distribution should concentrate on hot keys"
     );
 }
+
+#[test]
+fn federation_representations_are_deterministic() {
+    use artemis_bench::corpora::federation::{EntityMix, representations};
+    assert_eq!(
+        representations(2, EntityMix::SingleType),
+        r#"[{ __typename: "Product", id: "p-0" }, { __typename: "Product", id: "p-1" }]"#
+    );
+    let mixed = representations(8, EntityMix::MixedTypes);
+    assert_eq!(mixed.matches("\"Product\"").count(), 4);
+    assert_eq!(mixed.matches("\"ProductResearch\"").count(), 2);
+    assert_eq!(mixed.matches("\"User\"").count(), 2);
+    assert_eq!(
+        representations(3, EntityMix::Requires)
+            .matches("yearsOfEmployment")
+            .count(),
+        3
+    );
+    assert_eq!(representations(0, EntityMix::Requires), "[]");
+}

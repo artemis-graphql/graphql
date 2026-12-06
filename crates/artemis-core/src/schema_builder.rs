@@ -202,7 +202,10 @@ impl SchemaBuilder {
         self
     }
 
-    fn add_ast_owned(mut self, doc: ast::Document) -> Self {
+    /// Add an owned, already-parsed [`ast::Document`] without cloning it
+    /// (used by schema transformers such as `artemis-federation` that
+    /// rewrite the AST before building).
+    pub fn add_ast_owned(mut self, doc: ast::Document) -> Self {
         self.sdl_docs.push(doc);
         self
     }
