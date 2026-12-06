@@ -1,0 +1,286 @@
+//! The build-script API: reading files and directories, what is tracked
+//! for `cargo:rerun-if-changed`, writing (and not rewriting) a checked-in
+//! module, how SDL is embedded, configuration, and diagnostics with
+//! locations and help.
+
+use std::path::{Path, PathBuf};
+
+use artemis_codegenerator::{CodegenError, Config, Generator, Layout, Location, ScalarType};
+
+/// A fresh directory for one test under Cargo's test scratch directory.
+fn scratch(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("codegen")
+        .join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn write(path: &Path, text: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+fn messages(err: &CodegenError) -> Vec<String> {
+    err.diagnostics.iter().map(ToString::to_string).collect()
+}
+
+#[test]
+fn directories_are_read_recursively_in_path_order_and_tracked() {
+    let dir = scratch("directories");
+    let schema = dir.join("schema");
+    write(&schema.join("b.graphql"), "type Query { a: A }\n");
+    write(&schema.join("a/types.graphqls"), "type A { id: ID! }\n");
+    write(&schema.join("c/more.gql"), "extend type Query { b: Int }\n");
+    write(&schema.join("notes.txt"), "not SDL");
+    let out = dir.join("src/schema.rs");
+    let generated = Generator::new()
+        .schema(&schema)
+        .write_to(&out)
+        .generate()
+        .unwrap();
+    assert_eq!(
+        generated.tracked,
+        [
+            schema.clone(),
+            schema.join("a"),
+            schema.join("a/types.graphqls"),
+            schema.join("b.graphql"),
+            schema.join("c"),
+            schema.join("c/more.gql"),
+        ]
+    );
+    // Every file is embedded relative to the module, in the same order.
+    let code = &generated.code;
+    let a = code
+        .find(r#"include_str!("../schema/a/types.graphqls")"#)
+        .unwrap();
+    let b = code.find(r#"include_str!("../schema/b.graphql")"#).unwrap();
+    let c = code
+        .find(r#"include_str!("../schema/c/more.gql")"#)
+        .unwrap();
+    assert!(a < b && b < c, "{code}");
+    assert!(code.contains("fn b(&self, ctx: &Ctx<'_>) -> Result<Option<i32>, Error>;"));
+    assert!(!code.contains("notes"));
+}
+
+#[test]
+fn checked_in_output_is_rewritten_only_when_it_changes() {
+    let dir = scratch("write_to");
+    let sdl = dir.join("schema.graphql");
+    write(&sdl, "type Query { a: Int }\n");
+    let out = dir.join("src/generated/schema.rs");
+    let generator = Generator::new().schema(&sdl).write_to(&out);
+    let first = generator.generate().unwrap();
+    assert!(first.written);
+    assert_eq!(first.path, out);
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), first.code);
+    // A module file: inner attributes, no wrapping module.
+    assert!(first.code.contains("\n#![allow("));
+    assert!(!first.code.contains("pub mod schema"));
+    assert!(
+        first
+            .code
+            .contains(r#"include_str!("../../schema.graphql")"#)
+    );
+
+    let second = generator.generate().unwrap();
+    assert!(!second.written);
+    assert_eq!(second.code, first.code);
+
+    write(&sdl, "type Query { a: Int b: Int }\n");
+    assert!(generator.generate().unwrap().written);
+}
+
+#[test]
+fn out_dir_output_is_a_module_for_include() {
+    let code = Generator::new()
+        .schema_str("inline.graphql", "type Query { a: Int }\n")
+        .render()
+        .unwrap();
+    assert!(code.contains("pub mod schema {\n    #![allow("), "{code}");
+    // Strings are embedded as literals.
+    assert!(code.contains(r#".sdl_named("inline.graphql", r"type Query { a: Int }"#));
+    let named = Generator::new()
+        .schema_str("inline.graphql", "type Query { a: Int }\n")
+        .module("api")
+        .render()
+        .unwrap();
+    assert!(named.contains("pub mod api {"));
+}
+
+#[test]
+fn generate_needs_out_dir_or_a_path() {
+    if std::env::var_os("OUT_DIR").is_some() {
+        return;
+    }
+    let err = Generator::new()
+        .schema_str("a.graphql", "type Query { a: Int }")
+        .generate()
+        .unwrap_err();
+    assert_eq!(
+        err.diagnostics[0].location,
+        Location::Output("OUT_DIR".into())
+    );
+    assert!(
+        err.diagnostics[0]
+            .help
+            .as_deref()
+            .unwrap()
+            .contains("write_to")
+    );
+}
+
+#[test]
+fn configuration_maps_types_scalars_and_fields() {
+    let sdl = "
+        scalar Url
+        type Query { page(url: Url!): Page user: User }
+        type Page { url: Url! title: String! links(first: Int): [Page!]! }
+        type User { id: ID! }
+    ";
+    let code = Generator::new()
+        .schema_str("s.graphql", sdl)
+        .config(
+            Config::new()
+                .scalar(
+                    "Url",
+                    ScalarType::new("url::Url").coercion("crate::url_out", "crate::url_in"),
+                )
+                .map_type("User", "crate::model::User")
+                .rename_type("Page", "WebPage")
+                .resolve("Page.title")
+                .property("Page.links")
+                .derives(["Debug", "Clone"])
+                .type_attribute("*", "#[non_exhaustive]")
+                .layout(Layout::Split),
+        )
+        .render()
+        .unwrap();
+    // A scalar is an alias with its coercion registered.
+    assert!(code.contains("pub type Url = url::Url;"), "{code}");
+    assert!(
+        code.contains(r#".scalar_fn("Url", crate::url_out, crate::url_in)"#),
+        "{code}"
+    );
+    // A mapped type is not generated: the Rust type is used.
+    assert!(!code.contains("pub struct User"));
+    assert!(code.contains("pub type User = crate::model::User;"));
+    // Renamed, with configured derives and attributes.
+    assert!(
+        code.contains(
+            "#[derive(Debug, Clone)]\n        #[non_exhaustive]\n        pub struct WebPage {"
+        ),
+        "{code}"
+    );
+    // `resolve` moves a field to the trait; `property` keeps one with
+    // arguments on the struct, served by the default resolver.
+    assert!(
+        code.contains("fn title(&self, ctx: &Ctx<'_>, parent: WebPage) -> Result<String, Error>;")
+    );
+    assert!(code.contains("pub links: Vec<WebPage>,"));
+    assert!(
+        code.contains(r#".default_resolver("Page", "links")"#),
+        "{code}"
+    );
+    // The split layout: one submodule per section.
+    for section in ["mod scalars", "mod objects", "mod resolvers"] {
+        assert!(code.contains(section), "{section}");
+    }
+}
+
+#[test]
+fn diagnostics_have_locations_and_help() {
+    let err = Generator::new()
+        .schema_str("a.graphql", "type Query {\n  product: Prodcut\n  b: \n}\n")
+        .render()
+        .unwrap_err();
+    assert_eq!(messages(&err), ["a.graphql:4:1: expected Name, found '}'"]);
+
+    let err = Generator::new()
+        .schema_str(
+            "a.graphql",
+            "type Query {\n  product: Prodcut\n}\ntype Product { id: ID }\n",
+        )
+        .schema_str(
+            "b.graphql",
+            "type Product { id: ID }\ninput I { o: Query }\n",
+        )
+        .render()
+        .unwrap_err();
+    assert_eq!(
+        messages(&err),
+        [
+            "a.graphql:2:12: `Query.product` refers to unknown type `Prodcut`\n  help: did you mean `Product`?",
+            "b.graphql:1:6: type `Product` is defined more than once\n  help: add fields with an extension instead (`extend type Product`)",
+            "b.graphql:2:14: `I.o` must have an input type, but `Query` is an object type",
+        ]
+    );
+
+    let err = Generator::new()
+        .schema("does/not/exist.graphql")
+        .render()
+        .unwrap_err();
+    assert!(messages(&err)[0].starts_with("does/not/exist.graphql: cannot read schema file"));
+
+    let err = Generator::new().render().unwrap_err();
+    assert_eq!(err.diagnostics[0].location, Location::Config);
+}
+
+#[test]
+fn configuration_errors_name_the_option_and_suggest() {
+    let err = Generator::new()
+        .schema_str(
+            "a.graphql",
+            "scalar Json\ntype Query { product: Product }\ntype Product { id: ID name(x: Int): String }\n",
+        )
+        .config(
+            Config::new()
+                .resolve("Product.nmae")
+                .resolve("Prodct.id")
+                .map_type("Produc", "x::Y")
+                .rename_type("Query", "Product")
+                .extra_field("Product", "id", "String")
+                .property("Query.product"),
+        )
+        .render()
+        .unwrap_err();
+    let found = messages(&err);
+    for expected in [
+        "codegen config: resolve(\"Product.nmae\"): type `Product` has no field `nmae`\n  help: did you mean `name`?",
+        "codegen config: resolve(\"Prodct.id\"): the schema has no type `Prodct`\n  help: did you mean `Product`?",
+        "codegen config: map_type(\"Produc\"): the schema has no type `Produc`\n  help: did you mean `Product`?",
+        "codegen config: extra_field(\"Product\", \"id\"): `Product` already has a field `id` in the schema",
+        "codegen config: property(\"Query.product\"): root fields have no parent value for the property resolver to read",
+    ] {
+        assert!(
+            found.contains(&expected.to_owned()),
+            "missing {expected:?} in {found:#?}"
+        );
+    }
+    // An unmapped custom scalar: its definition, and the option to set.
+    let err = Generator::new()
+        .schema_str("a.graphql", "type Query { j: Json }\n\nscalar Json\n")
+        .render()
+        .unwrap_err();
+    assert_eq!(
+        messages(&err),
+        [
+            "a.graphql:3:8: custom scalar `Json` has no Rust type\n  help: configure one: `Config::scalar(\"Json\", ScalarType::new(\"path::to::Type\"))` (`artemis_server::Value` passes any value through)"
+        ]
+    );
+    // A rename onto a name already taken.
+    let err = Generator::new()
+        .schema_str(
+            "a.graphql",
+            "type Query { a: A b: B }\ntype A { x: Int }\ntype B { y: Int }\n",
+        )
+        .config(Config::new().rename_type("B", "A"))
+        .render()
+        .unwrap_err();
+    assert!(
+        messages(&err)[0].contains("`A` is already the name of another generated item"),
+        "{err}"
+    );
+}

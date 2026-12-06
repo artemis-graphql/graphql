@@ -1,0 +1,212 @@
+//! The example inventory subgraph of `artemis-example-subgraph`, written
+//! against Rust types and resolver traits that `artemis-codegenerator`
+//! generates from its SDL in `build.rs`.
+//!
+//! Everything except the resolvers — the store, the dataloaders, the
+//! domain error, the `DateTime` coercion and the SDL — is shared with the
+//! hand-written example, and `tests/equivalence.rs` checks that both
+//! servers answer the same requests identically (data, errors and
+//! dataloader batches).
+//!
+//! Compare with `artemis_example_subgraph::server`:
+//!
+//! - the build script generates [`schema`] from `schema/inventory.graphql`:
+//!   a struct per object type (`schema::Product`, `schema::Warehouse`,
+//!   `schema::Viewer`), an argument struct per field with arguments
+//!   (`schema::QueryProductArgs`), the `Product` entity key
+//!   (`schema::ProductKey`), and a resolver trait per type that needs code
+//!   (`schema::QueryResolvers`, `schema::MutationResolvers`,
+//!   `schema::ProductResolvers`, `schema::ProductEntity`);
+//! - [`InventoryResolvers`] implements those traits with typed arguments,
+//!   parents and results: leaving a method out, or giving it the wrong
+//!   signature, does not compile;
+//! - `schema::register` adds the SDL, the `DateTime` coercion and every
+//!   resolver in one [`Registration`](artemis_server::Registration).
+//!
+//! Run it with `cargo run -p artemis-example-subgraph-codegen`.
+
+use std::sync::Arc;
+
+use artemis_axum::GraphQL;
+use artemis_server::{Ctx, EntityCtx, Error, FromValue, IntoValue, Request, Server, Value, codes};
+use axum::Router;
+use axum::http::StatusCode;
+use axum::http::request::Parts;
+use axum::response::IntoResponse;
+use axum::routing::get;
+
+pub use artemis_example_subgraph::{
+    Inventory, InventoryError, ProductLoader, SCHEMA, USER_HEADER, Viewer, WarehouseLoader,
+};
+
+include!(concat!(env!("OUT_DIR"), "/artemis_schema.rs"));
+
+use schema::{
+    MutationRestockArgs, Product, ProductKey, QueryProductArgs, QueryProductsArgs, ResolverFuture,
+    Warehouse,
+};
+
+/// An instant, in seconds since the Unix epoch: the Rust type of the
+/// `DateTime` scalar (`Config::scalar` in `build.rs`). Its conversions are
+/// to and from the scalar's internal value (an `Int`); the registered
+/// coercion turns that into RFC 3339 on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DateTime(pub i64);
+
+impl FromValue for DateTime {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        i64::from_value(value).map(Self)
+    }
+}
+
+impl IntoValue for DateTime {
+    fn into_value(self) -> Value {
+        Value::Int(self.0)
+    }
+}
+
+/// A store record as the generated `Product`.
+fn product(record: &artemis_example_subgraph::Product) -> Product {
+    Product {
+        sku: record.sku.clone(),
+        name: record.name.clone(),
+        stock: i32::try_from(record.stock).unwrap_or(i32::MAX),
+        updated_at: DateTime(record.updated_at),
+        warehouse_code: record.warehouse.clone(),
+    }
+}
+
+/// A product as the shared product loader returns it (a `Value`), as the
+/// generated `Product`.
+fn loaded_product(value: Option<&Value>) -> Result<Option<Product>, Error> {
+    value.map(Product::from_value).transpose()
+}
+
+/// The subgraph's resolvers.
+pub struct InventoryResolvers;
+
+impl schema::QueryResolvers for InventoryResolvers {
+    /// Through this request's product loader, so `_entities` and `product`
+    /// share one batch and cache.
+    fn product(&self, ctx: &Ctx<'_>, args: QueryProductArgs) -> ResolverFuture<Option<Product>> {
+        let loader = ctx.loader::<String, ProductLoader>();
+        Box::pin(async move { loaded_product(loader?.load(args.sku).await?.as_ref()) })
+    }
+
+    fn products(&self, ctx: &Ctx<'_>, args: QueryProductsArgs) -> Result<Vec<Product>, Error> {
+        let first = match args.first {
+            None => 10,
+            Some(n) => usize::try_from(n).map_err(|_| {
+                Error::new("argument \"first\": expected non-negative Int, found Int")
+                    .with_code(codes::BAD_USER_INPUT)
+            })?,
+        };
+        let inventory = ctx.try_data::<Inventory>()?;
+        Ok(inventory
+            .list(first, args.updated_since.map(|d| d.0))
+            .iter()
+            .map(product)
+            .collect())
+    }
+
+    fn me(&self, ctx: &Ctx<'_>) -> Result<Option<schema::Viewer>, Error> {
+        Ok(ctx
+            .data::<Viewer>()
+            .map(|v| schema::Viewer { id: v.id.clone() }))
+    }
+}
+
+impl schema::MutationResolvers for InventoryResolvers {
+    fn restock(&self, ctx: &Ctx<'_>, args: MutationRestockArgs) -> Result<Product, Error> {
+        if ctx.data::<Viewer>().is_none() {
+            return Err(
+                Error::new(format!("restocking requires the {USER_HEADER} header"))
+                    .with_code(codes::UNAUTHENTICATED),
+            );
+        }
+        let record = ctx
+            .try_data::<Inventory>()?
+            .restock(&args.sku, i64::from(args.quantity))?;
+        Ok(product(&record))
+    }
+}
+
+impl schema::ProductResolvers for InventoryResolvers {
+    /// A product's warehouse, batched per level by the warehouse loader;
+    /// the parent carries the warehouse code (`Config::extra_field`).
+    fn warehouse(&self, ctx: &Ctx<'_>, parent: Product) -> ResolverFuture<Warehouse> {
+        let loader = ctx.loader::<String, WarehouseLoader>();
+        Box::pin(async move {
+            let code = parent.warehouse_code;
+            let warehouse = loader?.load(code.clone()).await?;
+            let warehouse = warehouse
+                .ok_or_else(|| Error::internal_message(format!("warehouse {code} is missing")))?;
+            Warehouse::from_value(&warehouse)
+        })
+    }
+}
+
+impl schema::ProductEntity for InventoryResolvers {
+    /// `Product` entities by SKU, through the product loader.
+    fn resolve_reference(
+        &self,
+        ctx: &EntityCtx<'_>,
+        key: ProductKey,
+    ) -> ResolverFuture<Option<Product>> {
+        let loader = ctx.loader::<String, ProductLoader>();
+        Box::pin(async move { loaded_product(loader?.load(key.sku).await?.as_ref()) })
+    }
+}
+
+/// Build the subgraph's GraphQL server over `inventory`.
+pub fn server(inventory: &Arc<Inventory>) -> Result<Server, artemis_server::BuildError> {
+    Server::builder()
+        .app_data_arc(Arc::clone(inventory))
+        .batch_loader(ProductLoader(Arc::clone(inventory)))
+        .batch_loader(WarehouseLoader(Arc::clone(inventory)))
+        .map_error::<InventoryError>()
+        .register(schema::register(InventoryResolvers))
+        .build()
+}
+
+/// The context hook: attach a [`Viewer`] when [`USER_HEADER`] is present;
+/// reject a request whose header is empty or not visible ASCII with `400`.
+fn viewer_from_headers(
+    parts: &Parts,
+    request: Request,
+) -> Result<Request, axum::response::Response> {
+    let Some(header) = parts.headers.get(USER_HEADER) else {
+        return Ok(request);
+    };
+    match header.to_str() {
+        Ok(id) if !id.trim().is_empty() => Ok(request.data(Viewer {
+            id: id.trim().to_owned(),
+        })),
+        _ => Err((
+            StatusCode::BAD_REQUEST,
+            format!("invalid {USER_HEADER} header"),
+        )
+            .into_response()),
+    }
+}
+
+/// The HTTP application: GraphQL at `/graphql`, a liveness probe at
+/// `/health`.
+pub fn app(inventory: &Arc<Inventory>) -> Result<Router, artemis_server::BuildError> {
+    let graphql = GraphQL::new(server(inventory)?).context(viewer_from_headers);
+    Ok(Router::new()
+        .route_service("/graphql", graphql)
+        .route("/health", get(|| async { "ok" })))
+}
+
+/// Serve the subgraph on `listener` until `shutdown` resolves.
+pub async fn serve(
+    listener: tokio::net::TcpListener,
+    inventory: Arc<Inventory>,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    let app = app(&inventory).map_err(std::io::Error::other)?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown)
+        .await
+}

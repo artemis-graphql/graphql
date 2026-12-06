@@ -1,0 +1,25 @@
+extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+
+type Query {
+  product(id: ID!): Product
+  products(first: Int = 10, filter: ProductFilter): [Product!]!
+  viewer: String
+}
+
+type Product @key(fields: "id") {
+  id: ID!
+  name: String!
+  price: Int!
+  label: String!
+  author: Author!
+}
+
+type Author {
+  id: ID!
+  name: String!
+}
+
+input ProductFilter {
+  minPrice: Int
+  nameContains: String
+}
