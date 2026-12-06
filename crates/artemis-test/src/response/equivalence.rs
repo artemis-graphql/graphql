@@ -478,7 +478,7 @@ fn gen_expected(rng: &mut Rng) -> ExpectedError {
         _ => ExpectedError::containing(*rng.pick(&["boom", "", "o", "x"])),
     };
     if rng.chance(40) {
-        x = x.path(rng.pick(&["", "a", "a.0", "0", "a.b", "b.1.a"]));
+        x = x.path(rng.pick::<&str>(&["", "a", "a.0", "0", "a.b", "b.1.a"]));
     }
     for _ in 0..rng.below(3) {
         x = x.extension(

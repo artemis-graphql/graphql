@@ -160,7 +160,7 @@ pub(crate) fn gen_string(rng: &mut Rng) -> String {
     ];
     let mut s = String::from("\"");
     for _ in 0..rng.below(5) {
-        s.push_str(rng.pick(&pieces));
+        s.push_str(rng.pick::<&str>(&pieces));
     }
     s.push('"');
     s
@@ -205,7 +205,7 @@ pub(crate) fn gen_ws(rng: &mut Rng) -> &'static str {
     if rng.chance(70) {
         ""
     } else {
-        rng.pick(&[" ", "\n", "\t", "\r\n", "  "])
+        rng.pick::<&str>(&[" ", "\n", "\t", "\r\n", "  "])
     }
 }
 
@@ -288,7 +288,7 @@ pub(crate) fn mutate(rng: &mut Rng, doc: &str) -> String {
     ];
     for _ in 0..=rng.below(3) {
         if bytes.is_empty() {
-            bytes.extend_from_slice(rng.pick(tokens));
+            bytes.extend_from_slice(rng.pick::<&[u8]>(tokens));
             continue;
         }
         let at = rng.below(bytes.len() + 1);

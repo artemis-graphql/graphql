@@ -576,7 +576,7 @@ fn gen_body(rng: &mut Rng) -> Vec<u8> {
     for _ in 0..rng.below(7) {
         let mut b = (*rng.pick(&blocks)).to_owned();
         if rng.chance(8) {
-            b = b.replace('\n', rng.pick(&["\r\n", "\r", "\n\r"]));
+            b = b.replace('\n', rng.pick::<&str>(&["\r\n", "\r", "\n\r"]));
         }
         body.extend_from_slice(b.as_bytes());
     }

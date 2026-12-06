@@ -870,9 +870,9 @@ fn gen_step(rng: &mut Rng) -> Step {
                 Message::Close(None)
             }
         } else if rng.chance(8) {
-            text(&mutate(rng, rng.clone().pick(&client)))
+            text(&mutate(rng, rng.clone().pick(&client).as_str()))
         } else {
-            text(rng.pick(&client))
+            text(rng.pick(&client).as_str())
         };
         Step::Read(m)
     } else {
@@ -881,9 +881,9 @@ fn gen_step(rng: &mut Rng) -> Step {
         } else if rng.chance(3) {
             Message::Ping(Vec::new().into())
         } else if rng.chance(8) {
-            text(&mutate(rng, rng.clone().pick(&server)))
+            text(&mutate(rng, rng.clone().pick(&server).as_str()))
         } else {
-            text(rng.pick(&server))
+            text(rng.pick(&server).as_str())
         };
         Step::Write(m)
     }
