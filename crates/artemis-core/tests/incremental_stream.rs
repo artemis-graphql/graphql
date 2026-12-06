@@ -2,9 +2,27 @@
 //! (`src/execution/__tests__/stream-test.ts`), plus async-list resolver
 //! (early termination, cancellation) and instrumentation checks.
 //!
-//! The graphql-js expectations are written from memory of the v17 test file
-//! (it is not vendored here). Deliberate differences:
+//! The expectations were first written from memory of the v17 test file
+//! (it is not vendored here). The rules below were since checked against
+//! the file on graphql-js's `17.x.x` branch
+//! (<https://github.com/graphql/graphql-js/blob/17.x.x/src/execution/__tests__/stream-test.ts>)
+//! and its executor (`src/execution/execute.ts`, `IncrementalPublisher.ts`):
 //!
+//! - The stream record starts when the item index reaches `initialCount`,
+//!   checked before the iterator's next item is requested: a list of
+//!   exactly `initialCount` items announces a stream that completes empty
+//!   (as here).
+//! - An async iterator error after `initialCount` completes the stream with
+//!   the error, its path being the list field's (as here).
+//!
+//! Deliberate differences:
+//!
+//! - graphql-js batches async items that are ready together, and the
+//!   stream's `completed` with its last items ("Can stream a field that
+//!   returns an async iterable": `incremental: [{ items: [Han, Leia] }]`
+//!   and `completed` in the final payload). Artemis sends one item per
+//!   payload for an async list and the `completed` in its own payload once
+//!   the source ends; the tests below expect Artemis' grouping.
 //! - graphql-js async iterables are Artemis [`ItemStream`]s registered with
 //!   `async_list_stream`; "a list of promises" is a list whose items are
 //!   resolved by async field resolvers.

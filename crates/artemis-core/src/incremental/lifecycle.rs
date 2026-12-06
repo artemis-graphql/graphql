@@ -31,9 +31,10 @@
 //!
 //! ```text
 //! Pending ──Release──▶ Executing ──Settle──▶ Settled ──Deliver──▶ Delivered
-//!                          │  └───────────Deliver──────────────▶ Delivered
-//!                          └──Fail──▶ Errored
-//! Pending | Executing | Settled ──Cancel──▶ Cancelled
+//!    │                     │  └───────────Deliver──────────────▶ Delivered
+//!    │                     └──Fail──▶ Errored
+//!    └──Fail──▶ Failed ──Release──▶ Errored
+//! Pending | Executing | Settled | Failed ──Cancel──▶ Cancelled
 //! ```
 //!
 //! - `Pending`: created by an execution unit, not yet announced (its parent
@@ -49,6 +50,12 @@
 //! - `Errored`: failed as a whole: `completed` with `errors` (fragments,
 //!   streams), or a grouped field set whose fields nulled the fragment
 //!   boundary.
+//! - `Failed` (fragments only): a grouped field set it shares with an
+//!   announced fragment failed before it was announced. It runs nothing
+//!   (its other work was cancelled) and holds the errors; when its parent
+//!   completes it is announced and completed with them in the same payload
+//!   (graphql-js "Announces a nested fragment before completing its shared
+//!   failure"), and if its parent fails it is cancelled unannounced.
 //! - `Cancelled`: dropped without delivering, because its parent failed, its
 //!   data became unreachable (a null bubbled above it) or the consumer
 //!   cancelled the response. Its work is dropped immediately.
@@ -112,6 +119,7 @@ pub(crate) enum RecordPhase {
     Delivered,
     Errored,
     Cancelled,
+    Failed,
 }
 
 /// What happened to a record.
@@ -141,17 +149,24 @@ pub(crate) const fn record_transition(
         (P::Pending, E::Release) => P::Executing,
         (P::Executing, E::Settle) => P::Settled,
         (P::Executing | P::Settled, E::Deliver) => P::Delivered,
-        (P::Executing, E::Fail) => P::Errored,
-        (P::Pending | P::Executing | P::Settled, E::Cancel) => P::Cancelled,
+        (P::Executing, E::Fail) | (P::Failed, E::Release) => P::Errored,
+        (P::Pending, E::Fail) => P::Failed,
+        (P::Pending | P::Executing | P::Settled | P::Failed, E::Cancel) => P::Cancelled,
         (P::Delivered | P::Errored | P::Cancelled, E::Cancel) => phase,
         _ => return None,
     })
 }
 
 impl RecordPhase {
-    /// `true` while the record can still produce output.
+    /// `true` while the record can still run work and produce results.
     pub(crate) const fn is_live(self) -> bool {
         matches!(self, Self::Pending | Self::Executing | Self::Settled)
+    }
+
+    /// `true` while the record still owes the client output: it is live,
+    /// or it failed and still has to be announced and completed.
+    pub(crate) const fn owes_output(self) -> bool {
+        self.is_live() || matches!(self, Self::Failed)
     }
 }
 
@@ -177,13 +192,14 @@ pub(crate) mod all {
         PublisherEvent::Cancel,
         PublisherEvent::Panic,
     ];
-    pub(crate) const RECORD_PHASES: [RecordPhase; 6] = [
+    pub(crate) const RECORD_PHASES: [RecordPhase; 7] = [
         RecordPhase::Pending,
         RecordPhase::Executing,
         RecordPhase::Settled,
         RecordPhase::Delivered,
         RecordPhase::Errored,
         RecordPhase::Cancelled,
+        RecordPhase::Failed,
     ];
     pub(crate) const RECORD_EVENTS: [RecordEvent; 5] = [
         RecordEvent::Release,
@@ -237,7 +253,8 @@ mod tests {
         }
     }
 
-    /// The record table, row by row.
+    /// The record table, row by row: `RT` in `spec/Publisher.tla` (with
+    /// `Fixes = TRUE`) on every pair.
     #[test]
     fn record_table_is_pinned() {
         let rows = [
@@ -246,9 +263,12 @@ mod tests {
             (R::Executing, RE::Deliver, R::Delivered),
             (R::Settled, RE::Deliver, R::Delivered),
             (R::Executing, RE::Fail, R::Errored),
+            (R::Pending, RE::Fail, R::Failed),
+            (R::Failed, RE::Release, R::Errored),
             (R::Pending, RE::Cancel, R::Cancelled),
             (R::Executing, RE::Cancel, R::Cancelled),
             (R::Settled, RE::Cancel, R::Cancelled),
+            (R::Failed, RE::Cancel, R::Cancelled),
             (R::Delivered, RE::Cancel, R::Delivered),
             (R::Errored, RE::Cancel, R::Errored),
             (R::Cancelled, RE::Cancel, R::Cancelled),
@@ -295,9 +315,10 @@ mod tests {
         for phase in RECORD_PHASES {
             assert!(record_transition(phase, RE::Cancel).is_some(), "{phase:?}");
             assert_eq!(
-                phase.is_live(),
+                phase.owes_output(),
                 record_transition(phase, RE::Cancel) != Some(phase)
             );
+            assert_eq!(phase.is_live(), phase.owes_output() && phase != R::Failed);
         }
         let publisher = reach(P::Initial, |p| {
             PUBLISHER_EVENTS

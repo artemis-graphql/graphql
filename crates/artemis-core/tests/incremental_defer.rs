@@ -3,8 +3,18 @@
 //! (byte-identical output with disabled directives, request errors, the
 //! `subscribe` route).
 //!
-//! The graphql-js expectations are written from memory of the v17 test file
-//! (the repository is not vendored here). Differences that are deliberate:
+//! The expectations were first written from memory of the v17 test file
+//! (the repository is not vendored here). The lifecycle rules were since
+//! checked against graphql-js's `17.x.x` branch
+//! (<https://github.com/graphql/graphql-js/blob/17.x.x/src/execution/__tests__/defer-test.ts>,
+//! `src/execution/IncrementalPublisher.ts`): a nested fragment is announced
+//! in the payload where its parent completes; a fragment that fails before
+//! it is announced is still announced and completed with its errors
+//! ("Announces a nested fragment before completing its shared failure");
+//! shared data goes to the deepest fragment that still has an id
+//! (`_getBestIdAndSubPath` skips released records). See
+//! `incremental_states.rs` for the cases the publisher got wrong.
+//! Differences that are deliberate:
 //!
 //! - Payload keys are compared as serialized JSON, so the expected strings
 //!   use Artemis' key order (`id` first in entries; `pending`,

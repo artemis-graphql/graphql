@@ -61,12 +61,21 @@ TLA+ specifications for the state machines in `artemis-server`.
   the request's registry (injected as app or request data, kept from another
   request, or used by a spawned task after the request ended). That is
   accepted and documented on `Ctx::loader`.
-  `Server::execute_incremental` (`@defer` / `@stream`) keeps the same scope
-  until the last payload: every execution unit loads through it and one
-  `DispatchDriver` drives all running units, so for this model an incremental
-  response is one request whose execution arrives over more waves (see the
-  header of `RequestScope.tla`). A model of the composition is follow-up
-  work.
+  Since the incremental delivery pass (after PR #39) the model also covers `Server::execute_incremental`
+  (`@defer` / `@stream`): each request is `single` or `incremental`; an
+  incremental request's initial result moves on to `streaming` with its
+  scope held by the response stream, a deferred unit then loads through
+  the same registry, dispatched only while the consumer polls (it may stop
+  and resume polling at any time), and the scope is released when the
+  response ends or the stream is dropped (parked or not, mid-wave
+  included). Added properties: `ReleasedAtEnd` (nothing queued or in
+  flight on a finished or dropped request), `StreamingOnlyIncremental`,
+  `IncrementalDoneResolvedDeferred`; `OwnLoadsResolve` and
+  `RequestsFinish` now cover the deferred load (a consumer that polls
+  infinitely often gets it dispatched: strong fairness on what runs inside
+  its polls). 35,344 distinct states, all 10 probes reached; no bug. The
+  publisher's own wave before a ready stream resumes is
+  `artemis-core/spec/IncrementalDispatch.tla`'s (bug I-6 there).
 - [`SubscriptionScope.tla`](SubscriptionScope.tla) models the dataloader
   scopes of `Server::subscribe` (`execution_request` and `EventLoaders`,
   `src/server.rs` and `src/subscription.rs`) composed with `artemis-core`'s
@@ -145,7 +154,7 @@ npx --yes tla@0.0.11 -continue \
 
 Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that situation (all 11 probes in
-`Build.cfg`, all 11 in `BuildSubscriptions.cfg`, all 6 in `RequestScope.cfg` and all 7 in `SubscriptionScope.cfg`
+`Build.cfg`, all 11 in `BuildSubscriptions.cfg`, all 10 in `RequestScope.cfg` and all 7 in `SubscriptionScope.cfg`
 must appear; the as-is configuration of `SubscriptionScope` stops at its
 temporal violation, so it lists fewer). Any other name in
 the list is a bug in the code or in the model; drop the `grep` to see its
@@ -158,7 +167,7 @@ every combination of inputs times six build steps, with the subscription
 registered correctly). `BuildSubscriptions.cfg` holds the entity and wiring
 inputs to two and one cases and varies the subscription registration over
 all five cases (51,840 distinct states, under a minute); every input at once
-does not finish in 30 minutes. `RequestScope.tla` takes seconds (5,476
+does not finish in 30 minutes. `RequestScope.tla` takes seconds (35,344
 distinct states) and `SubscriptionScope.tla` explores 106,572.
 
 ## Rerun when
@@ -175,7 +184,9 @@ distinct states) and `SubscriptionScope.tla` explores 106,572.
 - `SubscriptionScope.tla`: `Server::subscribe`, `execution_request`,
   `EventLoaders`, `EventScope` use in `artemis-core`'s `execute_event`, the
   response stream's `NextEvent`, or what a `RequestScope` holds change.
-- `RequestScope.tla`: `Server::execute`, `Server::subscribe` or
+- `RequestScope.tla`: `Server::execute`, `Server::execute_incremental`
+  (or where the incremental response stream keeps or drops its scope),
+  `Server::subscribe` or
   `EventLoaders` (per-event scopes), `Shared::new_loader_registry`,
   `RequestScope`'s `BatchDispatcher` impl, `LoaderEntity`, or `Ctx::loader`
   change; loaders become creatable during execution; or `artemis-core`'s
@@ -199,7 +210,10 @@ distinct states) and `SubscriptionScope.tla` explores 106,572.
   is pending with keys queued" (`DispatchDriver.tla` checks that driver
   exhaustively) and uses two requests and three keys. It does not model
   resolver or mapper panics (nothing in the stack catches unwinds; a panic
-  aborts the request future) or chains of nested waves longer than one.
+  aborts the request future) or chains of nested waves longer than one. An
+  incremental request has one deferred unit with one load; how the
+  publisher interleaves several units and streams is `Publisher.tla`'s and
+  `IncrementalDispatch.tla`'s in `artemis-core`.
 - `SubscriptionScope.tla` abstracts an event's execution to "loads one key
   through its own registry, from cache or in a wave" and the source to one
   load before each event; waves are atomic (the driver is

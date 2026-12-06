@@ -75,6 +75,16 @@ struct Fragment {
     pending_groups: usize,
     child_fragments: Vec<usize>,
     child_streams: Vec<usize>,
+    /// The errors of a fragment that failed before it was announced
+    /// (`RecordPhase::Failed`), reported when it is.
+    failure: Vec<GraphQLError>,
+}
+
+/// A record of `add_records` past its first pass: a grouped field set
+/// already linked to its fragments, or a stream.
+enum Linked<'a> {
+    Group(usize),
+    Stream(StreamRecord<'a>),
 }
 
 struct Group<'a> {
@@ -141,7 +151,7 @@ impl<'a> Graph<'a> {
     fn has_next(&self) -> bool {
         self.fragments
             .values()
-            .any(|f| f.attached && f.phase.is_live())
+            .any(|f| f.attached && f.phase.owes_output())
             || self.streams.iter().any(|s| s.phase.is_live())
     }
 
@@ -152,9 +162,17 @@ impl<'a> Graph<'a> {
         }
     }
 
-    /// Add the records a unit found: fragments first (detached), then each
-    /// grouped field set links to its fragments and attaches them (and their
-    /// ancestors) to the graph, releasing whatever can be released.
+    /// Add the records a unit found: fragments first (detached), then every
+    /// grouped field set is linked to its fragments, then, in the order they
+    /// were found, each grouped field set attaches its fragments (and their
+    /// ancestors) to the graph, releasing whatever can be released, and each
+    /// stream is added.
+    ///
+    /// Linking every grouped field set before attaching any matters: whether
+    /// a fragment is empty (and its children are promoted past it) is
+    /// decided by its grouped field sets, and a nested fragment's fields can
+    /// come before its parent's in the document (`spec/Publisher.tla`,
+    /// I-4).
     fn add_records(&mut self, records: Vec<NewRecord<'a>>, owner: Owner) {
         let owner_fragments = match owner {
             Owner::Delivered => Vec::new(),
@@ -177,22 +195,24 @@ impl<'a> Graph<'a> {
                             pending_groups: 0,
                             child_fragments: Vec::new(),
                             child_streams: Vec::new(),
+                            failure: Vec::new(),
                         },
                     );
                 }
-                other => rest.push(other),
+                NewRecord::Group(g) => rest.push(Linked::Group(self.link_group(g))),
+                NewRecord::Stream(s) => rest.push(Linked::Stream(s)),
             }
         }
         for record in rest {
             match record {
-                NewRecord::Fragment(_) => unreachable!("fragments were added above"),
-                NewRecord::Group(g) => self.add_group(g),
-                NewRecord::Stream(s) => self.add_stream(s, &owner_fragments),
+                Linked::Group(idx) => self.place_group(idx),
+                Linked::Stream(s) => self.add_stream(s, &owner_fragments),
             }
         }
     }
 
-    fn add_group(&mut self, record: GroupRecord<'a>) {
+    /// Add a grouped field set and count it on its fragments.
+    fn link_group(&mut self, record: GroupRecord<'a>) -> usize {
         let idx = self.groups.len();
         let fragments = record.fragments.clone();
         for key in &fragments {
@@ -202,12 +222,19 @@ impl<'a> Graph<'a> {
             }
         }
         self.groups.push(Group {
-            fragments: fragments.clone(),
+            fragments,
             path: record.path.clone(),
             phase: RecordPhase::Pending,
             record: Some(record),
             result: None,
         });
+        idx
+    }
+
+    /// Attach a linked grouped field set's fragments, then start it if one
+    /// of them is announced, or cancel it if none is live.
+    fn place_group(&mut self, idx: usize) {
+        let fragments = self.groups[idx].fragments.clone();
         for key in &fragments {
             self.attach(*key);
         }
@@ -302,11 +329,14 @@ impl<'a> Graph<'a> {
                 }
             }
             Some(RecordPhase::Delivered) => {
-                if self.fragments[&child].phase == RecordPhase::Pending {
+                if matches!(
+                    self.fragments[&child].phase,
+                    RecordPhase::Pending | RecordPhase::Failed
+                ) {
                     self.release_fragment(child);
                 }
             }
-            Some(RecordPhase::Errored | RecordPhase::Cancelled) | None => {
+            Some(RecordPhase::Errored | RecordPhase::Cancelled | RecordPhase::Failed) | None => {
                 self.cancel_fragment(child);
             }
         }
@@ -318,9 +348,18 @@ impl<'a> Graph<'a> {
             .fragments
             .get_mut(&key)
             .expect("released fragment exists");
+        let failed = frag.phase == RecordPhase::Failed;
         step(&mut frag.phase, RecordEvent::Release);
         frag.id = Some(id.clone());
-        let (path, label, groups) = (frag.path.clone(), frag.label.clone(), frag.groups.clone());
+        let (path, label) = (frag.path.clone(), frag.label.clone());
+        if failed {
+            // I-5: its failure is reported in the payload announcing it.
+            let errors = std::mem::take(&mut frag.failure);
+            self.payload.announce(id.clone(), path, label);
+            self.payload.complete(id, errors);
+            return;
+        }
+        let groups = frag.groups.clone();
         self.payload.announce(id, path, label);
         for g in groups {
             if self.groups[g].phase == RecordPhase::Pending {
@@ -370,7 +409,10 @@ impl<'a> Graph<'a> {
                 if *other == key {
                     continue;
                 }
+                // Only a fragment still executing: one that completed (with
+                // or without errors) takes no more data (I-3).
                 if let Some(f) = self.fragments.get(other)
+                    && f.phase == RecordPhase::Executing
                     && let Some(id) = &f.id
                     && f.path.len() > best_len
                 {
@@ -392,7 +434,10 @@ impl<'a> Graph<'a> {
         let streams = std::mem::take(&mut frag.child_streams);
         self.payload.complete(own_id, Vec::new());
         for child in children {
-            if self.fragments.get(&child).map(|c| c.phase) == Some(RecordPhase::Pending) {
+            if matches!(
+                self.fragments.get(&child).map(|c| c.phase),
+                Some(RecordPhase::Pending | RecordPhase::Failed)
+            ) {
                 self.release_fragment(child);
             }
         }
@@ -415,7 +460,13 @@ impl<'a> Graph<'a> {
                 self.payload.complete(id, errors);
                 self.cancel_descendants(key);
             }
-            RecordPhase::Pending => self.cancel_fragment(key),
+            RecordPhase::Pending => {
+                // I-5: it is announced (and completed with the errors) when
+                // its parent completes; its own work stops now.
+                step(&mut frag.phase, RecordEvent::Fail);
+                frag.failure = errors;
+                self.cancel_descendants(key);
+            }
             _ => {}
         }
     }
@@ -424,9 +475,10 @@ impl<'a> Graph<'a> {
         let Some(frag) = self.fragments.get_mut(&key) else {
             return;
         };
-        if !frag.phase.is_live() {
+        if !frag.phase.owes_output() {
             return;
         }
+        frag.failure = Vec::new();
         step(&mut frag.phase, RecordEvent::Cancel);
         self.cancel_descendants(key);
     }
@@ -440,6 +492,12 @@ impl<'a> Graph<'a> {
             self.cancel_fragment(child);
         }
         for s in streams {
+            // Only a stream not announced yet: an announced stream belongs to
+            // data already delivered under another parent, and owes its
+            // `completed` (I-2).
+            if self.streams[s].phase != RecordPhase::Pending {
+                continue;
+            }
             let parents = self.streams[s].parents.clone();
             let any_live = parents
                 .iter()
@@ -664,6 +722,19 @@ pub(crate) async fn publish<'a>(
 
     let mut running: Running<'a> = Vec::new();
     loop {
+        // A stream with a ready item resumes right away, so the units
+        // waiting on loads are never all pending at once and the driver
+        // below would never start their wave: run it here, before the
+        // stream's next batch (I-6, `spec/IncrementalDispatch.tla`). Every
+        // running unit was polled since its keys were queued, so the wave
+        // batches as `DispatchDriver` would.
+        if !graph.resume.is_empty()
+            && !running.is_empty()
+            && let Some(d) = dispatcher.as_ref()
+            && d.has_pending()
+        {
+            d.dispatch().await;
+        }
         for s in std::mem::take(&mut graph.resume) {
             if graph.streams[s].phase == RecordPhase::Executing {
                 graph.to_start.push(Task::Stream(s));
@@ -673,7 +744,11 @@ pub(crate) async fn publish<'a>(
         // whatever completes right away goes in this payload.
         while !graph.to_start.is_empty() {
             for task in std::mem::take(&mut graph.to_start) {
-                running.push((task, graph.task_future(op, task)));
+                // A record cancelled after it was queued (in the same
+                // poll) is not started: it holds no work any more (I-1).
+                if graph.task_live(task) {
+                    running.push((task, graph.task_future(op, task)));
+                }
             }
             let done = poll_once(&mut running).await;
             graph.handle(done);

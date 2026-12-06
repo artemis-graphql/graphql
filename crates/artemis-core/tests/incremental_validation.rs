@@ -2,8 +2,11 @@
 //! tests (`DeferStreamDirectiveOnRootFieldRule`,
 //! `DeferStreamDirectiveOnValidOperationsRule`,
 //! `DeferStreamDirectiveLabelRule`, `StreamDirectiveOnListFieldRule` and the
-//! stream cases of `OverlappingFieldsCanBeMergedRule`), written from memory
-//! of those files. Artemis adds one rule: a literal negative
+//! stream cases of `OverlappingFieldsCanBeMergedRule`), first written from
+//! memory of those files, since checked against graphql-js's `17.x.x`
+//! branch (`src/validation/__tests__/DeferStreamDirective*-test.ts`): the
+//! messages match; the `@skip` / `@include` exemption in subscriptions was
+//! missing and is now tested. Artemis adds one rule: a literal negative
 //! `initialCount` is rejected (graphql-js reports it at execution).
 
 use artemis_core::{Schema, SchemaBuilder, validate, validate_with_source};
@@ -141,6 +144,68 @@ fn defer_in_fragment_used_by_a_subscription_is_rejected() {
     );
     // The same fragment used only by a query is fine.
     ok("query { message { ...F } } fragment F on Message { ... @defer { body } }");
+}
+
+/// graphql-js 17 (`DeferStreamDirectiveOnValidOperationsRule-test.ts`,
+/// "Defer fragment spread with @skip..." / "...@include..." and "Defer in
+/// fragment spread nested under ..."): a selection that can be skipped
+/// exempts itself and everything under it, fragments included.
+#[test]
+fn defer_in_subscription_under_a_skippable_selection_is_allowed() {
+    let reject = |q: &str| {
+        let errs = errors(q);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("not supported on subscription operations")),
+            "{q}: {errs:#?}"
+        );
+    };
+    let frag = "fragment F on Message { body }";
+    let outer = "fragment O on Message { ...F @defer } fragment F on Message { body }";
+    // On the selection itself.
+    ok(&format!(
+        "subscription {{ subscriptionField {{ ...F @skip(if: true) @defer }} }} {frag}"
+    ));
+    ok(&format!(
+        "subscription ($v: Boolean!) {{ subscriptionField {{ ...F @skip(if: $v) @defer }} }} {frag}"
+    ));
+    reject(&format!(
+        "subscription {{ subscriptionField {{ ...F @skip(if: false) @defer }} }} {frag}"
+    ));
+    ok(&format!(
+        "subscription {{ subscriptionField {{ ...F @include(if: false) @defer }} }} {frag}"
+    ));
+    ok(&format!(
+        "subscription ($v: Boolean!) {{ subscriptionField {{ ...F @include(if: $v) @defer }} }} {frag}"
+    ));
+    reject(&format!(
+        "subscription {{ subscriptionField {{ ...F @include(if: true) @defer }} }} {frag}"
+    ));
+    // On an enclosing fragment spread.
+    ok(&format!(
+        "subscription ($v: Boolean!) {{ subscriptionField {{ ...O @skip(if: $v) }} }} {outer}"
+    ));
+    ok(&format!(
+        "subscription ($v: Boolean!) {{ subscriptionField {{ ...O @include(if: $v) }} }} {outer}"
+    ));
+    reject(&format!(
+        "subscription {{ subscriptionField {{ ...O @skip(if: false) }} }} {outer}"
+    ));
+    reject(&format!(
+        "subscription {{ subscriptionField {{ ...O @include(if: true) }} }} {outer}"
+    ));
+    // On an enclosing inline fragment (a skippable root field is another
+    // rule's error).
+    ok(
+        "subscription ($v: Boolean!) { subscriptionField { ... @skip(if: $v) { ... @defer { body } } } }",
+    );
+    ok(
+        "subscription ($v: Boolean!) { subscriptionField { ... @include(if: $v) { ... @defer { body } } } }",
+    );
+    // A fragment also reached without a skippable selection is checked.
+    reject(&format!(
+        "subscription ($v: Boolean!) {{ subscriptionField {{ ...O @skip(if: $v) ...O }} }} {outer}"
+    ));
 }
 
 #[test]

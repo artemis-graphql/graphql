@@ -161,11 +161,12 @@ fn execute_returns_the_merged_result_and_subscribe_streams() {
         [
             r#"{"data":{"user":{"name":"user 2"},"numbers":[1]},"pending":[{"id":"0","path":["user"]},{"id":"1","path":["numbers"]}],"hasNext":true}"#,
             r#"{"incremental":[{"id":"1","items":[2]}],"hasNext":true}"#,
-            r#"{"incremental":[{"id":"1","items":[3]}],"hasNext":true}"#,
+            // The deferred fragment's load is dispatched before the stream
+            // resumes (I-6, `spec/IncrementalDispatch.tla` in artemis-core):
+            // a ready stream no longer holds it back until the stream ends.
+            r#"{"incremental":[{"id":"0","data":{"bio":"bio 2"}},{"id":"1","items":[3]}],"completed":[{"id":"0"}],"hasNext":true}"#,
             // The async list's end is only known when it is polled again.
-            r#"{"completed":[{"id":"1"}],"hasNext":true}"#,
-            // The loader wave runs once nothing else can make progress.
-            r#"{"incremental":[{"id":"0","data":{"bio":"bio 2"}}],"completed":[{"id":"0"}],"hasNext":false}"#,
+            r#"{"completed":[{"id":"1"}],"hasNext":false}"#,
         ]
     );
 }

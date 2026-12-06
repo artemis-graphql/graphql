@@ -153,6 +153,41 @@ streaming transports. "§" is the
   `examples/subgraph/tests/streaming.rs`
   `shutdown_ends_open_event_streams` (which timed out after 10 s before
   the fix).
+- [`MultipartBody.tla`](MultipartBody.tla) models one `multipart/mixed`
+  incremental delivery body (`src/multipart.rs`) after `Reply::Multipart`:
+  `PartStage` `Streaming` → `Done` (close delimiter written) or `Aborted`
+  (the client went away), moved only by `part_transition`, pinned on all
+  3 × 4 pairs by `multipart::tests::transition_table_is_pinned`. The
+  response stream yields the initial payload, subsequent payloads, the last
+  one (`hasNext: false`), may stay pending for ever (an endless `@stream`)
+  or panic; the client may disconnect at any point. It checks
+  `CloseIsLast`, `DoneIsClosed`, `NeverBoth`, `EndDropsStream` (pending
+  deferred and streamed work is dropped with the body), `PullsBounded` (one
+  pull per poll: nothing buffered ahead of hyper), `NothingAfterLast`,
+  `FirstIsInitial`, and `ShutdownEnds` (temporal: once the `Shutdown` is
+  triggered, a polled body ends). 62 distinct states with `MaxParts = 3`,
+  all 6 probes reached. The framing is checked against the RFC text (see
+  the module docs of `src/multipart.rs`, which quote it).
+- [`asis/MultipartBodyAsIs.cfg`](asis/MultipartBodyAsIs.cfg)
+  (`Fixes = FALSE`, 58 states): the body as PR #39 wrote it, which did not
+  watch the server's `Shutdown`. `ShutdownEnds` fails (T-1): a multipart
+  response whose deferred or streamed work never finishes kept
+  `axum::serve`'s graceful shutdown waiting, as SSE did before PR #37.
+  Reproduced by `tests/incremental.rs`
+  `multipart::shutdown_closes_an_open_multipart_response`. Fixed: the body
+  checks the `Shutdown` before the response stream (`PartEvent::Shutdown`,
+  `Streaming --Shutdown--> Done` writing the close delimiter).
+- The `Accept` decision for incremental delivery was re-derived from the
+  code for this pass, independently of `Negotiation.tla`'s table: only an
+  exact `multipart/mixed` range selects multipart (`*/*` never does); in a
+  tie an event stream wins over multipart, which wins over the GraphQL
+  types, in any header order; a subscription with a multipart `Accept` is
+  `400`; the RFC defines no `Accept` parameter (`deferSpec=20220824` is
+  Apollo Client's and is ignored). It agrees with the model; nothing
+  changed. Incremental payloads over SSE (`next` events) and
+  `graphql-transport-ws` (`next` messages) reuse those transports'
+  lifecycles unchanged: their models (`SseResponse.tla`, `WsConnection.tla`,
+  `WsDriver.tla`) treat a payload like any response and were rerun.
 - [`WsConnection.tla`](WsConnection.tla) models one `graphql-transport-ws`
   connection (`src/ws/connection.rs`) and its operations, driven by
   `ws::lifecycle::transition` (`Phase` × `Event`) and `op_transition`
@@ -230,12 +265,16 @@ npx --yes tla@0.0.11 -continue asis/WsDriverAsIs.tla | grep "violated" | sort | 
 npx --yes tla@0.0.11 -continue asis/SseResponseAsIs.tla | grep "violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue asis/HttpRequestAsIs.tla | grep "is violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue asis/NegotiationAsIs.tla | grep "is violated" | sort | uniq -c
+npx --yes tla@0.0.11 -continue MultipartBody.tla | grep "violated" | sort | uniq -c
+npx --yes tla@0.0.11 -continue -config "$PWD/asis/MultipartBodyAsIs.cfg" MultipartBody.tla \
+  | grep "violated" | sort | uniq -c
 ```
 
 Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that outcome (all 18 in
 `HttpRequest.cfg`, all 10 in `Negotiation.cfg`, all 4 in `SseResponse.cfg`,
-all 13 in `WsConnection.cfg`, all 7 in `WsDriver.cfg`). The checker reports
+all 13 in `WsConnection.cfg`, all 7 in `WsDriver.cfg`, all 6 in
+`MultipartBody.cfg`). The checker reports
 only the first invariant a state violates, in `.cfg` order, so rules come
 before probes there. Any other name is a bug in
 the code or in the model; drop the `grep` to see its shortest
@@ -245,8 +284,8 @@ violated`. The as-is models are expected to list `RequestErrorIsNot2xx`,
 `PageOnlyWithoutQuery`, `HeadIsServed` (`HttpRequestAsIs`) and
 `ChoiceIsHighest`, `PageRespectsAccept` (`NegotiationAsIs`),
 `PeerCloseAnswered`, `ControlBounded` (`WsDriverAsIs`) and the temporal
-`ShutdownEnds` (`SseResponseAsIs`). Distinct states: `HttpRequest.tla`
-43,088, `Negotiation.tla` 32,768, `SseResponse.tla` 550 (as-is 508),
+`ShutdownEnds` (`SseResponseAsIs`, and `MultipartBodyAsIs.cfg`). Distinct states: `HttpRequest.tla`
+262,000 (since #39 added the multipart reply; its probes run slowly under `-continue`, so check the properties without them), `Negotiation.tla` 262,144, `SseResponse.tla` 550 (as-is 508),
 `WsConnection.tla` 4,691, `WsDriver.tla` 153,768 (as-is
 223,194; a few seconds each, with 4 client messages and 3 keep-alive
 ticks); the others take seconds.
@@ -265,6 +304,9 @@ ticks); the others take seconds.
 - `SseResponse.tla`: `sse_transition` or `EventStreamBody::poll_frame`
   change (including the order in which it checks shutdown, the response
   stream and the keep-alive).
+- `MultipartBody.tla`: `part_transition` or `MultipartBody::poll_frame`
+  change (including the order in which it checks shutdown and the response
+  stream), or the part framing changes.
 - `WsConnection.tla`: `ws::lifecycle` tables, the order of work in
   `connection.rs`'s poll loop, how frames are accepted (`accept_frame`) or
   how operation tasks wait for acceptance change.

@@ -6,7 +6,10 @@
 //!   field whose parent type is the mutation or subscription root type).
 //! - `DeferStreamDirectiveOnValidOperationsRule`: in subscription operations
 //!   (and fragments they use) both directives must be disableable: their
-//!   `if` argument must be `false` or a variable.
+//!   `if` argument must be `false` or a variable, unless the selection or an
+//!   enclosing one can be skipped (`@skip` with `if: true` or a variable,
+//!   `@include` with `if: false` or a variable; a fragment is checked when a
+//!   subscription reaches it through selections that cannot be skipped).
 //! - `DeferStreamDirectiveLabelRule`: a `label` is a static string, unique
 //!   across every `@defer` and `@stream` of the document.
 //! - `StreamDirectiveOnListFieldRule`: `@stream` only on list fields.
@@ -15,6 +18,12 @@
 //!
 //! The overlapping-fields rule's `@stream` check ("differing stream
 //! directives") lives with the rest of that rule in `rules_fields.rs`.
+//!
+//! Checked against graphql-js's `17.x.x` branch
+//! (`src/validation/rules/DeferStreamDirective*Rule.ts`,
+//! `StreamDirectiveOnListFieldRule.ts` and their tests, fetched
+//! 2026-12-05): the messages are the same; the `@skip` / `@include`
+//! exemption above was missing (PR #39 wrote the rules from memory).
 //!
 //! The pass only runs when the schema has incremental delivery enabled and the
 //! fused walk saw a `@defer` or `@stream` directive, so documents that do not
@@ -91,6 +100,9 @@ fn collect_used_fragments<'a>(
     out: &mut HashSet<&'a str>,
 ) {
     for sel in &ss.selections {
+        if can_be_skipped(selection_directives(sel)) {
+            continue;
+        }
         match sel {
             ast::Selection::Field(field) => {
                 if let Some(sub) = &field.selection_set {
@@ -155,6 +167,9 @@ impl Kind {
 impl<'a> Walker<'a> {
     fn walk(&mut self, parent: Option<&'a TypeDef>, ss: &'a ast::SelectionSet, in_sub: bool) {
         for sel in &ss.selections {
+            // A selection that can be skipped exempts itself and everything
+            // under it from the subscription rule (graphql-js 17).
+            let in_sub = in_sub && !can_be_skipped(selection_directives(sel));
             match sel {
                 ast::Selection::Field(field) => {
                     let field_def = parent
@@ -297,6 +312,43 @@ impl<'a> Walker<'a> {
 
 /// graphql-js `ifArgumentCanBeFalse`: the `if` argument is the literal
 /// `false` or a variable.
+fn selection_directives(sel: &ast::Selection) -> &[ast::Directive] {
+    match sel {
+        ast::Selection::Field(f) => &f.directives,
+        ast::Selection::InlineFragment(i) => &i.directives,
+        ast::Selection::FragmentSpread(s) => &s.directives,
+    }
+}
+
+/// graphql-js `canBeSkippedViaSkipDirective` / `canBeSkippedViaIncludeDirective`
+/// over the first `@skip` and the first `@include`: `@skip` without `if`
+/// (an error reported elsewhere), with `if: true` or a variable; `@include`
+/// with `if: false` or a variable.
+fn can_be_skipped(directives: &[ast::Directive]) -> bool {
+    let arg = |name: &str| {
+        directives
+            .iter()
+            .find(|d| d.name.as_str() == name)
+            .map(|d| {
+                d.arguments
+                    .iter()
+                    .find(|a| a.name.as_str() == "if")
+                    .map(|a| &a.value.kind)
+            })
+    };
+    let skip = matches!(
+        arg("skip"),
+        Some(None | Some(ast::ValueKind::Boolean(true) | ast::ValueKind::Variable(_)))
+    );
+    let include = matches!(
+        arg("include"),
+        Some(Some(
+            ast::ValueKind::Boolean(false) | ast::ValueKind::Variable(_)
+        ))
+    );
+    skip || include
+}
+
 fn if_argument_can_be_false(dir: &ast::Directive) -> bool {
     match dir.arguments.iter().find(|a| a.name.as_str() == "if") {
         None => false,
