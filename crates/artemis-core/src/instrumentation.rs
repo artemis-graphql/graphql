@@ -995,7 +995,7 @@ impl<'a> NextField<'a> {
 ///
 /// Implementing this trait and returning `Some(self)` from
 /// [`Instrumentation::field_wrapper`] lets an extension run code before a field
-/// resolves, short-circuit with a [`Value`] or [`FieldError`], replace the
+/// resolves, short-circuit with a [`Value`] or [`FieldError`](crate::FieldError), replace the
 /// resolver, or transform its result synchronously or asynchronously.
 ///
 /// Extensions that only observe fields (`on_field_start` / `on_field_end`) do
