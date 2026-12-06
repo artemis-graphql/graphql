@@ -7,7 +7,9 @@
 //!
 //! - an SDL file as the source of truth (`schema/inventory.graphql`), a
 //!   Federation 2 subgraph with a `Product` entity keyed by `sku`;
-//! - query and mutation resolvers registered by type and field name;
+//! - query and mutation resolvers registered by type and field name, and
+//!   an async list (`products`, registered with `list_stream`) whose items
+//!   `@stream` sends one by one;
 //! - a dataloader-backed entity reference resolver (`_entities`) and a
 //!   dataloader-backed field (`Product.warehouse`), each batched once per
 //!   level of the query;
@@ -33,7 +35,7 @@ use std::sync::Arc;
 
 use artemis_axum::GraphQL;
 use artemis_axum::ws::{ConnectionData, ConnectionInit, ConnectionRejected, GraphQLWs, Shutdown};
-use artemis_server::{Error, Request, Server, Value, codes};
+use artemis_server::{Error, Request, Server, Value, codes, stream};
 use axum::Router;
 use axum::http::StatusCode;
 use axum::http::request::Parts;
@@ -75,15 +77,14 @@ pub fn server(inventory: &Arc<Inventory>) -> Result<Server, artemis_server::Buil
             let sku = ctx.arg::<String>("sku");
             async move { Ok(loader?.load(sku?).await?.unwrap_or(Value::Null)) }
         })
-        .query("products", |ctx| {
+        // An async list: with `@stream` each product is sent as the stream
+        // yields it, otherwise the stream is collected into the list.
+        .list_stream("Query", "products", |ctx| {
             let first = ctx.arg::<Option<usize>>("first")?.unwrap_or(10);
             let since = ctx.arg::<Option<i64>>("updatedSince")?;
             let inventory = ctx.try_data::<Inventory>()?;
-            Ok(inventory
-                .list(first, since)
-                .iter()
-                .map(Product::to_value)
-                .collect::<Vec<_>>())
+            let products = inventory.list(first, since);
+            Ok(stream::iter(products.into_iter().map(|p| p.to_value())))
         })
         .query("me", |ctx| {
             Ok(ctx

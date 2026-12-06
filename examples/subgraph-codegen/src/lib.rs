@@ -24,7 +24,8 @@
 //! - `schema::register` adds the SDL, the `DateTime` coercion and every
 //!   resolver in one [`Registration`](artemis_server::Registration);
 //! - `SubscriptionResolvers::stock_changed` returns the store's changes as
-//!   a typed `EventStream<schema::Product>`.
+//!   a typed `EventStream<schema::Product>`, and `QueryResolvers::products`
+//!   (`Config::list_stream`) the stream of its items.
 //!
 //! The transports (GraphQL over HTTP and SSE at `/graphql`, WebSocket at
 //! `/graphql/ws`) are the hand-written example's [`routes`].
@@ -98,7 +99,12 @@ impl schema::QueryResolvers for InventoryResolvers {
         Box::pin(async move { loaded_product(loader?.load(args.sku).await?.as_ref()) })
     }
 
-    fn products(&self, ctx: &Ctx<'_>, args: QueryProductsArgs) -> Result<Vec<Product>, Error> {
+    /// An async list (`Config::list_stream`): the stream of its items.
+    fn products(
+        &self,
+        ctx: &Ctx<'_>,
+        args: QueryProductsArgs,
+    ) -> Result<EventStream<Product>, Error> {
         let first = match args.first {
             None => 10,
             Some(n) => usize::try_from(n).map_err(|_| {
@@ -107,11 +113,9 @@ impl schema::QueryResolvers for InventoryResolvers {
             })?,
         };
         let inventory = ctx.try_data::<Inventory>()?;
-        Ok(inventory
-            .list(first, args.updated_since.map(|d| d.0))
-            .iter()
-            .map(product)
-            .collect())
+        let products = inventory.list(first, args.updated_since.map(|d| d.0));
+        let items: Vec<_> = products.iter().map(|p| Ok(product(p))).collect();
+        Ok(Box::pin(artemis_server::stream::iter(items)))
     }
 
     fn me(&self, ctx: &Ctx<'_>) -> Result<Option<schema::Viewer>, Error> {

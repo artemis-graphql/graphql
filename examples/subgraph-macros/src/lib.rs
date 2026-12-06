@@ -18,7 +18,8 @@
 //! - the `DateTime` scalar is a `#[derive(Scalar)]` newtype, used as an
 //!   argument type and registering its own coercion;
 //! - the `stockChanged` subscription is a `#[subscription]` function
-//!   returning the store's stream of changes;
+//!   returning the store's stream of changes, and `products` a
+//!   `#[query(stream)]` function returning the stream of its items;
 //! - every name, argument and type is checked against
 //!   `schema/inventory.graphql` at compile time (configured once in this
 //!   crate's `Cargo.toml` under `[package.metadata.artemis]`).
@@ -33,7 +34,7 @@ use std::sync::Arc;
 use artemis_axum::ws::Shutdown;
 use artemis_dataloader::DataLoader;
 use artemis_example_subgraph::datetime;
-use artemis_server::stream::Stream;
+use artemis_server::stream::{Iter, Stream, iter};
 use artemis_server::{Error, Scalar, Server, Value, codes, resolvers};
 use axum::Router;
 
@@ -62,18 +63,16 @@ impl InventoryResolvers {
         Ok(products.load(sku).await?)
     }
 
-    /// Products in SKU order.
-    #[query]
+    /// Products in SKU order, as an async list: with `@stream` each is
+    /// sent as the stream yields it.
+    #[query(stream)]
     fn products(
         first: Option<usize>,
         updated_since: Option<DateTime>,
         #[data] inventory: &Inventory,
-    ) -> Vec<Value> {
-        inventory
-            .list(first.unwrap_or(10), updated_since.map(|d| d.0))
-            .iter()
-            .map(Product::to_value)
-            .collect()
+    ) -> Iter<std::vec::IntoIter<Value>> {
+        let products = inventory.list(first.unwrap_or(10), updated_since.map(|d| d.0));
+        iter(products.iter().map(Product::to_value).collect::<Vec<_>>())
     }
 
     /// The caller, if the request names one.

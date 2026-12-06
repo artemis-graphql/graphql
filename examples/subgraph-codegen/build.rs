@@ -21,6 +21,8 @@ fn main() -> Result<(), CodegenError> {
                 )
                 // Dataloader-backed, so async.
                 .resolve_async("Query.product")
+                // An async list: `@stream` sends each product as it comes.
+                .list_stream("Query.products")
                 .entity_async("Product")
                 // A field resolver instead of a struct field, reading the
                 // warehouse code the struct carries but the schema hides.
