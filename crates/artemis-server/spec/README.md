@@ -22,14 +22,22 @@ TLA+ specifications for the state machines in `artemis-server`.
   federation transform, and one registration of each schema-dependent kind:
   a resolver on a type of the second source, an entity resolver (`entity_fn`,
   or `entity_loader_named` whose named loader has the right or other types),
-  and a directive wiring (built-in, declared, undeclared). It checks that an
+  a directive wiring (built-in, declared, undeclared), and the registration
+  of a root subscription field declared in the second source (a subscribe
+  resolver; none; a field resolver instead; an event resolver alone; or a
+  subscribe resolver plus `subscription_resolver` on a query field), which
+  decides the three subscription diagnostics (`SUBSCRIPTION_FIELD_RESOLVER`,
+  `NOT_A_SUBSCRIPTION_FIELD`, `MISSING_SUBSCRIBE_RESOLVER`). It checks that an
   incomplete SDL only reports schema-independent problems
   (`NoNoiseOnIncompleteSdl`), that `FEDERATION_DISABLED` and
   `UNKNOWN_DIRECTIVE` are only reported when true, that a server that builds
   is a subgraph exactly when its SDL is one (`ServesWhatTheSdlIs`), that an
   entity resolver's named loader is verified with its types
   (`EntityLoaderVerified`), that a complete SDL still gets every check
-  (`UndeclaredWiringReported`, `SchemaErrorsReported`, `EntitiesChecked`),
+  (`UndeclaredWiringReported`, `SchemaErrorsReported`, `EntitiesChecked`,
+  `SubscriptionMisuseReported`), that a correct subscription registration
+  gets no subscription diagnostic and a server that builds subscribes every
+  root subscription field (`SubscriptionOkIsQuiet`, `OkSubscribes`),
   that no step is an undefined transition, and that the build finishes.
   Pinned by `lifecycle::tests::decide_federation_agrees_with_the_model`
   (9 rows), `lifecycle::tests::transition_agrees_with_the_model_on_every_pair`
@@ -53,6 +61,31 @@ TLA+ specifications for the state machines in `artemis-server`.
   the request's registry (injected as app or request data, kept from another
   request, or used by a spawned task after the request ended). That is
   accepted and documented on `Ctx::loader`.
+- [`SubscriptionScope.tla`](SubscriptionScope.tla) models the dataloader
+  scopes of `Server::subscribe` (`execution_request` and `EventLoaders`,
+  `src/server.rs` and `src/subscription.rs`) composed with `artemis-core`'s
+  response stream and `artemis-dataloader`'s abort-on-last-drop: two
+  subscriptions interleaved on one task, two events each; the server with or
+  without loaders, the request with or without extensions (PR #28's fast
+  path); the subscribe resolver loading on the subscription's registry; the
+  source awaiting a load through a loader taken from the subscribe `Ctx`;
+  each event loading through `Ctx::loader` (from its cache or in a wave);
+  a stream dropped at any point, mid-wave included. It checks that no event
+  reads a cache entry another event or the subscription wrote
+  (`NoCacheAcrossEvents`), that every event gets a registry no other event
+  or subscription used (`FreshEventRegistries`), that nothing is queued or in
+  flight on a dropped registry (`NoWorkOnDroppedRegistries`: the per-event
+  form of PR #12's dropped-loader property), that a dropped stream holds no
+  registry and an event's registry lives only while it executes, that the
+  source's loads resolve (`SourceLoadsResolve`) and that subscriptions
+  finish. 106,572 distinct states. With `DrivesSource = FALSE`
+  ([`asis/SubscriptionScopeAsIs.cfg`](asis/SubscriptionScopeAsIs.cfg), the
+  code before this pass) it violates `SourceLoadsResolve` and
+  `SubscriptionsFinish`: bug S-1 of `artemis-core/spec/README.md`,
+  reproduced by `tests/subscription_states.rs`
+  (`a_source_awaiting_the_subscriptions_loader_is_dispatched`); the
+  per-event scoping found no bug. `dropping_mid_wave_cancels_the_events_batch`
+  pins the drop-mid-wave case.
 - [`asis/BuildAsIs.tla`](asis/BuildAsIs.tla) models `build` before its state
   was made explicit (`read_errors`, `syntax_ok`, `schema_known`,
   `index.federation_detected`, `federated`, `transform_ok`, `metadata` and
@@ -89,21 +122,38 @@ Needs Node only; the checker (`tla`, a TLC reimplementation) is fetched by `npx`
 npx --yes tla@0.0.11 -continue crates/artemis-server/spec/Build.tla \
   | grep "is violated" | sort | uniq -c
 
+npx --yes tla@0.0.11 -continue \
+  -config crates/artemis-server/spec/BuildSubscriptions.cfg \
+  crates/artemis-server/spec/Build.tla | grep "is violated" | sort | uniq -c
+
 npx --yes tla@0.0.11 -continue crates/artemis-server/spec/RequestScope.tla \
   | grep "is violated" | sort | uniq -c
+
+npx --yes tla@0.0.11 -continue crates/artemis-server/spec/SubscriptionScope.tla \
+  | grep "violated" | sort | uniq -c
+
+npx --yes tla@0.0.11 -continue \
+  -config crates/artemis-server/spec/asis/SubscriptionScopeAsIs.cfg \
+  crates/artemis-server/spec/SubscriptionScope.tla | grep "violated" | sort | uniq -c
 ```
 
 Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that situation (all 11 probes in
-`Build.cfg` and all 6 in `RequestScope.cfg` must appear). Any other name in
+`Build.cfg`, all 11 in `BuildSubscriptions.cfg`, all 6 in `RequestScope.cfg` and all 7 in `SubscriptionScope.cfg`
+must appear; the as-is configuration of `SubscriptionScope` stops at its
+temporal violation, so it lists fewer). Any other name in
 the list is a bug in the code or in the model; drop the `grep` to see its
 shortest counterexample trace. A temporal violation prints `Temporal property
 ... was violated`. `asis/BuildAsIs.tla` is expected to list
 `NoNoiseOnIncompleteSdl`, `FederationDisabledIsTrue`, `UnknownDirectiveIsTrue`,
 `ServesWhatTheSdlIs` and `EntityLoaderVerified`. `Build.tla` and
-`asis/BuildAsIs.tla` take about three minutes each (82,944 distinct states:
-every combination of inputs times six build steps); `RequestScope.tla` takes
-seconds (5,476 distinct states).
+`asis/BuildAsIs.tla` take one to three minutes each (82,944 distinct states:
+every combination of inputs times six build steps, with the subscription
+registered correctly). `BuildSubscriptions.cfg` holds the entity and wiring
+inputs to two and one cases and varies the subscription registration over
+all five cases (51,840 distinct states, under a minute); every input at once
+does not finish in 30 minutes. `RequestScope.tla` takes seconds (5,476
+distinct states) and `SubscriptionScope.tla` explores 106,572.
 
 ## Rerun when
 
@@ -114,6 +164,11 @@ seconds (5,476 distinct states).
   changes; a registration kind gains a schema-dependent check; or
   `artemis-core` declares a new built-in directive (`BUILTIN_DIRECTIVES`,
   pinned by `builtin_directives_match_core`).
+- `Build.tla` also: a subscription diagnostic is added, or its gating on the
+  stage changes.
+- `SubscriptionScope.tla`: `Server::subscribe`, `execution_request`,
+  `EventLoaders`, `EventScope` use in `artemis-core`'s `execute_event`, the
+  response stream's `NextEvent`, or what a `RequestScope` holds change.
 - `RequestScope.tla`: `Server::execute`, `Server::subscribe` or
   `EventLoaders` (per-event scopes), `Shared::new_loader_registry`,
   `RequestScope`'s `BatchDispatcher` impl, `LoaderEntity`, or `Ctx::loader`
@@ -139,22 +194,14 @@ seconds (5,476 distinct states).
   exhaustively) and uses two requests and three keys. It does not model
   resolver or mapper panics (nothing in the stack catches unwinds; a panic
   aborts the request future) or chains of nested waves longer than one.
-- Subscriptions (`Server::subscribe`) are not modelled separately: they
-  reuse the same scope in two places. The subscription itself gets one
-  `RequestScope` exactly as `Server::execute` builds it (and skipped under
-  the same condition); it serves loads made by the subscribe resolver and
-  lives until the response stream is dropped. Each source event is then
-  executed as its own request: `EventLoaders` (`src/subscription.rs`) builds
-  a fresh `RequestScope` (new registry from `new_loader_registry`, the
-  subscription's extensions) that becomes that event's request data and
-  `BatchDispatcher`, and is dropped when the event's response is produced.
-  An event's execution is therefore one "request" of this model, and events
-  of one subscription run one after another, never interleaved; two
-  subscriptions interleave like the model's two requests. A loader kept
-  from the subscribe-time scope and awaited in an event is the
-  `ProbeForeignLoaderStuck` case. Covered by `tests/subscriptions.rs`
-  (`every_event_gets_fresh_dataloaders`,
-  `concurrent_subscriptions_do_not_share_loaders_or_data`).
+- `SubscriptionScope.tla` abstracts an event's execution to "loads one key
+  through its own registry, from cache or in a wave" and the source to one
+  load before each event; waves are atomic (the driver is
+  `DispatchDriver.tla`'s, the stream's lifecycle `SubscriptionStream.tla`'s).
+  A loader kept from the subscribe-time scope and awaited inside an event's
+  execution (not in the source) is still `RequestScope.tla`'s accepted
+  `ProbeForeignLoaderStuck`: the event's driver dispatches only the event's
+  registry.
 - Not modelled because they hold no state: the error-mapping pipeline
   (`ErrorPolicy::map` is a pure fold over the cause chain: `FieldError` /
   `GraphQLError`, then mappers in registration order, per error from the

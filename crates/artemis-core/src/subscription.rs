@@ -40,7 +40,9 @@
 //!
 //! The lifecycle of a response stream is one explicit state
 //! (`SubscriptionPhase`, transition table `subscription_transition`):
-//! created → streaming ⇄ executing → completed / errored / cancelled.
+//! created → streaming ⇄ executing → completed / errored / cancelled,
+//! model-checked by `spec/SubscriptionStream.tla` (see [`ResponseStream`]
+//! for the contract it gives transports).
 //!
 //! # Example
 //!
@@ -242,6 +244,47 @@ pub trait EventScope: Send + Sync {
 /// dropping it or calling [`ResponseStream::close`], which drops the
 /// underlying source (and any work in flight) immediately. Once it has
 /// returned `None` it stays finished and holds nothing.
+///
+/// # Contract for transports
+///
+/// What a transport may rely on (model-checked for subscriptions by
+/// `spec/SubscriptionStream.tla`, for every interleaving of polls, source
+/// events, completion, errors, event executions, abandoned `next()` calls,
+/// panics, closes and drops):
+///
+/// - **Ownership.** `ResponseStream<'static>` (what a subscription over an
+///   owned schema handle such as `Arc<Schema>` returns, and
+///   `artemis_server::ResponseStream`) is `Send`, `Unpin` and `'static`: a
+///   transport can move it into the connection's task. It is not `Sync`:
+///   polling and closing take `&mut self`.
+/// - **Runtime.** It needs no async runtime and spawns nothing: all its work
+///   (the source, each event's execution and dataloader waves) runs inside
+///   `poll_next` on the polling task, which is woken whenever progress is
+///   possible (no lost wake-ups: a `Pending` is only returned after the
+///   source, the event's execution or a dispatch wave registered the waker).
+/// - **Order and backpressure.** One response per source event, in source
+///   order. The source is not polled while an event executes, so the stream
+///   holds at most one event and never buffers responses: a slow consumer
+///   slows the source down, and the source's own buffering (a bounded
+///   channel, a lagging broadcast) decides what happens upstream.
+/// - **End.** When the source completes, `None`. When it yields an error,
+///   one last response carrying it (no `data`), then `None`. After `None`
+///   the stream is finished for good ([`is_finished`](Self::is_finished)),
+///   holds nothing, and every later poll returns `None` (fused).
+/// - **Cancellation.** Dropping it or [`close`](Self::close) is synchronous
+///   and immediate in every state: the source is dropped, an in-flight event
+///   execution is dropped (its instrumentation reports
+///   `on_execute_cancelled`; keys it queued on its dataloaders are
+///   aborted), and nothing runs afterwards. It never blocks, so it is safe
+///   to drop from any thread, inside or outside a runtime.
+/// - **`next()` is cancellation-safe.** Dropping a pending
+///   [`next`](Self::next) future (the losing branch of a `select!`) loses
+///   nothing: an event that was executing stays in the stream and its
+///   response is the next one returned.
+/// - **Panics.** A panic in a resolver or the source propagates out of
+///   `poll_next`. The stream is then finished, its source and execution
+///   already dropped by the unwind: a transport that catches the panic gets
+///   `None` from it afterwards and can report the error to the client.
 #[must_use = "streams do nothing unless polled"]
 pub struct ResponseStream<'s> {
     inner: Option<Pin<Box<dyn Stream<Item = ExecutionResponse> + Send + 's>>>,
@@ -302,17 +345,20 @@ impl Stream for ResponseStream<'_> {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<ExecutionResponse>> {
-        let Some(inner) = self.inner.as_mut() else {
+        // The inner stream is moved out for the poll and put back unless it
+        // finished: if polling it unwinds (a panicking resolver or source),
+        // the unwind drops it, so the stream is finished and its source
+        // released, and a transport that catches the panic gets `None` from
+        // then on (`spec/SubscriptionStream.tla`, `UnwoundOwnsNothing`).
+        let Some(mut inner) = self.inner.take() else {
             return Poll::Ready(None);
         };
-        match inner.as_mut().poll_next(cx) {
-            Poll::Ready(None) => {
-                // Release the source as soon as it is done.
-                self.inner = None;
-                Poll::Ready(None)
-            }
-            other => other,
+        let poll = inner.as_mut().poll_next(cx);
+        if !matches!(poll, Poll::Ready(None)) {
+            // Release the source as soon as it is done (otherwise keep it).
+            self.inner = Some(inner);
         }
+        poll
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -335,7 +381,8 @@ pub type SubscribeResult<'s> = Result<ResponseStream<'s>, ExecutionResponse>;
 pub(crate) enum SubscriptionPhase {
     /// The source stream exists; the response stream was not polled yet.
     Created,
-    /// Waiting for the next source event.
+    /// Waiting for the next source event (driving the request's batch
+    /// dispatcher, if any, while the source waits).
     Streaming,
     /// Executing the selection set for one event (the source is not polled
     /// meanwhile: events are processed one at a time, in order).
@@ -390,7 +437,7 @@ enum SubscriptionState<'s> {
         source: EventStream,
     },
     Streaming {
-        source: EventStream,
+        next: NextEvent,
     },
     Executing {
         source: EventStream,
@@ -399,6 +446,78 @@ enum SubscriptionState<'s> {
     Completed,
     Errored,
     Cancelled,
+}
+
+/// Pulling the next event from the source (the `Streaming` phase).
+///
+/// The source may await loads on the subscription's own dataloaders (a
+/// loader taken from the subscribe resolver's context and moved into the
+/// stream). They are queued on the request's [`BatchDispatcher`], which
+/// nothing else drives once the subscribe step has returned, so the pull is
+/// driven by a [`DispatchDriver`] exactly as an execution is: whenever the
+/// source is pending with keys queued, a wave is dispatched
+/// (`spec/SubscriptionStream.tla`, `NextResolves`). Without a dispatcher the
+/// source is polled directly.
+enum NextEvent {
+    /// The source, polled directly (no request dispatcher, or an event was
+    /// just pulled).
+    Direct(EventStream),
+    /// The source's next pull, driven with the request's dispatcher.
+    Driven(DispatchDriver<PullEvent>),
+}
+
+impl NextEvent {
+    fn new(source: EventStream, dispatcher: Option<Arc<dyn BatchDispatcher>>) -> Self {
+        match dispatcher {
+            Some(dispatcher) => Self::Driven(DispatchDriver::new(
+                PullEvent {
+                    source: Some(source),
+                },
+                dispatcher,
+            )),
+            None => Self::Direct(source),
+        }
+    }
+
+    /// Poll for the next item; once it is ready the source is held
+    /// directly again ([`NextEvent::into_source`]).
+    fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Value, FieldError>>> {
+        match self {
+            Self::Direct(source) => source.as_mut().poll_next(cx),
+            Self::Driven(driver) => {
+                let (source, item) = std::task::ready!(Pin::new(driver).poll(cx));
+                *self = Self::Direct(source);
+                Poll::Ready(item)
+            }
+        }
+    }
+
+    fn into_source(self) -> EventStream {
+        match self {
+            Self::Direct(source) => source,
+            Self::Driven(_) => unreachable!("the source is handed back with the pulled item"),
+        }
+    }
+}
+
+/// One pull of the source as a future (what [`DispatchDriver`] drives): it
+/// owns the source and hands it back with the item.
+struct PullEvent {
+    source: Option<EventStream>,
+}
+
+impl Future for PullEvent {
+    type Output = (EventStream, Option<Result<Value, FieldError>>);
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let source = self
+            .source
+            .as_mut()
+            .expect("PullEvent polled after completion");
+        let item = std::task::ready!(source.as_mut().poll_next(cx));
+        let source = self.source.take().expect("checked above");
+        Poll::Ready((source, item))
+    }
 }
 
 impl SubscriptionState<'_> {
@@ -531,9 +650,10 @@ impl<'s, S> SourceEventMapper<'s, S> {
 /// The source stream a `Created`, `Streaming` or `Executing` state owns.
 fn into_source(state: SubscriptionState<'_>) -> EventStream {
     match state {
-        SubscriptionState::Created { source }
-        | SubscriptionState::Streaming { source }
-        | SubscriptionState::Executing { source, .. } => source,
+        SubscriptionState::Created { source } | SubscriptionState::Executing { source, .. } => {
+            source
+        }
+        SubscriptionState::Streaming { next } => next.into_source(),
         SubscriptionState::Completed
         | SubscriptionState::Errored
         | SubscriptionState::Cancelled => unreachable!("a terminal state owns no source"),
@@ -554,13 +674,14 @@ where
         loop {
             match &mut this.state {
                 SubscriptionState::Created { .. } => {
+                    let dispatcher = this.subscription.request.dispatcher.clone();
                     this.advance(SubscriptionEvent::Polled, |s| {
                         SubscriptionState::Streaming {
-                            source: into_source(s),
+                            next: NextEvent::new(into_source(s), dispatcher),
                         }
                     });
                 }
-                SubscriptionState::Streaming { source } => match source.as_mut().poll_next(cx) {
+                SubscriptionState::Streaming { next } => match next.poll_event(cx) {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(Some(Ok(event))) => {
                         let subscription = Arc::clone(&this.subscription);
@@ -591,9 +712,10 @@ where
                     match execution.as_mut().poll(cx) {
                         Poll::Pending => return Poll::Pending,
                         Poll::Ready(response) => {
+                            let dispatcher = this.subscription.request.dispatcher.clone();
                             this.advance(SubscriptionEvent::ResponseReady, |s| {
                                 SubscriptionState::Streaming {
-                                    source: into_source(s),
+                                    next: NextEvent::new(into_source(s), dispatcher),
                                 }
                             });
                             return Poll::Ready(Some(response));
@@ -848,10 +970,11 @@ mod tests {
         SubscriptionEvent::Cancel,
     ];
 
-    /// The transition table, written out row by row (the reference the
-    /// model-checking pass will transcribe): all 36 pairs.
+    /// `Transition(p, e)` of `spec/SubscriptionStream.tla`, written out row
+    /// by row: the real table agrees with the model on all 36 pairs (every
+    /// pair not listed is undefined, `"none"` in the model).
     #[test]
-    fn transition_table_is_exactly_the_lifecycle() {
+    fn transition_table_agrees_with_the_model() {
         use SubscriptionEvent as E;
         use SubscriptionPhase as P;
         #[rustfmt::skip]
