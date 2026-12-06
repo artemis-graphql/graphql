@@ -24,9 +24,11 @@ fn type_args_pair(seg: &PathSegment) -> (usize, Option<&Type>, Option<&Type>) {
     let mut count = 0;
     let mut first = None;
     let mut second = None;
-    // Use `.pairs()` rather than `.iter()`: `syn::punctuated::Iter` erases the
-    // punctuation type behind a `Box`, which leaks a 24-byte heap allocation
-    // whenever LLVM does not inline the iterator across codegen units.
+    // Use `.pairs()` rather than `.iter()`: in syn 2, `punctuated::Iter`
+    // boxes its inner iterator (a heap allocation per call, freed again,
+    // unless LLVM inlines it and elides the allocation), `Pairs` does not.
+    // Both yield the same arguments in the same order
+    // (`tests::type_args_pair_reads_as_pr46_did`).
     for pair in a.args.pairs() {
         if let GenericArgument::Type(t) = *pair.value() {
             match count {
@@ -225,6 +227,77 @@ impl fmt::Display for Shape {
 mod tests {
     use super::*;
     use syn::parse_quote;
+
+    /// PR #46's `type_args_pair` (`Punctuated::iter`), for the comparison
+    /// below.
+    fn type_args_pair_pr46(seg: &PathSegment) -> (usize, Option<&Type>, Option<&Type>) {
+        let PathArguments::AngleBracketed(a) = &seg.arguments else {
+            return (0, None, None);
+        };
+        let mut count = 0;
+        let mut first = None;
+        let mut second = None;
+        for arg in &a.args {
+            if let GenericArgument::Type(t) = arg {
+                match count {
+                    0 => first = Some(t),
+                    1 => second = Some(t),
+                    _ => {}
+                }
+                count += 1;
+            }
+        }
+        (count, first, second)
+    }
+
+    /// PR #47 walks the generic arguments with `pairs()` instead of
+    /// `iter()`: the same arguments in the same order, so the same answer
+    /// for every type, lifetimes, consts, bindings and trailing commas
+    /// included.
+    #[test]
+    fn type_args_pair_reads_as_pr46_did() {
+        let types: Vec<Type> = [
+            "String",
+            "Option<i32>",
+            "Option<i32,>",
+            "Result<T, E>",
+            "Result<T, E,>",
+            "HashMap<K, V, S>",
+            "Foo<'a, T>",
+            "Foo<'a, 'b>",
+            "Foo<T, 3, U>",
+            "Foo<{ N }, T>",
+            "Foo<Item = T, U>",
+            "Foo<T, Item: Bound, U, V>",
+            "Foo<>",
+            "Vec<Option<Vec<u8>>>",
+            "std::sync::Arc<dyn Fn(u8) -> u8>",
+            "a::b::C<D>",
+        ]
+        .iter()
+        .map(|s| syn::parse_str(s).unwrap_or_else(|e| panic!("{s}: {e}")))
+        .collect();
+        for ty in &types {
+            let Type::Path(path) = ty else { unreachable!() };
+            for seg in &path.path.segments {
+                let now = type_args_pair(seg);
+                let before = type_args_pair_pr46(seg);
+                let show = |t: Option<&Type>| t.map(|t| quote::quote!(#t).to_string());
+                assert_eq!(
+                    (now.0, show(now.1), show(now.2)),
+                    (before.0, show(before.1), show(before.2)),
+                    "{}",
+                    quote::quote!(#ty)
+                );
+                // The very same nodes, not equal copies.
+                let same = |x: Option<&Type>, y: Option<&Type>| match (x, y) {
+                    (Some(x), Some(y)) => std::ptr::eq(x, y),
+                    (x, y) => x.is_none() && y.is_none(),
+                };
+                assert!(same(now.1, before.1) && same(now.2, before.2));
+            }
+        }
+    }
 
     #[allow(clippy::needless_pass_by_value)]
     fn shape(ty: Type) -> Shape {
