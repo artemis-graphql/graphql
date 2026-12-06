@@ -229,6 +229,36 @@ fn diagnostics_have_locations_and_help() {
 }
 
 #[test]
+fn async_list_options_are_validated() {
+    let err = Generator::new()
+        .schema_str(
+            "a.graphql",
+            "type Query {\n  count: Int!\n  items: [Int!]!\n}\ntype Subscription {\n  ticks: [Int!]!\n}\n",
+        )
+        .config(
+            Config::new()
+                .list_stream("Query.count")
+                .list_stream_async("Query.itmes")
+                .list_stream("Qery.items")
+                .list_stream("Query.*")
+                .list_stream_async("Subscription.ticks"),
+        )
+        .render()
+        .unwrap_err();
+    // Errors located in the SDL first, in source order.
+    assert_eq!(
+        messages(&err),
+        [
+            "a.graphql:2:10: list_stream(\"Query.count\"): `Query.count` is `Int!`, not a list; an async-list resolver streams the items of a list field\n  help: make the field a list in the SDL, or resolve it with `Config::resolve(\"Query.count\")`",
+            "a.graphql:6:3: list_stream_async(\"Subscription.ticks\"): `Subscription.ticks` is a subscription root field, whose values come from its subscribe method's event stream; an async-list resolver streams the items of a list field of a query, mutation or object type\n  help: remove the option (each subscription field is a stream already; `Config::subscription_event` maps its events)",
+            "codegen config: list_stream(\"Qery.items\"): the schema has no type `Qery`\n  help: did you mean `Query`?",
+            "codegen config: list_stream(\"Query.*\"): expected a field coordinate `Type.field`\n  help: name each list field: an async-list resolver streams one list field's items",
+            "codegen config: list_stream_async(\"Query.itmes\"): type `Query` has no field `itmes`\n  help: did you mean `items`?",
+        ]
+    );
+}
+
+#[test]
 fn configuration_errors_name_the_option_and_suggest() {
     let err = Generator::new()
         .schema_str(

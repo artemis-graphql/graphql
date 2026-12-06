@@ -1,0 +1,34 @@
+error[E0046]: not all trait items implemented, missing: `posts`
+  --> tests/ui/mistyped_list_stream.rs:13:1
+   |
+13 |   impl schema::PersonResolvers for Missing {
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ missing `posts` in implementation
+   |
+  ::: tests/ui/../snapshots/behaviour.rs
+   |
+   | /     fn posts(
+   | |         &self,
+   | |         ctx: &Ctx<'_>,
+   | |         parent: PersonRef<'_>,
+   | |         args: PersonPostsArgs,
+   | |     ) -> ResolverFuture<EventStream<Option<String>>>;
+   | |_____________________________________________________- `posts` from trait
+
+error[E0053]: method `posts` has an incompatible type for trait
+  --> tests/ui/mistyped_list_stream.rs:31:10
+   |
+31 |     ) -> schema::ResolverFuture<Vec<Option<String>>> {
+   |          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `Pin<Box<dyn Stream<Item = _> + Send>>`, found `Vec<Option<std::string::String>>`
+   |
+note: type in trait
+  --> tests/ui/../snapshots/behaviour.rs
+   |
+   |     ) -> ResolverFuture<EventStream<Option<String>>>;
+   |          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = note: expected signature `fn(&Whole, &Ctx<'_>, PersonRef<'_>, PersonPostsArgs) -> Pin<Box<(dyn Future<Output = Result<Pin<Box<(dyn Stream<Item = Result<Option<std::string::String>, artemis_server::Error>> + Send + 'static)>>, artemis_server::Error>> + Send + 'static)>>`
+              found signature `fn(&Whole, &Ctx<'_>, PersonRef<'_>, PersonPostsArgs) -> Pin<Box<(dyn Future<Output = Result<Vec<Option<std::string::String>>, artemis_server::Error>> + Send + 'static)>>`
+help: change the output type to match the trait
+   |
+31 -     ) -> schema::ResolverFuture<Vec<Option<String>>> {
+31 +     ) -> Pin<Box<(dyn Future<Output = Result<Pin<Box<(dyn Stream<Item = Result<Option<std::string::String>, artemis_server::Error>> + Send + 'static)>>, artemis_server::Error>> + Send + 'static)>> {
+   |

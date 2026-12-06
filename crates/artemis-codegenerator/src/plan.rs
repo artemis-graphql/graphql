@@ -147,6 +147,10 @@ pub(crate) struct Method {
     /// A subscription field's per-event step (`Config::subscription_event`):
     /// the stream carries these events, mapped by a second method.
     pub(crate) event: Option<EventMethod>,
+    /// An async-list resolver (`Config::list_stream`): the method returns
+    /// `EventStream<ret>`, `ret` being the list's item type, and is
+    /// registered with `list_stream` (or `list_stream_async`).
+    pub(crate) stream: bool,
 }
 
 /// The per-event method of a subscription field.
@@ -434,12 +438,7 @@ impl<'a> Planner<'a> {
             }
         }
         for (coordinate, mode) in &config.fields {
-            let option = match mode {
-                FieldMode::Resolver => "resolve",
-                FieldMode::AsyncResolver => "resolve_async",
-                FieldMode::Property => "property",
-            };
-            let option = format!("{option}(\"{coordinate}\")");
+            let option = format!("{}(\"{coordinate}\")", mode.option());
             let Some((type_name, field)) = coordinate.split_once('.') else {
                 self.config_error(
                     format!("{option}: expected a field coordinate `Type.field` or `Type.*`"),
@@ -447,6 +446,13 @@ impl<'a> Planner<'a> {
                 );
                 continue;
             };
+            if mode.is_stream() && field == "*" {
+                self.config_error(
+                    format!("{option}: expected a field coordinate `Type.field`"),
+                    Some("name each list field: an async-list resolver streams one list field's items".into()),
+                );
+                continue;
+            }
             let Some(t) = self.model.get(type_name) else {
                 self.unknown_type(&option, type_name);
                 continue;
@@ -474,6 +480,36 @@ impl<'a> Planner<'a> {
                     format!("{option}: root fields have no parent value for the property resolver to read"),
                     None,
                 );
+            }
+            if mode.is_stream()
+                && let Some(f) = t.field(field)
+            {
+                // Located at the field's type in the SDL, where it is
+                // declared not to be a list (or on the subscription root).
+                if self.model.root_operation(type_name) == Some(OperationType::Subscription) {
+                    self.diags.push(
+                        Diagnostic::new(
+                            self.loc(f.pos),
+                            format!(
+                                "{option}: `{type_name}.{field}` is a subscription root field, whose values come from its subscribe method's event stream; an async-list resolver streams the items of a list field of a query, mutation or object type"
+                            ),
+                        )
+                        .help("remove the option (each subscription field is a stream already; `Config::subscription_event` maps its events)"),
+                    );
+                } else if f.ty.list_item().is_none() {
+                    self.diags.push(
+                        Diagnostic::new(
+                            self.loc(f.ty_pos),
+                            format!(
+                                "{option}: `{type_name}.{field}` is `{}`, not a list; an async-list resolver streams the items of a list field",
+                                f.ty
+                            ),
+                        )
+                        .help(format!(
+                            "make the field a list in the SDL, or resolve it with `Config::resolve(\"{coordinate}\")`"
+                        )),
+                    );
+                }
             }
         }
         for coordinate in config.subscription_events.keys() {
@@ -1405,31 +1441,28 @@ impl<'a> Planner<'a> {
             } else {
                 None
             };
+            let role = self.role(t, f);
+            let (is_async, stream) = match role {
+                FieldRole::Method { is_async, stream } => (is_async, stream),
+                FieldRole::Property { .. } => (false, false),
+            };
+            // An async list's method returns its items' type; a field that
+            // is not a list never gets here (`validate_config`).
+            let item = if stream { f.ty.list_item() } else { None };
             let mut docs = Vec::new();
             push_description(&mut docs, f.description.as_ref());
-            if let Some(e) = &event {
-                docs.push(format!(
-                    "Subscribes to `{}.{}: {}`: returns the stream of its source events (`{}`), each mapped to the field's value by [`{}`](Self::{}) and executed against the subscription's selection set (an `Err` item ends the subscription with that error).",
-                    t.name, f.name, f.ty, e.ty, e.rust, e.rust
-                ));
-            } else if subscription {
-                docs.push(format!(
-                    "Subscribes to `{}.{}: {}`: returns the stream of its events, each executed against the subscription's selection set (an `Err` item ends the subscription with that error).",
-                    t.name, f.name, f.ty
-                ));
-            } else {
-                docs.push(format!("Resolves `{}.{}: {}`.", t.name, f.name, f.ty));
-            }
+            docs.push(method_doc(t, f, item, event.as_ref(), subscription));
             methods.push(Method {
                 field: f.name.clone(),
                 rust: rust_name,
                 docs,
                 deprecated: f.deprecated.clone(),
                 args,
-                ret: self.ty(&f.ty, false),
-                is_async: self.role(t, f) == (FieldRole::Method { is_async: true }),
+                ret: self.ty(item.unwrap_or(&f.ty), false),
+                is_async,
                 subscription,
                 event,
+                stream: item.is_some(),
             });
         }
         let why = if is_root {
@@ -1729,6 +1762,36 @@ fn tarjan(edges: &[Vec<(usize, Option<String>)>]) -> Vec<usize> {
         }
     }
     s.component
+}
+
+/// The paragraph that says what a field's trait method does: stream an
+/// async list's items, subscribe (with or without a per-event step), or
+/// resolve the field.
+fn method_doc(
+    t: &TypeDef,
+    f: &model::Field,
+    item: Option<&TypeRef>,
+    event: Option<&EventMethod>,
+    subscription: bool,
+) -> String {
+    if let Some(item) = item {
+        format!(
+            "Resolves `{}.{}: {}` as an async list: returns the stream of its items (`{item}`). With `@stream` the first `initialCount` items go in the initial result and each later one in its own payload as the stream produces it; otherwise the stream is collected into the list. An `Err` item ends the list with that field error.",
+            t.name, f.name, f.ty
+        )
+    } else if let Some(e) = event {
+        format!(
+            "Subscribes to `{}.{}: {}`: returns the stream of its source events (`{}`), each mapped to the field's value by [`{}`](Self::{}) and executed against the subscription's selection set (an `Err` item ends the subscription with that error).",
+            t.name, f.name, f.ty, e.ty, e.rust, e.rust
+        )
+    } else if subscription {
+        format!(
+            "Subscribes to `{}.{}: {}`: returns the stream of its events, each executed against the subscription's selection set (an `Err` item ends the subscription with that error).",
+            t.name, f.name, f.ty
+        )
+    } else {
+        format!("Resolves `{}.{}: {}`.", t.name, f.name, f.ty)
+    }
 }
 
 /// The boxed `(type, field)` edges of `model`, for tests.

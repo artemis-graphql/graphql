@@ -982,6 +982,9 @@ impl Emitter<'_> {
             let item = m.event.as_ref().map_or(m.ret.as_str(), |e| e.ty.as_str());
             let events = format!("{}<{item}>", self.rt(Rt::EventStream));
             self.returns(&events, m.is_async)
+        } else if m.stream {
+            let items = format!("{}<{}>", self.rt(Rt::EventStream), m.ret);
+            self.returns(&items, m.is_async)
         } else {
             self.returns(&m.ret, m.is_async)
         };
@@ -1351,6 +1354,37 @@ impl Emitter<'_> {
         }
     }
 
+    /// The body of a `list_stream_async` closure with inputs to extract:
+    /// `let a = A::from_ctx(&ctx);` for every input but the first, the
+    /// first's `Result` mapped to the call, and the call's errors raised in
+    /// the setup future (the builder takes the future itself).
+    fn deferred_list_stream(c: &mut Code, m: &Method, inputs: &[(&'static str, String)]) {
+        let mut params = vec!["&ctx".to_owned()];
+        for (name, expr) in &inputs[1..] {
+            c.line(&format!("let {name} = {};", expr.trim_end_matches('?')));
+        }
+        let (first, first_expr) = &inputs[0];
+        params.push((*first).to_owned());
+        params.extend(inputs[1..].iter().map(|(name, _)| format!("{name}?")));
+        let raw = format!("resolvers.{}({})", m.rust, params.join(", "));
+        let first_expr = first_expr.trim_end_matches('?');
+        let then = if inputs.len() == 1 {
+            format!(".map(|{first}| {raw});")
+        } else {
+            format!(".and_then(|{first}| Ok({raw}));")
+        };
+        let one = format!("let call = {first_expr}{then}");
+        if c.fits(&one) {
+            c.line(&one);
+        } else {
+            c.line(&format!("let call = {first_expr}"));
+            c.indent();
+            c.line(&then);
+            c.dedent();
+        }
+        c.line("async move { call?.await }");
+    }
+
     fn register_call(
         &self,
         c: &mut Code,
@@ -1373,14 +1407,20 @@ impl Emitter<'_> {
         if let Some(args) = &m.args {
             inputs.push(("args", format!("{args}::from_ctx(&ctx)?")));
         }
-        let call = match (m.subscription, m.is_async, inputs.is_empty()) {
-            (false, false, _) => "resolver",
-            (false, true, true) => "resolver_async",
-            (false, true, false) => "try_resolver_async",
-            (true, false, _) => "subscription",
-            (true, true, true) => "subscription_async",
-            (true, true, false) => "try_subscription_async",
+        let call = match (m.subscription, m.stream, m.is_async, inputs.is_empty()) {
+            (false, false, false, _) => "resolver",
+            (false, false, true, true) => "resolver_async",
+            (false, false, true, false) => "try_resolver_async",
+            (false, true, false, _) => "list_stream",
+            (false, true, true, _) => "list_stream_async",
+            (true, _, false, _) => "subscription",
+            (true, _, true, true) => "subscription_async",
+            (true, _, true, false) => "try_subscription_async",
         };
+        // `list_stream_async` takes the setup future itself (no `Result`
+        // around it): with inputs to extract, their errors are raised
+        // inside the future.
+        let deferred = m.stream && m.is_async && !inputs.is_empty();
         let receiver = if sole { "builder." } else { "." };
         // Subscribe resolvers name only the field: the builder targets the
         // schema's subscription root, whatever it is called.
@@ -1400,6 +1440,10 @@ impl Emitter<'_> {
             }
         };
         let emit_body = |c: &mut Code| {
+            if deferred {
+                Self::deferred_list_stream(c, m, &inputs);
+                return;
+            }
             if c.fits(&inline_expr) {
                 c.line(&inline_expr);
             } else {
@@ -1418,7 +1462,7 @@ impl Emitter<'_> {
         };
         if last {
             let one = format!("{head}move |ctx| {inline_expr})");
-            if c.fits(&one) {
+            if !deferred && c.fits(&one) {
                 c.line(&one);
             } else {
                 c.open(&format!("{head}move |ctx| {{"));
@@ -1432,7 +1476,7 @@ impl Emitter<'_> {
                 self.rt(Rt::Arc)
             ));
             let one = format!("move |ctx| {inline_expr}");
-            if c.fits(&one) {
+            if !deferred && c.fits(&one) {
                 c.line(&one);
             } else {
                 c.open("move |ctx| {");

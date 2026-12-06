@@ -170,6 +170,9 @@ fn behaviour_config() -> Config {
         .rename_type("Echo", "EchoOutput")
         .subscription_event("Subscription.greetings", "Person")
         .subscription_event_async("Subscription.names", "Person")
+        .list_stream("Query.numbers")
+        .list_stream_async("Query.people")
+        .list_stream_async("Person.posts")
         .enum_derives([
             "Debug",
             "Clone",

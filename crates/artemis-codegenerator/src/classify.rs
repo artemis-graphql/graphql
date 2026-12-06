@@ -30,8 +30,13 @@ pub(crate) enum FieldRole {
     /// A method of the type's resolver trait, registered with `resolver`
     /// (or `resolver_async`).
     Method {
-        /// Configured with `Config::resolve_async`.
+        /// Configured with `Config::resolve_async` (or
+        /// `Config::list_stream_async`).
         is_async: bool,
+        /// An async-list resolver (`Config::list_stream`): the method
+        /// returns a stream of the list's items, registered with
+        /// `list_stream` (or `list_stream_async`).
+        stream: bool,
     },
     /// A field of the type's struct, served by the default property
     /// resolver.
@@ -53,9 +58,19 @@ impl FieldRole {
 /// Classify a field: roots are always methods (`property` on a root is a
 /// configuration error, reported by `validate_config`), then the
 /// configured mode, then "no arguments, or `@external`" is a struct field.
+/// An async-list mode is always a method (on a field that is not a list,
+/// or of the subscription root, it is a configuration error, reported by
+/// `validate_config`).
 pub(crate) const fn classify(facts: FieldFacts, mode: Option<FieldMode>) -> FieldRole {
     let method = FieldRole::Method {
-        is_async: matches!(mode, Some(FieldMode::AsyncResolver)),
+        is_async: matches!(
+            mode,
+            Some(FieldMode::AsyncResolver | FieldMode::AsyncListStream)
+        ),
+        stream: matches!(
+            mode,
+            Some(FieldMode::ListStream | FieldMode::AsyncListStream)
+        ),
     };
     if facts.root {
         return method;
@@ -67,8 +82,15 @@ pub(crate) const fn classify(facts: FieldFacts, mode: Option<FieldMode>) -> Fiel
         None if !facts.args || facts.external => FieldRole::Property {
             default_resolver: false,
         },
-        // Configured as a resolver, or a field with arguments.
-        Some(FieldMode::Resolver | FieldMode::AsyncResolver) | None => method,
+        // Configured as a resolver or an async list, or a field with
+        // arguments.
+        Some(
+            FieldMode::Resolver
+            | FieldMode::AsyncResolver
+            | FieldMode::ListStream
+            | FieldMode::AsyncListStream,
+        )
+        | None => method,
     }
 }
 
@@ -76,25 +98,56 @@ pub(crate) const fn classify(facts: FieldFacts, mode: Option<FieldMode>) -> Fiel
 mod tests {
     use super::*;
 
-    /// `spec/Classification.tla`, transcribed: `Role`, `isAsync` and
-    /// `defaulted` for one row (`root` is "none" or a root; the three root
-    /// operations behave alike), or `None` for a configuration error.
-    fn model(root: bool, args: bool, external: bool, mode: Option<FieldMode>) -> Option<FieldRole> {
-        if root && mode == Some(FieldMode::Property) {
+    /// Where the field is (`root` in `spec/Classification.tla`; the query
+    /// and mutation roots behave alike).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Parent {
+        None,
+        Query,
+        Subscription,
+    }
+
+    /// `spec/Classification.tla`, transcribed: `Role`, `isAsync`,
+    /// `streamed` and `defaulted` for one row, or `None` for a
+    /// configuration error (`ConfigErr`).
+    fn model(
+        parent: Parent,
+        args: bool,
+        external: bool,
+        list: bool,
+        mode: Option<FieldMode>,
+    ) -> Option<FieldRole> {
+        let root = parent != Parent::None;
+        let stream = matches!(
+            mode,
+            Some(FieldMode::ListStream | FieldMode::AsyncListStream)
+        );
+        if (root && mode == Some(FieldMode::Property))
+            || (stream && (parent == Parent::Subscription || !list))
+        {
             return None; // ConfigErr
         }
         let role_is_method = if root {
             true
         } else {
             match mode {
-                Some(FieldMode::Resolver | FieldMode::AsyncResolver) => true,
+                Some(
+                    FieldMode::Resolver
+                    | FieldMode::AsyncResolver
+                    | FieldMode::ListStream
+                    | FieldMode::AsyncListStream,
+                ) => true,
                 Some(FieldMode::Property) => false,
                 None => args && !external,
             }
         };
         Some(if role_is_method {
             FieldRole::Method {
-                is_async: mode == Some(FieldMode::AsyncResolver),
+                is_async: matches!(
+                    mode,
+                    Some(FieldMode::AsyncResolver | FieldMode::AsyncListStream)
+                ),
+                stream,
             }
         } else {
             FieldRole::Property {
@@ -116,40 +169,55 @@ mod tests {
             Some(FieldMode::Resolver),
             Some(FieldMode::AsyncResolver),
             Some(FieldMode::Property),
+            Some(FieldMode::ListStream),
+            Some(FieldMode::AsyncListStream),
         ];
         let mut rows = 0;
-        for root in [false, true] {
+        for parent in [Parent::None, Parent::Query, Parent::Subscription] {
             for args in [false, true] {
                 // `external` as the generator sees it: the directive in a
                 // federation subgraph (spec: `ext /\ federated`).
                 for external in [false, true] {
-                    for mode in modes {
-                        rows += 1;
-                        let facts = FieldFacts {
-                            root,
-                            args,
-                            external,
-                        };
-                        let Some(expected) = model(root, args, external, mode) else {
-                            continue; // rejected by validate_config
-                        };
-                        let role = classify(facts, mode);
-                        assert_eq!(role, expected, "{facts:?} {mode:?}");
-                        let registered = matches!(
-                            role,
-                            FieldRole::Method { .. }
-                                | FieldRole::Property {
-                                    default_resolver: true
-                                }
-                        );
-                        assert!(
-                            !server_requires(root, args, external) || registered,
-                            "RequiredIsRegistered: {facts:?} {mode:?}"
-                        );
+                    // The shape, as far as classification cares: a list
+                    // (`[T!]!`, `[T]`) or not (`T!`, `T`).
+                    for list in [false, true] {
+                        for mode in modes {
+                            rows += 1;
+                            let root = parent != Parent::None;
+                            let facts = FieldFacts {
+                                root,
+                                args,
+                                external,
+                            };
+                            let Some(expected) = model(parent, args, external, list, mode) else {
+                                continue; // rejected by validate_config
+                            };
+                            let role = classify(facts, mode);
+                            assert_eq!(role, expected, "{facts:?} {mode:?}");
+                            let registered = matches!(
+                                role,
+                                FieldRole::Method { .. }
+                                    | FieldRole::Property {
+                                        default_resolver: true
+                                    }
+                            );
+                            assert!(
+                                !server_requires(root, args, external) || registered,
+                                "RequiredIsRegistered: {facts:?} {mode:?}"
+                            );
+                            // StreamHonoured / StreamOnlyLists.
+                            let streamed = matches!(role, FieldRole::Method { stream: true, .. });
+                            assert_eq!(
+                                streamed,
+                                mode.is_some_and(FieldMode::is_stream),
+                                "{facts:?} {mode:?}"
+                            );
+                            assert!(!streamed || (list && parent != Parent::Subscription));
+                        }
                     }
                 }
             }
         }
-        assert_eq!(rows, 32);
+        assert_eq!(rows, 3 * 2 * 2 * 2 * 6);
     }
 }

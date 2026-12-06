@@ -21,10 +21,10 @@ mod behaviour;
 mod federation;
 
 use behaviour::{
-    Choice, EchoInput, EchoOutput, Kind, MutationRenameArgs, Named, Node, Person, PersonRef,
-    QueryEchoArgs, QueryKindArgs, QueryMatrixArgs, QueryPickArgs, QueryRawArgs, QuerySearchArgs,
-    QueryTreeArgs, QueryTypeArgs, ResolverFuture, Robot, SearchResult, SubscriptionGreetingsArgs,
-    SubscriptionPersonArgs, Tree,
+    Choice, EchoInput, EchoOutput, Kind, MutationRenameArgs, Named, Node, Person, PersonPostsArgs,
+    PersonRef, QueryEchoArgs, QueryKindArgs, QueryMatrixArgs, QueryNumbersArgs, QueryPickArgs,
+    QueryRawArgs, QuerySearchArgs, QueryTreeArgs, QueryTypeArgs, ResolverFuture, Robot,
+    SearchResult, SubscriptionGreetingsArgs, SubscriptionPersonArgs, Tree,
 };
 
 fn run(server: &Server, request: Request) -> String {
@@ -98,6 +98,31 @@ fn tree(depth: i32, parent: Option<Tree>) -> Tree {
 }
 
 impl behaviour::QueryResolvers for App {
+    /// An async list: a stream of `1..=to`; past 5, an `Err` item ends it.
+    fn numbers(&self, _: &Ctx<'_>, args: QueryNumbersArgs) -> Result<EventStream<i32>, Error> {
+        if args.to < 0 {
+            return Err(Error::new("negative"));
+        }
+        Ok(Box::pin(artemis_server::stream::iter((1..=args.to).map(
+            |n| {
+                if n > 5 {
+                    Err(Error::new("too many"))
+                } else {
+                    Ok(n)
+                }
+            },
+        ))))
+    }
+
+    /// An async list set up asynchronously.
+    fn people(&self, _: &Ctx<'_>) -> ResolverFuture<EventStream<Person>> {
+        Box::pin(async move {
+            let people: EventStream<Person> =
+                Box::pin(artemis_server::stream::iter([Ok(ada()), Ok(ada())]));
+            Ok(people)
+        })
+    }
+
     fn search(&self, _: &Ctx<'_>, args: QuerySearchArgs) -> Result<Vec<SearchResult>, Error> {
         Ok([SearchResult::from(ada()), SearchResult::from(r2())]
             .into_iter()
@@ -224,6 +249,27 @@ impl behaviour::SubscriptionResolvers for App {
 }
 
 impl behaviour::PersonResolvers for App {
+    /// An async list with the typed parent (read before the future) and
+    /// arguments.
+    fn posts(
+        &self,
+        _: &Ctx<'_>,
+        parent: PersonRef<'_>,
+        args: PersonPostsArgs,
+    ) -> ResolverFuture<EventStream<Option<String>>> {
+        let name = parent.name().map(str::to_owned);
+        Box::pin(async move {
+            let name = name?;
+            let first = usize::try_from(args.first.unwrap_or(3)).unwrap_or(0);
+            let posts: Vec<Result<Option<String>, Error>> = (1..=3)
+                .map(|i| Ok((i != 2).then(|| format!("{name} #{i}"))))
+                .take(first)
+                .collect();
+            let posts: EventStream<Option<String>> = Box::pin(artemis_server::stream::iter(posts));
+            Ok(posts)
+        })
+    }
+
     /// The typed borrowed parent view: reads fields on demand from the parent value.
     fn friend(&self, _: &Ctx<'_>, parent: PersonRef<'_>) -> Result<Option<Person>, Error> {
         self.friend_calls.fetch_add(1, Ordering::SeqCst);
@@ -284,6 +330,12 @@ impl behaviour::QueryResolvers for Shared {
     fn kind(&self, ctx: &Ctx<'_>, args: QueryKindArgs) -> Result<Kind, Error> {
         self.0.kind(ctx, args)
     }
+    fn numbers(&self, ctx: &Ctx<'_>, args: QueryNumbersArgs) -> Result<EventStream<i32>, Error> {
+        self.0.numbers(ctx, args)
+    }
+    fn people(&self, ctx: &Ctx<'_>) -> ResolverFuture<EventStream<Person>> {
+        self.0.people(ctx)
+    }
 }
 
 impl behaviour::MutationResolvers for Shared {
@@ -330,6 +382,14 @@ impl behaviour::SubscriptionResolvers for Shared {
 impl behaviour::PersonResolvers for Shared {
     fn friend(&self, ctx: &Ctx<'_>, parent: PersonRef<'_>) -> Result<Option<Person>, Error> {
         self.0.friend(ctx, parent)
+    }
+    fn posts(
+        &self,
+        ctx: &Ctx<'_>,
+        parent: PersonRef<'_>,
+        args: PersonPostsArgs,
+    ) -> ResolverFuture<EventStream<Option<String>>> {
+        self.0.posts(ctx, parent, args)
     }
 }
 
@@ -439,6 +499,58 @@ fn subscription_events_are_mapped_by_the_event_method() {
     assert_eq!(
         subscribe_all(&server, "subscription { names }"),
         [r#"{"data":{"names":"ADA"}}"#]
+    );
+}
+
+/// Async-list fields (`Config::list_stream` / `list_stream_async`): the
+/// typed streams are collected without `@stream`, streamed item by item
+/// with it, and their errors (setup or item) are field errors.
+#[test]
+fn async_lists_stream_their_items() {
+    let (server, _) = behaviour_server();
+    assert_eq!(
+        query(
+            &server,
+            "{ numbers(to: 3) people { name posts(first: 3) } }"
+        ),
+        r#"{"data":{"numbers":[1,2,3],"people":[{"name":"Ada","posts":["Ada #1",null,"Ada #3"]},{"name":"Ada","posts":["Ada #1",null,"Ada #3"]}]}}"#
+    );
+    // A setup error and an `Err` item: field errors at the list.
+    let out = query(&server, "{ numbers(to: -1) }");
+    assert!(out.contains(r#""message":"negative""#), "{out}");
+    let out = query(&server, "{ numbers(to: 7) }");
+    assert!(out.contains(r#""message":"too many""#), "{out}");
+    assert!(out.contains(r#""path":["numbers"]"#), "{out}");
+
+    let server = Server::builder()
+        .incremental_delivery(true)
+        .register(behaviour::register(App {
+            friend_calls: AtomicUsize::new(0),
+        }))
+        .build()
+        .unwrap();
+    let payloads: Vec<String> = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut stream = server
+                .execute_incremental(Request::new("{ numbers(to: 3) @stream(initialCount: 1) }"))
+                .await
+                .unwrap();
+            let mut out = Vec::new();
+            while let Some(payload) = stream.next().await {
+                out.push(payload.to_json_string());
+            }
+            out
+        });
+    assert_eq!(
+        payloads,
+        [
+            r#"{"data":{"numbers":[1]},"pending":[{"id":"0","path":["numbers"]}],"hasNext":true}"#,
+            r#"{"incremental":[{"id":"0","items":[2]}],"hasNext":true}"#,
+            r#"{"incremental":[{"id":"0","items":[3]}],"hasNext":true}"#,
+            r#"{"completed":[{"id":"0"}],"hasNext":false}"#,
+        ]
     );
 }
 

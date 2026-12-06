@@ -44,6 +44,16 @@ impl TypeRef {
         }
     }
 
+    /// The item type of a list type (`[T]`, `[T]!`), `None` if it is not a
+    /// list.
+    pub(crate) fn list_item(&self) -> Option<&Self> {
+        match self {
+            Self::Named(_) => None,
+            Self::List(item) => Some(item),
+            Self::NonNull(inner) => inner.list_item(),
+        }
+    }
+
     /// Does a list wrap the named type?
     pub(crate) fn has_list(&self) -> bool {
         match self {
