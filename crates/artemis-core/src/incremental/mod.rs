@@ -100,9 +100,10 @@ pub(crate) use plan::Analysis;
 
 use crate::error::GraphQLError;
 use crate::executor::{
-    ExecutionRequest, ExecutionResponse, OperationEnv, ValueInput, execute_operation,
-    index_fragments, parse_request, prepare_operation,
+    ExecutionRequest, ExecutionResponse, OperationEnv, ParsedDoc, ValueInput, execute_operation,
+    has_any_field_wrapper, index_fragments, parse_request, prepare_operation,
 };
+use crate::instrumentation::{OwnedRequestHooks, RequestHooks, RequestStates, start_request_mut};
 use crate::map::OrderedMap;
 use crate::subscription::{ResponseStream, SubscribeResult};
 use crate::types::Schema;
@@ -136,42 +137,143 @@ pub const INCREMENTAL_NOT_FOR_SUBSCRIPTIONS: &str = "The operation is a subscrip
 ///
 /// `schema` is `&Schema` (the stream borrows it) or a shared handle such as
 /// `Arc<Schema>` (the stream is `'static`).
-#[allow(clippy::result_large_err)]
-pub async fn execute_incremental<'s, S>(schema: S, request: ExecutionRequest) -> SubscribeResult<'s>
+#[allow(clippy::result_large_err, clippy::too_many_lines)]
+pub async fn execute_incremental<'s, S>(
+    schema: S,
+    mut request: ExecutionRequest,
+) -> SubscribeResult<'s>
 where
     S: Deref<Target = Schema> + Send + Sync + 's,
 {
-    let document = parse_request(&request)?;
-    let prepared = prepare_operation(&schema, &document, Some(&request.query), &request)?;
-    if prepared.operation.operation_type == ast::OperationType::Subscription {
-        return Err(ExecutionResponse::from_errors(vec![GraphQLError::new(
-            INCREMENTAL_NOT_FOR_SUBSCRIPTIONS,
-        )]));
+    enum Branch {
+        Incremental {
+            document: ParsedDoc,
+            index: usize,
+            variables: OrderedMap<String, Value>,
+            analysis: Analysis,
+        },
+        Single(ExecutionResponse),
+        Error(ExecutionResponse),
     }
-    let analysis = analyse(&schema, &prepared, &request.data);
-    if let Some(analysis) = analysis {
-        let index = prepared.index;
-        let variables = prepared.variables;
-        return Ok(response_stream(
-            schema, request, document, index, variables, analysis,
-        ));
-    }
-    let env = OperationEnv::of(&request);
-    let response = execute_operation(
-        &schema,
-        &document,
-        Some(&request.query),
-        prepared.operation,
-        &prepared.fragments,
-        &prepared.variables,
-        &env,
-        ValueInput::Borrowed(&request.root_value),
-    )
-    .await;
-    if response.data.is_some() {
-        Ok(ResponseStream::once(response))
+
+    let has_inst = !request.instrumentations.is_empty();
+    let mut states = RequestStates::None;
+    let started = if has_inst {
+        match start_request_mut(&schema, &mut request, &mut states) {
+            Ok(started) => started,
+            Err(response) => {
+                return if response.data.is_some() {
+                    Ok(ResponseStream::once(response))
+                } else {
+                    Err(response)
+                };
+            }
+        }
     } else {
-        Err(response)
+        0
+    };
+
+    let branch = {
+        let request_hooks = has_inst.then(|| {
+            RequestHooks::new(
+                &schema,
+                &request.data,
+                &request.extensions,
+                &request.instrumentations,
+                &states,
+                started,
+            )
+        });
+
+        match parse_request(&schema, &request, &states) {
+            Err(mut response) => {
+                if let Some(h) = request_hooks {
+                    h.finish(Some(&mut response));
+                }
+                Branch::Error(response)
+            }
+            Ok((document, already_validated)) => {
+                let step = match prepare_operation(
+                    &schema,
+                    &document,
+                    document.as_arc(),
+                    Some(&request.query),
+                    &request,
+                    already_validated,
+                    &states,
+                ) {
+                    Err(response) => Err(response),
+                    Ok(prepared) => {
+                        if prepared.operation.operation_type == ast::OperationType::Subscription {
+                            Err(ExecutionResponse::from_errors(vec![GraphQLError::new(
+                                INCREMENTAL_NOT_FOR_SUBSCRIPTIONS,
+                            )]))
+                        } else if let Some(analysis) = analyse(&schema, &prepared, &request.data) {
+                            Ok((Some((prepared.index, prepared.variables, analysis)), None))
+                        } else {
+                            let env = OperationEnv::of(&request, &states);
+                            let response = execute_operation(
+                                &schema,
+                                &document,
+                                Some(&request.query),
+                                prepared.operation,
+                                &prepared.fragments,
+                                &prepared.variables,
+                                &env,
+                                ValueInput::Borrowed(&request.root_value),
+                            )
+                            .await;
+                            Ok((None, Some(response)))
+                        }
+                    }
+                };
+                match step {
+                    Err(mut response) => {
+                        if let Some(h) = request_hooks {
+                            h.finish(Some(&mut response));
+                        }
+                        Branch::Error(response)
+                    }
+                    Ok((Some((index, variables, analysis)), _)) => {
+                        if let Some(h) = request_hooks {
+                            h.disarm();
+                        }
+                        Branch::Incremental {
+                            document,
+                            index,
+                            variables,
+                            analysis,
+                        }
+                    }
+                    Ok((_, Some(mut response))) => {
+                        if let Some(h) = request_hooks {
+                            h.finish(Some(&mut response));
+                        }
+                        Branch::Single(response)
+                    }
+                    Ok((None, None)) => unreachable!(),
+                }
+            }
+        }
+    };
+
+    match branch {
+        Branch::Incremental {
+            document,
+            index,
+            variables,
+            analysis,
+        } => Ok(response_stream(
+            schema, request, document, index, variables, analysis, states, started,
+        )),
+        Branch::Single(response) => {
+            if response.data.is_some() {
+                Ok(ResponseStream::once(response))
+            } else {
+                Err(response)
+            }
+        }
+        Branch::Error(response) => Err(response),
     }
 }
 
@@ -198,52 +300,69 @@ pub(crate) fn analyse(
 ///
 /// `analysis` ran on `document` (it identifies nodes by address, which do
 /// not move with the document: they live in its heap-allocated vectors).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn response_stream<'s, S>(
     schema: S,
     request: ExecutionRequest,
-    document: ast::Document,
+    document: ParsedDoc,
     index: usize,
     variables: OrderedMap<String, Value>,
     analysis: Analysis,
+    states: RequestStates,
+    started: usize,
 ) -> ResponseStream<'s>
 where
     S: Deref<Target = Schema> + Send + Sync + 's,
 {
     let emitter = Emitter::new();
     let out = emitter.clone();
+    let ExecutionRequest {
+        query,
+        operation_name,
+        root_value,
+        data,
+        extensions,
+        resolvers,
+        dispatcher,
+        instrumentations,
+        ..
+    } = request;
+    // Construct the owned request-lifecycle guard *before* `async move` so
+    // even dropping the `ResponseStream` before its first poll runs
+    // `on_request_cancelled`.
+    let mut owned_hooks =
+        OwnedRequestHooks::new(schema, data, extensions, instrumentations, states, started);
     let publisher = Box::pin(async move {
-        let ExecutionRequest {
-            query,
-            operation_name,
-            root_value,
-            data,
-            resolvers,
-            dispatcher,
-            instrumentations,
-            ..
-        } = request;
-        let ast::Definition::Operation(operation) = &document.definitions[index] else {
-            unreachable!("prepare_operation selected an operation definition");
-        };
-        let fragments = index_fragments(&document);
-        let probe = data.get::<__private::IncrementalPathProbe>();
-        let op = OpCtx {
-            schema: &schema,
-            source: Some(&query),
-            document: &document,
-            operation,
-            fragments: &fragments,
-            variables: &variables,
-            data: &data,
-            resolvers: resolvers.as_deref(),
-            instrumentations: &instrumentations,
-            operation_name: operation_name.as_deref(),
-            analysis: &analysis,
-            next_key: AtomicUsize::new(0),
-            general: probe.is_some_and(|p| p.force_general),
-            probe,
-        };
-        publish(&op, &root_value, dispatcher, &out).await;
+        {
+            let ast::Definition::Operation(operation) = &document.definitions[index] else {
+                unreachable!("prepare_operation selected an operation definition");
+            };
+            let fragments = index_fragments(&document);
+            let probe = owned_hooks.data().get::<__private::IncrementalPathProbe>();
+            let instrumentations = owned_hooks.instrumentations();
+            let has_field_wrappers = has_any_field_wrapper(instrumentations);
+            let op = OpCtx {
+                schema: owned_hooks.schema(),
+                source: Some(&query),
+                document: &document,
+                operation,
+                fragments: &fragments,
+                variables: &variables,
+                data: owned_hooks.data(),
+                extensions: owned_hooks.extensions(),
+                resolvers: resolvers.as_deref(),
+                instrumentations,
+                request_states: owned_hooks.states(),
+                has_field_wrappers,
+                operation_name: operation_name.as_deref(),
+                analysis: &analysis,
+                next_key: AtomicUsize::new(0),
+                general: probe.is_some_and(|p| p.force_general),
+                probe,
+            };
+            publish(&op, &root_value, dispatcher, &out).await;
+        }
+        owned_hooks.finish(None);
     });
     ResponseStream::new(IncrementalStream::new(publisher, emitter))
 }

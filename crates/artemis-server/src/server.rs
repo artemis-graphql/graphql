@@ -284,6 +284,9 @@ impl Server {
         let mut exec = ExecutionRequest::new(query);
         exec.operation_name = operation_name;
         exec.variables = variables;
+        if !extensions.is_empty() {
+            exec.extensions = extensions.clone();
+        }
         if has_loaders || !extensions.is_empty() {
             let scope = Arc::new(RequestScope::new(extensions));
             data.insert_arc(Arc::clone(&scope));

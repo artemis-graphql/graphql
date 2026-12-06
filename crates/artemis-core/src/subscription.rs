@@ -74,6 +74,7 @@ use std::future::Future;
 use std::ops::Deref;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 
 use artemis_parser as ast;
@@ -84,10 +85,14 @@ use crate::coerce::coerce_argument_values;
 use crate::dispatch::{BatchDispatcher, DispatchDriver};
 use crate::error::{ErrorLocation, ErrorSink, FieldError, GraphQLError, PathSegment};
 use crate::executor::{
-    ExecutionRequest, ExecutionResponse, OperationEnv, ValueInput, collect_fields,
-    execute_operation, index_fragments, parse_request, prepare_operation,
+    EMPTY_REQUEST_STATES, ExecutionRequest, ExecutionResponse, OperationEnv, ParsedDoc, ValueInput,
+    collect_fields, execute_operation, index_fragments, parse_query_uninstrumented, parse_request,
+    prepare_operation,
 };
-use crate::instrumentation::Instrumentation;
+use crate::instrumentation::{
+    Instrumentation, RequestEndContext, RequestHooks, RequestStates, SubscribeContext,
+    run_subscribe_chain, start_request_mut,
+};
 use crate::map::OrderedMap;
 use crate::resolver::{BoxFuture, RequestData, ResolveContext, ResolverRegistry};
 use crate::sub_plan::{CompiledSubPlan, SourceLocator};
@@ -553,13 +558,17 @@ impl SubscriptionState<'_> {
 /// uncoerced variables, root value) are dropped once the source stream exists.
 struct Subscription<S> {
     schema: S,
-    document: ast::Document,
+    document: ParsedDoc,
     query: String,
     operation_name: Option<String>,
     data: RequestData,
+    extensions: OrderedMap<String, Value>,
     resolvers: Option<Arc<ResolverRegistry>>,
     dispatcher: Option<Arc<dyn BatchDispatcher>>,
     instrumentations: Vec<Arc<dyn Instrumentation>>,
+    request_states: RequestStates,
+    request_started: usize,
+    request_closed: AtomicBool,
     event_scope: Option<Arc<dyn EventScope>>,
     op_index: usize,
     has_fragments: bool,
@@ -586,6 +595,36 @@ impl<S: Deref<Target = Schema>> Subscription<S> {
         &self.query
     }
 
+    fn finish_request(&self, mut response: Option<&mut ExecutionResponse>) {
+        if self.request_started == 0 || self.request_closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        for i in (0..self.request_started).rev() {
+            let ctx = RequestEndContext::new(
+                &self.schema,
+                &self.data,
+                &self.extensions,
+                self.request_states.get(i),
+            );
+            self.instrumentations[i].on_request_end(&ctx, response.as_deref_mut());
+        }
+    }
+
+    fn cancel_request(&self) {
+        if self.request_started == 0 || self.request_closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        for i in (0..self.request_started).rev() {
+            let ctx = RequestEndContext::new(
+                &self.schema,
+                &self.data,
+                &self.extensions,
+                self.request_states.get(i),
+            );
+            self.instrumentations[i].on_request_cancelled(&ctx);
+        }
+    }
+
     /// `MapSourceToResponseEvent` for one event: `ExecuteSubscriptionEvent`
     /// with the event as root value, through the normal executor.
     async fn execute_event(&self, event: Value) -> ExecutionResponse {
@@ -602,12 +641,14 @@ impl<S: Deref<Target = Schema>> Subscription<S> {
             .map(|scope| scope.event_context(&self.data));
         let env = OperationEnv {
             data: scoped.as_ref().map_or(&self.data, |c| &c.data),
+            extensions: &self.extensions,
             resolvers: self.resolvers.as_deref(),
             dispatcher: match &scoped {
                 Some(c) => c.dispatcher.as_ref(),
                 None => self.dispatcher.as_ref(),
             },
             instrumentations: &self.instrumentations,
+            request_states: &self.request_states,
             operation_name: self.operation_name.as_deref(),
         };
         let fragments = if self.has_fragments {
@@ -675,17 +716,29 @@ impl<S: Deref<Target = Schema>> SubscriptionRunner<S> {
             Self::Dynamic(sub) => sub.source_error(error),
         }
     }
+
+    fn finish_request(&self, response: Option<&mut ExecutionResponse>) {
+        if let Self::Dynamic(sub) = self {
+            sub.finish_request(response);
+        }
+    }
+
+    fn cancel_request(&self) {
+        if let Self::Dynamic(sub) = self {
+            sub.cancel_request();
+        }
+    }
 }
 
 /// The response stream of a subscription (`MapSourceToResponseEvent`).
-struct SourceEventMapper<'s, S> {
+struct SourceEventMapper<'s, S: Deref<Target = Schema>> {
     runner: SubscriptionRunner<S>,
     state: SubscriptionState<'s>,
 }
 
-impl<S> Unpin for SourceEventMapper<'_, S> {}
+impl<S: Deref<Target = Schema>> Unpin for SourceEventMapper<'_, S> {}
 
-impl<'s, S> SourceEventMapper<'s, S> {
+impl<'s, S: Deref<Target = Schema>> SourceEventMapper<'s, S> {
     /// Take one step of the lifecycle: `next` turns the current state (taken
     /// by value) into the next one, which must be what the transition table
     /// says. Every state change goes through here.
@@ -796,16 +849,18 @@ where
                         }
                     },
                     Poll::Ready(Some(Err(error))) => {
-                        let response = this.runner.source_error(error);
+                        let mut response = this.runner.source_error(error);
                         this.advance(SubscriptionEvent::SourceFailed, |_| {
                             SubscriptionState::Errored
                         });
+                        this.runner.finish_request(Some(&mut response));
                         return Poll::Ready(Some(response));
                     }
                     Poll::Ready(None) => {
                         this.advance(SubscriptionEvent::SourceCompleted, |_| {
                             SubscriptionState::Completed
                         });
+                        this.runner.finish_request(None);
                         return Poll::Ready(None);
                     }
                 },
@@ -831,16 +886,18 @@ where
     }
 }
 
-impl<S> Drop for SourceEventMapper<'_, S> {
+impl<S: Deref<Target = Schema>> Drop for SourceEventMapper<'_, S> {
     fn drop(&mut self) {
         // Cancellation: dropping the response stream drops the source stream
         // and any in-flight event execution here, before anything else the
-        // subscription holds.
+        // subscription holds (so `on_execute_cancelled` runs before
+        // `on_request_cancelled`).
         self.advance(SubscriptionEvent::Cancel, |s| match s {
             SubscriptionState::Completed => SubscriptionState::Completed,
             SubscriptionState::Errored => SubscriptionState::Errored,
             _ => SubscriptionState::Cancelled,
         });
+        self.runner.cancel_request();
     }
 }
 
@@ -871,23 +928,41 @@ impl<S> Drop for SourceEventMapper<'_, S> {
 /// `schema` is anything that dereferences to a [`Schema`]: `&Schema` (the
 /// stream borrows it) or a shared handle such as `Arc<Schema>` (the stream
 /// is `'static` and can be moved to another task).
-#[allow(clippy::result_large_err)]
+#[allow(clippy::result_large_err, clippy::too_many_lines)]
 pub async fn subscribe<'s, S>(schema: S, request: ExecutionRequest) -> SubscribeResult<'s>
 where
     S: Deref<Target = Schema> + Send + Sync + 's,
 {
-    let document = parse_request(&request)?;
+    if !request.instrumentations.is_empty() {
+        return Box::pin(subscribe_instrumented(schema, request)).await;
+    }
+    let document = parse_query_uninstrumented(&request.query)?;
     let (op_index, variables, has_fragments, source, root_info) = {
-        let prepared = prepare_operation(&schema, &document, Some(&request.query), &request)?;
+        let prepared = prepare_operation(
+            &schema,
+            &document,
+            None,
+            Some(&request.query),
+            &request,
+            false,
+            &EMPTY_REQUEST_STATES,
+        )?;
         if prepared.operation.operation_type != ast::OperationType::Subscription {
             if let Some(analysis) = crate::incremental::analyse(&schema, &prepared, &request.data) {
                 let index = prepared.index;
                 let variables = prepared.variables;
                 return Ok(crate::incremental::response_stream(
-                    schema, request, document, index, variables, analysis,
+                    schema,
+                    request,
+                    ParsedDoc::Owned(document),
+                    index,
+                    variables,
+                    analysis,
+                    RequestStates::None,
+                    0,
                 ));
             }
-            let env = OperationEnv::of(&request);
+            let env = OperationEnv::of(&request, &EMPTY_REQUEST_STATES);
             let response = execute_operation(
                 &schema,
                 &document,
@@ -926,20 +1001,15 @@ where
         query,
         operation_name,
         data,
+        extensions,
         resolvers,
         dispatcher,
         instrumentations,
         event_scope,
         ..
     } = request;
-    // Drop an inactive subscribe-time dispatcher (e.g. a lazy loader scope
-    // from which the subscribe resolver took no loader) so source polls need
-    // no DispatchDriver wrapper.
     let dispatcher = dispatcher.filter(|d| d.is_active());
     let runner = if let Some(plan) = root_info.compiled_plan {
-        // The compiled plan carries all schema indices and error locations and
-        // invokes no resolvers or instrumentation: skip resolver-only event
-        // scopes and drop `data` when no custom event scope needs it.
         let event_scope = event_scope
             .filter(|scope| !scope.resolver_only())
             .map(|scope| Box::new((scope, data)));
@@ -952,13 +1022,17 @@ where
     } else {
         SubscriptionRunner::Dynamic(Arc::new(Subscription {
             schema,
-            document,
+            document: ParsedDoc::Owned(document),
             query,
             operation_name,
             data,
+            extensions,
             resolvers,
             dispatcher,
             instrumentations,
+            request_states: RequestStates::None,
+            request_started: 0,
+            request_closed: AtomicBool::new(true),
             event_scope,
             op_index,
             has_fragments,
@@ -973,6 +1047,372 @@ where
         runner,
         state: SubscriptionState::Created { source },
     }))
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::result_large_err, clippy::too_many_lines)]
+async fn subscribe_instrumented<'s, S>(
+    schema: S,
+    mut request: ExecutionRequest,
+) -> SubscribeResult<'s>
+where
+    S: Deref<Target = Schema> + Send + Sync + 's,
+{
+    enum SetupOutcome {
+        Incremental {
+            document: ParsedDoc,
+            index: usize,
+            variables: OrderedMap<String, Value>,
+            analysis: crate::incremental::Analysis,
+        },
+        Single(ExecutionResponse),
+        Error(ExecutionResponse),
+        Sub {
+            document: ParsedDoc,
+            op_index: usize,
+            variables: OrderedMap<String, Value>,
+            has_fragments: bool,
+            source: EventStream,
+            root_info: RootFieldInfo,
+        },
+    }
+
+    let has_inst = !request.instrumentations.is_empty();
+    let mut states = RequestStates::None;
+    let started = if has_inst {
+        match start_request_mut(&schema, &mut request, &mut states) {
+            Ok(started) => started,
+            Err(response) => {
+                return if response.data.is_some() {
+                    Ok(ResponseStream::once(response))
+                } else {
+                    Err(response)
+                };
+            }
+        }
+    } else {
+        0
+    };
+
+    let outcome = {
+        let request_hooks = has_inst.then(|| {
+            RequestHooks::new(
+                &schema,
+                &request.data,
+                &request.extensions,
+                &request.instrumentations,
+                &states,
+                started,
+            )
+        });
+
+        match parse_request(&schema, &request, &states) {
+            Err(mut response) => {
+                if let Some(h) = request_hooks {
+                    h.finish(Some(&mut response));
+                }
+                SetupOutcome::Error(response)
+            }
+            Ok((document, already_validated)) => {
+                let step = {
+                    match prepare_operation(
+                        &schema,
+                        &document,
+                        document.as_arc(),
+                        Some(&request.query),
+                        &request,
+                        already_validated,
+                        &states,
+                    ) {
+                        Err(response) => Err(response),
+                        Ok(prepared) => {
+                            if prepared.operation.operation_type == ast::OperationType::Subscription
+                            {
+                                let has_fragments = !prepared.fragments.is_empty();
+                                let sub_res = if has_inst {
+                                    create_source_event_stream_instrumented(
+                                        &schema,
+                                        &document,
+                                        &request,
+                                        &states,
+                                        prepared.operation,
+                                        &prepared.fragments,
+                                        &prepared.variables,
+                                    )
+                                    .await
+                                } else {
+                                    create_source_event_stream(
+                                        &schema,
+                                        &request,
+                                        prepared.operation,
+                                        &prepared.fragments,
+                                        &prepared.variables,
+                                    )
+                                    .await
+                                };
+                                sub_res.map(|(source, root_info)| {
+                                    (
+                                        None,
+                                        None,
+                                        Some((
+                                            prepared.index,
+                                            prepared.variables,
+                                            has_fragments,
+                                            source,
+                                            root_info,
+                                        )),
+                                    )
+                                })
+                            } else if let Some(analysis) =
+                                crate::incremental::analyse(&schema, &prepared, &request.data)
+                            {
+                                Ok((
+                                    Some((prepared.index, prepared.variables, analysis)),
+                                    None,
+                                    None,
+                                ))
+                            } else {
+                                let env = OperationEnv::of(&request, &states);
+                                let response = execute_operation(
+                                    &schema,
+                                    &document,
+                                    Some(&request.query),
+                                    prepared.operation,
+                                    &prepared.fragments,
+                                    &prepared.variables,
+                                    &env,
+                                    ValueInput::Borrowed(&request.root_value),
+                                )
+                                .await;
+                                Ok((None, Some(response), None))
+                            }
+                        }
+                    }
+                };
+                match step {
+                    Err(mut response) => {
+                        if let Some(h) = request_hooks {
+                            h.finish(Some(&mut response));
+                        }
+                        SetupOutcome::Error(response)
+                    }
+                    Ok((Some((index, variables, analysis)), _, _)) => {
+                        if let Some(h) = request_hooks {
+                            h.disarm();
+                        }
+                        SetupOutcome::Incremental {
+                            document,
+                            index,
+                            variables,
+                            analysis,
+                        }
+                    }
+                    Ok((_, Some(mut response), _)) => {
+                        if let Some(h) = request_hooks {
+                            h.finish(Some(&mut response));
+                        }
+                        SetupOutcome::Single(response)
+                    }
+                    Ok((_, _, Some((op_index, variables, has_fragments, source, root_info)))) => {
+                        if let Some(h) = request_hooks {
+                            h.disarm();
+                        }
+                        SetupOutcome::Sub {
+                            document,
+                            op_index,
+                            variables,
+                            has_fragments,
+                            source,
+                            root_info,
+                        }
+                    }
+                    Ok((None, None, None)) => unreachable!(),
+                }
+            }
+        }
+    };
+
+    match outcome {
+        SetupOutcome::Error(response) => Err(response),
+        SetupOutcome::Incremental {
+            document,
+            index,
+            variables,
+            analysis,
+        } => Ok(crate::incremental::response_stream(
+            schema, request, document, index, variables, analysis, states, started,
+        )),
+        SetupOutcome::Single(response) => {
+            if response.data.is_some() {
+                Ok(ResponseStream::once(response))
+            } else {
+                Err(response)
+            }
+        }
+        SetupOutcome::Sub {
+            document,
+            op_index,
+            variables,
+            has_fragments,
+            source,
+            root_info,
+        } => {
+            let ExecutionRequest {
+                query,
+                operation_name,
+                data,
+                extensions,
+                resolvers,
+                dispatcher,
+                instrumentations,
+                event_scope,
+                ..
+            } = request;
+            // Drop an inactive subscribe-time dispatcher (e.g. a lazy loader scope
+            // from which the subscribe resolver took no loader) so source polls need
+            // no DispatchDriver wrapper.
+            let dispatcher = dispatcher.filter(|d| d.is_active());
+            let runner = if let Some(plan) = root_info.compiled_plan {
+                // The compiled plan carries all schema indices and error locations and
+                // invokes no resolvers or instrumentation: skip resolver-only event
+                // scopes and drop `data` when no custom event scope needs it.
+                let event_scope = event_scope
+                    .filter(|scope| !scope.resolver_only())
+                    .map(|scope| Box::new((scope, data)));
+                SubscriptionRunner::Compiled {
+                    schema,
+                    plan,
+                    dispatcher,
+                    event_scope,
+                }
+            } else {
+                SubscriptionRunner::Dynamic(Arc::new(Subscription {
+                    schema,
+                    document,
+                    query,
+                    operation_name,
+                    data,
+                    extensions,
+                    resolvers,
+                    dispatcher,
+                    instrumentations,
+                    request_states: states,
+                    request_started: started,
+                    request_closed: AtomicBool::new(false),
+                    event_scope,
+                    op_index,
+                    has_fragments,
+                    variables,
+                    root_field: root_info.root_field,
+                    root_response_name: root_info.root_response_name,
+                    root_location: root_info.root_location,
+                    event_is_value: root_info.event_is_value,
+                }))
+            };
+            Ok(ResponseStream::new(SourceEventMapper {
+                runner,
+                state: SubscriptionState::Created { source },
+            }))
+        }
+    }
+}
+
+/// Instrumented variant of [`create_source_event_stream`] that runs
+/// [`Instrumentation::wrap_subscribe`] around `CreateSourceEventStream`.
+#[allow(clippy::result_large_err, clippy::too_many_arguments)]
+async fn create_source_event_stream_instrumented<'d>(
+    schema: &Schema,
+    document: &'d ast::Document,
+    request: &ExecutionRequest,
+    states: &RequestStates,
+    operation: &'d ast::OperationDefinition,
+    fragments: &HashMap<String, &'d ast::FragmentDefinition>,
+    variables: &OrderedMap<String, Value>,
+) -> Result<(EventStream, RootFieldInfo), ExecutionResponse> {
+    let sub_ctx = SubscribeContext {
+        schema,
+        document,
+        operation_name: request.operation_name.as_deref(),
+        operation,
+        variables,
+        data: &request.data,
+        extensions: &request.extensions,
+        request_state: None,
+    };
+    let root_info_slot = std::sync::Mutex::new(None::<RootFieldInfo>);
+    let root_info_ref = &root_info_slot;
+    let stream = run_subscribe_chain(
+        &request.instrumentations,
+        states,
+        sub_ctx,
+        move || async move {
+            let (stream, info) =
+                create_source_event_stream(schema, request, operation, fragments, variables)
+                    .await?;
+            *root_info_ref
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(info);
+            Ok(stream)
+        },
+    )
+    .await?;
+
+    let root_info = match root_info_slot
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    {
+        Some(info) => info,
+        None => resolve_subscription_root_meta(schema, request, operation, fragments, variables)?,
+    };
+    Ok((stream, root_info))
+}
+
+/// Compute [`RootFieldInfo`] from the subscription AST when `wrap_subscribe`
+/// short-circuited with a custom [`EventStream`] without invoking the default
+/// subscribe resolver.
+#[allow(clippy::result_large_err)]
+fn resolve_subscription_root_meta<'d>(
+    schema: &Schema,
+    request: &ExecutionRequest,
+    operation: &'d ast::OperationDefinition,
+    fragments: &HashMap<String, &'d ast::FragmentDefinition>,
+    variables: &OrderedMap<String, Value>,
+) -> Result<RootFieldInfo, ExecutionResponse> {
+    let source = Some(request.query.as_str());
+    let Some(root_type) = schema.subscription_type() else {
+        return Err(ExecutionResponse::from_errors(vec![GraphQLError::new(
+            "Schema is not configured to execute subscription operation.",
+        )]));
+    };
+    let grouped = collect_fields(
+        schema,
+        fragments,
+        variables,
+        root_type,
+        &[&operation.selection_set],
+    );
+    let Some((response_name, nodes)) = grouped.iter().next() else {
+        return Err(ExecutionResponse::from_errors(vec![
+            GraphQLError::new("The subscription operation selects no root field.")
+                .with_span(source, operation.selection_set.span),
+        ]));
+    };
+    let field_node = nodes[0];
+    let field_name = field_node.name.as_str();
+    let location = source.map(|s| ErrorLocation::from_span(s, field_node.span));
+    let has_field_resolver = |registry: &crate::ResolverRegistry| {
+        registry.get_field(&root_type.name, field_name).is_some()
+    };
+    let event_is_value = !(request.resolvers.as_deref().is_some_and(has_field_resolver)
+        || has_field_resolver(schema.resolvers()));
+    Ok(RootFieldInfo {
+        root_field: field_name.to_owned(),
+        root_response_name: (*response_name).to_owned(),
+        root_location: location,
+        event_is_value,
+        compiled_plan: None,
+    })
 }
 
 struct RootFieldInfo {

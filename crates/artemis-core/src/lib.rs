@@ -64,9 +64,11 @@ pub use executor::{
 };
 pub use incremental::execute_incremental;
 pub use instrumentation::{
-    ExecutionId, ExecutionInfo, FieldInstrumentationContext, FieldTiming,
-    FieldTimingInstrumentation, Instrumentation, MaxComplexityInstrumentation,
-    MaxDepthInstrumentation,
+    ExecuteContext, ExecuteControl, ExecutionId, ExecutionInfo, FieldInstrumentationContext,
+    FieldTiming, FieldTimingInstrumentation, FieldWrapContext, FieldWrapper, Instrumentation,
+    MaxComplexityInstrumentation, MaxDepthInstrumentation, NextExecute, NextField, NextParse,
+    NextSubscribe, NextValidate, ParseContext, ParseResult, RequestAction, RequestContext,
+    RequestEndContext, SubscribeContext, ValidateContext, ValidateResult,
 };
 pub use json::JsonError;
 pub use map::OrderedMap;

@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use artemis_parser as ast;
 
@@ -46,6 +47,37 @@ impl<'a> ResolveFuture<'a> {
         F: Future<Output = Result<Value, FieldError>> + Send + 'a,
     {
         Self::Pending(Box::pin(fut))
+    }
+
+    /// Transform the resolved result synchronously when already ready, or after
+    /// the inner future completes when pending.
+    #[inline]
+    pub fn map<F>(self, f: F) -> Self
+    where
+        F: FnOnce(Result<Value, FieldError>) -> Result<Value, FieldError> + Send + 'a,
+    {
+        match self {
+            Self::Ready(res) => Self::Ready(f(res)),
+            Self::Pending(fut) => Self::Pending(Box::pin(async move { f(fut.await) })),
+        }
+    }
+}
+
+impl Future for ResolveFuture<'_> {
+    type Output = Result<Value, FieldError>;
+
+    #[inline]
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        match this {
+            Self::Ready(_) => {
+                let Self::Ready(res) = std::mem::replace(this, Self::Ready(Ok(Value::Null))) else {
+                    unreachable!()
+                };
+                Poll::Ready(res)
+            }
+            Self::Pending(fut) => fut.as_mut().poll(cx),
+        }
     }
 }
 

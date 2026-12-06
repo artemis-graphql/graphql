@@ -132,3 +132,154 @@ assert!(matches!(resolvers, Some(Value::List(l)) if l.len() == 1));
 The same hook can block introspection, which has no switch of its own:
 push an error from `on_validate_end` when the document selects `__schema`
 or `__type`.
+
+## Wrapping phases, short-circuiting and per-request state
+
+Beyond observing hooks, `Instrumentation` can wrap, replace, or
+short-circuit every phase of a request, and attach per-request state
+without a global map keyed by `ExecutionId`:
+
+| Phase | Hook | What it can do |
+|---|---|---|
+| Request | `on_request_start` / `on_request_end` / `on_request_cancelled` | Read/mutate `query`, `operation_name`, `variables`, `extensions`, `data`, `validate`; attach per-request state (`ctx.set_state`); short-circuit with `RequestAction::Respond`; attach response `extensions` at request end (including on errors). |
+| Parse | `wrap_parse(ctx, next) -> ParseResult` | Supply an `Arc<ast::Document>` via `ParseResult::parsed` (skip parsing) or `ParseResult::validated` (skip parsing and validation), or wrap `next.run(ctx)`. |
+| Validate | `wrap_validate(ctx, next) -> ValidateResult` | Wrap, replace, or skip validation; read `ctx.document_arc()` on a cache miss to store a validated `Arc<ast::Document>` after all inner validators (including depth/complexity limits) succeed. |
+| Subscribe | `wrap_subscribe(ctx, next)` | Wrap, replace, or short-circuit `CreateSourceEventStream` for subscription operations. Each event then runs through the execute and field hooks. |
+| Execute | `wrap_execute(ctx, next) -> ExecuteControl` | Return `ExecuteControl::Continue` (zero future allocation), `ExecuteControl::Respond` (short-circuit immediately), or `ExecuteControl::future` to run async code around `next.run(ctx).await` and transform the response. |
+| Field | `field_wrapper() -> Option<&dyn FieldWrapper>` | Wrap, replace, or short-circuit individual field resolvers (custom, default, and introspection) synchronously or asynchronously via `ResolveFuture`. |
+
+### Composition order and guarantees
+
+- **Onion order.** Multiple instrumentations compose in registration order:
+  the first registered is outermost and the last is innermost (closest to
+  the parser, validator, subscribe resolver, executor, or field resolver).
+  Entering a phase (`on_*_start`, code before `next`) runs outer-to-inner;
+  exiting (`on_*_end`, `on_*_cancelled`, code after `next`) runs
+  inner-to-outer.
+- **Short-circuiting.** Returning `RequestAction::Respond`, skipping
+  `next` in `wrap_*`, or returning `ExecuteControl::Respond` skips all
+  inner instrumentations and the core phase while still closing outer
+  instrumentations that already entered.
+- **Pairing under cancellation.** For every instrumentation whose
+  `on_request_start` returned `RequestAction::Continue`, exactly one of
+  `on_request_end` and `on_request_cancelled` runs (including when a
+  future is dropped, a resolver panics, or a streaming `ResponseStream`
+  from `subscribe` or `execute_incremental` is dropped before completion —
+  even before its first poll). Likewise, every `on_execute_start` is closed
+  by exactly one of `on_execute_end` and `on_execute_cancelled`, inner to
+  outer (`on_execute_cancelled` before `on_request_cancelled`).
+- **Fast paths.** A server with no instrumentation takes the zero-overhead
+  fast path. Observing-only instrumentations (returning `None` from
+  `field_wrapper()` and `ExecuteControl::Continue` from `wrap_execute`)
+  keep the executor on its allocation-free observing path without
+  constructing `ResolveContext` for default fields or boxing execution
+  futures.
+
+The example below combines per-request state, `on_request_start`
+short-circuiting, `wrap_parse`/`wrap_validate` caching, and a
+`FieldWrapper`:
+
+```rust
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+use std::time::Instant;
+
+use artemis_core::{
+    ExecutionResponse, FieldError, FieldWrapContext, FieldWrapper, GraphQLError,
+    Instrumentation, NextField, NextParse, NextValidate, ParseContext, ParseResult,
+    RequestAction, RequestContext, RequestEndContext, ResolveFuture, ValidateContext,
+    ValidateResult, Value,
+};
+use artemis_parser::Document;
+use artemis_server::Server;
+use artemis_test::{ExpectedError, Tester};
+
+struct RequestStart(Instant);
+
+#[derive(Default)]
+struct CacheAndGuard {
+    docs: RwLock<HashMap<String, Arc<Document>>>,
+}
+
+impl FieldWrapper for CacheAndGuard {
+    fn wrap_field<'a>(
+        &'a self,
+        ctx: FieldWrapContext<'a>,
+        next: NextField<'a>,
+    ) -> ResolveFuture<'a> {
+        if ctx.resolve.field_def.name == "secret" {
+            return ResolveFuture::Ready(Err(FieldError::new("forbidden")));
+        }
+        next.resolve(ctx)
+    }
+}
+
+impl Instrumentation for CacheAndGuard {
+    fn on_request_start(&self, ctx: &mut RequestContext<'_>) -> RequestAction {
+        if ctx.query().trim().is_empty() {
+            return RequestAction::Respond(ExecutionResponse::from_errors(vec![
+                GraphQLError::new("empty query"),
+            ]));
+        }
+        ctx.set_state(RequestStart(Instant::now()));
+        RequestAction::Continue
+    }
+
+    fn wrap_parse<'a>(&'a self, ctx: ParseContext<'a>, next: NextParse<'a>) -> ParseResult {
+        if let Some(doc) = self.docs.read().unwrap().get(ctx.source) {
+            return ParseResult::validated(Arc::clone(doc));
+        }
+        next.run(ctx)
+    }
+
+    fn wrap_validate<'a>(
+        &'a self,
+        ctx: ValidateContext<'a>,
+        next: NextValidate<'a>,
+    ) -> ValidateResult {
+        let res = next.run(ctx);
+        if res.is_ok() {
+            if let (Some(src), Some(doc)) = (ctx.source, ctx.document_arc()) {
+                self.docs.write().unwrap().insert(src.to_owned(), Arc::clone(doc));
+            }
+        }
+        res
+    }
+
+    fn field_wrapper(&self) -> Option<&dyn FieldWrapper> {
+        Some(self)
+    }
+
+    fn on_request_end(
+        &self,
+        ctx: &RequestEndContext<'_>,
+        response: Option<&mut ExecutionResponse>,
+    ) {
+        if let (Some(started), Some(resp)) = (ctx.state::<RequestStart>(), response) {
+            let elapsed_ns = i64::try_from(started.0.elapsed().as_nanos()).unwrap_or(i64::MAX);
+            resp.extensions.insert("elapsedNs".to_owned(), Value::Int(elapsed_ns));
+        }
+    }
+}
+
+let server = Server::builder()
+    .sdl("type Query { hello: String! secret: String }")
+    .query("hello", |_| Ok("world"))
+    .query("secret", |_| Ok(Some("hidden")))
+    .instrumentation(CacheAndGuard::default())
+    .build()
+    .unwrap();
+let tester = Tester::new(server);
+
+let r = tester.execute_blocking("{ hello }");
+r.assert_ok();
+assert!(r.response().extensions.get("elapsedNs").is_some());
+
+tester
+    .execute_blocking("")
+    .assert_request_error()
+    .assert_error(ExpectedError::message("empty query"));
+tester
+    .execute_blocking("{ secret }")
+    .assert_error(ExpectedError::message("forbidden"));
+```
