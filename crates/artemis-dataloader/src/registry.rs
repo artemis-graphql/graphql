@@ -55,6 +55,8 @@ impl LoaderRegistry {
     ///
     /// If a loader with the same `(K, L)` was previously registered by type, it is
     /// replaced.
+    /// If the replaced loader was its last handle, keys still queued on it are
+    /// aborted (see [`DataLoader`]).
     pub fn register<K, L>(&mut self, loader: DataLoader<K, L>) -> &mut Self
     where
         K: Eq + Hash + Clone + Send + Sync + 'static,
@@ -85,6 +87,8 @@ impl LoaderRegistry {
     /// multiple loaders sharing the same `(K, L)` types).
     ///
     /// If a loader with the same name was previously registered, it is replaced.
+    /// If the replaced loader was its last handle, keys still queued on it are
+    /// aborted (see [`DataLoader`]).
     pub fn register_named<K, L>(
         &mut self,
         name: impl Into<String>,
