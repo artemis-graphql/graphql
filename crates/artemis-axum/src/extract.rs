@@ -1,15 +1,34 @@
 //! [`GraphQLRequest`]: an axum extractor for GraphQL-over-HTTP requests.
 
-use artemis_server::{DocumentCache, Request, Server};
+use artemis_server::{
+    DocumentCache, FEDERATED_TRACING_HEADER_NAME, FederatedTraceRequest, Request, Server,
+};
 use axum::extract::FromRequest;
 use bytes::Bytes;
-use http::{Method, StatusCode};
+use http::{HeaderMap, Method, StatusCode};
 
 use crate::format::ResponseFormat;
 use crate::lifecycle::{Delivery, Event, Failure, MethodKind, Reply, Selection, Stage, negotiate};
 use crate::params::{self, Params};
 use crate::rejection::GraphQLRejection;
 use crate::response::GraphQLResponse;
+
+/// Parse the `apollo-federation-include-trace` HTTP header into a typed
+/// [`artemis_server::FederatedTraceRequest`] context value.
+///
+/// [`crate::GraphQL`] attaches this to every request automatically when
+/// federated tracing is enabled on the server
+/// ([`artemis_server::ServerBuilder::federated_tracing`]). Use this helper in
+/// custom handlers built on [`GraphQLRequest`] (or when registering
+/// `FederatedTracingInstrumentation` manually via
+/// [`artemis_server::ServerBuilder::instrumentation`]).
+#[inline]
+pub fn federated_trace_request(headers: &HeaderMap) -> Option<FederatedTraceRequest> {
+    headers
+        .get(FEDERATED_TRACING_HEADER_NAME)
+        .and_then(|v| v.to_str().ok())
+        .and_then(FederatedTraceRequest::from_header_value)
+}
 
 /// Decode a GET (or HEAD) request's parameters, rejecting mutations
 /// (`405`).

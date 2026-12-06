@@ -17,8 +17,12 @@ repository rather than run as published. Read them with this page in mind.
   where `rover` is installed:
   `cargo test -p artemis-example-subgraph --test end_to_end -- --ignored`.
 - **The Apollo subgraph compatibility suite** was ported as in-process checks
-  of its `products` subgraph. It was not run as the real harness. `ftv1`
-  inline tracing is not implemented (#16).
+  of its `products` subgraph. It was not run as the real harness (#16).
+- **Federated tracing (`ftv1`) and OpenTelemetry** have been verified in
+  process against `reports.proto` (using independent `prost` and `base64`
+  decoders) and `opentelemetry_sdk`'s `InMemorySpanExporter`, plus end-to-end
+  through `artemis-axum`. They have not been run against a real Apollo Router,
+  Apollo Studio, or a live OTLP collector.
 - **Composition-only rules are out of scope.** `@external` is enforced only
   on top-level `@requires` / `@provides` fields, and only in Federation 2
   (#16).

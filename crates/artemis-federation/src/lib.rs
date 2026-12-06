@@ -63,6 +63,7 @@ pub mod field_set;
 pub mod link;
 pub mod spec;
 pub mod subgraph;
+pub mod tracing;
 pub mod transform;
 mod validate;
 
@@ -76,6 +77,11 @@ pub use field_set::{FieldSet, FieldSetSelection, FieldSetUsage};
 pub use link::{Link, LinkImport, LinkPurpose, LinkUrl, Links, Version};
 pub use spec::{FederationDirective, FederationSpec, FederationType};
 pub use subgraph::{Subgraph, SubgraphBuilder};
+pub use tracing::{
+    ErrorTransformFn, FEDERATED_TRACING_EXTENSION_KEY, FEDERATED_TRACING_HEADER_NAME,
+    FEDERATED_TRACING_HEADER_VALUE, FederatedTraceRequest, FederatedTracingErrors,
+    FederatedTracingInstrumentation, FederatedTracingOptions, ShouldTraceFn,
+};
 pub use transform::{
     EntityKey, EntityKind, EntityType, SubgraphMetadata, TransformedSubgraph, transform,
     transform_sdl,

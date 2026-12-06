@@ -81,6 +81,9 @@ quote = "1"
 syn = { version = "2", default-features = false, features = ["parsing", "printing", "full", "clone-impls"] }
 # Compile-fail UI tests for macro diagnostics (dev-only).
 trybuild = "1"
+# Independent decoders for `ftv1` protobuf+base64 verification tests (dev-only).
+base64 = "0.22"
+prost = "0.14"
 criterion = { version = "0.5", features = ["html_reports"] }
 hdrhistogram = "7.5"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }

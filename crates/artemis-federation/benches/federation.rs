@@ -17,11 +17,14 @@
 mod support;
 
 use std::hint::black_box;
+use std::sync::Arc;
 
 use artemis_bench::corpora::federation::{BATCH_SIZES, ENTITIES_QUERY, EntityMix, PRODUCTS_SDL};
 use artemis_bench::corpora::graphql;
 use artemis_core::{ExecutionRequest, execute_document};
-use artemis_federation::{SubgraphBuilder, transform_sdl};
+use artemis_federation::{
+    FederatedTraceRequest, FederatedTracingInstrumentation, SubgraphBuilder, transform_sdl,
+};
 use artemis_parser::parse;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 
@@ -106,5 +109,54 @@ fn bench_entities(c: &mut Criterion) {
     }
 }
 
-criterion_group!(benches, bench_transform, bench_service, bench_entities);
+fn bench_ftv1(c: &mut Criterion) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let subgraph = support::products_subgraph();
+    let doc = parse(ENTITIES_QUERY).into_result().unwrap();
+    let tracer = Arc::new(FederatedTracingInstrumentation::new());
+
+    let mut group = c.benchmark_group("ftv1/entities_mixed_100");
+    group.throughput(Throughput::Elements(100));
+
+    let req_absent = support::entities_request(100, EntityMix::MixedTypes)
+        .with_shared_instrumentations(Arc::from([
+            tracer.clone() as Arc<dyn artemis_core::Instrumentation>
+        ]));
+    group.bench_function("header_absent", |b| {
+        b.iter(|| {
+            rt.block_on(async {
+                let resp = execute_document(subgraph.schema(), &doc, &req_absent).await;
+                debug_assert!(resp.extensions.get("ftv1").is_none());
+                black_box(resp)
+            })
+        });
+    });
+
+    let req_present = support::entities_request(100, EntityMix::MixedTypes)
+        .with_data(FederatedTraceRequest::Ftv1)
+        .with_shared_instrumentations(Arc::from(
+            [tracer as Arc<dyn artemis_core::Instrumentation>],
+        ));
+    group.bench_function("header_present", |b| {
+        b.iter(|| {
+            rt.block_on(async {
+                let resp = execute_document(subgraph.schema(), &doc, &req_present).await;
+                debug_assert!(resp.extensions.get("ftv1").is_some());
+                black_box(resp)
+            })
+        });
+    });
+
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    bench_transform,
+    bench_service,
+    bench_entities,
+    bench_ftv1
+);
 criterion_main!(benches);

@@ -159,9 +159,10 @@ where
         Error(ExecutionResponse),
     }
 
-    let has_request = !request.instrumentations.is_empty()
-        && active_phases(&request.instrumentations).contains(InstrumentationPhases::REQUEST);
-    let mut states = RequestStates::None;
+    let has_request = request.has_instrumentations()
+        && active_phases(request.effective_instrumentations())
+            .contains(InstrumentationPhases::REQUEST);
+    let mut states = RequestStates::EMPTY;
     let started = if has_request {
         match start_request_mut(&schema, &mut request, &mut states) {
             Ok(started) => started,
@@ -176,14 +177,17 @@ where
     } else {
         0
     };
+    let has_active_request = has_request
+        && crate::instrumentation::active_phases_for(request.effective_instrumentations(), &states)
+            .contains(InstrumentationPhases::REQUEST);
 
     let branch = {
-        let request_hooks = has_request.then(|| {
+        let request_hooks = has_active_request.then(|| {
             RequestHooks::new(
                 &schema,
                 &request.data,
                 &request.extensions,
-                &request.instrumentations,
+                request.effective_instrumentations(),
                 &states,
                 started,
             )
@@ -307,7 +311,7 @@ pub(crate) fn analyse(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn response_stream<'s, S>(
     schema: S,
-    request: ExecutionRequest,
+    mut request: ExecutionRequest,
     document: ParsedDoc,
     index: usize,
     variables: OrderedMap<String, Value>,
@@ -320,6 +324,7 @@ where
 {
     let emitter = Emitter::new();
     let out = emitter.clone();
+    let owned_instrumentations = request.take_owned_instrumentations();
     let ExecutionRequest {
         query,
         operation_name,
@@ -328,14 +333,19 @@ where
         extensions,
         resolvers,
         dispatcher,
-        instrumentations,
         ..
     } = request;
     // Construct the owned request-lifecycle guard *before* `async move` so
     // even dropping the `ResponseStream` before its first poll runs
     // `on_request_cancelled`.
-    let mut owned_hooks =
-        OwnedRequestHooks::new(schema, data, extensions, instrumentations, states, started);
+    let mut owned_hooks = OwnedRequestHooks::new(
+        schema,
+        data,
+        extensions,
+        owned_instrumentations,
+        states,
+        started,
+    );
     let publisher = Box::pin(async move {
         {
             let ast::Definition::Operation(operation) = &document.definitions[index] else {
@@ -344,15 +354,17 @@ where
             let fragments = index_fragments(&document);
             let probe = owned_hooks.data().get::<__private::IncrementalPathProbe>();
             let raw_insts = owned_hooks.instrumentations();
+            let active = crate::instrumentation::active_phases_for(raw_insts, owned_hooks.states());
             let instrumentations: &[_] = if !raw_insts.is_empty()
-                && active_phases(raw_insts)
+                && active
                     .intersects(InstrumentationPhases::EXECUTE.union(InstrumentationPhases::FIELD))
             {
                 raw_insts
             } else {
                 &[]
             };
-            let has_field_wrappers = has_any_field_wrapper(instrumentations);
+            let has_field_hooks = active.contains(InstrumentationPhases::FIELD);
+            let has_field_wrappers = has_any_field_wrapper(instrumentations, owned_hooks.states());
             let op = OpCtx {
                 schema: owned_hooks.schema(),
                 source: Some(&query),
@@ -365,6 +377,7 @@ where
                 resolvers: resolvers.as_deref(),
                 instrumentations,
                 request_states: owned_hooks.states(),
+                has_field_hooks,
                 has_field_wrappers,
                 operation_name: operation_name.as_deref(),
                 analysis: &analysis,

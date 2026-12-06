@@ -124,7 +124,11 @@ pub use artemis_core::{
     DEFAULT_DOCUMENT_CACHE_MAX_ENTRIES, DEFAULT_MAX_DEPTH, DocumentCache, DocumentCacheConfig,
     DocumentCacheStats, DocumentKey, FieldError, OrderedMap, PathSegment, Value, parse_sha256_hex,
 };
-pub use artemis_federation::Representation;
+pub use artemis_federation::{
+    FEDERATED_TRACING_EXTENSION_KEY, FEDERATED_TRACING_HEADER_NAME, FEDERATED_TRACING_HEADER_VALUE,
+    FederatedTraceRequest, FederatedTracingErrors, FederatedTracingInstrumentation,
+    FederatedTracingOptions, Representation,
+};
 pub use builder::{FederationMode, ResolverRequirements, ServerBuilder};
 pub use context::{Ctx, EntityCtx};
 pub use diagnostics::{BuildError, Diagnostic, DiagnosticCode};
