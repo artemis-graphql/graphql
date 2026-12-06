@@ -9,7 +9,8 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+# The oldest toolchain CI checks (the `msrv` job): let-chains need 1.88.
+rust-version = "1.88"
 # License TBD (see plan.md; MIT OR Apache-2.0 is the Rust default).
 repository = "https://github.com/artemis-graphql/artemis"
 

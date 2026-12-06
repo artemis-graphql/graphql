@@ -721,13 +721,13 @@ pub mod json {
             while out.len() - start < target {
                 out.push_str(WORDS[(rng.next_u64() % 12) as usize]);
                 out.push(' ');
-                if i % 4 == 0 && rng.next_u64() % 6 == 0 {
+                if i % 4 == 0 && rng.next_u64().is_multiple_of(6) {
                     out.push_str(
                         ["\\\"", "\\n", "\\\\", "\\u00e9", "\\ud83d\\ude00"]
                             [(rng.next_u64() % 5) as usize],
                     );
                 }
-                if i % 5 == 0 && rng.next_u64() % 6 == 0 {
+                if i % 5 == 0 && rng.next_u64().is_multiple_of(6) {
                     out.push_str("café ✓ ");
                 }
             }
