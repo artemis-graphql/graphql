@@ -5,6 +5,15 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
+readme = "README.md"
+keywords = ["graphql", "testing", "federation", "axum"]
+categories = ["development-tools::testing"]
+# The benches need the unpublished `artemis-bench` crate.
+exclude = ["benches/"]
+
+# Document the optional modules (`ws`, `graphiql`, `http`, the macros).
+[package.metadata.docs.rs]
+all-features = true
 
 [lints]
 workspace = true
@@ -38,7 +47,9 @@ ws = [
 artemis-core = { workspace = true }
 artemis-parser = { workspace = true }
 artemis-server = { workspace = true }
-artemis-axum = { workspace = true, optional = true, default-features = false }
+# Not inherited: the workspace entry keeps default features, which an
+# inheriting dependency cannot turn off.
+artemis-axum = { path = "../artemis-axum", version = "0.1.0", optional = true, default-features = false }
 axum = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
 futures-core = { workspace = true, optional = true }

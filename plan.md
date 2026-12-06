@@ -223,9 +223,7 @@ batches), allocation counters, and percentile-reporting helpers.
 7. **Subscriptions and incremental delivery.** Streams in core, WebSocket and
    SSE in the transport, then `@defer` and `@stream`, extending the core and
    axum harnesses for streaming frame latency and throughput.
-8. **Polish.** `artemis-test`, head-to-head comparative benchmarks against
-   `async-graphql`, `juniper` and JVM baselines using the shared corpora,
-   documentation, first publish.
+8. **Polish.** `artemis-test`, documentation, first publish.
 
 ## Principles
 

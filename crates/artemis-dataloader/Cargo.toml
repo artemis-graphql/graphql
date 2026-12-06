@@ -4,6 +4,12 @@ description = "Runtime-agnostic GraphQL DataLoader with batching, deduplication,
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["graphql", "dataloader", "batching", "cache"]
+categories = ["caching", "asynchronous"]
+# The benches need the unpublished `artemis-bench` crate.
+exclude = ["benches/"]
 
 [lints]
 workspace = true
