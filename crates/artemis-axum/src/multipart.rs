@@ -6,8 +6,8 @@
 //! The format is the GraphQL-over-HTTP incremental delivery RFC's
 //! (`rfcs/IncrementalDelivery.md` in `graphql/graphql-over-http`, as
 //! implemented by graphql-helix / GraphQL Yoga and read by Apollo Client's
-//! and Relay's multipart parsers; written from memory of those, not from a
-//! fetched copy): `Content-Type: multipart/mixed; boundary="-"`; every
+//! and Relay's multipart parsers; first written from memory of those, then
+//! checked against the RFC text quoted below): `Content-Type: multipart/mixed; boundary="-"`; every
 //! payload is a part preceded by the delimiter `\r\n---` and carrying
 //! `Content-Type: application/json; charset=utf-8`; the body ends with the
 //! close delimiter `\r\n-----\r\n`:

@@ -10,7 +10,10 @@
 //!   JSON-encoded). Mutations over GET are refused with
 //!   `405 Method Not Allowed`.
 //! - **Content negotiation** between `application/graphql-response+json`
-//!   and legacy `application/json` ([`ResponseFormat`]). A response with
+//!   and legacy `application/json` ([`ResponseFormat`]), plus
+//!   `text/event-stream` (feature `sse`, see [Subscriptions](#subscriptions))
+//!   and `multipart/mixed` (see [`GraphQL`]'s incremental delivery
+//!   section). A response with
 //!   `data` is `200` in the negotiated type; a request error (unparsable or
 //!   invalid document, unknown operation, variables that fail coercion —
 //!   the response has no `data`) is `400` under both, labelled
@@ -103,8 +106,9 @@
 //!   event per result, then `complete`, with keep-alive comments
 //!   ([`GraphQL::sse_keep_alive`]). Any operation can be streamed (a query
 //!   or mutation is one `next`); dropping the connection drops the stream,
-//!   and a `Shutdown` given to `GraphQL::shutdown` ends every stream with
-//!   `complete` so that a graceful server shutdown can finish. Only an exact `text/event-stream` range selects it, so other clients
+//!   and a `Shutdown` given to `GraphQL::shutdown` (feature `sse`) ends
+//!   every stream with `complete` so that a graceful server shutdown can
+//!   finish. Only an exact `text/event-stream` range selects it, so other clients
 //!   are unaffected; [`GraphQL::sse`] turns it off. Single connection mode
 //!   is not implemented.
 //! - **WebSocket** (feature `ws`, off by default like axum's own): mount
@@ -151,8 +155,16 @@
 //! `text/event-stream`) a subscription sent over `POST` or `GET` is answered
 //! at once with a request error (`400`, `application/graphql-response+json`,
 //! message `artemis_core::SUBSCRIPTION_NEEDS_STREAM`): `Server::execute`
-//! refuses it before any subscribe resolver runs. Incremental delivery
-//! (`@defer` / `@stream`, multipart) is not implemented.
+//! refuses it before any subscribe resolver runs.
+//!
+//! # Incremental delivery
+//!
+//! With `ServerBuilder::incremental_delivery(true)` on the server, a query
+//! or mutation using `@defer` or `@stream` is answered with a
+//! `multipart/mixed` body when its `Accept` lists `multipart/mixed`
+//! ([`GraphQL::multipart`], on by default), with one `next` event per
+//! payload over SSE, and with the complete, merged result otherwise (see
+//! [`GraphQL`]).
 //!
 //! [axum]: https://docs.rs/axum
 //! [GraphQL-over-HTTP]: https://graphql.github.io/graphql-over-http/draft/

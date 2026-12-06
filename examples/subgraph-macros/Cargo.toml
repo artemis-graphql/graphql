@@ -25,9 +25,11 @@ tokio = { workspace = true, features = ["net", "signal"] }
 
 [dev-dependencies]
 artemis-core = { workspace = true }
+artemis-test = { workspace = true, features = ["ws"] }
 bytes = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true, features = ["client", "http1"] }
 hyper-util = { workspace = true, features = ["client-legacy", "http1", "tokio"] }
 futures-util = { workspace = true }
+http = { workspace = true }
 tokio-tungstenite = { workspace = true }

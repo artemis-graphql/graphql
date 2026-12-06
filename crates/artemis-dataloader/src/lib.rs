@@ -7,7 +7,7 @@
 //! # Core concepts
 //!
 //! - [`BatchLoader`]: trait implemented by data sources to fetch a batch of keys at once,
-//!   returning a `HashMap<K, Value>`.
+//!   returning a `HashMap<K, Self::Value>`.
 //! - [`DataLoader`]: per-request handle with [`DataLoader::load`], [`DataLoader::load_many`],
 //!   [`DataLoader::prime`], [`DataLoader::clear`], and [`DataLoader::dispatch`].
 //! - [`LoaderConfig`]: configures caching, in-batch deduplication, error caching, and
@@ -21,6 +21,38 @@
 //! a [`LoadFuture`] that resolves once [`DataLoader::dispatch`] (or
 //! [`LoaderRegistry::dispatch_all`]) executes the queued batch. Cache hits resolve
 //! immediately on the first poll without touching the queue.
+//!
+//! # Example
+//!
+//! ```
+//! use std::collections::HashMap;
+//! use std::future::Future;
+//!
+//! use artemis_dataloader::{BatchLoader, DataLoader};
+//!
+//! struct Squares;
+//!
+//! impl BatchLoader<u64> for Squares {
+//!     type Value = u64;
+//!     type Error = std::convert::Infallible;
+//!
+//!     fn load(&self, keys: &[u64]) -> impl Future<Output = Result<HashMap<u64, u64>, Self::Error>> + Send {
+//!         std::future::ready(Ok(keys.iter().map(|&k| (k, k * k)).collect()))
+//!     }
+//! }
+//!
+//! let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+//! let loader = DataLoader::new(Squares);
+//! // Loading only queues the keys (deduplicated)...
+//! let (a, b, again) = (loader.load(3), loader.load(4), loader.load(3));
+//! assert_eq!(loader.pending_count(), 2);
+//! // ...one dispatch sends them in one batch...
+//! assert_eq!(rt.block_on(loader.dispatch()), 2);
+//! // ...and every future is then ready.
+//! assert_eq!(rt.block_on(a).unwrap(), Some(9));
+//! assert_eq!(rt.block_on(b).unwrap(), Some(16));
+//! assert_eq!(rt.block_on(again).unwrap(), Some(9));
+//! ```
 
 mod hash;
 mod join;

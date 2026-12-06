@@ -80,7 +80,7 @@ impl SubgraphBuilder {
         self
     }
 
-    /// Build from the result of [`transform`](crate::transform) instead of
+    /// Build from the result of [`transform`](fn@crate::transform) instead of
     /// transforming SDL at build time, for callers that need the
     /// [`SubgraphMetadata`] before building (for example to check their
     /// own registrations against the entities) and would otherwise run the

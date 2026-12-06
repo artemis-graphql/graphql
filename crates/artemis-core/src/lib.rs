@@ -8,7 +8,10 @@
 //!
 //! [`execute`] answers queries and mutations with one response;
 //! [`subscribe`] answers subscriptions with a [`ResponseStream`] of responses,
-//! one per source event (see the [`subscription`] module).
+//! one per source event (see the [`subscription`] module);
+//! [`execute_incremental`] answers queries and mutations using `@defer` and
+//! `@stream` (opt-in with [`SchemaBuilder::incremental_delivery`]) with a
+//! stream of incremental payloads (see the [`incremental`] module).
 //!
 //! # Example
 //!

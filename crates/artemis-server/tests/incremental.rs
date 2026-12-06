@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use artemis_dataloader::BatchLoader;
 use artemis_server::stream;
 use artemis_server::{DiagnosticCode, Error, Request, Server, ServerBuilder, Value};
+use artemis_test::{TestResponse, Tester, block_on};
 use common::{build_err, message, problems};
 
 const SDL: &str = r"
@@ -98,22 +99,20 @@ fn builder(calls: &Arc<AtomicUsize>) -> ServerBuilder {
         })
 }
 
-fn rt() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap()
-}
-
+/// Every payload of `query` as JSON (or the request error).
 async fn collect(server: &Server, query: &str) -> Vec<String> {
-    match server.execute_incremental(Request::new(query)).await {
-        Err(response) => vec![response.to_json_string()],
-        Ok(mut stream) => {
-            let mut out = Vec::new();
-            while let Some(payload) = stream.next().await {
-                out.push(payload.to_json_string());
-            }
-            out
-        }
+    match Tester::new(server.clone())
+        .query(query)
+        .execute_incremental()
+        .await
+    {
+        Err(response) => vec![response.json()],
+        Ok(stream) => stream
+            .collect()
+            .await
+            .iter()
+            .map(TestResponse::json)
+            .collect(),
     }
 }
 
@@ -121,7 +120,7 @@ async fn collect(server: &Server, query: &str) -> Vec<String> {
 fn deferred_fields_load_through_the_request_scope_until_the_last_payload() {
     let calls = Arc::new(AtomicUsize::new(0));
     let server = builder(&calls).build().unwrap();
-    let payloads = rt().block_on(collect(
+    let payloads = block_on(collect(
         &server,
         "{ user(id: 1) { name ... @defer { bio friends { name ... @defer { bio } } } } }",
     ));
@@ -143,12 +142,12 @@ fn execute_returns_the_merged_result_and_subscribe_streams() {
     let server = builder(&calls).build().unwrap();
     let query =
         "{ user(id: 2) { name ... @defer { bio } } numbers(to: 3) @stream(initialCount: 1) }";
-    let merged = rt().block_on(server.execute(Request::new(query)));
+    let merged = block_on(server.execute(Request::new(query)));
     assert_eq!(
         merged.to_json_string(),
         r#"{"data":{"user":{"name":"user 2","bio":"bio 2"},"numbers":[1,2,3]}}"#
     );
-    let streamed: Vec<String> = rt().block_on(async {
+    let streamed: Vec<String> = block_on(async {
         let mut stream = server.subscribe(Request::new(query)).await.unwrap();
         let mut out = Vec::new();
         while let Some(p) = stream.next().await {
@@ -169,13 +168,24 @@ fn execute_returns_the_merged_result_and_subscribe_streams() {
             r#"{"completed":[{"id":"1"}],"hasNext":false}"#,
         ]
     );
+    // The payloads add up to `execute`'s result.
+    let incremental = block_on(async {
+        Tester::new(server.clone())
+            .query(query)
+            .execute_incremental()
+            .await
+            .unwrap()
+            .collect_incremental()
+            .await
+    });
+    assert_eq!(incremental.merged().response(), &merged);
 }
 
 #[test]
 fn errors_in_subsequent_payloads_are_mapped_and_masked() {
     let calls = Arc::new(AtomicUsize::new(0));
     let server = builder(&calls).build().unwrap();
-    let payloads = rt().block_on(collect(
+    let payloads = block_on(collect(
         &server,
         "{ user(id: 1) { id } ... @defer { secret } broken @stream }",
     ));
@@ -199,7 +209,7 @@ fn errors_in_subsequent_payloads_are_mapped_and_masked() {
 fn list_streams_are_collected_without_stream() {
     let calls = Arc::new(AtomicUsize::new(0));
     let server = builder(&calls).build().unwrap();
-    let response = rt().block_on(server.execute(Request::new("{ numbers(to: 4) }")));
+    let response = block_on(server.execute(Request::new("{ numbers(to: 4) }")));
     assert_eq!(
         response.to_json_string(),
         r#"{"data":{"numbers":[1,2,3,4]}}"#
@@ -214,7 +224,7 @@ fn incremental_delivery_is_off_by_default() {
         .query("b", |_| Ok(2))
         .build()
         .unwrap();
-    let payloads = rt().block_on(collect(&server, "{ a ... @defer { b } }"));
+    let payloads = block_on(collect(&server, "{ a ... @defer { b } }"));
     assert_eq!(
         payloads,
         [
@@ -222,7 +232,7 @@ fn incremental_delivery_is_off_by_default() {
         ]
     );
     // Without an active directive, execute_incremental is execute.
-    let payloads = rt().block_on(collect(&server, "{ a b }"));
+    let payloads = block_on(collect(&server, "{ a b }"));
     assert_eq!(payloads, [r#"{"data":{"a":1,"b":2}}"#]);
 }
 
@@ -295,7 +305,7 @@ fn dropping_the_stream_cancels_pending_work() {
         })
         .build()
         .unwrap();
-    rt().block_on(async {
+    block_on(async {
         let mut stream = server
             .execute_incremental(Request::new("{ ticks @stream(initialCount: 2) }"))
             .await
@@ -367,7 +377,7 @@ fn federation_subgraphs_support_incremental_delivery() {
             ("id", Value::from("7")),
         ])]),
     );
-    let payloads: Vec<String> = rt().block_on(async {
+    let payloads: Vec<String> = block_on(async {
         let mut stream = server.execute_incremental(request).await.unwrap();
         let mut out = Vec::new();
         while let Some(p) = stream.next().await {

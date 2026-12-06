@@ -95,12 +95,12 @@ impl Hasher for FastHasher {
         self.mix_u64((len as u64).wrapping_mul(FALLBACK_MIX));
 
         if len >= 8 {
-            let mut chunks = bytes.chunks_exact(8);
-            for chunk in &mut chunks {
-                let word = u64::from_ne_bytes(chunk.try_into().expect("8-byte chunk"));
+            let (words, rest) = bytes.as_chunks::<8>();
+            for &word in words {
+                let word = u64::from_ne_bytes(word);
                 self.state = folded_mul(self.state ^ word, MULT);
             }
-            if !chunks.remainder().is_empty() {
+            if !rest.is_empty() {
                 let tail = u64::from_ne_bytes(bytes[len - 8..].try_into().expect("tail 8 bytes"));
                 self.mix_u64(tail);
             }

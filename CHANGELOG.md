@@ -1,0 +1,49 @@
+# Changelog
+
+All notable changes to the Artemis crates are listed here. Every crate in
+the workspace shares one version. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [Unreleased]
+
+Nothing has been published yet. The first release will be `0.1.0` and
+will contain the following.
+
+### Added
+
+- `artemis-parser`: a dependency-free lexer, parser, AST and printer for
+  executable documents and SDL, with error recovery and configurable
+  limits.
+- `artemis-dataloader`: a runtime-agnostic DataLoader with batching,
+  deduplication, caching, priming and clearing, explicit dispatch and a
+  per-request registry.
+- `artemis-core`: schema building from SDL, validation, introspection, a
+  runtime-agnostic executor with executor-driven dataloader dispatch,
+  subscriptions, opt-in `@defer` / `@stream`, instrumentation (opt-in depth
+  and complexity limits, field timing), and a serde-free JSON codec.
+- `artemis-federation`: Apollo Federation 2 subgraphs: `@link`, the
+  federation directives, `_service` and `_entities` with per-type routing.
+- `artemis-server`: the schema-first framework, with resolver, entity,
+  scalar, directive, dataloader and error-mapper registration checked at
+  build time, and `list_stream` async list fields.
+- `artemis-macros` and `artemis-macros-impl`: `#[resolvers]` and the
+  related attributes, plus `InputObject`, `Enum` and `Scalar` derives,
+  with optional compile-time checks against the SDL.
+- `artemis-codegenerator`: `build.rs` generation of types, borrowed parent
+  views, resolver traits and registration from SDL.
+- `artemis-axum`: GraphQL over HTTP, SSE (on by default), WebSocket
+  (`graphql-transport-ws`, feature `ws`), `multipart/mixed` incremental
+  delivery and an optional GraphiQL page.
+- `artemis-test`: in-process requests and assertions with typed
+  extraction, federation helpers, deterministic stream collection, an
+  incremental payload merge, a dependency-free `block_on`, and in-process
+  HTTP, SSE, multipart and WebSocket clients (features `axum`, `ws`).
+- Guides under `docs/`, compiled as doc tests, and a README per crate.
+- Package metadata for publishing (except the licence, see
+  `RELEASING.md`), a documentation build and a 1.88 MSRV check in CI.
+
+### Known limitations
+
+See [docs/known-limitations.md](docs/known-limitations.md).
+
+[Unreleased]: https://github.com/artemis-graphql/graphql/commits/main

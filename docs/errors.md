@@ -1,0 +1,86 @@
+# Errors
+
+Resolvers return `Result<T, artemis_server::Error>`. An `Error` is either
+public or internal:
+
+- **Public errors** (`Error::new`) are meant for the client. Their message
+  and extensions are sent as they are.
+- **Internal errors** wrap any `std::error::Error` (`?` converts them).
+  Their text can contain implementation details, so by default the client
+  sees only `"Internal server error"` with `extensions.code` set to
+  `INTERNAL_SERVER_ERROR`.
+
+The server's error policy turns an internal error into a GraphQL error. It
+tries the error and then each error in its `source()` chain against the
+registered mappers. If none matches, the error goes to the
+`on_internal_error` hook and is masked.
+
+```rust
+use std::fmt;
+use std::sync::{Arc, Mutex};
+
+use artemis_server::{Error, FieldError, Server, ToFieldError, codes};
+use artemis_test::{ExpectedError, Tester};
+
+/// A domain error: mapped to a public GraphQL error with a code.
+#[derive(Debug)]
+struct NotFound(String);
+
+impl fmt::Display for NotFound {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "no product {:?}", self.0)
+    }
+}
+impl std::error::Error for NotFound {}
+
+impl ToFieldError for NotFound {
+    fn to_field_error(&self) -> FieldError {
+        FieldError::new(self.to_string()).with_extension("code", codes::NOT_FOUND.into())
+    }
+}
+
+let logged = Arc::new(Mutex::new(Vec::new()));
+let log = Arc::clone(&logged);
+let server = Server::builder()
+    .sdl("type Query { product(sku: ID!): String secret: String denied: String }")
+    .map_error::<NotFound>()
+    .on_internal_error(move |e| log.lock().unwrap().push(e.to_string()))
+    .query("product", |ctx| -> Result<String, Error> {
+        Err(NotFound(ctx.arg("sku")?).into())
+    })
+    .query("secret", |_| -> Result<String, Error> {
+        // Any std error: internal, masked.
+        Err(std::io::Error::other("db password is hunter2").into())
+    })
+    .query("denied", |_| -> Result<String, Error> {
+        Err(Error::new("not allowed").with_code(codes::FORBIDDEN))
+    })
+    .build()
+    .unwrap();
+
+let r = Tester::new(server).execute_blocking(r#"{ product(sku: "x") secret denied }"#);
+r.assert_errors(&[
+    ExpectedError::message(r#"no product "x""#).path("product").code("NOT_FOUND"),
+    ExpectedError::message("Internal server error").path("secret").code("INTERNAL_SERVER_ERROR"),
+    ExpectedError::message("not allowed").path("denied").code("FORBIDDEN"),
+]);
+assert!(!r.json().contains("hunter2"));
+assert_eq!(*logged.lock().unwrap(), ["db password is hunter2"]);
+```
+
+- `map_error::<E>()` registers a mapper for a type that implements
+  `ToFieldError`. `error_mapper(|e: &E| ...)` does the same for types you do
+  not own.
+- `expose_internal_errors(true)` sends internal errors' `Display` text
+  instead of masking it. Use it in development only.
+- `artemis_server::codes` has the well-known codes (`BAD_USER_INPUT`,
+  `NOT_FOUND`, `UNAUTHENTICATED`, `FORBIDDEN`, `INTERNAL_SERVER_ERROR`).
+- Errors in deferred and streamed fields, entity resolvers, subscription
+  events and scalar coercions go through the same policy.
+- `Server::map_error` maps an error the same way outside a resolver, for
+  example in a transport.
+
+Field errors follow GraphQL null propagation. A failed non-null field
+nulls its nearest nullable ancestor. Request errors (parse, validation,
+variable coercion) produce a response with no `data`, which `artemis-axum`
+answers with `400`.

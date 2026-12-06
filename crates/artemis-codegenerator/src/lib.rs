@@ -10,10 +10,15 @@
 //!   `@deprecated` as `#[deprecated]`, input defaults applied, `Box` where
 //!   types are recursive, and conversions to and from `artemis_server`'s
 //!   `Value` (`FromValue`/`IntoValue`);
+//! - a borrowed `{Type}Ref<'_>` view per object type, which resolver
+//!   methods receive as their parent: it reads fields from the parent value
+//!   on demand (`TryFrom` gives the owned struct);
 //! - an argument struct per field with arguments, and a key type per
 //!   federation entity (an enum when it has several `@key`s);
 //! - a `{Type}Resolvers` trait per type whose fields need code, with a
-//!   typed method per such field, and a `{Type}Entity` trait per entity
+//!   typed method per such field (a list field configured with
+//!   [`Config::list_stream`] returns a stream of items), and a
+//!   `{Type}Entity` trait per entity
 //!   with a typed reference resolver — **a missing method, or one with the
 //!   wrong argument, parent or return type, does not compile**;
 //! - `register(resolvers)`, an `artemis_server::Registration` that adds

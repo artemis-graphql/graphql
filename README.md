@@ -1,0 +1,164 @@
+# Artemis
+
+Artemis is a Rust GraphQL stack for building federation subgraphs. It is
+schema-first: the SDL is the source of truth, and Rust code is registered
+against it and checked when the server is built (or at compile time, with
+the macros or the code generator). Every layer is written in this
+repository: the parser, the executor, the dataloader, federation, the
+server framework and the axum transport. It plays the role that
+graphql-java, java-dataloader, federation-jvm and DGS play on the JVM.
+
+> **Status:** unreleased (version `0.1.0`, nothing published to crates.io).
+> The API can still change. See
+> [known limitations and what is unverified](docs/known-limitations.md)
+> before relying on it.
+
+## Crates
+
+| Crate | What it does |
+|---|---|
+| [`artemis-parser`](crates/artemis-parser) | Dependency-free lexer, parser, AST and printer for executable documents and SDL |
+| [`artemis-core`](crates/artemis-core) | Type system, schema building from SDL, validation, introspection, execution, subscriptions, `@defer`/`@stream` |
+| [`artemis-dataloader`](crates/artemis-dataloader) | Runtime-agnostic batching and caching with explicit dispatch (std only) |
+| [`artemis-federation`](crates/artemis-federation) | Apollo Federation 2 subgraph support: `@link`, the federation directives, `_service` and `_entities` |
+| [`artemis-server`](crates/artemis-server) | The framework: SDL plus resolver registration with startup checks, context, per-request dataloaders, entities, scalars, directives and error mapping |
+| [`artemis-macros`](crates/artemis-macros) | `#[resolvers]`, `#[entity]` and derives, checked against the SDL at compile time (re-exported by `artemis-server`'s `macros` feature) |
+| [`artemis-macros-impl`](crates/artemis-macros-impl) | The macros' expansion logic (an implementation detail of `artemis-macros`) |
+| [`artemis-codegenerator`](crates/artemis-codegenerator) | `build.rs` code generation: Rust types and resolver traits from SDL |
+| [`artemis-axum`](crates/artemis-axum) | Transports on axum: GraphQL over HTTP, SSE, WebSocket (`graphql-transport-ws`), multipart incremental delivery |
+| [`artemis-test`](crates/artemis-test) | Test helpers: in-process requests and assertions, federation, streams, HTTP/SSE/WebSocket clients |
+
+The unpublished `bench/` crate holds the shared benchmark corpora and
+helpers, `docs/` compiles the guides, and `examples/` holds the same
+federated subgraph written three ways.
+
+## Quick start
+
+Artemis is not on crates.io. Depend on the repository by path or git:
+
+```toml
+[dependencies]
+artemis-server = { git = "https://github.com/artemis-graphql/graphql" }
+artemis-axum = { git = "https://github.com/artemis-graphql/graphql" }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
+
+[dev-dependencies]
+artemis-test = { git = "https://github.com/artemis-graphql/graphql" }
+```
+
+A schema, its resolvers, and a test:
+
+```rust
+use artemis_server::{Server, Value};
+use artemis_test::Tester;
+
+fn server() -> Server {
+    Server::builder()
+        .sdl(r#"
+            type Query { book(id: ID!): Book }
+            type Book { id: ID! title: String! }
+        "#)
+        .query("book", |ctx| {
+            let id: String = ctx.arg("id")?;
+            Ok((id == "1").then(|| Value::object([("id", Value::from(id)), ("title", Value::from("Dune"))])))
+        })
+        .build()
+        .expect("every registration matches the schema")
+}
+
+Tester::new(server())
+    .execute_blocking(r#"{ book(id: "1") { title } }"#)
+    .assert_ok()
+    .assert_data(r#"{"book":{"title":"Dune"}}"#);
+```
+
+Served over HTTP:
+
+```rust,no_run
+# fn server() -> artemis_server::Server { unimplemented!() }
+use artemis_axum::GraphQL;
+
+#[tokio::main]
+async fn main() -> std::io::Result<()> {
+    let app = axum::Router::new().route_service("/graphql", GraphQL::new(server()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:4000").await?;
+    axum::serve(listener, app).await
+}
+```
+
+Then [getting started](docs/getting-started.md) goes further.
+`examples/subgraph` is a complete federated service
+(`cargo run -p artemis-example-subgraph`).
+
+## Three ways to write a subgraph
+
+All three generate the same `ServerBuilder` calls, so they can be mixed.
+`examples/subgraph`, `examples/subgraph-macros` and
+`examples/subgraph-codegen` serve the same schema, and their tests check
+that all three answer every request identically.
+
+1. **The runtime API.** Closures registered with `ServerBuilder` (`query`,
+   `resolver`, `entity_loader`, …). Checked against the SDL at startup.
+2. **Macros.** `#[resolvers]` on an `impl` block with typed arguments, and
+   derives for input objects, enums and scalars. Checked at compile time
+   when `[package.metadata.artemis] schema` points at the SDL.
+3. **Code generation.** `artemis-codegenerator` in `build.rs` generates
+   types and one resolver trait per type, so a missing or mistyped
+   resolver does not compile.
+
+See [schema-first resolvers](docs/resolvers.md).
+
+## Feature flags
+
+| Crate | Feature | Default | Adds |
+|---|---|---|---|
+| `artemis-server` | `macros` | off | re-exports `artemis-macros` |
+| `artemis-axum` | `sse` | **on** | GraphQL over SSE on the `GraphQL` service (adds tokio's timer) |
+| `artemis-axum` | `ws` | off | `artemis_axum::ws`: `graphql-transport-ws` (adds axum's WebSocket stack) |
+| `artemis-axum` | `graphiql` | off | a GraphiQL page for browsers (loaded from a CDN) |
+| `artemis-test` | `axum` | off | `artemis_test::http`: in-process HTTP, SSE and multipart |
+| `artemis-test` | `ws` | off | `artemis_test::ws`: an in-memory WebSocket client (implies `axum`) |
+
+Incremental delivery (`@defer` / `@stream`) is a runtime option,
+`ServerBuilder::incremental_delivery(true)`, and is off by default.
+`multipart/mixed` responses are a runtime option too
+(`GraphQL::multipart`, on by default).
+
+`artemis-parser`, `artemis-dataloader` and `artemis-core` do not depend on
+an async runtime. `artemis-core` depends only on `artemis-parser` and
+`futures-core`.
+
+## Minimum supported Rust version
+
+The minimum supported Rust version is **1.88**. CI checks that every
+target and feature compiles with it
+(`cargo +1.88 check --workspace --all-targets --all-features`, warnings
+allowed: 1.88 reports two dead-code warnings later compilers do not), and
+runs the lints and tests on the latest stable (1.100 when this was
+written). The
+compile-fail UI snapshots of `artemis-macros` and `artemis-codegenerator`
+are recorded with the latest stable and run only there.
+
+## Documentation
+
+- [The guides](docs/README.md): getting started, resolvers, dataloaders,
+  federation, errors, scalars and directives, subscriptions, `@defer` /
+  `@stream`, limits, testing, performance, and the TLA+ specs. Every Rust
+  block in them is compiled and run (`cargo test -p artemis-docs --doc`).
+- The crate docs: `cargo doc --no-deps --all-features --open`.
+- [Known limitations and what is unverified](docs/known-limitations.md).
+- [CHANGELOG](CHANGELOG.md), [RELEASING](RELEASING.md), and the design
+  [plan](plan.md).
+
+## Development
+
+```bash
+cargo test --workspace            # unit, integration and doc tests
+cargo clippy --workspace --all-targets
+cargo check --workspace --benches --profile profiling
+```
+
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) is the full list of
+checks, including the feature combinations. The concurrency-heavy state
+machines are model-checked with TLA+; see [specs](docs/specs.md).

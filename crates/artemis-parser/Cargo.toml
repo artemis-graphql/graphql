@@ -4,6 +4,12 @@ description = "Dependency-free GraphQL lexer, recursive-descent parser, AST, and
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["graphql", "parser", "sdl", "ast"]
+categories = ["parser-implementations"]
+# The benches need the unpublished `artemis-bench` crate.
+exclude = ["benches/"]
 
 [lints]
 workspace = true

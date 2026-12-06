@@ -1,0 +1,95 @@
+# Federation
+
+A server whose SDL links the federation spec (or uses `@key`) is built as
+an Apollo Federation 2 subgraph by `artemis-federation`. The builder adds
+the federation directive definitions, `_Any`, `_Service`, `_Entity`,
+`Query._service` and `Query._entities`, and checks `@key`, `@requires` and
+`@provides` field sets against the schema. Composition and query planning
+belong to the router and are out of scope.
+
+## Entities
+
+Each resolvable entity type (`@key` without `resolvable: false`) needs a
+reference resolver. Building without one fails. The resolver receives the
+representation the router sends: `__typename`, the key fields, and any
+fields named by `@requires`.
+
+```rust
+use artemis_server::{Server, Value};
+use artemis_test::{Rep, Tester};
+
+const SDL: &str = r#"
+    extend schema @link(url: "https://specs.apollo.dev/federation/v2.3",
+                        import: ["@key", "@external", "@requires"])
+    type Query { topProduct: Product }
+    type Product @key(fields: "upc") {
+        upc: String!
+        weight: Int @external
+        shippingEstimate: Int @requires(fields: "weight")
+    }
+"#;
+
+let server = Server::builder()
+    .sdl(SDL)
+    .query("topProduct", |_| Ok(Value::Null))
+    .entity_fn("Product", |_ctx, rep| {
+        // `@requires(fields: "weight")`: the router sends `weight` in the
+        // representation.
+        let weight = rep.get("weight").and_then(Value::as_i64).unwrap_or(0);
+        Ok(Value::object([
+            ("upc", rep.get("upc").cloned().unwrap_or(Value::Null)),
+            ("shippingEstimate", Value::from(weight / 2)),
+        ]))
+    })
+    .build()
+    .unwrap();
+let tester = Tester::new(server);
+
+tester
+    .entities(
+        [Rep::new("Product").field("upc", "1").field("weight", 10)],
+        "... on Product { upc shippingEstimate }",
+    )
+    .execute_blocking()
+    .assert_ok()
+    .assert_data(r#"{"_entities":[{"upc":"1","shippingEstimate":5}]}"#);
+
+// `_service { sdl }` is the SDL as loaded (printed), without the
+// additions; the executable schema has them.
+artemis_test::block_on(tester.assert_subgraph_sdl(&[SDL]));
+```
+
+There are four ways to register an entity resolver. Representations are
+routed by `__typename` and batched per type:
+
+| Builder call | Called |
+|---|---|
+| `entity_fn` / `entity_fn_async` / `try_entity_fn_async` | once per representation |
+| `entity_batch` | once per type per request, with every representation |
+| `entity_loader::<K, L>(type, key)` | through this request's `DataLoader<K, L>`: `key` projects a representation to a loader key |
+| `entity_from_representation` | the representation itself is the entity (no lookup) |
+
+`entity_loader` is usually best. `_entities` and ordinary fields that load
+the same keys go through one loader, so they share a batch and a cache
+(`examples/subgraph` does this for `Product`). Results come back in
+representation order. A representation that fails (an unknown type, a key
+the projection rejects) becomes a per-item error at `_entities.<i>`.
+
+`FederationMode` (`ServerBuilder::federation`) forces federation on or off
+when auto-detection is not what you want.
+
+## What was and was not verified
+
+- **Verified in this repository.** The Apollo subgraph-compatibility
+  `products` schema is ported as in-process tests in
+  `artemis-federation/tests/subgraph_compatibility.rs` and
+  `artemis-server/tests/federation.rs`. They cover `@key` variants,
+  `@requires`, `@provides`, `@external`, `@shareable`, `@override`,
+  `@inaccessible`, `@tag`, `@interfaceObject` and `@composeDirective`
+  handling, and `_service`, `_entities` with per-item errors and null
+  propagation.
+- **Not verified.** Composition with `rover supergraph compose`, and
+  execution through a real router, have not been run. The example's
+  `rover_composes` test is `#[ignore]`d and needs `rover` installed. The
+  compatibility suite was not run as the published harness, and `ftv1`
+  tracing is not implemented. See [known limitations](known-limitations.md).

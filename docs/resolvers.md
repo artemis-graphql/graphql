@@ -1,0 +1,129 @@
+# Schema-first resolvers
+
+The SDL is the source of truth, and Rust code is checked against it. There
+are three ways to write the Rust side. Each generates the same
+`ServerBuilder` calls, so you can mix them in one server:
+
+| Way | Checked | Example |
+|---|---|---|
+| The runtime API (`ServerBuilder` calls) | at startup (`build`) | `examples/subgraph` |
+| `artemis-macros` (`#[resolvers]`, derives) | at compile time, when the schema path is configured, and at startup | `examples/subgraph-macros` |
+| `artemis-codegenerator` (`build.rs`) | at compile time (generated traits) and at startup | `examples/subgraph-codegen` |
+
+The three examples serve the same schema. Their tests check that all
+three answer every request identically.
+
+## The runtime API
+
+A resolver is a closure over a `Ctx`. The context gives typed arguments,
+the parent value, request and application data, and dataloaders:
+
+```rust
+use artemis_server::{Server, Value};
+use artemis_test::Tester;
+
+struct Catalog { currency: &'static str }
+
+let server = Server::builder()
+    .sdl(r#"
+        type Query { product(sku: ID!): Product }
+        type Product { sku: ID! price(withTax: Boolean = false): String! }
+    "#)
+    // Shared by every request, looked up by type.
+    .app_data(Catalog { currency: "EUR" })
+    .query("product", |ctx| {
+        let sku: String = ctx.arg("sku")?;
+        Ok(Value::object([("sku", Value::from(sku)), ("cents", Value::from(1999))]))
+    })
+    // A field resolver reads its parent.
+    .resolver("Product", "price", |ctx| {
+        let cents: i64 = ctx.parent_as("cents")?;
+        let with_tax: bool = ctx.arg("withTax")?;
+        let cents = if with_tax { cents * 120 / 100 } else { cents };
+        let catalog = ctx.try_data::<Catalog>()?;
+        Ok(format!("{}.{:02} {}", cents / 100, cents % 100, catalog.currency))
+    })
+    .build()
+    .unwrap();
+
+Tester::new(server)
+    .execute_blocking(r#"{ product(sku: "a") { price taxed: price(withTax: true) } }"#)
+    .assert_data(r#"{"product":{"price":"19.99 EUR","taxed":"23.98 EUR"}}"#);
+```
+
+- `query`, `mutation` and `resolver` take synchronous closures.
+  `query_async`, `resolver_async` and the other `_async` variants take
+  closures that return a future. `try_*_async` closures can fail before
+  returning the future.
+- Values convert through `IntoValue` (results) and `FromValue` /
+  `FromValueRef` (arguments and parents). These are implemented for the
+  scalars, `Option`, `Vec`, `Value` and `OrderedMap`, and derived by the
+  macros.
+- `Registration` groups registrations. `ServerBuilder::register` applies
+  them.
+- Request data is attached per request with `Request::data` (a transport's
+  context hook does this) and read with `ctx.data::<T>()`.
+
+## Macros
+
+Enable `artemis-server`'s `macros` feature. `#[resolvers]` on an `impl`
+block registers its marked functions with typed arguments. Arguments are
+taken by name, with `#[data]`, `#[parent]` and loader parameters:
+
+```rust
+use artemis_server::{Server, resolvers};
+use artemis_test::Tester;
+
+struct Books;
+
+#[resolvers]
+impl Books {
+    #[query]
+    fn book(id: String) -> Option<String> {
+        (id == "1").then(|| "Dune".to_owned())
+    }
+
+    #[query]
+    fn shout(text: String, times: Option<i64>) -> String {
+        text.to_uppercase().repeat(times.unwrap_or(1) as usize)
+    }
+}
+
+let server = Server::builder()
+    .sdl("type Query { book(id: ID!): String shout(text: String!, times: Int): String! }")
+    .register(Books)
+    .build()
+    .unwrap();
+Tester::new(server)
+    .execute_blocking(r#"{ book(id: "1") shout(text: "hi", times: 2) }"#)
+    .assert_data(r#"{"book":"Dune","shout":"HIHI"}"#);
+```
+
+With `[package.metadata.artemis] schema = "path/to/schema.graphql"` in
+`Cargo.toml`, the macros also check names and argument types against the
+SDL at compile time (see the `artemis-macros` crate docs and
+`examples/subgraph-macros`). The derives `InputObject`, `Enum` and
+`Scalar` implement the value conversions.
+
+## Code generation
+
+`artemis-codegenerator` runs in `build.rs`. It writes a struct per object
+type, an argument struct per field with arguments, and a resolver trait per
+type whose fields need code. A missing or mistyped resolver does not
+compile. `Generator::render` returns the code without writing it:
+
+```rust
+use artemis_codegenerator::{Config, Generator};
+
+let code = Generator::new()
+    .schema_str("books.graphql", "type Query { book(id: ID!): Book } type Book { id: ID! title: String! }")
+    .config(Config::new())
+    .render()
+    .unwrap();
+assert!(code.contains("pub trait QueryResolvers"));
+assert!(code.contains("pub struct QueryBookArgs"));
+```
+
+In a real crate, `build.rs` calls `generate()`, and the crate includes
+`$OUT_DIR/artemis_schema.rs`. See `examples/subgraph-codegen` (its
+`build.rs` and `src/lib.rs`) and the `artemis-codegenerator` crate docs.

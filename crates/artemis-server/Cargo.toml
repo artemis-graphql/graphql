@@ -5,6 +5,15 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
+readme = "README.md"
+keywords = ["graphql", "federation", "server", "schema-first"]
+categories = ["web-programming", "asynchronous"]
+# The benches need the unpublished `artemis-bench` crate.
+exclude = ["benches/"]
+
+# Document the optional modules (`ws`, `graphiql`, `http`, the macros).
+[package.metadata.docs.rs]
+all-features = true
 
 [lints]
 workspace = true
@@ -27,6 +36,9 @@ artemis-parser = { workspace = true }
 
 [dev-dependencies]
 artemis-bench = { workspace = true }
+# Dev-only: `artemis-test` depends on this crate (a dev-dependency cycle
+# cargo resolves to the one library).
+artemis-test = { workspace = true }
 criterion = { workspace = true }
 tokio = { workspace = true }
 

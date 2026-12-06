@@ -1014,7 +1014,7 @@ impl GenSchema {
         } else if roll < 53 {
             Ty::Named(Named::Enum)
         } else {
-            Ty::Named(Named::Scalar(rng.pick(&SCALARS)))
+            Ty::Named(Named::Scalar(rng.pick::<&str>(&SCALARS)))
         };
         Self::maybe_non_null(rng, ty)
     }
@@ -1410,7 +1410,7 @@ fn scramble_whitespace(rng: &mut Rng, query: &str) -> String {
     }
     for ch in query.chars() {
         if ch == ' ' && rng.chance(25) {
-            out.push_str(rng.pick(&[
+            out.push_str(rng.pick::<&str>(&[
                 "\r\n",
                 "\r",
                 "\n",

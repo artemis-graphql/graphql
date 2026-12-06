@@ -1167,10 +1167,10 @@ impl<'src> Lexer<'src> {
             if self.bytes.get(self.pos..self.pos + 2) == Some(b"\\u") {
                 let saved = self.pos;
                 self.pos += 2;
-                if let Some(low) = self.read_hex4() {
-                    if (0xDC00..=0xDFFF).contains(&low) {
-                        return Ok(());
-                    }
+                if let Some(low) = self.read_hex4()
+                    && (0xDC00..=0xDFFF).contains(&low)
+                {
+                    return Ok(());
                 }
                 self.pos = saved;
             }
