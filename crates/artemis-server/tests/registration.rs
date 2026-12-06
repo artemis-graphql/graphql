@@ -204,3 +204,101 @@ fn async_entities_run_concurrently_and_share_one_batch() {
     assert_eq!(response.errors[0].message, "boom");
     assert_eq!(batches.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+#[allow(clippy::unused_async)]
+fn try_async_resolvers_short_circuit_setup_errors_and_map_future_errors() {
+    async fn lookup(
+        id: String,
+        loader: artemis_dataloader::DataLoader<String, NameLoader>,
+    ) -> Result<Option<Value>, Error> {
+        if id == "boom" {
+            return Err(Error::new("boom"));
+        }
+        Ok(loader.load(id.clone()).await?.map(|name| {
+            Value::object([
+                ("id", Value::from(id.as_str())),
+                ("name", Value::from(name)),
+            ])
+        }))
+    }
+
+    async fn shout(name: String) -> Result<String, std::num::TryFromIntError> {
+        let len = u8::try_from(name.len())?;
+        Ok(format!("{} ({len})", name.to_uppercase()))
+    }
+
+    async fn touch(v: i64) -> Result<i64, Error> {
+        Ok(v + 1)
+    }
+
+    let batches = Arc::new(AtomicUsize::new(0));
+    let server = Server::builder()
+        .sdl(
+            r#"
+            extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+            type Query { user(id: ID!): User missingData: String }
+            type Mutation { touch(v: Int!): Int! }
+            type User @key(fields: "id") { id: ID! name: String! shout: String! }
+            "#,
+        )
+        .batch_loader(NameLoader(Arc::clone(&batches)))
+        .try_query_async("user", |ctx| {
+            Ok(lookup(ctx.arg("id")?, ctx.loader::<String, NameLoader>()?))
+        })
+        .try_query_async("missingData", |ctx| {
+            let _: Arc<u64> = ctx.data_arc()?;
+            Ok(std::future::ready(Ok::<_, Error>("never")))
+        })
+        .try_mutation_async("touch", |ctx| Ok(touch(ctx.arg("v")?)))
+        .try_resolver_async("User", "shout", |ctx| {
+            Ok(shout(ctx.parent_as::<String>("name")?))
+        })
+        .try_entity_fn_async("User", |ctx, rep| {
+            let id = input_field::<String>(rep.fields(), "User", "id")?;
+            let loader = ctx.loader::<String, NameLoader>()?;
+            Ok(lookup(id, loader))
+        })
+        .build()
+        .unwrap();
+
+    // Query + field resolver + setup error (missingData) all work.
+    let resp = run(
+        &server,
+        Request::new(r#"{ user(id: "1") { id name shout } missingData }"#),
+    );
+    assert_eq!(
+        resp.data.unwrap().to_json_string(),
+        r#"{"user":{"id":"1","name":"User 1","shout":"USER 1 (6)"},"missingData":null}"#
+    );
+    assert_eq!(resp.errors.len(), 1);
+
+    // Mutation works.
+    assert_eq!(
+        data(&server, Request::new("mutation { touch(v: 41) }")),
+        r#"{"touch":42}"#
+    );
+
+    // Entity batch: missing key short-circuits without boxing, while valid
+    // representations still share one dataloader wave.
+    let before = batches.load(Ordering::SeqCst);
+    let resp = run(
+        &server,
+        Request::new(
+            r#"{ _entities(representations: [
+                { __typename: "User", id: "1" },
+                { __typename: "User" },
+                { __typename: "User", id: "2" },
+                { __typename: "User", id: "boom" }
+            ]) { ... on User { id name } } }"#,
+        ),
+    );
+    assert_eq!(
+        resp.data.unwrap().to_json_string(),
+        r#"{"_entities":[{"id":"1","name":"User 1"},null,{"id":"2","name":"User 2"},null]}"#
+    );
+    assert_eq!(resp.errors.len(), 2, "{:?}", resp.errors);
+    assert!(resp.errors[0].message.contains("User.id is missing"));
+    assert_eq!(resp.errors[1].message, "boom");
+    assert_eq!(batches.load(Ordering::SeqCst) - before, 1);
+}

@@ -4,43 +4,73 @@
 
 use std::fmt;
 
-use syn::{GenericArgument, PathArguments, Type};
+use syn::{GenericArgument, PathArguments, PathSegment, Type};
 
-/// The last path segment's name and its generic type arguments, looking
-/// through references and parentheses (`&'a foo::Bar<T>` → `("Bar",
-/// [T])`).
-pub(crate) fn last_segment(ty: &Type) -> Option<(String, Vec<&Type>)> {
+/// The last path segment of `ty`, looking through parentheses and groups.
+pub(crate) fn last_path_segment(ty: &Type) -> Option<&PathSegment> {
     match ty {
-        Type::Path(p) if p.qself.is_none() => {
-            let seg = p.path.segments.last()?;
-            let args = match &seg.arguments {
-                PathArguments::AngleBracketed(a) => a
-                    .args
-                    .iter()
-                    .filter_map(|a| match a {
-                        GenericArgument::Type(t) => Some(t),
-                        _ => None,
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            };
-            Some((seg.ident.to_string(), args))
-        }
-        Type::Paren(p) => last_segment(&p.elem),
-        Type::Group(g) => last_segment(&g.elem),
+        Type::Path(p) if p.qself.is_none() => p.path.segments.last(),
+        Type::Paren(p) => last_path_segment(&p.elem),
+        Type::Group(g) => last_path_segment(&g.elem),
         _ => None,
     }
 }
 
+/// Up to two generic type arguments of a path segment, without allocating.
+fn type_args_pair(seg: &PathSegment) -> (usize, Option<&Type>, Option<&Type>) {
+    let PathArguments::AngleBracketed(a) = &seg.arguments else {
+        return (0, None, None);
+    };
+    let mut count = 0;
+    let mut first = None;
+    let mut second = None;
+    for arg in &a.args {
+        if let GenericArgument::Type(t) = arg {
+            match count {
+                0 => first = Some(t),
+                1 => second = Some(t),
+                _ => {}
+            }
+            count += 1;
+        }
+    }
+    (count, first, second)
+}
+
 /// Whether `ty` (not a reference) is named `name` (last path segment).
 pub(crate) fn is_named(ty: &Type, name: &str) -> bool {
-    last_segment(ty).is_some_and(|(n, _)| n == name)
+    last_path_segment(ty).is_some_and(|seg| seg.ident == name)
 }
 
 /// `T` of `Name<T>` (single type argument).
 pub(crate) fn unwrap_named<'a>(ty: &'a Type, name: &str) -> Option<&'a Type> {
-    match last_segment(ty) {
-        Some((n, args)) if n == name && args.len() == 1 => Some(args[0]),
+    let seg = last_path_segment(ty)?;
+    if seg.ident != name {
+        return None;
+    }
+    match type_args_pair(seg) {
+        (1, Some(t), _) => Some(t),
+        _ => None,
+    }
+}
+
+/// The first type argument of `Name<T, ...>` (one or more type arguments).
+pub(crate) fn unwrap_first_arg<'a>(ty: &'a Type, name: &str) -> Option<&'a Type> {
+    let seg = last_path_segment(ty)?;
+    if seg.ident != name {
+        return None;
+    }
+    type_args_pair(seg).1
+}
+
+/// `(K, L)` of `Name<K, L>` (exactly two type arguments).
+pub(crate) fn unwrap_pair<'a>(ty: &'a Type, name: &str) -> Option<(&'a Type, &'a Type)> {
+    let seg = last_path_segment(ty)?;
+    if seg.ident != name {
+        return None;
+    }
+    match type_args_pair(seg) {
+        (2, Some(a), Some(b)) => Some((a, b)),
         _ => None,
     }
 }
@@ -117,22 +147,58 @@ impl Shape {
         {
             return Self::Unknown;
         }
-        let Some((name, args)) = last_segment(ty) else {
+        let Some(seg) = last_path_segment(ty) else {
             return Self::Unknown;
         };
-        match (name.as_str(), args.as_slice()) {
-            ("Option", [inner]) => Self::Option(Box::new(Self::of(inner))),
-            ("Vec", [inner]) => Self::List(Box::new(Self::of(inner))),
-            ("Box" | "Arc" | "Rc" | "Cow", [inner]) => Self::of(inner),
-            ("bool", []) => Self::Scalar(ScalarKind::Boolean),
-            (
-                "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64" | "usize",
-                [],
-            ) => Self::Scalar(ScalarKind::Int),
-            ("f32" | "f64", []) => Self::Scalar(ScalarKind::Float),
-            ("String" | "str", []) | ("Cow", _) => Self::Scalar(ScalarKind::String),
-            ("Value" | "OrderedMap", _) => Self::Any,
-            _ => Self::Unknown,
+        let ident = &seg.ident;
+        match type_args_pair(seg) {
+            (1, Some(inner), _) => {
+                if ident == "Option" {
+                    Self::Option(Box::new(Self::of(inner)))
+                } else if ident == "Vec" {
+                    Self::List(Box::new(Self::of(inner)))
+                } else if ident == "Box" || ident == "Arc" || ident == "Rc" || ident == "Cow" {
+                    Self::of(inner)
+                } else if ident == "Value" || ident == "OrderedMap" {
+                    Self::Any
+                } else {
+                    Self::Unknown
+                }
+            }
+            (0, _, _) => {
+                if ident == "String" || ident == "str" || ident == "Cow" {
+                    Self::Scalar(ScalarKind::String)
+                } else if ident == "Value" || ident == "OrderedMap" {
+                    Self::Any
+                } else if ident == "i64"
+                    || ident == "i32"
+                    || ident == "usize"
+                    || ident == "u64"
+                    || ident == "u32"
+                    || ident == "isize"
+                    || ident == "i16"
+                    || ident == "i8"
+                    || ident == "u16"
+                    || ident == "u8"
+                {
+                    Self::Scalar(ScalarKind::Int)
+                } else if ident == "bool" {
+                    Self::Scalar(ScalarKind::Boolean)
+                } else if ident == "f64" || ident == "f32" {
+                    Self::Scalar(ScalarKind::Float)
+                } else {
+                    Self::Unknown
+                }
+            }
+            _ => {
+                if ident == "Cow" {
+                    Self::Scalar(ScalarKind::String)
+                } else if ident == "Value" || ident == "OrderedMap" {
+                    Self::Any
+                } else {
+                    Self::Unknown
+                }
+            }
         }
     }
 }
@@ -197,7 +263,7 @@ mod tests {
         assert_eq!(named_or_ref(&t, "Ctx"), Some(false));
         assert_eq!(named_or_ref(&t, "EntityCtx"), None);
         let t: Type = parse_quote!(DataLoader<String, ProductLoader>);
-        assert_eq!(last_segment(&t).unwrap().1.len(), 2);
+        assert!(unwrap_pair(&t, "DataLoader").is_some());
         let t: Type = parse_quote!(Option<Arc<Viewer>>);
         let inner = unwrap_named(&t, "Option").unwrap();
         assert!(unwrap_named(inner, "Arc").is_some());

@@ -14,15 +14,18 @@
 //! | `ctx: &Ctx<'_>` / `Ctx<'_>`, `ctx: EntityCtx<'_>` | the context itself | — |
 //! | `rep: Representation`, `reps: Vec<Representation>` | the raw representation(s) | — |
 
-use proc_macro2::{Span, TokenStream};
-use quote::{ToTokens, format_ident, quote, quote_spanned};
+use proc_macro2::{Delimiter, Spacing, Span, TokenStream};
+use quote::{ToTokens, TokenStreamExt, format_ident, quote};
 use syn::spanned::Spanned;
 use syn::{FnArg, Ident, LitStr, Pat, ReturnType, Signature, Type};
 
 use crate::args::Args;
 use crate::diag::Errors;
+use crate::emit::{self, Callee, CratePath, lazy};
 use crate::names::to_camel_case;
-use crate::types::{is_named, last_segment, named_or_ref, unwrap_named, unwrap_ref};
+use crate::types::{
+    is_named, named_or_ref, unwrap_first_arg, unwrap_named, unwrap_pair, unwrap_ref,
+};
 
 /// Where a function is registered.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -233,6 +236,15 @@ pub(crate) struct Func {
 }
 
 impl Func {
+    /// Whether any parameter moves `Ctx` or `Representation` by value (in
+    /// which case extractions must bind locals before the call so borrows of
+    /// `ctx`/`rep` finish before the move).
+    fn moves_ctx_or_rep(&self) -> bool {
+        self.params
+            .iter()
+            .any(|p| matches!(Use::of(&p.role), Use::MoveCtx | Use::MoveRep))
+    }
+
     /// Whether the function reads the context itself (and may read
     /// arguments the macro cannot see).
     pub(crate) fn takes_ctx(&self) -> bool {
@@ -250,13 +262,27 @@ impl Func {
     }
 }
 
-const HELPERS: [&str; 6] = ["arg", "key", "data", "loader", "parent", "ctx"];
-
-fn helper_name(attr: &syn::Attribute) -> Option<String> {
+fn helper_name(attr: &syn::Attribute) -> Option<&'static str> {
     let path = attr.path();
-    (path.segments.len() == 1)
-        .then(|| path.segments[0].ident.to_string())
-        .filter(|n| HELPERS.contains(&n.as_str()))
+    if path.segments.len() != 1 {
+        return None;
+    }
+    let ident = &path.segments[0].ident;
+    if ident == "arg" {
+        Some("arg")
+    } else if ident == "key" {
+        Some("key")
+    } else if ident == "data" {
+        Some("data")
+    } else if ident == "loader" {
+        Some("loader")
+    } else if ident == "parent" {
+        Some("parent")
+    } else if ident == "ctx" {
+        Some("ctx")
+    } else {
+        None
+    }
 }
 
 /// Parse `sig` for `site`, removing the helper attributes from its
@@ -277,7 +303,7 @@ pub(crate) fn parse(sig: &mut Signature, site: Site, errors: &mut Errors) -> Fun
         );
     }
     let mut receiver = false;
-    let mut params = Vec::new();
+    let mut params = Vec::with_capacity(sig.inputs.len());
     let mut uses = Uses::default();
     for input in &mut sig.inputs {
         match input {
@@ -300,20 +326,22 @@ pub(crate) fn parse(sig: &mut Signature, site: Site, errors: &mut Errors) -> Fun
             }
             FnArg::Typed(pt) => {
                 let mut helper = None;
-                let mut keep = Vec::with_capacity(pt.attrs.len());
-                for attr in pt.attrs.drain(..) {
-                    match helper_name(&attr) {
-                        Some(name) if helper.is_some() => {
-                            errors.spanned(
-                                &attr,
-                                format!("`#[{name}]`: a parameter takes one role attribute"),
-                            );
+                if !pt.attrs.is_empty() {
+                    let mut keep = Vec::with_capacity(pt.attrs.len());
+                    for attr in pt.attrs.drain(..) {
+                        match helper_name(&attr) {
+                            Some(name) if helper.is_some() => {
+                                errors.spanned(
+                                    &attr,
+                                    format!("`#[{name}]`: a parameter takes one role attribute"),
+                                );
+                            }
+                            Some(name) => helper = Some((name, attr)),
+                            None => keep.push(attr),
                         }
-                        Some(name) => helper = Some((name, attr)),
-                        None => keep.push(attr),
                     }
+                    pt.attrs = keep;
                 }
-                pt.attrs = keep;
                 let ident = match &*pt.pat {
                     Pat::Ident(p) if p.by_ref.is_none() && p.subpat.is_none() => p.ident.clone(),
                     other => {
@@ -321,7 +349,7 @@ pub(crate) fn parse(sig: &mut Signature, site: Site, errors: &mut Errors) -> Fun
                             other,
                             "use a plain identifier here: the macro derives the GraphQL name from it",
                         );
-                        format_ident!("__artemis_unnamed")
+                        Ident::new("__artemis_unnamed", Span::call_site())
                     }
                 };
                 let Some(role) = role(
@@ -361,12 +389,8 @@ pub(crate) fn parse(sig: &mut Signature, site: Site, errors: &mut Errors) -> Fun
 fn output_of(output: &ReturnType) -> Output {
     match output {
         ReturnType::Default => Output::Unit,
-        ReturnType::Type(_, ty) => match unwrap_named(ty, "Result") {
+        ReturnType::Type(_, ty) => match unwrap_first_arg(ty, "Result") {
             Some(ok) => Output::Result(ok.clone()),
-            None if is_named(ty, "Result") => match last_segment(ty) {
-                Some((_, args)) if !args.is_empty() => Output::Result(args[0].clone()),
-                _ => Output::Plain((**ty).clone()),
-            },
             None => Output::Plain((**ty).clone()),
         },
     }
@@ -412,7 +436,7 @@ fn admit(site: Site, role: &Role, ty: &Type, uses: &mut Uses, errors: &mut Error
 fn role(
     ident: &Ident,
     ty: &Type,
-    helper: Option<(String, syn::Attribute)>,
+    helper: Option<(&'static str, syn::Attribute)>,
     site: Site,
     is_async: bool,
     errors: &mut Errors,
@@ -423,9 +447,7 @@ fn role(
         errors.spanned(ty, "parameters cannot be `impl Trait`: name the type");
         return None;
     }
-    if site == Site::EntityLoader
-        && !matches!(helper.as_ref().map(|h| h.0.as_str()), None | Some("key"))
-    {
+    if site == Site::EntityLoader && !matches!(helper.as_ref().map(|h| h.0), None | Some("key")) {
         let (name, attr) = helper.as_ref()?;
         errors.spanned(
             attr,
@@ -470,9 +492,9 @@ fn role(
     match helper {
         Some((kind, attr)) => {
             let args = errors.take(Args::from_attr(&attr))?;
-            match kind.as_str() {
+            match kind {
                 "arg" | "key" => {
-                    let wrong = match (kind.as_str(), site.is_entity()) {
+                    let wrong = match (kind, site.is_entity()) {
                         ("arg", true) => {
                             Some("#[entity] functions take representation fields: use `#[key]`")
                         }
@@ -485,7 +507,8 @@ fn role(
                         errors.spanned(&attr, msg);
                         return None;
                     }
-                    let name = errors.take(args.name(&format!("#[{kind}]")))?;
+                    let what = if kind == "arg" { "#[arg]" } else { "#[key]" };
+                    let name = errors.take(args.name(what))?;
                     if site == Site::EntityBatch {
                         return batch_input(ident, ty, name, errors);
                     }
@@ -630,16 +653,15 @@ fn context(ty: &Type, site: Site, is_async: bool, errors: &mut Errors) -> Option
 }
 
 fn loader(ty: &Type, name: Option<LitStr>, errors: &mut Errors) -> Option<Role> {
-    match last_segment(ty) {
-        Some((n, args)) if n == "DataLoader" && args.len() == 2 => Some(Role::Loader {
-            key: Box::new(args[0].clone()),
-            loader: Box::new(args[1].clone()),
+    if let Some((key, loader)) = unwrap_pair(ty, "DataLoader") {
+        Some(Role::Loader {
+            key: Box::new(key.clone()),
+            loader: Box::new(loader.clone()),
             name,
-        }),
-        _ => {
-            errors.spanned(ty, "dataloader parameters must be `DataLoader<K, L>`");
-            None
-        }
+        })
+    } else {
+        errors.spanned(ty, "dataloader parameters must be `DataLoader<K, L>`");
+        None
     }
 }
 
@@ -669,226 +691,510 @@ fn data_form(ty: &Type) -> Data {
 /// What the generated closure works with.
 pub(crate) struct Gen<'a> {
     /// Path of `artemis_server`.
-    pub(crate) krate: &'a TokenStream,
+    pub(crate) krate: CratePath<'a>,
     /// How to call the function (`name`, `Self::name`).
-    pub(crate) callee: TokenStream,
+    pub(crate) callee: Callee<'a>,
     /// The GraphQL type (for entity representation errors).
     pub(crate) type_name: &'a str,
     /// What the function is registered as.
     pub(crate) site: Site,
 }
 
-/// One parameter's extraction: a local computed before the call (and, for
-/// async functions, unwrapped inside the future), or an expression used
-/// directly as the call argument.
-enum Extract {
-    Local { expr: TokenStream, fallible: bool },
-    Direct(TokenStream),
+#[derive(Clone, Copy)]
+enum ParamKind {
+    Direct,
+    Local { fallible: bool },
 }
 
-fn local(i: usize) -> Ident {
-    format_ident!("__artemis_{}", i)
+fn param_kind(p: &Param) -> ParamKind {
+    match &p.role {
+        Role::Ctx { .. }
+        | Role::EntityCtx { .. }
+        | Role::Representation { .. }
+        | Role::Representations => ParamKind::Direct,
+        Role::Data(d) if matches!(**d, Data::OptRef(_) | Data::OptArc(_) | Data::OptOwned(_)) => {
+            ParamKind::Local { fallible: false }
+        }
+        Role::Parent { field: None } if unwrap_ref(&p.ty).is_some() || is_named(&p.ty, "Value") => {
+            ParamKind::Local { fallible: false }
+        }
+        _ => ParamKind::Local { fallible: true },
+    }
 }
 
-fn extraction(g: &Gen<'_>, p: &Param, ctx: &Ident, rep: &Ident) -> Extract {
+const LOCAL_NAMES: [&str; 16] = [
+    "__artemis_0",
+    "__artemis_1",
+    "__artemis_2",
+    "__artemis_3",
+    "__artemis_4",
+    "__artemis_5",
+    "__artemis_6",
+    "__artemis_7",
+    "__artemis_8",
+    "__artemis_9",
+    "__artemis_10",
+    "__artemis_11",
+    "__artemis_12",
+    "__artemis_13",
+    "__artemis_14",
+    "__artemis_15",
+];
+
+fn emit_local(out: &mut TokenStream, i: usize, span: Span) {
+    if let Some(&name) = LOCAL_NAMES.get(i) {
+        emit::ident(out, name, span);
+    } else {
+        out.append(format_ident!("__artemis_{i}", span = span));
+    }
+}
+
+/// Emit `method::<T>(args)` on `receiver` at `span`.
+fn emit_method_turbo1(
+    out: &mut TokenStream,
+    receiver: &str,
+    method: &str,
+    ty: &Type,
+    span: Span,
+    args: impl FnOnce(&mut TokenStream),
+) {
+    emit::ident(out, receiver, span);
+    emit::punct(out, '.', Spacing::Alone, span);
+    emit::ident(out, method, span);
+    emit::colon2(out, span);
+    emit::punct(out, '<', Spacing::Alone, span);
+    ty.to_tokens(out);
+    emit::punct(out, '>', Spacing::Alone, span);
+    emit::group(out, Delimiter::Parenthesis, span, args);
+}
+
+/// Emit `krate::input_field::<T>(rep.fields(), type_name, name)` at `span`.
+fn emit_input_field(
+    out: &mut TokenStream,
+    krate: CratePath<'_>,
+    ty: &Type,
+    rep_ident: &str,
+    type_name: &str,
+    field_name: &str,
+    span: Span,
+) {
+    krate.emit(out, span);
+    emit::colon2(out, span);
+    emit::ident(out, "input_field", span);
+    emit::colon2(out, span);
+    emit::punct(out, '<', Spacing::Alone, span);
+    ty.to_tokens(out);
+    emit::punct(out, '>', Spacing::Alone, span);
+    emit::group(out, Delimiter::Parenthesis, span, |g| {
+        emit::ident(g, rep_ident, span);
+        emit::punct(g, '.', Spacing::Alone, span);
+        emit::ident(g, "fields", span);
+        emit::group(g, Delimiter::Parenthesis, span, |_| {});
+        emit::punct(g, ',', Spacing::Alone, span);
+        emit::str_lit(g, type_name, span);
+        emit::punct(g, ',', Spacing::Alone, span);
+        emit::str_lit(g, field_name, span);
+    });
+}
+
+#[allow(clippy::too_many_lines)]
+fn emit_extraction_expr(g: &Gen<'_>, p: &Param, ctx: &str, rep: &str, out: &mut TokenStream) {
     let krate = g.krate;
     let ty = &p.ty;
     let span = ty.span();
     let type_name = g.type_name;
-    let fallible = |expr| Extract::Local {
-        expr,
-        fallible: true,
-    };
-    let infallible = |expr| Extract::Local {
-        expr,
-        fallible: false,
-    };
     match &p.role {
         Role::Input { name, explicit, .. } => match (g.site, unwrap_named(ty, "Vec")) {
             (Site::EntityBatch, Some(k)) => {
-                if *explicit {
-                    fallible(quote_spanned! {span=>
-                        #rep.iter()
-                            .map(|__r| #krate::input_field::<#k>(__r.fields(), #type_name, #name))
-                            .collect::<::core::result::Result<::std::vec::Vec<#k>, #krate::Error>>()
-                    })
-                } else {
-                    fallible(quote_spanned! {span=>
-                        #rep.into_iter()
-                            .map(|__r| <#k as #krate::FromValue>::from_value(&__r.into_value()))
-                            .collect::<::core::result::Result<::std::vec::Vec<#k>, #krate::Error>>()
-                    })
-                }
+                emit::ident(out, rep, span);
+                emit::punct(out, '.', Spacing::Alone, span);
+                emit::ident(out, if *explicit { "iter" } else { "into_iter" }, span);
+                emit::group(out, Delimiter::Parenthesis, span, |_| {});
+                emit::punct(out, '.', Spacing::Alone, span);
+                emit::ident(out, "map", span);
+                emit::group(out, Delimiter::Parenthesis, span, |g| {
+                    emit::punct(g, '|', Spacing::Alone, span);
+                    emit::ident(g, "__r", span);
+                    emit::punct(g, '|', Spacing::Alone, span);
+                    if *explicit {
+                        emit_input_field(g, krate, k, "__r", type_name, name, span);
+                    } else {
+                        emit::punct(g, '<', Spacing::Alone, span);
+                        k.to_tokens(g);
+                        emit::ident(g, "as", span);
+                        krate.emit(g, span);
+                        emit::colon2(g, span);
+                        emit::ident(g, "FromValue", span);
+                        emit::punct(g, '>', Spacing::Alone, span);
+                        emit::colon2(g, span);
+                        emit::ident(g, "from_value", span);
+                        emit::group(g, Delimiter::Parenthesis, span, |a| {
+                            emit::punct(a, '&', Spacing::Alone, span);
+                            emit::ident(a, "__r", span);
+                            emit::punct(a, '.', Spacing::Alone, span);
+                            emit::ident(a, "into_value", span);
+                            emit::group(a, Delimiter::Parenthesis, span, |_| {});
+                        });
+                    }
+                });
+                emit::punct(out, '.', Spacing::Alone, span);
+                emit::ident(out, "collect", span);
+                emit::colon2(out, span);
+                emit::punct(out, '<', Spacing::Alone, span);
+                emit::path(out, &["core", "result", "Result"], span);
+                emit::punct(out, '<', Spacing::Alone, span);
+                emit::path(out, &["std", "vec", "Vec"], span);
+                emit::punct(out, '<', Spacing::Alone, span);
+                k.to_tokens(out);
+                emit::punct(out, '>', Spacing::Alone, span);
+                emit::punct(out, ',', Spacing::Alone, span);
+                krate.emit(out, span);
+                emit::colon2(out, span);
+                emit::ident(out, "Error", span);
+                emit::punct(out, '>', Spacing::Alone, span);
+                emit::punct(out, '>', Spacing::Alone, span);
+                emit::group(out, Delimiter::Parenthesis, span, |_| {});
             }
-            (Site::EntitySingle | Site::EntityLoader, _) => fallible(quote_spanned! {span=>
-                #krate::input_field::<#ty>(#rep.fields(), #type_name, #name)
-            }),
-            _ => fallible(quote_spanned! {span=> #ctx.arg::<#ty>(#name) }),
+            (Site::EntitySingle | Site::EntityLoader, _) => {
+                emit_input_field(out, krate, ty, rep, type_name, name, span);
+            }
+            _ => {
+                emit_method_turbo1(out, ctx, "arg", ty, span, |a| {
+                    emit::str_lit(a, name, span);
+                });
+            }
         },
-        Role::Ctx { by_ref } | Role::EntityCtx { by_ref } => {
-            if *by_ref {
-                Extract::Direct(quote!(&#ctx))
-            } else {
-                Extract::Direct(quote!(#ctx))
-            }
-        }
-        Role::Representation { by_ref } => {
-            if *by_ref {
-                Extract::Direct(quote!(&#rep))
-            } else {
-                Extract::Direct(quote!(#rep))
-            }
-        }
-        Role::Representations => Extract::Direct(quote!(#rep)),
         Role::Data(d) => match &**d {
-            Data::Ref(t) => fallible(quote_spanned! {span=> #ctx.try_data::<#t>() }),
-            Data::OptRef(t) => infallible(quote_spanned! {span=> #ctx.data::<#t>() }),
-            Data::Arc(t) => fallible(quote_spanned! {span=> #ctx.data_arc::<#t>() }),
-            Data::OptArc(t) => infallible(quote_spanned! {span=> #ctx.data_arc::<#t>().ok() }),
-            Data::Owned(t) => fallible(quote_spanned! {span=>
-                #ctx.try_data::<#t>().map(::core::clone::Clone::clone)
-            }),
-            Data::OptOwned(t) => infallible(quote_spanned! {span=> #ctx.data::<#t>().cloned() }),
+            Data::Ref(t) => emit_method_turbo1(out, ctx, "try_data", t, span, |_| {}),
+            Data::OptRef(t) => emit_method_turbo1(out, ctx, "data", t, span, |_| {}),
+            Data::Arc(t) => emit_method_turbo1(out, ctx, "data_arc", t, span, |_| {}),
+            Data::OptArc(t) => {
+                emit_method_turbo1(out, ctx, "data_arc", t, span, |_| {});
+                emit::punct(out, '.', Spacing::Alone, span);
+                emit::ident(out, "ok", span);
+                emit::group(out, Delimiter::Parenthesis, span, |_| {});
+            }
+            Data::Owned(t) => {
+                emit_method_turbo1(out, ctx, "try_data", t, span, |_| {});
+                emit::punct(out, '.', Spacing::Alone, span);
+                emit::ident(out, "map", span);
+                emit::group(out, Delimiter::Parenthesis, span, |a| {
+                    emit::path(a, &["core", "clone", "Clone", "clone"], span);
+                });
+            }
+            Data::OptOwned(t) => {
+                emit_method_turbo1(out, ctx, "data", t, span, |_| {});
+                emit::punct(out, '.', Spacing::Alone, span);
+                emit::ident(out, "cloned", span);
+                emit::group(out, Delimiter::Parenthesis, span, |_| {});
+            }
         },
-        Role::Loader { key, loader, name } => match name {
-            None => fallible(quote_spanned! {span=> #ctx.loader::<#key, #loader>() }),
-            Some(n) => fallible(quote_spanned! {span=> #ctx.loader_named::<#key, #loader>(#n) }),
-        },
+        Role::Loader { key, loader, name } => {
+            emit::ident(out, ctx, span);
+            emit::punct(out, '.', Spacing::Alone, span);
+            emit::ident(
+                out,
+                if name.is_some() {
+                    "loader_named"
+                } else {
+                    "loader"
+                },
+                span,
+            );
+            emit::colon2(out, span);
+            emit::punct(out, '<', Spacing::Alone, span);
+            key.to_tokens(out);
+            emit::punct(out, ',', Spacing::Alone, span);
+            loader.to_tokens(out);
+            emit::punct(out, '>', Spacing::Alone, span);
+            emit::group(out, Delimiter::Parenthesis, span, |a| {
+                if let Some(n) = name {
+                    n.to_tokens(a);
+                }
+            });
+        }
         Role::Parent { field: Some(f) } => {
-            fallible(quote_spanned! {span=> #ctx.parent_as::<#ty>(#f) })
+            emit_method_turbo1(out, ctx, "parent_as", ty, span, |a| {
+                f.to_tokens(a);
+            });
         }
         Role::Parent { field: None } => {
+            let cs = Span::call_site();
             if unwrap_ref(ty).is_some() {
-                infallible(quote!(#ctx.parent()))
+                emit::ident(out, ctx, cs);
+                emit::punct(out, '.', Spacing::Alone, cs);
+                emit::ident(out, "parent", cs);
+                emit::group(out, Delimiter::Parenthesis, cs, |_| {});
             } else if is_named(ty, "Value") {
-                infallible(quote!(::core::clone::Clone::clone(#ctx.parent())))
+                emit::path(out, &["core", "clone", "Clone", "clone"], cs);
+                emit::group(out, Delimiter::Parenthesis, cs, |a| {
+                    emit::ident(a, ctx, cs);
+                    emit::punct(a, '.', Spacing::Alone, cs);
+                    emit::ident(a, "parent", cs);
+                    emit::group(a, Delimiter::Parenthesis, cs, |_| {});
+                });
             } else {
-                fallible(
-                    quote_spanned! {span=> <#ty as #krate::FromValue>::from_value(#ctx.parent()) },
-                )
+                emit::punct(out, '<', Spacing::Alone, span);
+                ty.to_tokens(out);
+                emit::ident(out, "as", span);
+                krate.emit(out, span);
+                emit::colon2(out, span);
+                emit::ident(out, "FromValue", span);
+                emit::punct(out, '>', Spacing::Alone, span);
+                emit::colon2(out, span);
+                emit::ident(out, "from_value", span);
+                emit::group(out, Delimiter::Parenthesis, span, |a| {
+                    emit::ident(a, ctx, span);
+                    emit::punct(a, '.', Spacing::Alone, span);
+                    emit::ident(a, "parent", span);
+                    emit::group(a, Delimiter::Parenthesis, span, |_| {});
+                });
             }
         }
+        Role::Ctx { .. }
+        | Role::EntityCtx { .. }
+        | Role::Representation { .. }
+        | Role::Representations => unreachable!("direct parameter"),
     }
 }
 
-/// The pieces of a generated closure body.
-struct Body {
-    /// `let` statements before the call (sync: `?` applied).
-    pre: Vec<TokenStream>,
-    /// Async only: unwrapping of fallible locals inside the future.
-    post: Vec<TokenStream>,
-    /// The call expression.
-    call: TokenStream,
-}
-
-fn body(g: &Gen<'_>, f: &Func, ctx: &Ident, rep: &Ident, defer_errors: bool) -> Body {
-    let mut pre = Vec::new();
-    let mut post = Vec::new();
-    let mut call_args = Vec::new();
-    if f.receiver {
-        call_args.push(quote!(&__artemis_this));
-    }
+fn emit_pre(
+    g: &Gen<'_>,
+    f: &Func,
+    ctx: &str,
+    rep: &str,
+    defer_errors: bool,
+    out: &mut TokenStream,
+) {
+    let cs = Span::call_site();
     for (i, p) in f.params.iter().enumerate() {
-        match extraction(g, p, ctx, rep) {
-            Extract::Direct(e) => call_args.push(e),
-            Extract::Local { expr, fallible } => {
-                let l = local(i);
-                if fallible && defer_errors {
-                    pre.push(quote!(let #l = #expr;));
-                    post.push(quote!(let #l = #l?;));
-                } else if fallible {
-                    pre.push(quote!(let #l = #expr?;));
-                } else {
-                    pre.push(quote!(let #l = #expr;));
-                }
-                call_args.push(quote!(#l));
-            }
+        let ParamKind::Local { fallible } = param_kind(p) else {
+            continue;
+        };
+        emit::ident(out, "let", cs);
+        emit_local(out, i, cs);
+        emit::punct(out, '=', Spacing::Alone, cs);
+        emit_extraction_expr(g, p, ctx, rep, out);
+        if fallible && !defer_errors {
+            emit::punct(out, '?', Spacing::Alone, cs);
+        }
+        emit::punct(out, ';', Spacing::Alone, cs);
+    }
+}
+
+fn emit_post(f: &Func, out: &mut TokenStream) {
+    let cs = Span::call_site();
+    for (i, p) in f.params.iter().enumerate() {
+        if matches!(param_kind(p), ParamKind::Local { fallible: true }) {
+            emit::ident(out, "let", cs);
+            emit_local(out, i, cs);
+            emit::punct(out, '=', Spacing::Alone, cs);
+            emit_local(out, i, cs);
+            emit::punct(out, '?', Spacing::Alone, cs);
+            emit::punct(out, ';', Spacing::Alone, cs);
         }
     }
-    let callee = &g.callee;
-    Body {
-        pre,
-        post,
-        call: quote!(#callee(#(#call_args),*)),
-    }
 }
 
-/// `Ok(call)` or `call.map_err(Error::from)` for `output`.
-fn wrap_result(krate: &TokenStream, output: &Output, call: &TokenStream) -> TokenStream {
-    if let Output::Result(_) = output {
-        quote!(#call.map_err(#krate::Error::from))
-    } else {
-        quote!(::core::result::Result::Ok(#call))
-    }
+fn emit_call(
+    g: &Gen<'_>,
+    f: &Func,
+    ctx: &str,
+    rep: &str,
+    inline_extractions: bool,
+    out: &mut TokenStream,
+) {
+    let cs = Span::call_site();
+    g.callee.to_tokens(out);
+    emit::group(out, Delimiter::Parenthesis, cs, |args| {
+        let mut first = true;
+        if f.receiver {
+            emit::punct(args, '&', Spacing::Alone, cs);
+            emit::ident(args, "__artemis_this", cs);
+            first = false;
+        }
+        for (i, p) in f.params.iter().enumerate() {
+            if !first {
+                emit::punct(args, ',', Spacing::Alone, cs);
+            }
+            first = false;
+            match &p.role {
+                Role::Ctx { by_ref } | Role::EntityCtx { by_ref } => {
+                    if *by_ref {
+                        emit::punct(args, '&', Spacing::Alone, cs);
+                    }
+                    emit::ident(args, ctx, cs);
+                }
+                Role::Representation { by_ref } => {
+                    if *by_ref {
+                        emit::punct(args, '&', Spacing::Alone, cs);
+                    }
+                    emit::ident(args, rep, cs);
+                }
+                Role::Representations => emit::ident(args, rep, cs),
+                _ if inline_extractions => {
+                    emit_extraction_expr(g, p, ctx, rep, args);
+                    if matches!(param_kind(p), ParamKind::Local { fallible: true }) {
+                        emit::punct(args, '?', Spacing::Alone, cs);
+                    }
+                }
+                _ => emit_local(args, i, cs),
+            }
+        }
+    });
 }
 
-fn this_clone(f: &Func) -> TokenStream {
+fn emit_this_clone(f: &Func, out: &mut TokenStream) {
     if f.receiver {
-        quote!(let __artemis_this = ::std::sync::Arc::clone(&__artemis_this);)
-    } else {
-        TokenStream::new()
+        let cs = Span::call_site();
+        emit::ident(out, "let", cs);
+        emit::ident(out, "__artemis_this", cs);
+        emit::punct(out, '=', Spacing::Alone, cs);
+        emit::path(out, &["std", "sync", "Arc", "clone"], cs);
+        emit::group(out, Delimiter::Parenthesis, cs, |a| {
+            emit::punct(a, '&', Spacing::Alone, cs);
+            emit::ident(a, "__artemis_this", cs);
+        });
+        emit::punct(out, ';', Spacing::Alone, cs);
     }
 }
 
-/// The resolver closure for `ServerBuilder::{resolver, query, mutation}`
-/// (sync) or their `_async` variants.
-pub(crate) fn resolver_closure(g: &Gen<'_>, f: &Func) -> TokenStream {
-    let ctx = format_ident!("__artemis_ctx");
-    let rep = format_ident!("__artemis_none");
-    let krate = g.krate;
-    let Body { pre, post, call } = body(g, f, &ctx, &rep, f.is_async);
-    if f.is_async {
-        let this = this_clone(f);
-        let result = wrap_result(krate, &f.output, &quote!(#call.await));
-        quote! {
-            move |#ctx: #krate::Ctx<'_>| {
-                #(#pre)*
-                #this
-                async move {
-                    #(#post)*
-                    #result
-                }
-            }
+/// Emit `Ok(<call>[.await])` or `<call>[.await].map_err(Error::from)`.
+fn emit_wrapped_call(
+    g: &Gen<'_>,
+    f: &Func,
+    ctx: &str,
+    rep: &str,
+    inline_extractions: bool,
+    out: &mut TokenStream,
+) {
+    let cs = Span::call_site();
+    if let Output::Result(_) = f.output {
+        emit_call(g, f, ctx, rep, inline_extractions, out);
+        if f.is_async {
+            emit::punct(out, '.', Spacing::Alone, cs);
+            emit::ident(out, "await", cs);
         }
+        emit::punct(out, '.', Spacing::Alone, cs);
+        emit::ident(out, "map_err", cs);
+        emit::group(out, Delimiter::Parenthesis, cs, |a| {
+            g.krate.emit(a, cs);
+            emit::colon2(a, cs);
+            emit::ident(a, "Error", cs);
+            emit::colon2(a, cs);
+            emit::ident(a, "from", cs);
+        });
     } else {
-        let result = wrap_result(krate, &f.output, &call);
-        quote! {
-            move |#ctx: #krate::Ctx<'_>| {
-                #(#pre)*
-                #result
+        emit::path(out, &["core", "result", "Result", "Ok"], cs);
+        emit::group(out, Delimiter::Parenthesis, cs, |a| {
+            emit_call(g, f, ctx, rep, inline_extractions, a);
+            if f.is_async {
+                emit::punct(a, '.', Spacing::Alone, cs);
+                emit::ident(a, "await", cs);
             }
-        }
+        });
     }
 }
 
-/// The closure for `ServerBuilder::entity_fn` / `entity_fn_async`.
-pub(crate) fn entity_single_closure(g: &Gen<'_>, f: &Func) -> TokenStream {
-    let ctx = format_ident!("__artemis_ctx");
-    let rep = format_ident!("__artemis_rep");
-    let krate = g.krate;
-    let Body { pre, post, call } = body(g, f, &ctx, &rep, f.is_async);
-    if f.is_async {
-        let this = this_clone(f);
-        let result = wrap_result(krate, &f.output, &quote!(#call.await));
-        quote! {
-            move |#ctx: #krate::EntityCtx<'_>, #rep: #krate::Representation| {
-                #(#pre)*
-                #this
-                async move {
-                    #(#post)*
-                    #result
-                }
-            }
-        }
-    } else {
-        let result = wrap_result(krate, &f.output, &call);
-        quote! {
-            move |#ctx: #krate::EntityCtx<'_>, #rep: #krate::Representation| {
-                #(#pre)*
-                #result
-            }
-        }
+/// Emit the body of a resolver or single-entity closure (sync or `try_*_async`).
+fn emit_closure_body(g: &Gen<'_>, f: &Func, ctx: &str, rep: &str, body: &mut TokenStream) {
+    let cs = Span::call_site();
+    let direct_try_async = f.is_async && !f.receiver && matches!(f.output, Output::Result(_));
+    let inline = (!f.is_async || direct_try_async) && !f.moves_ctx_or_rep();
+    if !inline {
+        emit_pre(g, f, ctx, rep, false, body);
     }
+    if !f.is_async {
+        emit_wrapped_call(g, f, ctx, rep, inline, body);
+        return;
+    }
+    emit_this_clone(f, body);
+    emit::path(body, &["core", "result", "Result", "Ok"], cs);
+    emit::group(body, Delimiter::Parenthesis, cs, |ok| {
+        if direct_try_async {
+            // Return the async fn's future directly — no outer `async move`
+            // state machine and no nested future allocation overhead.
+            emit_call(g, f, ctx, rep, inline, ok);
+        } else {
+            emit::ident(ok, "async", cs);
+            emit::ident(ok, "move", cs);
+            emit::group(ok, Delimiter::Brace, cs, |fut| {
+                if matches!(f.output, Output::Result(_)) {
+                    emit_call(g, f, ctx, rep, false, fut);
+                    emit::punct(fut, '.', Spacing::Alone, cs);
+                    emit::ident(fut, "await", cs);
+                } else {
+                    emit::path(fut, &["core", "result", "Result"], cs);
+                    emit::colon2(fut, cs);
+                    emit::punct(fut, '<', Spacing::Alone, cs);
+                    emit::ident(fut, "_", cs);
+                    emit::punct(fut, ',', Spacing::Alone, cs);
+                    g.krate.emit(fut, cs);
+                    emit::colon2(fut, cs);
+                    emit::ident(fut, "Error", cs);
+                    emit::punct(fut, '>', Spacing::Alone, cs);
+                    emit::colon2(fut, cs);
+                    emit::ident(fut, "Ok", cs);
+                    emit::group(fut, Delimiter::Parenthesis, cs, |a| {
+                        emit_call(g, f, ctx, rep, false, a);
+                        emit::punct(a, '.', Spacing::Alone, cs);
+                        emit::ident(a, "await", cs);
+                    });
+                }
+            });
+        }
+    });
+}
+
+/// Emit the resolver closure for `ServerBuilder::{resolver, query, mutation}`
+/// (sync) or their `try_*_async` variants directly into `out`.
+pub(crate) fn emit_resolver_closure(g: &Gen<'_>, f: &Func, out: &mut TokenStream) {
+    let cs = Span::call_site();
+    let ctx = "__artemis_ctx";
+    let rep = "__artemis_none";
+    emit::ident(out, "move", cs);
+    emit::punct(out, '|', Spacing::Alone, cs);
+    emit::ident(out, ctx, cs);
+    emit::punct(out, ':', Spacing::Alone, cs);
+    g.krate.emit(out, cs);
+    emit::colon2(out, cs);
+    emit::ident(out, "Ctx", cs);
+    emit::punct(out, '<', Spacing::Alone, cs);
+    emit::punct(out, '\'', Spacing::Joint, cs);
+    emit::ident(out, "_", cs);
+    emit::punct(out, '>', Spacing::Alone, cs);
+    emit::punct(out, '|', Spacing::Alone, cs);
+    emit::group(out, Delimiter::Brace, cs, |body| {
+        emit_closure_body(g, f, ctx, rep, body);
+    });
+}
+
+/// Emit the closure for `ServerBuilder::entity_fn` / `try_entity_fn_async`.
+pub(crate) fn emit_entity_single_closure(g: &Gen<'_>, f: &Func, out: &mut TokenStream) {
+    let cs = Span::call_site();
+    let ctx = "__artemis_ctx";
+    let rep = "__artemis_rep";
+    emit::ident(out, "move", cs);
+    emit::punct(out, '|', Spacing::Alone, cs);
+    emit::ident(out, ctx, cs);
+    emit::punct(out, ':', Spacing::Alone, cs);
+    g.krate.emit(out, cs);
+    emit::colon2(out, cs);
+    emit::ident(out, "EntityCtx", cs);
+    emit::punct(out, '<', Spacing::Alone, cs);
+    emit::punct(out, '\'', Spacing::Joint, cs);
+    emit::ident(out, "_", cs);
+    emit::punct(out, '>', Spacing::Alone, cs);
+    emit::punct(out, ',', Spacing::Alone, cs);
+    emit::ident(out, rep, cs);
+    emit::punct(out, ':', Spacing::Alone, cs);
+    g.krate.emit(out, cs);
+    emit::colon2(out, cs);
+    emit::ident(out, "Representation", cs);
+    emit::punct(out, '|', Spacing::Alone, cs);
+    emit::group(out, Delimiter::Brace, cs, |body| {
+        emit_closure_body(g, f, ctx, rep, body);
+    });
 }
 
 /// How a batch entity function's output maps to per-representation
@@ -915,90 +1221,145 @@ pub(crate) fn batch_output(f: &Func) -> Option<BatchOutput> {
     })
 }
 
-/// The closure for `ServerBuilder::entity_batch`.
-pub(crate) fn entity_batch_closure(g: &Gen<'_>, f: &Func, out: BatchOutput) -> TokenStream {
-    let ctx = format_ident!("__artemis_ctx");
-    let reps = format_ident!("__artemis_reps");
+/// Emit the closure for `ServerBuilder::entity_batch`.
+pub(crate) fn emit_entity_batch_closure(
+    g: &Gen<'_>,
+    f: &Func,
+    out_kind: BatchOutput,
+    out: &mut TokenStream,
+) {
     let krate = g.krate;
-    let Body { pre, post, call } = body(g, f, &ctx, &reps, f.is_async);
-    let call = if f.is_async {
-        quote!(#call.await)
-    } else {
-        call
-    };
-    let out_stmt = if out.outer_result {
-        quote!(let __artemis_out = #call.map_err(#krate::Error::from)?;)
-    } else {
-        quote!(let __artemis_out = #call;)
-    };
-    let items = if out.item_result {
-        quote!(__artemis_out.into_iter().map(|__r| __r.map_err(#krate::Error::from)).collect())
-    } else {
-        quote!(
-            __artemis_out
-                .into_iter()
-                .map(::core::result::Result::Ok)
-                .collect()
-        )
-    };
+    let ctx = "__artemis_ctx";
+    let reps = "__artemis_reps";
+    let pre = lazy(|t| emit_pre(g, f, ctx, reps, f.is_async, t));
+    let post = lazy(|t| emit_post(f, t));
+    let this = lazy(|t| emit_this_clone(f, t));
+    let body_tail = lazy(|t| {
+        let cs = Span::call_site();
+        emit::ident(t, "let", cs);
+        emit::ident(t, "__artemis_out", cs);
+        emit::punct(t, '=', Spacing::Alone, cs);
+        emit_call(g, f, ctx, reps, false, t);
+        if f.is_async {
+            emit::punct(t, '.', Spacing::Alone, cs);
+            emit::ident(t, "await", cs);
+        }
+        if out_kind.outer_result {
+            emit::punct(t, '.', Spacing::Alone, cs);
+            emit::ident(t, "map_err", cs);
+            emit::group(t, Delimiter::Parenthesis, cs, |a| {
+                krate.emit(a, cs);
+                emit::colon2(a, cs);
+                emit::ident(a, "Error", cs);
+                emit::colon2(a, cs);
+                emit::ident(a, "from", cs);
+            });
+            emit::punct(t, '?', Spacing::Alone, cs);
+        }
+        emit::punct(t, ';', Spacing::Alone, cs);
+        emit::path(t, &["core", "result", "Result", "Ok"], cs);
+        emit::group(t, Delimiter::Parenthesis, cs, |ok| {
+            emit::ident(ok, "__artemis_out", cs);
+            emit::punct(ok, '.', Spacing::Alone, cs);
+            emit::ident(ok, "into_iter", cs);
+            emit::group(ok, Delimiter::Parenthesis, cs, |_| {});
+            emit::punct(ok, '.', Spacing::Alone, cs);
+            emit::ident(ok, "map", cs);
+            emit::group(ok, Delimiter::Parenthesis, cs, |m| {
+                if out_kind.item_result {
+                    emit::punct(m, '|', Spacing::Alone, cs);
+                    emit::ident(m, "__r", cs);
+                    emit::punct(m, '|', Spacing::Alone, cs);
+                    emit::ident(m, "__r", cs);
+                    emit::punct(m, '.', Spacing::Alone, cs);
+                    emit::ident(m, "map_err", cs);
+                    emit::group(m, Delimiter::Parenthesis, cs, |a| {
+                        krate.emit(a, cs);
+                        emit::colon2(a, cs);
+                        emit::ident(a, "Error", cs);
+                        emit::colon2(a, cs);
+                        emit::ident(a, "from", cs);
+                    });
+                } else {
+                    emit::path(m, &["core", "result", "Result", "Ok"], cs);
+                }
+            });
+            emit::punct(ok, '.', Spacing::Alone, cs);
+            emit::ident(ok, "collect", cs);
+            emit::group(ok, Delimiter::Parenthesis, cs, |_| {});
+        });
+    });
     if f.is_async {
-        let this = this_clone(f);
-        quote! {
-            move |#ctx: #krate::EntityCtx<'_>, #reps: ::std::vec::Vec<#krate::Representation>| {
-                #(#pre)*
+        out.extend(quote! {
+            move |__artemis_ctx: #krate::EntityCtx<'_>, __artemis_reps: ::std::vec::Vec<#krate::Representation>| {
+                #pre
                 #this
                 async move {
-                    #(#post)*
-                    #out_stmt
-                    ::core::result::Result::Ok(#items)
+                    #post
+                    #body_tail
                 }
             }
-        }
+        });
     } else {
-        quote! {
-            move |#ctx: #krate::EntityCtx<'_>, #reps: ::std::vec::Vec<#krate::Representation>| {
+        out.extend(quote! {
+            move |__artemis_ctx: #krate::EntityCtx<'_>, __artemis_reps: ::std::vec::Vec<#krate::Representation>| {
                 let __artemis_result = (|| -> #krate::Result<::std::vec::Vec<#krate::Result<_>>> {
-                    #(#pre)*
-                    #out_stmt
-                    ::core::result::Result::Ok(#items)
+                    #pre
+                    #body_tail
                 })();
                 ::core::future::ready(__artemis_result)
             }
-        }
+        });
     }
 }
 
-/// The key closure for `ServerBuilder::entity_loader`: key fields → the
+/// Emit the key closure for `ServerBuilder::entity_loader`: key fields → the
 /// loader key (`None` when a field is missing or malformed).
-pub(crate) fn entity_loader_closure(g: &Gen<'_>, f: &Func, returns_option: bool) -> TokenStream {
-    let rep = format_ident!("__artemis_rep");
-    let krate = g.krate;
-    let type_name = g.type_name;
-    let mut lets = Vec::new();
-    let mut args = Vec::new();
-    for (i, p) in f.params.iter().enumerate() {
-        if let Role::Input { name, .. } = &p.role {
-            let l = local(i);
-            let ty = &p.ty;
-            lets.push(quote_spanned! {ty.span()=>
-                let #l = #krate::input_field::<#ty>(#rep.fields(), #type_name, #name).ok()?;
+pub(crate) fn emit_entity_loader_closure(
+    g: &Gen<'_>,
+    f: &Func,
+    returns_option: bool,
+    out: &mut TokenStream,
+) {
+    let cs = Span::call_site();
+    let rep = "__artemis_rep";
+    emit::ident(out, "move", cs);
+    emit::punct(out, '|', Spacing::Alone, cs);
+    emit::ident(out, rep, cs);
+    emit::punct(out, ':', Spacing::Alone, cs);
+    emit::punct(out, '&', Spacing::Alone, cs);
+    g.krate.emit(out, cs);
+    emit::colon2(out, cs);
+    emit::ident(out, "Representation", cs);
+    emit::punct(out, '|', Spacing::Alone, cs);
+    emit::group(out, Delimiter::Brace, cs, |body| {
+        let emit_call_inner = |target: &mut TokenStream| {
+            g.callee.to_tokens(target);
+            emit::group(target, Delimiter::Parenthesis, cs, |args| {
+                let mut first = true;
+                for p in &f.params {
+                    if let Role::Input { name, .. } = &p.role {
+                        if !first {
+                            emit::punct(args, ',', Spacing::Alone, cs);
+                        }
+                        first = false;
+                        let span = p.ty.span();
+                        emit_input_field(args, g.krate, &p.ty, rep, g.type_name, name, span);
+                        emit::punct(args, '.', Spacing::Alone, span);
+                        emit::ident(args, "ok", span);
+                        emit::group(args, Delimiter::Parenthesis, span, |_| {});
+                        emit::punct(args, '?', Spacing::Alone, span);
+                    }
+                }
             });
-            args.push(quote!(#l));
+        };
+        if returns_option {
+            emit_call_inner(body);
+        } else {
+            emit::path(body, &["core", "option", "Option", "Some"], cs);
+            emit::group(body, Delimiter::Parenthesis, cs, emit_call_inner);
         }
-    }
-    let callee = &g.callee;
-    let call = quote!(#callee(#(#args),*));
-    let result = if returns_option {
-        call
-    } else {
-        quote!(::core::option::Option::Some(#call))
-    };
-    quote! {
-        move |#rep: &#krate::Representation| {
-            #(#lets)*
-            #result
-        }
-    }
+    });
 }
 
 #[cfg(test)]
@@ -1312,7 +1673,7 @@ mod tests {
                     let FnArg::Typed(pt) = &f.sig.inputs[0] else {
                         unreachable!()
                     };
-                    let helper = pt.attrs.first().map(|a| (h.to_owned(), a.clone()));
+                    let helper = pt.attrs.first().map(|a| (h, a.clone()));
                     let mut errors = Errors::default();
                     let ident = format_ident!("p0");
                     let got = role(&ident, &pt.ty, helper, site, false, &mut errors)
@@ -1414,19 +1775,21 @@ mod tests {
             Site::Resolver,
             parse_quote! { fn greet(name: String, #[data] db: &Db) -> String { todo!() } },
         );
-        let krate = quote!(::artemis_server);
         let g = Gen {
-            krate: &krate,
-            callee: quote!(greet),
+            krate: CratePath::Default,
+            callee: Callee::Free(&func.ident),
             type_name: "Query",
             site: Site::Resolver,
         };
-        let code = resolver_closure(&g, &func).to_string();
+        let mut out = TokenStream::new();
+        emit_resolver_closure(&g, &func, &mut out);
+        let code = out.to_string();
         let expected = quote! {
             move |__artemis_ctx: ::artemis_server::Ctx<'_>| {
-                let __artemis_0 = __artemis_ctx.arg::<String>("name")?;
-                let __artemis_1 = __artemis_ctx.try_data::<Db>()?;
-                ::core::result::Result::Ok(greet(__artemis_0, __artemis_1))
+                ::core::result::Result::Ok(greet(
+                    __artemis_ctx.arg::<String>("name")?,
+                    __artemis_ctx.try_data::<Db>()?
+                ))
             }
         };
         assert_eq!(code, expected.to_string());

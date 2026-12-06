@@ -161,12 +161,13 @@ fn base(store: &Arc<Store>) -> ServerBuilder {
 
 /// The registrations written by hand, with resolver bodies inlined into
 /// the closures (the style of `examples/subgraph`). Two known, measured
-/// differences from the macro side, neither an allocation:
+/// differences from the macro side, both in the macros' favour:
 ///
-/// - async resolvers: the macro's closure awaits the annotated `async fn`,
-///   so its future nests that function's future and is ~80 bytes larger
-///   per call (a hand-written closure that calls the same `async fn`
-///   measures identically to the macro);
+/// - async resolvers: the macros target `try_*_async`, extracting arguments
+///   and loaders synchronously with `?` and returning the `async fn`'s
+///   future directly (no `Result<_, Error>` locals stored in an outer
+///   `async move` block: 16 bytes smaller per call than the `resolver_async`
+///   closures below);
 /// - `products(filter:)`: the macro side decodes the argument into the
 ///   `ProductFilter` input object, which avoids the `Option<Value>` clone
 ///   made here (2 fewer allocations).

@@ -55,7 +55,7 @@ impl<F, Fut, T> EntityResolver for EntityAsyncFn<F>
 where
     F: Fn(EntityCtx<'_>, Representation) -> Fut + Send + Sync,
     Fut: Future<Output = Result<T, Error>> + Send + 'static,
-    T: IntoValue + Send,
+    T: IntoValue + Send + 'static,
 {
     fn resolve_entities<'a>(
         &'a self,
@@ -81,29 +81,76 @@ where
     }
 }
 
-enum Slot<Fut: Future> {
+/// One representation at a time, asynchronously, with fallible synchronous
+/// setup (`Fn(EntityCtx, Representation) -> Result<Fut, Error>`): setup
+/// errors resolve without boxing a future, and the remaining futures of
+/// one batch run concurrently in one wave.
+pub(crate) struct EntityTryAsyncFn<F> {
+    pub(crate) f: F,
+    pub(crate) shared: Arc<Shared>,
+}
+
+impl<F, Fut, T, E> EntityResolver for EntityTryAsyncFn<F>
+where
+    F: Fn(EntityCtx<'_>, Representation) -> Result<Fut, Error> + Send + Sync,
+    Fut: Future<Output = Result<T, E>> + Send + 'static,
+    T: IntoValue + Send + 'static,
+    E: Into<Error>,
+{
+    fn resolve_entities<'a>(
+        &'a self,
+        ctx: EntityContext<'a>,
+        representations: Vec<Representation>,
+    ) -> BoxFuture<'a, EntityBatchResult> {
+        let ctx = EntityCtx::new(ctx, &self.shared);
+        let futures: Vec<Slot<Fut, T>> = representations
+            .into_iter()
+            .map(|r| match (self.f)(ctx, r) {
+                Ok(fut) => Slot::Pending(Box::pin(fut)),
+                Err(e) => Slot::Ready(Err(e)),
+            })
+            .collect();
+        let policy = &self.shared.policy;
+        Box::pin(async move {
+            let results = JoinAll { slots: futures }.await;
+            Ok(results
+                .into_iter()
+                .map(|r| match r {
+                    Ok(v) => Ok(v.into_value()),
+                    Err(e) => Err(policy.map(e)),
+                })
+                .collect())
+        })
+    }
+}
+
+enum Slot<Fut: Future, T> {
     Pending(Pin<Box<Fut>>),
-    Ready(Fut::Output),
+    Ready(Result<T, Error>),
     Taken,
 }
 
 /// Polls every future of a batch until all are ready (no allocation
 /// beyond the slots themselves).
-struct JoinAll<Fut: Future> {
-    slots: Vec<Slot<Fut>>,
+struct JoinAll<Fut: Future, T> {
+    slots: Vec<Slot<Fut, T>>,
 }
 
-impl<Fut: Future> Unpin for JoinAll<Fut> {}
+impl<Fut: Future, T> Unpin for JoinAll<Fut, T> {}
 
-impl<Fut: Future> Future for JoinAll<Fut> {
-    type Output = Vec<Fut::Output>;
+impl<Fut, T, E> Future for JoinAll<Fut, T>
+where
+    Fut: Future<Output = Result<T, E>>,
+    E: Into<Error>,
+{
+    type Output = Vec<Result<T, Error>>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut pending = false;
         for slot in &mut self.slots {
             if let Slot::Pending(fut) = slot {
                 match fut.as_mut().poll(cx) {
-                    Poll::Ready(v) => *slot = Slot::Ready(v),
+                    Poll::Ready(v) => *slot = Slot::Ready(v.map_err(Into::into)),
                     Poll::Pending => pending = true,
                 }
             }

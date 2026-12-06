@@ -10,73 +10,41 @@
 //! - `derive/*`: `InputObject`, `Enum` and `Scalar`
 //! - each of the above `+ sdl`: the same input checked against
 //!   `tests/fixtures/library.graphql` (the parsed schema is cached per
-//!   file, as it is within one rustc process; `sdl/parse` is the cost of
+//!   file, as it is within one rustc process; `sdl/parse*` is the cost of
 //!   the first load)
+//! - `crate/{medium,large}`: 100 and 300 SDL-checked macro invocations
+//!   against the shared medium (~35 KB) and large (~215 KB) SDL corpora
 //!
-//! Whole-crate compile time is measured with `cargo build --timings`; see
-//! `benches/README.md`.
+//! Deterministic allocation counts and emitted token counts:
+//! `--bench expand_allocs`. Whole-crate compile time is measured with
+//! `cargo build --timings`; see `benches/README.md`.
 //!
 //! Run with: `cargo bench -p artemis-macros --bench expand`
 
+mod expand_support;
+
 use std::hint::black_box;
 
+use artemis_bench::corpora::graphql;
 use criterion::{Criterion, criterion_group, criterion_main};
 use proc_macro2::TokenStream;
-use quote::{format_ident, quote};
+use quote::quote;
 
-const SCHEMA: &str = "tests/fixtures/library.graphql";
-
-fn small_block() -> TokenStream {
-    quote! {
-        impl Library {
-            #[query]
-            fn book(id: String, #[data] shelf: &Shelf) -> Option<Value> { todo!() }
-            #[query]
-            async fn books(first: i64, genre: Option<Genre>, filter: Option<BookFilter>, #[data] shelf: Arc<Shelf>) -> Result<Vec<Value>, Error> { todo!() }
-            #[resolver(Book)]
-            fn author(#[parent("authorId")] id: String) -> Value { todo!() }
-            #[entity(Book)]
-            fn book_ref(id: String, #[data] shelf: &Shelf) -> Option<Value> { todo!() }
-        }
-    }
-}
-
-/// 40 methods over 10 object types (not SDL-checked: the fixture schema
-/// has no such fields).
-fn large_block() -> TokenStream {
-    let methods = (0..10).map(|t| {
-        let ty = format_ident!("Type{t}");
-        let (a, b, c, d) = (
-            format_ident!("field_a{t}"),
-            format_ident!("field_b{t}"),
-            format_ident!("field_c{t}"),
-            format_ident!("root{t}"),
-        );
-        quote! {
-            #[resolver(#ty)]
-            fn #a(#[parent("id")] id: String, #[data] store: &Store) -> Option<Value> { todo!() }
-            #[resolver(#ty)]
-            async fn #b(#[parent("ownerId")] owner: String, owners: DataLoader<String, OwnerLoader>) -> Result<Value, Error> { todo!() }
-            #[resolver(#ty, name = "renamedC")]
-            fn #c(first: Option<i32>, after: Option<String>, ctx: &Ctx<'_>) -> Result<Vec<Value>, Error> { todo!() }
-            #[query]
-            async fn #d(id: String, #[data] store: Arc<Store>) -> Result<Option<Value>, Error> { todo!() }
-        }
-    });
-    quote! { impl Big { #(#methods)* } }
-}
+use expand_support as sup;
 
 fn bench_resolvers(c: &mut Criterion) {
     let mut group = c.benchmark_group("resolvers");
-    let small = small_block();
-    let large = large_block();
+    let small = sup::small_block();
+    let large = sup::large_block();
+    let schema = sup::SCHEMA;
+    let schema_attr = quote!(schema = #schema);
     group.bench_function("small", |b| {
         b.iter(|| black_box(artemis_macros_impl::resolvers(quote!(), small.clone())));
     });
     group.bench_function("small + sdl", |b| {
         b.iter(|| {
             black_box(artemis_macros_impl::resolvers(
-                quote!(schema = #SCHEMA),
+                schema_attr.clone(),
                 small.clone(),
             ))
         });
@@ -89,30 +57,28 @@ fn bench_resolvers(c: &mut Criterion) {
 
 fn bench_functions(c: &mut Criterion) {
     let mut group = c.benchmark_group("function");
-    let query = quote! {
-        async fn books(first: i64, genre: Option<Genre>, filter: Option<BookFilter>, #[data] shelf: Arc<Shelf>) -> Result<Vec<Value>, Error> { todo!() }
-    };
+    let query = sup::query_fn();
+    let schema = sup::SCHEMA;
+    let schema_attr = quote!(schema = #schema);
     group.bench_function("query", |b| {
         b.iter(|| black_box(artemis_macros_impl::query(quote!(), query.clone())));
     });
     group.bench_function("query + sdl", |b| {
         b.iter(|| {
             black_box(artemis_macros_impl::query(
-                quote!(schema = #SCHEMA),
+                schema_attr.clone(),
                 query.clone(),
             ))
         });
     });
-    let single = quote! { fn author_ref(id: String) -> Value { todo!() } };
-    let batch = quote! {
-        async fn authors(reps: Vec<Representation>, #[data] store: &Store) -> Result<Vec<Option<Value>>, Error> { todo!() }
-    };
-    let loader = quote! { fn author_key(id: String) -> String { id } };
+    let single = sup::entity_single_fn();
+    let batch = sup::entity_batch_fn();
+    let loader = sup::entity_loader_fn();
     for (name, attr, item) in [
         ("entity single", quote!(Author), &single),
         (
             "entity single + sdl",
-            quote!(Author, schema = #SCHEMA),
+            quote!(Author, schema = #schema),
             &single,
         ),
         ("entity batch", quote!(Author, batch), &batch),
@@ -135,28 +101,17 @@ fn bench_derives(c: &mut Criterion) {
         (
             "input object",
             artemis_macros_impl::derive_input_object as fn(TokenStream) -> TokenStream,
-            quote! {
-                struct BookInput {
-                    title: String,
-                    genre: Genre,
-                    published: Option<DateTime>,
-                    #[graphql(default = 100)]
-                    pages: i32,
-                }
-            },
+            sup::derive_input_object_item(),
         ),
         (
             "enum",
             artemis_macros_impl::derive_enum,
-            quote! { enum Genre { ScienceFiction, Poetry, #[graphql(name = "HISTORY")] Past } },
+            sup::derive_enum_item(),
         ),
         (
             "scalar",
             artemis_macros_impl::derive_scalar,
-            quote! {
-                #[graphql(serialize = datetime::serialize, parse = datetime::parse)]
-                struct DateTime(i64);
-            },
+            sup::derive_scalar_item(),
         ),
     ];
     for (name, derive, item) in &cases {
@@ -164,10 +119,7 @@ fn bench_derives(c: &mut Criterion) {
             b.iter(|| black_box(derive(item.clone())));
         });
     }
-    let checked = quote! {
-        #[graphql(schema = #SCHEMA)]
-        struct BookInput { title: String, genre: Genre, published: Option<DateTime>, pages: i32 }
-    };
+    let checked = sup::derive_input_object_checked_item();
     group.bench_function("input object + sdl", |b| {
         b.iter(|| black_box(artemis_macros_impl::derive_input_object(checked.clone())));
     });
@@ -175,23 +127,53 @@ fn bench_derives(c: &mut Criterion) {
 }
 
 fn bench_sdl_parse(c: &mut Criterion) {
+    let mut group = c.benchmark_group("sdl");
+    let schema = sup::SCHEMA;
     let sdl =
-        std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(SCHEMA))
+        std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(schema))
             .unwrap();
-    c.bench_function("sdl/parse", |b| {
+    let medium_sdl = graphql::medium_sdl();
+    let large_sdl = graphql::large_sdl();
+    group.bench_function("parse", |b| {
         b.iter(|| {
             black_box(artemis_macros_impl::sdl::SchemaIndex::parse(&[(
-                SCHEMA, &sdl,
+                schema, &sdl,
             )]))
         });
     });
+    group.bench_function("parse medium", |b| {
+        b.iter(|| {
+            black_box(artemis_macros_impl::sdl::SchemaIndex::parse(&[(
+                "medium.graphql",
+                &medium_sdl,
+            )]))
+        });
+    });
+    group.bench_function("parse large", |b| {
+        b.iter(|| {
+            black_box(artemis_macros_impl::sdl::SchemaIndex::parse(&[(
+                "large.graphql",
+                &large_sdl,
+            )]))
+        });
+    });
+    group.finish();
 }
 
-/// Every benchmarked input must expand without errors, or the numbers
-/// would measure the error path.
-fn assert_clean(out: &TokenStream, what: &str) {
-    let text = out.to_string();
-    assert!(!text.contains("compile_error"), "{what}: {text}");
+fn bench_crate_workloads(c: &mut Criterion) {
+    let mut group = c.benchmark_group("crate");
+    group.sample_size(20);
+    let medium = sup::CrateWorkload::new("bench-medium", &graphql::medium_sdl(), 25);
+    medium.assert_all_clean("crate/medium");
+    group.bench_function("medium (100 items + sdl)", |b| {
+        b.iter(|| medium.expand_all());
+    });
+    let large = sup::CrateWorkload::new("bench-large", &graphql::large_sdl(), 75);
+    large.assert_all_clean("crate/large");
+    group.bench_function("large (300 items + sdl)", |b| {
+        b.iter(|| large.expand_all());
+    });
+    group.finish();
 }
 
 fn sanity() {
@@ -201,13 +183,18 @@ fn sanity() {
         std::env::var_os("CARGO_MANIFEST_DIR").is_some(),
         "run through `cargo bench`"
     );
-    assert_clean(
-        &artemis_macros_impl::resolvers(quote!(schema = #SCHEMA), small_block()),
+    let schema = sup::SCHEMA;
+    sup::assert_clean(
+        &artemis_macros_impl::resolvers(quote!(schema = #schema), sup::small_block()),
         "small + sdl",
     );
-    assert_clean(
-        &artemis_macros_impl::resolvers(quote!(), large_block()),
+    sup::assert_clean(
+        &artemis_macros_impl::resolvers(quote!(), sup::large_block()),
         "large",
+    );
+    sup::assert_clean(
+        &artemis_macros_impl::entity(quote!(Author, batch), sup::entity_batch_fn()),
+        "entity batch",
     );
 }
 
@@ -217,6 +204,7 @@ fn bench_all(c: &mut Criterion) {
     bench_functions(c);
     bench_derives(c);
     bench_sdl_parse(c);
+    bench_crate_workloads(c);
 }
 
 criterion_group!(benches, bench_all);

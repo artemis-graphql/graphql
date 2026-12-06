@@ -101,6 +101,71 @@ where
     }
 }
 
+/// A fallible-setup async resolver closure: `Fn(Ctx) -> Result<Fut, Error>`
+/// where `Fut: Future<Output = Result<T, E>> + Send + 'static` and
+/// `E: Into<Error>`.
+///
+/// Setup errors short-circuit synchronously as [`ResolveFuture::Ready`]
+/// without boxing a future, and `Fut` does not need an outer `async move`
+/// wrapper to hold `Result<_, Error>` locals.
+pub(crate) struct TryAsyncFn<F> {
+    pub(crate) f: F,
+    pub(crate) shared: Arc<Shared>,
+}
+
+impl<F, Fut, T, E> FieldResolver for TryAsyncFn<F>
+where
+    F: Fn(Ctx<'_>) -> Result<Fut, Error> + Send + Sync,
+    Fut: Future<Output = Result<T, E>> + Send + 'static,
+    T: IntoValue,
+    E: Into<Error>,
+{
+    fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+        let fut = match (self.f)(Ctx::new(ctx, &self.shared)) {
+            Ok(fut) => fut,
+            Err(e) => return ResolveFuture::Ready(Err(self.shared.policy.map(e))),
+        };
+        let policy = &self.shared.policy;
+        ResolveFuture::pending(async move {
+            match fut.await {
+                Ok(v) => Ok(v.into_value()),
+                Err(e) => Err(policy.map(e.into())),
+            }
+        })
+    }
+
+    fn resolve_detached(&self, ctx: ResolveContext<'_>) -> Option<ResolveFuture<'static>> {
+        let fut = match (self.f)(Ctx::new(ctx, &self.shared)) {
+            Ok(fut) => fut,
+            Err(e) => return Some(ResolveFuture::Ready(Err(self.shared.policy.map(e)))),
+        };
+        let shared = Arc::clone(&self.shared);
+        Some(ResolveFuture::pending(async move {
+            match fut.await {
+                Ok(v) => Ok(v.into_value()),
+                Err(e) => Err(shared.policy.map(e.into())),
+            }
+        }))
+    }
+
+    fn resolve_detached_borrowed<'a>(
+        &'a self,
+        ctx: ResolveContext<'_>,
+    ) -> Option<ResolveFuture<'a>> {
+        let fut = match (self.f)(Ctx::new(ctx, &self.shared)) {
+            Ok(fut) => fut,
+            Err(e) => return Some(ResolveFuture::Ready(Err(self.shared.policy.map(e)))),
+        };
+        let policy = &self.shared.policy;
+        Some(ResolveFuture::pending(async move {
+            match fut.await {
+                Ok(v) => Ok(v.into_value()),
+                Err(e) => Err(policy.map(e.into())),
+            }
+        }))
+    }
+}
+
 /// The default property resolver as a [`FieldResolver`]: reads the field's
 /// name from the parent object (what the executor does for fields without a
 /// resolver). Directive wirings receive it for such fields.

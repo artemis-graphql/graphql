@@ -33,10 +33,10 @@
 //!
 //! | Attribute | Registers | Builder call |
 //! |---|---|---|
-//! | `#[query]`, `#[query("name")]` | a field of the query root type | `query` / `query_async` |
-//! | `#[mutation]`, `#[mutation("name")]` | a field of the mutation root type | `mutation` / `mutation_async` |
-//! | `#[resolver(Type)]`, `#[resolver(Type.field)]`, `#[resolver(Type, name = "field")]` | `Type.field` | `resolver` / `resolver_async` |
-//! | `#[entity(Type)]` | a per-representation reference resolver | `entity_fn` / `entity_fn_async` |
+//! | `#[query]`, `#[query("name")]` | a field of the query root type | `query` / `try_query_async` |
+//! | `#[mutation]`, `#[mutation("name")]` | a field of the mutation root type | `mutation` / `try_mutation_async` |
+//! | `#[resolver(Type)]`, `#[resolver(Type.field)]`, `#[resolver(Type, name = "field")]` | `Type.field` | `resolver` / `try_resolver_async` |
+//! | `#[entity(Type)]` | a per-representation reference resolver | `entity_fn` / `try_entity_fn_async` |
 //! | `#[entity(Type, batch)]` | a batch reference resolver | `entity_batch` |
 //! | `#[entity(Type, loader = L)]` | a dataloader-backed reference resolver | `entity_loader` / `entity_loader_named` (`loader_name = "..."`) |
 //!

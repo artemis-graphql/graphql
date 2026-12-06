@@ -3,13 +3,14 @@
 //! `artemis-server`'s public helpers, checked against the SDL when the
 //! schema is known.
 
-use proc_macro2::{Span, TokenStream};
-use quote::{ToTokens, quote};
-use syn::{Fields, Item, ItemEnum, ItemStruct, LitStr};
+use proc_macro2::{Delimiter, Literal, Spacing, Span, TokenStream};
+use quote::{ToTokens, TokenStreamExt, quote};
+use syn::{Expr, Fields, Item, ItemEnum, ItemStruct, LitStr};
 
 use crate::args::Args;
 use crate::check;
 use crate::diag::Errors;
+use crate::emit::{self, CratePath, lazy};
 use crate::names::{RenameRule, did_you_mean, strip_raw};
 use crate::sdl::{Kind, Loaded, Schema, SchemaSource, TypeInfo};
 use crate::types::Shape;
@@ -19,8 +20,13 @@ struct Container {
     args: Args,
     name: String,
     name_span: Span,
-    krate: TokenStream,
     rename_all: Option<RenameRule>,
+}
+
+impl Container {
+    fn krate(&self) -> CratePath<'_> {
+        CratePath::from_args(&self.args)
+    }
 }
 
 fn graphql_args(attrs: &[syn::Attribute], errors: &mut Errors) -> Args {
@@ -64,14 +70,10 @@ fn container(
         }),
         None => None,
     };
-    let krate = args
-        .ty("crate")
-        .map_or_else(|| quote!(::artemis_server), ToTokens::to_token_stream);
     Container {
         args,
         name,
         name_span,
-        krate,
         rename_all,
     }
 }
@@ -141,7 +143,7 @@ enum Trait {
 /// their own (`spec/Expansion.tla`, `ImplEmitted`). They are never run:
 /// the crate does not compile.
 fn fallback(
-    krate: &TokenStream,
+    krate: CratePath<'_>,
     ident: &syn::Ident,
     generics: &syn::Generics,
     traits: &[Trait],
@@ -170,39 +172,29 @@ fn fallback(
         .collect()
 }
 
-/// The generated code, or the errors and a fallback.
-#[allow(clippy::needless_pass_by_value)]
-fn finish(
-    errors: &Errors,
-    tracking: TokenStream,
-    code: TokenStream,
-    fallback: impl FnOnce() -> TokenStream,
-) -> TokenStream {
-    if errors.is_empty() {
-        quote!(#code #tracking)
-    } else {
-        let fallback = fallback();
-        let errs = errors.to_compile_errors();
-        quote!(#fallback #errs)
-    }
-}
-
-/// `crate = ...` of the `#[graphql]` attributes, read leniently (for the
-/// fallback impls of an item the derive cannot handle).
-fn krate_of(attrs: &[syn::Attribute]) -> TokenStream {
-    let mut ignored = Errors::default();
-    graphql_args(attrs, &mut ignored)
-        .ty("crate")
-        .map_or_else(|| quote!(::artemis_server), ToTokens::to_token_stream)
+/// The errors and a fallback impl.
+fn finish_errors(errors: &Errors, mut fallback: TokenStream) -> TokenStream {
+    fallback.extend(errors.to_compile_errors());
+    fallback
 }
 
 /// The derive's errors for an item of the wrong kind, with the fallback.
 fn wrong_item(item: &Item, message: &str, traits: &[Trait]) -> TokenStream {
     let err = syn::Error::new_spanned(item_keyword(item), message).to_compile_error();
+    let mut ignored = Errors::default();
     let fallback = match item {
-        Item::Struct(s) => fallback(&krate_of(&s.attrs), &s.ident, &s.generics, traits),
-        Item::Enum(e) => fallback(&krate_of(&e.attrs), &e.ident, &e.generics, traits),
-        Item::Union(u) => fallback(&krate_of(&u.attrs), &u.ident, &u.generics, traits),
+        Item::Struct(s) => {
+            let args = graphql_args(&s.attrs, &mut ignored);
+            fallback(CratePath::from_args(&args), &s.ident, &s.generics, traits)
+        }
+        Item::Enum(e) => {
+            let args = graphql_args(&e.attrs, &mut ignored);
+            fallback(CratePath::from_args(&args), &e.ident, &e.generics, traits)
+        }
+        Item::Union(u) => {
+            let args = graphql_args(&u.attrs, &mut ignored);
+            fallback(CratePath::from_args(&args), &u.ident, &u.generics, traits)
+        }
         _ => TokenStream::new(),
     };
     quote!(#fallback #err)
@@ -233,24 +225,30 @@ pub(crate) fn input_object(item: TokenStream) -> TokenStream {
     );
     let Fields::Named(named) = &s.fields else {
         errors.spanned(&s.fields, "`InputObject` needs named fields: each one is an input field of the same name (camelCased)");
-        return finish(&errors, TokenStream::new(), TokenStream::new(), || {
-            fallback(&c.krate, &s.ident, &s.generics, &[Trait::FromValue])
-        });
+        return finish_errors(
+            &errors,
+            fallback(c.krate(), &s.ident, &s.generics, &[Trait::FromValue]),
+        );
     };
     let rule = c.rename_all.unwrap_or(RenameRule::CamelCase);
-    let krate = &c.krate;
+    let krate = c.krate();
     let type_name = &c.name;
-    struct F {
-        ident: syn::Ident,
-        ty: syn::Type,
+    enum DefaultKind {
+        None,
+        Trait,
+        Expr(Box<Expr>),
+    }
+    struct F<'a> {
+        ident: &'a syn::Ident,
+        ty: &'a syn::Type,
         name: String,
         span: Span,
-        default: Option<TokenStream>,
+        default: DefaultKind,
         skip: bool,
     }
-    let mut fields = Vec::new();
+    let mut fields = Vec::with_capacity(named.named.len());
     for field in &named.named {
-        let ident = field.ident.clone().expect("named field");
+        let ident = field.ident.as_ref().expect("named field");
         let args = graphql_args(&field.attrs, &mut errors);
         errors.take(args.check("#[graphql] on an input field", &["name", "default"], 2));
         for (i, p) in args.positional.iter().enumerate() {
@@ -279,15 +277,15 @@ pub(crate) fn input_object(item: TokenStream) -> TokenStream {
             Some(n) => (n.value(), n.span()),
             None => (rule.apply(&ident.to_string()), ident.span()),
         };
-        let default = args
-            .expr("default")
-            .map(ToTokens::to_token_stream)
-            .or_else(|| {
-                args.flag("default")
-                    .map(|_| quote!(::core::default::Default::default()))
-            });
+        let default = if let Some(expr) = args.expr("default") {
+            DefaultKind::Expr(Box::new(expr.clone()))
+        } else if args.flag("default").is_some() {
+            DefaultKind::Trait
+        } else {
+            DefaultKind::None
+        };
         let skip = args.flag("skip").is_some();
-        if skip && default.is_some() {
+        if skip && !matches!(default, DefaultKind::None) {
             errors.at(
                 span,
                 "`skip` fields always use `Default::default()`; remove `default`",
@@ -301,7 +299,7 @@ pub(crate) fn input_object(item: TokenStream) -> TokenStream {
         }
         fields.push(F {
             ident,
-            ty: field.ty.clone(),
+            ty: &field.ty,
             name,
             span,
             default,
@@ -326,10 +324,10 @@ pub(crate) fn input_object(item: TokenStream) -> TokenStream {
                     if let Err(e) = check::input(
                         &schema.index,
                         &i.ty,
-                        &Shape::of(&f.ty),
-                        i.has_default || f.default.is_some(),
+                        &Shape::of(f.ty),
+                        i.has_default || !matches!(f.default, DefaultKind::None),
                     ) {
-                        errors.spanned(&f.ty, format!("input field `{type_name}.{}`: {e}", f.name));
+                        errors.spanned(f.ty, format!("input field `{type_name}.{}`: {e}", f.name));
                     }
                 }
             }
@@ -347,30 +345,72 @@ pub(crate) fn input_object(item: TokenStream) -> TokenStream {
         }
     }
     let ident = &s.ident;
-    let inits = fields.iter().map(|f| {
-        let field_ident = &f.ident;
-        let ty = &f.ty;
-        let name = &f.name;
-        if f.skip {
-            quote!(#field_ident: ::core::default::Default::default())
-        } else if let Some(d) = &f.default {
-            quote!(#field_ident: #krate::input_field_or_else::<#ty>(__artemis_object, #type_name, #name, || #d)?)
-        } else {
-            quote!(#field_ident: #krate::input_field::<#ty>(__artemis_object, #type_name, #name)?)
+    if !errors.is_empty() {
+        return finish_errors(
+            &errors,
+            fallback(krate, ident, &s.generics, &[Trait::FromValue]),
+        );
+    }
+    let inits = lazy(|out| {
+        let cs = Span::call_site();
+        for f in &fields {
+            f.ident.to_tokens(out);
+            emit::punct(out, ':', Spacing::Alone, cs);
+            if f.skip {
+                emit::path(out, &["core", "default", "Default", "default"], cs);
+                emit::group(out, Delimiter::Parenthesis, cs, |_| {});
+            } else {
+                krate.emit(out, cs);
+                emit::colon2(out, cs);
+                let helper = if matches!(f.default, DefaultKind::None) {
+                    "input_field"
+                } else {
+                    "input_field_or_else"
+                };
+                emit::ident(out, helper, cs);
+                emit::colon2(out, cs);
+                emit::punct(out, '<', Spacing::Alone, cs);
+                f.ty.to_tokens(out);
+                emit::punct(out, '>', Spacing::Alone, cs);
+                emit::group(out, Delimiter::Parenthesis, cs, |a| {
+                    emit::ident(a, "__artemis_object", cs);
+                    emit::punct(a, ',', Spacing::Alone, cs);
+                    emit::str_lit(a, type_name, cs);
+                    emit::punct(a, ',', Spacing::Alone, cs);
+                    emit::str_lit(a, &f.name, cs);
+                    match &f.default {
+                        DefaultKind::None => {}
+                        DefaultKind::Trait => {
+                            emit::punct(a, ',', Spacing::Alone, cs);
+                            emit::punct(a, '|', Spacing::Joint, cs);
+                            emit::punct(a, '|', Spacing::Alone, cs);
+                            emit::path(a, &["core", "default", "Default", "default"], cs);
+                            emit::group(a, Delimiter::Parenthesis, cs, |_| {});
+                        }
+                        DefaultKind::Expr(expr) => {
+                            emit::punct(a, ',', Spacing::Alone, cs);
+                            emit::punct(a, '|', Spacing::Joint, cs);
+                            emit::punct(a, '|', Spacing::Alone, cs);
+                            expr.to_tokens(a);
+                        }
+                    }
+                });
+                emit::punct(out, '?', Spacing::Alone, cs);
+            }
+            emit::punct(out, ',', Spacing::Alone, cs);
         }
     });
-    let code = quote! {
+    let tracking = lazy(|out| loaded.emit_tracking(out));
+    quote! {
         #[automatically_derived]
         impl #krate::FromValue for #ident {
             fn from_value(__artemis_value: &#krate::Value) -> ::core::result::Result<Self, #krate::Error> {
                 let __artemis_object = #krate::input_object(__artemis_value, #type_name)?;
-                ::core::result::Result::Ok(Self { #(#inits,)* })
+                ::core::result::Result::Ok(Self { #inits })
             }
         }
-    };
-    finish(&errors, loaded.tracking(), code, || {
-        fallback(krate, ident, &s.generics, &[Trait::FromValue])
-    })
+        #tracking
+    }
 }
 
 fn item_keyword(item: &Item) -> TokenStream {
@@ -406,7 +446,7 @@ pub(crate) fn enumeration(item: TokenStream) -> TokenStream {
         &mut errors,
     );
     let rule = c.rename_all.unwrap_or(RenameRule::ScreamingSnakeCase);
-    let mut variants = Vec::new();
+    let mut variants = Vec::with_capacity(e.variants.len());
     for v in &e.variants {
         if !matches!(v.fields, Fields::Unit) {
             errors.spanned(
@@ -428,7 +468,7 @@ pub(crate) fn enumeration(item: TokenStream) -> TokenStream {
                 format!("`{name}` is already the GraphQL name of variant `{other}`"),
             );
         }
-        variants.push((v.ident.clone(), name, span));
+        variants.push((&v.ident, name, span));
     }
     if variants.is_empty() {
         errors.spanned(&e.ident, "a GraphQL enum needs at least one value");
@@ -466,19 +506,54 @@ pub(crate) fn enumeration(item: TokenStream) -> TokenStream {
             );
         }
     }
-    let krate = &c.krate;
+    let krate = c.krate();
     let ident = &e.ident;
     let type_name = &c.name;
-    let from = variants
-        .iter()
-        .map(|(v, n, _)| quote!(#n => ::core::result::Result::Ok(Self::#v)));
-    let into = variants.iter().map(|(v, n, _)| quote!(Self::#v => #n));
-    let code = quote! {
+    if !errors.is_empty() {
+        return finish_errors(
+            &errors,
+            fallback(
+                krate,
+                ident,
+                &e.generics,
+                &[Trait::FromValue, Trait::IntoValue],
+            ),
+        );
+    }
+    let from = lazy(|out| {
+        let cs = Span::call_site();
+        for (v, n, _) in &variants {
+            emit::str_lit(out, n, cs);
+            emit::punct(out, '=', Spacing::Joint, cs);
+            emit::punct(out, '>', Spacing::Alone, cs);
+            emit::path(out, &["core", "result", "Result", "Ok"], cs);
+            emit::group(out, Delimiter::Parenthesis, cs, |a| {
+                emit::ident(a, "Self", cs);
+                emit::colon2(a, cs);
+                v.to_tokens(a);
+            });
+            emit::punct(out, ',', Spacing::Alone, cs);
+        }
+    });
+    let into = lazy(|out| {
+        let cs = Span::call_site();
+        for (v, n, _) in &variants {
+            emit::ident(out, "Self", cs);
+            emit::colon2(out, cs);
+            v.to_tokens(out);
+            emit::punct(out, '=', Spacing::Joint, cs);
+            emit::punct(out, '>', Spacing::Alone, cs);
+            emit::str_lit(out, n, cs);
+            emit::punct(out, ',', Spacing::Alone, cs);
+        }
+    });
+    let tracking = lazy(|out| loaded.emit_tracking(out));
+    quote! {
         #[automatically_derived]
         impl #krate::FromValue for #ident {
             fn from_value(__artemis_value: &#krate::Value) -> ::core::result::Result<Self, #krate::Error> {
                 match #krate::enum_value(__artemis_value, #type_name)? {
-                    #(#from,)*
+                    #from
                     __artemis_other => ::core::result::Result::Err(#krate::unknown_enum_value(#type_name, __artemis_other)),
                 }
             }
@@ -486,18 +561,11 @@ pub(crate) fn enumeration(item: TokenStream) -> TokenStream {
         #[automatically_derived]
         impl #krate::IntoValue for #ident {
             fn into_value(self) -> #krate::Value {
-                #krate::Value::Enum(::std::string::String::from(match self { #(#into,)* }))
+                #krate::Value::Enum(::std::string::String::from(match self { #into }))
             }
         }
-    };
-    finish(&errors, loaded.tracking(), code, || {
-        fallback(
-            krate,
-            ident,
-            &e.generics,
-            &[Trait::FromValue, Trait::IntoValue],
-        )
-    })
+        #tracking
+    }
 }
 
 /// `#[derive(Scalar)]`.
@@ -523,11 +591,11 @@ pub(crate) fn scalar(item: TokenStream) -> TokenStream {
         &["name", "schema", "crate", "serialize", "parse"],
         &mut errors,
     );
-    let (inner_ty, access, construct) = match &s.fields {
-        Fields::Unnamed(f) if f.unnamed.len() == 1 => (f.unnamed[0].ty.clone(), quote!(0), None),
+    let (inner_ty, construct) = match &s.fields {
+        Fields::Unnamed(f) if f.unnamed.len() == 1 => (&f.unnamed[0].ty, None),
         Fields::Named(f) if f.named.len() == 1 => {
-            let id = f.named[0].ident.clone().expect("named");
-            (f.named[0].ty.clone(), quote!(#id), Some(id))
+            let id = f.named[0].ident.as_ref().expect("named");
+            (&f.named[0].ty, Some(id))
         }
         other => {
             errors.spanned(
@@ -538,9 +606,7 @@ pub(crate) fn scalar(item: TokenStream) -> TokenStream {
                 },
                 "`Scalar` wraps exactly one value: `struct Sku(String);` converts through `String`",
             );
-            return finish(&errors, TokenStream::new(), TokenStream::new(), || {
-                scalar_fallback(&c, &s)
-            });
+            return finish_errors(&errors, scalar_fallback(&c, &s));
         }
     };
     let ser = c.args.expr("serialize");
@@ -570,21 +636,41 @@ pub(crate) fn scalar(item: TokenStream) -> TokenStream {
             ),
         );
     }
-    let krate = &c.krate;
+    if !errors.is_empty() {
+        return finish_errors(&errors, scalar_fallback(&c, &s));
+    }
+    let krate = c.krate();
     let ident = &s.ident;
-    let wrap = match &construct {
-        None => quote!(Self),
-        Some(id) => quote!(|__artemis_inner| Self { #id: __artemis_inner }),
-    };
-    let register = match (ser, par) {
-        (Some(ser), Some(par)) => {
+    let access = lazy(|out| match construct {
+        None => out.append(Literal::usize_unsuffixed(0)),
+        Some(id) => id.to_tokens(out),
+    });
+    let wrap = lazy(|out| {
+        let cs = Span::call_site();
+        match construct {
+            None => emit::ident(out, "Self", cs),
+            Some(id) => {
+                emit::punct(out, '|', Spacing::Alone, cs);
+                emit::ident(out, "__artemis_inner", cs);
+                emit::punct(out, '|', Spacing::Alone, cs);
+                emit::ident(out, "Self", cs);
+                emit::group(out, Delimiter::Brace, cs, |g| {
+                    id.to_tokens(g);
+                    emit::punct(g, ':', Spacing::Alone, cs);
+                    emit::ident(g, "__artemis_inner", cs);
+                });
+            }
+        }
+    });
+    let register = lazy(|out| {
+        if let (Some(ser), Some(par)) = (ser, par) {
             let vis = &s.vis;
             let name = LitStr::new(&c.name, Span::call_site());
             let doc = format!(
                 "Registers the `{}` scalar's coercion (`serialize` / `parse`) on a `ServerBuilder`: pass it to `ServerBuilder::register`.",
                 c.name
             );
-            quote! {
+            out.extend(quote! {
                 #[automatically_derived]
                 impl #ident {
                     #[doc = #doc]
@@ -592,11 +678,11 @@ pub(crate) fn scalar(item: TokenStream) -> TokenStream {
                         __artemis_builder.scalar_fn(#name, #ser, #par)
                     }
                 }
-            }
+            });
         }
-        _ => TokenStream::new(),
-    };
-    let code = quote! {
+    });
+    let tracking = lazy(|out| loaded.emit_tracking(out));
+    quote! {
         #[automatically_derived]
         impl #krate::FromValue for #ident {
             #[inline]
@@ -617,14 +703,14 @@ pub(crate) fn scalar(item: TokenStream) -> TokenStream {
             }
         }
         #register
-    };
-    finish(&errors, loaded.tracking(), code, || scalar_fallback(&c, &s))
+        #tracking
+    }
 }
 
 /// The fallback of `#[derive(Scalar)]`: the two conversions, plus
 /// `register_scalar` when `serialize` or `parse` was given.
 fn scalar_fallback(c: &Container, s: &ItemStruct) -> TokenStream {
-    let krate = &c.krate;
+    let krate = c.krate();
     let ident = &s.ident;
     let impls = fallback(
         krate,

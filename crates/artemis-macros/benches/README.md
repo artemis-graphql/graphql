@@ -1,11 +1,12 @@
 # artemis-macros benches
 
-Three harnesses, all built in CI by
+Four harnesses, all built in CI by
 `cargo check --workspace --benches --profile profiling`:
 
 | Bench | What it measures | Run |
 | --- | --- | --- |
-| `expand` | Expansion time of `#[resolvers]`, free `#[query]`, the three `#[entity]` forms and the derives, on `proc_macro2` token streams through `artemis-macros-impl` (with and without SDL checks), plus parsing the fixture SDL | `cargo bench -p artemis-macros --bench expand` |
+| `expand` | Expansion time of `#[resolvers]`, free `#[query]`, the three `#[entity]` forms, the derives, and 100/300-item crate workloads on `proc_macro2` token streams through `artemis-macros-impl` (with and without SDL checks), plus parsing the library, medium and large SDLs | `cargo bench -p artemis-macros --bench expand` |
+| `expand_allocs` | Deterministic allocation counts (allocs, bytes, peak live) and emitted-code size (token count and printed bytes) for the same expansion workloads | `cargo bench -p artemis-macros --bench expand_allocs` |
 | `runtime` | Startup and request latency of the same schema and resolvers registered by hand and with the macros (`support/mod.rs`) | `cargo bench -p artemis-macros --bench runtime` |
 | `runtime_allocs` | Deterministic allocation counts (bytes, peak live) for the same, with the per-operation delta; the target is 0 | `cargo bench -p artemis-macros --bench runtime_allocs` |
 
