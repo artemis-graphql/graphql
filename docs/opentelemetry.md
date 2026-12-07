@@ -97,7 +97,9 @@ Parse, validation, subscribe, execution, and field errors set the span status
 to `Error`, set `error.type`, and record `graphql.error` events (with
 `exception.message`, `graphql.error.path`, and `graphql.error.code` when
 present). Dropping an in-flight query, subscription stream, or async field
-future closes all open spans and tags them with `graphql.cancelled = true`.
+future (even one that was never polled), or a panic unwinding through a
+resolver or an inner instrumentation, closes every open span exactly once
+and tags it with `graphql.cancelled = true`.
 
 ## Context propagation
 
@@ -142,3 +144,18 @@ future closes all open spans and tags them with `graphql.cancelled = true`.
   `artemis_opentelemetry::inject_current_context(...)`, or read
   `ctx.data::<RequestTraceContext>()` to link outbound HTTP, gRPC, or database
   calls under the GraphQL trace.
+- **When no span is emitted.** If the tracer cannot produce a span for the
+  request (its provider was shut down, telemetry is suppressed in the
+  parent context, or a custom tracer returns invalid spans) but the caller
+  sent a valid trace context or suppression, the instrumentation starts no
+  spans and makes the caller's context current while resolvers run, so
+  outbound calls continue the caller's trace and suppression stays in
+  force; `RequestTraceContext` holds the same context. An unsampled caller
+  is traced as usual by a sampling SDK (the spans are not recorded, but
+  their context, with the unsampled flag, propagates). With a no-op tracer
+  and nothing to carry, the instrumentation opts out of the request
+  entirely (`RequestAction::Skip`).
+- **Malformed `traceparent`.** `W3cTraceContextPropagator` accepts exactly
+  the W3C Trace Context syntax (lowercase hex fields of 2, 32, 16 and 2
+  digits; any extension only after a version above `00`); anything else is
+  ignored and the request starts a new trace.
