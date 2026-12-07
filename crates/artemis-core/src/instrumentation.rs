@@ -118,32 +118,216 @@ pub enum ValidationCacheability {
     PerRequest,
 }
 
-/// Union of [`Instrumentation::phases`] across a slice of instrumentations.
-#[inline]
-pub(crate) fn active_phases(
-    instrumentations: &[Arc<dyn Instrumentation>],
-) -> InstrumentationPhases {
-    let mut mask = 0u8;
-    for inst in instrumentations {
-        mask |= inst.phases().0;
-    }
-    InstrumentationPhases(mask)
+/// Precomputed per-phase slot bitmasks for an instrumentation slice, allowing
+/// every phase chain and per-field hook to skip non-participating or
+/// request-skipped instrumentations without calling `Instrumentation::phases()`
+/// or `RequestStates::is_active()` again.
+///
+/// For slices of up to 64 instrumentations (effectively all real servers), each
+/// `u64` mask is exact and already incorporates `states.is_active(i)`. Slices
+/// longer than 64 fall back to scanning `states.is_active(i)` and
+/// `inst.phases()` directly via [`slot_has_phase`] and [`next_slot_with_phase`].
+#[derive(Clone, Copy)]
+pub(crate) struct PhaseMasks {
+    pub(crate) active: InstrumentationPhases,
+    pub(crate) request: u64,
+    pub(crate) parse: u64,
+    pub(crate) validate: u64,
+    pub(crate) execute: u64,
+    pub(crate) field: u64,
+    pub(crate) field_callbacks: u64,
+    pub(crate) subscribe: u64,
 }
 
-/// Union of [`Instrumentation::phases`] across the instrumentations that are
-/// active for the current request (`states.is_active(i)`).
-#[inline]
-pub(crate) fn active_phases_for(
-    instrumentations: &[Arc<dyn Instrumentation>],
-    states: &RequestStates,
-) -> InstrumentationPhases {
-    let mut mask = 0u8;
-    for (i, inst) in instrumentations.iter().enumerate() {
-        if states.is_active(i) {
-            mask |= inst.phases().0;
+impl PhaseMasks {
+    pub(crate) const EMPTY: Self = Self {
+        active: InstrumentationPhases::NONE,
+        request: 0,
+        parse: 0,
+        validate: 0,
+        execute: 0,
+        field: 0,
+        field_callbacks: 0,
+        subscribe: 0,
+    };
+
+    #[inline]
+    pub(crate) fn from_slice(instrumentations: &[Arc<dyn Instrumentation>]) -> Self {
+        Self::from_slice_for(instrumentations, &RequestStates::EMPTY)
+    }
+
+    #[inline]
+    pub(crate) fn from_slice_for(
+        instrumentations: &[Arc<dyn Instrumentation>],
+        states: &RequestStates,
+    ) -> Self {
+        if instrumentations.is_empty() {
+            return Self::EMPTY;
+        }
+        let mut active = 0u8;
+        let mut request = 0u64;
+        let mut parse = 0u64;
+        let mut validate = 0u64;
+        let mut execute = 0u64;
+        let mut field = 0u64;
+        let mut field_callbacks = 0u64;
+        let mut subscribe = 0u64;
+        for (i, inst) in instrumentations.iter().enumerate() {
+            if !states.is_active(i) {
+                continue;
+            }
+            let p = inst.phases().0;
+            active |= p;
+            if i < 64 {
+                let bit = 1u64 << i;
+                if (p & InstrumentationPhases::REQUEST.0) != 0 {
+                    request |= bit;
+                }
+                if (p & InstrumentationPhases::PARSE.0) != 0 {
+                    parse |= bit;
+                }
+                if (p & InstrumentationPhases::VALIDATE.0) != 0 {
+                    validate |= bit;
+                }
+                if (p & InstrumentationPhases::EXECUTE.0) != 0 {
+                    execute |= bit;
+                }
+                if (p & InstrumentationPhases::FIELD.0) != 0 {
+                    field |= bit;
+                    if inst.has_field_callbacks() {
+                        field_callbacks |= bit;
+                    }
+                }
+                if (p & InstrumentationPhases::SUBSCRIBE.0) != 0 {
+                    subscribe |= bit;
+                }
+            }
+        }
+        Self {
+            active: InstrumentationPhases(active),
+            request,
+            parse,
+            validate,
+            execute,
+            field,
+            field_callbacks,
+            subscribe,
         }
     }
-    InstrumentationPhases(mask)
+
+    /// Narrow an already-computed `PhaseMasks` by the active bitset recorded
+    /// during `on_request_start` without re-invoking `Instrumentation::phases()`
+    /// when `instrumentations.len() <= 64`.
+    #[inline]
+    pub(crate) fn filter_by_states(
+        mut self,
+        instrumentations: &[Arc<dyn Instrumentation>],
+        states: &RequestStates,
+    ) -> Self {
+        if instrumentations.len() <= 64
+            && let Some(active_bits) = states.active_bits_u64()
+        {
+            self.request &= active_bits;
+            self.parse &= active_bits;
+            self.validate &= active_bits;
+            self.execute &= active_bits;
+            self.field &= active_bits;
+            self.field_callbacks &= active_bits;
+            self.subscribe &= active_bits;
+            let mut active = 0u8;
+            if self.request != 0 {
+                active |= InstrumentationPhases::REQUEST.0;
+            }
+            if self.parse != 0 {
+                active |= InstrumentationPhases::PARSE.0;
+            }
+            if self.validate != 0 {
+                active |= InstrumentationPhases::VALIDATE.0;
+            }
+            if self.execute != 0 {
+                active |= InstrumentationPhases::EXECUTE.0;
+            }
+            if self.field != 0 {
+                active |= InstrumentationPhases::FIELD.0;
+            }
+            if self.subscribe != 0 {
+                active |= InstrumentationPhases::SUBSCRIBE.0;
+            }
+            self.active = InstrumentationPhases(active);
+            return self;
+        }
+        Self::from_slice_for(instrumentations, states)
+    }
+}
+
+/// Test whether `instrumentations[idx]` is active for this request and
+/// participates in `phase`, using the precomputed bitmask `mask` when
+/// `instrumentations.len() <= 64`.
+#[inline]
+pub(crate) fn slot_has_phase(
+    instrumentations: &[Arc<dyn Instrumentation>],
+    states: &RequestStates,
+    mask: u64,
+    idx: usize,
+    phase: InstrumentationPhases,
+) -> bool {
+    if instrumentations.len() <= 64 {
+        (mask & (1u64 << idx)) != 0
+    } else {
+        states.is_active(idx) && instrumentations[idx].phases().contains(phase)
+    }
+}
+
+/// Test whether `instrumentations[idx]` is active for this request, participates
+/// in `FIELD`, and has `on_field_start` / `on_field_end` callbacks.
+#[inline]
+pub(crate) fn slot_has_field_callbacks(
+    instrumentations: &[Arc<dyn Instrumentation>],
+    states: &RequestStates,
+    field_cb_mask: u64,
+    idx: usize,
+) -> bool {
+    if instrumentations.len() <= 64 {
+        (field_cb_mask & (1u64 << idx)) != 0
+    } else {
+        states.is_active(idx)
+            && instrumentations[idx]
+                .phases()
+                .contains(InstrumentationPhases::FIELD)
+            && instrumentations[idx].has_field_callbacks()
+    }
+}
+
+/// Return the smallest slot index `>= start` that is active for this request
+/// and participates in `phase`, or `instrumentations.len()` if none remain.
+#[inline]
+pub(crate) fn next_slot_with_phase(
+    instrumentations: &[Arc<dyn Instrumentation>],
+    states: &RequestStates,
+    mask: u64,
+    start: usize,
+    phase: InstrumentationPhases,
+) -> usize {
+    let len = instrumentations.len();
+    if len <= 64 {
+        if start >= 64 {
+            return len;
+        }
+        let rem = mask & (!0u64 << start);
+        if rem == 0 {
+            len
+        } else {
+            rem.trailing_zeros() as usize
+        }
+    } else {
+        let mut idx = start;
+        while idx < len
+            && !(states.is_active(idx) && instrumentations[idx].phases().contains(phase))
+        {
+            idx += 1;
+        }
+        idx
+    }
 }
 
 /// Opaque identity of one operation execution.
@@ -157,6 +341,10 @@ pub(crate) fn active_phases_for(
 pub struct ExecutionId(u64);
 
 impl ExecutionId {
+    /// Sentinel id used on execution paths where no `EXECUTE` or `FIELD` hook
+    /// can observe an `ExecutionId`, avoiding a global atomic increment.
+    pub(crate) const NONE: Self = Self(0);
+
     /// Allocate a fresh, process-unique execution id.
     pub fn next() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -295,24 +483,27 @@ impl ActiveMask {
     }
 
     #[inline]
-    fn any_active(&self) -> bool {
+    fn active_bits_u64(&self) -> Option<u64> {
         match self {
-            Self::All => true,
-            Self::Small(bits) => *bits != 0,
-            Self::Large(flags) => flags.iter().any(|&b| b),
+            Self::All => Some(!0u64),
+            Self::Small(bits) => Some(*bits),
+            Self::Large(_) => None,
         }
     }
 }
 
 /// Zero-allocation per-request state storage for the common 0–1
-/// stateful-instrumentation cases.
+/// stateful-instrumentation cases (at any slot index, e.g. slot 1 behind
+/// `DocumentCache` at slot 0).
 #[derive(Default)]
 enum StateSlots {
     #[default]
     None,
-    One(Box<dyn Any + Send + Sync>),
-    Many(Vec<Option<Box<dyn Any + Send + Sync>>>),
+    One(u32, Box<dyn Any + Send + Sync>),
+    Many(Box<[Option<Box<dyn Any + Send + Sync>>]>),
 }
+
+const _: () = assert!(std::mem::size_of::<StateSlots>() == 24);
 
 /// Per-request instrumentation state and active-mask container.
 #[derive(Default)]
@@ -345,15 +536,15 @@ impl RequestStates {
     }
 
     #[inline]
-    pub(crate) fn any_active(&self) -> bool {
-        self.active.any_active()
+    pub(crate) fn active_bits_u64(&self) -> Option<u64> {
+        self.active.active_bits_u64()
     }
 
     #[inline]
     pub(crate) fn get(&self, idx: usize) -> Option<&(dyn Any + Send + Sync)> {
         match &self.slots {
             StateSlots::None => None,
-            StateSlots::One(slot) => (idx == 0).then_some(slot.as_ref()),
+            StateSlots::One(slot, val) => (idx == *slot as usize).then_some(val.as_ref()),
             StateSlots::Many(slots) => slots.get(idx).and_then(Option::as_deref),
         }
     }
@@ -362,50 +553,62 @@ impl RequestStates {
     fn get_mut(&mut self, idx: usize) -> Option<&mut (dyn Any + Send + Sync)> {
         match &mut self.slots {
             StateSlots::None => None,
-            StateSlots::One(slot) => (idx == 0).then_some(slot.as_mut()),
+            StateSlots::One(slot, val) => (idx == *slot as usize).then_some(val.as_mut()),
             StateSlots::Many(slots) => slots.get_mut(idx).and_then(Option::as_deref_mut),
         }
     }
 
     fn take(&mut self, idx: usize) -> Option<Box<dyn Any + Send + Sync>> {
         match &mut self.slots {
-            StateSlots::One(_) if idx == 0 => match std::mem::take(&mut self.slots) {
-                StateSlots::One(val) => Some(val),
-                _ => unreachable!(),
-            },
-            StateSlots::None | StateSlots::One(_) => None,
+            StateSlots::One(slot, _) if idx == *slot as usize => {
+                match std::mem::take(&mut self.slots) {
+                    StateSlots::One(_, val) => Some(val),
+                    _ => unreachable!(),
+                }
+            }
+            StateSlots::None | StateSlots::One(_, _) => None,
             StateSlots::Many(slots) => slots.get_mut(idx).and_then(Option::take),
         }
     }
 
     fn set(&mut self, idx: usize, total: usize, value: Box<dyn Any + Send + Sync>) {
-        if idx == 0 {
-            match &mut self.slots {
-                StateSlots::None | StateSlots::One(_) => self.slots = StateSlots::One(value),
-                StateSlots::Many(slots) => slots[0] = Some(value),
-            }
-            return;
-        }
-        match std::mem::take(&mut self.slots) {
+        match &mut self.slots {
             StateSlots::None => {
-                let mut v = Vec::with_capacity(total);
-                v.resize_with(total, || None);
-                v[idx] = Some(value);
-                self.slots = StateSlots::Many(v);
-            }
-            StateSlots::One(first) => {
-                let mut v = Vec::with_capacity(total);
-                v.push(Some(first));
-                v.resize_with(total, || None);
-                v[idx] = Some(value);
-                self.slots = StateSlots::Many(v);
-            }
-            StateSlots::Many(mut v) => {
-                if idx >= v.len() {
-                    v.resize_with(idx + 1, || None);
+                if let Ok(slot) = u32::try_from(idx) {
+                    self.slots = StateSlots::One(slot, value);
+                } else {
+                    let mut v: Box<[Option<Box<dyn Any + Send + Sync>>]> =
+                        (0..total.max(idx + 1)).map(|_| None).collect();
+                    v[idx] = Some(value);
+                    self.slots = StateSlots::Many(v);
                 }
+            }
+            StateSlots::One(slot, val) if idx == *slot as usize => {
+                *val = value;
+            }
+            StateSlots::One(_, _) => {
+                let StateSlots::One(prev_slot, prev_val) = std::mem::take(&mut self.slots) else {
+                    unreachable!();
+                };
+                let len = total.max(idx + 1).max(prev_slot as usize + 1);
+                let mut v: Box<[Option<Box<dyn Any + Send + Sync>>]> =
+                    (0..len).map(|_| None).collect();
+                v[prev_slot as usize] = Some(prev_val);
                 v[idx] = Some(value);
                 self.slots = StateSlots::Many(v);
+            }
+            StateSlots::Many(slots) => {
+                if idx < slots.len() {
+                    slots[idx] = Some(value);
+                } else {
+                    let mut v = Vec::with_capacity(idx + 1);
+                    for s in slots.iter_mut() {
+                        v.push(s.take());
+                    }
+                    v.resize_with(idx + 1, || None);
+                    v[idx] = Some(value);
+                    self.slots = StateSlots::Many(v.into_boxed_slice());
+                }
             }
         }
     }
@@ -519,14 +722,41 @@ impl<'a> RequestContext<'a> {
         }
     }
 
-    pub(crate) fn into_ref_parts(self) -> (RequestStates, RequestRefOverrides<'a>) {
+    pub(crate) fn into_ref_parts(self) -> (RequestStates, RequestRefOverrides) {
+        let operation_name = match self.operation_name {
+            MutOrCow::Owned(v) => OperationNameOverride::Set(v),
+            _ => OperationNameOverride::Unchanged,
+        };
+        let variables = match self.variables {
+            MutOrCow::Owned(v) => Some(v),
+            _ => None,
+        };
+        let extensions = match self.extensions {
+            MutOrCow::Owned(v) => Some(v),
+            _ => None,
+        };
+        let data = match self.data {
+            MutOrCow::Owned(v) => Some(v),
+            _ => None,
+        };
+        let owned = if !matches!(operation_name, OperationNameOverride::Unchanged)
+            || variables.is_some()
+            || extensions.is_some()
+            || data.is_some()
+        {
+            Some(Box::new(RequestOwnedOverrides {
+                operation_name,
+                variables,
+                extensions,
+                data,
+            }))
+        } else {
+            None
+        };
         (
             self.states,
             RequestRefOverrides {
-                operation_name: self.operation_name,
-                variables: self.variables,
-                extensions: self.extensions,
-                data: self.data,
+                owned,
                 validate: *self.validate.get(),
             },
         )
@@ -666,14 +896,68 @@ impl<'a> RequestContext<'a> {
     }
 }
 
-/// Borrowed-or-mutated request fields returned after `on_request_start` in
-/// `execute_document` (which receives `&ExecutionRequest`).
-pub(crate) struct RequestRefOverrides<'a> {
-    pub(crate) operation_name: MutOrCow<'a, Option<String>>,
-    pub(crate) variables: MutOrCow<'a, OrderedMap<String, Value>>,
-    pub(crate) extensions: MutOrCow<'a, OrderedMap<String, Value>>,
-    pub(crate) data: MutOrCow<'a, RequestData>,
+pub(crate) enum OperationNameOverride {
+    Unchanged,
+    Set(Option<String>),
+}
+
+/// Owned request overrides allocated out-of-line only when an
+/// `on_request_start` hook actually mutates a field during `execute_document`.
+pub(crate) struct RequestOwnedOverrides {
+    pub(crate) operation_name: OperationNameOverride,
+    pub(crate) variables: Option<OrderedMap<String, Value>>,
+    pub(crate) extensions: Option<OrderedMap<String, Value>>,
+    pub(crate) data: Option<RequestData>,
+}
+
+/// Compact borrowed-or-mutated request fields returned after `on_request_start`
+/// in `execute_document` (which receives `&ExecutionRequest`).
+pub(crate) struct RequestRefOverrides {
+    pub(crate) owned: Option<Box<RequestOwnedOverrides>>,
     pub(crate) validate: bool,
+}
+
+impl RequestRefOverrides {
+    #[inline]
+    pub(crate) fn operation_name<'a>(&'a self, req: &'a ExecutionRequest) -> Option<&'a str> {
+        match self.owned.as_deref() {
+            Some(RequestOwnedOverrides {
+                operation_name: OperationNameOverride::Set(v),
+                ..
+            }) => v.as_deref(),
+            _ => req.operation_name.as_deref(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn variables<'a>(
+        &'a self,
+        req: &'a ExecutionRequest,
+    ) -> &'a OrderedMap<String, Value> {
+        self.owned
+            .as_deref()
+            .and_then(|o| o.variables.as_ref())
+            .unwrap_or(&req.variables)
+    }
+
+    #[inline]
+    pub(crate) fn extensions<'a>(
+        &'a self,
+        req: &'a ExecutionRequest,
+    ) -> &'a OrderedMap<String, Value> {
+        self.owned
+            .as_deref()
+            .and_then(|o| o.extensions.as_ref())
+            .unwrap_or(&req.extensions)
+    }
+
+    #[inline]
+    pub(crate) fn data<'a>(&'a self, req: &'a ExecutionRequest) -> &'a RequestData {
+        self.owned
+            .as_deref()
+            .and_then(|o| o.data.as_ref())
+            .unwrap_or(&req.data)
+    }
 }
 
 /// Control flow returned by [`Instrumentation::on_request_start`].
@@ -820,21 +1104,20 @@ pub struct NextParse<'a> {
     instrumentations: &'a [Arc<dyn Instrumentation>],
     states: &'a RequestStates,
     index: usize,
+    parse_mask: u64,
     validated_by: &'a Cell<Option<usize>>,
 }
 
 impl<'a> NextParse<'a> {
     /// Invoke the next parse wrapper or the default parser.
     pub fn run(self, mut ctx: ParseContext<'a>) -> ParseResult {
-        let mut idx = self.index;
-        while idx < self.instrumentations.len()
-            && !(self.states.is_active(idx)
-                && self.instrumentations[idx]
-                    .phases()
-                    .contains(InstrumentationPhases::PARSE))
-        {
-            idx += 1;
-        }
+        let idx = next_slot_with_phase(
+            self.instrumentations,
+            self.states,
+            self.parse_mask,
+            self.index,
+            InstrumentationPhases::PARSE,
+        );
         if idx >= self.instrumentations.len() {
             return match ast::parse(ctx.source).into_result() {
                 Ok(doc) => ParseResult::parsed(Arc::new(doc)),
@@ -855,6 +1138,7 @@ impl<'a> NextParse<'a> {
                 instrumentations: self.instrumentations,
                 states: self.states,
                 index: idx + 1,
+                parse_mask: self.parse_mask,
                 validated_by: self.validated_by,
             },
         );
@@ -973,16 +1257,25 @@ impl ValidateResult {
 #[inline]
 pub(crate) fn needs_cached_validate(
     index: usize,
-    inst: &dyn Instrumentation,
+    instrumentations: &[Arc<dyn Instrumentation>],
+    states: &RequestStates,
+    validate_mask: u64,
     validated_by: usize,
 ) -> bool {
     if index == validated_by {
         return false;
     }
-    if !inst.phases().contains(InstrumentationPhases::VALIDATE) {
+    if !slot_has_phase(
+        instrumentations,
+        states,
+        validate_mask,
+        index,
+        InstrumentationPhases::VALIDATE,
+    ) {
         return false;
     }
-    index < validated_by || inst.validation_cacheability() == ValidationCacheability::PerRequest
+    index < validated_by
+        || instrumentations[index].validation_cacheability() == ValidationCacheability::PerRequest
 }
 
 /// Continuation invoking the next [`Instrumentation::wrap_validate`] layer or
@@ -991,24 +1284,38 @@ pub struct NextValidate<'a> {
     instrumentations: &'a [Arc<dyn Instrumentation>],
     states: &'a RequestStates,
     index: usize,
+    validate_mask: u64,
     validated_by: Option<usize>,
 }
 
 impl<'a> NextValidate<'a> {
     /// Invoke the next validation wrapper or the built-in validator.
     pub fn run(self, mut ctx: ValidateContext<'a>) -> ValidateResult {
-        let mut idx = self.index;
-        while idx < self.instrumentations.len() {
-            let inst = self.instrumentations[idx].as_ref();
-            let run = self.states.is_active(idx)
-                && match self.validated_by {
-                    Some(cache_idx) => needs_cached_validate(idx, inst, cache_idx),
-                    None => inst.phases().contains(InstrumentationPhases::VALIDATE),
-                };
-            if run {
-                break;
+        let mut idx = next_slot_with_phase(
+            self.instrumentations,
+            self.states,
+            self.validate_mask,
+            self.index,
+            InstrumentationPhases::VALIDATE,
+        );
+        if let Some(cache_idx) = self.validated_by {
+            while idx < self.instrumentations.len()
+                && !needs_cached_validate(
+                    idx,
+                    self.instrumentations,
+                    self.states,
+                    self.validate_mask,
+                    cache_idx,
+                )
+            {
+                idx = next_slot_with_phase(
+                    self.instrumentations,
+                    self.states,
+                    self.validate_mask,
+                    idx + 1,
+                    InstrumentationPhases::VALIDATE,
+                );
             }
-            idx += 1;
         }
         if idx >= self.instrumentations.len() {
             if self.validated_by.is_some() {
@@ -1031,6 +1338,7 @@ impl<'a> NextValidate<'a> {
                 instrumentations: self.instrumentations,
                 states: self.states,
                 index: idx + 1,
+                validate_mask: self.validate_mask,
                 validated_by: self.validated_by,
             },
         );
@@ -1097,6 +1405,7 @@ pub struct NextSubscribe<'a> {
     instrumentations: &'a [Arc<dyn Instrumentation>],
     states: &'a RequestStates,
     index: usize,
+    subscribe_mask: u64,
     base: &'a mut dyn DynSubscribeBase<'a>,
 }
 
@@ -1106,15 +1415,13 @@ impl<'a> NextSubscribe<'a> {
         self,
         mut ctx: SubscribeContext<'a>,
     ) -> BoxFuture<'a, Result<EventStream, ExecutionResponse>> {
-        let mut idx = self.index;
-        while idx < self.instrumentations.len()
-            && !(self.states.is_active(idx)
-                && self.instrumentations[idx]
-                    .phases()
-                    .contains(InstrumentationPhases::SUBSCRIBE))
-        {
-            idx += 1;
-        }
+        let idx = next_slot_with_phase(
+            self.instrumentations,
+            self.states,
+            self.subscribe_mask,
+            self.index,
+            InstrumentationPhases::SUBSCRIBE,
+        );
         if idx >= self.instrumentations.len() {
             return self.base.call(ctx);
         }
@@ -1126,6 +1433,7 @@ impl<'a> NextSubscribe<'a> {
                 instrumentations: self.instrumentations,
                 states: self.states,
                 index: idx + 1,
+                subscribe_mask: self.subscribe_mask,
                 base: self.base,
             },
         )
@@ -1212,32 +1520,59 @@ pub struct NextExecute<'a> {
     instrumentations: &'a [Arc<dyn Instrumentation>],
     states: &'a RequestStates,
     index: usize,
+    execute_mask: u64,
     base: &'a mut dyn DynExecuteBase<'a>,
 }
 
 impl<'a> NextExecute<'a> {
+    pub(crate) fn new(
+        instrumentations: &'a [Arc<dyn Instrumentation>],
+        states: &'a RequestStates,
+        index: usize,
+        execute_mask: u64,
+        base: &'a mut dyn DynExecuteBase<'a>,
+    ) -> Self {
+        Self {
+            instrumentations,
+            states,
+            index,
+            execute_mask,
+            base,
+        }
+    }
+
+    pub(crate) fn into_base(self) -> &'a mut dyn DynExecuteBase<'a> {
+        self.base
+    }
+
     /// Invoke the next execute wrapper or the underlying executor.
     pub fn run(self, mut ctx: ExecuteContext<'a>) -> BoxFuture<'a, ExecutionResponse> {
         let instrumentations = self.instrumentations;
         let states = self.states;
-        let start_index = self.index;
+        let execute_mask = self.execute_mask;
+        let first = next_slot_with_phase(
+            instrumentations,
+            states,
+            execute_mask,
+            self.index,
+            InstrumentationPhases::EXECUTE,
+        );
+        if first >= instrumentations.len() {
+            return self.base.call(ctx);
+        }
         let mut base = self.base;
         Box::pin(async move {
-            let mut guard = ExecuteHooksRange::new(ctx.info, instrumentations, states, start_index);
-            for i in start_index..instrumentations.len() {
-                if !(states.is_active(i)
-                    && instrumentations[i]
-                        .phases()
-                        .contains(InstrumentationPhases::EXECUTE))
-                {
-                    continue;
-                }
+            let mut guard =
+                ExecuteHooksRange::new(ctx.info, instrumentations, states, first, execute_mask);
+            let mut i = first;
+            while i < instrumentations.len() {
                 guard.enter(i);
                 ctx.info.request_state = states.get(i);
                 let next = NextExecute {
                     instrumentations,
                     states,
                     index: i + 1,
+                    execute_mask,
                     base,
                 };
                 match instrumentations[i].wrap_execute(ctx, next) {
@@ -1255,6 +1590,13 @@ impl<'a> NextExecute<'a> {
                         return resp;
                     }
                 }
+                i = next_slot_with_phase(
+                    instrumentations,
+                    states,
+                    execute_mask,
+                    i + 1,
+                    InstrumentationPhases::EXECUTE,
+                );
             }
             let mut resp = base.call(ctx).await;
             guard.finish(&mut resp);
@@ -1319,6 +1661,8 @@ pub struct NextField<'a> {
     instrumentations: &'a [Arc<dyn Instrumentation>],
     states: &'a RequestStates,
     index: usize,
+    field_mask: u64,
+    field_cb_mask: u64,
     location: Option<ErrorLocation>,
     base: &'a mut dyn DynFieldBase<'a>,
 }
@@ -1330,6 +1674,8 @@ impl<'a> NextField<'a> {
             self.instrumentations,
             self.states,
             self.index,
+            self.field_mask,
+            self.field_cb_mask,
             self.location,
             ctx,
             self.base,
@@ -1386,6 +1732,7 @@ pub(crate) struct RequestHooks<'a> {
     extensions: &'a OrderedMap<String, Value>,
     instrumentations: &'a [Arc<dyn Instrumentation>],
     states: &'a RequestStates,
+    request_mask: u64,
     started: usize,
 }
 
@@ -1396,6 +1743,7 @@ impl<'a> RequestHooks<'a> {
         extensions: &'a OrderedMap<String, Value>,
         instrumentations: &'a [Arc<dyn Instrumentation>],
         states: &'a RequestStates,
+        request_mask: u64,
         started: usize,
     ) -> Self {
         Self {
@@ -1404,17 +1752,20 @@ impl<'a> RequestHooks<'a> {
             extensions,
             instrumentations,
             states,
+            request_mask,
             started,
         }
     }
 
     pub(crate) fn finish(self, mut response: Option<&mut ExecutionResponse>) {
         for i in (0..self.started).rev() {
-            if !(self.states.is_active(i)
-                && self.instrumentations[i]
-                    .phases()
-                    .contains(InstrumentationPhases::REQUEST))
-            {
+            if !slot_has_phase(
+                self.instrumentations,
+                self.states,
+                self.request_mask,
+                i,
+                InstrumentationPhases::REQUEST,
+            ) {
                 continue;
             }
             let ctx = RequestEndContext {
@@ -1436,11 +1787,13 @@ impl<'a> RequestHooks<'a> {
 impl Drop for RequestHooks<'_> {
     fn drop(&mut self) {
         for i in (0..self.started).rev() {
-            if !(self.states.is_active(i)
-                && self.instrumentations[i]
-                    .phases()
-                    .contains(InstrumentationPhases::REQUEST))
-            {
+            if !slot_has_phase(
+                self.instrumentations,
+                self.states,
+                self.request_mask,
+                i,
+                InstrumentationPhases::REQUEST,
+            ) {
                 continue;
             }
             let ctx = RequestEndContext {
@@ -1463,6 +1816,7 @@ pub(crate) struct OwnedRequestHooks<S: Deref<Target = Schema>> {
     extensions: OrderedMap<String, Value>,
     instrumentations: OwnedInstrumentations,
     states: RequestStates,
+    request_mask: u64,
     started: usize,
     closed: bool,
 }
@@ -1474,6 +1828,7 @@ impl<S: Deref<Target = Schema>> OwnedRequestHooks<S> {
         extensions: OrderedMap<String, Value>,
         instrumentations: OwnedInstrumentations,
         states: RequestStates,
+        request_mask: u64,
         started: usize,
     ) -> Self {
         Self {
@@ -1482,6 +1837,7 @@ impl<S: Deref<Target = Schema>> OwnedRequestHooks<S> {
             extensions,
             instrumentations,
             states,
+            request_mask,
             started,
             closed: false,
         }
@@ -1519,9 +1875,13 @@ impl<S: Deref<Target = Schema>> OwnedRequestHooks<S> {
         self.closed = true;
         let insts = self.instrumentations.as_slice();
         for i in (0..self.started).rev() {
-            if !(self.states.is_active(i)
-                && insts[i].phases().contains(InstrumentationPhases::REQUEST))
-            {
+            if !slot_has_phase(
+                insts,
+                &self.states,
+                self.request_mask,
+                i,
+                InstrumentationPhases::REQUEST,
+            ) {
                 continue;
             }
             let ctx = RequestEndContext {
@@ -1541,9 +1901,13 @@ impl<S: Deref<Target = Schema>> OwnedRequestHooks<S> {
         self.closed = true;
         let insts = self.instrumentations.as_slice();
         for i in (0..self.started).rev() {
-            if !(self.states.is_active(i)
-                && insts[i].phases().contains(InstrumentationPhases::REQUEST))
-            {
+            if !slot_has_phase(
+                insts,
+                &self.states,
+                self.request_mask,
+                i,
+                InstrumentationPhases::REQUEST,
+            ) {
                 continue;
             }
             let ctx = RequestEndContext {
@@ -1569,6 +1933,7 @@ impl<S: Deref<Target = Schema>> Drop for OwnedRequestHooks<S> {
 struct RequestStartGuard<'a> {
     ctx: Option<RequestContext<'a>>,
     instrumentations: &'a [Arc<dyn Instrumentation>],
+    request_mask: u64,
     started: usize,
 }
 
@@ -1577,9 +1942,13 @@ impl Drop for RequestStartGuard<'_> {
         if let Some(ctx) = &self.ctx {
             for i in (0..self.started).rev() {
                 if !(ctx.states.is_active(i)
-                    && self.instrumentations[i]
-                        .phases()
-                        .contains(InstrumentationPhases::REQUEST))
+                    && slot_has_phase(
+                        self.instrumentations,
+                        &RequestStates::EMPTY,
+                        self.request_mask,
+                        i,
+                        InstrumentationPhases::REQUEST,
+                    ))
                 {
                     continue;
                 }
@@ -1605,6 +1974,7 @@ pub(crate) fn start_request_mut(
     schema: &Schema,
     request: &mut ExecutionRequest,
     states: &mut RequestStates,
+    request_mask: u64,
 ) -> Result<usize, ExecutionResponse> {
     // Temporarily move the instrumentation storage out so `RequestContext` can
     // borrow the rest of `request` mutably without aliasing it.
@@ -1615,14 +1985,18 @@ pub(crate) fn start_request_mut(
         let mut guard = RequestStartGuard {
             ctx: Some(RequestContext::from_mut(schema, request, total)),
             instrumentations,
+            request_mask,
             started: 0,
         };
         let mut short_circuit: Option<ExecutionResponse> = None;
         for i in 0..total {
-            if !instrumentations[i]
-                .phases()
-                .contains(InstrumentationPhases::REQUEST)
-            {
+            if !slot_has_phase(
+                instrumentations,
+                &RequestStates::EMPTY,
+                request_mask,
+                i,
+                InstrumentationPhases::REQUEST,
+            ) {
                 guard
                     .ctx
                     .as_mut()
@@ -1650,9 +2024,13 @@ pub(crate) fn start_request_mut(
                     let ctx = guard.ctx.as_ref().expect("ctx present");
                     for j in (0..entered).rev() {
                         if !(ctx.states.is_active(j)
-                            && instrumentations[j]
-                                .phases()
-                                .contains(InstrumentationPhases::REQUEST))
+                            && slot_has_phase(
+                                instrumentations,
+                                &RequestStates::EMPTY,
+                                request_mask,
+                                j,
+                                InstrumentationPhases::REQUEST,
+                            ))
                         {
                             continue;
                         }
@@ -1688,19 +2066,24 @@ pub(crate) fn start_request_mut(
 pub(crate) fn start_request_ref<'a>(
     schema: &'a Schema,
     request: &'a ExecutionRequest,
-) -> Result<(usize, RequestStates, RequestRefOverrides<'a>), ExecutionResponse> {
+    request_mask: u64,
+) -> Result<(usize, RequestStates, RequestRefOverrides), ExecutionResponse> {
     let instrumentations = request.effective_instrumentations();
     let total = instrumentations.len();
     let mut guard = RequestStartGuard {
         ctx: Some(RequestContext::from_ref(schema, request, total)),
         instrumentations,
+        request_mask,
         started: 0,
     };
     for i in 0..total {
-        if !instrumentations[i]
-            .phases()
-            .contains(InstrumentationPhases::REQUEST)
-        {
+        if !slot_has_phase(
+            instrumentations,
+            &RequestStates::EMPTY,
+            request_mask,
+            i,
+            InstrumentationPhases::REQUEST,
+        ) {
             guard
                 .ctx
                 .as_mut()
@@ -1726,9 +2109,13 @@ pub(crate) fn start_request_ref<'a>(
                 let ctx = guard.ctx.as_ref().expect("ctx present");
                 for j in (0..entered).rev() {
                     if !(ctx.states.is_active(j)
-                        && instrumentations[j]
-                            .phases()
-                            .contains(InstrumentationPhases::REQUEST))
+                        && slot_has_phase(
+                            instrumentations,
+                            &RequestStates::EMPTY,
+                            request_mask,
+                            j,
+                            InstrumentationPhases::REQUEST,
+                        ))
                     {
                         continue;
                     }
@@ -1757,6 +2144,7 @@ pub(crate) fn run_parse_chain<'a>(
     schema: &'a Schema,
     request: &'a ExecutionRequest,
     states: &'a RequestStates,
+    parse_mask: u64,
 ) -> (ParseResult, Option<usize>) {
     let validated_by = Cell::new(None);
     let ctx = ParseContext {
@@ -1771,6 +2159,7 @@ pub(crate) fn run_parse_chain<'a>(
         instrumentations: request.effective_instrumentations(),
         states,
         index: 0,
+        parse_mask,
         validated_by: &validated_by,
     }
     .run(ctx);
@@ -1794,6 +2183,7 @@ pub(crate) fn run_validate_chain<'a>(
     max_depth: Option<usize>,
     instrumentations: &'a [Arc<dyn Instrumentation>],
     states: &'a RequestStates,
+    validate_mask: u64,
     validated_by: Option<usize>,
 ) -> ValidateResult {
     let ctx = ValidateContext {
@@ -1812,6 +2202,7 @@ pub(crate) fn run_validate_chain<'a>(
         instrumentations,
         states,
         index: 0,
+        validate_mask,
         validated_by,
     }
     .run(ctx)
@@ -1821,6 +2212,7 @@ pub(crate) fn run_validate_chain<'a>(
 pub(crate) async fn run_subscribe_chain<F, Fut>(
     instrumentations: &[Arc<dyn Instrumentation>],
     states: &RequestStates,
+    subscribe_mask: u64,
     ctx: SubscribeContext<'_>,
     base: F,
 ) -> Result<EventStream, ExecutionResponse>
@@ -1833,6 +2225,7 @@ where
         instrumentations,
         states,
         index: 0,
+        subscribe_mask,
         base: &mut base_holder,
     }
     .run(ctx)
@@ -1845,9 +2238,10 @@ where
 /// `(start_index..end_index).rev()` and disarms; `Drop` runs
 /// `on_execute_cancelled` in reverse order.
 pub(crate) struct ExecuteHooksRange<'a> {
-    info: ExecutionInfo<'a>,
+    pub(crate) info: ExecutionInfo<'a>,
     instrumentations: &'a [Arc<dyn Instrumentation>],
     states: &'a RequestStates,
+    execute_mask: u64,
     start_index: usize,
     end_index: usize,
 }
@@ -1858,11 +2252,13 @@ impl<'a> ExecuteHooksRange<'a> {
         instrumentations: &'a [Arc<dyn Instrumentation>],
         states: &'a RequestStates,
         start_index: usize,
+        execute_mask: u64,
     ) -> Self {
         Self {
             info,
             instrumentations,
             states,
+            execute_mask,
             start_index,
             end_index: start_index,
         }
@@ -1879,11 +2275,13 @@ impl<'a> ExecuteHooksRange<'a> {
         let end = self.end_index;
         self.end_index = start;
         for i in (start..end).rev() {
-            if !(self.states.is_active(i)
-                && self.instrumentations[i]
-                    .phases()
-                    .contains(InstrumentationPhases::EXECUTE))
-            {
+            if !slot_has_phase(
+                self.instrumentations,
+                self.states,
+                self.execute_mask,
+                i,
+                InstrumentationPhases::EXECUTE,
+            ) {
                 continue;
             }
             self.info.request_state = self.states.get(i);
@@ -1896,11 +2294,13 @@ impl<'a> ExecuteHooksRange<'a> {
 impl Drop for ExecuteHooksRange<'_> {
     fn drop(&mut self) {
         for i in (self.start_index..self.end_index).rev() {
-            if !(self.states.is_active(i)
-                && self.instrumentations[i]
-                    .phases()
-                    .contains(InstrumentationPhases::EXECUTE))
-            {
+            if !slot_has_phase(
+                self.instrumentations,
+                self.states,
+                self.execute_mask,
+                i,
+                InstrumentationPhases::EXECUTE,
+            ) {
                 continue;
             }
             self.info.request_state = self.states.get(i);
@@ -1916,6 +2316,7 @@ impl Drop for ExecuteHooksRange<'_> {
 pub(crate) async fn run_execute_chain<F, Fut>(
     instrumentations: &[Arc<dyn Instrumentation>],
     states: &RequestStates,
+    execute_mask: u64,
     ctx: ExecuteContext<'_>,
     base: F,
 ) -> ExecutionResponse
@@ -1923,26 +2324,26 @@ where
     F: FnOnce() -> Fut + Send,
     Fut: Future<Output = ExecutionResponse> + Send,
 {
-    let mut guard = ExecuteHooksRange::new(ctx.info, instrumentations, states, 0);
+    let mut guard = ExecuteHooksRange::new(ctx.info, instrumentations, states, 0, execute_mask);
     let mut base_holder = FnExecuteBase(Some(base));
-    let mut finished = None;
     {
         let mut inner_ctx = ctx;
         let mut base_ref: &mut dyn DynExecuteBase<'_> = &mut base_holder;
-        for i in 0..instrumentations.len() {
-            if !(states.is_active(i)
-                && instrumentations[i]
-                    .phases()
-                    .contains(InstrumentationPhases::EXECUTE))
-            {
-                continue;
-            }
+        let mut i = next_slot_with_phase(
+            instrumentations,
+            states,
+            execute_mask,
+            0,
+            InstrumentationPhases::EXECUTE,
+        );
+        while i < instrumentations.len() {
             guard.enter(i);
             inner_ctx.info.request_state = states.get(i);
             let next = NextExecute {
                 instrumentations,
                 states,
                 index: i + 1,
+                execute_mask,
                 base: base_ref,
             };
             match instrumentations[i].wrap_execute(inner_ctx, next) {
@@ -1950,26 +2351,31 @@ where
                     inner_ctx = returned_ctx;
                     base_ref = returned_next.base;
                 }
-                ExecuteControl::Respond(resp) => {
-                    finished = Some(resp);
-                    break;
+                ExecuteControl::Respond(mut resp) => {
+                    guard.finish(&mut resp);
+                    return resp;
                 }
                 ExecuteControl::Future(fut) => {
-                    finished = Some(fut.await);
-                    break;
+                    let mut resp = fut.await;
+                    guard.finish(&mut resp);
+                    return resp;
                 }
             }
+            i = next_slot_with_phase(
+                instrumentations,
+                states,
+                execute_mask,
+                i + 1,
+                InstrumentationPhases::EXECUTE,
+            );
         }
     }
-    let mut resp = if let Some(resp) = finished {
-        resp
-    } else {
-        let f = base_holder
-            .0
-            .take()
-            .expect("base closure not consumed when all wrappers continued");
-        f().await
-    };
+    let f = base_holder
+        .0
+        .take()
+        .expect("base closure not consumed when all wrappers continued");
+    drop(base_holder);
+    let mut resp = f().await;
     guard.finish(&mut resp);
     resp
 }
@@ -1984,30 +2390,94 @@ pub(crate) fn field_depth_of_path(path: &[PathSegment]) -> usize {
         .count()
 }
 
-/// Run one layer of the field hook chain when at least one instrumentation
-/// provides a [`FieldWrapper`].
-pub(crate) fn run_field_layer<'a>(
+/// Deferred `on_field_end` state returned by [`run_field_layer_root`] when the
+/// outermost field wrapper (or underlying resolver) yields a
+/// [`ResolveFuture::Pending`], allowing the executor to run `on_field_end`
+/// after awaiting without wrapping the future in an extra `Box::pin`.
+pub(crate) struct DeferredFieldEnds {
+    start_index: usize,
+    entered_end: usize,
+    field_states: crate::executor::InstStates,
+}
+
+impl DeferredFieldEnds {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finish<'a>(
+        self,
+        instrumentations: &[Arc<dyn Instrumentation>],
+        states: &'a RequestStates,
+        field_cb_mask: u64,
+        location: Option<ErrorLocation>,
+        execution_id: ExecutionId,
+        parent_type: &'a ObjectType,
+        field_def: &'a FieldDef,
+        response_name: &'a str,
+        has_custom_resolver: bool,
+        path: &'a [PathSegment],
+        data: &'a RequestData,
+        extensions: &'a OrderedMap<String, Value>,
+        res: &Result<Value, crate::error::FieldError>,
+    ) {
+        let mut end_ctx = FieldInstrumentationContext {
+            execution_id,
+            parent_type,
+            field_def,
+            response_name,
+            path,
+            has_custom_resolver,
+            data,
+            extensions,
+            request_state: None,
+        };
+        match res {
+            Ok(val) => self.field_states.end_range(
+                instrumentations,
+                field_cb_mask,
+                states,
+                self.start_index,
+                self.entered_end,
+                &mut end_ctx,
+                Ok(val),
+            ),
+            Err(err) => {
+                let gql_err = err.clone().into_graphql_error(location, path.to_vec());
+                self.field_states.end_range(
+                    instrumentations,
+                    field_cb_mask,
+                    states,
+                    self.start_index,
+                    self.entered_end,
+                    &mut end_ctx,
+                    Err(&gql_err),
+                );
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn run_field_layer_split<'a>(
     instrumentations: &'a [Arc<dyn Instrumentation>],
     states: &'a RequestStates,
-    index: usize,
+    start_index: usize,
+    field_mask: u64,
+    field_cb_mask: u64,
     location: Option<ErrorLocation>,
     mut ctx: FieldWrapContext<'a>,
     base: &'a mut dyn DynFieldBase<'a>,
-) -> ResolveFuture<'a> {
-    let mut idx = index;
-    while idx < instrumentations.len()
-        && !(states.is_active(idx)
-            && instrumentations[idx]
-                .phases()
-                .contains(InstrumentationPhases::FIELD))
-    {
-        idx += 1;
+) -> (ResolveFuture<'a>, Option<DeferredFieldEnds>) {
+    let mut idx = next_slot_with_phase(
+        instrumentations,
+        states,
+        field_mask,
+        start_index,
+        InstrumentationPhases::FIELD,
+    );
+    let total = instrumentations.len();
+    if idx >= total {
+        return (base.resolve(ctx), None);
     }
-    if idx >= instrumentations.len() {
-        return base.resolve(ctx);
-    }
-    let inst = &instrumentations[idx];
-    let req_state = states.get(idx);
+
     let execution_id = ctx.execution_id;
     let parent_type = ctx.resolve.parent_type;
     let field_def = ctx.resolve.field_def;
@@ -2017,19 +2487,8 @@ pub(crate) fn run_field_layer<'a>(
     let data = ctx.resolve.data;
     let extensions = ctx.extensions;
     let depth = field_depth_of_path(path);
-    let wrapper = inst
-        .field_wrapper()
-        .filter(|w| w.wraps_field(parent_type, field_def, has_custom_resolver, depth));
 
-    let next = NextField {
-        instrumentations,
-        states,
-        index: idx + 1,
-        location,
-        base,
-    };
-
-    let start_ctx = FieldInstrumentationContext {
+    let mut start_ctx = FieldInstrumentationContext {
         execution_id,
         parent_type,
         field_def,
@@ -2038,38 +2497,167 @@ pub(crate) fn run_field_layer<'a>(
         has_custom_resolver,
         data,
         extensions,
-        request_state: req_state,
-    };
-    let field_state = inst.on_field_start(&start_ctx);
-
-    ctx.request_state = req_state;
-    let fut = if let Some(wrapper) = wrapper {
-        wrapper.wrap_field(ctx, next)
-    } else {
-        next.resolve(ctx)
+        request_state: None,
     };
 
-    fut.map(move |res| {
-        let end_ctx = FieldInstrumentationContext {
-            execution_id,
-            parent_type,
-            field_def,
-            response_name,
-            path,
-            has_custom_resolver,
-            data,
-            extensions,
-            request_state: req_state,
-        };
-        match &res {
-            Ok(val) => inst.on_field_end(&end_ctx, field_state, Ok(val)),
-            Err(err) => {
-                let gql_err = err.clone().into_graphql_error(location, path.to_vec());
-                inst.on_field_end(&end_ctx, field_state, Err(&gql_err));
+    let mut field_states = crate::executor::InstStates::None;
+    let entered_end;
+    let fut = loop {
+        let inst = &instrumentations[idx];
+        let req_state = states.get(idx);
+        if slot_has_field_callbacks(instrumentations, states, field_cb_mask, idx) {
+            if matches!(field_states, crate::executor::InstStates::None) {
+                field_states = crate::executor::InstStates::AllNone;
+            }
+            start_ctx.request_state = req_state;
+            if let Some(state) = inst.on_field_start(&start_ctx) {
+                field_states.push_state(idx, total, state);
             }
         }
-        res
-    })
+
+        if let Some(wrapper) = inst
+            .field_wrapper()
+            .filter(|w| w.wraps_field(parent_type, field_def, has_custom_resolver, depth))
+        {
+            entered_end = idx + 1;
+            ctx.request_state = req_state;
+            let next = NextField {
+                instrumentations,
+                states,
+                index: idx + 1,
+                field_mask,
+                field_cb_mask,
+                location,
+                base,
+            };
+            break wrapper.wrap_field(ctx, next);
+        }
+
+        let next_idx = next_slot_with_phase(
+            instrumentations,
+            states,
+            field_mask,
+            idx + 1,
+            InstrumentationPhases::FIELD,
+        );
+        if next_idx >= total {
+            entered_end = idx + 1;
+            break base.resolve(ctx);
+        }
+        idx = next_idx;
+    };
+
+    if matches!(field_states, crate::executor::InstStates::None) {
+        return (fut, None);
+    }
+
+    let deferred = DeferredFieldEnds {
+        start_index,
+        entered_end,
+        field_states,
+    };
+    match fut {
+        ResolveFuture::Ready(res) => {
+            deferred.finish(
+                instrumentations,
+                states,
+                field_cb_mask,
+                location,
+                execution_id,
+                parent_type,
+                field_def,
+                response_name,
+                has_custom_resolver,
+                path,
+                data,
+                extensions,
+                &res,
+            );
+            (ResolveFuture::Ready(res), None)
+        }
+        ResolveFuture::Pending(pending) => (ResolveFuture::Pending(pending), Some(deferred)),
+    }
+}
+
+/// Top-level entry into the field-wrapper hook chain. When the returned
+/// [`ResolveFuture`] is [`ResolveFuture::Pending`] and `DeferredFieldEnds` is
+/// `Some`, the caller must pass the resolved value to
+/// [`DeferredFieldEnds::finish`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_field_layer_root<'a>(
+    instrumentations: &'a [Arc<dyn Instrumentation>],
+    states: &'a RequestStates,
+    field_mask: u64,
+    field_cb_mask: u64,
+    location: Option<ErrorLocation>,
+    ctx: FieldWrapContext<'a>,
+    base: &'a mut dyn DynFieldBase<'a>,
+) -> (ResolveFuture<'a>, Option<DeferredFieldEnds>) {
+    run_field_layer_split(
+        instrumentations,
+        states,
+        0,
+        field_mask,
+        field_cb_mask,
+        location,
+        ctx,
+        base,
+    )
+}
+
+/// Run one layer of the field hook chain when at least one instrumentation
+/// provides a [`FieldWrapper`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_field_layer<'a>(
+    instrumentations: &'a [Arc<dyn Instrumentation>],
+    states: &'a RequestStates,
+    index: usize,
+    field_mask: u64,
+    field_cb_mask: u64,
+    location: Option<ErrorLocation>,
+    ctx: FieldWrapContext<'a>,
+    base: &'a mut dyn DynFieldBase<'a>,
+) -> ResolveFuture<'a> {
+    let execution_id = ctx.execution_id;
+    let parent_type = ctx.resolve.parent_type;
+    let field_def = ctx.resolve.field_def;
+    let response_name = ctx.response_name;
+    let has_custom_resolver = ctx.has_custom_resolver;
+    let path = ctx.resolve.path;
+    let data = ctx.resolve.data;
+    let extensions = ctx.extensions;
+
+    let (fut, deferred) = run_field_layer_split(
+        instrumentations,
+        states,
+        index,
+        field_mask,
+        field_cb_mask,
+        location,
+        ctx,
+        base,
+    );
+    match deferred {
+        None => fut,
+        Some(deferred) => fut.map(move |res| {
+            deferred.finish(
+                instrumentations,
+                states,
+                field_cb_mask,
+                location,
+                execution_id,
+                parent_type,
+                field_def,
+                response_name,
+                has_custom_resolver,
+                path,
+                data,
+                extensions,
+                &res,
+            );
+            res
+        }),
+    }
 }
 
 /// Lifecycle and wrapping hooks for tracing, caching, persisted operations,

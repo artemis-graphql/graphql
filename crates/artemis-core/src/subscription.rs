@@ -86,12 +86,14 @@ use crate::dispatch::{BatchDispatcher, DispatchDriver};
 use crate::error::{ErrorLocation, ErrorSink, FieldError, GraphQLError, PathSegment};
 use crate::executor::{
     EMPTY_REQUEST_STATES, ExecutionRequest, ExecutionResponse, OperationEnv, ParsedDoc, ValueInput,
-    collect_fields, execute_operation, index_fragments, parse_query_uninstrumented, parse_request,
+    collect_fields, execute_operation_body, execute_operation_with_phases, has_any_field_callbacks,
+    has_any_field_wrapper, index_fragments, parse_query_uninstrumented, parse_request,
     prepare_operation,
 };
 use crate::instrumentation::{
-    InstrumentationPhases, OwnedInstrumentations, RequestEndContext, RequestHooks, RequestStates,
-    SubscribeContext, active_phases, active_phases_for, run_subscribe_chain, start_request_mut,
+    ExecutionId, InstrumentationPhases, OwnedInstrumentations, PhaseMasks, RequestEndContext,
+    RequestHooks, RequestStates, SubscribeContext, run_subscribe_chain, slot_has_phase,
+    start_request_mut,
 };
 use crate::map::OrderedMap;
 use crate::resolver::{BoxFuture, RequestData, ResolveContext, ResolverRegistry};
@@ -143,6 +145,7 @@ impl<I> Unpin for Iter<I> {}
 impl<I: Iterator> Stream for Iter<I> {
     type Item = I::Item;
 
+    #[allow(clippy::too_many_lines)]
     fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<I::Item>> {
         Poll::Ready(self.items.next())
     }
@@ -360,6 +363,7 @@ impl<'s> ResponseStream<'s> {
 impl Stream for ResponseStream<'_> {
     type Item = ExecutionResponse;
 
+    #[allow(clippy::too_many_lines)]
     fn poll_next(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -552,6 +556,22 @@ impl SubscriptionState<'_> {
     }
 }
 
+/// Per-subscription instrumentation state boxed out-of-line so uninstrumented
+/// and `PARSE|VALIDATE`-only subscriptions pay 8 bytes instead of ~152 bytes per
+/// idle subscriber.
+struct SubInstrumentation {
+    instrumentations: OwnedInstrumentations,
+    active: InstrumentationPhases,
+    request_mask: u64,
+    execute_mask: u64,
+    field_mask: u64,
+    field_cb_mask: u64,
+    request_states: RequestStates,
+    request_started: usize,
+    request_closed: AtomicBool,
+    has_field_wrappers: bool,
+}
+
 /// Everything one subscription keeps for the life of its stream: the schema,
 /// the parsed document, the selected operation, coerced variables, and the
 /// request's context (per subscription). Subscribe-only request fields (raw
@@ -565,10 +585,7 @@ struct Subscription<S> {
     extensions: OrderedMap<String, Value>,
     resolvers: Option<Arc<ResolverRegistry>>,
     dispatcher: Option<Arc<dyn BatchDispatcher>>,
-    instrumentations: OwnedInstrumentations,
-    request_states: RequestStates,
-    request_started: usize,
-    request_closed: AtomicBool,
+    instrumentation: Option<Box<SubInstrumentation>>,
     event_scope: Option<Arc<dyn EventScope>>,
     op_index: usize,
     has_fragments: bool,
@@ -596,50 +613,143 @@ impl<S: Deref<Target = Schema>> Subscription<S> {
     }
 
     fn finish_request(&self, mut response: Option<&mut ExecutionResponse>) {
-        if self.request_started == 0 || self.request_closed.swap(true, Ordering::AcqRel) {
+        let Some(sub_inst) = self.instrumentation.as_deref() else {
+            return;
+        };
+        if sub_inst.request_started == 0 || sub_inst.request_closed.swap(true, Ordering::AcqRel) {
             return;
         }
-        let insts = self.instrumentations.as_slice();
-        for i in (0..self.request_started).rev() {
-            if !(self.request_states.is_active(i)
-                && insts[i].phases().contains(InstrumentationPhases::REQUEST))
-            {
+        let insts = sub_inst.instrumentations.as_slice();
+        for i in (0..sub_inst.request_started).rev() {
+            if !slot_has_phase(
+                insts,
+                &sub_inst.request_states,
+                sub_inst.request_mask,
+                i,
+                InstrumentationPhases::REQUEST,
+            ) {
                 continue;
             }
             let ctx = RequestEndContext::new(
                 &self.schema,
                 &self.data,
                 &self.extensions,
-                self.request_states.get(i),
+                sub_inst.request_states.get(i),
             );
             insts[i].on_request_end(&ctx, response.as_deref_mut());
         }
     }
 
     fn cancel_request(&self) {
-        if self.request_started == 0 || self.request_closed.swap(true, Ordering::AcqRel) {
+        let Some(sub_inst) = self.instrumentation.as_deref() else {
+            return;
+        };
+        if sub_inst.request_started == 0 || sub_inst.request_closed.swap(true, Ordering::AcqRel) {
             return;
         }
-        let insts = self.instrumentations.as_slice();
-        for i in (0..self.request_started).rev() {
-            if !(self.request_states.is_active(i)
-                && insts[i].phases().contains(InstrumentationPhases::REQUEST))
-            {
+        let insts = sub_inst.instrumentations.as_slice();
+        for i in (0..sub_inst.request_started).rev() {
+            if !slot_has_phase(
+                insts,
+                &sub_inst.request_states,
+                sub_inst.request_mask,
+                i,
+                InstrumentationPhases::REQUEST,
+            ) {
                 continue;
             }
             let ctx = RequestEndContext::new(
                 &self.schema,
                 &self.data,
                 &self.extensions,
-                self.request_states.get(i),
+                sub_inst.request_states.get(i),
             );
             insts[i].on_request_cancelled(&ctx);
         }
     }
 
-    /// `MapSourceToResponseEvent` for one event: `ExecuteSubscriptionEvent`
-    /// with the event as root value, through the normal executor.
-    async fn execute_event(&self, event: Value) -> ExecutionResponse {
+    /// `MapSourceToResponseEvent` for one event when no `EXECUTE`-phase hooks
+    /// are installed: calls `execute_operation_body` directly so the per-event
+    /// boxed future stays small (~528 B instead of embedding `run_execute_chain`).
+    async fn execute_event_direct(&self, event: Value) -> ExecutionResponse {
+        let root_value = if self.event_is_value {
+            let mut root = OrderedMap::with_capacity(1);
+            root.push_unique(self.root_field.clone(), event);
+            Value::Object(root)
+        } else {
+            event
+        };
+        let scoped = self
+            .event_scope
+            .as_ref()
+            .map(|scope| scope.event_context(&self.data));
+        let (has_field, insts, request_states, field_mask, field_cb_mask, has_field_wrappers) =
+            match self.instrumentation.as_deref() {
+                Some(sub_inst) if sub_inst.active.contains(InstrumentationPhases::FIELD) => (
+                    true,
+                    sub_inst.instrumentations.as_slice(),
+                    &sub_inst.request_states,
+                    sub_inst.field_mask,
+                    sub_inst.field_cb_mask,
+                    sub_inst.has_field_wrappers,
+                ),
+                _ => (false, &[][..], &EMPTY_REQUEST_STATES, 0, 0, false),
+            };
+        let env = OperationEnv {
+            data: scoped.as_ref().map_or(&self.data, |c| &c.data),
+            extensions: &self.extensions,
+            resolvers: self.resolvers.as_deref(),
+            dispatcher: match &scoped {
+                Some(c) => c.dispatcher.as_ref(),
+                None => self.dispatcher.as_ref(),
+            },
+            instrumentations: insts,
+            request_states,
+            operation_name: self.operation_name.as_deref(),
+        };
+        let fragments = if self.has_fragments {
+            index_fragments(&self.document)
+        } else {
+            HashMap::new()
+        };
+        let operation = self.operation();
+        let root_type = self
+            .schema
+            .root_type(operation.operation_type)
+            .expect("prepare_operation checked the root type");
+        let execution_id = if has_field {
+            ExecutionId::next()
+        } else {
+            ExecutionId::NONE
+        };
+        let has_field_callbacks =
+            has_field && has_any_field_callbacks(insts, request_states, field_cb_mask);
+        execute_operation_body(
+            &self.schema,
+            Some(self.source()),
+            operation,
+            root_type,
+            &fragments,
+            &self.variables,
+            &env,
+            ValueInput::Owned(root_value),
+            execution_id,
+            has_field,
+            has_field_callbacks,
+            has_field_wrappers,
+            field_mask,
+            field_cb_mask,
+        )
+        .await
+    }
+
+    /// `MapSourceToResponseEvent` for one event when `EXECUTE`-phase hooks are
+    /// installed.
+    async fn execute_event_with_hooks(&self, event: Value) -> ExecutionResponse {
+        let sub_inst = self
+            .instrumentation
+            .as_deref()
+            .expect("execute_event_with_hooks requires SubInstrumentation");
         let root_value = if self.event_is_value {
             let mut root = OrderedMap::with_capacity(1);
             root.push_unique(self.root_field.clone(), event);
@@ -659,12 +769,8 @@ impl<S: Deref<Target = Schema>> Subscription<S> {
                 Some(c) => c.dispatcher.as_ref(),
                 None => self.dispatcher.as_ref(),
             },
-            instrumentations: if self.request_states.any_active() {
-                self.instrumentations.as_slice()
-            } else {
-                &[]
-            },
-            request_states: &self.request_states,
+            instrumentations: sub_inst.instrumentations.as_slice(),
+            request_states: &sub_inst.request_states,
             operation_name: self.operation_name.as_deref(),
         };
         let fragments = if self.has_fragments {
@@ -672,7 +778,7 @@ impl<S: Deref<Target = Schema>> Subscription<S> {
         } else {
             HashMap::new()
         };
-        execute_operation(
+        execute_operation_with_phases(
             &self.schema,
             &self.document,
             Some(self.source()),
@@ -681,6 +787,10 @@ impl<S: Deref<Target = Schema>> Subscription<S> {
             &self.variables,
             &env,
             ValueInput::Owned(root_value),
+            sub_inst.active,
+            sub_inst.execute_mask,
+            sub_inst.field_mask,
+            sub_inst.field_cb_mask,
         )
         .await
     }
@@ -797,6 +907,7 @@ where
 {
     type Item = ExecutionResponse;
 
+    #[allow(clippy::too_many_lines)]
     fn poll_next(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -855,7 +966,17 @@ where
                         SubscriptionRunner::Dynamic(sub) => {
                             let subscription = Arc::clone(sub);
                             let execution: BoxFuture<'s, ExecutionResponse> =
-                                Box::pin(async move { subscription.execute_event(event).await });
+                                if subscription.instrumentation.as_deref().is_some_and(|si| {
+                                    si.active.contains(InstrumentationPhases::EXECUTE)
+                                }) {
+                                    Box::pin(async move {
+                                        subscription.execute_event_with_hooks(event).await
+                                    })
+                                } else {
+                                    Box::pin(async move {
+                                        subscription.execute_event_direct(event).await
+                                    })
+                                };
                             this.advance(SubscriptionEvent::EventReceived, |s| {
                                 SubscriptionState::Executing {
                                     source: into_source(s),
@@ -949,21 +1070,21 @@ pub async fn subscribe<'s, S>(schema: S, request: ExecutionRequest) -> Subscribe
 where
     S: Deref<Target = Schema> + Send + Sync + 's,
 {
-    let active = if request.has_instrumentations() {
-        active_phases(request.effective_instrumentations())
+    let masks = if request.has_instrumentations() {
+        PhaseMasks::from_slice(request.effective_instrumentations())
     } else {
-        InstrumentationPhases::NONE
+        PhaseMasks::EMPTY
     };
-    if active.intersects(
+    if masks.active.intersects(
         InstrumentationPhases::REQUEST
             .union(InstrumentationPhases::SUBSCRIBE)
             .union(InstrumentationPhases::EXECUTE)
             .union(InstrumentationPhases::FIELD),
     ) {
-        return Box::pin(subscribe_instrumented(schema, request, active)).await;
+        return Box::pin(subscribe_instrumented(schema, request, masks)).await;
     }
-    let (document, validated_by) = if active.contains(InstrumentationPhases::PARSE) {
-        parse_request(&schema, &request, &EMPTY_REQUEST_STATES)?
+    let (document, validated_by) = if masks.active.contains(InstrumentationPhases::PARSE) {
+        parse_request(&schema, &request, &EMPTY_REQUEST_STATES, masks)?
     } else {
         (
             ParsedDoc::Owned(parse_query_uninstrumented(&request.query)?),
@@ -979,6 +1100,7 @@ where
             &request,
             validated_by,
             &EMPTY_REQUEST_STATES,
+            masks,
         )?;
         if prepared.operation.operation_type != ast::OperationType::Subscription {
             if let Some(analysis) = crate::incremental::analyse(&schema, &prepared, &request.data) {
@@ -992,19 +1114,29 @@ where
                     variables,
                     analysis,
                     RequestStates::EMPTY,
+                    PhaseMasks::EMPTY,
                     0,
                 ));
             }
+            let root_type = schema
+                .root_type(prepared.operation.operation_type)
+                .expect("prepare_operation checked the root type");
             let env = OperationEnv::uninstrumented(&request);
-            let response = execute_operation(
+            let response = execute_operation_body(
                 &schema,
-                &document,
                 Some(&request.query),
                 prepared.operation,
+                root_type,
                 &prepared.fragments,
                 &prepared.variables,
                 &env,
                 ValueInput::Borrowed(&request.root_value),
+                ExecutionId::NONE,
+                false,
+                false,
+                false,
+                0,
+                0,
             )
             .await;
             return if response.data.is_some() {
@@ -1062,10 +1194,7 @@ where
             extensions,
             resolvers,
             dispatcher,
-            instrumentations: OwnedInstrumentations::Vec(Vec::new()),
-            request_states: RequestStates::EMPTY,
-            request_started: 0,
-            request_closed: AtomicBool::new(true),
+            instrumentation: None,
             event_scope,
             op_index,
             has_fragments,
@@ -1088,7 +1217,7 @@ where
 async fn subscribe_instrumented<'s, S>(
     schema: S,
     mut request: ExecutionRequest,
-    active: InstrumentationPhases,
+    masks: PhaseMasks,
 ) -> SubscribeResult<'s>
 where
     S: Deref<Target = Schema> + Send + Sync + 's,
@@ -1112,10 +1241,10 @@ where
         },
     }
 
-    let has_request = active.contains(InstrumentationPhases::REQUEST);
+    let has_request = masks.active.contains(InstrumentationPhases::REQUEST);
     let mut states = RequestStates::EMPTY;
     let started = if has_request {
-        match start_request_mut(&schema, &mut request, &mut states) {
+        match start_request_mut(&schema, &mut request, &mut states, masks.request) {
             Ok(started) => started,
             Err(response) => {
                 return if response.data.is_some() {
@@ -1128,7 +1257,12 @@ where
     } else {
         0
     };
-    let effective = active_phases_for(request.effective_instrumentations(), &states);
+    let effective_masks = if has_request {
+        masks.filter_by_states(request.effective_instrumentations(), &states)
+    } else {
+        masks
+    };
+    let effective = effective_masks.active;
     let has_active_request = has_request && effective.contains(InstrumentationPhases::REQUEST);
     let has_subscribe = effective.contains(InstrumentationPhases::SUBSCRIBE);
     let allow_compiled_plan = !effective.intersects(
@@ -1145,11 +1279,12 @@ where
                 &request.extensions,
                 request.effective_instrumentations(),
                 &states,
+                effective_masks.request,
                 started,
             )
         });
 
-        match parse_request(&schema, &request, &states) {
+        match parse_request(&schema, &request, &states, effective_masks) {
             Err(mut response) => {
                 if let Some(h) = request_hooks {
                     h.finish(Some(&mut response));
@@ -1166,6 +1301,7 @@ where
                         &request,
                         validated_by,
                         &states,
+                        effective_masks,
                     ) {
                         Err(response) => Err(response),
                         Ok(prepared) => {
@@ -1178,6 +1314,7 @@ where
                                         &document,
                                         &request,
                                         &states,
+                                        effective_masks.subscribe,
                                         prepared.operation,
                                         &prepared.fragments,
                                         &prepared.variables,
@@ -1217,8 +1354,20 @@ where
                                     None,
                                 ))
                             } else {
-                                let env = OperationEnv::of(&request, &states);
-                                let response = execute_operation(
+                                let env = OperationEnv {
+                                    data: &request.data,
+                                    extensions: &request.extensions,
+                                    resolvers: request.resolvers.as_deref(),
+                                    dispatcher: request.dispatcher.as_ref(),
+                                    instrumentations: if effective.is_empty() {
+                                        &[]
+                                    } else {
+                                        request.effective_instrumentations()
+                                    },
+                                    request_states: &states,
+                                    operation_name: request.operation_name.as_deref(),
+                                };
+                                let response = execute_operation_with_phases(
                                     &schema,
                                     &document,
                                     Some(&request.query),
@@ -1227,6 +1376,10 @@ where
                                     &prepared.variables,
                                     &env,
                                     ValueInput::Borrowed(&request.root_value),
+                                    effective_masks.active,
+                                    effective_masks.execute,
+                                    effective_masks.field,
+                                    effective_masks.field_callbacks,
                                 )
                                 .await;
                                 Ok((None, Some(response), None))
@@ -1285,7 +1438,15 @@ where
             variables,
             analysis,
         } => Ok(crate::incremental::response_stream(
-            schema, request, document, index, variables, analysis, states, started,
+            schema,
+            request,
+            document,
+            index,
+            variables,
+            analysis,
+            states,
+            effective_masks,
+            started,
         )),
         SetupOutcome::Single(response) => {
             if response.data.is_some() {
@@ -1331,6 +1492,32 @@ where
                     event_scope,
                 }
             } else {
+                let needs_sub_inst = effective.intersects(
+                    InstrumentationPhases::REQUEST
+                        .union(InstrumentationPhases::EXECUTE)
+                        .union(InstrumentationPhases::FIELD),
+                );
+                let instrumentation = needs_sub_inst.then(|| {
+                    let has_field = effective.contains(InstrumentationPhases::FIELD);
+                    let has_field_wrappers = has_field
+                        && has_any_field_wrapper(
+                            owned_instrumentations.as_slice(),
+                            &states,
+                            effective_masks.field,
+                        );
+                    Box::new(SubInstrumentation {
+                        instrumentations: owned_instrumentations,
+                        active: effective,
+                        request_mask: effective_masks.request,
+                        execute_mask: effective_masks.execute,
+                        field_mask: effective_masks.field,
+                        field_cb_mask: effective_masks.field_callbacks,
+                        request_states: states,
+                        request_started: if has_active_request { started } else { 0 },
+                        request_closed: AtomicBool::new(!has_active_request),
+                        has_field_wrappers,
+                    })
+                });
                 SubscriptionRunner::Dynamic(Arc::new(Subscription {
                     schema,
                     document,
@@ -1340,10 +1527,7 @@ where
                     extensions,
                     resolvers,
                     dispatcher,
-                    instrumentations: owned_instrumentations,
-                    request_states: states,
-                    request_started: if has_active_request { started } else { 0 },
-                    request_closed: AtomicBool::new(!has_active_request),
+                    instrumentation,
                     event_scope,
                     op_index,
                     has_fragments,
@@ -1370,6 +1554,7 @@ async fn create_source_event_stream_instrumented<'d>(
     document: &'d ast::Document,
     request: &ExecutionRequest,
     states: &RequestStates,
+    subscribe_mask: u64,
     operation: &'d ast::OperationDefinition,
     fragments: &HashMap<String, &'d ast::FragmentDefinition>,
     variables: &OrderedMap<String, Value>,
@@ -1390,6 +1575,7 @@ async fn create_source_event_stream_instrumented<'d>(
     let stream = run_subscribe_chain(
         request.effective_instrumentations(),
         states,
+        subscribe_mask,
         sub_ctx,
         move || async move {
             let (stream, info) = create_source_event_stream(

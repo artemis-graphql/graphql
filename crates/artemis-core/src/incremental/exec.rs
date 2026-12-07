@@ -40,7 +40,7 @@ use crate::incremental::plan::{
 };
 use crate::instrumentation::{
     ExecuteContext, ExecutionId, ExecutionInfo, FieldInstrumentationContext, FieldWrapContext,
-    Instrumentation, RequestStates, field_base, run_execute_chain, run_field_layer,
+    Instrumentation, RequestStates, field_base, run_execute_chain, run_field_layer_root,
 };
 use crate::map::OrderedMap;
 use crate::resolver::{BoxFuture, RequestData, ResolveContext, ResolveFuture, ResolverRegistry};
@@ -60,7 +60,11 @@ pub(crate) struct OpCtx<'a> {
     pub(crate) data: &'a RequestData,
     pub(crate) extensions: &'a OrderedMap<String, Value>,
     pub(crate) resolvers: Option<&'a ResolverRegistry>,
-    pub(crate) instrumentations: &'a [Arc<dyn Instrumentation>],
+    pub(crate) execute_instrumentations: &'a [Arc<dyn Instrumentation>],
+    pub(crate) field_instrumentations: &'a [Arc<dyn Instrumentation>],
+    pub(crate) execute_mask: u64,
+    pub(crate) field_mask: u64,
+    pub(crate) field_cb_mask: u64,
     pub(crate) request_states: &'a RequestStates,
     pub(crate) has_field_hooks: bool,
     pub(crate) has_field_callbacks: bool,
@@ -86,7 +90,8 @@ impl OpCtx<'_> {
     /// when its source is ready.
     pub(crate) fn inline_stream_batch(&self, record: &StreamRecord<'_>) -> bool {
         !self.general
-            && self.instrumentations.is_empty()
+            && self.execute_instrumentations.is_empty()
+            && self.field_instrumentations.is_empty()
             && record
                 .item_plan
                 .as_ref()
@@ -198,12 +203,18 @@ impl<'a> Unit<'a> {
                 data: op.data,
                 extensions: op.extensions,
                 request_resolvers: op.resolvers,
-                instrumentations: op.instrumentations,
+                instrumentations: op.field_instrumentations,
                 request_states: op.request_states,
+                field_mask: op.field_mask,
+                field_cb_mask: op.field_cb_mask,
                 has_field_hooks: op.has_field_hooks,
                 has_field_callbacks: op.has_field_callbacks,
                 has_field_wrappers: op.has_field_wrappers,
-                execution_id: ExecutionId::next(),
+                execution_id: if op.execute_instrumentations.is_empty() && !op.has_field_hooks {
+                    ExecutionId::NONE
+                } else {
+                    ExecutionId::next()
+                },
                 errors: ErrorSink::new(op.source),
             },
             records: Mutex::new(Vec::new()),
@@ -319,7 +330,7 @@ pub(crate) struct InitialDone<'a> {
 /// Execute the initial result.
 pub(crate) async fn run_initial<'a>(op: &'a OpCtx<'a>, root_value: &'a Value) -> InitialDone<'a> {
     let unit = Unit::new(op);
-    if op.instrumentations.is_empty() {
+    if op.execute_instrumentations.is_empty() {
         return run_initial_body(unit, root_value).await;
     }
     let exec_ctx = ExecuteContext {
@@ -329,8 +340,9 @@ pub(crate) async fn run_initial<'a>(op: &'a OpCtx<'a>, root_value: &'a Value) ->
     let records_slot = Mutex::new(Vec::new());
     let records_ref = &records_slot;
     let response = run_execute_chain(
-        op.instrumentations,
+        op.execute_instrumentations,
         op.request_states,
+        op.execute_mask,
         exec_ctx,
         move || async move {
             let done = run_initial_body(unit, root_value).await;
@@ -398,7 +410,10 @@ pub(crate) fn start_group_step<'a>(
     op: &'a OpCtx<'a>,
     mut record: GroupRecord<'a>,
 ) -> StepResult<'a, GroupDone<'a>> {
-    if op.general || !op.instrumentations.is_empty() {
+    if op.general
+        || !op.execute_instrumentations.is_empty()
+        || !op.field_instrumentations.is_empty()
+    {
         return StepResult::Pending(Box::pin(run_group(op, record)));
     }
 
@@ -413,12 +428,14 @@ pub(crate) fn start_group_step<'a>(
             data: op.data,
             extensions: op.extensions,
             request_resolvers: op.resolvers,
-            instrumentations: op.instrumentations,
+            instrumentations: &[],
             request_states: op.request_states,
+            field_mask: 0,
+            field_cb_mask: 0,
             has_field_hooks: false,
             has_field_callbacks: false,
             has_field_wrappers: false,
-            execution_id: ExecutionId::next(),
+            execution_id: ExecutionId::NONE,
             errors: ErrorSink::new(op.source),
         };
         let mut entries: Vec<(String, Value)> = Vec::with_capacity(record.fields.len());
@@ -769,7 +786,7 @@ fn selection_set_has_no_custom_resolvers(
 /// Execute a deferred grouped field set.
 pub(crate) async fn run_group<'a>(op: &'a OpCtx<'a>, record: GroupRecord<'a>) -> GroupDone<'a> {
     let unit = Unit::new(op);
-    if op.instrumentations.is_empty() {
+    if op.execute_instrumentations.is_empty() {
         return run_group_body(unit, record).await;
     }
     let exec_ctx = ExecuteContext {
@@ -789,8 +806,9 @@ pub(crate) async fn run_group<'a>(op: &'a OpCtx<'a>, record: GroupRecord<'a>) ->
     let records_ref = &records_slot;
     let path_ref = &path;
     let response = run_execute_chain(
-        op.instrumentations,
+        op.execute_instrumentations,
         op.request_states,
+        op.execute_mask,
         exec_ctx,
         move || async move {
             let result = match execute_fields_step(
@@ -952,12 +970,14 @@ pub(crate) fn start_stream_batch<'a>(
             data: op.data,
             extensions: op.extensions,
             request_resolvers: op.resolvers,
-            instrumentations: op.instrumentations,
+            instrumentations: &[],
             request_states: op.request_states,
+            field_mask: 0,
+            field_cb_mask: 0,
             has_field_hooks: false,
             has_field_callbacks: false,
             has_field_wrappers: false,
-            execution_id: ExecutionId::next(),
+            execution_id: ExecutionId::NONE,
             errors: ErrorSink::new(op.source),
         };
         let done = match complete_stream_items_step(
@@ -1013,7 +1033,7 @@ pub(crate) async fn run_stream_batch<'a>(
     record: StreamRecord<'a>,
 ) -> StreamDone<'a> {
     let unit = Unit::new(op);
-    if op.instrumentations.is_empty() {
+    if op.execute_instrumentations.is_empty() {
         return run_stream_batch_body(unit, record).await;
     }
     let exec_ctx = ExecuteContext {
@@ -1025,8 +1045,9 @@ pub(crate) async fn run_stream_batch<'a>(
     let out_slot = Mutex::new(None::<(StreamRecord<'a>, BatchEnd, Vec<NewRecord<'a>>)>);
     let out_ref = &out_slot;
     let response = run_execute_chain(
-        op.instrumentations,
+        op.execute_instrumentations,
         op.request_states,
+        op.execute_mask,
         exec_ctx,
         move || async move {
             let rec = record_in_ref
@@ -1730,6 +1751,7 @@ async fn spine_field<'x, 'a: 'x>(
         && crate::executor::any_wrapper_wraps_field(
             ctx.instrumentations,
             ctx.request_states,
+            ctx.field_mask,
             parent_type,
             field_def,
             has_custom_resolver,
@@ -1750,7 +1772,12 @@ async fn spine_field<'x, 'a: 'x>(
             extensions: ctx.extensions,
             request_state: None,
         };
-        InstStates::start(ctx.instrumentations, ctx.request_states, &mut inst_ctx)
+        InstStates::start(
+            ctx.instrumentations,
+            ctx.field_cb_mask,
+            ctx.request_states,
+            &mut inst_ctx,
+        )
     };
 
     let resolved = {
@@ -1793,16 +1820,35 @@ async fn spine_field<'x, 'a: 'x>(
                     ))
                 }
             });
-            run_field_layer(
+            let location = ctx.location(node.span);
+            let (fut, deferred) = run_field_layer_root(
                 ctx.instrumentations,
                 ctx.request_states,
-                0,
-                ctx.location(node.span),
+                ctx.field_mask,
+                ctx.field_cb_mask,
+                location,
                 wrap_ctx,
                 &mut base,
-            )
-            .await
-            .map(Resolved::Value)
+            );
+            let res = fut.await;
+            if let Some(deferred) = deferred {
+                deferred.finish(
+                    ctx.instrumentations,
+                    ctx.request_states,
+                    ctx.field_cb_mask,
+                    location,
+                    ctx.execution_id,
+                    parent_type,
+                    field_def,
+                    key,
+                    has_custom_resolver,
+                    &path,
+                    ctx.data,
+                    ctx.extensions,
+                    &res,
+                );
+            }
+            res.map(Resolved::Value)
         } else if let Some(resolver) = custom_resolver {
             match resolver.resolve(rctx) {
                 ResolveFuture::Ready(r) => r.map(Resolved::Value),
@@ -1836,6 +1882,7 @@ async fn spine_field<'x, 'a: 'x>(
                 };
                 inst_states.end(
                     ctx.instrumentations,
+                    ctx.field_cb_mask,
                     ctx.request_states,
                     &mut inst_ctx,
                     Ok(value),
@@ -1859,6 +1906,7 @@ async fn spine_field<'x, 'a: 'x>(
                 };
                 inst_states.end(
                     ctx.instrumentations,
+                    ctx.field_cb_mask,
                     ctx.request_states,
                     &mut inst_ctx,
                     Err(&err),
