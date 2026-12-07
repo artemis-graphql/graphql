@@ -2362,7 +2362,7 @@ fn collect_fields_inner<'a, S: std::hash::BuildHasher>(
     visited_frags: &mut HashSet<&'a str>,
     grouped: &mut OrderedMap<&'a str, Vec<&'a ast::Field>>,
 ) {
-    let mut stack: Vec<&'a [ast::Selection]> = Vec::new();
+    let mut stack = crate::depth::SliceStack::new();
     let mut cur: &'a [ast::Selection] = &selection_set.selections;
     loop {
         let mut i = 0;
@@ -2669,7 +2669,7 @@ fn collect_compiled_fields_inner<'a>(
 ) {
     const LINEAR_LIMIT: usize = 12;
 
-    let mut stack: Vec<&'a [ast::Selection]> = Vec::new();
+    let mut stack = crate::depth::SliceStack::new();
     let mut cur: &'a [ast::Selection] = &selection_set.selections;
     loop {
         let mut i = 0;

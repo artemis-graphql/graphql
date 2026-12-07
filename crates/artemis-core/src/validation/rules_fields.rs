@@ -61,6 +61,7 @@ struct MergeValidator<'a> {
     fragments: &'a OrderedMap<&'a str, FragmentEntry<'a>>,
     compared_fragment_pairs: OrderedMap<(&'a str, &'a str), PairComparisonState>,
     fragment_fields_cache: OrderedMap<&'a str, CachedFragmentFields<'a>>,
+    tasks: Vec<ConflictTask<'a>>,
     errors: Vec<(String, ast::Span)>,
 }
 
@@ -70,6 +71,7 @@ pub(crate) fn overlapping_fields_can_be_merged(ctx: &mut ValidationContext<'_>) 
         fragments: &ctx.fragments,
         compared_fragment_pairs: OrderedMap::new(),
         fragment_fields_cache: OrderedMap::new(),
+        tasks: Vec::new(),
         errors: Vec::new(),
     };
 
@@ -369,11 +371,11 @@ impl<'a> MergeValidator<'a> {
         let mut conflicts = Vec::new();
         let (field_map, direct_frags) = self.collect_fields_and_fragment_names(parent_type, ss);
 
-        let mut tasks: Vec<ConflictTask<'a>> = Vec::new();
-        let mut batch: Vec<ConflictTask<'a>> = Vec::new();
+        let mut tasks = std::mem::take(&mut self.tasks);
+        tasks.clear();
 
         // (A) Conflicts among direct fields within this selection set.
-        Self::enqueue_conflicts_within_map(&field_map, &mut batch);
+        Self::enqueue_conflicts_within_map(&field_map, &mut tasks);
 
         if !direct_frags.is_empty() {
             // Expand referenced fragments for comparisons.
@@ -385,12 +387,12 @@ impl<'a> MergeValidator<'a> {
                 let cached_a = self.get_fragment_fields_and_names(left_entry);
 
                 // (B) Conflicts between direct fields and fragment A.
-                Self::enqueue_conflicts_between_maps(false, &field_map, &cached_a.0, &mut batch);
+                Self::enqueue_conflicts_between_maps(false, &field_map, &cached_a.0, &mut tasks);
 
                 // (C) Conflicts between fragment A and fragment B.
                 for &right_idx in &frags[(i + 1)..] {
                     let right_name = frags_slice[right_idx].0;
-                    batch.push(ConflictTask::FragmentPair {
+                    tasks.push(ConflictTask::FragmentPair {
                         mutually_exclusive: false,
                         frag_a: left_name,
                         frag_b: right_name,
@@ -399,8 +401,9 @@ impl<'a> MergeValidator<'a> {
             }
         }
 
-        tasks.extend(batch.drain(..).rev());
-        self.drain_conflict_tasks(&mut tasks, &mut batch, &mut conflicts);
+        tasks.reverse();
+        self.drain_conflict_tasks(&mut tasks, &mut conflicts);
+        self.tasks = tasks;
         conflicts
     }
 
@@ -449,7 +452,6 @@ impl<'a> MergeValidator<'a> {
     fn drain_conflict_tasks(
         &mut self,
         tasks: &mut Vec<ConflictTask<'a>>,
-        batch: &mut Vec<ConflictTask<'a>>,
         conflicts: &mut Vec<Conflict>,
     ) {
         while let Some(task) = tasks.pop() {
@@ -511,28 +513,28 @@ impl<'a> MergeValidator<'a> {
                     let cached_a = self.get_fragment_fields_and_names(entry_a);
                     let cached_b = self.get_fragment_fields_and_names(entry_b);
 
-                    batch.clear();
+                    let start = tasks.len();
                     Self::enqueue_conflicts_between_maps(
                         mutually_exclusive,
                         &cached_a.0,
                         &cached_b.0,
-                        batch,
+                        tasks,
                     );
                     for &nb in &cached_b.1 {
-                        batch.push(ConflictTask::FragmentPair {
+                        tasks.push(ConflictTask::FragmentPair {
                             mutually_exclusive,
                             frag_a,
                             frag_b: nb,
                         });
                     }
                     for &na in &cached_a.1 {
-                        batch.push(ConflictTask::FragmentPair {
+                        tasks.push(ConflictTask::FragmentPair {
                             mutually_exclusive,
                             frag_a: na,
                             frag_b,
                         });
                     }
-                    tasks.extend(batch.drain(..).rev());
+                    tasks[start..].reverse();
                 }
                 ConflictTask::FieldPair {
                     mutually_exclusive,
@@ -619,12 +621,17 @@ impl<'a> MergeValidator<'a> {
                         let (sub_map_b, sub_frags_b) =
                             self.collect_fields_and_fragment_names(sub_parent_b, sub_b);
 
-                        batch.clear();
+                        let wrap_idx = tasks.len();
+                        tasks.push(ConflictTask::WrapSubConflicts {
+                            response_name,
+                            span: a.field.span,
+                            start_len: conflicts.len(),
+                        });
                         Self::enqueue_conflicts_between_maps(
                             are_mutually_exclusive,
                             &sub_map_a,
                             &sub_map_b,
-                            batch,
+                            tasks,
                         );
 
                         let all_frags_a = self.collect_all_referenced_fragments(&sub_frags_a);
@@ -638,7 +645,7 @@ impl<'a> MergeValidator<'a> {
                                 are_mutually_exclusive,
                                 &sub_map_a,
                                 &cached_b.0,
-                                batch,
+                                tasks,
                             );
                         }
                         for &left_idx in &all_frags_a {
@@ -648,11 +655,11 @@ impl<'a> MergeValidator<'a> {
                                 are_mutually_exclusive,
                                 &cached_a.0,
                                 &sub_map_b,
-                                batch,
+                                tasks,
                             );
                             for &right_idx in &all_frags_b {
                                 let right_name = frags_slice[right_idx].0;
-                                batch.push(ConflictTask::FragmentPair {
+                                tasks.push(ConflictTask::FragmentPair {
                                     mutually_exclusive: are_mutually_exclusive,
                                     frag_a: left_name,
                                     frag_b: right_name,
@@ -660,13 +667,10 @@ impl<'a> MergeValidator<'a> {
                             }
                         }
 
-                        if !batch.is_empty() {
-                            tasks.push(ConflictTask::WrapSubConflicts {
-                                response_name,
-                                span: a.field.span,
-                                start_len: conflicts.len(),
-                            });
-                            tasks.extend(batch.drain(..).rev());
+                        if tasks.len() == wrap_idx + 1 {
+                            tasks.pop();
+                        } else {
+                            tasks[(wrap_idx + 1)..].reverse();
                         }
                     }
                 }

@@ -163,7 +163,7 @@ fn collect_subscription_root_fields<'a>(
     selection_set: &'a ast::SelectionSet,
     out: &mut SubscriptionRootFields<'a>,
 ) {
-    let mut stack: Vec<&'a [ast::Selection]> = Vec::new();
+    let mut stack = crate::depth::SliceStack::new();
     let mut cur: &'a [ast::Selection] = &selection_set.selections;
     loop {
         let mut i = 0;
@@ -260,7 +260,8 @@ fn detect_fragment_cycle<'a>(
     }
 
     state[start_idx] = FragmentVisitState::Visiting(spread_path.len());
-    let mut stack: Vec<(usize, usize)> = vec![(start_idx, 0)];
+    let mut stack = crate::depth::InlineStack::<(usize, usize), 32>::new((0, 0));
+    stack.push((start_idx, 0));
 
     while let Some(&mut (frag_idx, ref mut next)) = stack.last_mut() {
         let spreads = &fragments[frag_idx].1.spreads;

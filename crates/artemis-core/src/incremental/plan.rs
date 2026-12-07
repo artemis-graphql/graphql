@@ -293,6 +293,7 @@ impl Analysis {
     }
 }
 
+#[derive(Clone, Copy)]
 enum AnalysisOwner<'d> {
     Root,
     Inline,
@@ -300,6 +301,7 @@ enum AnalysisOwner<'d> {
     Fragment(&'d str),
 }
 
+#[derive(Clone, Copy)]
 struct AnalysisFrame<'d> {
     sels: &'d [ast::Selection],
     idx: usize,
@@ -317,12 +319,19 @@ fn analyse_iter<'d, S: std::hash::BuildHasher>(
     out: &mut HashSet<usize>,
 ) -> bool {
     let mut memo: HashMap<&'d str, bool> = HashMap::new();
-    let mut stack: Vec<AnalysisFrame<'d>> = vec![AnalysisFrame {
+    let empty_frame = AnalysisFrame {
+        sels: &[],
+        idx: 0,
+        any: false,
+        owner: AnalysisOwner::Inline,
+    };
+    let mut stack = crate::depth::InlineStack::<AnalysisFrame<'d>, 16>::new(empty_frame);
+    stack.push(AnalysisFrame {
         sels: &root.selections,
         idx: 0,
         any: false,
         owner: AnalysisOwner::Root,
-    }];
+    });
 
     while let Some(top) = stack.last_mut() {
         if let Some(sel) = top.sels.get(top.idx) {
@@ -507,8 +516,10 @@ impl<'a> Collector<'a> {
         ss: &'a ast::SelectionSet,
         root_tag: Option<&Usage>,
     ) {
-        let mut expanding: Vec<&'a str> = Vec::new();
-        let mut stack: Vec<CollectFrame<'a>> = Vec::new();
+        let mut expanding = crate::depth::InlineStack::<&'a str, 8>::new("");
+        let mut inline_stack: [Option<CollectFrame<'a>>; 8] = [const { None }; 8];
+        let mut inline_len = 0usize;
+        let mut overflow_stack: Vec<CollectFrame<'a>> = Vec::new();
         let mut cur_sels: &'a [ast::Selection] = &ss.selections;
         let mut cur_idx = 0usize;
         let mut cur_tag: Option<Usage> = root_tag.cloned();
@@ -575,12 +586,18 @@ impl<'a> Collector<'a> {
                             .new_usage(env, &inline.directives, cur_tag.as_ref())
                             .or_else(|| cur_tag.clone());
                         if cur_idx < cur_sels.len() || cur_pushed {
-                            stack.push(CollectFrame {
+                            let saved = CollectFrame {
                                 sels: cur_sels,
                                 idx: cur_idx,
                                 tag: cur_tag,
                                 pushed_frag: cur_pushed,
-                            });
+                            };
+                            if inline_len < inline_stack.len() {
+                                inline_stack[inline_len] = Some(saved);
+                                inline_len += 1;
+                            } else {
+                                overflow_stack.push(saved);
+                            }
                         }
                         cur_sels = &inline.selection_set.selections;
                         cur_idx = 0;
@@ -629,12 +646,18 @@ impl<'a> Collector<'a> {
                             cur_tag.clone()
                         };
                         if cur_idx < cur_sels.len() || cur_pushed {
-                            stack.push(CollectFrame {
+                            let saved = CollectFrame {
                                 sels: cur_sels,
                                 idx: cur_idx,
                                 tag: cur_tag,
                                 pushed_frag: cur_pushed,
-                            });
+                            };
+                            if inline_len < inline_stack.len() {
+                                inline_stack[inline_len] = Some(saved);
+                                inline_len += 1;
+                            } else {
+                                overflow_stack.push(saved);
+                            }
                         }
                         expanding.push(fname);
                         cur_sels = &frag.selection_set.selections;
@@ -647,7 +670,15 @@ impl<'a> Collector<'a> {
             if cur_pushed {
                 expanding.pop();
             }
-            match stack.pop() {
+            let next_frame = if let Some(frame) = overflow_stack.pop() {
+                Some(frame)
+            } else if inline_len > 0 {
+                inline_len -= 1;
+                inline_stack[inline_len].take()
+            } else {
+                None
+            };
+            match next_frame {
                 Some(frame) => {
                     cur_sels = frame.sels;
                     cur_idx = frame.idx;
