@@ -4,11 +4,7 @@
 
 // Async test resolvers exercise the async registration paths without
 // awaiting anything.
-#![allow(
-    clippy::unused_async,
-    clippy::unused_async_trait_impl,
-    clippy::unnecessary_wraps
-)]
+#![allow(clippy::unused_async, clippy::unnecessary_wraps)]
 
 use std::collections::HashMap;
 use std::fmt;
