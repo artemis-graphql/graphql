@@ -669,6 +669,17 @@ fn role(
                 "local" => {
                     errors.take(args.check("#[local]", &[], 0))?;
                     let data = data_form(ty);
+                    if wraps_local_context(data.inner()) {
+                        // `&Arc<LocalContext>`, `Option<&Arc<LocalContext>>`,
+                        // `Option<Option<LocalContext>>`, ...: still a wrapped
+                        // `LocalContext`, never a nested lookup.
+                        errors.spanned(
+                            ty,
+                            "`LocalContext` is always available and cheap to clone; take \
+                             `LocalContext` directly (not wrapped in `Option` or `Arc`)",
+                        );
+                        return None;
+                    }
                     if is_named(data.inner(), "LocalContext") {
                         return match data {
                             Data::Owned(_) => Some(Role::LocalContext { by_ref: false }),
@@ -856,6 +867,14 @@ fn loader(ty: &Type, name: Option<LitStr>, errors: &mut Errors) -> Option<Role> 
         errors.spanned(ty, "dataloader parameters must be `DataLoader<K, L>`");
         None
     }
+}
+
+/// Whether `ty` is `LocalContext` behind at least one `&`, `Option` or `Arc`.
+fn wraps_local_context(ty: &Type) -> bool {
+    let inner = unwrap_ref(ty)
+        .or_else(|| unwrap_named(ty, "Option"))
+        .or_else(|| unwrap_named(ty, "Arc"));
+    inner.is_some_and(|t| is_named(t, "LocalContext") || wraps_local_context(t))
 }
 
 fn data_form(ty: &Type) -> Data {
@@ -1731,6 +1750,18 @@ mod tests {
                 Site::EntitySingle,
                 parse_quote! { fn f(#[local] x: Arc<LocalContext>, id: String) {} },
             ),
+            (
+                Site::Resolver,
+                parse_quote! { fn f(#[local] x: &Arc<LocalContext>) {} },
+            ),
+            (
+                Site::Resolver,
+                parse_quote! { fn f(#[local] x: Option<&Arc<LocalContext>>) {} },
+            ),
+            (
+                Site::Resolver,
+                parse_quote! { fn f(#[local] x: Option<Option<LocalContext>>) {} },
+            ),
         ] {
             let msg = err(site, f);
             assert!(
@@ -1807,7 +1838,8 @@ mod tests {
         );
         assert!(e.contains("only takes key fields"), "{e}");
 
-        // Subscription admits #[local] and LocalContext (sync and async).
+        // Subscription admits #[local] and LocalContext (async; sync is
+        // covered by the model-agreement tests).
         let (func, _, errors) = parse_fn(
             Site::Subscription,
             parse_quote! {

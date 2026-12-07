@@ -65,7 +65,8 @@ lookups.
   `func::tests::classification_agrees_with_the_model` (6 x 2 x 8 x 15),
   `func::tests::uses_agree_with_the_model` (every state x use) and
   `func::tests::pairs_agree_with_the_model` (all 172,800 rows through
-  the real `parse`).
+  the real `parse`; the `plan_registration` part, `SiteOk`, is not
+  covered by these tests).
 - [`SchemaSource.tla`](SchemaSource.tla): where a macro gets its schema
   and how long it believes it. `decide_source` (`src/sdl.rs`) over the
   origin (`schema = ..` or `[package.metadata.artemis]`),
