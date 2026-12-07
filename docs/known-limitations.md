@@ -61,7 +61,7 @@ repository rather than run as published. Read them with this page in mind.
   extended CONNECT (#36).
 - Directive wirings cover the `FIELD_DEFINITION` and `OBJECT` locations only
   (#18).
-- `artemis-macros` checks types only syntactically, and nullability
+- `artemis-schema-first` checks types only syntactically, and nullability
   leniently. Nested `@key` fields are checked only at the top level. With no
   schema configured, nothing is checked. There is no output-object derive
   (#24).

@@ -45,12 +45,12 @@ artemis-codegenerator = { path = "crates/artemis-codegenerator", version = "0.1.
 artemis-core = { path = "crates/artemis-core", version = "0.1.0" }
 artemis-dataloader = { path = "crates/artemis-dataloader", version = "0.1.0" }
 artemis-federation = { path = "crates/artemis-federation", version = "0.1.0" }
-artemis-macros = { path = "crates/artemis-macros", version = "0.1.0" }
 # Exact: artemis-macros-impl is an implementation detail released in
-# lockstep with artemis-macros, with no stability promise of its own.
+# lockstep with the proc-macro crates, with no stability promise of its own.
 artemis-macros-impl = { path = "crates/artemis-macros-impl", version = "=0.1.0" }
 artemis-opentelemetry = { path = "crates/artemis-opentelemetry", version = "0.1.0" }
 artemis-parser = { path = "crates/artemis-parser", version = "0.1.0" }
+artemis-schema-first = { path = "crates/artemis-schema-first", version = "0.1.0" }
 artemis-server = { path = "crates/artemis-server", version = "0.1.0" }
 artemis-test = { path = "crates/artemis-test" }
 # HTTP transport (artemis-axum). axum's default features pull in serde-based
@@ -74,7 +74,7 @@ http-body-util = "0.1"
 hyper = { version = "1", default-features = false }
 hyper-util = { version = "0.1", default-features = false }
 tower = { version = "0.5", default-features = false }
-# Proc-macro toolchain (build-time only, used by artemis-macros). syn is
+# Proc-macro toolchain (build-time only, used by artemis-macros-impl). syn is
 # trimmed to what the macros use: parsing and printing the full item
 # grammar (fns, impls, structs, enums), plus Clone on syntax trees.
 proc-macro2 = "1"

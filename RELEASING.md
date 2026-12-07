@@ -19,7 +19,7 @@ been published yet.
    abandoned GraphQL client). The ten `artemis-*` names below were free
    when checked on 2026-12-06. Keep the prefix without an umbrella crate,
    ask for a transfer, or rename. A rename touches every `Cargo.toml`, the
-   `use artemis_*` paths in code and docs, the paths that `artemis-macros`
+   `use artemis_*` paths in code and docs, the paths that `artemis-schema-first`
    and `artemis-codegenerator` emit, the trybuild `.stderr` snapshots and
    the codegen snapshots.
 
@@ -36,9 +36,9 @@ crates.io before it is uploaded:
 2. `artemis-dataloader`
 3. `artemis-core`
 4. `artemis-federation`
-5. `artemis-macros-impl` (an exact `=` requirement from `artemis-macros`)
-6. `artemis-macros`
-7. `artemis-server`
+5. `artemis-server`
+6. `artemis-macros-impl` (an exact `=` requirement from `artemis-schema-first`)
+7. `artemis-schema-first`
 8. `artemis-codegenerator`
 9. `artemis-axum`
 10. `artemis-opentelemetry`
@@ -48,10 +48,12 @@ crates.io before it is uploaded:
 `publish = false`.
 
 Dev-dependency cycles are broken with versionless path dependencies, which
-`cargo package` drops. These are `artemis-macros` → `artemis-server`, and
-`artemis-server` / `artemis-federation` → `artemis-test`. Keep them
-versionless. A versioned dev-dependency on a crate that is published later
-makes the earlier crate fail to package.
+`cargo package` drops. These are `artemis-server` / `artemis-federation` →
+`artemis-test`. Keep them versionless. A versioned dev-dependency on a crate
+that is published later makes the earlier crate fail to package.
+(`artemis-server` does not depend on `artemis-schema-first`, so
+`artemis-server` publishes first and `artemis-schema-first`'s dev-dependency
+on `artemis-server` stays versioned.)
 
 ## Steps
 
@@ -66,12 +68,12 @@ makes the earlier crate fail to package.
 4. Check the packages:
    ```bash
    cargo package -p artemis-parser -p artemis-dataloader -p artemis-core \
-     -p artemis-federation -p artemis-macros-impl -p artemis-macros \
-     -p artemis-server -p artemis-codegenerator -p artemis-axum \
+     -p artemis-federation -p artemis-server -p artemis-macros-impl \
+     -p artemis-schema-first -p artemis-codegenerator -p artemis-axum \
      -p artemis-opentelemetry -p artemis-test
    cargo publish --dry-run -p artemis-parser -p artemis-dataloader -p artemis-core \
-     -p artemis-federation -p artemis-macros-impl -p artemis-macros \
-     -p artemis-server -p artemis-codegenerator -p artemis-axum \
+     -p artemis-federation -p artemis-server -p artemis-macros-impl \
+     -p artemis-schema-first -p artemis-codegenerator -p artemis-axum \
      -p artemis-opentelemetry -p artemis-test
    ```
    Both resolve workspace members locally, so they pass before anything is
@@ -85,7 +87,7 @@ makes the earlier crate fail to package.
 7. Publish in the order above, either one at a time
    (`cargo publish -p <crate>`) or all at once with the same multi-package
    `cargo publish` command as in step 4, without `--dry-run`.
-8. Check the docs.rs builds. `artemis-axum`, `artemis-server` and
-   `artemis-test` set `[package.metadata.docs.rs] all-features = true`, so
-   their optional modules are documented. CI checks the same build
-   (`cargo doc --all-features` with `-D warnings`).
+8. Check the docs.rs builds. `artemis-axum` and `artemis-test` set
+   `[package.metadata.docs.rs] all-features = true`, so their optional modules
+   are documented. CI checks the same build (`cargo doc --all-features` with
+   `-D warnings`).

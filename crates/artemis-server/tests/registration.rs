@@ -1,4 +1,4 @@
-//! The registration API used by `artemis-macros`: `ServerBuilder::register`
+//! The registration API used by `artemis-schema-first`: `ServerBuilder::register`
 //! with functions, tuples, options and custom `Registration` types; the
 //! input-object and enum helpers; and async per-representation entity
 //! resolvers.

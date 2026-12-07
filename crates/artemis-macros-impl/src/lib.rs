@@ -1,11 +1,12 @@
-//! The expansion logic of [`artemis-macros`], over `proc_macro2` token
-//! streams.
+//! Shared `proc_macro2` expansion logic for Artemis proc-macro crates
+//! (currently used by [`artemis-schema-first`], and soon
+//! `artemis-code-first-macros`).
 //!
-//! A proc-macro crate can only export macros, so the code lives here,
-//! where unit tests and the expansion benchmarks
-//! (`crates/artemis-macros/benches/expand.rs`) can call it directly. This
-//! crate is an implementation detail: use the macros through
-//! `artemis-macros` (or `artemis-server` with its `macros` feature).
+//! A proc-macro crate can only export macros, so the expansion logic lives
+//! here, where unit tests and the expansion benchmarks
+//! (`crates/artemis-schema-first/benches/expand.rs`) can call it directly.
+//! This crate is a lockstep implementation detail: use the macros through
+//! `artemis-schema-first`.
 //!
 //! Every entry point takes the attribute arguments and/or the annotated
 //! item and returns the expanded tokens; problems are reported as
@@ -24,7 +25,7 @@
 //! assert!(code.contains(". query (\"hello\""));
 //! ```
 //!
-//! [`artemis-macros`]: https://docs.rs/artemis-macros
+//! [`artemis-schema-first`]: https://docs.rs/artemis-schema-first
 
 mod args;
 mod check;

@@ -1,5 +1,5 @@
-//! Schema-first GraphQL server framework for Artemis (the DGS / Spring
-//! GraphQL analog).
+//! Shared GraphQL server runtime for Artemis (the DGS / Spring GraphQL
+//! analog).
 //!
 //! The SDL is the source of truth. A [`ServerBuilder`] loads it (strings,
 //! files, directories), and you register code against its type and field
@@ -48,14 +48,12 @@
 //!   errors are hidden from clients unless mapped ([`ToFieldError`],
 //!   [`ServerBuilder::error_mapper`]) or explicitly exposed.
 //!
-//! Everything is plain method calls — no macros are needed. The optional
-//! `macros` feature re-exports `artemis-macros` (`#[resolvers]`,
-//! `#[query]`, `#[mutation]`, `#[resolver]`, `#[entity]`, and the
-//! `InputObject`, `Enum` and `Scalar` derives), which only generate these
-//! calls — with typed argument and context extraction and, given the
-//! schema path, compile-time checks against the SDL. Group registrations
-//! with [`Registration`] and apply them with [`ServerBuilder::register`].
-//! The crate depends on no async runtime and knows nothing about HTTP.
+//! Everything is plain method calls — no macros are needed. Front-end
+//! crates such as `artemis-schema-first` (proc macros with compile-time
+//! SDL checks) and `artemis-codegenerator` (`build.rs` code generation)
+//! generate these same [`ServerBuilder`] calls. Group registrations with
+//! [`Registration`] and apply them with [`ServerBuilder::register`]. The
+//! crate depends on no async runtime and knows nothing about HTTP.
 //!
 //! # Example
 //!
@@ -148,13 +146,6 @@ pub use error::{
     Error, ErrorPolicy, INTERNAL_ERROR_MESSAGE, InternalErrorHook, Result, ToFieldError, codes,
 };
 pub use registration::Registration;
-
-/// The `artemis-macros` proc macros (with the `macros` feature): see the
-/// `artemis-macros` documentation.
-#[cfg(feature = "macros")]
-pub use artemis_macros::{
-    Enum, InputObject, Scalar, entity, mutation, query, resolver, resolvers, subscription,
-};
 pub use resolver::{MapResult, PropertyResolver};
 pub use server::{Request, Response, Server};
 pub use subscription::{EventStream, IntoEvent, ResponseStream};

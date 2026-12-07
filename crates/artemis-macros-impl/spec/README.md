@@ -158,7 +158,7 @@ Every violation is reproduced by a test that fails on PR #24's code:
 an_explicit_schema_without_a_manifest_dir_is_an_error`,
 `an_edited_crate_config_is_seen_by_the_same_process` and
 `cargo_toml_is_tracked_when_consulted`, plus the compile-fail case
-`crates/artemis-macros/tests/ui/implicit_states.rs`, which shows each
+`crates/artemis-schema-first/tests/ui/implicit_states.rs`, which shows each
 problem as exactly one error spanned on the user's code.
 
 ## Run them

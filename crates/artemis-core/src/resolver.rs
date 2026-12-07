@@ -208,7 +208,7 @@ impl<'a> ResolveContext<'a> {
 
 /// Dynamic field resolver interface (the `graphql-java` `DataFetcher` analog).
 ///
-/// Both `artemis-server` and `artemis-macros` target this trait.
+/// Both `artemis-server` and `artemis-schema-first` target this trait.
 pub trait FieldResolver: Send + Sync {
     /// Resolve a field value given the current [`ResolveContext`].
     fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a>;
