@@ -119,6 +119,22 @@ repository rather than run as published. Read them with this page in mind.
   applications did not finish (#17). The larger `Publisher.tla` bound was
   still running when its session ended (#40). No model covers the
   null-propagation and fragment-cycle fixes of #44.
+- **`artemis-server`'s pipeline model abstracts the persisted
+  decision** (`spec/Pipeline.tla`) to the kind of answer `artemis-core`
+  gives. That the persisted fast path of `Server::execute` and the full
+  instrumentation chain give the same responses and cache statistics is
+  checked on the real server for five configurations and one script of 21
+  requests, not exhaustively. On the fast path, a cold manifest entry or a
+  custom `OperationStore` source runs the decision twice, so a custom
+  store's `get` is called twice per request (P-2, to be fixed in
+  `artemis-core`'s `__resolve_for_server`). A caller's `REQUEST`-phase
+  instrumentation that only observes (such as the OpenTelemetry one) makes
+  `Server::handles_persisted_requests` true, because the `Instrumentation`
+  trait cannot say whether a hook resolves requests without `query` text.
+  A resolver's `Ctx::request_extensions` sees the request's `extensions` as
+  sent, not as a `REQUEST` hook rewrote them with
+  `RequestContext::extensions_mut` (`ResolveContext` does not expose the
+  rewritten map).
 - **The differential tests do not cover** multi-threaded runtimes, resolver
   panics on the inline paths, federation entities under `@defer` (there is
   only a targeted test), or invalid and cyclic generated documents (#43,

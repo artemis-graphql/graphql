@@ -13,6 +13,7 @@ use artemis_federation::SubgraphMetadata;
 use crate::builder::ServerBuilder;
 use crate::context::{RequestExtensions, RequestScope, Shared};
 use crate::error::{Error, ErrorPolicy};
+use crate::pipeline::{Pipeline, Route};
 use crate::subscription::{EventLoaders, ResponseStream, ServerSchema};
 
 /// The response to a [`Request`]: `artemis-core`'s spec-shaped execution
@@ -133,10 +134,10 @@ pub(crate) struct ServerInner {
     /// slice so concurrent requests do not contend on one `Arc` refcount.
     pub(crate) inst_stripes: [OnceLock<SharedInstrumentations>; INST_STRIPES],
     pub(crate) document_cache: Option<Arc<DocumentCache>>,
-    pub(crate) has_federated_tracing: bool,
     pub(crate) persisted_operations: Option<Arc<PersistedOperations>>,
-    pub(crate) has_request_hooks: bool,
-    pub(crate) has_custom_instrumentations: bool,
+    /// What `instrumentations` is made of (`spec/Pipeline.tla`): the one
+    /// value every route decision and pipeline query reads.
+    pub(crate) pipeline: Pipeline,
     pub(crate) max_depth: Option<usize>,
 }
 
@@ -191,6 +192,11 @@ impl Server {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn inner(&self) -> &ServerInner {
+        &self.inner
+    }
+
     /// Execute `request`: a query or a mutation, answered with one response.
     ///
     /// Each call gets its own request scope: a fresh dataloader registry
@@ -207,8 +213,10 @@ impl Server {
     /// The returned future is `Send` and does not depend on any async
     /// runtime.
     pub async fn execute(&self, request: Request) -> Response {
-        if !self.inner.has_custom_instrumentations
-            && !self.inner.has_federated_tracing
+        // `Route::Resolve` only for `Pipeline::Persisted`, which has the
+        // persisted operations; if they ever disagreed, the full route is
+        // the safe one.
+        if self.inner.pipeline.execute_route() == Route::Resolve
             && let Some(persisted) = &self.inner.persisted_operations
         {
             match persisted.__resolve_for_server(
@@ -348,23 +356,24 @@ impl Server {
         artemis_core::execute_incremental(ServerSchema(Arc::clone(&self.inner)), exec).await
     }
 
-    /// Turn `request` into `artemis-core`'s request with its request scope
-    /// (`spec/RequestScope.tla`): skipped when there is nothing to put in it
-    /// (no loaders, no extensions).
+    /// Turn `request` into `artemis-core`'s request on the full route
+    /// (`Route::Full`, `spec/Pipeline.tla`): the server's whole
+    /// instrumentation list, with the request's `extensions` copied for it
+    /// when an instrumentation can read them.
     fn execution_request(&self, request: Request) -> ExecutionRequest {
-        // Only copy `extensions` into `ExecutionRequest::extensions` when an
-        // instrumentation can observe it (custom hooks, federated tracing, or
-        // persisted operations; `DocumentCache` never reads `extensions`).
-        let needs_exec_extensions = self.inner.has_custom_instrumentations
-            || self.inner.has_federated_tracing
-            || self.inner.persisted_operations.is_some();
         self.execution_request_with(
             request,
             ExecInstrumentations::ServerDefault,
-            needs_exec_extensions,
+            self.inner.pipeline.copies_extensions(),
         )
     }
 
+    /// Build the `ExecutionRequest` with `instrumentations` and the request
+    /// scope (`spec/RequestScope.tla`, `spec/SubscriptionScope.tla`): a
+    /// [`RequestScope`] (the request's dataloader registry and dispatcher,
+    /// holding its `extensions`) when the server has loaders; otherwise only
+    /// the `extensions`, when there are any, as [`RequestExtensions`].
+    /// [`crate::Ctx::request_extensions`] reads whichever is there.
     fn execution_request_with(
         &self,
         request: Request,
@@ -427,7 +436,7 @@ impl Server {
     /// [`ServerBuilder::federated_tracing_options`].
     #[inline]
     pub fn has_federated_tracing(&self) -> bool {
-        self.inner.has_federated_tracing
+        self.inner.pipeline.has_federated_tracing()
     }
 
     /// The executable schema.
@@ -475,9 +484,14 @@ impl Server {
 
     /// `true` if built-in persisted operations or a custom `REQUEST`-phase
     /// [`Instrumentation`] is installed and can resolve a request with no
-    /// `query` text (such as an APQ hash or `documentId`).
+    /// `query` text (such as an APQ hash or `documentId`). Federated tracing
+    /// does not count: it never resolves one.
+    ///
+    /// Transports answer a request without `query` text with
+    /// [`artemis_core::persisted_query_not_supported_response`] when this is
+    /// `false`.
     pub fn handles_persisted_requests(&self) -> bool {
-        self.inner.persisted_operations.is_some() || self.inner.has_request_hooks
+        self.inner.pipeline.handles_persisted_requests()
     }
 
     /// Map `error` to the GraphQL error clients would see (for transports
