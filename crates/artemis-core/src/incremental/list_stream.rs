@@ -47,7 +47,7 @@ use std::task::{Context, Poll, Waker};
 use futures_core::Stream;
 
 use crate::error::FieldError;
-use crate::local_context::{LocalContextTree, ResolvedValue};
+use crate::local_context::{ResolvedListBuilder, ResolvedValue};
 use crate::resolver::{BoxFuture, FieldResolver, ResolveContext, ResolveFuture};
 use crate::value::Value;
 
@@ -156,29 +156,16 @@ where
 /// `@stream`).
 pub(crate) struct CollectListStream(pub(crate) Arc<dyn ListStreamResolver>);
 
-/// Drain whatever `stream` has ready now into `items` (and lazily `locals`
-/// only when at least one item attaches a local-context update): `Some(Ok(()))`
+/// Drain whatever `stream` has ready now into `builder`: `Some(Ok(()))`
 /// when it ended, `Some(Err)` on an error item, `None` when it is pending.
 fn drain_ready(
     stream: &mut ItemStream,
-    items: &mut Vec<Value>,
-    locals: &mut Option<Vec<Option<LocalContextTree>>>,
+    builder: &mut ResolvedListBuilder,
     cx: &mut Context<'_>,
 ) -> Option<Result<(), FieldError>> {
     loop {
         match stream.as_mut().poll_next(cx) {
-            Poll::Ready(Some(Ok(ResolvedValue {
-                value,
-                local_context,
-            }))) => {
-                if let Some(tree) = local_context {
-                    let vec = locals.get_or_insert_with(|| vec![None; items.len()]);
-                    vec.push(Some(*tree));
-                } else if let Some(vec) = locals.as_mut() {
-                    vec.push(None);
-                }
-                items.push(value);
-            }
+            Poll::Ready(Some(Ok(item))) => builder.push(item),
             Poll::Ready(Some(Err(err))) => return Some(Err(err)),
             Poll::Ready(None) => return Some(Ok(())),
             Poll::Pending => return None,
@@ -186,29 +173,17 @@ fn drain_ready(
     }
 }
 
-fn finish_collected(
-    items: Vec<Value>,
-    locals: Option<Vec<Option<LocalContextTree>>>,
-) -> ResolvedValue {
-    let local_context = locals.and_then(LocalContextTree::list).map(Box::new);
-    ResolvedValue::with_tree(Value::List(items), local_context)
-}
-
 /// Collect `stream`: synchronously when every item is ready now (no future
 /// is boxed), otherwise as a future.
 fn collect(mut stream: ItemStream) -> ResolveFuture<'static> {
-    let mut items = Vec::with_capacity(stream.size_hint().0);
-    let mut locals: Option<Vec<Option<LocalContextTree>>> = None;
+    let mut builder = ResolvedListBuilder::with_capacity(stream.size_hint().0);
     let mut cx = Context::from_waker(Waker::noop());
-    match drain_ready(&mut stream, &mut items, &mut locals, &mut cx) {
-        Some(Ok(())) => ResolveFuture::Ready(Ok(finish_collected(items, locals))),
+    match drain_ready(&mut stream, &mut builder, &mut cx) {
+        Some(Ok(())) => ResolveFuture::Ready(Ok(builder.into_resolved())),
         Some(Err(err)) => ResolveFuture::Ready(Err(err)),
         None => ResolveFuture::Pending(Box::pin(std::future::poll_fn(
-            move |cx| match drain_ready(&mut stream, &mut items, &mut locals, cx) {
-                Some(Ok(())) => Poll::Ready(Ok(finish_collected(
-                    std::mem::take(&mut items),
-                    locals.take(),
-                ))),
+            move |cx| match drain_ready(&mut stream, &mut builder, cx) {
+                Some(Ok(())) => Poll::Ready(Ok(std::mem::take(&mut builder).into_resolved())),
                 Some(Err(err)) => Poll::Ready(Err(err)),
                 None => Poll::Pending,
             },
@@ -228,5 +203,158 @@ impl FieldResolver for CollectListStream {
                 }
             })),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::local_context::{LocalContext, LocalContextTree, LocalContextUpdate};
+    use crate::map::OrderedMap;
+    use crate::subscription;
+
+    fn noop_tree() -> LocalContextTree {
+        LocalContextTree::Scoped {
+            update: LocalContextUpdate::ExtendMany(OrderedMap::new()),
+            items: None,
+        }
+    }
+
+    #[test]
+    fn drain_ready_does_not_allocate_locals_for_noop_trees() {
+        let mut stream = scoped_item_stream(subscription::iter(vec![
+            Ok(ResolvedValue::new(Value::Int(1))),
+            Ok(ResolvedValue::with_tree(
+                Value::Int(2),
+                Some(Box::new(noop_tree())),
+            )),
+            Ok(ResolvedValue::with_tree(
+                Value::Int(3),
+                Some(Box::new(LocalContextTree::List(Box::new([None, None])))),
+            )),
+        ]));
+        let mut builder = ResolvedListBuilder::new();
+        let mut cx = Context::from_waker(Waker::noop());
+        let done = drain_ready(&mut stream, &mut builder, &mut cx);
+        assert!(matches!(done, Some(Ok(()))));
+        assert!(
+            !builder.has_locals(),
+            "no-op LocalContextTrees must not eagerly allocate locals"
+        );
+        let (items, locals) = builder.into_parts();
+        assert_eq!(items, vec![Value::Int(1), Value::Int(2), Value::Int(3)]);
+        assert!(locals.is_none());
+    }
+
+    #[test]
+    fn collect_preserves_alignment_and_canonicality_across_multiple_pending_polls() {
+        enum Step {
+            Item(Result<ResolvedValue, FieldError>),
+            Pending,
+        }
+
+        struct ScriptedStream {
+            steps: std::collections::VecDeque<Step>,
+        }
+
+        impl Stream for ScriptedStream {
+            type Item = Result<ResolvedValue, FieldError>;
+
+            fn poll_next(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Option<Self::Item>> {
+                match self.steps.pop_front() {
+                    Some(Step::Item(res)) => Poll::Ready(Some(res)),
+                    Some(Step::Pending) => {
+                        cx.waker().wake_by_ref();
+                        Poll::Pending
+                    }
+                    None => Poll::Ready(None),
+                }
+            }
+        }
+
+        let mut single_map = OrderedMap::new();
+        single_map.insert(
+            std::any::TypeId::of::<u32>(),
+            Arc::new(22u32) as Arc<dyn std::any::Any + Send + Sync>,
+        );
+        let non_canonical_one = LocalContextTree::Scoped {
+            update: LocalContextUpdate::ExtendMany(single_map),
+            items: None,
+        };
+
+        // Drain 2 plain/noop items before first Pending, then Pending again,
+        // then first scoped item (non-canonical 1-entry ExtendMany), then
+        // Pending, then plain item, then second scoped item, then end.
+        let stream = scoped_item_stream(ScriptedStream {
+            steps: std::collections::VecDeque::from([
+                Step::Item(Ok(ResolvedValue::new(Value::Int(0)))),
+                Step::Item(Ok(ResolvedValue::with_tree(
+                    Value::Int(1),
+                    Some(Box::new(noop_tree())),
+                ))),
+                Step::Pending,
+                Step::Pending,
+                Step::Item(Ok(ResolvedValue::with_tree(
+                    Value::Int(2),
+                    Some(Box::new(non_canonical_one)),
+                ))),
+                Step::Pending,
+                Step::Item(Ok(ResolvedValue::new(Value::Int(3)))),
+                Step::Item(Ok(ResolvedValue::new(Value::Int(4)).with_local(44u32))),
+            ]),
+        });
+
+        let fut = collect(stream);
+        assert!(matches!(fut, ResolveFuture::Pending(_)));
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let resolved = rt.block_on(fut).expect("collect ok");
+        assert_eq!(
+            resolved.value,
+            Value::List(vec![
+                Value::Int(0),
+                Value::Int(1),
+                Value::Int(2),
+                Value::Int(3),
+                Value::Int(4),
+            ])
+        );
+        let tree = resolved.local_context.expect("expected List tree");
+        let (_, items) = tree.split_for_value(&LocalContext::new());
+        let items = items.expect("list items");
+        assert_eq!(items.len(), 5);
+        assert!(items[0].is_none());
+        assert!(items[1].is_none());
+        assert!(matches!(
+            items[2],
+            Some(LocalContextTree::Scoped {
+                update: LocalContextUpdate::ExtendOne { .. },
+                items: None,
+            })
+        ));
+        assert_eq!(
+            items[2]
+                .as_ref()
+                .unwrap()
+                .split_for_value_ref(&LocalContext::new())
+                .0
+                .get::<u32>(),
+            Some(&22)
+        );
+        assert!(items[3].is_none());
+        assert_eq!(
+            items[4]
+                .as_ref()
+                .unwrap()
+                .split_for_value_ref(&LocalContext::new())
+                .0
+                .get::<u32>(),
+            Some(&44)
+        );
     }
 }

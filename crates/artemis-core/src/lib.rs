@@ -81,7 +81,9 @@ pub use instrumentation::{
     ValidationCacheability,
 };
 pub use json::JsonError;
-pub use local_context::{LocalContext, LocalContextTree, LocalContextUpdate, ResolvedValue};
+pub use local_context::{
+    LocalContext, LocalContextTree, LocalContextUpdate, ResolvedListBuilder, ResolvedValue,
+};
 pub use map::OrderedMap;
 pub use persisted::{
     APOLLO_MANIFEST_FORMAT, APOLLO_MANIFEST_VERSION, APQ_VERSION, ApqConfig,

@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use artemis_core::{LocalContext, LocalContextTree, LocalContextUpdate, ResolvedValue, Value};
+use artemis_core::{LocalContext, LocalContextUpdate, ResolvedListBuilder, ResolvedValue, Value};
 
 use crate::value::IntoValue;
 
@@ -183,7 +183,7 @@ impl<T> WithLocal<T> {
 }
 
 /// Convert a resolver output into a [`ResolvedValue`] (a GraphQL [`Value`]
-/// plus an optional [`LocalContextTree`]).
+/// plus an optional [`artemis_core::LocalContextTree`]).
 ///
 /// Every [`IntoValue`] type implements this automatically with zero overhead.
 /// [`WithLocal<T>`] and standard container combinations around it
@@ -235,24 +235,10 @@ where
     I: IntoIterator<Item = T>,
     T: IntoResolveOutput,
 {
-    let iter = iter.into_iter();
-    let mut values = Vec::with_capacity(iter.size_hint().0);
-    let mut locals: Option<Vec<Option<LocalContextTree>>> = None;
-    for item in iter {
-        let ResolvedValue {
-            value,
-            local_context,
-        } = item.into_resolve_output();
-        if let Some(tree) = local_context {
-            let vec = locals.get_or_insert_with(|| vec![None; values.len()]);
-            vec.push(Some(*tree));
-        } else if let Some(vec) = locals.as_mut() {
-            vec.push(None);
-        }
-        values.push(value);
-    }
-    let local_context = locals.and_then(LocalContextTree::list).map(Box::new);
-    ResolvedValue::with_tree(Value::List(values), local_context)
+    iter.into_iter()
+        .map(IntoResolveOutput::into_resolve_output)
+        .collect::<ResolvedListBuilder>()
+        .into_resolved()
 }
 
 impl<T: IntoResolveOutput> IntoResolveOutput for Vec<WithLocal<T>> {

@@ -114,3 +114,99 @@ fn with_local_empty_with_noop_update_stays_none() {
         .into_resolve_output();
     assert!(rv.local_context.is_none());
 }
+
+#[test]
+fn collect_list_outputs_canonicalizes_noop_and_single_entry_trees() {
+    use std::any::TypeId;
+    use std::sync::Arc;
+
+    use artemis_core::{LocalContext, LocalContextTree, ResolvedValue};
+    use artemis_server::IntoResolveOutput;
+
+    let noop = LocalContextTree::Scoped {
+        update: LocalContextUpdate::ExtendMany(OrderedMap::new()),
+        items: None,
+    };
+
+    // All-noop / empty items collapse to local_context == None.
+    let all_noop = vec![
+        WithLocal::empty(ResolvedValue::new(Value::Int(0))),
+        WithLocal::empty(ResolvedValue::with_tree(
+            Value::Int(1),
+            Some(Box::new(noop.clone())),
+        )),
+    ]
+    .into_resolve_output();
+    assert_eq!(
+        all_noop.value,
+        Value::List(vec![Value::Int(0), Value::Int(1)])
+    );
+    assert!(all_noop.local_context.is_none());
+
+    // Mixed plain, noop, and non-canonical 1-entry ExtendMany stays aligned and canonical.
+    let mut single_map = OrderedMap::new();
+    single_map.insert(
+        TypeId::of::<RowNote>(),
+        Arc::new(RowNote("single")) as Arc<dyn std::any::Any + Send + Sync>,
+    );
+    let single_tree = LocalContextTree::Scoped {
+        update: LocalContextUpdate::ExtendMany(single_map),
+        items: None,
+    };
+    let mixed = vec![
+        None,
+        Some(WithLocal::empty(ResolvedValue::with_tree(
+            Value::Int(1),
+            Some(Box::new(noop)),
+        ))),
+        Some(WithLocal::empty(ResolvedValue::with_tree(
+            Value::Int(2),
+            Some(Box::new(single_tree)),
+        ))),
+        Some(WithLocal::new(
+            ResolvedValue::new(Value::Int(3)),
+            RowNote("three"),
+        )),
+    ]
+    .into_resolve_output();
+    assert_eq!(
+        mixed.value,
+        Value::List(vec![
+            Value::Null,
+            Value::Int(1),
+            Value::Int(2),
+            Value::Int(3),
+        ])
+    );
+    let tree = mixed.local_context.expect("expected List tree");
+    let (_, items) = tree.split_for_value(&LocalContext::new());
+    let items = items.expect("list items");
+    assert_eq!(items.len(), 4);
+    assert!(items[0].is_none());
+    assert!(items[1].is_none());
+    assert!(matches!(
+        items[2],
+        Some(LocalContextTree::Scoped {
+            update: LocalContextUpdate::ExtendOne { .. },
+            items: None,
+        })
+    ));
+    assert_eq!(
+        items[2]
+            .as_ref()
+            .unwrap()
+            .split_for_value_ref(&LocalContext::new())
+            .0
+            .get::<RowNote>(),
+        Some(&RowNote("single"))
+    );
+    assert_eq!(
+        items[3]
+            .as_ref()
+            .unwrap()
+            .split_for_value_ref(&LocalContext::new())
+            .0
+            .get::<RowNote>(),
+        Some(&RowNote("three"))
+    );
+}

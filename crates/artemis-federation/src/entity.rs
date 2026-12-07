@@ -9,8 +9,9 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use artemis_core::{
-    BoxFuture, FieldError, FieldResolver, LocalContext, LocalContextTree, OrderedMap, PathSegment,
-    RequestData, ResolveContext, ResolveFuture, ResolvedValue, ScalarCoercer, Schema, Value,
+    BoxFuture, FieldError, FieldResolver, LocalContext, OrderedMap, PathSegment, RequestData,
+    ResolveContext, ResolveFuture, ResolvedListBuilder, ResolvedValue, ScalarCoercer, Schema,
+    Value,
 };
 
 use crate::transform::{EntityKind, SubgraphMetadata};
@@ -553,12 +554,18 @@ impl BatchEntity<'_> {
 /// the [`settle`] table, so a slot is either filled with an entity, left
 /// `null` (not found), or left `null` with exactly one error.
 struct Slots<'c, 'a> {
-    out: Vec<Value>,
-    locals: Option<Vec<Option<LocalContextTree>>>,
+    list: ResolvedListBuilder,
     ctx: &'c ResolveContext<'a>,
 }
 
-impl Slots<'_, '_> {
+impl<'c, 'a> Slots<'c, 'a> {
+    fn new(len: usize, ctx: &'c ResolveContext<'a>) -> Self {
+        Self {
+            list: ResolvedListBuilder::with_len(len),
+            ctx,
+        }
+    }
+
     fn settle_item(
         &mut self,
         idx: usize,
@@ -575,36 +582,28 @@ impl Slots<'_, '_> {
         let event = entity.classify(self.ctx.schema, &item_val);
         match (settle(entity.kind, event), item_val) {
             (SlotOutcome::Entity, Ok(value)) => {
-                self.out[idx] = value;
-                if let Some(tree) = local_tree {
-                    let locals = self
-                        .locals
-                        .get_or_insert_with(|| vec![None; self.out.len()]);
-                    locals[idx] = Some(*tree);
-                }
+                self.list.set(idx, value, local_tree);
             }
             (SlotOutcome::EntityFillTypename, Ok(Value::Object(mut map))) => {
                 map.insert(
                     "__typename".to_owned(),
                     Value::String(entity.type_name.to_owned()),
                 );
-                self.out[idx] = Value::Object(map);
-                if let Some(tree) = local_tree {
-                    let locals = self
-                        .locals
-                        .get_or_insert_with(|| vec![None; self.out.len()]);
-                    locals[idx] = Some(*tree);
-                }
+                self.list.set(idx, Value::Object(map), local_tree);
             }
-            (SlotOutcome::NotFound, _) => {}
-            (SlotOutcome::Failed, item) => self.fail(idx, entity.item_error(event, item)),
+            (SlotOutcome::NotFound, _) => {
+                self.list.set(idx, Value::Null, None);
+            }
+            (SlotOutcome::Failed, item) => {
+                self.list.set(idx, Value::Null, None);
+                self.fail(idx, entity.item_error(event, item));
+            }
             (outcome, _) => unreachable!("{event:?} cannot settle as {outcome:?}"),
         }
     }
 
     fn into_resolved(self) -> ResolvedValue {
-        let local_context = self.locals.and_then(LocalContextTree::list).map(Box::new);
-        ResolvedValue::with_tree(Value::List(self.out), local_context)
+        self.list.into_resolved()
     }
 
     fn fail(&self, idx: usize, error: FieldError) {
@@ -803,11 +802,7 @@ impl EntitiesResolver {
                 let indices = batch.indices;
                 ResolveFuture::pending(async move {
                     let result = join.await;
-                    let mut slots = Slots {
-                        out: vec![Value::Null; n],
-                        locals: None,
-                        ctx: &ctx,
-                    };
+                    let mut slots = Slots::new(n, &ctx);
                     slots.settle_batch(entity, indices, result);
                     Ok(slots.into_resolved())
                 })
@@ -829,11 +824,7 @@ impl EntitiesResolver {
 
                 ResolveFuture::pending(async move {
                     let results = JoinAll::new(futures).await;
-                    let mut slots = Slots {
-                        out: vec![Value::Null; n],
-                        locals: None,
-                        ctx: &ctx,
-                    };
+                    let mut slots = Slots::new(n, &ctx);
                     for ((entity, indices), result) in metas.into_iter().zip(results) {
                         slots.settle_batch(entity, indices, result);
                     }
@@ -981,5 +972,149 @@ impl<T> Future for JoinAll<'_, T> {
                 })
                 .collect(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use artemis_core::{
+        ExecutionRequest, LocalContextTree, LocalContextUpdate, SchemaBuilder, execute,
+    };
+
+    fn noop_tree() -> LocalContextTree {
+        LocalContextTree::Scoped {
+            update: LocalContextUpdate::ExtendMany(OrderedMap::new()),
+            items: None,
+        }
+    }
+
+    fn with_test_ctx(f: impl Fn(&ResolveContext<'_>) + Send + Sync + 'static) {
+        let schema = SchemaBuilder::new()
+            .add_sdl("type Query { ok: Boolean } type A { id: ID! }")
+            .sync_resolver("Query", "ok", move |ctx| {
+                f(&ctx);
+                Ok(Value::Boolean(true))
+            })
+            .build()
+            .expect("schema");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let resp = rt.block_on(execute(&schema, ExecutionRequest::new("{ ok }")));
+        assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    }
+
+    #[test]
+    fn slots_settle_item_noop_tree_does_not_allocate_locals() {
+        with_test_ctx(|ctx| {
+            let entity = BatchEntity {
+                type_name: "A",
+                kind: EntityKind::Object,
+            };
+            let mut slots = Slots::new(2, ctx);
+            slots.settle_item(
+                1,
+                entity,
+                Ok(ResolvedValue::with_tree(
+                    Value::object([("id", Value::from("1"))]),
+                    Some(Box::new(noop_tree())),
+                )),
+            );
+            assert!(
+                !slots.list.has_locals(),
+                "no-op tree must not allocate locals"
+            );
+        });
+    }
+
+    #[test]
+    fn slots_settle_item_overwrite_clears_stale_local_context() {
+        with_test_ctx(|ctx| {
+            let entity = BatchEntity {
+                type_name: "A",
+                kind: EntityKind::Object,
+            };
+            // Overwrite with plain entity clears local context.
+            let mut slots = Slots::new(2, ctx);
+            slots.settle_item(
+                0,
+                entity,
+                Ok(ResolvedValue::new(Value::object([("id", Value::from("0"))])).with_local(42u32)),
+            );
+            slots.settle_item(
+                0,
+                entity,
+                Ok(ResolvedValue::new(Value::object([(
+                    "id",
+                    Value::from("0-plain"),
+                )]))),
+            );
+            assert!(!slots.list.has_locals());
+            let resolved = slots.into_resolved();
+            assert!(
+                resolved.local_context.is_none(),
+                "overwriting the only scoped slot with a plain value must clear its local context"
+            );
+
+            // Overwrite with NotFound (Null) clears both value and local context.
+            let mut slots = Slots::new(2, ctx);
+            slots.settle_item(
+                1,
+                entity,
+                Ok(ResolvedValue::new(Value::object([("id", Value::from("1"))])).with_local(99u32)),
+            );
+            slots.settle_item(1, entity, Ok(ResolvedValue::new(Value::Null)));
+            assert!(!slots.list.has_locals());
+            let resolved = slots.into_resolved();
+            assert_eq!(resolved.value, Value::List(vec![Value::Null, Value::Null]));
+            assert!(resolved.local_context.is_none());
+        });
+    }
+
+    #[test]
+    fn slots_settle_item_out_of_order_preserves_alignment() {
+        with_test_ctx(|ctx| {
+            let entity = BatchEntity {
+                type_name: "A",
+                kind: EntityKind::Object,
+            };
+            let mut slots = Slots::new(3, ctx);
+            // Settle slot 2 first (scoped), slot 0 second (plain), slot 1 third (NotFound).
+            slots.settle_item(
+                2,
+                entity,
+                Ok(ResolvedValue::new(Value::object([("id", Value::from("2"))])).with_local(22u32)),
+            );
+            slots.settle_item(
+                0,
+                entity,
+                Ok(ResolvedValue::new(Value::object([(
+                    "id",
+                    Value::from("0"),
+                )]))),
+            );
+            slots.settle_item(
+                1,
+                entity,
+                Ok(ResolvedValue::new(Value::Null).with_local(11u32)),
+            );
+            let resolved = slots.into_resolved();
+            let tree = resolved.local_context.expect("slot 2 has local context");
+            let (_, items) = tree.split_for_value(&LocalContext::new());
+            let items = items.expect("list items");
+            assert_eq!(items.len(), 3);
+            assert!(items[0].is_none());
+            assert!(items[1].is_none(), "NotFound must not attach local context");
+            assert_eq!(
+                items[2]
+                    .as_ref()
+                    .unwrap()
+                    .split_for_value_ref(&LocalContext::new())
+                    .0
+                    .get::<u32>(),
+                Some(&22)
+            );
+        });
     }
 }
