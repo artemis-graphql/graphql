@@ -85,10 +85,10 @@ use crate::coerce::coerce_argument_values;
 use crate::dispatch::{BatchDispatcher, DispatchDriver};
 use crate::error::{ErrorLocation, ErrorSink, FieldError, GraphQLError, PathSegment};
 use crate::executor::{
-    EMPTY_REQUEST_STATES, ExecutionRequest, ExecutionResponse, OperationEnv, ParsedDoc, ValueInput,
-    collect_fields, execute_operation_body, execute_operation_with_phases, has_any_field_callbacks,
-    has_any_field_wrapper, index_fragments, parse_query_uninstrumented, parse_request,
-    prepare_operation,
+    EMPTY_REQUEST_STATES, ExecutionRequest, ExecutionResponse, OperationEnv, ParsedDoc,
+    RootFieldLocal, ValueInput, collect_fields, execute_operation_body,
+    execute_operation_with_phases, has_any_field_callbacks, has_any_field_wrapper, index_fragments,
+    parse_query_uninstrumented, parse_request, prepare_operation,
 };
 use crate::instrumentation::{
     CloseEvent, ExecutionId, InstrumentationPhases, OwnedInstrumentations, PhaseMasks,
@@ -611,6 +611,174 @@ struct SubInstrumentation {
     has_field_wrappers: bool,
 }
 
+// ---------------------------------------------------------------------------
+// Explicit per-event LocalContext routing state machine
+// (model-checked in crates/artemis-core/spec/SubscriptionEventLocal.tla)
+// ---------------------------------------------------------------------------
+
+/// How a subscription's primary root field consumes each source event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum RootEventMode {
+    /// No custom `FieldResolver` is registered on the root subscription field:
+    /// the event value itself is the root field's value (wrapped as
+    /// `{ root_field: event_value }`), and any canonical per-list-item
+    /// `LocalContextTree` attaches to that root field only.
+    EventIsValue,
+    /// A custom `FieldResolver` is registered on the root subscription field:
+    /// the event value is passed as `parent` to the resolver, and only the
+    /// event's node-level `LocalContext` applies (per-item list context on the
+    /// raw event is never routed to default resolvers).
+    CustomRootResolver,
+}
+
+/// Canonical structural shape of an incoming event's `Option<LocalContextTree>`
+/// (after `LocalContextTree::canonicalize`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum EventTreeShape {
+    /// No local context updates (`None` or canonicalized no-op).
+    None,
+    /// Node-level update only (`Scoped { update, items: None }`).
+    ScopedOnly,
+    /// Per-item list updates only (`List(items)` with at least one `Some`).
+    ListOnly,
+    /// Both a node-level update and non-empty per-item list updates
+    /// (`Scoped { update, items: Some(items) }`).
+    ScopedList,
+}
+
+/// Pure routing decision for one subscription event's `LocalContext`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum EventLocalPlan {
+    /// Reuse `&Subscription::local_context`; no `root_field_local`.
+    InheritOnly,
+    /// Apply the event's node-level update onto `Subscription::local_context`;
+    /// no `root_field_local`.
+    ApplyNodeOnly,
+    /// Reuse `&Subscription::local_context`; attach canonical per-item
+    /// `LocalContextTree::List` to the primary root field (`depth == 1 &&
+    /// field_name == root_field`).
+    InheritWithRootItems,
+    /// Apply the event's node-level update onto `Subscription::local_context`
+    /// AND attach canonical per-item `LocalContextTree::List` to the primary
+    /// root field (`depth == 1 && field_name == root_field`).
+    ApplyNodeWithRootItems,
+}
+
+/// Pure transition table mapping `(RootEventMode, EventTreeShape)` to an
+/// [`EventLocalPlan`].
+///
+/// Matches `RoutePlan(mode, shape)` in
+/// `crates/artemis-core/spec/SubscriptionEventLocal.tla` across all 8 pairs.
+pub(crate) const fn event_local_plan(mode: RootEventMode, shape: EventTreeShape) -> EventLocalPlan {
+    match (mode, shape) {
+        (RootEventMode::EventIsValue, EventTreeShape::None)
+        | (RootEventMode::CustomRootResolver, EventTreeShape::None | EventTreeShape::ListOnly) => {
+            EventLocalPlan::InheritOnly
+        }
+        (RootEventMode::EventIsValue, EventTreeShape::ScopedOnly)
+        | (
+            RootEventMode::CustomRootResolver,
+            EventTreeShape::ScopedOnly | EventTreeShape::ScopedList,
+        ) => EventLocalPlan::ApplyNodeOnly,
+        (RootEventMode::EventIsValue, EventTreeShape::ListOnly) => {
+            EventLocalPlan::InheritWithRootItems
+        }
+        (RootEventMode::EventIsValue, EventTreeShape::ScopedList) => {
+            EventLocalPlan::ApplyNodeWithRootItems
+        }
+    }
+}
+
+/// Routed per-event `LocalContext` state for one subscription event execution.
+///
+/// Illegal combinations (a `Scoped` tree carried in `root_field_local`, a
+/// non-canonical all-`None` item slice, or any `root_field_local` when
+/// [`RootEventMode::CustomRootResolver`] is active) are unrepresentable.
+enum RoutedEventLocal {
+    /// Reuse `&Subscription::local_context`; no per-item root field context.
+    InheritOnly,
+    /// Event applied a node-level update; no per-item root field context.
+    ApplyNodeOnly(LocalContext),
+    /// Reuse `&Subscription::local_context`; attach canonical
+    /// `LocalContextTree::List` to the primary root field.
+    InheritWithRootItems(LocalContextTree),
+    /// Event applied a node-level update AND carries canonical
+    /// `LocalContextTree::List` for the primary root field.
+    ApplyNodeWithRootItems {
+        event_local: LocalContext,
+        root_items: LocalContextTree,
+    },
+}
+
+impl RoutedEventLocal {
+    /// Transition from `(subscription_local, mode, event_tree)` into the
+    /// explicit routed state via [`LocalContextTree::canonicalize`] and
+    /// [`event_local_plan`].
+    fn route(
+        subscription_local: &LocalContext,
+        mode: RootEventMode,
+        event_tree: Option<Box<LocalContextTree>>,
+    ) -> Self {
+        let canonical = event_tree.and_then(|tree| (*tree).canonicalize());
+        let (shape, node_update, item_list) = match canonical {
+            None => (EventTreeShape::None, None, None),
+            Some(LocalContextTree::Scoped {
+                update,
+                items: None,
+            }) => (EventTreeShape::ScopedOnly, Some(update), None),
+            Some(LocalContextTree::List(items)) => (EventTreeShape::ListOnly, None, Some(items)),
+            Some(LocalContextTree::Scoped {
+                update,
+                items: Some(items),
+            }) => (EventTreeShape::ScopedList, Some(update), Some(items)),
+        };
+
+        match event_local_plan(mode, shape) {
+            EventLocalPlan::InheritOnly => Self::InheritOnly,
+            EventLocalPlan::ApplyNodeOnly => {
+                let update = node_update.expect("ApplyNodeOnly requires a canonical node update");
+                Self::ApplyNodeOnly(subscription_local.apply(update))
+            }
+            EventLocalPlan::InheritWithRootItems => {
+                let items = item_list.expect("InheritWithRootItems requires canonical list items");
+                Self::InheritWithRootItems(LocalContextTree::List(items))
+            }
+            EventLocalPlan::ApplyNodeWithRootItems => {
+                let update =
+                    node_update.expect("ApplyNodeWithRootItems requires a canonical node update");
+                let items =
+                    item_list.expect("ApplyNodeWithRootItems requires canonical list items");
+                Self::ApplyNodeWithRootItems {
+                    event_local: subscription_local.apply(update),
+                    root_items: LocalContextTree::List(items),
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn env_local<'a>(&'a self, subscription_local: &'a LocalContext) -> &'a LocalContext {
+        match self {
+            Self::InheritOnly | Self::InheritWithRootItems(_) => subscription_local,
+            Self::ApplyNodeOnly(local)
+            | Self::ApplyNodeWithRootItems {
+                event_local: local, ..
+            } => local,
+        }
+    }
+
+    #[inline]
+    fn root_field_local<'a>(&'a self, root_field: &'a str) -> Option<RootFieldLocal<'a>> {
+        match self {
+            Self::InheritOnly | Self::ApplyNodeOnly(_) => None,
+            Self::InheritWithRootItems(items)
+            | Self::ApplyNodeWithRootItems {
+                root_items: items, ..
+            } => Some(RootFieldLocal::new(root_field, items)),
+        }
+    }
+}
+
 /// Everything one subscription keeps for the life of its stream: the schema,
 /// the parsed document, the selected operation, coerced variables, and the
 /// request's context (per subscription). Subscribe-only request fields (raw
@@ -635,8 +803,9 @@ struct Subscription<S> {
     root_field: String,
     root_response_name: String,
     root_location: Option<ErrorLocation>,
-    /// `true` when no field resolver is registered for the root field.
-    event_is_value: bool,
+    /// Whether the event itself is the root field's value or `parent` for a
+    /// custom root field resolver.
+    root_event_mode: RootEventMode,
 }
 
 impl<S: Deref<Target = Schema>> Subscription<S> {
@@ -689,26 +858,22 @@ impl<S: Deref<Target = Schema>> Subscription<S> {
         );
     }
 
-    /// Compute the per-event root [`LocalContext`] and optional per-item root
-    /// field [`LocalContextTree`] for one source event.
-    fn event_local(
-        &self,
-        event_tree: Option<Box<LocalContextTree>>,
-    ) -> (Option<LocalContext>, Option<LocalContextTree>) {
-        let Some(tree) = event_tree else {
-            return (None, None);
-        };
-        if self.event_is_value {
-            match *tree {
-                LocalContextTree::Scoped {
-                    update,
-                    items: None,
-                } => (Some(self.local_context.apply(update)), None),
-                other => (None, Some(other)),
+    /// Route one source event's [`LocalContextTree`] through the explicit
+    /// subscription event routing state machine (`spec/SubscriptionEventLocal.tla`).
+    fn route_event_local(&self, event_tree: Option<Box<LocalContextTree>>) -> RoutedEventLocal {
+        RoutedEventLocal::route(&self.local_context, self.root_event_mode, event_tree)
+    }
+
+    /// Wrap `event_value` as `{ root_field: event_value }` when no custom root
+    /// field resolver is registered, or pass it directly as `parent` otherwise.
+    fn wrap_event_root_value(&self, event_value: Value) -> Value {
+        match self.root_event_mode {
+            RootEventMode::EventIsValue => {
+                let mut root = OrderedMap::with_capacity(1);
+                root.push_unique(self.root_field.clone(), event_value);
+                Value::Object(root)
             }
-        } else {
-            let (next_local, items) = tree.split_for_value(&self.local_context);
-            (Some(next_local), items.map(LocalContextTree::List))
+            RootEventMode::CustomRootResolver => event_value,
         }
     }
 
@@ -720,14 +885,8 @@ impl<S: Deref<Target = Schema>> Subscription<S> {
             value: event_value,
             local_context: event_tree,
         } = event;
-        let (event_local, root_field_local) = self.event_local(event_tree);
-        let root_value = if self.event_is_value {
-            let mut root = OrderedMap::with_capacity(1);
-            root.push_unique(self.root_field.clone(), event_value);
-            Value::Object(root)
-        } else {
-            event_value
-        };
+        let routed_local = self.route_event_local(event_tree);
+        let root_value = self.wrap_event_root_value(event_value);
         let scoped = self
             .event_scope
             .as_ref()
@@ -746,8 +905,8 @@ impl<S: Deref<Target = Schema>> Subscription<S> {
             };
         let env = OperationEnv {
             data: scoped.as_ref().map_or(&self.data, |c| &c.data),
-            local_context: event_local.as_ref().unwrap_or(&self.local_context),
-            root_field_local: root_field_local.as_ref(),
+            local_context: routed_local.env_local(&self.local_context),
+            root_field_local: routed_local.root_field_local(&self.root_field),
             extensions: &self.extensions,
             resolvers: self.resolvers.as_deref(),
             dispatcher: match &scoped {
@@ -805,22 +964,16 @@ impl<S: Deref<Target = Schema>> Subscription<S> {
             value: event_value,
             local_context: event_tree,
         } = event;
-        let (event_local, root_field_local) = self.event_local(event_tree);
-        let root_value = if self.event_is_value {
-            let mut root = OrderedMap::with_capacity(1);
-            root.push_unique(self.root_field.clone(), event_value);
-            Value::Object(root)
-        } else {
-            event_value
-        };
+        let routed_local = self.route_event_local(event_tree);
+        let root_value = self.wrap_event_root_value(event_value);
         let scoped = self
             .event_scope
             .as_ref()
             .map(|scope| scope.event_context(&self.data));
         let env = OperationEnv {
             data: scoped.as_ref().map_or(&self.data, |c| &c.data),
-            local_context: event_local.as_ref().unwrap_or(&self.local_context),
-            root_field_local: root_field_local.as_ref(),
+            local_context: routed_local.env_local(&self.local_context),
+            root_field_local: routed_local.root_field_local(&self.root_field),
             extensions: &self.extensions,
             resolvers: self.resolvers.as_deref(),
             dispatcher: match &scoped {
@@ -1263,7 +1416,7 @@ where
             root_field: root_info.root_field,
             root_response_name: root_info.root_response_name,
             root_location: root_info.root_location,
-            event_is_value: root_info.event_is_value,
+            root_event_mode: root_info.root_event_mode,
         }))
     };
     Ok(ResponseStream::new(SourceEventMapper {
@@ -1600,7 +1753,7 @@ where
                     root_field: root_info.root_field,
                     root_response_name: root_info.root_response_name,
                     root_location: root_info.root_location,
-                    event_is_value: root_info.event_is_value,
+                    root_event_mode: root_info.root_event_mode,
                 }))
             };
             Ok(ResponseStream::new(SourceEventMapper {
@@ -1706,13 +1859,18 @@ fn resolve_subscription_root_meta<'d>(
     let has_field_resolver = |registry: &crate::ResolverRegistry| {
         registry.get_field(&root_type.name, field_name).is_some()
     };
-    let event_is_value = !(request.resolvers.as_deref().is_some_and(has_field_resolver)
-        || has_field_resolver(schema.resolvers()));
+    let root_event_mode = if request.resolvers.as_deref().is_some_and(has_field_resolver)
+        || has_field_resolver(schema.resolvers())
+    {
+        RootEventMode::CustomRootResolver
+    } else {
+        RootEventMode::EventIsValue
+    };
     Ok(RootFieldInfo {
         root_field: field_name.to_owned(),
         root_response_name: (*response_name).to_owned(),
         root_location: location,
-        event_is_value,
+        root_event_mode,
         compiled_plan: None,
     })
 }
@@ -1721,7 +1879,7 @@ struct RootFieldInfo {
     root_field: String,
     root_response_name: String,
     root_location: Option<ErrorLocation>,
-    event_is_value: bool,
+    root_event_mode: RootEventMode,
     compiled_plan: Option<CompiledSubPlan>,
 }
 
@@ -1830,8 +1988,13 @@ async fn create_source_event_stream<'d>(
     let has_field_resolver = |registry: &crate::ResolverRegistry| {
         registry.get_field(&root_type.name, field_name).is_some()
     };
-    let event_is_value = !(request.resolvers.as_deref().is_some_and(has_field_resolver)
-        || has_field_resolver(schema.resolvers()));
+    let root_event_mode = if request.resolvers.as_deref().is_some_and(has_field_resolver)
+        || has_field_resolver(schema.resolvers())
+    {
+        RootEventMode::CustomRootResolver
+    } else {
+        RootEventMode::EventIsValue
+    };
 
     let errors = ErrorSink::new(source);
     let result = {
@@ -1878,7 +2041,7 @@ async fn create_source_event_stream<'d>(
     // limit. Checked against the executor by
     // `tests/subscription_plan_equivalence.rs`.
     let probe = request.data.get::<__private::SubscriptionPlanProbe>();
-    let compiled_plan = if event_is_value
+    let compiled_plan = if root_event_mode == RootEventMode::EventIsValue
         && allow_compiled_plan
         && single_root_field
         && !probe.is_some_and(|p| p.force_dynamic)
@@ -1914,7 +2077,7 @@ async fn create_source_event_stream<'d>(
             root_field,
             root_response_name,
             root_location: location,
-            event_is_value,
+            root_event_mode,
             compiled_plan,
         },
     ))
@@ -1971,5 +2134,127 @@ pub mod __private {
                 _ => None,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        EventLocalPlan, EventTreeShape, RootEventMode, RoutedEventLocal, event_local_plan,
+    };
+    use crate::local_context::{LocalContext, LocalContextTree, LocalContextUpdate};
+    use crate::map::OrderedMap;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct KeyA(u8);
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct KeyB(u8);
+
+    /// Pins every one of the 8 `(RootEventMode, EventTreeShape)` pairs of
+    /// `event_local_plan` against `RoutePlan(mode, shape)` in
+    /// `crates/artemis-core/spec/SubscriptionEventLocal.tla`.
+    #[test]
+    fn event_local_plan_agrees_with_spec_on_every_pair() {
+        use EventLocalPlan as P;
+        use EventTreeShape as S;
+        use RootEventMode as M;
+
+        let table: &[(M, S, P)] = &[
+            (M::EventIsValue, S::None, P::InheritOnly),
+            (M::EventIsValue, S::ScopedOnly, P::ApplyNodeOnly),
+            (M::EventIsValue, S::ListOnly, P::InheritWithRootItems),
+            (M::EventIsValue, S::ScopedList, P::ApplyNodeWithRootItems),
+            (M::CustomRootResolver, S::None, P::InheritOnly),
+            (M::CustomRootResolver, S::ScopedOnly, P::ApplyNodeOnly),
+            (M::CustomRootResolver, S::ListOnly, P::InheritOnly),
+            (M::CustomRootResolver, S::ScopedList, P::ApplyNodeOnly),
+        ];
+
+        assert_eq!(table.len(), 8, "2 modes x 4 canonical shapes");
+        for &(mode, shape, expected) in table {
+            assert_eq!(
+                event_local_plan(mode, shape),
+                expected,
+                "mismatch for ({mode:?}, {shape:?})"
+            );
+        }
+    }
+
+    /// Verifies `RoutedEventLocal::route` canonicalizes non-canonical trees
+    /// (empty `ExtendMany`, all-`None` item slices) and never leaks
+    /// `root_field_local` under `CustomRootResolver`.
+    #[test]
+    fn routed_event_local_canonicalizes_and_enforces_mode() {
+        let base = LocalContext::new().with(KeyA(1)).with(KeyB(1));
+
+        // Non-canonical empty ExtendMany collapses to InheritOnly.
+        let r = RoutedEventLocal::route(
+            &base,
+            RootEventMode::EventIsValue,
+            Some(Box::new(LocalContextTree::scoped(
+                LocalContextUpdate::ExtendMany(OrderedMap::new()),
+            ))),
+        );
+        assert!(matches!(r, RoutedEventLocal::InheritOnly));
+        assert!(r.root_field_local("items").is_none());
+
+        // Non-canonical all-None List collapses to InheritOnly.
+        let r = RoutedEventLocal::route(
+            &base,
+            RootEventMode::EventIsValue,
+            Some(Box::new(LocalContextTree::List(Box::new([None, None])))),
+        );
+        assert!(matches!(r, RoutedEventLocal::InheritOnly));
+        assert!(r.root_field_local("items").is_none());
+
+        // Non-canonical Scoped with all-None items collapses to ApplyNodeOnly.
+        let r = RoutedEventLocal::route(
+            &base,
+            RootEventMode::EventIsValue,
+            Some(Box::new(LocalContextTree::Scoped {
+                update: LocalContextUpdate::extend(KeyA(2)),
+                items: Some(Box::new([None, None])),
+            })),
+        );
+        assert!(matches!(r, RoutedEventLocal::ApplyNodeOnly(_)));
+        assert_eq!(r.env_local(&base).get::<KeyA>(), Some(&KeyA(2)));
+        assert!(r.root_field_local("items").is_none());
+
+        // Canonical ScopedList under EventIsValue produces ApplyNodeWithRootItems
+        // with a pure List tree for root_field_local (never Scoped).
+        let item0 = Some(LocalContextTree::scoped(LocalContextUpdate::extend(KeyB(
+            3,
+        ))));
+        let r = RoutedEventLocal::route(
+            &base,
+            RootEventMode::EventIsValue,
+            Some(Box::new(LocalContextTree::Scoped {
+                update: LocalContextUpdate::extend(KeyA(2)),
+                items: Some(Box::new([item0.clone(), None])),
+            })),
+        );
+        assert!(matches!(
+            r,
+            RoutedEventLocal::ApplyNodeWithRootItems {
+                root_items: LocalContextTree::List(_),
+                ..
+            }
+        ));
+        assert_eq!(r.env_local(&base).get::<KeyA>(), Some(&KeyA(2)));
+        assert!(r.root_field_local("items").is_some());
+
+        // Same ScopedList under CustomRootResolver produces ApplyNodeOnly (no root_field_local).
+        let r = RoutedEventLocal::route(
+            &base,
+            RootEventMode::CustomRootResolver,
+            Some(Box::new(LocalContextTree::Scoped {
+                update: LocalContextUpdate::extend(KeyA(2)),
+                items: Some(Box::new([item0, None])),
+            })),
+        );
+        assert!(matches!(r, RoutedEventLocal::ApplyNodeOnly(_)));
+        assert_eq!(r.env_local(&base).get::<KeyA>(), Some(&KeyA(2)));
+        assert!(r.root_field_local("mapped").is_none());
     }
 }
