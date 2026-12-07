@@ -131,6 +131,35 @@ repository rather than run as published. Read them with this page in mind.
   number in the pull requests was measured on a developer machine. There
   are no comparative benchmarks against other GraphQL implementations in
   this repository (#36).
+- **`ftv1` (`artemis-federation`).** The trace models are small: one
+  query shape of 5 fields for the trace tree, trees of 8 nodes with a
+  1-slot inline stack for the encoder, and 2 subscription events for the
+  lifecycle (see `crates/artemis-federation/spec/README.md`). Not modeled
+  or not fixed:
+  - When an instrumentation registered before
+    `FederatedTracingInstrumentation` answers `wrap_subscribe` itself and
+    the source stream fails before its first event, nothing tells ftv1
+    that the request is a subscription, so that error response carries a
+    trace holding only the error (accepted in `TraceLifecycle.tla`).
+  - With any `FieldWrapper` installed (for example `artemis-opentelemetry`'s
+    field spans), artemis-core's concurrent wrapped-field path runs
+    `on_field_end` for async sibling fields only after the slowest sibling
+    resolves, so ftv1 (and every field-timing instrumentation) reports the
+    batch's time for each of them. Measured: a 1 ms field next to a 40 ms
+    one is reported as 43 ms. The fix belongs in core
+    (`execute_compiled_fields_wrapped`).
+  - `@defer` / `@stream` requests record every field until the stream ends
+    and then discard the trace (no `ftv1` is emitted on streaming
+    responses), so they pay the tracing cost for nothing. Core gives an
+    instrumentation no cheap way to know at request start that a request
+    is incremental.
+  - Traces nested more than about 99 nodes deep (fields plus list indices;
+    the parser's nesting limit allows up to about 128 fields) are encoded
+    correctly but exceed `prost`'s default decode recursion limit of 100,
+    which Rust consumers such as Apollo Router use.
+  - In a debug build, an instrumented query about 120 fields deep overflows
+    a 2 MiB thread stack in core's instrumented executor path with or
+    without ftv1 (release builds are fine).
 - A boxed async future stores the user's future twice
   (rust-lang/rust#62958). Fixing that would need `unsafe` or a new
   dependency (#28).

@@ -22,20 +22,30 @@
 //!   (active `@defer`/`@stream` incremental delivery and subscriptions),
 //!   [`Instrumentation::on_request_end`] receives `None` and no `ftv1` extension
 //!   is emitted (matching Apollo Server's `ApolloServerPluginInlineTrace`).
-//!   Subscriptions also disable per-field recording once subscribed so
-//!   long-lived event streams pay no tracing cost. Request errors before
+//!   Subscriptions also stop per-field recording once the stream starts (or,
+//!   if another instrumentation answered `wrap_subscribe`, at the first
+//!   event) so long-lived event streams pay no tracing cost, and a source
+//!   error response mid-stream carries no trace. Request errors before
 //!   streaming begins (parse, validation, or subscribe failures) still receive a
 //!   normal single error response with `extensions.ftv1` when the header was
-//!   sent.
+//!   sent. Incremental delivery records fields until the stream ends and then
+//!   discards the trace.
+//!
+//! Each request's trace goes through one explicit lifecycle
+//! (`lifecycle::transition`, model-checked in `spec/TraceLifecycle.tla`):
+//! `Recording`, then `Streaming` for subscriptions, then `Finished` after
+//! exactly one emission or discard.
 
 mod base64;
+mod lifecycle;
 mod proto;
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Instant, SystemTime};
 
 use artemis_core::{
@@ -44,6 +54,7 @@ use artemis_core::{
     RequestContext, RequestEndContext, SubscribeContext, TypeRef, ValidationCacheability, Value,
 };
 
+use self::lifecycle::{TraceAction, TraceEvent, TracePhase, transition};
 use self::proto::{
     NONE, NodeId, StrSpan, StringTable, Timestamp, TraceError, TraceErrorEntry, TraceLocation,
     TraceNode, encode_trace,
@@ -105,7 +116,8 @@ pub enum FederatedTracingErrors {
     /// with `{"maskedBy": "artemis-federation"}`, preserving error locations
     /// and response paths (matching Apollo Server's masked mode).
     Masked,
-    /// Transform or drop each error before recording it in the trace.
+    /// Transform or drop each error before recording it in the trace. The
+    /// error is attached to the node at the transformed error's `path`.
     Transform(ErrorTransformFn),
 }
 
@@ -205,9 +217,14 @@ impl FederatedTracingOptions {
         )
     }
 
-    fn map_error(&self, err: &GraphQLError) -> Option<TraceError> {
+    /// Map `err` for the trace, returning the response path it is recorded
+    /// at (the transformed error's path for [`FederatedTracingErrors::Transform`],
+    /// so the node agrees with the error's `json`) and the trace error.
+    fn map_error<'e>(&self, err: &'e GraphQLError) -> Option<(Cow<'e, [PathSegment]>, TraceError)> {
         let mapped = match &self.errors {
-            FederatedTracingErrors::Unmodified => err.clone(),
+            FederatedTracingErrors::Unmodified => {
+                return Some((Cow::Borrowed(&err.path), self.trace_error(err)));
+            }
             FederatedTracingErrors::Masked => {
                 let mut extensions = OrderedMap::with_capacity(1);
                 extensions.insert("maskedBy".to_owned(), Value::from("artemis-federation"));
@@ -218,8 +235,16 @@ impl FederatedTracingOptions {
                     extensions,
                 }
             }
-            FederatedTracingErrors::Transform(f) => f(err)?,
+            FederatedTracingErrors::Transform(f) => {
+                let mapped = f(err)?;
+                let error = self.trace_error(&mapped);
+                return Some((Cow::Owned(mapped.path), error));
+            }
         };
+        Some((Cow::Borrowed(&err.path), self.trace_error(&mapped)))
+    }
+
+    fn trace_error(&self, mapped: &GraphQLError) -> TraceError {
         let locations = mapped
             .locations
             .iter()
@@ -233,12 +258,12 @@ impl FederatedTracingOptions {
         } else {
             String::new()
         };
-        Some(TraceError {
-            message: mapped.message,
+        TraceError {
+            message: mapped.message.clone(),
             locations,
             time_ns: 0,
             json,
-        })
+        }
     }
 }
 
@@ -615,18 +640,22 @@ impl TraceTree {
 struct TraceState {
     start_wall: Timestamp,
     start_instant: Instant,
-    /// Set once a subscription stream is established so per-event field hooks
-    /// become no-ops (inline `ftv1` traces are only attached to single responses).
-    disabled: AtomicBool,
+    /// The request's [`TracePhase`]. Written only by [`Self::step`], under the
+    /// tree lock; read without it to skip ignored events cheaply.
+    phase: AtomicU8,
+    /// Address of the schema's subscription root type (0 when it has none),
+    /// to recognise a subscription event's root field.
+    subscription_root: usize,
     tree: Mutex<TraceTree>,
 }
 
 impl TraceState {
-    fn new() -> Self {
+    fn new(subscription_root: usize) -> Self {
         Self {
             start_wall: Timestamp::from_system_time(SystemTime::now()),
             start_instant: Instant::now(),
-            disabled: AtomicBool::new(false),
+            phase: AtomicU8::new(TracePhase::Recording as u8),
+            subscription_root,
             tree: Mutex::new(TraceTree::new()),
         }
     }
@@ -637,19 +666,40 @@ impl TraceState {
     }
 
     #[inline]
-    fn is_disabled(&self) -> bool {
-        self.disabled.load(Ordering::Relaxed)
+    fn phase(&self) -> TracePhase {
+        TracePhase::from_u8(self.phase.load(Ordering::Relaxed))
     }
 
+    /// Whether `event` would be ignored without changing the phase (checked
+    /// before reading the clock, so ignored field events cost one atomic load).
     #[inline]
-    fn disable(&self) {
-        self.disabled.store(true, Ordering::Relaxed);
+    fn ignores(&self, event: TraceEvent) -> bool {
+        let seen = self.phase();
+        transition(seen, event) == (seen, TraceAction::Ignore)
     }
 
-    fn lock_tree(&self) -> std::sync::MutexGuard<'_, TraceTree> {
-        self.tree
+    /// Send `event` through the lifecycle and return the tree when the
+    /// action needs it ([`TraceAction::Record`] or [`TraceAction::Emit`]).
+    ///
+    /// An event that leaves the phase unchanged and is ignored returns
+    /// without taking the lock (one atomic load, as on a subscription
+    /// event's fields). Otherwise the transition is decided again under the
+    /// lock, so a phase change and the record or emit it allows are atomic.
+    #[inline]
+    fn step(&self, event: TraceEvent) -> Option<(TraceAction, MutexGuard<'_, TraceTree>)> {
+        if self.ignores(event) {
+            return None;
+        }
+        let tree = self
+            .tree
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (next, action) = transition(self.phase(), event);
+        self.phase.store(next as u8, Ordering::Relaxed);
+        match action {
+            TraceAction::Record | TraceAction::Emit => Some((action, tree)),
+            TraceAction::Ignore | TraceAction::Discard => None,
+        }
     }
 }
 
@@ -668,7 +718,11 @@ impl Instrumentation for FederatedTracingInstrumentation {
         if !self.options.matches(ctx) {
             return RequestAction::Skip;
         }
-        ctx.set_state(TraceState::new());
+        let subscription_root = ctx
+            .schema()
+            .subscription_type()
+            .map_or(0, |ty| std::ptr::from_ref(ty) as usize);
+        ctx.set_state(TraceState::new(subscription_root));
         RequestAction::Continue
     }
 
@@ -683,9 +737,9 @@ impl Instrumentation for FederatedTracingInstrumentation {
             if res.is_ok()
                 && let Some(state) = state
             {
-                // Subscription stream started: disable per-event field recording
-                // since `ftv1` only applies to single HTTP subgraph responses.
-                state.disable();
+                // Subscription stream started: `ftv1` only applies to single
+                // HTTP subgraph responses, so stop recording.
+                let _ = state.step(TraceEvent::Subscribed);
             }
             res
         })
@@ -693,20 +747,28 @@ impl Instrumentation for FederatedTracingInstrumentation {
 
     fn on_field_start(&self, ctx: &FieldInstrumentationContext<'_>) -> Option<Box<dyn Any + Send>> {
         let state = ctx.state::<TraceState>()?;
-        if state.is_disabled() {
+        let parent_ptr = std::ptr::from_ref(ctx.parent_type) as usize;
+        let event = if ctx.path.len() == 1 && parent_ptr == state.subscription_root {
+            TraceEvent::SubscriptionField
+        } else {
+            TraceEvent::FieldStart
+        };
+        if state.ignores(event) {
             return None;
         }
         let start_ns = state.elapsed_ns();
-        state.lock_tree().start_field(
-            ctx.path,
-            ctx.response_name,
-            &ctx.field_def.name,
-            &ctx.parent_type.name,
-            &ctx.field_def.ty,
-            std::ptr::from_ref(ctx.parent_type) as usize,
-            std::ptr::from_ref(ctx.field_def) as usize,
-            start_ns,
-        );
+        if let Some((_, mut tree)) = state.step(event) {
+            tree.start_field(
+                ctx.path,
+                ctx.response_name,
+                &ctx.field_def.name,
+                &ctx.parent_type.name,
+                &ctx.field_def.ty,
+                parent_ptr,
+                std::ptr::from_ref(ctx.field_def) as usize,
+                start_ns,
+            );
+        }
         None
     }
 
@@ -719,11 +781,13 @@ impl Instrumentation for FederatedTracingInstrumentation {
         let Some(state) = ctx.state::<TraceState>() else {
             return;
         };
-        if state.is_disabled() {
+        if state.ignores(TraceEvent::FieldEnd) {
             return;
         }
         let end_ns = state.elapsed_ns();
-        state.lock_tree().end_field(ctx.path, end_ns);
+        if let Some((_, mut tree)) = state.step(TraceEvent::FieldEnd) {
+            tree.end_field(ctx.path, end_ns);
+        }
     }
 
     fn on_request_end(
@@ -731,20 +795,27 @@ impl Instrumentation for FederatedTracingInstrumentation {
         ctx: &RequestEndContext<'_>,
         response: Option<&mut ExecutionResponse>,
     ) {
-        let (Some(state), Some(resp)) = (ctx.state::<TraceState>(), response) else {
+        let Some(state) = ctx.state::<TraceState>() else {
             return;
         };
-        if state.is_disabled() {
-            return;
-        }
+        let event = if response.is_some() {
+            TraceEvent::Respond
+        } else {
+            TraceEvent::EndStream
+        };
         let duration_ns = state.elapsed_ns();
+        let Some((TraceAction::Emit, mut tree)) = state.step(event) else {
+            return;
+        };
+        let Some(resp) = response else {
+            unreachable!("only `Respond` (a response) can emit");
+        };
         let end_wall = Timestamp::from_system_time(SystemTime::now());
 
         let encoded = {
-            let mut tree = state.lock_tree();
             for err in &resp.errors {
-                if let Some(proto_err) = self.options.map_error(err) {
-                    tree.record_error(&err.path, proto_err);
+                if let Some((path, proto_err)) = self.options.map_error(err) {
+                    tree.record_error(&path, proto_err);
                 }
             }
             let TraceTree {
@@ -761,6 +832,7 @@ impl Instrumentation for FederatedTracingInstrumentation {
                 strings,
                 errors,
             );
+            drop(tree);
             base64::encode_in_place(bytes, proto_len)
         };
 
@@ -768,5 +840,279 @@ impl Instrumentation for FederatedTracingInstrumentation {
             FEDERATED_TRACING_EXTENSION_KEY.to_owned(),
             Value::String(encoded),
         );
+    }
+
+    fn on_request_cancelled(&self, ctx: &RequestEndContext<'_>) {
+        if let Some(state) = ctx.state::<TraceState>() {
+            let _ = state.step(TraceEvent::Cancel);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use artemis_core::{PathSegment, TypeRef};
+
+    use super::proto::{NONE, NodeId};
+    use super::{TraceAction, TraceEvent, TracePhase, TraceState, TraceTree};
+
+    fn field(name: &str) -> PathSegment {
+        PathSegment::Field(name.to_owned())
+    }
+
+    /// The fields of `spec/TraceTree.tla`: `{ a l { x y } }` over a list of
+    /// two items, without `l.1.y`. `(path, field whose end lets it start)`.
+    fn model_fields() -> Vec<(Vec<PathSegment>, Option<usize>)> {
+        let item = |i: usize, f: &str| vec![field("l"), PathSegment::Index(i), field(f)];
+        vec![
+            (vec![field("a")], None),
+            (vec![field("l")], None),
+            (item(0, "x"), Some(1)),
+            (item(0, "y"), Some(1)),
+            (item(1, "x"), Some(1)),
+        ]
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Exec {
+        Idle,
+        Running,
+        Done,
+    }
+
+    #[derive(Clone, Copy)]
+    enum Ev {
+        Start(usize),
+        End(usize),
+    }
+
+    fn node_at(tree: &TraceTree, path: &[PathSegment]) -> Option<u32> {
+        let mut cur = 0u32;
+        for seg in path {
+            let want = match seg {
+                PathSegment::Field(n) => n.as_str(),
+                PathSegment::Index(_) => "",
+            };
+            let mut child = tree.nodes[cur as usize].first_child;
+            let mut found = None;
+            while child != NONE {
+                let node = &tree.nodes[child as usize];
+                let hit = match (seg, node.id) {
+                    (PathSegment::Field(_), NodeId::ResponseName(span)) => {
+                        tree.strings.get(span) == want
+                    }
+                    (PathSegment::Index(i), NodeId::Index(j)) => u32::try_from(*i) == Ok(j),
+                    _ => false,
+                };
+                if hit {
+                    assert!(found.is_none(), "duplicate child for {seg:?}");
+                    found = Some(child);
+                }
+                child = node.next_sibling;
+            }
+            cur = found?;
+        }
+        Some(cur)
+    }
+
+    /// Replay `schedule` on a real `TraceTree`, checking `TraceTree.tla`'s
+    /// properties after every event.
+    fn replay(fields: &[(Vec<PathSegment>, Option<usize>)], schedule: &[Ev]) {
+        let ty = TypeRef::Named("String".to_owned());
+        let mut tree = TraceTree::new();
+        for (t, ev) in schedule.iter().enumerate() {
+            let now = 10 + t as u64;
+            match *ev {
+                Ev::Start(f) => {
+                    let path = &fields[f].0;
+                    let PathSegment::Field(name) = path.last().unwrap() else {
+                        unreachable!()
+                    };
+                    tree.start_field(path, name, name, "Q", &ty, 1 << 6, (f + 1) << 6, now);
+                    let idx = node_at(&tree, path).expect("start creates the node");
+                    assert_eq!(tree.nodes[idx as usize].start_time, now);
+                }
+                Ev::End(f) => {
+                    let path = &fields[f].0;
+                    let before = tree.nodes.len();
+                    let ends: Vec<u64> = tree.nodes.iter().map(|n| n.end_time).collect();
+                    tree.end_field(path, now);
+                    // EndNeverCreates
+                    assert_eq!(tree.nodes.len(), before, "end created a node");
+                    // EndOnItsNode: exactly this node's end time changed.
+                    let idx = node_at(&tree, path).unwrap() as usize;
+                    for (i, node) in tree.nodes.iter().enumerate() {
+                        let expect = if i == idx { now } else { ends[i] };
+                        assert_eq!(node.end_time, expect, "end of {path:?} landed on node {i}");
+                    }
+                }
+            }
+            // ChildAfterParent, and the root is the only parentless node.
+            for (i, node) in tree.nodes.iter().enumerate().skip(1) {
+                assert!((node.parent as usize) < i);
+            }
+        }
+    }
+
+    fn explore(
+        fields: &[(Vec<PathSegment>, Option<usize>)],
+        exec: &mut Vec<Exec>,
+        schedule: &mut Vec<Ev>,
+        count: &mut usize,
+    ) {
+        replay(fields, schedule);
+        *count += 1;
+        for f in 0..fields.len() {
+            let ev = match exec[f] {
+                Exec::Idle if fields[f].1.is_none_or(|p| exec[p] == Exec::Done) => Ev::Start(f),
+                Exec::Running => Ev::End(f),
+                _ => continue,
+            };
+            let prev = exec[f];
+            exec[f] = if matches!(ev, Ev::Start(_)) {
+                Exec::Running
+            } else {
+                Exec::Done
+            };
+            schedule.push(ev);
+            explore(fields, exec, schedule, count);
+            schedule.pop();
+            exec[f] = prev;
+        }
+    }
+
+    /// Pins `spec/TraceTree.tla` to the code: every interleaving of the
+    /// model's field events, on the real tree (including `last_started` and
+    /// `node_matches_path`).
+    #[test]
+    fn end_field_matches_every_interleaving() {
+        let fields = model_fields();
+        let mut count = 0;
+        explore(
+            &fields,
+            &mut vec![Exec::Idle; fields.len()],
+            &mut Vec::new(),
+            &mut count,
+        );
+        assert!(count > 10_000, "explored {count} schedules");
+    }
+
+    /// Two `(parent type, field)` keys that share a direct-mapped cache slot
+    /// never hand one another's names or types to a node.
+    #[test]
+    fn field_cache_collisions_keep_names_and_types_apart() {
+        let mut tree = TraceTree::new();
+        let int = TypeRef::Named("Int".to_owned());
+        let list = TypeRef::NonNull(Box::new(TypeRef::List(Box::new(TypeRef::Named(
+            "B".to_owned(),
+        )))));
+        // slot = ((field >> 5) ^ (parent >> 5)) & 31: both keys use slot 1.
+        let (p1, f1) = (0usize, 32usize);
+        let (p2, f2) = (32 * 33, 32 * 32);
+        assert_eq!(((f1 >> 5) ^ (p1 >> 5)) & 31, ((f2 >> 5) ^ (p2 >> 5)) & 31);
+        for i in 0..6usize {
+            let path = vec![field(&format!("n{i}"))];
+            let name = format!("n{i}");
+            let (parent, fld, pt, ty) = if i % 2 == 0 {
+                (p1, f1, "A", &int)
+            } else {
+                (p2, f2, "B", &list)
+            };
+            tree.start_field(
+                &path,
+                &name,
+                if i % 2 == 0 { "x" } else { "y" },
+                pt,
+                ty,
+                parent,
+                fld,
+                1,
+            );
+            let node = &tree.nodes[tree.last_started as usize];
+            assert_eq!(tree.strings.get(node.parent_type), pt);
+            assert_eq!(
+                tree.strings.get(node.original_field_name),
+                if i % 2 == 0 { "x" } else { "y" }
+            );
+            assert_eq!(
+                tree.strings.get(node.return_type),
+                if i % 2 == 0 { "Int" } else { "[B]!" }
+            );
+        }
+    }
+
+    /// Child lookup over its implicit modes (linear scan, sequential list
+    /// indices, indexed wide parent): `ensure_node` finds the one node per
+    /// path, whatever order paths arrive in.
+    #[test]
+    fn ensure_node_agrees_with_a_map_in_every_lookup_mode() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..200 {
+            let mut tree = TraceTree::new();
+            let mut reference: HashMap<Vec<PathSegment>, u32> = HashMap::new();
+            let ops = 20 + (round % 80);
+            for i in 0..ops {
+                let r = next();
+                let seg = |v: u64| -> PathSegment {
+                    if v.is_multiple_of(3) {
+                        field(&format!("f{}", v % 23))
+                    } else if round % 2 == 0 {
+                        PathSegment::Index((v % 40) as usize)
+                    } else {
+                        PathSegment::Index(i.min((v % 40) as usize))
+                    }
+                };
+                let path: Vec<PathSegment> =
+                    (0..=(r % 2)).map(|d| seg(r >> (8 * (d + 1)))).collect();
+                let got = tree.ensure_node(&path);
+                for len in 1..=path.len() {
+                    let prefix = path[..len].to_vec();
+                    let at = node_at(&tree, &prefix).expect("prefix exists");
+                    assert_eq!(*reference.entry(prefix).or_insert(at), at);
+                }
+                assert_eq!(reference[&path], got);
+                assert_eq!(tree.nodes.len(), reference.len() + 1, "no duplicates");
+            }
+        }
+    }
+
+    /// TraceTree.tla / TraceLifecycle.tla: what `TraceState::step` does with
+    /// events core's contract rules out (latent findings TL-2, TL-3).
+    #[test]
+    fn step_emits_once_and_records_nothing_after_the_end() {
+        let state = TraceState::new(0);
+        assert!(matches!(
+            state.step(TraceEvent::FieldStart),
+            Some((TraceAction::Record, _))
+        ));
+        assert!(matches!(
+            state.step(TraceEvent::Respond),
+            Some((TraceAction::Emit, _))
+        ));
+        assert_eq!(state.phase(), TracePhase::Finished);
+        assert!(
+            state.step(TraceEvent::Respond).is_none(),
+            "a second end emits again"
+        );
+        assert!(
+            state.step(TraceEvent::FieldStart).is_none(),
+            "recorded after the end"
+        );
+        assert!(state.step(TraceEvent::Cancel).is_none());
+
+        let streaming = TraceState::new(0);
+        assert!(streaming.step(TraceEvent::SubscriptionField).is_none());
+        assert_eq!(streaming.phase(), TracePhase::Streaming);
+        assert!(streaming.ignores(TraceEvent::FieldStart));
+        assert!(streaming.step(TraceEvent::Respond).is_none());
+        assert_eq!(streaming.phase(), TracePhase::Finished);
     }
 }
