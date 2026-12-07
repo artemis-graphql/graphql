@@ -227,18 +227,28 @@ impl LocalContext {
                     parent: self.head.clone(),
                 })),
             },
-            LocalContextUpdate::ExtendMany(entries) => {
-                if entries.is_empty() {
-                    self.clone()
-                } else {
+            LocalContextUpdate::ExtendMany(entries) => match entries.len() {
+                0 => self.clone(),
+                1 => {
+                    let (type_id, value) = entries
+                        .into_iter()
+                        .next()
+                        .expect("ExtendMany with len == 1 has one entry");
                     Self {
-                        head: Some(Arc::new(LocalNode::Many {
-                            entries,
+                        head: Some(Arc::new(LocalNode::Single {
+                            type_id,
+                            value,
                             parent: self.head.clone(),
                         })),
                     }
                 }
-            }
+                _ => Self {
+                    head: Some(Arc::new(LocalNode::Many {
+                        entries,
+                        parent: self.head.clone(),
+                    })),
+                },
+            },
             LocalContextUpdate::Replace(ctx) => ctx,
         }
     }
@@ -309,6 +319,49 @@ impl LocalContextUpdate {
         Self::Replace(LocalContext::empty())
     }
 
+    /// Return `true` if applying this update leaves any [`LocalContext`]
+    /// unchanged (an empty [`LocalContextUpdate::ExtendMany`]).
+    #[inline]
+    pub fn is_noop(&self) -> bool {
+        matches!(self, Self::ExtendMany(entries) if entries.is_empty())
+    }
+
+    /// Canonicalize this update:
+    /// - an empty [`LocalContextUpdate::ExtendMany`] becomes `None`;
+    /// - a single-entry [`LocalContextUpdate::ExtendMany`] collapses to
+    ///   [`LocalContextUpdate::ExtendOne`];
+    /// - all other variants are returned unchanged as `Some`.
+    pub fn canonicalize(self) -> Option<Self> {
+        match self {
+            Self::ExtendMany(entries) => canonical_extend_map(entries),
+            other => Some(other),
+        }
+    }
+
+    #[inline]
+    fn contains_type_id(&self, id: TypeId) -> bool {
+        match self {
+            Self::ExtendOne { type_id, .. } => *type_id == id,
+            Self::ExtendMany(entries) => entries.contains_key(&id),
+            Self::Replace(_) => false,
+        }
+    }
+
+    #[inline]
+    fn update_kind(&self) -> UpdateKind {
+        match self {
+            Self::ExtendOne { .. } => UpdateKind::Extend,
+            Self::ExtendMany(entries) => {
+                if entries.is_empty() {
+                    UpdateKind::Noop
+                } else {
+                    UpdateKind::Extend
+                }
+            }
+            Self::Replace(_) => UpdateKind::Replace,
+        }
+    }
+
     /// Layer an additional typed value onto this update.
     pub fn and_with<T: Send + Sync + 'static>(self, value: T) -> Self {
         self.and_with_arc(Arc::new(value))
@@ -337,7 +390,7 @@ impl LocalContextUpdate {
             }
             Self::ExtendMany(mut map) => {
                 map.insert(new_id, new_val);
-                Self::ExtendMany(map)
+                canonical_extend_map(map).expect("map has at least one entry after insert")
             }
             Self::Replace(ctx) => Self::Replace(LocalContext {
                 head: Some(Arc::new(LocalNode::Single {
@@ -349,7 +402,10 @@ impl LocalContextUpdate {
         }
     }
 
-    /// Compose two updates so `outer` is applied on top of `inner`.
+    /// Compose two updates so `outer` is applied on top of `inner`:
+    /// `base.apply(compose(inner, outer)) == base.apply(inner).apply(outer)`.
+    ///
+    /// Canonicalizes single-entry maps to [`LocalContextUpdate::ExtendOne`].
     pub fn compose(inner: Self, outer: Self) -> Self {
         match (inner, outer) {
             (_, Self::Replace(ctx)) => Self::Replace(ctx),
@@ -377,22 +433,230 @@ impl LocalContextUpdate {
                 }
             }
             (Self::ExtendOne { type_id, value }, Self::ExtendMany(other)) => {
+                if other.is_empty() {
+                    return Self::ExtendOne { type_id, value };
+                }
                 let mut map = OrderedMap::with_capacity(other.len() + 1);
                 map.push_unique(type_id, value);
                 for (k, v) in other {
                     map.insert(k, v);
                 }
-                Self::ExtendMany(map)
+                canonical_extend_map(map).expect("map has at least one entry")
             }
             (Self::ExtendMany(mut map), Self::ExtendOne { type_id, value }) => {
+                if map.is_empty() {
+                    return Self::ExtendOne { type_id, value };
+                }
                 map.insert(type_id, value);
-                Self::ExtendMany(map)
+                canonical_extend_map(map).expect("map has at least one entry")
             }
             (Self::ExtendMany(mut map), Self::ExtendMany(other)) => {
                 for (k, v) in other {
                     map.insert(k, v);
                 }
-                Self::ExtendMany(map)
+                canonical_extend_map(map).unwrap_or_else(|| Self::ExtendMany(OrderedMap::new()))
+            }
+        }
+    }
+
+    /// Compose two optional updates canonically (`second` applied on top of
+    /// `first`), returning `None` when both are absent or no-ops.
+    pub fn compose_opt(first: Option<Self>, second: Option<Self>) -> Option<Self> {
+        match (
+            first.and_then(Self::canonicalize),
+            second.and_then(Self::canonicalize),
+        ) {
+            (None, None) => None,
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (Some(a), Some(b)) => Some(Self::compose(a, b)),
+        }
+    }
+}
+
+fn canonical_extend_map(
+    entries: OrderedMap<TypeId, Arc<dyn Any + Send + Sync>>,
+) -> Option<LocalContextUpdate> {
+    match entries.len() {
+        0 => None,
+        1 => {
+            let (type_id, value) = entries
+                .into_iter()
+                .next()
+                .expect("map with len == 1 has one entry");
+            Some(LocalContextUpdate::ExtendOne { type_id, value })
+        }
+        _ => Some(LocalContextUpdate::ExtendMany(entries)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Explicit LocalContextTree composition state machine
+// (model-checked in crates/artemis-core/spec/LocalContextTree.tla)
+// ---------------------------------------------------------------------------
+
+/// Explicit structural shape of an `Option<LocalContextTree>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TreeStateKind {
+    /// No local context updates anywhere in this subtree (`None`).
+    None,
+    /// Node-level update only (`Scoped { update, items: None }`).
+    ScopedOnly,
+    /// Per-item list updates only (`List(items)`).
+    ListOnly,
+    /// Both a node-level update and per-item updates (`Scoped { update, items: Some(_) }`).
+    ScopedList,
+}
+
+/// Direction in which a [`LocalContextUpdate`] composes with a
+/// [`LocalContextTree`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeComposeMode {
+    /// Enclosing lexical scope (left action): `outer` applies *before* the
+    /// inner tree so inner node and item updates shadow `outer`.
+    ///
+    /// Law: `eval(u · T, base, path) == eval(T, base.apply(u), path)`.
+    OuterScope,
+    /// Post-update / override (right action): `update` applies *on top of* the
+    /// existing tree at both node level and every list item recursively.
+    ///
+    /// Law: `eval(T · u, base, path) == eval(T, base, path).apply(u)`.
+    ApplyOnTop,
+}
+
+/// Abstract classification of a [`LocalContextUpdate`] for the transition
+/// table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UpdateKind {
+    /// Empty `ExtendMany` (identity).
+    Noop,
+    /// Non-empty `ExtendOne` or `ExtendMany`.
+    Extend,
+    /// `Replace(ctx)` (including `clear()`).
+    Replace,
+}
+
+/// How a tree transition updates the node-level [`LocalContextUpdate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NodeUpdateAction {
+    /// Keep the existing node-level update unchanged (or absent).
+    Keep,
+    /// Store the incoming update directly at the node.
+    UseIncoming,
+    /// Compose `LocalContextUpdate::compose(incoming, existing)` (outer wraps inner).
+    ComposeOuterOverInner,
+    /// Compose `LocalContextUpdate::compose(existing, incoming)` (incoming on top of existing).
+    ComposeInnerThenIncoming,
+}
+
+/// How a tree transition handles per-item list subtrees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ItemsAction {
+    /// No items present or discard all per-item subtrees.
+    Drop,
+    /// Keep existing per-item subtrees unchanged.
+    Preserve,
+    /// Push an incoming `Extend` update down into every per-item subtree
+    /// (removing overridden keys and re-applying `Extend` on top of item
+    /// `Replace` nodes), dropping `items` if all collapse to `None`.
+    PushExtend,
+}
+
+/// Pure decision produced by [`tree_transition_plan`] for a
+/// `(TreeStateKind, TreeComposeMode, UpdateKind)` triple.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TreeTransitionPlan {
+    pub(crate) node: NodeUpdateAction,
+    pub(crate) items: ItemsAction,
+}
+
+/// Pure transition table for [`LocalContextTree::transition`], matching
+/// `TransitionPlan(state, mode, updKind)` in
+/// `crates/artemis-core/spec/LocalContextTree.tla` across all 24 triples.
+#[allow(clippy::match_same_arms)]
+pub(crate) const fn tree_transition_plan(
+    state: TreeStateKind,
+    mode: TreeComposeMode,
+    update: UpdateKind,
+) -> TreeTransitionPlan {
+    match (state, mode, update) {
+        (TreeStateKind::None | TreeStateKind::ScopedOnly, _, UpdateKind::Noop) => {
+            TreeTransitionPlan {
+                node: NodeUpdateAction::Keep,
+                items: ItemsAction::Drop,
+            }
+        }
+        (TreeStateKind::ListOnly | TreeStateKind::ScopedList, _, UpdateKind::Noop) => {
+            TreeTransitionPlan {
+                node: NodeUpdateAction::Keep,
+                items: ItemsAction::Preserve,
+            }
+        }
+        (
+            TreeStateKind::None,
+            TreeComposeMode::OuterScope,
+            UpdateKind::Extend | UpdateKind::Replace,
+        ) => TreeTransitionPlan {
+            node: NodeUpdateAction::UseIncoming,
+            items: ItemsAction::Drop,
+        },
+        (
+            TreeStateKind::ListOnly,
+            TreeComposeMode::OuterScope,
+            UpdateKind::Extend | UpdateKind::Replace,
+        ) => TreeTransitionPlan {
+            node: NodeUpdateAction::UseIncoming,
+            items: ItemsAction::Preserve,
+        },
+        (
+            TreeStateKind::ScopedOnly,
+            TreeComposeMode::OuterScope,
+            UpdateKind::Extend | UpdateKind::Replace,
+        ) => TreeTransitionPlan {
+            node: NodeUpdateAction::ComposeOuterOverInner,
+            items: ItemsAction::Drop,
+        },
+        (
+            TreeStateKind::ScopedList,
+            TreeComposeMode::OuterScope,
+            UpdateKind::Extend | UpdateKind::Replace,
+        ) => TreeTransitionPlan {
+            node: NodeUpdateAction::ComposeOuterOverInner,
+            items: ItemsAction::Preserve,
+        },
+        (
+            TreeStateKind::None
+            | TreeStateKind::ScopedOnly
+            | TreeStateKind::ListOnly
+            | TreeStateKind::ScopedList,
+            TreeComposeMode::ApplyOnTop,
+            UpdateKind::Replace,
+        ) => TreeTransitionPlan {
+            node: NodeUpdateAction::UseIncoming,
+            items: ItemsAction::Drop,
+        },
+        (TreeStateKind::None, TreeComposeMode::ApplyOnTop, UpdateKind::Extend) => {
+            TreeTransitionPlan {
+                node: NodeUpdateAction::UseIncoming,
+                items: ItemsAction::Drop,
+            }
+        }
+        (TreeStateKind::ScopedOnly, TreeComposeMode::ApplyOnTop, UpdateKind::Extend) => {
+            TreeTransitionPlan {
+                node: NodeUpdateAction::ComposeInnerThenIncoming,
+                items: ItemsAction::Drop,
+            }
+        }
+        (TreeStateKind::ListOnly, TreeComposeMode::ApplyOnTop, UpdateKind::Extend) => {
+            TreeTransitionPlan {
+                node: NodeUpdateAction::UseIncoming,
+                items: ItemsAction::PushExtend,
+            }
+        }
+        (TreeStateKind::ScopedList, TreeComposeMode::ApplyOnTop, UpdateKind::Extend) => {
+            TreeTransitionPlan {
+                node: NodeUpdateAction::ComposeInnerThenIncoming,
+                items: ItemsAction::PushExtend,
             }
         }
     }
@@ -426,30 +690,129 @@ impl LocalContextTree {
         }
     }
 
-    /// Create a list tree from per-element updates, returning `None` if every
-    /// element is `None` (avoiding heap allocation when no item sets context).
-    pub fn list(items: Vec<Option<Self>>) -> Option<Self> {
-        if items.iter().any(Option::is_some) {
+    /// Create a list tree from per-element updates, recursively canonicalizing
+    /// every item and returning `None` if every element is `None` or a no-op
+    /// (avoiding heap allocation when no item sets context).
+    pub fn list(mut items: Vec<Option<Self>>) -> Option<Self> {
+        let mut any_some = false;
+        for slot in &mut items {
+            if let Some(child) = slot.take()
+                && let Some(canon) = child.canonicalize()
+            {
+                any_some = true;
+                *slot = Some(canon);
+            }
+        }
+        if any_some {
             Some(Self::List(items.into_boxed_slice()))
         } else {
             None
         }
     }
 
-    /// Apply `outer` on top of an optional inner [`LocalContextTree`].
+    /// Recursively canonicalize this tree:
+    /// - empty [`LocalContextUpdate::ExtendMany`] updates are dropped (collapsing
+    ///   `Scoped` with items to `List`, or without items to `None`);
+    /// - single-entry `ExtendMany` updates collapse to `ExtendOne`;
+    /// - empty or all-`None` `items` slices are dropped.
+    pub fn canonicalize(self) -> Option<Self> {
+        match self {
+            Self::Scoped { update, items } => {
+                let update = update.canonicalize();
+                let items = items.and_then(canonicalize_items);
+                match (update, items) {
+                    (Some(update), items) => Some(Self::Scoped { update, items }),
+                    (None, Some(items)) => Some(Self::List(items)),
+                    (None, None) => None,
+                }
+            }
+            Self::List(items) => canonicalize_items(items).map(Self::List),
+        }
+    }
+
+    /// Single explicit canonical transition function driving both outer-scope
+    /// wrapping ([`TreeComposeMode::OuterScope`]) and post-update overrides
+    /// ([`TreeComposeMode::ApplyOnTop`]).
+    pub fn transition(
+        tree: Option<Box<Self>>,
+        mode: TreeComposeMode,
+        update: LocalContextUpdate,
+    ) -> Option<Box<Self>> {
+        let tree = tree.and_then(|b| (*b).canonicalize());
+        let state = match &tree {
+            None => TreeStateKind::None,
+            Some(Self::Scoped { items: None, .. }) => TreeStateKind::ScopedOnly,
+            Some(Self::List(_)) => TreeStateKind::ListOnly,
+            Some(Self::Scoped { items: Some(_), .. }) => TreeStateKind::ScopedList,
+        };
+        let upd_kind = update.update_kind();
+        let plan = tree_transition_plan(state, mode, upd_kind);
+
+        let (existing_update, existing_items) = match tree {
+            None => (None, None),
+            Some(Self::Scoped { update, items }) => (Some(update), items),
+            Some(Self::List(items)) => (None, Some(items)),
+        };
+
+        let incoming = update.canonicalize();
+        let next_items = match plan.items {
+            ItemsAction::Drop => None,
+            ItemsAction::Preserve => existing_items,
+            ItemsAction::PushExtend => {
+                let ext = incoming
+                    .as_ref()
+                    .expect("PushExtend only planned for non-noop Extend");
+                existing_items.and_then(|its| apply_extend_to_items(its, ext))
+            }
+        };
+
+        let next_update = match plan.node {
+            NodeUpdateAction::Keep => existing_update,
+            NodeUpdateAction::UseIncoming => incoming,
+            NodeUpdateAction::ComposeOuterOverInner => Some(LocalContextUpdate::compose(
+                incoming.expect("ComposeOuterOverInner requires non-noop incoming"),
+                existing_update.expect("ComposeOuterOverInner requires existing update"),
+            )),
+            NodeUpdateAction::ComposeInnerThenIncoming => Some(LocalContextUpdate::compose(
+                existing_update.expect("ComposeInnerThenIncoming requires existing update"),
+                incoming.expect("ComposeInnerThenIncoming requires non-noop incoming"),
+            )),
+        };
+
+        match (next_update, next_items) {
+            (Some(update), items) => Some(Box::new(Self::Scoped { update, items })),
+            (None, Some(items)) => Some(Box::new(Self::List(items))),
+            (None, None) => None,
+        }
+    }
+
+    /// Wrap an optional inner [`LocalContextTree`] inside an outer scope
+    /// `outer` (left action: `outer` applies before `inner`, so `inner`
+    /// shadows `outer`). Returns `None` if both `outer` and `inner` are no-ops.
+    #[inline]
+    pub fn compose_outer(outer: LocalContextUpdate, inner: Option<Box<Self>>) -> Option<Box<Self>> {
+        Self::transition(inner, TreeComposeMode::OuterScope, outer)
+    }
+
+    /// Apply `update` on top of an optional existing [`LocalContextTree`]
+    /// (right action: `update` overrides both the node and every list item
+    /// recursively). Returns `None` if both `inner` and `update` are no-ops.
+    #[inline]
+    pub fn apply_update(inner: Option<Box<Self>>, update: LocalContextUpdate) -> Option<Box<Self>> {
+        Self::transition(inner, TreeComposeMode::ApplyOnTop, update)
+    }
+
+    /// Wrap an optional inner [`LocalContextTree`] inside an outer scope
+    /// `outer` (`outer` applies first, then `inner` shadows it).
+    ///
+    /// Prefer [`LocalContextTree::compose_outer`] when `outer` may be an empty
+    /// [`LocalContextUpdate::ExtendMany`] so a no-op collapses to `None`.
     pub fn wrap(outer: LocalContextUpdate, inner: Option<Box<Self>>) -> Self {
-        match inner.map(|b| *b) {
+        match Self::compose_outer(outer, inner) {
+            Some(tree) => *tree,
             None => Self::Scoped {
-                update: outer,
+                update: LocalContextUpdate::ExtendMany(OrderedMap::new()),
                 items: None,
-            },
-            Some(Self::List(items)) => Self::Scoped {
-                update: outer,
-                items: Some(items),
-            },
-            Some(Self::Scoped { update, items }) => Self::Scoped {
-                update: LocalContextUpdate::compose(update, outer),
-                items,
             },
         }
     }
@@ -550,12 +913,24 @@ impl ResolvedValue {
     }
 
     /// Apply a [`LocalContextUpdate`] on top of any local context already
-    /// attached to `self`.
+    /// attached to `self` (both at node level and recursively across per-item
+    /// list context).
     #[inline]
     pub fn with_update(self, update: LocalContextUpdate) -> Self {
         Self {
             value: self.value,
-            local_context: Some(Box::new(LocalContextTree::wrap(update, self.local_context))),
+            local_context: LocalContextTree::apply_update(self.local_context, update),
+        }
+    }
+
+    /// Wrap this resolved value inside an outer [`LocalContextUpdate`] scope
+    /// (`outer` applies before any local context already attached to `self`,
+    /// so inner updates shadow `outer`).
+    #[inline]
+    pub fn wrap_update(self, outer: LocalContextUpdate) -> Self {
+        Self {
+            value: self.value,
+            local_context: LocalContextTree::compose_outer(outer, self.local_context),
         }
     }
 
@@ -566,6 +941,220 @@ impl ResolvedValue {
         Self {
             value: f(self.value),
             local_context: self.local_context,
+        }
+    }
+}
+
+fn canonicalize_items(
+    items: Box<[Option<LocalContextTree>]>,
+) -> Option<Box<[Option<LocalContextTree>]>> {
+    let mut vec = items.into_vec();
+    let mut any_some = false;
+    for slot in &mut vec {
+        if let Some(child) = slot.take()
+            && let Some(canon) = child.canonicalize()
+        {
+            any_some = true;
+            *slot = Some(canon);
+        }
+    }
+    if any_some {
+        Some(vec.into_boxed_slice())
+    } else {
+        None
+    }
+}
+
+fn apply_extend_to_items(
+    items: Box<[Option<LocalContextTree>]>,
+    ext: &LocalContextUpdate,
+) -> Option<Box<[Option<LocalContextTree>]>> {
+    let mut vec = items.into_vec();
+    let mut any_some = false;
+    for slot in &mut vec {
+        if let Some(child) = slot.take()
+            && let Some(updated) = apply_extend_to_child(child, ext)
+        {
+            any_some = true;
+            *slot = Some(updated);
+        }
+    }
+    if any_some {
+        Some(vec.into_boxed_slice())
+    } else {
+        None
+    }
+}
+
+fn apply_extend_to_child(
+    child: LocalContextTree,
+    ext: &LocalContextUpdate,
+) -> Option<LocalContextTree> {
+    match child {
+        LocalContextTree::List(items) => {
+            apply_extend_to_items(items, ext).map(LocalContextTree::List)
+        }
+        LocalContextTree::Scoped { update, items } => {
+            let next_items = items.and_then(|its| apply_extend_to_items(its, ext));
+            let next_update = match update {
+                LocalContextUpdate::Replace(ctx) => {
+                    Some(LocalContextUpdate::Replace(ctx.apply_ref(ext)))
+                }
+                LocalContextUpdate::ExtendOne { type_id, value } => {
+                    if ext.contains_type_id(type_id) {
+                        None
+                    } else {
+                        Some(LocalContextUpdate::ExtendOne { type_id, value })
+                    }
+                }
+                LocalContextUpdate::ExtendMany(entries) => {
+                    let mut remaining = OrderedMap::with_capacity(entries.len());
+                    for (k, v) in entries {
+                        if !ext.contains_type_id(k) {
+                            remaining.push_unique(k, v);
+                        }
+                    }
+                    canonical_extend_map(remaining)
+                }
+            };
+            match (next_update, next_items) {
+                (Some(update), items) => Some(LocalContextTree::Scoped { update, items }),
+                (None, Some(items)) => Some(LocalContextTree::List(items)),
+                (None, None) => None,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ItemsAction, NodeUpdateAction, TreeComposeMode, TreeStateKind, TreeTransitionPlan,
+        UpdateKind, tree_transition_plan,
+    };
+
+    /// Pins every one of the 24 `(TreeStateKind, TreeComposeMode, UpdateKind)`
+    /// triples of `tree_transition_plan` against `TransitionPlan(state, mode,
+    /// updKind)` in `crates/artemis-core/spec/LocalContextTree.tla`.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn tree_transition_plan_agrees_with_spec_on_every_triple() {
+        use ItemsAction as I;
+        use NodeUpdateAction as N;
+        use TreeComposeMode as M;
+        use TreeStateKind as S;
+        use UpdateKind as U;
+
+        let table: &[(S, M, U, N, I)] = &[
+            // Noop: identity on every state and mode.
+            (S::None, M::OuterScope, U::Noop, N::Keep, I::Drop),
+            (S::ScopedOnly, M::OuterScope, U::Noop, N::Keep, I::Drop),
+            (S::ListOnly, M::OuterScope, U::Noop, N::Keep, I::Preserve),
+            (S::ScopedList, M::OuterScope, U::Noop, N::Keep, I::Preserve),
+            (S::None, M::ApplyOnTop, U::Noop, N::Keep, I::Drop),
+            (S::ScopedOnly, M::ApplyOnTop, U::Noop, N::Keep, I::Drop),
+            (S::ListOnly, M::ApplyOnTop, U::Noop, N::Keep, I::Preserve),
+            (S::ScopedList, M::ApplyOnTop, U::Noop, N::Keep, I::Preserve),
+            // OuterScope (left action: outer applies before inner).
+            (S::None, M::OuterScope, U::Extend, N::UseIncoming, I::Drop),
+            (S::None, M::OuterScope, U::Replace, N::UseIncoming, I::Drop),
+            (
+                S::ListOnly,
+                M::OuterScope,
+                U::Extend,
+                N::UseIncoming,
+                I::Preserve,
+            ),
+            (
+                S::ListOnly,
+                M::OuterScope,
+                U::Replace,
+                N::UseIncoming,
+                I::Preserve,
+            ),
+            (
+                S::ScopedOnly,
+                M::OuterScope,
+                U::Extend,
+                N::ComposeOuterOverInner,
+                I::Drop,
+            ),
+            (
+                S::ScopedOnly,
+                M::OuterScope,
+                U::Replace,
+                N::ComposeOuterOverInner,
+                I::Drop,
+            ),
+            (
+                S::ScopedList,
+                M::OuterScope,
+                U::Extend,
+                N::ComposeOuterOverInner,
+                I::Preserve,
+            ),
+            (
+                S::ScopedList,
+                M::OuterScope,
+                U::Replace,
+                N::ComposeOuterOverInner,
+                I::Preserve,
+            ),
+            // ApplyOnTop with Replace: overrides node and drops all per-item trees.
+            (S::None, M::ApplyOnTop, U::Replace, N::UseIncoming, I::Drop),
+            (
+                S::ScopedOnly,
+                M::ApplyOnTop,
+                U::Replace,
+                N::UseIncoming,
+                I::Drop,
+            ),
+            (
+                S::ListOnly,
+                M::ApplyOnTop,
+                U::Replace,
+                N::UseIncoming,
+                I::Drop,
+            ),
+            (
+                S::ScopedList,
+                M::ApplyOnTop,
+                U::Replace,
+                N::UseIncoming,
+                I::Drop,
+            ),
+            // ApplyOnTop with Extend: overrides node and pushes Extend into items.
+            (S::None, M::ApplyOnTop, U::Extend, N::UseIncoming, I::Drop),
+            (
+                S::ScopedOnly,
+                M::ApplyOnTop,
+                U::Extend,
+                N::ComposeInnerThenIncoming,
+                I::Drop,
+            ),
+            (
+                S::ListOnly,
+                M::ApplyOnTop,
+                U::Extend,
+                N::UseIncoming,
+                I::PushExtend,
+            ),
+            (
+                S::ScopedList,
+                M::ApplyOnTop,
+                U::Extend,
+                N::ComposeInnerThenIncoming,
+                I::PushExtend,
+            ),
+        ];
+
+        assert_eq!(table.len(), 24, "4 states x 2 modes x 3 update kinds");
+        for &(state, mode, upd, node, items) in table {
+            assert_eq!(
+                tree_transition_plan(state, mode, upd),
+                TreeTransitionPlan { node, items },
+                "mismatch for ({state:?}, {mode:?}, {upd:?})"
+            );
         }
     }
 }
