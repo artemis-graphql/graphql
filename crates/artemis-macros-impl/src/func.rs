@@ -248,6 +248,9 @@ pub(crate) struct Func {
     pub(crate) ident: Ident,
     pub(crate) is_async: bool,
     pub(crate) receiver: bool,
+    /// When `true`, `&self` is deserialized from `ctx.parent()` via `FromValue`
+    /// (used by `artemis-code-first`'s `#[object(complex)]` on `SimpleObject`s).
+    pub(crate) parent_receiver: bool,
     pub(crate) params: Vec<Param>,
     pub(crate) output: Output,
 }
@@ -405,6 +408,7 @@ pub(crate) fn parse(sig: &mut Signature, site: Site, errors: &mut Errors) -> Fun
         ident: sig.ident.clone(),
         is_async: sig.asyncness.is_some(),
         receiver,
+        parent_receiver: false,
         params,
         output,
     }
@@ -1082,6 +1086,19 @@ fn emit_pre(
     out: &mut TokenStream,
 ) {
     let cs = Span::call_site();
+    if f.parent_receiver {
+        let krate = g.krate;
+        let ctx_id = Ident::new(ctx, cs);
+        if defer_errors {
+            out.extend(quote! {
+                let __artemis_this = <Self as #krate::FromValue>::from_value(#ctx_id.parent());
+            });
+        } else {
+            out.extend(quote! {
+                let __artemis_this = <Self as #krate::FromValue>::from_value(#ctx_id.parent())?;
+            });
+        }
+    }
     for (i, p) in f.params.iter().enumerate() {
         let ParamKind::Local { fallible } = param_kind(p) else {
             continue;
@@ -1099,6 +1116,11 @@ fn emit_pre(
 
 fn emit_post(f: &Func, out: &mut TokenStream) {
     let cs = Span::call_site();
+    if f.parent_receiver {
+        out.extend(quote! {
+            let __artemis_this = __artemis_this?;
+        });
+    }
     for (i, p) in f.params.iter().enumerate() {
         if matches!(param_kind(p), ParamKind::Local { fallible: true }) {
             emit::ident(out, "let", cs);
@@ -1123,7 +1145,7 @@ fn emit_call(
     g.callee.to_tokens(out);
     emit::group(out, Delimiter::Parenthesis, cs, |args| {
         let mut first = true;
-        if f.receiver {
+        if f.receiver || f.parent_receiver {
             emit::punct(args, '&', Spacing::Alone, cs);
             emit::ident(args, "__artemis_this", cs);
             first = false;
@@ -1214,8 +1236,9 @@ fn emit_wrapped_call(
 /// Emit the body of a resolver or single-entity closure (sync or `try_*_async`).
 fn emit_closure_body(g: &Gen<'_>, f: &Func, ctx: &str, rep: &str, body: &mut TokenStream) {
     let cs = Span::call_site();
-    let direct_try_async = f.is_async && !f.receiver && matches!(f.output, Output::Result(_));
-    let inline = (!f.is_async || direct_try_async) && !f.moves_ctx_or_rep();
+    let direct_try_async =
+        f.is_async && !f.receiver && !f.parent_receiver && matches!(f.output, Output::Result(_));
+    let inline = (!f.is_async || direct_try_async) && !f.moves_ctx_or_rep() && !f.parent_receiver;
     if !inline {
         emit_pre(g, f, ctx, rep, false, body);
     }

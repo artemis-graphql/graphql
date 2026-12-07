@@ -1,0 +1,43 @@
+[package]
+name = "artemis-code-first"
+description = "Code-first GraphQL schema construction for Artemis: derive objects, inputs, enums, interfaces, unions, scalars, and resolvers in Rust, emitting AST and registrations for artemis-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["graphql", "federation", "code-first", "schema", "macros"]
+categories = ["web-programming", "asynchronous"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["macros"]
+# Re-export the `artemis-code-first-macros` proc macros (`#[object]`,
+# `SimpleObject`, `InputObject`, `Enum`, `Union`, `Interface`, `Scalar`).
+# Disable default features to use the runtime API alone.
+macros = ["dep:artemis-code-first-macros"]
+
+[dependencies]
+artemis-code-first-macros = { workspace = true, optional = true }
+artemis-core = { workspace = true }
+artemis-parser = { workspace = true }
+artemis-server = { workspace = true }
+
+[dev-dependencies]
+artemis-dataloader = { workspace = true }
+artemis-schema-first = { workspace = true }
+artemis-test = { workspace = true }
+tokio = { workspace = true }
+
+[[test]]
+name = "code_first"
+required-features = ["macros"]
+
+[[test]]
+name = "hybrid"
+required-features = ["macros"]

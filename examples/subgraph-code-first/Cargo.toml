@@ -1,0 +1,33 @@
+[package]
+name = "artemis-example-subgraph-code-first"
+description = "The example inventory subgraph written code-first with artemis-code-first instead of an SDL file; tested for equivalence with artemis-example-subgraph"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+artemis-axum = { workspace = true, features = ["ws"] }
+artemis-code-first = { workspace = true }
+artemis-dataloader = { workspace = true }
+# The store, dataloaders, domain error and `DateTime` coercion are shared
+# with the hand-written example; the GraphQL schema and registrations are
+# defined purely in Rust with `artemis-code-first`.
+artemis-example-subgraph = { path = "../subgraph" }
+artemis-server = { workspace = true }
+axum = { workspace = true, features = ["http1", "tokio"] }
+tokio = { workspace = true, features = ["net", "signal"] }
+
+[dev-dependencies]
+artemis-core = { workspace = true }
+artemis-test = { workspace = true, features = ["ws"] }
+bytes = { workspace = true }
+futures-util = { workspace = true }
+http = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, features = ["client-legacy", "http1", "tokio"] }
+tokio-tungstenite = { workspace = true }

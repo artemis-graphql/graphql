@@ -7,6 +7,8 @@ these guides is compiled and run as a doc test of the unpublished
 - [Getting started](getting-started.md): a subgraph from SDL to HTTP.
 - [Schema-first resolvers](resolvers.md): the runtime API, macros and code
   generation.
+- [Code-first schemas](code-first.md): defining types and resolvers in Rust,
+  and hybrid SDL + code-first subgraphs.
 - [Dataloaders](dataloaders.md): batching and caching per request.
 - [Federation](federation.md): entities, `_service`, and what was and was
   not verified.

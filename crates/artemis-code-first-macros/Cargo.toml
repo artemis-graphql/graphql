@@ -1,0 +1,19 @@
+[package]
+name = "artemis-code-first-macros"
+description = "Proc macros for artemis-code-first (#[object], SimpleObject, InputObject, Enum, Union, Interface, Scalar); an implementation detail re-exported by artemis-code-first"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["graphql", "federation", "code-first", "macros"]
+categories = ["web-programming", "development-tools::procedural-macro-helpers"]
+
+[lib]
+proc-macro = true
+
+[lints]
+workspace = true
+
+[dependencies]
+artemis-macros-impl = { workspace = true }

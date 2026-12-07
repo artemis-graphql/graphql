@@ -37,14 +37,16 @@ crates.io before it is uploaded:
 3. `artemis-core`
 4. `artemis-federation`
 5. `artemis-server`
-6. `artemis-macros-impl` (an exact `=` requirement from `artemis-schema-first`)
+6. `artemis-macros-impl` (an exact `=` requirement from `artemis-schema-first` and `artemis-code-first-macros`)
 7. `artemis-schema-first`
-8. `artemis-codegenerator`
-9. `artemis-axum`
-10. `artemis-opentelemetry`
-11. `artemis-test`
+8. `artemis-code-first-macros` (an exact `=` requirement from `artemis-code-first`)
+9. `artemis-code-first`
+10. `artemis-codegenerator`
+11. `artemis-axum`
+12. `artemis-opentelemetry`
+13. `artemis-test`
 
-`artemis-bench`, `artemis-docs` and the three examples are
+`artemis-bench`, `artemis-docs` and the four examples are
 `publish = false`.
 
 Dev-dependency cycles are broken with versionless path dependencies, which
@@ -61,19 +63,22 @@ on `artemis-server` stays versioned.)
    jobs.
 2. Bump `version` in `[workspace.package]` and every
    `version = "…"` of the `artemis-*` entries in
-   `[workspace.dependencies]`, including the exact `=` one for
-   `artemis-macros-impl`. All crates share one version.
+   `[workspace.dependencies]`, including the exact `=` entries for
+   `artemis-macros-impl` and `artemis-code-first-macros`. All crates share
+   one version.
 3. Move the `[Unreleased]` section of `CHANGELOG.md` under the new
    version and date, and add the compare link.
 4. Check the packages:
    ```bash
    cargo package -p artemis-parser -p artemis-dataloader -p artemis-core \
      -p artemis-federation -p artemis-server -p artemis-macros-impl \
-     -p artemis-schema-first -p artemis-codegenerator -p artemis-axum \
+     -p artemis-schema-first -p artemis-code-first-macros -p artemis-code-first \
+     -p artemis-codegenerator -p artemis-axum \
      -p artemis-opentelemetry -p artemis-test
    cargo publish --dry-run -p artemis-parser -p artemis-dataloader -p artemis-core \
      -p artemis-federation -p artemis-server -p artemis-macros-impl \
-     -p artemis-schema-first -p artemis-codegenerator -p artemis-axum \
+     -p artemis-schema-first -p artemis-code-first-macros -p artemis-code-first \
+     -p artemis-codegenerator -p artemis-axum \
      -p artemis-opentelemetry -p artemis-test
    ```
    Both resolve workspace members locally, so they pass before anything is
@@ -87,7 +92,7 @@ on `artemis-server` stays versioned.)
 7. Publish in the order above, either one at a time
    (`cargo publish -p <crate>`) or all at once with the same multi-package
    `cargo publish` command as in step 4, without `--dry-run`.
-8. Check the docs.rs builds. `artemis-axum` and `artemis-test` set
-   `[package.metadata.docs.rs] all-features = true`, so their optional modules
-   are documented. CI checks the same build (`cargo doc --all-features` with
-   `-D warnings`).
+8. Check the docs.rs builds. `artemis-axum`, `artemis-code-first` and
+   `artemis-test` set `[package.metadata.docs.rs] all-features = true`, so
+   their optional modules are documented. CI checks the same build
+   (`cargo doc --all-features` with `-D warnings`).

@@ -1,0 +1,495 @@
+//! Integration tests for `artemis-code-first`: objects, complex objects,
+//! inputs, `@oneOf`, enums, unions, interfaces, custom scalars, recursive
+//! types, custom root names, subscriptions, `@stream`, federation 2, and
+//! runtime-only registration.
+
+use std::collections::HashMap;
+use std::future::{Future, ready};
+use std::sync::Arc;
+
+use artemis_code_first::{
+    CodeFirstSchema, Enum, FederationVersion, FieldMeta, Id, InputObject, Interface, ObjectMeta,
+    Scalar, SimpleObject, TypeRef, TypeRegistry, Union, object,
+};
+use artemis_dataloader::BatchLoader;
+use artemis_server::stream::{Stream, iter};
+use artemis_server::{Ctx, Error, Server, Value};
+use artemis_test::{ExpectedError, Tester};
+
+// ---------------------------------------------------------------------------
+// 1. Runtime-only API (no macros)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn runtime_only_code_first_schema() {
+    let schema = CodeFirstSchema::builder()
+        .configure(|reg: &mut TypeRegistry| {
+            reg.register_object(
+                ObjectMeta::new("Query").description("Root query").field(
+                    FieldMeta::new("ping", TypeRef::non_null(TypeRef::named("String")))
+                        .description("Health check"),
+                ),
+            );
+            reg.add_registration(|b: artemis_server::ServerBuilder| {
+                b.query("ping", |_ctx| Ok("pong"))
+            });
+        })
+        .build();
+
+    let sdl = schema.to_sdl();
+    assert!(sdl.contains("type Query"), "{sdl}");
+    assert!(sdl.contains("ping: String!"), "{sdl}");
+
+    let server = schema.into_server_builder().build().expect("valid server");
+    Tester::new(server)
+        .execute_blocking("{ ping }")
+        .assert_ok()
+        .assert_data(r#"{"ping":"pong"}"#);
+}
+
+// ---------------------------------------------------------------------------
+// 2. Full GraphQL type system: SimpleObject, ComplexObject, InputObject,
+//    Enum, Union, Interface, Scalar, Recursive types, Defaults, Deprecations
+// ---------------------------------------------------------------------------
+
+fn serialize_upper(v: &Value) -> Result<Value, Error> {
+    match v {
+        Value::String(s) => Ok(Value::String(s.to_uppercase())),
+        _ => Err(Error::new("expected string for Upper")),
+    }
+}
+
+fn parse_upper(v: &Value) -> Result<Value, Error> {
+    match v {
+        Value::String(s) => Ok(Value::String(s.to_uppercase())),
+        _ => Err(Error::new("expected string for Upper")),
+    }
+}
+
+/// An uppercase string scalar.
+#[derive(Scalar, Debug, Clone, PartialEq, Eq)]
+#[graphql(
+    serialize = serialize_upper,
+    parse = parse_upper,
+    specified_by = "https://example.com/upper"
+)]
+struct Upper(String);
+
+/// Publication status.
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+enum Status {
+    /// Visible to everyone.
+    Published,
+    #[deprecated(note = "use ARCHIVED instead")]
+    LegacyHidden,
+    #[graphql(name = "ARCHIVED")]
+    Archived,
+}
+
+#[derive(InputObject, Debug, Clone)]
+struct CreateBookInput {
+    title: String,
+    #[graphql(default = 1)]
+    edition: i64,
+    #[graphql(default)]
+    subtitle: Option<String>,
+    status: Status,
+    tag: Upper,
+}
+
+#[derive(InputObject, Debug, Clone)]
+#[graphql(one_of)]
+struct BookLookup {
+    id: Option<Id>,
+    isbn: Option<String>,
+}
+
+/// A book in the library.
+#[derive(SimpleObject, Debug, Clone)]
+#[graphql(complex)]
+struct Book {
+    id: Id,
+    title: String,
+    #[graphql(internal)]
+    author_id: i64,
+    #[graphql(skip)]
+    #[allow(dead_code)]
+    internal_note: String,
+}
+
+impl artemis_server::FromValue for Book {
+    fn from_value(value: &Value) -> artemis_server::Result<Self> {
+        let obj = artemis_server::input_object(value, "Book")?;
+        Ok(Self {
+            id: artemis_server::input_field(obj, "Book", "id")?,
+            title: artemis_server::input_field(obj, "Book", "title")?,
+            author_id: artemis_server::input_field(obj, "Book", "authorId")?,
+            internal_note: String::new(),
+        })
+    }
+}
+
+#[derive(SimpleObject, Debug, Clone)]
+struct Author {
+    id: Id,
+    name: String,
+}
+
+#[object(complex)]
+impl Book {
+    /// Resolved via parent field without deserializing the whole struct.
+    fn author_name(&self) -> String {
+        format!("Author #{}", self.author_id)
+    }
+
+    #[deprecated(note = "use authorName")]
+    fn legacy_author(#[parent("authorId")] id: i64) -> String {
+        format!("Legacy #{id}")
+    }
+}
+
+/// Search hit across books and authors.
+#[derive(Union, Debug, Clone)]
+enum SearchHit {
+    Book(Book),
+    Author(Author),
+}
+
+/// Anything with a globally unique ID.
+#[derive(Interface, Debug, Clone)]
+#[graphql(field(name = "id", ty = "Id", desc = "Unique identifier"))]
+enum Node {
+    Book(Book),
+    Author(Author),
+}
+
+/// A recursive tree node.
+#[derive(SimpleObject, Debug, Clone)]
+struct TreeNode {
+    label: String,
+    parent: Option<Box<TreeNode>>,
+    children: Vec<TreeNode>,
+}
+
+struct AppQuery {
+    prefix: String,
+}
+
+#[object]
+impl AppQuery {
+    #[graphql(skip)]
+    fn format_label(&self, s: &str) -> String {
+        format!("{}:{s}", self.prefix)
+    }
+
+    fn greet(&self, #[graphql(default = "world")] name: String) -> String {
+        self.format_label(&name)
+    }
+
+    fn echo_book(input: CreateBookInput) -> String {
+        format!(
+            "{} (ed {}, {:?}, {}, sub={:?})",
+            input.title, input.edition, input.status, input.tag.0, input.subtitle
+        )
+    }
+
+    fn find_book(by: BookLookup) -> Option<String> {
+        by.id.map(Id::into_inner).or(by.isbn)
+    }
+
+    fn search() -> Vec<SearchHit> {
+        vec![
+            SearchHit::Book(Book {
+                id: Id::from("b1"),
+                title: "Dune".into(),
+                author_id: 7,
+                internal_note: "secret".into(),
+            }),
+            SearchHit::Author(Author {
+                id: Id::from("a1"),
+                name: "Frank Herbert".into(),
+            }),
+        ]
+    }
+
+    fn nodes() -> Vec<Node> {
+        vec![
+            Node::Book(Book {
+                id: Id::from("b1"),
+                title: "Dune".into(),
+                author_id: 7,
+                internal_note: "secret".into(),
+            }),
+            Node::Author(Author {
+                id: Id::from("a1"),
+                name: "Frank Herbert".into(),
+            }),
+        ]
+    }
+
+    fn tree() -> TreeNode {
+        TreeNode {
+            label: "root".into(),
+            parent: None,
+            children: vec![TreeNode {
+                label: "child".into(),
+                parent: Some(Box::new(TreeNode {
+                    label: "root".into(),
+                    parent: None,
+                    children: Vec::new(),
+                })),
+                children: Vec::new(),
+            }],
+        }
+    }
+
+    #[graphql(stream)]
+    fn numbers(#[graphql(default = 3)] to: i64) -> impl Stream<Item = i64> + Send + use<> {
+        iter(1..=to)
+    }
+
+    fn ctx_check(ctx: &Ctx<'_>) -> String {
+        ctx.field().name.clone()
+    }
+}
+
+#[test]
+fn full_type_system_and_custom_root() {
+    let schema = CodeFirstSchema::builder()
+        .query(AppQuery {
+            prefix: "hi".into(),
+        })
+        .build();
+
+    let sdl = schema.to_sdl();
+    // Custom root name emits explicit `schema { query: AppQuery }`.
+    assert!(sdl.contains("schema {"), "{sdl}");
+    assert!(sdl.contains("query: AppQuery"), "{sdl}");
+    // Scalar with @specifiedBy
+    assert!(
+        sdl.contains("scalar Upper @specifiedBy(url: \"https://example.com/upper\")"),
+        "{sdl}"
+    );
+    // @oneOf input object
+    assert!(sdl.contains("input BookLookup @oneOf"), "{sdl}");
+    // Interfaces automatically wired onto concrete objects
+    assert!(sdl.contains("type Book implements Node"), "{sdl}");
+    assert!(sdl.contains("type Author implements Node"), "{sdl}");
+    // Hidden/internal fields are NOT in SDL
+    assert!(!sdl.contains("authorId"), "{sdl}");
+    assert!(!sdl.contains("internalNote"), "{sdl}");
+    // Complex fields ARE directly on Book
+    assert!(sdl.contains("authorName: String!"), "{sdl}");
+    assert!(
+        sdl.contains("legacyAuthor: String! @deprecated(reason: \"use authorName\")"),
+        "{sdl}"
+    );
+    // Enum values
+    assert!(sdl.contains("PUBLISHED"), "{sdl}");
+    assert!(
+        sdl.contains("LEGACY_HIDDEN @deprecated(reason: \"use ARCHIVED instead\")"),
+        "{sdl}"
+    );
+    assert!(sdl.contains("ARCHIVED"), "{sdl}");
+
+    let server = Server::builder()
+        .incremental_delivery(true)
+        .register(schema)
+        .build()
+        .expect("valid server");
+    let tester = Tester::new(server);
+
+    // Default argument + stateful &self + skipped helper method
+    tester
+        .execute_blocking("{ greet custom: greet(name: \"artemis\") ctxCheck }")
+        .assert_ok()
+        .assert_data(r#"{"greet":"hi:world","custom":"hi:artemis","ctxCheck":"ctxCheck"}"#);
+
+    // InputObject with default + Enum + custom Scalar
+    tester
+        .execute_blocking(
+            r#"{ echoBook(input: { title: "Dune", status: PUBLISHED, tag: "sci-fi" }) }"#,
+        )
+        .assert_ok()
+        .assert_data(r#"{"echoBook":"Dune (ed 1, Published, SCI-FI, sub=None)"}"#);
+
+    // @oneOf input object valid & invalid
+    tester
+        .execute_blocking(r#"{ findBook(by: { isbn: "978-0441172719" }) }"#)
+        .assert_ok()
+        .assert_data(r#"{"findBook":"978-0441172719"}"#);
+    tester
+        .execute_blocking(r#"{ findBook(by: { id: "1", isbn: "x" }) }"#)
+        .assert_error(ExpectedError::any());
+
+    // Union + complex fields on Book
+    tester
+        .execute_blocking(
+            "{ search { __typename ... on Book { id title authorName legacyAuthor } ... on Author { id name } } }",
+        )
+        .assert_ok()
+        .assert_data(
+            r#"{"search":[{"__typename":"Book","id":"b1","title":"Dune","authorName":"Author #7","legacyAuthor":"Legacy #7"},{"__typename":"Author","id":"a1","name":"Frank Herbert"}]}"#,
+        );
+
+    // Interface query
+    tester
+        .execute_blocking(
+            "{ nodes { __typename id ... on Book { title } ... on Author { name } } }",
+        )
+        .assert_ok()
+        .assert_data(
+            r#"{"nodes":[{"__typename":"Book","id":"b1","title":"Dune"},{"__typename":"Author","id":"a1","name":"Frank Herbert"}]}"#,
+        );
+
+    // Recursive tree
+    tester
+        .execute_blocking("{ tree { label children { label parent { label } } } }")
+        .assert_ok()
+        .assert_data(
+            r#"{"tree":{"label":"root","children":[{"label":"child","parent":{"label":"root"}}]}}"#,
+        );
+
+    // Async list stream
+    tester
+        .execute_blocking("{ numbers }")
+        .assert_ok()
+        .assert_data(r#"{"numbers":[1,2,3]}"#);
+}
+
+// ---------------------------------------------------------------------------
+// 3. Federation 2 directives, batch entity resolver, & dataloader entity
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct ItemLoader(Arc<HashMap<String, Item>>);
+
+impl BatchLoader<String> for ItemLoader {
+    type Value = Item;
+    type Error = std::convert::Infallible;
+
+    fn load(
+        &self,
+        keys: &[String],
+    ) -> impl Future<Output = Result<HashMap<String, Item>, Self::Error>> + Send {
+        let out = keys
+            .iter()
+            .filter_map(|k| self.0.get(k).cloned().map(|v| (k.clone(), v)))
+            .collect();
+        ready(Ok(out))
+    }
+}
+
+#[derive(SimpleObject, Debug, Clone)]
+#[graphql(key = "id", shareable, tag = "public", complex)]
+struct Item {
+    id: Id,
+    #[graphql(shareable)]
+    name: String,
+    #[graphql(inaccessible)]
+    internal_score: i64,
+}
+
+#[object(complex)]
+impl Item {
+    #[entity(loader = ItemLoader)]
+    fn load_item(id: String) -> String {
+        id
+    }
+}
+
+#[derive(SimpleObject, Debug, Clone)]
+#[graphql(key = "code", complex)]
+struct Coupon {
+    code: Id,
+    percent: i64,
+}
+
+#[object(complex)]
+impl Coupon {
+    #[entity(batch)]
+    async fn load_coupons(reps: Vec<artemis_server::Representation>) -> Vec<Option<Coupon>> {
+        let out = reps
+            .into_iter()
+            .map(|r| {
+                let code = r.get("code")?.as_str()?;
+                (code == "SAVE10").then(|| Coupon {
+                    code: Id::from(code),
+                    percent: 10,
+                })
+            })
+            .collect();
+        ready(out).await
+    }
+}
+
+struct FedQuery;
+
+#[object]
+impl FedQuery {
+    fn item(id: Id) -> Option<Item> {
+        (id == "1").then(|| Item {
+            id,
+            name: "Rocket".into(),
+            internal_score: 99,
+        })
+    }
+
+    fn coupon() -> Option<Coupon> {
+        None
+    }
+}
+
+#[tokio::test]
+async fn federation_directives_and_entities() {
+    let schema = CodeFirstSchema::builder()
+        .federation(FederationVersion::V2_7)
+        .query(FedQuery)
+        .build();
+
+    let sdl = schema.to_sdl();
+    assert!(
+        sdl.contains("https://specs.apollo.dev/federation/v2.7"),
+        "{sdl}"
+    );
+    assert!(sdl.contains("\"@key\""), "{sdl}");
+    assert!(sdl.contains("\"@shareable\""), "{sdl}");
+    assert!(sdl.contains("\"@tag\""), "{sdl}");
+    assert!(sdl.contains("\"@inaccessible\""), "{sdl}");
+
+    let mut map = HashMap::new();
+    map.insert(
+        "1".to_owned(),
+        Item {
+            id: Id::from("1"),
+            name: "Rocket".into(),
+            internal_score: 99,
+        },
+    );
+
+    let server = Server::builder()
+        .batch_loader(ItemLoader(Arc::new(map)))
+        .register(schema)
+        .build()
+        .expect("valid federated server");
+
+    let tester = Tester::new(server);
+    tester
+        .query(
+            "query($r: [_Any!]!) {
+                _entities(representations: $r) {
+                    ... on Item { id name }
+                    ... on Coupon { code percent }
+                }
+            }",
+        )
+        .variables_json(
+            r#"{"r":[{"__typename":"Item","id":"1"},{"__typename":"Coupon","code":"SAVE10"},{"__typename":"Coupon","code":"NOPE"}]}"#,
+        )
+        .execute()
+        .await
+        .assert_ok()
+        .assert_data(
+            r#"{"_entities":[{"id":"1","name":"Rocket"},{"code":"SAVE10","percent":10},null]}"#,
+        );
+}
