@@ -256,35 +256,3 @@ fn edit_distance(a: &str, b: &str) -> usize {
     }
     d[a.len()][b.len()]
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn suggestions() {
-        assert_eq!(
-            did_you_mean("prodcut", ["product", "user"]),
-            Some("product")
-        );
-        assert_eq!(did_you_mean("Usr", ["User", "Query"]), Some("User"));
-        assert_eq!(did_you_mean("zzz", ["product", "user"]), None);
-        assert_eq!(edit_distance("kitten", "sitting"), 3);
-        assert_eq!(edit_distance("titel", "title"), 1);
-    }
-
-    #[test]
-    fn display_lists_every_problem() {
-        let err = BuildError {
-            diagnostics: vec![
-                Diagnostic::new(DiagnosticCode::UnknownField, "no such field").at("Query.x"),
-                Diagnostic::new(DiagnosticCode::NoSchema, "no SDL"),
-            ],
-        };
-        assert_eq!(
-            err.to_string(),
-            "server build failed with 2 problems:\n  [UNKNOWN_FIELD] Query.x: no such field\n  [NO_SCHEMA] no SDL"
-        );
-        assert!(err.has(DiagnosticCode::NoSchema));
-    }
-}

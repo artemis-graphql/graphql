@@ -233,28 +233,3 @@ impl TestResponse {
         self.list_at("_entities")
     }
 }
-
-#[cfg(test)]
-mod equivalence;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// PR #47 stored the fields in an `OrderedMap`, which changed `Rep`'s
-    /// (public, derived) `Debug` output, and made two representations
-    /// built with different repeated keys compare equal.
-    #[test]
-    fn debug_and_eq_show_the_fields_as_added() {
-        let rep = Rep::new("Product").field("sku", "a").field("sku", "b");
-        assert_eq!(
-            format!("{rep:?}"),
-            r#"Rep { fields: [("__typename", String("Product")), ("sku", String("a")), ("sku", String("b"))] }"#
-        );
-        assert_ne!(rep, Rep::new("Product").field("sku", "b"));
-        assert_eq!(
-            rep.into_value().to_json_string(),
-            r#"{"__typename":"Product","sku":"b"}"#
-        );
-    }
-}

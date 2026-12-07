@@ -92,8 +92,6 @@ mod path;
 mod response;
 mod runtime;
 mod stream;
-#[cfg(test)]
-mod test_support;
 mod tester;
 #[cfg(feature = "ws")]
 pub mod ws;

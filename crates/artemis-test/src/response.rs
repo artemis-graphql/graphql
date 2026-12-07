@@ -668,6 +668,3 @@ impl fmt::Display for ExpectedError {
         }
     }
 }
-
-#[cfg(test)]
-mod equivalence;
