@@ -97,30 +97,33 @@ impl W3cTraceContextPropagator {
 
     fn extract_span_context(extractor: &dyn Extractor) -> Option<SpanContext> {
         let header_value = extractor.get(TRACEPARENT_HEADER)?.trim();
-        let parts: Vec<&str> = header_value.split('-').collect();
-        if parts.len() < 4 {
-            return None;
-        }
+        let mut parts = header_value.split('-');
+        let p0 = parts.next()?;
+        let p1 = parts.next()?;
+        let p2 = parts.next()?;
+        let p3 = parts.next()?;
+        let has_extra = parts.next().is_some();
+
         // Version is 2 lowercase hex digits; version 00 requires exactly 4 parts.
-        if parts[0].len() != 2 || parts[0].bytes().any(|b| b.is_ascii_uppercase()) {
+        if p0.len() != 2 || p0.bytes().any(|b| b.is_ascii_uppercase()) {
             return None;
         }
-        let version = u8::from_str_radix(parts[0], 16).ok()?;
-        if version > MAX_VERSION || (version == 0 && parts.len() != 4) {
+        let version = u8::from_str_radix(p0, 16).ok()?;
+        if version > MAX_VERSION || (version == 0 && has_extra) {
             return None;
         }
-        if parts[1].bytes().any(|b| b.is_ascii_uppercase()) {
+        if p1.bytes().any(|b| b.is_ascii_uppercase()) {
             return None;
         }
-        let trace_id = TraceId::from_hex(parts[1]).ok()?;
-        if parts[2].bytes().any(|b| b.is_ascii_uppercase()) {
+        let trace_id = TraceId::from_hex(p1).ok()?;
+        if p2.bytes().any(|b| b.is_ascii_uppercase()) {
             return None;
         }
-        let span_id = SpanId::from_hex(parts[2]).ok()?;
-        if parts[3].len() != 2 || parts[3].bytes().any(|b| b.is_ascii_uppercase()) {
+        let span_id = SpanId::from_hex(p2).ok()?;
+        if p3.len() != 2 || p3.bytes().any(|b| b.is_ascii_uppercase()) {
             return None;
         }
-        let flags = u8::from_str_radix(parts[3], 16).ok()?;
+        let flags = u8::from_str_radix(p3, 16).ok()?;
         let trace_flags = TraceFlags::new(flags) & TraceFlags::SAMPLED;
 
         let trace_state = extractor
@@ -258,12 +261,13 @@ pub(crate) fn resolve_parent_context(data: &RequestData) -> Context {
     if let Some(cx) = data.get::<Context>() {
         return cx.clone();
     }
-    let current = Context::current();
-    if current.span().span_context().is_valid() {
-        current
-    } else {
-        Context::new()
-    }
+    Context::map_current(|cx| {
+        if cx.span().span_context().is_valid() {
+            cx.clone()
+        } else {
+            Context::new()
+        }
+    })
 }
 
 /// Return the currently active OpenTelemetry [`Context`] inside a resolver

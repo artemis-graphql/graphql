@@ -1203,9 +1203,24 @@ pub(crate) struct ExecCtx<'a> {
     pub(crate) instrumentations: &'a [Arc<dyn Instrumentation>],
     pub(crate) request_states: &'a RequestStates,
     pub(crate) has_field_hooks: bool,
+    pub(crate) has_field_callbacks: bool,
     pub(crate) has_field_wrappers: bool,
     pub(crate) execution_id: ExecutionId,
     pub(crate) errors: ErrorSink<'a>,
+}
+
+/// Return `true` if any active instrumentation implements `on_field_start` /
+/// `on_field_end` callbacks (not solely a filtered [`crate::FieldWrapper`]).
+#[inline]
+pub(crate) fn has_any_field_callbacks(
+    instrumentations: &[Arc<dyn Instrumentation>],
+    states: &RequestStates,
+) -> bool {
+    instrumentations.iter().enumerate().any(|(i, inst)| {
+        states.is_active(i)
+            && inst.phases().contains(InstrumentationPhases::FIELD)
+            && inst.has_field_callbacks()
+    })
 }
 
 /// Return `true` if any active instrumentation provides a [`crate::FieldWrapper`].
@@ -1219,6 +1234,30 @@ pub(crate) fn has_any_field_wrapper(
             && inst.phases().contains(InstrumentationPhases::FIELD)
             && inst.field_wrapper().is_some()
     })
+}
+
+/// Return `true` if any active [`crate::FieldWrapper`] opts into wrapping at
+/// least one field in `collected` at `child_depth`.
+#[inline]
+fn any_collected_field_wrapped(
+    ctx: &ExecCtx<'_>,
+    parent_type: &ObjectType,
+    collected: &[CollectedField<'_>],
+    child_depth: usize,
+) -> bool {
+    ctx.has_field_wrappers
+        && collected.iter().any(|cf| {
+            cf.field_def.is_some_and(|fd| {
+                any_wrapper_wraps_field(
+                    ctx.instrumentations,
+                    ctx.request_states,
+                    parent_type,
+                    fd,
+                    cf.resolver.is_some(),
+                    child_depth,
+                )
+            })
+        })
 }
 
 /// Return `true` if any active instrumentation's [`crate::FieldWrapper`] opts
@@ -1418,6 +1457,7 @@ async fn execute_document_parse_validate_only(
         &env,
         ValueInput::Borrowed(&request.root_value),
         ExecutionId::next(),
+        false,
         false,
         false,
     )
@@ -1650,6 +1690,7 @@ async fn execute_document_uninstrumented(
         &env,
         ValueInput::Borrowed(&request.root_value),
         ExecutionId::next(),
+        false,
         false,
         false,
     )
@@ -2069,6 +2110,8 @@ pub(crate) async fn execute_operation<'a>(
     };
 
     if !has_execute {
+        let has_field_callbacks = has_field
+            && has_any_field_callbacks(body_env.instrumentations, body_env.request_states);
         let has_field_wrappers =
             has_field && has_any_field_wrapper(body_env.instrumentations, body_env.request_states);
         return execute_operation_body(
@@ -2082,6 +2125,7 @@ pub(crate) async fn execute_operation<'a>(
             root_value,
             execution_id,
             has_field,
+            has_field_callbacks,
             has_field_wrappers,
         )
         .await;
@@ -2101,6 +2145,8 @@ pub(crate) async fn execute_operation<'a>(
         info: exec_info,
         variables,
     };
+    let has_field_callbacks =
+        has_field && has_any_field_callbacks(body_env.instrumentations, body_env.request_states);
     let has_field_wrappers =
         has_field && has_any_field_wrapper(body_env.instrumentations, body_env.request_states);
     run_execute_chain(
@@ -2119,6 +2165,7 @@ pub(crate) async fn execute_operation<'a>(
                 root_value,
                 execution_id,
                 has_field,
+                has_field_callbacks,
                 has_field_wrappers,
             )
         },
@@ -2138,6 +2185,7 @@ async fn execute_operation_body<'a>(
     root_value: ValueInput<'a>,
     execution_id: ExecutionId,
     has_field_hooks: bool,
+    has_field_callbacks: bool,
     has_field_wrappers: bool,
 ) -> ExecutionResponse {
     let ctx = ExecCtx {
@@ -2152,6 +2200,7 @@ async fn execute_operation_body<'a>(
         instrumentations: env.instrumentations,
         request_states: env.request_states,
         has_field_hooks,
+        has_field_callbacks,
         has_field_wrappers,
         execution_id,
         errors: ErrorSink::new(source),
@@ -3108,12 +3157,12 @@ fn execute_compiled_fields_step<'a>(
     serial: bool,
 ) -> StepResult<'a, Result<Value, NullBubble>> {
     if !serial
-        && !ctx.has_field_wrappers
+        && !any_collected_field_wrapped(ctx, object_type, collected, path.field_depth() + 1)
         && let ValueInput::Owned(Value::Object(parent_map)) = parent_value
     {
         match mode {
             OwnedParentMode::AllDefault => {
-                if all_leaves && !ctx.has_field_hooks {
+                if all_leaves && !ctx.has_field_callbacks {
                     return StepResult::Ready(execute_all_leaf_fields_owned(
                         ctx,
                         object_type,
@@ -3723,7 +3772,7 @@ fn execute_compiled_fields_owned<'a, const HAS_TYPENAME: bool>(
     hints: &mut [usize],
     path: &mut ExecPath<'_, '_, 'a>,
 ) -> StepResult<'a, Result<Value, NullBubble>> {
-    let has_inst = ctx.has_field_hooks;
+    let has_inst = ctx.has_field_callbacks;
     let mut raw = parent_map.into_entries();
     let n = collected.len();
     let mut bubbled = false;
@@ -4456,7 +4505,7 @@ fn execute_field_step<'a>(
     }
 
     // Instrumentation: field start.
-    let inst_states = if has_inst {
+    let inst_states = if ctx.has_field_callbacks {
         let p = path.as_cow();
         let mut inst_ctx = FieldInstrumentationContext {
             execution_id: ctx.execution_id,
@@ -5267,6 +5316,9 @@ fn complete_list_step<'a>(
                 (&owned_collected, mode, all_leaves, has_custom)
             };
 
+            let list_has_field_work = ctx.has_field_callbacks
+                || any_collected_field_wrapped(ctx, item_obj, collected, path.field_depth() + 1);
+
             // When multiple list elements invoke custom resolvers, promote a lazy
             // path to a single string-pooled `ActivePathBuf` once before the loop so
             // `rctx.path` borrows zero-alloc across all elements. Conversely, when
@@ -5283,7 +5335,7 @@ fn complete_list_step<'a>(
             };
             let mut loop_path = if let Some(buf) = list_active_buf.as_mut() {
                 ExecPath::Active(buf)
-            } else if !has_custom && !ctx.has_field_hooks {
+            } else if !has_custom && !list_has_field_work {
                 match path {
                     ExecPath::Lazy(node) => ExecPath::Lazy(*node),
                     ExecPath::Active(buf) => {
@@ -5301,7 +5353,7 @@ fn complete_list_step<'a>(
             // (zero StepResult / FieldOutcome / InstStates / pending-Vec overhead).
             if matches!(mode, OwnedParentMode::AllDefault)
                 && all_leaves
-                && !ctx.has_field_hooks
+                && !list_has_field_work
                 && let ValueInput::Owned(Value::List(mut items)) = result
             {
                 let mut bubbled = false;

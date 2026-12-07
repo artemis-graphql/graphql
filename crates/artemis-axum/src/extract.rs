@@ -14,6 +14,9 @@ use crate::params::{self, Params};
 use crate::rejection::GraphQLRejection;
 use crate::response::GraphQLResponse;
 
+static FEDERATED_TRACING_HEADER: http::header::HeaderName =
+    http::header::HeaderName::from_static(FEDERATED_TRACING_HEADER_NAME);
+
 /// Parse the `apollo-federation-include-trace` HTTP header into a typed
 /// [`artemis_server::FederatedTraceRequest`] context value.
 ///
@@ -26,7 +29,7 @@ use crate::response::GraphQLResponse;
 #[inline]
 pub fn federated_trace_request(headers: &HeaderMap) -> Option<FederatedTraceRequest> {
     headers
-        .get(FEDERATED_TRACING_HEADER_NAME)
+        .get(&FEDERATED_TRACING_HEADER)
         .and_then(|v| v.to_str().ok())
         .and_then(FederatedTraceRequest::from_header_value)
 }

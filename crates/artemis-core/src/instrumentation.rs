@@ -2253,6 +2253,20 @@ pub trait Instrumentation: Send + Sync {
         None
     }
 
+    /// Whether this instrumentation observes fields through
+    /// [`on_field_start`](Self::on_field_start) or
+    /// [`on_field_end`](Self::on_field_end).
+    ///
+    /// Instrumentations that include [`InstrumentationPhases::FIELD`] solely
+    /// to wrap selected fields via [`field_wrapper`](Self::field_wrapper) and
+    /// [`FieldWrapper::wraps_field`] (without implementing `on_field_start` /
+    /// `on_field_end`) can return `false` so unwrapped subtrees stay on the
+    /// executor's zero-allocation in-place leaf fast paths. Defaults to `true`.
+    #[inline]
+    fn has_field_callbacks(&self) -> bool {
+        true
+    }
+
     /// Called before resolving a field. Optional opaque state returned here is
     /// handed back to [`Instrumentation::on_field_end`].
     fn on_field_start(
