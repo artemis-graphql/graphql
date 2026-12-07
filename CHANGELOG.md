@@ -97,6 +97,15 @@ will contain the following.
   combined with `MaxDepthInstrumentation`, both limits apply (the stricter
   limit wins).
 
+### Fixed
+
+- `artemis-server`: `Server::handles_persisted_requests` no longer counts
+  federated tracing as an instrumentation that can resolve a request
+  without `query` text. A server with `federated_tracing` and no persisted
+  operations now gets `PERSISTED_QUERY_NOT_SUPPORTED` from `artemis-axum`
+  for a hash-only APQ or `documentId` request, as one without tracing
+  does, instead of a syntax error (`spec/Pipeline.tla`, P-1).
+
 ### Known limitations
 
 See [docs/known-limitations.md](docs/known-limitations.md).

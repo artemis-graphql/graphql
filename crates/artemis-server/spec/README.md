@@ -44,6 +44,71 @@ TLA+ specifications for the state machines in `artemis-server`.
   (all 12 × 9 `(Stage, BuildEvent)` pairs) and
   `lifecycle::tests::stage_queries_agree_with_the_model` (12 stages), plus
   `builtin_directives_match_core`.
+- [`Pipeline.tla`](Pipeline.tla) models a built server's instrumentation
+  pipeline (`src/pipeline.rs`) and the route a request takes through it
+  (`Server::execute`, `execution_request`, `src/server.rs`), with the
+  transports' check in front of `execute` (`handles_persisted_requests`,
+  used by `artemis-axum` over HTTP, SSE and WebSocket). The pipeline used to
+  be five values added by three PRs (#53, #54, #57) and read in three
+  places: `has_request_hooks`, `has_custom_instrumentations`,
+  `has_federated_tracing`, and the `persisted_operations` and
+  `document_cache` options. It is now one `Pipeline` (`Bare`, `Cached`,
+  `Persisted`, `Instrumented { persisted, tracing, user }`), decided once
+  by `assemble` from what was installed; `execute_route`,
+  `handles_persisted_requests`, `copies_extensions` and
+  `has_federated_tracing` are queries on it. The persisted-operations
+  setters are decided by `decide_persisted` (`DecidePersisted`: off,
+  explicit, trusted, APQ, permissive store with APQ, or one of the two
+  `INVALID_PERSISTED_OPERATIONS` rejections). The model takes every input
+  (the three persisted setters, federated tracing, the document cache, the
+  caller's instrumentations: none, observing only, or with a `REQUEST`
+  hook), builds, and sends one request of every kind the persisted
+  operations distinguish (an error answer, a validated hit, a plain query,
+  an APQ registration, a cold manifest entry or custom store source), with
+  or without `query` text, through `execute` or a stream. It checks that
+  the build rejects exactly the documented conflicts
+  (`RejectsExactlyConflicts`), that a built server installs what was asked
+  for and its queries describe that list (`ServesWhatWasAsked`), that the
+  server says it handles requests without `query` text exactly when an
+  installed instrumentation may resolve one (`HandlesPersistedIsTrue`), so
+  such a request only fails to parse when a caller's own hook declined it
+  (`QuerylessNotMisanswered`), that no route skips federated tracing or a
+  caller's instrumentation (`NoSkippedInstrumentation`), that the resolve
+  route answers as the full route does and admits APQ registrations
+  (`RoutesAgree`, `RegistersOnEitherRoute`), that streams always take the
+  full route (`StreamsRunTheFullChain`) and that every request is answered.
+  3,694 distinct states, all 13 probes reached. Pinned by
+  `pipeline::tests::decide_persisted_agrees_with_the_model` (12 rows),
+  `assemble_and_queries_agree_with_the_model` (24 inputs) and
+  `build_installs_the_pipeline_it_records` (24 real builds: the recorded
+  `Pipeline` is `assemble`'s and the installed list is the one it describes).
+  `tests/pipeline_states.rs` runs `RoutesAgree` on the real server: every
+  persisted configuration, with and without the document cache, answers a
+  script of 21 requests (every resolution, registrations, warm and cold
+  manifest entries, depth rejections, a subscription) the same way on both
+  routes and leaves the caches with the same statistics; and
+  `Ctx::request_extensions` sees the same map on every route and entry
+  point, with and without loaders.
+  With `AsIs = TRUE` ([`asis/PipelineAsIs.cfg`](asis/PipelineAsIs.cfg),
+  the code before this pass) it reports:
+  - `QuerylessNotMisanswered` and `HandlesPersistedIsTrue` (P-1):
+    `has_request_hooks` was computed over the whole list, and federated
+    tracing has a `REQUEST` hook, so a server with federated tracing and no
+    persisted operations said it handled requests without `query` text.
+    Shortest trace: tracing on, nothing else; a request with only
+    `extensions.persistedQuery` (what Apollo Router sends a subgraph with
+    APQ on) passes the transport's check and `execute` answers
+    `expected a definition, found <EOF>` instead of
+    `PERSISTED_QUERY_NOT_SUPPORTED`, the answer clients and routers fall
+    back on. Reproduced by `tests/pipeline_states.rs`
+    (`federated_tracing_alone_does_not_handle_persisted_requests`,
+    `tracing_server_answers_hash_only_apq_with_not_supported`).
+
+  `ProbeDecidedTwice` documents P-2, which belongs to `artemis-core`: on the
+  resolve route a cold manifest entry or a custom `OperationStore` source
+  runs the persisted decision twice (`__resolve_for_server`, then
+  `on_request_start` on the full route), so a custom store's `get` is
+  called twice per request where the full route calls it once.
 - [`RequestScope.tla`](RequestScope.tla) models the per-request dataloader
   wiring of `Server::execute` (`src/server.rs`, `RequestScope` in
   `src/context.rs`) composed with `artemis-core`'s `DispatchDriver` and
@@ -93,7 +158,14 @@ TLA+ specifications for the state machines in `artemis-server`.
   form of PR #12's dropped-loader property), that a dropped stream holds no
   registry and an event's registry lives only while it executes, that the
   source's loads resolve (`SourceLoadsResolve`) and that subscriptions
-  finish. 106,572 distinct states. With `DrivesSource = FALSE`
+  finish. Since PR #57 a subscription on a server without loaders gets no
+  scope at all; its extensions go into the request data as
+  `RequestExtensions`. The model follows that rule and checks that
+  `Ctx::request_extensions` sees the request's extensions in the subscribe
+  resolver and in every event, with or without loaders (`ExtensionsVisible`:
+  the per-event scope copies them from the subscription's), and that no
+  registry is built for extensions alone (`NoScopeWithoutLoaders`).
+  106,508 distinct states. With `DrivesSource = FALSE`
   ([`asis/SubscriptionScopeAsIs.cfg`](asis/SubscriptionScopeAsIs.cfg), the
   code before this pass) it violates `SourceLoadsResolve` and
   `SubscriptionsFinish`: bug S-1 of `artemis-core/spec/README.md`,
@@ -144,6 +216,13 @@ npx --yes tla@0.0.11 -continue \
 npx --yes tla@0.0.11 -continue crates/artemis-server/spec/RequestScope.tla \
   | grep "is violated" | sort | uniq -c
 
+npx --yes tla@0.0.11 -continue crates/artemis-server/spec/Pipeline.tla \
+  | grep "violated" | sort | uniq -c
+
+npx --yes tla@0.0.11 -continue \
+  -config crates/artemis-server/spec/asis/PipelineAsIs.cfg \
+  crates/artemis-server/spec/Pipeline.tla | grep "violated" | sort | uniq -c
+
 npx --yes tla@0.0.11 -continue crates/artemis-server/spec/SubscriptionScope.tla \
   | grep "violated" | sort | uniq -c
 
@@ -154,23 +233,33 @@ npx --yes tla@0.0.11 -continue \
 
 Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that situation (all 11 probes in
-`Build.cfg`, all 11 in `BuildSubscriptions.cfg`, all 10 in `RequestScope.cfg` and all 7 in `SubscriptionScope.cfg`
-must appear; the as-is configuration of `SubscriptionScope` stops at its
+`Build.cfg`, all 11 in `BuildSubscriptions.cfg`, all 10 in `RequestScope.cfg`, all 13 in
+`Pipeline.cfg` and all 8 in `SubscriptionScope.cfg` must appear; the as-is configuration of `SubscriptionScope` stops at its
 temporal violation, so it lists fewer). Any other name in
 the list is a bug in the code or in the model; drop the `grep` to see its
 shortest counterexample trace. A temporal violation prints `Temporal property
 ... was violated`. `asis/BuildAsIs.tla` is expected to list
 `NoNoiseOnIncompleteSdl`, `FederationDisabledIsTrue`, `UnknownDirectiveIsTrue`,
-`ServesWhatTheSdlIs` and `EntityLoaderVerified`. `Build.tla` and
+`ServesWhatTheSdlIs` and `EntityLoaderVerified`; `asis/PipelineAsIs.cfg`
+lists `QuerylessNotMisanswered` and `HandlesPersistedIsTrue`. `Build.tla` and
 `asis/BuildAsIs.tla` take one to three minutes each (82,944 distinct states:
 every combination of inputs times six build steps, with the subscription
 registered correctly). `BuildSubscriptions.cfg` holds the entity and wiring
 inputs to two and one cases and varies the subscription registration over
 all five cases (51,840 distinct states, under a minute); every input at once
 does not finish in 30 minutes. `RequestScope.tla` takes seconds (35,344
-distinct states) and `SubscriptionScope.tla` explores 106,572.
+distinct states), `Pipeline.tla` seconds (3,694) and
+`SubscriptionScope.tla` explores 106,508 in about a minute.
 
 ## Rerun when
+
+- `Pipeline.tla`: `decide_persisted`, `assemble` or a `Pipeline` query in
+  `src/pipeline.rs` changes; `build` installs an instrumentation, or changes
+  their order; `Server::execute`'s handling of `ServerPersistedResolution`
+  changes, or `subscribe` / `execute_incremental` get a route of their own;
+  `artemis-core`'s `__resolve_for_server` or `decide_parts` changes what
+  they return for a kind of request; a transport starts deciding on
+  another pipeline query.
 
 - `Build.tla`: `transition`, `decide_federation` or a `Stage` query in
   `src/lifecycle.rs` changes, or a stage or event is added; `build` gains a
@@ -194,6 +283,20 @@ distinct states) and `SubscriptionScope.tla` explores 106,572.
   own specs too).
 
 ## What they do not cover
+
+- `Pipeline.tla` abstracts `artemis-core`'s persisted decision to the kind
+  of answer it gives (it does not model hashes, manifest contents, APQ
+  eviction or the order of checks inside `decide_parts`) and the caller's
+  instrumentations to three cases. That the two routes give the same
+  response and cache statistics for each concrete kind of request is
+  checked by `tests/pipeline_states.rs`, for the five persisted
+  configurations and one script, not exhaustively. A caller's `REQUEST`
+  hook that only observes (OpenTelemetry's, for example) still makes
+  `handles_persisted_requests` true: nothing in the `Instrumentation` trait
+  says whether a hook resolves requests (see
+  `docs/known-limitations.md`). Federated tracing on a server that is not a
+  federation subgraph is accepted and works (a trace is returned when
+  requested); the model does not distinguish it.
 
 - `Build.tla` uses one registration of each schema-dependent kind over two
   sources. Duplicate registrations, the per-kind target checks (unknown

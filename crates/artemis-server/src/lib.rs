@@ -111,6 +111,7 @@ mod entity;
 mod error;
 mod lifecycle;
 mod loaders;
+mod pipeline;
 mod registration;
 mod resolver;
 mod scalar;
