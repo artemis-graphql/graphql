@@ -2096,6 +2096,7 @@ impl ServerBuilder {
             DocumentCacheSetting::Shared(cache) => Some(cache),
         };
         let has_federated_tracing = self.federated_tracing.is_some();
+        let has_custom_instrumentations = !self.instrumentations.is_empty();
         let extra = usize::from(has_federated_tracing)
             + usize::from(persisted_operations.is_some())
             + usize::from(document_cache.is_some());
@@ -2132,6 +2133,7 @@ impl ServerBuilder {
             has_federated_tracing,
             persisted_operations,
             has_request_hooks,
+            has_custom_instrumentations,
             max_depth: self.max_depth.0,
         }))
     }

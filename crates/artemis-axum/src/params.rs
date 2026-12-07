@@ -170,33 +170,88 @@ fn map_or_null(value: Value, name: &str) -> Result<OrderedMap<String, Value>, Gr
     }
 }
 
+/// Lookup table mapping an ASCII byte to its 4-bit hex value (`0..=15`), or
+/// `0x80` if the byte is not a valid ASCII hexadecimal digit.
+const HEX_LUT: [u8; 256] = {
+    let mut lut = [0x80u8; 256];
+    let mut i = 0u8;
+    while i < 10 {
+        lut[(b'0' + i) as usize] = i;
+        i += 1;
+    }
+    let mut j = 0u8;
+    while j < 6 {
+        lut[(b'a' + j) as usize] = 10 + j;
+        lut[(b'A' + j) as usize] = 10 + j;
+        j += 1;
+    }
+    lut
+};
+
 /// Decode GET query-string parameters.
 pub(crate) fn from_query_string(query_string: &str) -> Result<Params, GraphQLRejection> {
     let mut query = None;
     let mut document_id = None;
     let mut operation_name = None;
-    let mut variables = None;
-    let mut extensions = None;
+    let mut raw_variables: Option<&str> = None;
+    let mut raw_extensions: Option<&str> = None;
     for pair in query_string.split('&').filter(|p| !p.is_empty()) {
         let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
         let key = percent_decode(raw_key)?;
-        let slot = match &*key {
-            "query" => &mut query,
-            "documentId" => &mut document_id,
-            "operationName" => &mut operation_name,
-            "variables" => &mut variables,
-            "extensions" => &mut extensions,
-            _ => continue,
-        };
-        if slot.is_some() {
-            return Err(bad_request(format!(
-                "query parameter \"{key}\" must not be repeated"
-            )));
+        match &*key {
+            "query" => {
+                if query.is_some() {
+                    return Err(bad_request(
+                        "query parameter \"query\" must not be repeated",
+                    ));
+                }
+                query = Some(percent_decode(raw_value)?);
+            }
+            "documentId" => {
+                if document_id.is_some() {
+                    return Err(bad_request(
+                        "query parameter \"documentId\" must not be repeated",
+                    ));
+                }
+                document_id = Some(percent_decode(raw_value)?);
+            }
+            "operationName" => {
+                if operation_name.is_some() {
+                    return Err(bad_request(
+                        "query parameter \"operationName\" must not be repeated",
+                    ));
+                }
+                operation_name = Some(percent_decode(raw_value)?);
+            }
+            "variables" => {
+                if raw_variables.is_some() {
+                    return Err(bad_request(
+                        "query parameter \"variables\" must not be repeated",
+                    ));
+                }
+                raw_variables = Some(raw_value);
+            }
+            "extensions" => {
+                if raw_extensions.is_some() {
+                    return Err(bad_request(
+                        "query parameter \"extensions\" must not be repeated",
+                    ));
+                }
+                raw_extensions = Some(raw_value);
+            }
+            _ => {}
         }
-        *slot = Some(percent_decode(raw_value)?);
     }
-    let variables = decode_json_map(variables.as_deref(), "variables")?;
-    let extensions = decode_json_map(extensions.as_deref(), "extensions")?;
+    // Reuse one scratch buffer when decoding both `variables` and `extensions`
+    // (common on GET APQ requests).
+    let mut scratch = Vec::new();
+    let max_json_len = raw_variables
+        .map_or(0, str::len)
+        .max(raw_extensions.map_or(0, str::len));
+    let variables =
+        decode_percent_json_map(raw_variables, "variables", &mut scratch, max_json_len)?;
+    let extensions =
+        decode_percent_json_map(raw_extensions, "extensions", &mut scratch, max_json_len)?;
     let document_id = document_id.filter(|id| !id.is_empty()).map(Cow::into_owned);
     let query = match query {
         Some(q) => q.into_owned(),
@@ -229,12 +284,27 @@ pub(crate) fn has_query_key(query_string: &str) -> bool {
     })
 }
 
-fn decode_json_map(
-    text: Option<&str>,
+fn decode_percent_json_map(
+    raw: Option<&str>,
     name: &str,
+    scratch: &mut Vec<u8>,
+    reserve_hint: usize,
 ) -> Result<OrderedMap<String, Value>, GraphQLRejection> {
-    let Some(text) = text.filter(|t| !t.is_empty()) else {
+    let Some(raw) = raw.filter(|t| !t.is_empty()) else {
         return Ok(OrderedMap::new());
+    };
+    let text = match raw.bytes().position(|b| b == b'%' || b == b'+') {
+        None => raw,
+        Some(first) => {
+            scratch.clear();
+            let cap = reserve_hint.max(raw.len());
+            if scratch.capacity() < cap {
+                scratch.reserve(cap - scratch.len());
+            }
+            percent_decode_from(raw.as_bytes(), first, scratch)?;
+            std::str::from_utf8(scratch)
+                .map_err(|_| bad_request("query string is not valid UTF-8"))?
+        }
     };
     let value =
         json::parse(text).map_err(|e| bad_request(format!("\"{name}\" is not valid JSON: {e}")))?;
@@ -245,31 +315,53 @@ fn decode_json_map(
 /// and `%XX` an escaped byte; the result must be UTF-8. Borrowed when there
 /// is nothing to decode (parameter names, usually `operationName`).
 fn percent_decode(input: &str) -> Result<Cow<'_, str>, GraphQLRejection> {
-    if !input.bytes().any(|b| b == b'%' || b == b'+') {
+    let Some(first) = input.bytes().position(|b| b == b'%' || b == b'+') else {
         return Ok(Cow::Borrowed(input));
-    }
+    };
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' => out.push(b' '),
-            b'%' => {
-                let hex = bytes
-                    .get(i + 1..i + 3)
-                    .and_then(|h| std::str::from_utf8(h).ok())
-                    .and_then(|h| u8::from_str_radix(h, 16).ok())
-                    .ok_or_else(|| bad_request("malformed percent-encoding in query string"))?;
-                out.push(hex);
-                i += 2;
-            }
-            b => out.push(b),
-        }
-        i += 1;
-    }
+    percent_decode_from(bytes, first, &mut out)?;
     String::from_utf8(out)
         .map(Cow::Owned)
         .map_err(|_| bad_request("query string is not valid UTF-8"))
+}
+
+fn percent_decode_from(
+    bytes: &[u8],
+    first: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), GraphQLRejection> {
+    out.extend_from_slice(&bytes[..first]);
+    let mut i = first;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' => {
+                if i + 2 >= bytes.len() {
+                    return Err(bad_request("malformed percent-encoding in query string"));
+                }
+                let hi = HEX_LUT[usize::from(bytes[i + 1])];
+                let lo = HEX_LUT[usize::from(bytes[i + 2])];
+                if (hi | lo) & 0x80 != 0 {
+                    return Err(bad_request("malformed percent-encoding in query string"));
+                }
+                out.push((hi << 4) | lo);
+                i += 3;
+            }
+            _ => {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'%' && bytes[i] != b'+' {
+                    i += 1;
+                }
+                out.extend_from_slice(&bytes[start..i]);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `true` if `params` resolves to a GraphQL document whose selected operation

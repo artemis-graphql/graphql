@@ -57,3 +57,7 @@ harness = false
 [[bench]]
 name = "incremental_allocs"
 harness = false
+
+[[bench]]
+name = "sha256"
+harness = false

@@ -18,36 +18,45 @@ use crate::lifecycle::Reply;
 /// unsupported responses (matching Apollo Server and Apollo Router).
 const PERSISTED_ERROR_CACHE_CONTROL: &str = "private, no-cache, must-revalidate";
 
+/// Single-pass classification of persisted-operation error responses for HTTP
+/// status and `Cache-Control` handling.
+#[derive(Clone, Copy)]
+enum PersistedErrorKind {
+    None,
+    ApqNegotiation,
+    NotInList,
+}
+
+#[inline]
+fn classify_persisted_error(response: &artemis_server::Response) -> PersistedErrorKind {
+    if response.data.is_some() {
+        return PersistedErrorKind::None;
+    }
+    let mut kind = PersistedErrorKind::None;
+    for e in &response.errors {
+        match e.extensions.get("code").and_then(Value::as_str) {
+            Some(PERSISTED_QUERY_NOT_FOUND_CODE | PERSISTED_QUERY_NOT_SUPPORTED_CODE) => {
+                return PersistedErrorKind::ApqNegotiation;
+            }
+            Some(PERSISTED_QUERY_NOT_IN_LIST_CODE) => {
+                kind = PersistedErrorKind::NotInList;
+            }
+            _ => {}
+        }
+    }
+    kind
+}
+
 /// `true` when `response` is an APQ negotiation error (`PERSISTED_QUERY_NOT_FOUND`
 /// or `PERSISTED_QUERY_NOT_SUPPORTED`), which Apollo Server and Apollo Router
 /// send with HTTP `200 OK` so proxies and client network layers do not mask the
 /// retry/fallback signal.
 #[inline]
 pub(crate) fn is_apq_negotiation_error(response: &artemis_server::Response) -> bool {
-    response.data.is_none()
-        && response.errors.iter().any(|e| {
-            matches!(
-                e.extensions.get("code").and_then(Value::as_str),
-                Some(PERSISTED_QUERY_NOT_FOUND_CODE | PERSISTED_QUERY_NOT_SUPPORTED_CODE)
-            )
-        })
-}
-
-/// `true` when `response` carries a persisted-query error that proxies/CDNs
-/// must not cache (APQ miss/unsupported or trusted-store not-in-list).
-#[inline]
-fn needs_no_cache_header(response: &artemis_server::Response) -> bool {
-    response.data.is_none()
-        && response.errors.iter().any(|e| {
-            matches!(
-                e.extensions.get("code").and_then(Value::as_str),
-                Some(
-                    PERSISTED_QUERY_NOT_FOUND_CODE
-                        | PERSISTED_QUERY_NOT_SUPPORTED_CODE
-                        | PERSISTED_QUERY_NOT_IN_LIST_CODE
-                )
-            )
-        })
+    matches!(
+        classify_persisted_error(response),
+        PersistedErrorKind::ApqNegotiation
+    )
 }
 
 /// A GraphQL response ready to be sent: the [`artemis_server::Response`]
@@ -95,9 +104,21 @@ impl GraphQLResponse {
 
 impl IntoResponse for GraphQLResponse {
     fn into_response(self) -> Response {
-        let status = self.status();
-        let format = self.content_format();
-        let no_cache = needs_no_cache_header(&self.response);
+        let kind = classify_persisted_error(&self.response);
+        let is_apq_200 = matches!(kind, PersistedErrorKind::ApqNegotiation);
+        let is_2xx = self.response.data.is_some() || is_apq_200;
+        let status = if is_apq_200 {
+            http::StatusCode::OK
+        } else {
+            self.format.status_for(self.response.data.is_some())
+        };
+        let format = Reply::Executed {
+            format: self.format,
+            has_data: is_2xx,
+        }
+        .format()
+        .unwrap_or(self.format);
+        let no_cache = !matches!(kind, PersistedErrorKind::None);
         let mut buf = BytesMut::with_capacity(self.response.json_size_hint());
         self.response
             .write_json_bytes(|chunk| buf.extend_from_slice(chunk));
