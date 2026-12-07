@@ -18,10 +18,11 @@ use crate::dispatch::{BatchDispatcher, DispatchDriver, JoinAll};
 use crate::error::{ErrorLocation, ErrorSink, GraphQLError, PathSegment};
 use crate::incremental::IncrementalParts;
 use crate::instrumentation::{
-    ExecuteContext, ExecutionId, ExecutionInfo, FieldInstrumentationContext, FieldWrapContext,
-    Instrumentation, InstrumentationPhases, OwnedInstrumentations, RequestHooks, RequestStates,
-    active_phases, active_phases_for, field_base, needs_cached_validate, run_execute_chain,
-    run_field_layer, run_parse_chain, run_validate_chain, start_request_mut, start_request_ref,
+    DeferredFieldEnds, DynExecuteBase, DynFieldBase, ExecuteContext, ExecuteControl,
+    ExecuteHooksRange, ExecutionId, ExecutionInfo, FieldInstrumentationContext, FieldWrapContext,
+    Instrumentation, InstrumentationPhases, NextExecute, OwnedInstrumentations, PhaseMasks,
+    RequestHooks, RequestStates, needs_cached_validate, next_slot_with_phase, run_field_layer_root,
+    run_parse_chain, run_validate_chain, start_request_mut, start_request_ref,
 };
 use crate::introspection::{
     IntroFieldOp, IntroObjKind, IntroSchemaObjs, IntrospectionTarget, format_input_default_value,
@@ -483,44 +484,101 @@ impl ExecutionResponse {
 }
 
 /// Zero-allocation instrumentation state container for the common 0–1
-/// instrumentation cases.
+/// stateful field-hook cases (and any number of hooks that all return `None`).
 pub(crate) enum InstStates {
+    /// No field callbacks ran.
     None,
-    One(Option<Box<dyn Any + Send>>),
-    Many(Vec<Option<Box<dyn Any + Send>>>),
+    /// One or more field callbacks ran and all returned `None`.
+    AllNone,
+    /// One or more field callbacks ran and exactly one (at the stored slot
+    /// index) returned `Some(state)`.
+    One(u32, Box<dyn Any + Send>),
+    /// Two or more field callbacks returned `Some(state)`.
+    Many(Box<[Option<Box<dyn Any + Send>>]>),
 }
+
+const _: () = assert!(std::mem::size_of::<InstStates>() == 24);
 
 impl InstStates {
     #[inline]
     pub(crate) fn start<'a>(
         instrumentations: &[Arc<dyn Instrumentation>],
+        field_cb_mask: u64,
         request_states: &'a RequestStates,
         ctx: &mut FieldInstrumentationContext<'a>,
     ) -> Self {
-        match instrumentations {
-            [] => Self::None,
-            [inst] => {
-                if !request_states.is_active(0)
-                    || !inst.phases().contains(InstrumentationPhases::FIELD)
-                {
-                    return Self::None;
-                }
-                ctx.request_state = request_states.get(0);
-                Self::One(inst.on_field_start(ctx))
+        let len = instrumentations.len();
+        if len == 0 {
+            return Self::None;
+        }
+        if len <= 64 {
+            if field_cb_mask == 0 {
+                return Self::None;
             }
-            many => {
-                let mut states = Vec::with_capacity(many.len());
-                for (i, inst) in many.iter().enumerate() {
-                    if request_states.is_active(i)
-                        && inst.phases().contains(InstrumentationPhases::FIELD)
-                    {
-                        ctx.request_state = request_states.get(i);
-                        states.push(inst.on_field_start(ctx));
-                    } else {
-                        states.push(None);
-                    }
+            if field_cb_mask.is_power_of_two() {
+                let idx = field_cb_mask.trailing_zeros() as usize;
+                ctx.request_state = request_states.get(idx);
+                return match instrumentations[idx].on_field_start(ctx) {
+                    #[allow(clippy::cast_possible_truncation)]
+                    Some(state) => Self::One(idx as u32, state),
+                    None => Self::AllNone,
+                };
+            }
+            let mut bits = field_cb_mask;
+            let mut out = Self::AllNone;
+            while bits != 0 {
+                let i = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                ctx.request_state = request_states.get(i);
+                if let Some(state) = instrumentations[i].on_field_start(ctx) {
+                    out.push_state(i, len, state);
                 }
-                Self::Many(states)
+            }
+            return out;
+        }
+
+        let mut out = Self::None;
+        for (i, inst) in instrumentations.iter().enumerate() {
+            if request_states.is_active(i)
+                && inst.phases().contains(InstrumentationPhases::FIELD)
+                && inst.has_field_callbacks()
+            {
+                if matches!(out, Self::None) {
+                    out = Self::AllNone;
+                }
+                ctx.request_state = request_states.get(i);
+                if let Some(state) = inst.on_field_start(ctx) {
+                    out.push_state(i, len, state);
+                }
+            }
+        }
+        out
+    }
+
+    #[inline]
+    pub(crate) fn push_state(&mut self, idx: usize, total: usize, state: Box<dyn Any + Send>) {
+        match self {
+            Self::AllNone | Self::None => {
+                if let Ok(slot) = u32::try_from(idx) {
+                    *self = Self::One(slot, state);
+                } else {
+                    let mut v: Box<[Option<Box<dyn Any + Send>>]> =
+                        (0..total).map(|_| None).collect();
+                    v[idx] = Some(state);
+                    *self = Self::Many(v);
+                }
+            }
+            Self::One(_, _) => {
+                let Self::One(prev_idx, prev_state) = std::mem::replace(self, Self::AllNone) else {
+                    unreachable!();
+                };
+                let mut v: Box<[Option<Box<dyn Any + Send>>]> = (0..total).map(|_| None).collect();
+                v[prev_idx as usize] = Some(prev_state);
+                v[idx] = Some(state);
+                *self = Self::Many(v);
+            }
+            Self::Many(v) => {
+                v[idx] = Some(state);
             }
         }
     }
@@ -529,30 +587,146 @@ impl InstStates {
     pub(crate) fn end<'a>(
         self,
         instrumentations: &[Arc<dyn Instrumentation>],
+        field_cb_mask: u64,
         request_states: &'a RequestStates,
         ctx: &mut FieldInstrumentationContext<'a>,
         result: Result<&Value, &GraphQLError>,
     ) {
-        match self {
-            Self::None => {}
-            Self::One(state) => {
-                if let Some(inst) = instrumentations.first()
-                    && request_states.is_active(0)
-                    && inst.phases().contains(InstrumentationPhases::FIELD)
-                {
-                    ctx.request_state = request_states.get(0);
-                    inst.on_field_end(ctx, state, result);
-                }
+        if matches!(self, Self::None) {
+            return;
+        }
+        let len = instrumentations.len();
+        if len <= 64 {
+            if field_cb_mask.is_power_of_two() {
+                let idx = field_cb_mask.trailing_zeros() as usize;
+                let state = match self {
+                    Self::AllNone => None,
+                    Self::One(_, s) => Some(s),
+                    Self::Many(mut v) => v.get_mut(idx).and_then(Option::take),
+                    Self::None => return,
+                };
+                ctx.request_state = request_states.get(idx);
+                instrumentations[idx].on_field_end(ctx, state, result);
+                return;
             }
-            Self::Many(states) => {
-                for (i, (inst, state)) in instrumentations.iter().zip(states).enumerate().rev() {
-                    if request_states.is_active(i)
-                        && inst.phases().contains(InstrumentationPhases::FIELD)
-                    {
+            let mut bits = field_cb_mask;
+            match self {
+                Self::None => {}
+                Self::AllNone => {
+                    while bits != 0 {
+                        let i = bits.ilog2() as usize;
+                        bits &= !(1u64 << i);
                         ctx.request_state = request_states.get(i);
-                        inst.on_field_end(ctx, state, result);
+                        instrumentations[i].on_field_end(ctx, None, result);
                     }
                 }
+                Self::One(slot, state) => {
+                    let mut state = Some(state);
+                    while bits != 0 {
+                        let i = bits.ilog2() as usize;
+                        bits &= !(1u64 << i);
+                        ctx.request_state = request_states.get(i);
+                        let s = if i == slot as usize {
+                            state.take()
+                        } else {
+                            None
+                        };
+                        instrumentations[i].on_field_end(ctx, s, result);
+                    }
+                }
+                Self::Many(mut states) => {
+                    while bits != 0 {
+                        let i = bits.ilog2() as usize;
+                        bits &= !(1u64 << i);
+                        ctx.request_state = request_states.get(i);
+                        let s = states.get_mut(i).and_then(Option::take);
+                        instrumentations[i].on_field_end(ctx, s, result);
+                    }
+                }
+            }
+            return;
+        }
+
+        let (mut single, mut many) = match self {
+            Self::One(slot, state) => (Some((slot as usize, state)), None),
+            Self::Many(v) => (None, Some(v)),
+            Self::None | Self::AllNone => (None, None),
+        };
+        for i in (0..len).rev() {
+            if request_states.is_active(i)
+                && instrumentations[i]
+                    .phases()
+                    .contains(InstrumentationPhases::FIELD)
+                && instrumentations[i].has_field_callbacks()
+            {
+                ctx.request_state = request_states.get(i);
+                let s = if let Some(ref mut v) = many {
+                    v.get_mut(i).and_then(Option::take)
+                } else if single.as_ref().is_some_and(|(slot, _)| *slot == i) {
+                    single.take().map(|(_, s)| s)
+                } else {
+                    None
+                };
+                instrumentations[i].on_field_end(ctx, s, result);
+            }
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn end_range<'a>(
+        self,
+        instrumentations: &[Arc<dyn Instrumentation>],
+        field_cb_mask: u64,
+        request_states: &'a RequestStates,
+        start_index: usize,
+        end_index: usize,
+        ctx: &mut FieldInstrumentationContext<'a>,
+        result: Result<&Value, &GraphQLError>,
+    ) {
+        if matches!(self, Self::None) || start_index >= end_index {
+            return;
+        }
+        let len = instrumentations.len();
+        if len <= 64 {
+            let lo_mask = if start_index >= 64 {
+                0
+            } else {
+                !0u64 << start_index
+            };
+            let hi_mask = if end_index >= 64 {
+                !0u64
+            } else {
+                (1u64 << end_index) - 1
+            };
+            let range_mask = field_cb_mask & lo_mask & hi_mask;
+            if range_mask != 0 {
+                self.end(instrumentations, range_mask, request_states, ctx, result);
+            }
+            return;
+        }
+
+        let (mut single, mut many) = match self {
+            Self::One(slot, state) => (Some((slot as usize, state)), None),
+            Self::Many(v) => (None, Some(v)),
+            Self::None | Self::AllNone => (None, None),
+        };
+        for i in (start_index..end_index.min(len)).rev() {
+            if request_states.is_active(i)
+                && instrumentations[i]
+                    .phases()
+                    .contains(InstrumentationPhases::FIELD)
+                && instrumentations[i].has_field_callbacks()
+            {
+                ctx.request_state = request_states.get(i);
+                let s = if let Some(ref mut v) = many {
+                    v.get_mut(i).and_then(Option::take)
+                } else if single.as_ref().is_some_and(|(slot, _)| *slot == i) {
+                    single.take().map(|(_, s)| s)
+                } else {
+                    None
+                };
+                instrumentations[i].on_field_end(ctx, s, result);
             }
         }
     }
@@ -1202,6 +1376,8 @@ pub(crate) struct ExecCtx<'a> {
     pub(crate) request_resolvers: Option<&'a ResolverRegistry>,
     pub(crate) instrumentations: &'a [Arc<dyn Instrumentation>],
     pub(crate) request_states: &'a RequestStates,
+    pub(crate) field_mask: u64,
+    pub(crate) field_cb_mask: u64,
     pub(crate) has_field_hooks: bool,
     pub(crate) has_field_callbacks: bool,
     pub(crate) has_field_wrappers: bool,
@@ -1215,7 +1391,11 @@ pub(crate) struct ExecCtx<'a> {
 pub(crate) fn has_any_field_callbacks(
     instrumentations: &[Arc<dyn Instrumentation>],
     states: &RequestStates,
+    field_cb_mask: u64,
 ) -> bool {
+    if instrumentations.len() <= 64 {
+        return field_cb_mask != 0;
+    }
     instrumentations.iter().enumerate().any(|(i, inst)| {
         states.is_active(i)
             && inst.phases().contains(InstrumentationPhases::FIELD)
@@ -1228,7 +1408,19 @@ pub(crate) fn has_any_field_callbacks(
 pub(crate) fn has_any_field_wrapper(
     instrumentations: &[Arc<dyn Instrumentation>],
     states: &RequestStates,
+    field_mask: u64,
 ) -> bool {
+    if instrumentations.len() <= 64 {
+        let mut bits = field_mask;
+        while bits != 0 {
+            let i = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if instrumentations[i].field_wrapper().is_some() {
+                return true;
+            }
+        }
+        return false;
+    }
     instrumentations.iter().enumerate().any(|(i, inst)| {
         states.is_active(i)
             && inst.phases().contains(InstrumentationPhases::FIELD)
@@ -1251,6 +1443,7 @@ fn any_collected_field_wrapped(
                 any_wrapper_wraps_field(
                     ctx.instrumentations,
                     ctx.request_states,
+                    ctx.field_mask,
                     parent_type,
                     fd,
                     cf.resolver.is_some(),
@@ -1266,11 +1459,26 @@ fn any_collected_field_wrapped(
 pub(crate) fn any_wrapper_wraps_field(
     instrumentations: &[Arc<dyn Instrumentation>],
     states: &RequestStates,
+    field_mask: u64,
     parent_type: &ObjectType,
     field_def: &FieldDef,
     has_custom_resolver: bool,
     depth: usize,
 ) -> bool {
+    if instrumentations.len() <= 64 {
+        let mut bits = field_mask;
+        while bits != 0 {
+            let i = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if instrumentations[i]
+                .field_wrapper()
+                .is_some_and(|w| w.wraps_field(parent_type, field_def, has_custom_resolver, depth))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
     instrumentations.iter().enumerate().any(|(i, inst)| {
         states.is_active(i)
             && inst.phases().contains(InstrumentationPhases::FIELD)
@@ -1321,7 +1529,7 @@ impl<'a> ExecCtx<'a> {
 
 enum StartExecute<'a> {
     Uninstrumented(ExecutionRequest),
-    ParseValidateOnly(ExecutionRequest, RequestStates),
+    ParseValidateOnly(ExecutionRequest, RequestStates, PhaseMasks),
     ShortCircuit(ExecutionResponse),
     Instrumented(BoxFuture<'a, ExecutionResponse>),
 }
@@ -1331,34 +1539,42 @@ enum StartExecute<'a> {
 fn start_execute_instrumented(
     schema: &Schema,
     mut request: ExecutionRequest,
-    active: InstrumentationPhases,
+    masks: PhaseMasks,
 ) -> StartExecute<'_> {
     let mut states = RequestStates::EMPTY;
-    let has_request = active.contains(InstrumentationPhases::REQUEST);
+    let has_request = masks.active.contains(InstrumentationPhases::REQUEST);
     let started = if has_request {
-        match start_request_mut(schema, &mut request, &mut states) {
+        match start_request_mut(schema, &mut request, &mut states, masks.request) {
             Ok(started) => started,
             Err(response) => return StartExecute::ShortCircuit(response),
         }
     } else {
         0
     };
-    let effective = active_phases_for(request.effective_instrumentations(), &states);
-    if effective.is_empty() {
+    let effective_masks = if has_request {
+        masks.filter_by_states(request.effective_instrumentations(), &states)
+    } else {
+        masks
+    };
+    if effective_masks.active.is_empty() {
         return StartExecute::Uninstrumented(request);
     }
-    if !effective.intersects(
+    if !effective_masks.active.intersects(
         InstrumentationPhases::REQUEST
             .union(InstrumentationPhases::EXECUTE)
             .union(InstrumentationPhases::FIELD),
     ) {
-        return StartExecute::ParseValidateOnly(request, states);
+        return StartExecute::ParseValidateOnly(request, states, effective_masks);
     }
-    let has_active_request = has_request && effective.contains(InstrumentationPhases::REQUEST);
+    let has_active_request = has_request
+        && effective_masks
+            .active
+            .contains(InstrumentationPhases::REQUEST);
     StartExecute::Instrumented(Box::pin(execute_instrumented(
         schema,
         request,
         states,
+        effective_masks,
         started,
         has_active_request,
     )))
@@ -1366,100 +1582,86 @@ fn start_execute_instrumented(
 
 /// Parse, validate, and execute a GraphQL [`ExecutionRequest`] against a [`Schema`].
 pub async fn execute(schema: &Schema, mut request: ExecutionRequest) -> ExecutionResponse {
-    if request.has_instrumentations() {
-        let active = active_phases(request.effective_instrumentations());
-        if !active.intersects(
+    let (states, masks) = if request.has_instrumentations() {
+        let masks = PhaseMasks::from_slice(request.effective_instrumentations());
+        if masks.active.intersects(
             InstrumentationPhases::REQUEST
                 .union(InstrumentationPhases::EXECUTE)
                 .union(InstrumentationPhases::FIELD),
         ) {
-            return execute_parse_validate_only(schema, &request, &EMPTY_REQUEST_STATES).await;
-        }
-        match start_execute_instrumented(schema, request, active) {
-            StartExecute::Uninstrumented(req) => request = req,
-            StartExecute::ParseValidateOnly(req, states) => {
-                return execute_parse_validate_only(schema, &req, &states).await;
+            match start_execute_instrumented(schema, request, masks) {
+                StartExecute::Uninstrumented(req) => {
+                    request = req;
+                    (None, PhaseMasks::EMPTY)
+                }
+                StartExecute::ParseValidateOnly(req, states, masks) => {
+                    request = req;
+                    (Some(states), masks)
+                }
+                StartExecute::ShortCircuit(response) => return response,
+                StartExecute::Instrumented(fut) => return fut.await,
             }
-            StartExecute::ShortCircuit(response) => return response,
-            StartExecute::Instrumented(fut) => return fut.await,
+        } else {
+            (None, masks)
         }
-    }
-    let doc = match parse_query_uninstrumented(&request.query) {
-        Ok(doc) => doc,
-        Err(response) => return response,
+    } else {
+        (None, PhaseMasks::EMPTY)
     };
-    execute_document_uninstrumented(schema, &doc, Some(&request.query), &request).await
-}
 
-async fn execute_parse_validate_only(
-    schema: &Schema,
-    request: &ExecutionRequest,
-    states: &RequestStates,
-) -> ExecutionResponse {
-    let (doc, validated_by) = match parse_request(schema, request, states) {
+    let states_ref = states.as_ref().unwrap_or(&EMPTY_REQUEST_STATES);
+    let (doc, validated_by) = match parse_request(schema, &request, states_ref, masks) {
         Ok(ok) => ok,
         Err(response) => return response,
     };
-    execute_document_parse_validate_only(
+    let has_validate = masks.active.contains(InstrumentationPhases::VALIDATE);
+    let insts = if has_validate {
+        request.effective_instrumentations()
+    } else {
+        &[]
+    };
+    let prepared = match prepare_operation_parts(
         schema,
         &doc,
         doc.as_arc(),
         Some(&request.query),
-        request,
-        validated_by,
-        states,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn execute_document_parse_validate_only(
-    schema: &Schema,
-    document: &ast::Document,
-    document_arc: Option<&Arc<ast::Document>>,
-    source: Option<&str>,
-    request: &ExecutionRequest,
-    validated_by: Option<usize>,
-    states: &RequestStates,
-) -> ExecutionResponse {
-    let prepared = match prepare_operation_parts(
-        schema,
-        document,
-        document_arc,
-        source,
         request.operation_name.as_deref(),
         &request.variables,
         &request.extensions,
         &request.data,
-        request.effective_instrumentations(),
+        insts,
         request.validate,
         request.max_depth,
         validated_by,
-        states,
+        states_ref,
+        has_validate,
+        masks.validate,
     ) {
         Ok(prepared) => prepared,
         Err(response) => return response,
     };
+    drop(states);
     if prepared.operation.operation_type == ast::OperationType::Subscription {
         return ExecutionResponse::from_errors(vec![GraphQLError::new(SUBSCRIPTION_NEEDS_STREAM)]);
     }
     let root_type = schema
         .root_type(prepared.operation.operation_type)
         .expect("prepare_operation checked the root type");
-    let env = OperationEnv::uninstrumented(request);
+    let env = OperationEnv::uninstrumented(&request);
     execute_operation_body(
         schema,
-        source,
+        Some(&request.query),
         prepared.operation,
         root_type,
         &prepared.fragments,
         &prepared.variables,
         &env,
         ValueInput::Borrowed(&request.root_value),
-        ExecutionId::next(),
+        ExecutionId::NONE,
         false,
         false,
         false,
+        0,
+        0,
     )
     .await
 }
@@ -1470,6 +1672,7 @@ async fn execute_instrumented(
     schema: &Schema,
     request: ExecutionRequest,
     states: RequestStates,
+    masks: PhaseMasks,
     started: usize,
     has_request: bool,
 ) -> ExecutionResponse {
@@ -1481,10 +1684,11 @@ async fn execute_instrumented(
             &request.extensions,
             insts,
             &states,
+            masks.request,
             started,
         )
     });
-    let mut response = match parse_request(schema, &request, &states) {
+    let mut response = match parse_request(schema, &request, &states, masks) {
         Ok((doc, validated_by)) => {
             execute_document_parts(
                 schema,
@@ -1503,6 +1707,7 @@ async fn execute_instrumented(
                 request.max_depth,
                 validated_by,
                 &states,
+                masks,
             )
             .await
         }
@@ -1537,15 +1742,13 @@ pub(crate) fn parse_request(
     schema: &Schema,
     request: &ExecutionRequest,
     states: &RequestStates,
+    masks: PhaseMasks,
 ) -> Result<(ParsedDoc, Option<usize>), ExecutionResponse> {
-    if !request.has_instrumentations()
-        || !active_phases_for(request.effective_instrumentations(), states)
-            .contains(InstrumentationPhases::PARSE)
-    {
+    if !masks.active.contains(InstrumentationPhases::PARSE) {
         return parse_query_uninstrumented(&request.query).map(|doc| (ParsedDoc::Owned(doc), None));
     }
 
-    let (parsed, validated_by) = run_parse_chain(schema, request, states);
+    let (parsed, validated_by) = run_parse_chain(schema, request, states, masks.parse);
     match parsed.result {
         Ok(doc) => Ok((ParsedDoc::Shared(doc), validated_by)),
         Err(errors) => Err(ExecutionResponse::from_errors(errors)),
@@ -1554,7 +1757,7 @@ pub(crate) fn parse_request(
 
 enum StartExecuteDocument<'a> {
     Uninstrumented,
-    ParseValidateOnly(RequestStates),
+    ParseValidateOnly(RequestStates, PhaseMasks),
     ShortCircuit(ExecutionResponse),
     Instrumented(BoxFuture<'a, ExecutionResponse>),
 }
@@ -1565,9 +1768,9 @@ fn start_execute_document_instrumented<'a>(
     schema: &'a Schema,
     document: &'a ast::Document,
     request: &'a ExecutionRequest,
-    active: InstrumentationPhases,
+    masks: PhaseMasks,
 ) -> StartExecuteDocument<'a> {
-    if !active.contains(InstrumentationPhases::REQUEST) {
+    if !masks.active.contains(InstrumentationPhases::REQUEST) {
         return StartExecuteDocument::Instrumented(Box::pin(execute_document_parts(
             schema,
             document,
@@ -1585,25 +1788,32 @@ fn start_execute_document_instrumented<'a>(
             request.max_depth,
             None,
             &EMPTY_REQUEST_STATES,
+            masks,
         )));
     }
-    let (started, states, overrides) = match start_request_ref(schema, request) {
+    let (started, states, overrides) = match start_request_ref(schema, request, masks.request) {
         Ok(ok) => ok,
         Err(response) => return StartExecuteDocument::ShortCircuit(response),
     };
-    let effective = active_phases_for(request.effective_instrumentations(), &states);
-    if effective.is_empty() {
+    let effective_masks = masks.filter_by_states(request.effective_instrumentations(), &states);
+    if effective_masks.active.is_empty() {
         return StartExecuteDocument::Uninstrumented;
     }
-    if !effective.intersects(
+    if !effective_masks.active.intersects(
         InstrumentationPhases::REQUEST
             .union(InstrumentationPhases::EXECUTE)
             .union(InstrumentationPhases::FIELD),
     ) {
-        return StartExecuteDocument::ParseValidateOnly(states);
+        return StartExecuteDocument::ParseValidateOnly(states, effective_masks);
     }
     StartExecuteDocument::Instrumented(Box::pin(execute_document_instrumented(
-        schema, document, request, started, states, overrides,
+        schema,
+        document,
+        request,
+        started,
+        states,
+        effective_masks,
+        overrides,
     )))
 }
 
@@ -1616,63 +1826,54 @@ pub async fn execute_document(
     document: &ast::Document,
     request: &ExecutionRequest,
 ) -> ExecutionResponse {
-    if request.has_instrumentations() {
-        let active = active_phases(request.effective_instrumentations());
-        if !active.intersects(
+    let (states, masks) = if request.has_instrumentations() {
+        let masks = PhaseMasks::from_slice(request.effective_instrumentations());
+        if masks.active.intersects(
             InstrumentationPhases::REQUEST
                 .union(InstrumentationPhases::EXECUTE)
                 .union(InstrumentationPhases::FIELD),
         ) {
-            return execute_document_parse_validate_only(
-                schema,
-                document,
-                None,
-                None,
-                request,
-                None,
-                &EMPTY_REQUEST_STATES,
-            )
-            .await;
-        }
-        match start_execute_document_instrumented(schema, document, request, active) {
-            StartExecuteDocument::Uninstrumented => {}
-            StartExecuteDocument::ParseValidateOnly(states) => {
-                return execute_document_parse_validate_only(
-                    schema, document, None, None, request, None, &states,
-                )
-                .await;
+            match start_execute_document_instrumented(schema, document, request, masks) {
+                StartExecuteDocument::Uninstrumented => (None, PhaseMasks::EMPTY),
+                StartExecuteDocument::ParseValidateOnly(states, masks) => (Some(states), masks),
+                StartExecuteDocument::ShortCircuit(response) => return response,
+                StartExecuteDocument::Instrumented(fut) => return fut.await,
             }
-            StartExecuteDocument::ShortCircuit(response) => return response,
-            StartExecuteDocument::Instrumented(fut) => return fut.await,
+        } else {
+            (None, masks)
         }
-    }
-    execute_document_uninstrumented(schema, document, None, request).await
-}
+    } else {
+        (None, PhaseMasks::EMPTY)
+    };
 
-async fn execute_document_uninstrumented(
-    schema: &Schema,
-    document: &ast::Document,
-    source: Option<&str>,
-    request: &ExecutionRequest,
-) -> ExecutionResponse {
+    let has_validate = masks.active.contains(InstrumentationPhases::VALIDATE);
+    let insts = if has_validate {
+        request.effective_instrumentations()
+    } else {
+        &[]
+    };
+    let states_ref = states.as_ref().unwrap_or(&EMPTY_REQUEST_STATES);
     let prepared = match prepare_operation_parts(
         schema,
         document,
         None,
-        source,
+        None,
         request.operation_name.as_deref(),
         &request.variables,
         &request.extensions,
         &request.data,
-        &[],
+        insts,
         request.validate,
         request.max_depth,
         None,
-        &EMPTY_REQUEST_STATES,
+        states_ref,
+        has_validate,
+        masks.validate,
     ) {
         Ok(prepared) => prepared,
         Err(response) => return response,
     };
+    drop(states);
     if prepared.operation.operation_type == ast::OperationType::Subscription {
         return ExecutionResponse::from_errors(vec![GraphQLError::new(SUBSCRIPTION_NEEDS_STREAM)]);
     }
@@ -1682,17 +1883,19 @@ async fn execute_document_uninstrumented(
     let env = OperationEnv::uninstrumented(request);
     execute_operation_body(
         schema,
-        source,
+        None,
         prepared.operation,
         root_type,
         &prepared.fragments,
         &prepared.variables,
         &env,
         ValueInput::Borrowed(&request.root_value),
-        ExecutionId::next(),
+        ExecutionId::NONE,
         false,
         false,
         false,
+        0,
+        0,
     )
     .await
 }
@@ -1705,19 +1908,28 @@ async fn execute_document_instrumented<'a>(
     request: &'a ExecutionRequest,
     started: usize,
     states: RequestStates,
-    overrides: crate::instrumentation::RequestRefOverrides<'a>,
+    masks: PhaseMasks,
+    overrides: crate::instrumentation::RequestRefOverrides,
 ) -> ExecutionResponse {
-    let data = overrides.data.get();
-    let extensions = overrides.extensions.get();
+    let data = overrides.data(request);
+    let extensions = overrides.extensions(request);
     let insts = request.effective_instrumentations();
-    let request_hooks = RequestHooks::new(schema, data, extensions, insts, &states, started);
+    let request_hooks = RequestHooks::new(
+        schema,
+        data,
+        extensions,
+        insts,
+        &states,
+        masks.request,
+        started,
+    );
     let mut response = execute_document_parts(
         schema,
         document,
         None,
         None,
-        overrides.operation_name.get().as_deref(),
-        overrides.variables.get(),
+        overrides.operation_name(request),
+        overrides.variables(request),
         extensions,
         data,
         &request.root_value,
@@ -1728,6 +1940,7 @@ async fn execute_document_instrumented<'a>(
         request.max_depth,
         None,
         &states,
+        masks,
     )
     .await;
     request_hooks.finish(Some(&mut response));
@@ -1752,6 +1965,7 @@ async fn execute_document_parts(
     max_depth: Option<usize>,
     validated_by: Option<usize>,
     states: &RequestStates,
+    masks: PhaseMasks,
 ) -> ExecutionResponse {
     let prepared = match prepare_operation_parts(
         schema,
@@ -1767,6 +1981,8 @@ async fn execute_document_parts(
         max_depth,
         validated_by,
         states,
+        masks.active.contains(InstrumentationPhases::VALIDATE),
+        masks.validate,
     ) {
         Ok(prepared) => prepared,
         Err(response) => return response,
@@ -1787,7 +2003,7 @@ async fn execute_document_parts(
         request_states: states,
         operation_name,
     };
-    execute_operation(
+    execute_operation_with_phases(
         schema,
         document,
         source,
@@ -1796,6 +2012,10 @@ async fn execute_document_parts(
         &prepared.variables,
         &env,
         ValueInput::Borrowed(root_value),
+        masks.active,
+        masks.execute,
+        masks.field,
+        masks.field_callbacks,
     )
     .await
 }
@@ -1823,7 +2043,7 @@ pub(crate) struct PreparedOperation<'d> {
 /// Validate `document` (if enabled, with the validation hooks), select the
 /// operation, check the schema has its root type and coerce the variables.
 /// Every failure is a request error: a response without `data`.
-#[allow(clippy::result_large_err)]
+#[allow(clippy::result_large_err, clippy::too_many_arguments)]
 pub(crate) fn prepare_operation<'d>(
     schema: &Schema,
     document: &'d ast::Document,
@@ -1832,6 +2052,7 @@ pub(crate) fn prepare_operation<'d>(
     request: &ExecutionRequest,
     validated_by: Option<usize>,
     states: &RequestStates,
+    masks: PhaseMasks,
 ) -> Result<PreparedOperation<'d>, ExecutionResponse> {
     prepare_operation_parts(
         schema,
@@ -1847,6 +2068,8 @@ pub(crate) fn prepare_operation<'d>(
         request.max_depth,
         validated_by,
         states,
+        masks.active.contains(InstrumentationPhases::VALIDATE),
+        masks.validate,
     )
 }
 
@@ -1869,6 +2092,8 @@ fn prepare_operation_parts<'d>(
     max_depth: Option<usize>,
     validated_by: Option<usize>,
     states: &RequestStates,
+    has_validate: bool,
+    validate_mask: u64,
 ) -> Result<PreparedOperation<'d>, ExecutionResponse> {
     // 1. Validate document (if enabled). When `validated_by` is `Some(cache_idx)`,
     // built-in validation and inner `DocumentOnly` validators are skipped, while
@@ -1877,10 +2102,7 @@ fn prepare_operation_parts<'d>(
     if validate {
         let (val_errors, saw) = match validated_by {
             None => {
-                if !instrumentations.is_empty()
-                    && active_phases_for(instrumentations, states)
-                        .contains(InstrumentationPhases::VALIDATE)
-                {
+                if has_validate {
                     let res = run_validate_chain(
                         schema,
                         document,
@@ -1892,6 +2114,7 @@ fn prepare_operation_parts<'d>(
                         max_depth,
                         instrumentations,
                         states,
+                        validate_mask,
                         None,
                     );
                     (res.errors, res.saw_incremental)
@@ -1901,9 +2124,37 @@ fn prepare_operation_parts<'d>(
                 }
             }
             Some(cache_idx) => {
-                if instrumentations.iter().enumerate().any(|(i, inst)| {
-                    states.is_active(i) && needs_cached_validate(i, inst.as_ref(), cache_idx)
-                }) {
+                let any_needed = if !has_validate {
+                    false
+                } else if instrumentations.len() <= 64 {
+                    let other_mask = validate_mask & !(1u64 << cache_idx);
+                    if other_mask == 0 {
+                        false
+                    } else {
+                        let mut bits = other_mask;
+                        let mut found = false;
+                        while bits != 0 {
+                            let i = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            if needs_cached_validate(
+                                i,
+                                instrumentations,
+                                states,
+                                validate_mask,
+                                cache_idx,
+                            ) {
+                                found = true;
+                                break;
+                            }
+                        }
+                        found
+                    }
+                } else {
+                    (0..instrumentations.len()).any(|i| {
+                        needs_cached_validate(i, instrumentations, states, validate_mask, cache_idx)
+                    })
+                };
+                if any_needed {
                     let res = run_validate_chain(
                         schema,
                         document,
@@ -1915,6 +2166,7 @@ fn prepare_operation_parts<'d>(
                         max_depth,
                         instrumentations,
                         states,
+                        validate_mask,
                         Some(cache_idx),
                     );
                     (res.errors, res.saw_incremental)
@@ -2041,22 +2293,6 @@ pub(crate) struct OperationEnv<'a> {
 }
 
 impl<'a> OperationEnv<'a> {
-    pub(crate) fn of(request: &'a ExecutionRequest, request_states: &'a RequestStates) -> Self {
-        Self {
-            data: &request.data,
-            extensions: &request.extensions,
-            resolvers: request.resolvers.as_deref(),
-            dispatcher: request.dispatcher.as_ref(),
-            instrumentations: if request_states.any_active() {
-                request.effective_instrumentations()
-            } else {
-                &[]
-            },
-            request_states,
-            operation_name: request.operation_name.as_deref(),
-        }
-    }
-
     pub(crate) fn uninstrumented(request: &'a ExecutionRequest) -> Self {
         Self {
             data: &request.data,
@@ -2070,12 +2306,58 @@ impl<'a> OperationEnv<'a> {
     }
 }
 
+struct ExecuteBodyRefs<'a> {
+    schema: &'a Schema,
+    source: Option<&'a str>,
+    operation: &'a ast::OperationDefinition,
+    root_type: &'a ObjectType,
+    fragments: &'a HashMap<String, &'a ast::FragmentDefinition>,
+    variables: &'a OrderedMap<String, Value>,
+    env: &'a OperationEnv<'a>,
+    execution_id: ExecutionId,
+    has_field: bool,
+    has_field_callbacks: bool,
+    has_field_wrappers: bool,
+    field_mask: u64,
+    field_cb_mask: u64,
+}
+
+struct ExecuteBodyBase<'r, 'a> {
+    refs: &'r ExecuteBodyRefs<'a>,
+    root_value: Option<ValueInput<'a>>,
+}
+
+impl<'b, 'r: 'b, 'a: 'b> DynExecuteBase<'b> for ExecuteBodyBase<'r, 'a> {
+    fn call(&mut self, _ctx: ExecuteContext<'b>) -> BoxFuture<'b, ExecutionResponse> {
+        let root_value = self
+            .root_value
+            .take()
+            .expect("NextExecute::run called once");
+        let r = self.refs;
+        Box::pin(execute_operation_body(
+            r.schema,
+            r.source,
+            r.operation,
+            r.root_type,
+            r.fragments,
+            r.variables,
+            r.env,
+            root_value,
+            r.execution_id,
+            r.has_field,
+            r.has_field_callbacks,
+            r.has_field_wrappers,
+            r.field_mask,
+            r.field_cb_mask,
+        ))
+    }
+}
+
 /// Execute a prepared operation's root selection set against `root_value`
-/// (spec §6.2.1 `ExecuteQuery`, §6.2.2 `ExecuteMutation`, and
-/// `ExecuteSubscriptionEvent` with the event as root value): one execution,
-/// with its own execute hooks, `ExecutionId`, error sink and dispatch.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn execute_operation<'a>(
+/// using precomputed [`PhaseMasks`] (spec §6.2.1 `ExecuteQuery`, §6.2.2
+/// `ExecuteMutation`, and `ExecuteSubscriptionEvent`).
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(crate) async fn execute_operation_with_phases<'a>(
     schema: &'a Schema,
     document: &'a ast::Document,
     source: Option<&'a str>,
@@ -2084,36 +2366,26 @@ pub(crate) async fn execute_operation<'a>(
     variables: &'a OrderedMap<String, Value>,
     env: &'a OperationEnv<'a>,
     root_value: ValueInput<'a>,
+    active: InstrumentationPhases,
+    execute_mask: u64,
+    field_mask: u64,
+    field_cb_mask: u64,
 ) -> ExecutionResponse {
     let root_type = schema
         .root_type(operation.operation_type)
         .expect("prepare_operation checked the root type");
-    let active = if env.instrumentations.is_empty() {
-        InstrumentationPhases::NONE
-    } else {
-        active_phases_for(env.instrumentations, env.request_states)
-    };
     let has_execute = active.contains(InstrumentationPhases::EXECUTE);
     let has_field = active.contains(InstrumentationPhases::FIELD);
-    let execution_id = ExecutionId::next();
-
-    let field_env;
-    let body_env = if has_field {
-        env
-    } else {
-        field_env = OperationEnv {
-            instrumentations: &[],
-            request_states: &EMPTY_REQUEST_STATES,
-            ..*env
-        };
-        &field_env
-    };
-
+    let has_field_callbacks = has_field
+        && has_any_field_callbacks(env.instrumentations, env.request_states, field_cb_mask);
+    let has_field_wrappers =
+        has_field && has_any_field_wrapper(env.instrumentations, env.request_states, field_mask);
     if !has_execute {
-        let has_field_callbacks = has_field
-            && has_any_field_callbacks(body_env.instrumentations, body_env.request_states);
-        let has_field_wrappers =
-            has_field && has_any_field_wrapper(body_env.instrumentations, body_env.request_states);
+        let execution_id = if has_field {
+            ExecutionId::next()
+        } else {
+            ExecutionId::NONE
+        };
         return execute_operation_body(
             schema,
             source,
@@ -2121,60 +2393,139 @@ pub(crate) async fn execute_operation<'a>(
             root_type,
             fragments,
             variables,
-            body_env,
+            env,
             root_value,
             execution_id,
             has_field,
             has_field_callbacks,
             has_field_wrappers,
+            field_mask,
+            field_cb_mask,
         )
         .await;
     }
 
-    let exec_info = ExecutionInfo {
-        execution_id,
-        schema,
-        document,
-        operation_name: env.operation_name,
-        operation_type: operation.operation_type,
-        data: env.data,
-        extensions: env.extensions,
-        request_state: None,
-    };
-    let exec_ctx = ExecuteContext {
-        info: exec_info,
-        variables,
-    };
-    let has_field_callbacks =
-        has_field && has_any_field_callbacks(body_env.instrumentations, body_env.request_states);
-    let has_field_wrappers =
-        has_field && has_any_field_wrapper(body_env.instrumentations, body_env.request_states);
-    run_execute_chain(
+    let execution_id = ExecutionId::next();
+    let mut guard = ExecuteHooksRange::new(
+        ExecutionInfo {
+            execution_id,
+            schema,
+            document,
+            operation_name: env.operation_name,
+            operation_type: operation.operation_type,
+            data: env.data,
+            extensions: env.extensions,
+            request_state: None,
+        },
         env.instrumentations,
         env.request_states,
-        exec_ctx,
-        move || {
-            execute_operation_body(
-                schema,
-                source,
-                operation,
-                root_type,
-                fragments,
-                variables,
-                body_env,
-                root_value,
-                execution_id,
-                has_field,
-                has_field_callbacks,
-                has_field_wrappers,
-            )
-        },
+        0,
+        execute_mask,
+    );
+    let root_value = {
+        let refs = ExecuteBodyRefs {
+            schema,
+            source,
+            operation,
+            root_type,
+            fragments,
+            variables,
+            env,
+            execution_id,
+            has_field,
+            has_field_callbacks,
+            has_field_wrappers,
+            field_mask,
+            field_cb_mask,
+        };
+        let mut base_holder = ExecuteBodyBase {
+            refs: &refs,
+            root_value: Some(root_value),
+        };
+        {
+            let wrapped_fut = {
+                let mut inner_ctx = ExecuteContext {
+                    info: guard.info,
+                    variables,
+                };
+                let mut base_ref: &mut dyn DynExecuteBase<'_> = &mut base_holder;
+                let mut fut_out = None;
+                let mut i = next_slot_with_phase(
+                    env.instrumentations,
+                    env.request_states,
+                    execute_mask,
+                    0,
+                    InstrumentationPhases::EXECUTE,
+                );
+                while i < env.instrumentations.len() {
+                    guard.enter(i);
+                    inner_ctx.info.request_state = env.request_states.get(i);
+                    let next = NextExecute::new(
+                        env.instrumentations,
+                        env.request_states,
+                        i + 1,
+                        execute_mask,
+                        base_ref,
+                    );
+                    match env.instrumentations[i].wrap_execute(inner_ctx, next) {
+                        ExecuteControl::Continue(returned_ctx, returned_next) => {
+                            inner_ctx = returned_ctx;
+                            base_ref = returned_next.into_base();
+                        }
+                        ExecuteControl::Respond(mut resp) => {
+                            guard.finish(&mut resp);
+                            return resp;
+                        }
+                        ExecuteControl::Future(fut) => {
+                            fut_out = Some(fut);
+                            break;
+                        }
+                    }
+                    i = next_slot_with_phase(
+                        env.instrumentations,
+                        env.request_states,
+                        execute_mask,
+                        i + 1,
+                        InstrumentationPhases::EXECUTE,
+                    );
+                }
+                fut_out
+            };
+            if let Some(fut) = wrapped_fut {
+                let mut resp = fut.await;
+                guard.finish(&mut resp);
+                return resp;
+            }
+        }
+        base_holder
+            .root_value
+            .take()
+            .expect("base not consumed when all wrappers continued")
+    };
+
+    let mut resp = execute_operation_body(
+        schema,
+        source,
+        operation,
+        root_type,
+        fragments,
+        variables,
+        env,
+        root_value,
+        execution_id,
+        has_field,
+        has_field_callbacks,
+        has_field_wrappers,
+        field_mask,
+        field_cb_mask,
     )
-    .await
+    .await;
+    guard.finish(&mut resp);
+    resp
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn execute_operation_body<'a>(
+pub(crate) async fn execute_operation_body<'a>(
     schema: &'a Schema,
     source: Option<&'a str>,
     operation: &'a ast::OperationDefinition,
@@ -2187,6 +2538,8 @@ async fn execute_operation_body<'a>(
     has_field_hooks: bool,
     has_field_callbacks: bool,
     has_field_wrappers: bool,
+    field_mask: u64,
+    field_cb_mask: u64,
 ) -> ExecutionResponse {
     let ctx = ExecCtx {
         schema,
@@ -2199,6 +2552,8 @@ async fn execute_operation_body<'a>(
         request_resolvers: env.resolvers,
         instrumentations: env.instrumentations,
         request_states: env.request_states,
+        field_mask,
+        field_cb_mask,
         has_field_hooks,
         has_field_callbacks,
         has_field_wrappers,
@@ -3156,60 +3511,69 @@ fn execute_compiled_fields_step<'a>(
     path: &mut ExecPath<'_, '_, 'a>,
     serial: bool,
 ) -> StepResult<'a, Result<Value, NullBubble>> {
-    if !serial
-        && !any_collected_field_wrapped(ctx, object_type, collected, path.field_depth() + 1)
-        && let ValueInput::Owned(Value::Object(parent_map)) = parent_value
-    {
-        match mode {
-            OwnedParentMode::AllDefault => {
-                if all_leaves && !ctx.has_field_callbacks {
-                    return StepResult::Ready(execute_all_leaf_fields_owned(
+    if !serial {
+        if any_collected_field_wrapped(ctx, object_type, collected, path.field_depth() + 1) {
+            if collected.len() > 1 {
+                return execute_compiled_fields_wrapped(
+                    ctx,
+                    object_type,
+                    parent_value,
+                    collected,
+                    path,
+                );
+            }
+        } else if let ValueInput::Owned(Value::Object(parent_map)) = parent_value {
+            match mode {
+                OwnedParentMode::AllDefault => {
+                    if all_leaves && !ctx.has_field_callbacks {
+                        return StepResult::Ready(execute_all_leaf_fields_owned(
+                            ctx,
+                            object_type,
+                            parent_map,
+                            collected,
+                            hints,
+                            path,
+                        ));
+                    }
+                    return execute_compiled_fields_owned::<false>(
                         ctx,
                         object_type,
                         parent_map,
                         collected,
                         hints,
                         path,
-                    ));
+                    );
                 }
-                return execute_compiled_fields_owned::<false>(
-                    ctx,
-                    object_type,
-                    parent_map,
-                    collected,
-                    hints,
-                    path,
-                );
-            }
-            OwnedParentMode::AllDefaultWithTypename => {
-                return execute_compiled_fields_owned::<true>(
-                    ctx,
-                    object_type,
-                    parent_map,
-                    collected,
-                    hints,
-                    path,
-                );
-            }
-            OwnedParentMode::HybridCustomAndDefault if !ctx.has_field_hooks => {
-                return execute_compiled_fields_hybrid_owned(
-                    ctx,
-                    object_type,
-                    parent_map,
-                    collected,
-                    hints,
-                    path,
-                );
-            }
-            OwnedParentMode::BorrowedOnly | OwnedParentMode::HybridCustomAndDefault => {
-                return execute_compiled_fields_borrowed(
-                    ctx,
-                    object_type,
-                    &Value::Object(parent_map),
-                    collected,
-                    path,
-                    false,
-                );
+                OwnedParentMode::AllDefaultWithTypename => {
+                    return execute_compiled_fields_owned::<true>(
+                        ctx,
+                        object_type,
+                        parent_map,
+                        collected,
+                        hints,
+                        path,
+                    );
+                }
+                OwnedParentMode::HybridCustomAndDefault if !ctx.has_field_hooks => {
+                    return execute_compiled_fields_hybrid_owned(
+                        ctx,
+                        object_type,
+                        parent_map,
+                        collected,
+                        hints,
+                        path,
+                    );
+                }
+                OwnedParentMode::BorrowedOnly | OwnedParentMode::HybridCustomAndDefault => {
+                    return execute_compiled_fields_borrowed(
+                        ctx,
+                        object_type,
+                        &Value::Object(parent_map),
+                        collected,
+                        path,
+                        false,
+                    );
+                }
             }
         }
     }
@@ -3855,7 +4219,12 @@ fn execute_compiled_fields_owned<'a, const HAS_TYPENAME: bool>(
                     extensions: ctx.extensions,
                     request_state: None,
                 };
-                InstStates::start(ctx.instrumentations, ctx.request_states, &mut inst_ctx)
+                InstStates::start(
+                    ctx.instrumentations,
+                    ctx.field_cb_mask,
+                    ctx.request_states,
+                    &mut inst_ctx,
+                )
             } else {
                 InstStates::None
             };
@@ -4487,6 +4856,7 @@ fn execute_field_step<'a>(
         && any_wrapper_wraps_field(
             ctx.instrumentations,
             ctx.request_states,
+            ctx.field_mask,
             parent_type,
             field_def,
             has_custom_resolver,
@@ -4518,7 +4888,12 @@ fn execute_field_step<'a>(
             extensions: ctx.extensions,
             request_state: None,
         };
-        InstStates::start(ctx.instrumentations, ctx.request_states, &mut inst_ctx)
+        InstStates::start(
+            ctx.instrumentations,
+            ctx.field_cb_mask,
+            ctx.request_states,
+            &mut inst_ctx,
+        )
     } else {
         InstStates::None
     };
@@ -4684,6 +5059,486 @@ fn execute_field_step<'a>(
     }
 }
 
+struct WrappedFieldBase<'a> {
+    field_name: &'a str,
+    is_introspection: bool,
+    resolver: Option<&'a Arc<dyn FieldResolver>>,
+}
+
+impl<'b, 'a: 'b> DynFieldBase<'b> for WrappedFieldBase<'a> {
+    fn resolve(&mut self, wctx: FieldWrapContext<'b>) -> ResolveFuture<'b> {
+        if self.is_introspection
+            && let Some(intro_val) = resolve_introspection_field(
+                wctx.resolve.schema,
+                &wctx.resolve.parent_type.name,
+                self.field_name,
+                wctx.resolve.parent,
+                wctx.resolve.arguments,
+            )
+        {
+            return ResolveFuture::Ready(Ok(intro_val));
+        }
+        if let Some(resolver) = self.resolver {
+            return resolver.resolve(wctx.resolve);
+        }
+        ResolveFuture::Ready(crate::resolver::default_field_resolver(
+            wctx.resolve.parent,
+            self.field_name,
+        ))
+    }
+}
+
+struct WrappedFieldEntry<'a> {
+    response_name: &'a str,
+    field_name: &'a str,
+    nodes: FieldNodes<'a>,
+    field_def: Option<&'a FieldDef>,
+    named_return_type: Option<&'a TypeDef>,
+    leaf_kind: LeafKind<'a>,
+    child_selection: Option<Arc<CompiledSelection<'a>>>,
+    location: Option<ErrorLocation>,
+    base: WrappedFieldBase<'a>,
+}
+
+/// Object-level field-wrapper execution path for concurrent selection sets:
+/// moves/clones `parent_value` once per object (never per field), packs all
+/// sibling field paths into one flat buffer, and completes synchronous
+/// `FieldWrapper` + resolver results inline without per-field `Box::pin` or
+/// `JoinAll`, while still driving async sibling resolvers and child
+/// completions concurrently.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_lines)]
+fn execute_compiled_fields_wrapped<'a>(
+    ctx: &'a ExecCtx<'a>,
+    object_type: &'a ObjectType,
+    parent_value: ValueInput<'_>,
+    collected: &[CollectedField<'a>],
+    path: &ExecPath<'_, '_, 'a>,
+) -> StepResult<'a, Result<Value, NullBubble>> {
+    let parent_val = match parent_value {
+        ValueInput::Owned(v) => v,
+        ValueInput::Borrowed(v) => v.clone(),
+    };
+    let saved_parent_path = path.to_saved();
+    let parent_borrowed = saved_parent_path.as_slice();
+    let stride = parent_borrowed.len() + 1;
+    let n = collected.len();
+    let mut flat_paths = Vec::with_capacity(n * stride);
+    let mut entries = Vec::with_capacity(n);
+    let mut any_args = false;
+    for cf in collected {
+        for &seg in parent_borrowed {
+            match seg {
+                BorrowedPathSeg::Field(name) => {
+                    flat_paths.push(PathSegment::Field(name.to_owned()));
+                }
+                BorrowedPathSeg::Index(idx) => flat_paths.push(PathSegment::Index(idx)),
+            }
+        }
+        flat_paths.push(PathSegment::Field(cf.response_name.to_owned()));
+        if cf.field_def.is_some_and(|fd| !fd.arguments.is_empty()) {
+            any_args = true;
+        }
+        entries.push(WrappedFieldEntry {
+            response_name: cf.response_name,
+            field_name: cf.field_name,
+            nodes: cf.nodes.clone_ref(),
+            field_def: cf.field_def,
+            named_return_type: cf.named_return_type,
+            leaf_kind: cf.leaf_kind,
+            child_selection: cf.child_selection.clone(),
+            location: ctx.location(cf.nodes.first().span),
+            base: WrappedFieldBase {
+                field_name: cf.field_name,
+                is_introspection: cf.is_introspection,
+                resolver: cf.resolver,
+            },
+        });
+    }
+
+    StepResult::Pending(Box::pin(async move {
+        let mut bubbled = false;
+        let coerced_args: Option<Vec<Option<OrderedMap<String, Value>>>> = if any_args {
+            let mut v = Vec::with_capacity(n);
+            for (idx, entry) in entries.iter().enumerate() {
+                let Some(field_def) = entry.field_def else {
+                    v.push(None);
+                    continue;
+                };
+                if field_def.arguments.is_empty() {
+                    v.push(None);
+                    continue;
+                }
+                let field_node = entry.nodes.first();
+                match coerce_argument_values(
+                    ctx.schema,
+                    &field_def.arguments,
+                    &field_node.arguments,
+                    ctx.variables,
+                    ctx.source,
+                ) {
+                    Ok(args) => v.push(Some(args)),
+                    Err(mut err) => {
+                        err.path = flat_paths[idx * stride..(idx + 1) * stride].to_vec();
+                        if err.locations.is_empty()
+                            && let Some(loc) = entry.location
+                        {
+                            err.locations.push(loc);
+                        }
+                        ctx.push_error(*err);
+                        if field_def.ty.is_non_null() {
+                            bubbled = true;
+                        }
+                        v.push(None);
+                    }
+                }
+            }
+            Some(v)
+        } else {
+            None
+        };
+
+        let empty_args = EMPTY_ARGS;
+        let mut result_map = OrderedMap::with_capacity(n);
+        let mut pending_comp_slots: Vec<usize> = Vec::new();
+        let mut pending_comps: Vec<BoxFuture<'a, FieldOutcome>> = Vec::new();
+        let mut pending_resolve_meta: Vec<(usize, usize, Option<DeferredFieldEnds>)> = Vec::new();
+
+        let resolved_vals = {
+            let mut pending_resolves: Vec<BoxFuture<'_, Result<Value, crate::error::FieldError>>> =
+                Vec::new();
+
+            for (idx, entry) in entries.iter_mut().enumerate() {
+                let Some(field_def) = entry.field_def else {
+                    continue;
+                };
+                let arguments: &OrderedMap<String, Value> = if field_def.arguments.is_empty() {
+                    &empty_args
+                } else if let Some(Some(args)) = coerced_args.as_ref().and_then(|v| v.get(idx)) {
+                    args
+                } else {
+                    // Argument coercion failed above: error already recorded.
+                    if !field_def.ty.is_non_null() && !bubbled {
+                        result_map.push_unique(entry.response_name.to_owned(), Value::Null);
+                    }
+                    continue;
+                };
+
+                let field_path_slice = &flat_paths[idx * stride..(idx + 1) * stride];
+                let rctx = ResolveContext {
+                    schema: ctx.schema,
+                    parent: &parent_val,
+                    parent_type: object_type,
+                    field_def,
+                    field_node: entry.nodes.first(),
+                    field_nodes: entry.nodes.as_slice(),
+                    arguments,
+                    variables: ctx.variables,
+                    path: field_path_slice,
+                    data: ctx.data,
+                    operation: ctx.operation,
+                    fragments: ctx.fragments,
+                    errors: &ctx.errors,
+                };
+                let wrap_ctx = FieldWrapContext {
+                    execution_id: ctx.execution_id,
+                    response_name: entry.response_name,
+                    has_custom_resolver: entry.base.resolver.is_some(),
+                    resolve: rctx,
+                    extensions: ctx.extensions,
+                    request_state: None,
+                };
+                match run_field_layer_root(
+                    ctx.instrumentations,
+                    ctx.request_states,
+                    ctx.field_mask,
+                    ctx.field_cb_mask,
+                    entry.location,
+                    wrap_ctx,
+                    &mut entry.base,
+                ) {
+                    (ResolveFuture::Ready(Ok(raw_val)), _)
+                        if !matches!(entry.leaf_kind, LeafKind::NotLeaf)
+                            && is_valid_leaf_fast(entry.leaf_kind, &raw_val) =>
+                    {
+                        if !bubbled {
+                            result_map.push_unique(entry.response_name.to_owned(), raw_val);
+                        }
+                    }
+                    (ResolveFuture::Ready(res), _) => {
+                        let parent_node = PathNode::Saved(saved_parent_path.as_slice());
+                        let mut field_path =
+                            ExecPath::Lazy(PathNode::Field(&parent_node, entry.response_name));
+                        let step = complete_wrapped_field_result(
+                            ctx,
+                            object_type,
+                            field_def,
+                            entry.field_name,
+                            &entry.nodes,
+                            entry.named_return_type,
+                            entry.leaf_kind,
+                            entry.child_selection.as_deref(),
+                            entry.location,
+                            &mut field_path,
+                            res,
+                        );
+                        match step {
+                            StepResult::Ready(FieldOutcome::Value(val)) => {
+                                if !bubbled {
+                                    result_map.push_unique(entry.response_name.to_owned(), val);
+                                }
+                            }
+                            StepResult::Ready(FieldOutcome::Omit) => {}
+                            StepResult::Ready(FieldOutcome::NullBubble) => {
+                                bubbled = true;
+                            }
+                            StepResult::Pending(fut) => {
+                                let slot_idx = if bubbled {
+                                    DISCARDED_SLOT
+                                } else {
+                                    let s = result_map.len();
+                                    result_map
+                                        .push_unique(entry.response_name.to_owned(), Value::Null);
+                                    s
+                                };
+                                pending_comp_slots.push(slot_idx);
+                                pending_comps.push(fut);
+                            }
+                        }
+                    }
+                    (ResolveFuture::Pending(fut), deferred) => {
+                        let slot_idx = if bubbled {
+                            DISCARDED_SLOT
+                        } else {
+                            let s = result_map.len();
+                            result_map.push_unique(entry.response_name.to_owned(), Value::Null);
+                            s
+                        };
+                        pending_resolve_meta.push((slot_idx, idx, deferred));
+                        pending_resolves.push(fut);
+                    }
+                }
+            }
+
+            if pending_resolves.is_empty() {
+                Vec::new()
+            } else if pending_comps.is_empty() {
+                JoinAll::new(pending_resolves).await
+            } else {
+                // Poll pending sibling resolves and already-started child
+                // completions concurrently so DataLoader waves batch across both.
+                let mut res_join = JoinAll::new(pending_resolves);
+                let mut comp_join = JoinAll::new(std::mem::take(&mut pending_comps));
+                let mut res_out = None;
+                let mut comp_out = None;
+                std::future::poll_fn(|cx| {
+                    if res_out.is_none()
+                        && let std::task::Poll::Ready(v) =
+                            std::pin::Pin::new(&mut res_join).poll(cx)
+                    {
+                        res_out = Some(v);
+                    }
+                    if comp_out.is_none()
+                        && let std::task::Poll::Ready(v) =
+                            std::pin::Pin::new(&mut comp_join).poll(cx)
+                    {
+                        comp_out = Some(v);
+                    }
+                    if res_out.is_some() && comp_out.is_some() {
+                        std::task::Poll::Ready(())
+                    } else {
+                        std::task::Poll::Pending
+                    }
+                })
+                .await;
+                let slots = std::mem::take(&mut pending_comp_slots);
+                for (slot_idx, outcome) in slots.into_iter().zip(comp_out.unwrap()) {
+                    match outcome {
+                        FieldOutcome::Value(val) => {
+                            if !bubbled && slot_idx != DISCARDED_SLOT {
+                                result_map.set_value_at(slot_idx, val);
+                            }
+                        }
+                        FieldOutcome::Omit => {}
+                        FieldOutcome::NullBubble => bubbled = true,
+                    }
+                }
+                res_out.unwrap()
+            }
+        };
+
+        for ((slot_idx, idx, deferred), res) in pending_resolve_meta.into_iter().zip(resolved_vals)
+        {
+            let entry = &entries[idx];
+            let field_def = entry.field_def.expect("checked above");
+            if let Some(deferred) = deferred {
+                let field_path_slice = &flat_paths[idx * stride..(idx + 1) * stride];
+                deferred.finish(
+                    ctx.instrumentations,
+                    ctx.request_states,
+                    ctx.field_cb_mask,
+                    entry.location,
+                    ctx.execution_id,
+                    object_type,
+                    field_def,
+                    entry.response_name,
+                    entry.base.resolver.is_some(),
+                    field_path_slice,
+                    ctx.data,
+                    ctx.extensions,
+                    &res,
+                );
+            }
+            match res {
+                Ok(raw_val)
+                    if !matches!(entry.leaf_kind, LeafKind::NotLeaf)
+                        && is_valid_leaf_fast(entry.leaf_kind, &raw_val) =>
+                {
+                    if !bubbled && slot_idx != DISCARDED_SLOT {
+                        result_map.set_value_at(slot_idx, raw_val);
+                    }
+                }
+                res => {
+                    let parent_node = PathNode::Saved(saved_parent_path.as_slice());
+                    let mut field_path =
+                        ExecPath::Lazy(PathNode::Field(&parent_node, entry.response_name));
+                    let step = complete_wrapped_field_result(
+                        ctx,
+                        object_type,
+                        field_def,
+                        entry.field_name,
+                        &entry.nodes,
+                        entry.named_return_type,
+                        entry.leaf_kind,
+                        entry.child_selection.as_deref(),
+                        entry.location,
+                        &mut field_path,
+                        res,
+                    );
+                    match step {
+                        StepResult::Ready(FieldOutcome::Value(val)) => {
+                            if !bubbled && slot_idx != DISCARDED_SLOT {
+                                result_map.set_value_at(slot_idx, val);
+                            }
+                        }
+                        StepResult::Ready(FieldOutcome::Omit) => {}
+                        StepResult::Ready(FieldOutcome::NullBubble) => {
+                            bubbled = true;
+                        }
+                        StepResult::Pending(fut) => {
+                            pending_comp_slots.push(slot_idx);
+                            pending_comps.push(fut);
+                        }
+                    }
+                }
+            }
+        }
+
+        if !pending_comps.is_empty() {
+            let outcomes = JoinAll::new(pending_comps).await;
+            for (slot_idx, outcome) in pending_comp_slots.into_iter().zip(outcomes) {
+                match outcome {
+                    FieldOutcome::Value(val) => {
+                        if !bubbled && slot_idx != DISCARDED_SLOT {
+                            result_map.set_value_at(slot_idx, val);
+                        }
+                    }
+                    FieldOutcome::Omit => {}
+                    FieldOutcome::NullBubble => bubbled = true,
+                }
+            }
+        }
+
+        if bubbled {
+            Err(NullBubble)
+        } else {
+            Ok(Value::Object(result_map))
+        }
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn complete_wrapped_field_result<'a>(
+    ctx: &'a ExecCtx<'a>,
+    parent_type: &'a ObjectType,
+    field_def: &'a FieldDef,
+    field_name: &'a str,
+    nodes: &FieldNodes<'a>,
+    named_return_type: Option<&'a TypeDef>,
+    leaf_kind: LeafKind<'a>,
+    precompiled_children: Option<&CompiledSelection<'a>>,
+    location: Option<ErrorLocation>,
+    path: &mut ExecPath<'_, '_, 'a>,
+    resolved: Result<Value, crate::error::FieldError>,
+) -> StepResult<'a, FieldOutcome> {
+    let field_node = nodes.first();
+    match resolved {
+        Err(field_err) => {
+            let gql_err = field_err.into_graphql_error(location, path.to_vec());
+            ctx.push_error(gql_err);
+            StepResult::Ready(if field_def.ty.is_non_null() {
+                FieldOutcome::NullBubble
+            } else {
+                FieldOutcome::Value(Value::Null)
+            })
+        }
+        Ok(raw_value) => {
+            if !matches!(leaf_kind, LeafKind::NotLeaf) {
+                if is_valid_leaf_fast(leaf_kind, &raw_value) {
+                    return StepResult::Ready(FieldOutcome::Value(raw_value));
+                }
+                if raw_value.is_null() {
+                    if field_def.ty.is_non_null() {
+                        push_non_null_error(
+                            ctx,
+                            &parent_type.name,
+                            field_name,
+                            field_node.span,
+                            path.to_vec(),
+                        );
+                        return StepResult::Ready(FieldOutcome::NullBubble);
+                    }
+                    return StepResult::Ready(FieldOutcome::Value(Value::Null));
+                }
+                let type_def = named_return_type.expect("leaf_kind implies named_return_type");
+                return StepResult::Ready(match serialize_leaf_value_owned(type_def, raw_value) {
+                    Ok(v) => FieldOutcome::Value(v),
+                    Err(err) => {
+                        let gql_err = err.into_graphql_error(location, path.to_vec());
+                        ctx.push_error(gql_err);
+                        if field_def.ty.is_non_null() {
+                            FieldOutcome::NullBubble
+                        } else {
+                            FieldOutcome::Value(Value::Null)
+                        }
+                    }
+                });
+            }
+            match complete_value_step(
+                ctx,
+                &field_def.ty,
+                &parent_type.name,
+                field_name,
+                nodes.as_slice(),
+                named_return_type,
+                precompiled_children,
+                path,
+                ValueInput::Owned(raw_value),
+            ) {
+                StepResult::Ready(Ok(val)) => StepResult::Ready(FieldOutcome::Value(val)),
+                StepResult::Ready(Err(NullBubble)) => StepResult::Ready(FieldOutcome::NullBubble),
+                StepResult::Pending(fut) => StepResult::Pending(Box::pin(async move {
+                    match fut.await {
+                        Ok(val) => FieldOutcome::Value(val),
+                        Err(NullBubble) => FieldOutcome::NullBubble,
+                    }
+                })),
+            }
+        }
+    }
+}
+
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -4724,43 +5579,47 @@ fn execute_field_wrapped<'a>(
             fragments: ctx.fragments,
             errors: &ctx.errors,
         };
+        let has_custom_resolver = resolver.is_some();
         let wrap_ctx = FieldWrapContext {
             execution_id: ctx.execution_id,
             response_name,
-            has_custom_resolver: resolver.is_some(),
+            has_custom_resolver,
             resolve: rctx,
             extensions: ctx.extensions,
             request_state: None,
         };
-        let mut base = field_base(move |wctx: FieldWrapContext<'_>| {
-            if is_introspection
-                && let Some(intro_val) = resolve_introspection_field(
-                    wctx.resolve.schema,
-                    &wctx.resolve.parent_type.name,
-                    field_name,
-                    wctx.resolve.parent,
-                    wctx.resolve.arguments,
-                )
-            {
-                return ResolveFuture::Ready(Ok(intro_val));
-            }
-            if let Some(resolver) = resolver {
-                return resolver.resolve(wctx.resolve);
-            }
-            ResolveFuture::Ready(crate::resolver::default_field_resolver(
-                wctx.resolve.parent,
-                field_name,
-            ))
-        });
-        let field_result = run_field_layer(
+        let mut base = WrappedFieldBase {
+            field_name,
+            is_introspection,
+            resolver,
+        };
+        let (fut, deferred) = run_field_layer_root(
             ctx.instrumentations,
             ctx.request_states,
-            0,
+            ctx.field_mask,
+            ctx.field_cb_mask,
             location,
             wrap_ctx,
             &mut base,
-        )
-        .await;
+        );
+        let field_result = fut.await;
+        if let Some(deferred) = deferred {
+            deferred.finish(
+                ctx.instrumentations,
+                ctx.request_states,
+                ctx.field_cb_mask,
+                location,
+                ctx.execution_id,
+                parent_type,
+                field_def,
+                response_name,
+                has_custom_resolver,
+                &owned_path,
+                ctx.data,
+                ctx.extensions,
+                &field_result,
+            );
+        }
         finish_resolved_saved_async(
             ctx,
             parent_type,
@@ -4807,6 +5666,7 @@ fn finish_resolved_value_step<'a>(
                 };
                 inst_states.end(
                     ctx.instrumentations,
+                    ctx.field_cb_mask,
                     ctx.request_states,
                     &mut inst_ctx,
                     Err(&gql_err),
@@ -4835,6 +5695,7 @@ fn finish_resolved_value_step<'a>(
                 };
                 inst_states.end(
                     ctx.instrumentations,
+                    ctx.field_cb_mask,
                     ctx.request_states,
                     &mut inst_ctx,
                     Ok(raw_value.as_ref()),
@@ -4842,7 +5703,13 @@ fn finish_resolved_value_step<'a>(
             }
 
             // Ultra-fast path for leaf scalars & enums (most fields in any query!).
-            if let Some(type_def @ (TypeDef::Scalar(_) | TypeDef::Enum(_))) = cf.named_return_type {
+            if !matches!(cf.leaf_kind, LeafKind::NotLeaf) {
+                if is_valid_leaf_fast(cf.leaf_kind, raw_value.as_ref()) {
+                    return StepResult::Ready(FieldOutcome::Value(match raw_value {
+                        ValueInput::Owned(v) => v,
+                        ValueInput::Borrowed(v) => v.clone(),
+                    }));
+                }
                 if raw_value.is_null() {
                     if field_def.ty.is_non_null() {
                         push_non_null_error(
@@ -4856,6 +5723,9 @@ fn finish_resolved_value_step<'a>(
                     }
                     return StepResult::Ready(FieldOutcome::Value(Value::Null));
                 }
+                let type_def = cf
+                    .named_return_type
+                    .expect("leaf_kind implies named_return_type");
                 let serialized = match raw_value {
                     ValueInput::Owned(v) => serialize_leaf_value_owned(type_def, v),
                     ValueInput::Borrowed(v) => serialize_leaf_value(type_def, v),
@@ -4933,6 +5803,7 @@ async fn finish_resolved_saved_async<'a>(
                 };
                 inst_states.end(
                     ctx.instrumentations,
+                    ctx.field_cb_mask,
                     ctx.request_states,
                     &mut inst_ctx,
                     Err(&gql_err),
@@ -4961,6 +5832,7 @@ async fn finish_resolved_saved_async<'a>(
                 };
                 inst_states.end(
                     ctx.instrumentations,
+                    ctx.field_cb_mask,
                     ctx.request_states,
                     &mut inst_ctx,
                     Ok(&raw_value),

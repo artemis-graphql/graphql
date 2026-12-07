@@ -18,11 +18,11 @@ use std::time::{Duration, Instant};
 use artemis_core::{
     BoxFuture, ExecuteContext, ExecuteControl, ExecutionInfo, ExecutionRequest, ExecutionResponse,
     FieldError, FieldInstrumentationContext, FieldWrapContext, FieldWrapper, GraphQLError,
-    Instrumentation, MaxDepthInstrumentation, NextExecute, NextField, NextParse, NextSubscribe,
-    NextValidate, OrderedMap, ParseContext, ParseResult, RequestAction, RequestContext,
-    RequestEndContext, ResolveFuture, Schema, SchemaBuilder, Stream, SubscribeContext,
-    ValidateContext, ValidateResult, ValidationCacheability, Value, execute, execute_document,
-    execute_incremental, subscribe, subscription,
+    Instrumentation, InstrumentationPhases, MaxDepthInstrumentation, NextExecute, NextField,
+    NextParse, NextSubscribe, NextValidate, OrderedMap, ParseContext, ParseResult, RequestAction,
+    RequestContext, RequestEndContext, ResolveFuture, Schema, SchemaBuilder, Stream,
+    SubscribeContext, ValidateContext, ValidateResult, ValidationCacheability, Value, execute,
+    execute_document, execute_incremental, subscribe, subscription,
 };
 use artemis_parser as ast;
 use tokio::sync::Notify;
@@ -1962,4 +1962,477 @@ async fn field_wrapper_filter_skips_trivial_fields() {
         *wrapper.wrapped.lock().unwrap(),
         vec![("Query.items".to_owned(), true)]
     );
+}
+
+// ===========================================================================
+// 9. Optimization Edge-Case Regression Tests
+// ===========================================================================
+
+#[tokio::test]
+async fn more_than_64_instrumentations_preserve_onion_order_and_states() {
+    struct NoOpEmpty;
+    impl Instrumentation for NoOpEmpty {
+        fn phases(&self) -> InstrumentationPhases {
+            InstrumentationPhases::NONE
+        }
+    }
+
+    let schema = SchemaBuilder::new()
+        .add_sdl("type Query { items: [Item!]! } type Item { a: String! b: Int! }")
+        .sync_resolver("Query", "items", |_| {
+            Ok(Value::List(vec![Value::object([
+                ("a", Value::from("x")),
+                ("b", Value::Int(7)),
+            ])]))
+        })
+        .build()
+        .unwrap();
+
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let mut req = ExecutionRequest::new("{ items { a b } }");
+    // Slot 0: observer across all phases (no field wrapper)
+    req = req.with_instrumentation(Arc::new(RecordingExtension::new(
+        "S0",
+        Arc::clone(&log),
+        false,
+    )));
+    // Slots 1..63: 62 empty-phase no-ops
+    for _ in 1..63 {
+        req = req.with_instrumentation(Arc::new(NoOpEmpty));
+    }
+    // Slot 63 (last bit of u64): observer
+    req = req.with_instrumentation(Arc::new(RecordingExtension::new(
+        "S63",
+        Arc::clone(&log),
+        false,
+    )));
+    // Slot 64 (overflows u64 mask): observer
+    req = req.with_instrumentation(Arc::new(RecordingExtension::new(
+        "S64",
+        Arc::clone(&log),
+        false,
+    )));
+    // Slot 65 (overflows u64 mask): field wrapper
+    req = req.with_instrumentation(Arc::new(RecordingExtension::new(
+        "S65",
+        Arc::clone(&log),
+        true,
+    )));
+    assert_eq!(req.instrumentations.len(), 66);
+
+    let resp = execute(&schema, req).await;
+    assert!(resp.is_ok(), "unexpected errors: {:?}", resp.errors);
+    assert_eq!(
+        resp.data,
+        Some(Value::object([(
+            "items",
+            Value::List(vec![Value::object([
+                ("a", Value::from("x")),
+                ("b", Value::Int(7)),
+            ])])
+        )]))
+    );
+
+    let events = log.lock().unwrap().clone();
+    assert_eq!(
+        &events[0..4],
+        [
+            "S0:req:start",
+            "S63:req:start",
+            "S64:req:start",
+            "S65:req:start"
+        ]
+    );
+    assert_eq!(
+        &events[events.len() - 4..],
+        ["S65:req:end", "S64:req:end", "S63:req:end", "S0:req:end"]
+    );
+    assert!(events.contains(&"S65:field_wrap:before".to_owned()));
+    assert!(events.contains(&"S65:field_wrap:after".to_owned()));
+    assert!(events.contains(&"S64:field:end".to_owned()));
+    assert!(events.contains(&"S0:field:end".to_owned()));
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn wrapped_fields_mixed_sync_async_concurrency_null_bubble_and_onion_order() {
+    struct FieldObserver {
+        name: &'static str,
+        log: Arc<Mutex<Vec<String>>>,
+    }
+    impl Instrumentation for FieldObserver {
+        fn phases(&self) -> InstrumentationPhases {
+            InstrumentationPhases::FIELD
+        }
+        fn on_field_start(
+            &self,
+            ctx: &FieldInstrumentationContext<'_>,
+        ) -> Option<Box<dyn std::any::Any + Send>> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("{}:{}:start", self.name, ctx.response_name));
+            Some(Box::new(self.name))
+        }
+        fn on_field_end(
+            &self,
+            ctx: &FieldInstrumentationContext<'_>,
+            state: Option<Box<dyn std::any::Any + Send>>,
+            res: Result<&Value, &GraphQLError>,
+        ) {
+            let tag = *state.unwrap().downcast::<&'static str>().unwrap();
+            assert_eq!(tag, self.name);
+            let status = if res.is_ok() { "ok" } else { "err" };
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("{}:{}:end:{status}", self.name, ctx.response_name));
+        }
+    }
+
+    struct AsyncWrap {
+        name: &'static str,
+        log: Arc<Mutex<Vec<String>>>,
+    }
+    impl Instrumentation for AsyncWrap {
+        fn phases(&self) -> InstrumentationPhases {
+            InstrumentationPhases::FIELD
+        }
+        fn on_field_start(
+            &self,
+            ctx: &FieldInstrumentationContext<'_>,
+        ) -> Option<Box<dyn std::any::Any + Send>> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("{}:{}:start", self.name, ctx.response_name));
+            Some(Box::new(self.name))
+        }
+        fn on_field_end(
+            &self,
+            ctx: &FieldInstrumentationContext<'_>,
+            state: Option<Box<dyn std::any::Any + Send>>,
+            _res: Result<&Value, &GraphQLError>,
+        ) {
+            let tag = *state.unwrap().downcast::<&'static str>().unwrap();
+            assert_eq!(tag, self.name);
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("{}:{}:end", self.name, ctx.response_name));
+        }
+        fn field_wrapper(&self) -> Option<&dyn FieldWrapper> {
+            Some(self)
+        }
+    }
+    impl FieldWrapper for AsyncWrap {
+        fn wrap_field<'a>(
+            &'a self,
+            ctx: FieldWrapContext<'a>,
+            next: NextField<'a>,
+        ) -> ResolveFuture<'a> {
+            let resp = ctx.response_name;
+            let log = Arc::clone(&self.log);
+            let name = self.name;
+            ResolveFuture::Pending(Box::pin(async move {
+                log.lock().unwrap().push(format!("{name}:{resp}:before"));
+                let res = next.resolve(ctx).await;
+                log.lock().unwrap().push(format!("{name}:{resp}:after"));
+                res
+            }))
+        }
+    }
+
+    struct SyncWrap {
+        name: &'static str,
+        log: Arc<Mutex<Vec<String>>>,
+    }
+    impl Instrumentation for SyncWrap {
+        fn phases(&self) -> InstrumentationPhases {
+            InstrumentationPhases::FIELD
+        }
+        fn on_field_start(
+            &self,
+            ctx: &FieldInstrumentationContext<'_>,
+        ) -> Option<Box<dyn std::any::Any + Send>> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("{}:{}:start", self.name, ctx.response_name));
+            None
+        }
+        fn on_field_end(
+            &self,
+            ctx: &FieldInstrumentationContext<'_>,
+            _state: Option<Box<dyn std::any::Any + Send>>,
+            _res: Result<&Value, &GraphQLError>,
+        ) {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("{}:{}:end", self.name, ctx.response_name));
+        }
+        fn field_wrapper(&self) -> Option<&dyn FieldWrapper> {
+            Some(self)
+        }
+    }
+    impl FieldWrapper for SyncWrap {
+        fn wrap_field<'a>(
+            &'a self,
+            ctx: FieldWrapContext<'a>,
+            next: NextField<'a>,
+        ) -> ResolveFuture<'a> {
+            let resp = ctx.response_name;
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("{}:{resp}:before", self.name));
+            let res = next.resolve(ctx);
+            let log = Arc::clone(&self.log);
+            let name = self.name;
+            res.map(move |r| {
+                log.lock().unwrap().push(format!("{name}:{resp}:after"));
+                r
+            })
+        }
+    }
+
+    // 1. Onion order with [ObserverA, AsyncWrapB, ObserverC, SyncWrapD, ObserverE]
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let schema = SchemaBuilder::new()
+        .add_sdl("type Query { x: String! }")
+        .sync_resolver("Query", "x", |_| Ok(Value::from("ok")))
+        .build()
+        .unwrap();
+    let resp = execute(
+        &schema,
+        ExecutionRequest::new("{ x }")
+            .with_instrumentation(Arc::new(FieldObserver {
+                name: "A",
+                log: Arc::clone(&log),
+            }))
+            .with_instrumentation(Arc::new(AsyncWrap {
+                name: "B",
+                log: Arc::clone(&log),
+            }))
+            .with_instrumentation(Arc::new(FieldObserver {
+                name: "C",
+                log: Arc::clone(&log),
+            }))
+            .with_instrumentation(Arc::new(SyncWrap {
+                name: "D",
+                log: Arc::clone(&log),
+            }))
+            .with_instrumentation(Arc::new(FieldObserver {
+                name: "E",
+                log: Arc::clone(&log),
+            })),
+    )
+    .await;
+    assert!(resp.is_ok());
+    assert_eq!(
+        *log.lock().unwrap(),
+        [
+            "A:x:start",
+            "B:x:start",
+            "B:x:before",
+            "C:x:start",
+            "D:x:start",
+            "D:x:before",
+            "E:x:start",
+            "E:x:end:ok",
+            "D:x:after",
+            "D:x:end",
+            "C:x:end:ok",
+            "B:x:after",
+            "B:x:end",
+            "A:x:end:ok",
+        ]
+    );
+
+    // 2. Concurrent sibling execution + null bubbling + argument error in
+    // `execute_compiled_fields_wrapped`.
+    let arrived = Arc::new(AtomicUsize::new(0));
+    let both_arrived = Arc::new(Notify::new());
+    let a1 = Arc::clone(&arrived);
+    let n1 = Arc::clone(&both_arrived);
+    let a2 = Arc::clone(&arrived);
+    let n2 = Arc::clone(&both_arrived);
+
+    let conc_schema = SchemaBuilder::new()
+        .add_sdl(
+            r"
+            type Query {
+                pair: Pair
+                bad: BadObj
+            }
+            type Pair {
+                first: String!
+                second: String!
+                syncVal: Int!
+                argField(n: Int!): Int
+            }
+            type BadObj {
+                ok: String!
+                boom: String!
+            }
+            ",
+        )
+        .sync_resolver("Query", "pair", |_| {
+            Ok(Value::object([("syncVal", Value::Int(9))]))
+        })
+        .async_resolver("Pair", "first", move |_| {
+            let a = Arc::clone(&a1);
+            let n = Arc::clone(&n1);
+            async move {
+                if a.fetch_add(1, Ordering::SeqCst) == 1 {
+                    n.notify_waiters();
+                } else {
+                    n.notified().await;
+                }
+                Ok(Value::from("one"))
+            }
+        })
+        .async_resolver("Pair", "second", move |_| {
+            let a = Arc::clone(&a2);
+            let n = Arc::clone(&n2);
+            async move {
+                if a.fetch_add(1, Ordering::SeqCst) == 1 {
+                    n.notify_waiters();
+                } else {
+                    n.notified().await;
+                }
+                Ok(Value::from("two"))
+            }
+        })
+        .sync_resolver("Pair", "argField", |ctx| {
+            Ok(ctx.arguments.get("n").cloned().unwrap_or(Value::Null))
+        })
+        .sync_resolver("Query", "bad", |_| {
+            Ok(Value::object([("ok", Value::from("fine"))]))
+        })
+        .sync_resolver("BadObj", "boom", |_| Err(FieldError::new("exploded")))
+        .build()
+        .unwrap();
+
+    let log2 = Arc::new(Mutex::new(Vec::new()));
+    let resp = tokio::time::timeout(
+        Duration::from_secs(2),
+        execute(
+            &conc_schema,
+            ExecutionRequest::new(
+                "query($n: Int!) { pair { first second syncVal argField(n: $n) } bad { ok boom } }",
+            )
+            .variable("n", Value::Int(12))
+            .with_instrumentation(Arc::new(SyncWrap {
+                name: "W",
+                log: Arc::clone(&log2),
+            })),
+        ),
+    )
+    .await
+    .expect("concurrent wrapped siblings must not deadlock");
+
+    assert_eq!(resp.errors.len(), 1);
+    assert_eq!(resp.errors[0].message, "exploded");
+    assert_eq!(
+        resp.data,
+        Some(Value::object([
+            (
+                "pair",
+                Value::object([
+                    ("first", Value::from("one")),
+                    ("second", Value::from("two")),
+                    ("syncVal", Value::Int(9)),
+                    ("argField", Value::Int(12)),
+                ])
+            ),
+            ("bad", Value::Null),
+        ]))
+    );
+}
+
+#[tokio::test]
+async fn incremental_execute_only_and_field_only_phase_isolation() {
+    struct CountPhase {
+        phase: InstrumentationPhases,
+        exec_starts: Arc<AtomicUsize>,
+        exec_ends: Arc<AtomicUsize>,
+        field_starts: Arc<AtomicUsize>,
+        field_ends: Arc<AtomicUsize>,
+    }
+    impl Instrumentation for CountPhase {
+        fn phases(&self) -> InstrumentationPhases {
+            self.phase
+        }
+        fn on_execute_start(&self, _info: &ExecutionInfo<'_>) {
+            self.exec_starts.fetch_add(1, Ordering::SeqCst);
+        }
+        fn on_execute_end(&self, _info: &ExecutionInfo<'_>, _response: &mut ExecutionResponse) {
+            self.exec_ends.fetch_add(1, Ordering::SeqCst);
+        }
+        fn on_field_start(
+            &self,
+            _ctx: &FieldInstrumentationContext<'_>,
+        ) -> Option<Box<dyn std::any::Any + Send>> {
+            self.field_starts.fetch_add(1, Ordering::SeqCst);
+            None
+        }
+        fn on_field_end(
+            &self,
+            _ctx: &FieldInstrumentationContext<'_>,
+            _state: Option<Box<dyn std::any::Any + Send>>,
+            _result: Result<&Value, &GraphQLError>,
+        ) {
+            self.field_ends.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let schema = SchemaBuilder::new()
+        .add_sdl("type Query { fast: String! slow: String! }")
+        .incremental_delivery(true)
+        .sync_resolver("Query", "fast", |_| Ok(Value::from("a")))
+        .sync_resolver("Query", "slow", |_| Ok(Value::from("b")))
+        .build()
+        .unwrap();
+
+    let exec_hook_starts = Arc::new(AtomicUsize::new(0));
+    let exec_hook_ends = Arc::new(AtomicUsize::new(0));
+    let exec_hook_field_starts = Arc::new(AtomicUsize::new(0));
+    let exec_hook_field_ends = Arc::new(AtomicUsize::new(0));
+    let field_hook_exec_starts = Arc::new(AtomicUsize::new(0));
+    let field_hook_exec_ends = Arc::new(AtomicUsize::new(0));
+    let field_hook_starts = Arc::new(AtomicUsize::new(0));
+    let field_hook_ends = Arc::new(AtomicUsize::new(0));
+
+    let req = ExecutionRequest::new("{ fast ... @defer { slow } }")
+        .with_instrumentation(Arc::new(CountPhase {
+            phase: InstrumentationPhases::EXECUTE,
+            exec_starts: Arc::clone(&exec_hook_starts),
+            exec_ends: Arc::clone(&exec_hook_ends),
+            field_starts: Arc::clone(&exec_hook_field_starts),
+            field_ends: Arc::clone(&exec_hook_field_ends),
+        }))
+        .with_instrumentation(Arc::new(CountPhase {
+            phase: InstrumentationPhases::FIELD,
+            exec_starts: Arc::clone(&field_hook_exec_starts),
+            exec_ends: Arc::clone(&field_hook_exec_ends),
+            field_starts: Arc::clone(&field_hook_starts),
+            field_ends: Arc::clone(&field_hook_ends),
+        }));
+
+    let mut stream = execute_incremental(&schema, req).await.unwrap();
+    let mut payloads = 0;
+    while let Some(_resp) = stream.next().await {
+        payloads += 1;
+    }
+    assert!(payloads >= 2);
+    assert_eq!(exec_hook_starts.load(Ordering::SeqCst), 2);
+    assert_eq!(exec_hook_ends.load(Ordering::SeqCst), 2);
+    assert_eq!(exec_hook_field_starts.load(Ordering::SeqCst), 0);
+    assert_eq!(exec_hook_field_ends.load(Ordering::SeqCst), 0);
+    assert_eq!(field_hook_exec_starts.load(Ordering::SeqCst), 0);
+    assert_eq!(field_hook_exec_ends.load(Ordering::SeqCst), 0);
+    assert_eq!(field_hook_starts.load(Ordering::SeqCst), 2);
+    assert_eq!(field_hook_ends.load(Ordering::SeqCst), 2);
 }

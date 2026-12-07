@@ -100,11 +100,13 @@ pub(crate) use plan::Analysis;
 
 use crate::error::GraphQLError;
 use crate::executor::{
-    ExecutionRequest, ExecutionResponse, OperationEnv, ParsedDoc, ValueInput, execute_operation,
-    has_any_field_wrapper, index_fragments, parse_request, prepare_operation,
+    EMPTY_REQUEST_STATES, ExecutionRequest, ExecutionResponse, OperationEnv, ParsedDoc, ValueInput,
+    execute_operation_body, execute_operation_with_phases, has_any_field_callbacks,
+    has_any_field_wrapper, index_fragments, parse_query_uninstrumented, parse_request,
+    prepare_operation,
 };
 use crate::instrumentation::{
-    InstrumentationPhases, OwnedRequestHooks, RequestHooks, RequestStates, active_phases,
+    ExecutionId, InstrumentationPhases, OwnedRequestHooks, PhaseMasks, RequestHooks, RequestStates,
     start_request_mut,
 };
 use crate::map::OrderedMap;
@@ -141,9 +143,96 @@ pub const INCREMENTAL_NOT_FOR_SUBSCRIPTIONS: &str = "The operation is a subscrip
 /// `schema` is `&Schema` (the stream borrows it) or a shared handle such as
 /// `Arc<Schema>` (the stream is `'static`).
 #[allow(clippy::result_large_err, clippy::too_many_lines)]
-pub async fn execute_incremental<'s, S>(
+pub async fn execute_incremental<'s, S>(schema: S, request: ExecutionRequest) -> SubscribeResult<'s>
+where
+    S: Deref<Target = Schema> + Send + Sync + 's,
+{
+    let masks = if request.has_instrumentations() {
+        PhaseMasks::from_slice(request.effective_instrumentations())
+    } else {
+        PhaseMasks::EMPTY
+    };
+    if masks.active.intersects(
+        InstrumentationPhases::REQUEST
+            .union(InstrumentationPhases::EXECUTE)
+            .union(InstrumentationPhases::FIELD),
+    ) {
+        return Box::pin(execute_incremental_instrumented(schema, request, masks)).await;
+    }
+
+    let (document, validated_by) = if masks.active.contains(InstrumentationPhases::PARSE) {
+        parse_request(&schema, &request, &EMPTY_REQUEST_STATES, masks)?
+    } else {
+        (
+            ParsedDoc::Owned(parse_query_uninstrumented(&request.query)?),
+            None,
+        )
+    };
+    let prepared = prepare_operation(
+        &schema,
+        &document,
+        document.as_arc(),
+        Some(&request.query),
+        &request,
+        validated_by,
+        &EMPTY_REQUEST_STATES,
+        masks,
+    )?;
+    if prepared.operation.operation_type == ast::OperationType::Subscription {
+        return Err(ExecutionResponse::from_errors(vec![GraphQLError::new(
+            INCREMENTAL_NOT_FOR_SUBSCRIPTIONS,
+        )]));
+    }
+    if let Some(analysis) = analyse(&schema, &prepared, &request.data) {
+        let index = prepared.index;
+        let variables = prepared.variables;
+        return Ok(response_stream(
+            schema,
+            request,
+            document,
+            index,
+            variables,
+            analysis,
+            RequestStates::EMPTY,
+            PhaseMasks::EMPTY,
+            0,
+        ));
+    }
+    let root_type = schema
+        .root_type(prepared.operation.operation_type)
+        .expect("prepare_operation checked the root type");
+    let env = OperationEnv::uninstrumented(&request);
+    let response = execute_operation_body(
+        &schema,
+        Some(&request.query),
+        prepared.operation,
+        root_type,
+        &prepared.fragments,
+        &prepared.variables,
+        &env,
+        ValueInput::Borrowed(&request.root_value),
+        ExecutionId::NONE,
+        false,
+        false,
+        false,
+        0,
+        0,
+    )
+    .await;
+    if response.data.is_some() {
+        Ok(ResponseStream::once(response))
+    } else {
+        Err(response)
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::result_large_err, clippy::too_many_lines)]
+async fn execute_incremental_instrumented<'s, S>(
     schema: S,
     mut request: ExecutionRequest,
+    masks: PhaseMasks,
 ) -> SubscribeResult<'s>
 where
     S: Deref<Target = Schema> + Send + Sync + 's,
@@ -159,12 +248,10 @@ where
         Error(ExecutionResponse),
     }
 
-    let has_request = request.has_instrumentations()
-        && active_phases(request.effective_instrumentations())
-            .contains(InstrumentationPhases::REQUEST);
+    let has_request = masks.active.contains(InstrumentationPhases::REQUEST);
     let mut states = RequestStates::EMPTY;
     let started = if has_request {
-        match start_request_mut(&schema, &mut request, &mut states) {
+        match start_request_mut(&schema, &mut request, &mut states, masks.request) {
             Ok(started) => started,
             Err(response) => {
                 return if response.data.is_some() {
@@ -177,8 +264,14 @@ where
     } else {
         0
     };
+    let effective_masks = if has_request {
+        masks.filter_by_states(request.effective_instrumentations(), &states)
+    } else {
+        masks
+    };
     let has_active_request = has_request
-        && crate::instrumentation::active_phases_for(request.effective_instrumentations(), &states)
+        && effective_masks
+            .active
             .contains(InstrumentationPhases::REQUEST);
 
     let branch = {
@@ -189,11 +282,12 @@ where
                 &request.extensions,
                 request.effective_instrumentations(),
                 &states,
+                effective_masks.request,
                 started,
             )
         });
 
-        match parse_request(&schema, &request, &states) {
+        match parse_request(&schema, &request, &states, effective_masks) {
             Err(mut response) => {
                 if let Some(h) = request_hooks {
                     h.finish(Some(&mut response));
@@ -209,6 +303,7 @@ where
                     &request,
                     validated_by,
                     &states,
+                    effective_masks,
                 ) {
                     Err(response) => Err(response),
                     Ok(prepared) => {
@@ -219,8 +314,20 @@ where
                         } else if let Some(analysis) = analyse(&schema, &prepared, &request.data) {
                             Ok((Some((prepared.index, prepared.variables, analysis)), None))
                         } else {
-                            let env = OperationEnv::of(&request, &states);
-                            let response = execute_operation(
+                            let env = OperationEnv {
+                                data: &request.data,
+                                extensions: &request.extensions,
+                                resolvers: request.resolvers.as_deref(),
+                                dispatcher: request.dispatcher.as_ref(),
+                                instrumentations: if effective_masks.active.is_empty() {
+                                    &[]
+                                } else {
+                                    request.effective_instrumentations()
+                                },
+                                request_states: &states,
+                                operation_name: request.operation_name.as_deref(),
+                            };
+                            let response = execute_operation_with_phases(
                                 &schema,
                                 &document,
                                 Some(&request.query),
@@ -229,6 +336,10 @@ where
                                 &prepared.variables,
                                 &env,
                                 ValueInput::Borrowed(&request.root_value),
+                                effective_masks.active,
+                                effective_masks.execute,
+                                effective_masks.field,
+                                effective_masks.field_callbacks,
                             )
                             .await;
                             Ok((None, Some(response)))
@@ -272,7 +383,15 @@ where
             variables,
             analysis,
         } => Ok(response_stream(
-            schema, request, document, index, variables, analysis, states, started,
+            schema,
+            request,
+            document,
+            index,
+            variables,
+            analysis,
+            states,
+            effective_masks,
+            if has_active_request { started } else { 0 },
         )),
         Branch::Single(response) => {
             if response.data.is_some() {
@@ -317,6 +436,7 @@ pub(crate) fn response_stream<'s, S>(
     variables: OrderedMap<String, Value>,
     analysis: Analysis,
     states: RequestStates,
+    masks: PhaseMasks,
     started: usize,
 ) -> ResponseStream<'s>
 where
@@ -344,6 +464,7 @@ where
         extensions,
         owned_instrumentations,
         states,
+        masks.request,
         started,
     );
     let publisher = Box::pin(async move {
@@ -354,19 +475,18 @@ where
             let fragments = index_fragments(&document);
             let probe = owned_hooks.data().get::<__private::IncrementalPathProbe>();
             let raw_insts = owned_hooks.instrumentations();
-            let active = crate::instrumentation::active_phases_for(raw_insts, owned_hooks.states());
-            let instrumentations: &[_] = if !raw_insts.is_empty()
-                && active
-                    .intersects(InstrumentationPhases::EXECUTE.union(InstrumentationPhases::FIELD))
-            {
-                raw_insts
-            } else {
-                &[]
-            };
-            let has_field_hooks = active.contains(InstrumentationPhases::FIELD);
+            let has_execute = masks.active.contains(InstrumentationPhases::EXECUTE);
+            let has_field_hooks = masks.active.contains(InstrumentationPhases::FIELD);
+            let execute_instrumentations: &[_] = if has_execute { raw_insts } else { &[] };
+            let field_instrumentations: &[_] = if has_field_hooks { raw_insts } else { &[] };
             let has_field_callbacks = has_field_hooks
-                && crate::executor::has_any_field_callbacks(instrumentations, owned_hooks.states());
-            let has_field_wrappers = has_any_field_wrapper(instrumentations, owned_hooks.states());
+                && has_any_field_callbacks(
+                    field_instrumentations,
+                    owned_hooks.states(),
+                    masks.field_callbacks,
+                );
+            let has_field_wrappers = has_field_hooks
+                && has_any_field_wrapper(field_instrumentations, owned_hooks.states(), masks.field);
             let op = OpCtx {
                 schema: owned_hooks.schema(),
                 source: Some(&query),
@@ -377,7 +497,11 @@ where
                 data: owned_hooks.data(),
                 extensions: owned_hooks.extensions(),
                 resolvers: resolvers.as_deref(),
-                instrumentations,
+                execute_instrumentations,
+                field_instrumentations,
+                execute_mask: masks.execute,
+                field_mask: masks.field,
+                field_cb_mask: masks.field_callbacks,
                 request_states: owned_hooks.states(),
                 has_field_hooks,
                 has_field_callbacks,

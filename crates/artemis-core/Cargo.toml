@@ -61,3 +61,11 @@ harness = false
 [[bench]]
 name = "sha256"
 harness = false
+
+[[bench]]
+name = "instrumentation"
+harness = false
+
+[[bench]]
+name = "instrumentation_allocs"
+harness = false
