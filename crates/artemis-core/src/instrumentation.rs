@@ -14,6 +14,7 @@ use artemis_parser as ast;
 
 use crate::error::{ErrorLocation, GraphQLError, PathSegment};
 use crate::executor::{ExecutionRequest, ExecutionResponse};
+use crate::local_context::{LocalContext, ResolvedValue};
 use crate::map::OrderedMap;
 use crate::resolver::{BoxFuture, RequestData, ResolveContext, ResolveFuture};
 use crate::subscription::EventStream;
@@ -412,6 +413,7 @@ pub struct FieldInstrumentationContext<'a> {
     /// property lookup or built-in introspection resolvers.
     pub has_custom_resolver: bool,
     pub(crate) data: &'a RequestData,
+    pub(crate) local_context: &'a LocalContext,
     pub(crate) extensions: &'a OrderedMap<String, Value>,
     pub(crate) request_state: Option<&'a (dyn Any + Send + Sync)>,
 }
@@ -421,6 +423,18 @@ impl<'a> FieldInstrumentationContext<'a> {
     #[inline]
     pub const fn data(&self) -> &'a RequestData {
         self.data
+    }
+
+    /// Subtree-scoped local context inherited by this field.
+    #[inline]
+    pub const fn local_context(&self) -> &'a LocalContext {
+        self.local_context
+    }
+
+    /// Look up a subtree-scoped local context value by type.
+    #[inline]
+    pub fn local<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
+        self.local_context.get::<T>()
     }
 
     /// Request-scoped `extensions` map.
@@ -675,6 +689,7 @@ pub struct RequestContext<'a> {
     variables: MutOrCow<'a, OrderedMap<String, Value>>,
     extensions: MutOrCow<'a, OrderedMap<String, Value>>,
     data: MutOrCow<'a, RequestData>,
+    local_context: MutOrCow<'a, LocalContext>,
     validate: MutOrCow<'a, bool>,
     states: RequestStates,
     index: usize,
@@ -695,6 +710,7 @@ impl<'a> RequestContext<'a> {
             variables: MutOrCow::Mut(&mut request.variables),
             extensions: MutOrCow::Mut(&mut request.extensions),
             data: MutOrCow::Mut(&mut request.data),
+            local_context: MutOrCow::Mut(&mut request.local_context),
             validate: MutOrCow::Mut(&mut request.validate),
             states: RequestStates::new_for(total),
             index: 0,
@@ -715,6 +731,7 @@ impl<'a> RequestContext<'a> {
             variables: MutOrCow::Borrowed(&request.variables),
             extensions: MutOrCow::Borrowed(&request.extensions),
             data: MutOrCow::Borrowed(&request.data),
+            local_context: MutOrCow::Borrowed(&request.local_context),
             validate: MutOrCow::Borrowed(&request.validate),
             states: RequestStates::new_for(total),
             index: 0,
@@ -739,16 +756,22 @@ impl<'a> RequestContext<'a> {
             MutOrCow::Owned(v) => Some(v),
             _ => None,
         };
+        let local_context = match self.local_context {
+            MutOrCow::Owned(v) => Some(v),
+            _ => None,
+        };
         let owned = if !matches!(operation_name, OperationNameOverride::Unchanged)
             || variables.is_some()
             || extensions.is_some()
             || data.is_some()
+            || local_context.is_some()
         {
             Some(Box::new(RequestOwnedOverrides {
                 operation_name,
                 variables,
                 extensions,
                 data,
+                local_context,
             }))
         } else {
             None
@@ -846,6 +869,18 @@ impl<'a> RequestContext<'a> {
         self.data.get_mut()
     }
 
+    /// Initial subtree-scoped local context for this request.
+    #[inline]
+    pub fn local_context(&self) -> &LocalContext {
+        self.local_context.get()
+    }
+
+    /// Mutable access to the initial subtree-scoped local context for this request.
+    #[inline]
+    pub fn local_context_mut(&mut self) -> &mut LocalContext {
+        self.local_context.get_mut()
+    }
+
     /// Whether document validation is enabled for this request.
     #[inline]
     pub fn validate(&self) -> bool {
@@ -908,6 +943,7 @@ pub(crate) struct RequestOwnedOverrides {
     pub(crate) variables: Option<OrderedMap<String, Value>>,
     pub(crate) extensions: Option<OrderedMap<String, Value>>,
     pub(crate) data: Option<RequestData>,
+    pub(crate) local_context: Option<LocalContext>,
 }
 
 /// Compact borrowed-or-mutated request fields returned after `on_request_start`
@@ -966,6 +1002,14 @@ impl RequestRefOverrides {
             .as_deref()
             .and_then(|o| o.data.as_ref())
             .unwrap_or(&req.data)
+    }
+
+    #[inline]
+    pub(crate) fn local_context<'a>(&'a self, req: &'a ExecutionRequest) -> &'a LocalContext {
+        self.owned
+            .as_deref()
+            .and_then(|o| o.local_context.as_ref())
+            .unwrap_or(&req.local_context)
     }
 }
 
@@ -2522,8 +2566,9 @@ impl DeferredFieldEnds {
         has_custom_resolver: bool,
         path: &'a [PathSegment],
         data: &'a RequestData,
+        local_context: &'a LocalContext,
         extensions: &'a OrderedMap<String, Value>,
-        res: &Result<Value, crate::error::FieldError>,
+        res: &Result<ResolvedValue, crate::error::FieldError>,
     ) {
         let mut end_ctx = FieldInstrumentationContext {
             execution_id,
@@ -2533,6 +2578,7 @@ impl DeferredFieldEnds {
             path,
             has_custom_resolver,
             data,
+            local_context,
             extensions,
             request_state: None,
         };
@@ -2544,7 +2590,7 @@ impl DeferredFieldEnds {
                 self.start_index,
                 self.entered_end,
                 &mut end_ctx,
-                Ok(val),
+                Ok(&val.value),
             ),
             Err(err) => {
                 let gql_err = err.clone().into_graphql_error(location, path.to_vec());
@@ -2592,6 +2638,7 @@ fn run_field_layer_split<'a>(
     let has_custom_resolver = ctx.has_custom_resolver;
     let path = ctx.resolve.path;
     let data = ctx.resolve.data;
+    let local_context = ctx.resolve.local_context;
     let extensions = ctx.extensions;
     let depth = field_depth_of_path(path);
 
@@ -2603,6 +2650,7 @@ fn run_field_layer_split<'a>(
         path,
         has_custom_resolver,
         data,
+        local_context,
         extensions,
         request_state: None,
     };
@@ -2677,6 +2725,7 @@ fn run_field_layer_split<'a>(
                 has_custom_resolver,
                 path,
                 data,
+                local_context,
                 extensions,
                 &res,
             );
@@ -2732,6 +2781,7 @@ pub(crate) fn run_field_layer<'a>(
     let has_custom_resolver = ctx.has_custom_resolver;
     let path = ctx.resolve.path;
     let data = ctx.resolve.data;
+    let local_context = ctx.resolve.local_context;
     let extensions = ctx.extensions;
 
     let (fut, deferred) = run_field_layer_split(
@@ -2759,6 +2809,7 @@ pub(crate) fn run_field_layer<'a>(
                 has_custom_resolver,
                 path,
                 data,
+                local_context,
                 extensions,
                 &res,
             );

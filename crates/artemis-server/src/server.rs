@@ -5,8 +5,8 @@ use std::sync::{Arc, OnceLock};
 
 use artemis_core::persisted::ServerPersistedResolution;
 use artemis_core::{
-    DocumentCache, ExecutionRequest, ExecutionResponse, Instrumentation, OperationTypes,
-    OrderedMap, PersistedOperations, RequestData, Schema, Value, execute,
+    DocumentCache, ExecutionRequest, ExecutionResponse, Instrumentation, LocalContext,
+    OperationTypes, OrderedMap, PersistedOperations, RequestData, Schema, Value, execute,
 };
 use artemis_federation::SubgraphMetadata;
 
@@ -43,6 +43,9 @@ pub struct Request {
     pub extensions: OrderedMap<String, Value>,
     /// Request-scoped injected values (see [`crate::Ctx::data`]).
     pub data: RequestData,
+    /// Optional initial subtree-scoped local context available at the root of
+    /// execution (see [`crate::Ctx::local`]).
+    pub local_context: LocalContext,
     /// The operation types this request may run (default
     /// [`OperationTypes::ALL`]): an operation of another type is refused
     /// before it is validated or executed, with a request error coded
@@ -68,6 +71,7 @@ impl Request {
             variables: OrderedMap::new(),
             extensions: OrderedMap::new(),
             data: RequestData::new(),
+            local_context: LocalContext::new(),
             allowed_operations: OperationTypes::ALL,
         }
     }
@@ -112,6 +116,26 @@ impl Request {
     /// Attach an already shared request-scoped value.
     pub fn data_arc<T: Send + Sync + 'static>(mut self, value: Arc<T>) -> Self {
         self.data.insert_arc(value);
+        self
+    }
+
+    /// Layer a typed value onto the request's initial subtree-scoped
+    /// [`LocalContext`].
+    pub fn local<T: Send + Sync + 'static>(mut self, value: T) -> Self {
+        self.local_context.insert(value);
+        self
+    }
+
+    /// Layer an already shared `Arc<T>` onto the request's initial
+    /// subtree-scoped [`LocalContext`].
+    pub fn local_arc<T: Send + Sync + 'static>(mut self, value: Arc<T>) -> Self {
+        self.local_context.insert_arc(value);
+        self
+    }
+
+    /// Replace the request's initial subtree-scoped [`LocalContext`].
+    pub fn local_context(mut self, local_context: LocalContext) -> Self {
+        self.local_context = local_context;
         self
     }
 
@@ -407,6 +431,7 @@ impl Server {
             variables,
             extensions,
             mut data,
+            local_context,
             allowed_operations,
         } = request;
         let shared = &self.inner.shared;
@@ -415,6 +440,7 @@ impl Server {
         exec.document_id = document_id;
         exec.operation_name = operation_name;
         exec.variables = variables;
+        exec.local_context = local_context;
         if needs_exec_extensions && !extensions.is_empty() {
             exec.extensions = extensions.clone();
         }

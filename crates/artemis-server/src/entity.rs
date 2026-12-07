@@ -8,13 +8,13 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use artemis_core::{BoxFuture, FieldError, Value};
+use artemis_core::{BoxFuture, FieldError, ResolvedValue, Value};
 use artemis_dataloader::BatchLoader;
 use artemis_federation::{EntityBatchResult, EntityContext, EntityResolver, Representation};
 
 use crate::context::{EntityCtx, Shared};
 use crate::error::{Error, codes};
-use crate::value::IntoValue;
+use crate::local::IntoResolveOutput;
 
 /// One representation at a time, synchronously.
 pub(crate) struct EntityFn<F> {
@@ -25,7 +25,7 @@ pub(crate) struct EntityFn<F> {
 impl<F, T> EntityResolver for EntityFn<F>
 where
     F: Fn(EntityCtx<'_>, Representation) -> Result<T, Error> + Send + Sync,
-    T: IntoValue,
+    T: IntoResolveOutput,
 {
     fn resolve_entities<'a>(
         &'a self,
@@ -36,7 +36,7 @@ where
         let out = representations
             .into_iter()
             .map(|r| match (self.f)(ctx, r) {
-                Ok(v) => Ok(v.into_value()),
+                Ok(v) => Ok(v.into_resolve_output()),
                 Err(e) => Err(self.shared.policy.map(e)),
             })
             .collect();
@@ -55,7 +55,7 @@ impl<F, Fut, T> EntityResolver for EntityAsyncFn<F>
 where
     F: Fn(EntityCtx<'_>, Representation) -> Fut + Send + Sync,
     Fut: Future<Output = Result<T, Error>> + Send + 'static,
-    T: IntoValue + Send + 'static,
+    T: IntoResolveOutput + Send + 'static,
 {
     fn resolve_entities<'a>(
         &'a self,
@@ -73,7 +73,7 @@ where
             Ok(results
                 .into_iter()
                 .map(|r| match r {
-                    Ok(v) => Ok(v.into_value()),
+                    Ok(v) => Ok(v.into_resolve_output()),
                     Err(e) => Err(policy.map(e)),
                 })
                 .collect())
@@ -94,7 +94,7 @@ impl<F, Fut, T, E> EntityResolver for EntityTryAsyncFn<F>
 where
     F: Fn(EntityCtx<'_>, Representation) -> Result<Fut, Error> + Send + Sync,
     Fut: Future<Output = Result<T, E>> + Send + 'static,
-    T: IntoValue + Send + 'static,
+    T: IntoResolveOutput + Send + 'static,
     E: Into<Error>,
 {
     fn resolve_entities<'a>(
@@ -116,7 +116,7 @@ where
             Ok(results
                 .into_iter()
                 .map(|r| match r {
-                    Ok(v) => Ok(v.into_value()),
+                    Ok(v) => Ok(v.into_resolve_output()),
                     Err(e) => Err(policy.map(e)),
                 })
                 .collect())
@@ -182,7 +182,7 @@ impl<F, Fut, T> EntityResolver for EntityBatchFn<F>
 where
     F: Fn(EntityCtx<'_>, Vec<Representation>) -> Fut + Send + Sync,
     Fut: Future<Output = Result<Vec<Result<T, Error>>, Error>> + Send + 'static,
-    T: IntoValue,
+    T: IntoResolveOutput,
 {
     fn resolve_entities<'a>(
         &'a self,
@@ -196,7 +196,7 @@ where
             Ok(items
                 .into_iter()
                 .map(|r| match r {
-                    Ok(v) => Ok(v.into_value()),
+                    Ok(v) => Ok(v.into_resolve_output()),
                     Err(e) => Err(policy.map(e)),
                 })
                 .collect())
@@ -223,7 +223,7 @@ impl<K, L, KF> EntityResolver for LoaderEntity<K, L, KF>
 where
     K: Eq + Hash + Clone + Send + Sync + 'static,
     L: BatchLoader<K> + 'static,
-    L::Value: IntoValue,
+    L::Value: IntoResolveOutput,
     L::Error: Into<Error>,
     KF: Fn(&Representation) -> Option<K> + Send + Sync,
 {
@@ -262,10 +262,10 @@ where
                 .into_iter()
                 .map(|has| {
                     if has {
-                        Ok(values
-                            .next()
-                            .flatten()
-                            .map_or(Value::Null, IntoValue::into_value))
+                        Ok(values.next().flatten().map_or_else(
+                            || ResolvedValue::new(Value::Null),
+                            IntoResolveOutput::into_resolve_output,
+                        ))
                     } else {
                         Err(FieldError::new(format!(
                             "representation of {type_name} does not contain its key fields"

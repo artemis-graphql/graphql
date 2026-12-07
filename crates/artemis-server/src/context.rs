@@ -23,8 +23,8 @@ use std::hash::Hash;
 use std::sync::{Arc, OnceLock};
 
 use artemis_core::{
-    BatchDispatcher, BoxFuture, FieldDef, ObjectType, OrderedMap, PathSegment, RequestData,
-    ResolveContext, Schema, Value,
+    BatchDispatcher, BoxFuture, FieldDef, LocalContext, ObjectType, OrderedMap, PathSegment,
+    RequestData, ResolveContext, Schema, Value,
 };
 use artemis_dataloader::{BatchLoader, DataLoader, LoaderRegistry};
 use artemis_federation::EntityContext;
@@ -133,6 +133,16 @@ fn missing_data<T>() -> Error {
     Error::internal_message(format!(
         "no context value of type `{}` was provided (register it with \
          ServerBuilder::app_data or attach it with Request::data)",
+        type_name::<T>()
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn missing_local<T>() -> Error {
+    Error::internal_message(format!(
+        "no local context value of type `{}` was provided by an ancestor field or request \
+         (attach it with WithLocal::new or Request::local)",
         type_name::<T>()
     ))
 }
@@ -312,6 +322,33 @@ impl<'a> Ctx<'a> {
         lookup_arc::<T>(self.inner.data, &self.shared.app).ok_or_else(missing_data::<T>)
     }
 
+    /// A subtree-scoped local context value of type `T`, inherited from an
+    /// ancestor field returning [`crate::WithLocal`] (or from
+    /// [`crate::Request::local`]).
+    #[inline]
+    pub fn local<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
+        self.inner.local::<T>()
+    }
+
+    /// Like [`Ctx::local`], failing with an internal error when absent.
+    #[inline]
+    pub fn try_local<T: Send + Sync + 'static>(&self) -> Result<&'a T, Error> {
+        self.local::<T>().ok_or_else(missing_local::<T>)
+    }
+
+    /// A subtree-scoped local context value as a shared `Arc<T>` (for moving
+    /// into an async block).
+    #[inline]
+    pub fn local_arc<T: Send + Sync + 'static>(&self) -> Result<Arc<T>, Error> {
+        self.inner.local_arc::<T>().ok_or_else(missing_local::<T>)
+    }
+
+    /// The full subtree-scoped [`LocalContext`] inherited by this field.
+    #[inline]
+    pub const fn local_context(&self) -> &'a LocalContext {
+        self.inner.local_context
+    }
+
     /// This request's dataloader for `L` (a cheap handle that can move into
     /// an async block). Loads it queues are dispatched by the executor once
     /// the current level of resolvers has yielded.
@@ -423,6 +460,30 @@ impl<'a> EntityCtx<'a> {
     #[inline]
     pub fn data_arc<T: Send + Sync + 'static>(&self) -> Result<Arc<T>, Error> {
         lookup_arc::<T>(self.inner.data, &self.shared.app).ok_or_else(missing_data::<T>)
+    }
+
+    /// A subtree-scoped local context value of type `T`.
+    #[inline]
+    pub fn local<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
+        self.inner.local::<T>()
+    }
+
+    /// Like [`EntityCtx::local`], failing with an internal error when absent.
+    #[inline]
+    pub fn try_local<T: Send + Sync + 'static>(&self) -> Result<&'a T, Error> {
+        self.local::<T>().ok_or_else(missing_local::<T>)
+    }
+
+    /// A subtree-scoped local context value as a shared `Arc<T>`.
+    #[inline]
+    pub fn local_arc<T: Send + Sync + 'static>(&self) -> Result<Arc<T>, Error> {
+        self.inner.local_arc::<T>().ok_or_else(missing_local::<T>)
+    }
+
+    /// The full subtree-scoped [`LocalContext`] inherited by `_entities`.
+    #[inline]
+    pub const fn local_context(&self) -> &'a LocalContext {
+        self.inner.local_context
     }
 
     /// This request's dataloader for `L`.

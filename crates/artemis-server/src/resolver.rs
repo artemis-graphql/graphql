@@ -5,12 +5,13 @@ use std::future::Future;
 use std::sync::Arc;
 
 use artemis_core::{
-    FieldError, FieldResolver, ResolveContext, ResolveFuture, Value, default_field_resolver,
+    FieldError, FieldResolver, ResolveContext, ResolveFuture, ResolvedValue, Value,
+    default_field_resolver,
 };
 
 use crate::context::{Ctx, Shared};
 use crate::error::Error;
-use crate::value::IntoValue;
+use crate::local::IntoResolveOutput;
 
 /// A synchronous resolver closure: `Fn(Ctx) -> Result<T, Error>`.
 pub(crate) struct SyncFn<F> {
@@ -21,7 +22,7 @@ pub(crate) struct SyncFn<F> {
 impl<F, T> FieldResolver for SyncFn<F>
 where
     F: Fn(Ctx<'_>) -> Result<T, Error> + Send + Sync,
-    T: IntoValue,
+    T: IntoResolveOutput,
 {
     #[inline]
     fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
@@ -37,12 +38,12 @@ where
 impl<F, T> SyncFn<F>
 where
     F: Fn(Ctx<'_>) -> Result<T, Error> + Send + Sync,
-    T: IntoValue,
+    T: IntoResolveOutput,
 {
     #[inline]
-    fn call(&self, ctx: ResolveContext<'_>) -> Result<Value, FieldError> {
+    fn call(&self, ctx: ResolveContext<'_>) -> Result<ResolvedValue, FieldError> {
         match (self.f)(Ctx::new(ctx, &self.shared)) {
-            Ok(v) => Ok(v.into_value()),
+            Ok(v) => Ok(v.into_resolve_output()),
             Err(e) => Err(self.shared.policy.map(e)),
         }
     }
@@ -59,14 +60,14 @@ impl<F, Fut, T> FieldResolver for AsyncFn<F>
 where
     F: Fn(Ctx<'_>) -> Fut + Send + Sync,
     Fut: Future<Output = Result<T, Error>> + Send + 'static,
-    T: IntoValue,
+    T: IntoResolveOutput,
 {
     fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
         let fut = (self.f)(Ctx::new(ctx, &self.shared));
         let policy = &self.shared.policy;
         ResolveFuture::pending(async move {
             match fut.await {
-                Ok(v) => Ok(v.into_value()),
+                Ok(v) => Ok(v.into_resolve_output()),
                 Err(e) => Err(policy.map(e)),
             }
         })
@@ -77,7 +78,7 @@ where
         let shared = Arc::clone(&self.shared);
         Some(ResolveFuture::pending(async move {
             match fut.await {
-                Ok(v) => Ok(v.into_value()),
+                Ok(v) => Ok(v.into_resolve_output()),
                 Err(e) => Err(shared.policy.map(e)),
             }
         }))
@@ -94,7 +95,7 @@ where
         let policy = &self.shared.policy;
         Some(ResolveFuture::pending(async move {
             match fut.await {
-                Ok(v) => Ok(v.into_value()),
+                Ok(v) => Ok(v.into_resolve_output()),
                 Err(e) => Err(policy.map(e)),
             }
         }))
@@ -117,7 +118,7 @@ impl<F, Fut, T, E> FieldResolver for TryAsyncFn<F>
 where
     F: Fn(Ctx<'_>) -> Result<Fut, Error> + Send + Sync,
     Fut: Future<Output = Result<T, E>> + Send + 'static,
-    T: IntoValue,
+    T: IntoResolveOutput,
     E: Into<Error>,
 {
     fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
@@ -128,7 +129,7 @@ where
         let policy = &self.shared.policy;
         ResolveFuture::pending(async move {
             match fut.await {
-                Ok(v) => Ok(v.into_value()),
+                Ok(v) => Ok(v.into_resolve_output()),
                 Err(e) => Err(policy.map(e.into())),
             }
         })
@@ -142,7 +143,7 @@ where
         let shared = Arc::clone(&self.shared);
         Some(ResolveFuture::pending(async move {
             match fut.await {
-                Ok(v) => Ok(v.into_value()),
+                Ok(v) => Ok(v.into_resolve_output()),
                 Err(e) => Err(shared.policy.map(e.into())),
             }
         }))
@@ -159,7 +160,7 @@ where
         let policy = &self.shared.policy;
         Some(ResolveFuture::pending(async move {
             match fut.await {
-                Ok(v) => Ok(v.into_value()),
+                Ok(v) => Ok(v.into_resolve_output()),
                 Err(e) => Err(policy.map(e.into())),
             }
         }))
@@ -175,12 +176,12 @@ pub struct PropertyResolver;
 impl FieldResolver for PropertyResolver {
     #[inline]
     fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
-        ResolveFuture::Ready(default_field_resolver(ctx.parent, &ctx.field_def.name))
+        ResolveFuture::ready_value(default_field_resolver(ctx.parent, &ctx.field_def.name))
     }
 
     #[inline]
     fn resolve_detached(&self, ctx: ResolveContext<'_>) -> Option<ResolveFuture<'static>> {
-        Some(ResolveFuture::Ready(default_field_resolver(
+        Some(ResolveFuture::ready_value(default_field_resolver(
             ctx.parent,
             &ctx.field_def.name,
         )))
@@ -223,11 +224,6 @@ where
     F: Fn(Result<Value, FieldError>) -> Result<Value, FieldError> + Send + Sync,
 {
     fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
-        match self.inner.resolve(ctx) {
-            ResolveFuture::Ready(r) => ResolveFuture::Ready((self.f)(r)),
-            ResolveFuture::Pending(fut) => {
-                ResolveFuture::pending(async move { (self.f)(fut.await) })
-            }
-        }
+        self.inner.resolve(ctx).map_value(|r| (self.f)(r))
     }
 }

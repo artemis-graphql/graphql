@@ -16,6 +16,7 @@ mod registry;
 mod schema;
 mod types;
 
+pub use artemis_server::{LocalContext, LocalContextUpdate, WithLocal};
 pub use ast_util::{
     DirectiveMeta, FederationVersion, TypeRef, ast_string, parse_const_value, value_to_ast,
 };
@@ -27,8 +28,9 @@ pub use registry::{
 pub use schema::{CodeFirstSchema, CodeFirstSchemaBuilder};
 pub use types::{
     ComplexObject, External, ExternalType, GraphQLType, InputType, ObjectExtension, ObjectType,
-    OutputType, StreamItemOutput, SubscriptionType, input_type_ref, output_type_ref,
-    register_input, register_output,
+    OutputType, ResolverOutput, StreamItemOutput, SubscriptionType, input_type_ref,
+    output_type_ref, register_input, register_output, register_resolver_output,
+    resolver_output_type_ref,
 };
 
 /// Code-first proc macros (`#[object]`, `SimpleObject`, `InputObject`, `Enum`,

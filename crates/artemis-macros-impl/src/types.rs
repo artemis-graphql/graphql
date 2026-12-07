@@ -162,7 +162,12 @@ impl Shape {
                     Self::Option(Box::new(Self::of(inner)))
                 } else if ident == "Vec" {
                     Self::List(Box::new(Self::of(inner)))
-                } else if ident == "Box" || ident == "Arc" || ident == "Rc" || ident == "Cow" {
+                } else if ident == "Box"
+                    || ident == "Arc"
+                    || ident == "Rc"
+                    || ident == "Cow"
+                    || ident == "WithLocal"
+                {
                     Self::of(inner)
                 } else if ident == "Value" || ident == "OrderedMap" {
                     Self::Any

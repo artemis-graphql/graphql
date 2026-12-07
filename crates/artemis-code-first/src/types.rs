@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 use std::marker::PhantomData;
 
-use artemis_server::{Error, FromValue, IntoValue, Value};
+use artemis_server::{Error, FromValue, IntoResolveOutput, IntoValue, Value, WithLocal};
 
 use crate::ast_util::TypeRef;
 use crate::registry::TypeRegistry;
@@ -38,6 +38,17 @@ pub trait GraphQLType {
 /// types, subscription event types, union/interface members).
 pub trait OutputType: GraphQLType + IntoValue {}
 
+/// A Rust return type that may be returned from a field, subscription, or
+/// `@stream` resolver.
+///
+/// Every [`OutputType`] is a [`ResolverOutput`], as is [`WithLocal<T>`] and
+/// common `Option` / `Vec` combinations containing [`WithLocal<T>`] so
+/// resolvers can attach subtree-scoped [`artemis_server::LocalContext`]
+/// without leaking [`WithLocal`] into the generated GraphQL schema.
+pub trait ResolverOutput: GraphQLType + IntoResolveOutput {}
+
+impl<T: OutputType> ResolverOutput for T {}
+
 /// A GraphQL type that may appear in input positions (field arguments, input
 /// object fields).
 pub trait InputType: GraphQLType + FromValue {}
@@ -53,6 +64,20 @@ pub fn register_output<T: OutputType>(registry: &mut TypeRegistry) {
 /// `OutputType` bound).
 #[inline]
 pub fn output_type_ref<T: OutputType>() -> TypeRef {
+    T::type_ref()
+}
+
+/// Register a [`ResolverOutput`] into `registry` (statically checking the
+/// `ResolverOutput` bound).
+#[inline]
+pub fn register_resolver_output<T: ResolverOutput>(registry: &mut TypeRegistry) {
+    T::register(registry);
+}
+
+/// Return the [`TypeRef`] of a [`ResolverOutput`] (statically checking the
+/// `ResolverOutput` bound).
+#[inline]
+pub fn resolver_output_type_ref<T: ResolverOutput>() -> TypeRef {
     T::type_ref()
 }
 
@@ -110,7 +135,7 @@ pub trait SubscriptionType: GraphQLType {
 }
 
 /// Helper trait for extracting the GraphQL output type from a `Stream::Item`
-/// (either an infallible `T: OutputType` or a fallible `Result<T, E>`).
+/// (either an infallible `T: ResolverOutput` or a fallible `Result<T, E>`).
 pub trait StreamItemOutput {
     /// The GraphQL type reference of one yielded item.
     fn item_type_ref() -> TypeRef;
@@ -119,7 +144,7 @@ pub trait StreamItemOutput {
     fn register_item(registry: &mut TypeRegistry);
 }
 
-impl<T: OutputType> StreamItemOutput for T {
+impl<T: ResolverOutput> StreamItemOutput for T {
     fn item_type_ref() -> TypeRef {
         T::type_ref()
     }
@@ -129,7 +154,7 @@ impl<T: OutputType> StreamItemOutput for T {
     }
 }
 
-impl<T: OutputType, E> StreamItemOutput for Result<T, E> {
+impl<T: ResolverOutput, E> StreamItemOutput for Result<T, E> {
     fn item_type_ref() -> TypeRef {
         T::type_ref()
     }
@@ -326,3 +351,26 @@ impl<T: GraphQLType> GraphQLType for Box<T> {
 
 impl<T: OutputType> OutputType for Box<T> where Box<T>: IntoValue {}
 impl<T: InputType> InputType for Box<T> where Box<T>: FromValue {}
+
+impl<T: GraphQLType> GraphQLType for WithLocal<T> {
+    fn type_name() -> Cow<'static, str> {
+        T::type_name()
+    }
+
+    fn type_ref() -> TypeRef {
+        T::type_ref()
+    }
+
+    fn register(registry: &mut TypeRegistry) {
+        T::register(registry);
+    }
+}
+
+impl<T: ResolverOutput> ResolverOutput for WithLocal<T> {}
+impl<T: ResolverOutput> ResolverOutput for Option<WithLocal<T>> {}
+impl<T: ResolverOutput> ResolverOutput for Vec<WithLocal<T>> {}
+impl<T: ResolverOutput> ResolverOutput for Option<Vec<WithLocal<T>>> {}
+impl<T: ResolverOutput> ResolverOutput for Vec<Option<WithLocal<T>>> {}
+impl<T: ResolverOutput> ResolverOutput for Option<Vec<Option<WithLocal<T>>>> {}
+impl<T: ResolverOutput> ResolverOutput for Vec<Vec<WithLocal<T>>> {}
+impl<T: ResolverOutput> ResolverOutput for Option<Vec<Vec<WithLocal<T>>>> {}

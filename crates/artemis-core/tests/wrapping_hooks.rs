@@ -875,13 +875,13 @@ impl FieldWrapper for FieldGuardAndTransform {
         if field_name == "asyncGreeting" {
             return ResolveFuture::pending(async move {
                 let val = next.resolve(ctx).await?;
-                Ok(match val {
+                Ok(val.map_value(|v| match v {
                     Value::String(s) => Value::String(format!("[async:{s}]")),
                     other => other,
-                })
+                }))
             });
         }
-        next.resolve(ctx).map(|res| {
+        next.resolve(ctx).map_value(|res| {
             res.map(|val| match val {
                 Value::String(s) => Value::String(s.to_uppercase()),
                 other => other,
@@ -1005,7 +1005,7 @@ impl FieldWrapper for RecordingExtension {
         self.push("field_wrap:before");
         if self.short_circuit_phase == Some("field") {
             self.push("field_wrap:short_circuit");
-            return ResolveFuture::Ready(Ok(Value::from("short")));
+            return ResolveFuture::ready(Ok(Value::from("short")));
         }
         let log = Arc::clone(&self.log);
         let name = self.name;

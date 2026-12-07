@@ -10,6 +10,8 @@
 //! | `name: T` (no attribute), `#[arg("gqlName")]` | GraphQL argument | `ctx.arg::<T>("name")` |
 //! | `name: T` in `#[entity]`, `#[key("field")]` | representation field | `input_field::<T>(rep.fields(), ..)` |
 //! | `#[data] x: &T` / `Option<&T>` / `Arc<T>` / `Option<Arc<T>>` / `T` / `Option<T>` | app or request data | `ctx.try_data` / `data` / `data_arc` / `.cloned()` |
+//! | `#[local] x: &T` / `Option<&T>` / `Arc<T>` / `Option<Arc<T>>` / `T` / `Option<T>` | subtree local context | `ctx.try_local` / `local` / `local_arc` / `.cloned()` |
+//! | `local: &LocalContext` / `LocalContext` (with or without `#[local]`) | the local context map | `ctx.local_context()` / `.clone()` |
 //! | `x: DataLoader<K, L>`, `#[loader("name")]` | this request's dataloader | `ctx.loader::<K, L>()` |
 //! | `#[parent] p: T`, `#[parent("field")] f: T` | the parent value / one of its fields | `T::from_value(ctx.parent())` / `ctx.parent_as` |
 //! | `ctx: &Ctx<'_>` / `Ctx<'_>`, `ctx: EntityCtx<'_>` | the context itself | — |
@@ -204,6 +206,10 @@ pub(crate) enum Role {
     },
     Representations,
     Data(Box<Data>),
+    Local(Box<Data>),
+    LocalContext {
+        by_ref: bool,
+    },
     Loader {
         key: Box<Type>,
         loader: Box<Type>,
@@ -304,6 +310,8 @@ fn helper_name(attr: &syn::Attribute) -> Option<&'static str> {
         Some("key")
     } else if ident == "data" {
         Some("data")
+    } else if ident == "local" {
+        Some("local")
     } else if ident == "loader" {
         Some("loader")
     } else if ident == "parent" {
@@ -645,6 +653,28 @@ fn role(
                     }
                     Some(Role::Data(Box::new(data)))
                 }
+                "local" => {
+                    errors.take(args.check("#[local]", &[], 0))?;
+                    if let Some(by_ref) = named_or_ref(ty, "LocalContext") {
+                        if is_async && by_ref {
+                            errors.spanned(
+                                ty,
+                                format!("{borrow_hint}: take `LocalContext` by value"),
+                            );
+                            return None;
+                        }
+                        return Some(Role::LocalContext { by_ref });
+                    }
+                    let data = data_form(ty);
+                    if is_async && matches!(data, Data::Ref(_) | Data::OptRef(_)) {
+                        errors.spanned(
+                            ty,
+                            format!("{borrow_hint}: take `Arc<T>` or an owned `T: Clone` instead"),
+                        );
+                        return None;
+                    }
+                    Some(Role::Local(Box::new(data)))
+                }
                 "loader" => {
                     let name = errors.take(args.name("#[loader]"))?;
                     loader(ty, name, errors)
@@ -680,6 +710,13 @@ fn role(
         None => {
             if named_or_ref(ty, "Ctx").is_some() || named_or_ref(ty, "EntityCtx").is_some() {
                 return context(ty, site, is_async, errors);
+            }
+            if let Some(by_ref) = named_or_ref(ty, "LocalContext") {
+                if is_async && by_ref {
+                    errors.spanned(ty, format!("{borrow_hint}: take `LocalContext` by value"));
+                    return None;
+                }
+                return Some(Role::LocalContext { by_ref });
             }
             if is_named(ty, "DataLoader") {
                 return loader(ty, None, errors);
@@ -831,9 +868,12 @@ fn param_kind(p: &Param) -> ParamKind {
         | Role::EntityCtx { .. }
         | Role::Representation { .. }
         | Role::Representations => ParamKind::Direct,
-        Role::Data(d) if matches!(**d, Data::OptRef(_) | Data::OptArc(_) | Data::OptOwned(_)) => {
+        Role::Data(d) | Role::Local(d)
+            if matches!(**d, Data::OptRef(_) | Data::OptArc(_) | Data::OptOwned(_)) =>
+        {
             ParamKind::Local { fallible: false }
         }
+        Role::LocalContext { .. } => ParamKind::Local { fallible: false },
         Role::Parent { field: None } if unwrap_ref(&p.ty).is_some() || is_named(&p.ty, "Value") => {
             ParamKind::Local { fallible: false }
         }
@@ -994,11 +1034,12 @@ fn emit_extraction_expr(g: &Gen<'_>, p: &Param, ctx: &str, rep: &str, out: &mut 
                 emit::group(out, Delimiter::Parenthesis, span, |_| {});
             }
             Data::Owned(t) => {
+                let cs = Span::call_site();
                 emit_method_turbo1(out, ctx, "try_data", t, span, |_| {});
-                emit::punct(out, '.', Spacing::Alone, span);
-                emit::ident(out, "map", span);
-                emit::group(out, Delimiter::Parenthesis, span, |a| {
-                    emit::path(a, &["core", "clone", "Clone", "clone"], span);
+                emit::punct(out, '.', Spacing::Alone, cs);
+                emit::ident(out, "map", cs);
+                emit::group(out, Delimiter::Parenthesis, cs, |a| {
+                    emit::path(a, &["core", "clone", "Clone", "clone"], cs);
                 });
             }
             Data::OptOwned(t) => {
@@ -1008,6 +1049,55 @@ fn emit_extraction_expr(g: &Gen<'_>, p: &Param, ctx: &str, rep: &str, out: &mut 
                 emit::group(out, Delimiter::Parenthesis, span, |_| {});
             }
         },
+        Role::Local(d) => match &**d {
+            Data::Ref(t) => emit_method_turbo1(out, ctx, "try_local", t, span, |_| {}),
+            Data::OptRef(t) => emit_method_turbo1(out, ctx, "local", t, span, |_| {}),
+            Data::Arc(t) => emit_method_turbo1(out, ctx, "local_arc", t, span, |_| {}),
+            Data::OptArc(t) => {
+                emit::ident(out, ctx, span);
+                emit::punct(out, '.', Spacing::Alone, span);
+                emit::ident(out, "local_context", span);
+                emit::group(out, Delimiter::Parenthesis, span, |_| {});
+                emit::punct(out, '.', Spacing::Alone, span);
+                emit::ident(out, "get_arc", span);
+                emit::colon2(out, span);
+                emit::punct(out, '<', Spacing::Alone, span);
+                t.to_tokens(out);
+                emit::punct(out, '>', Spacing::Alone, span);
+                emit::group(out, Delimiter::Parenthesis, span, |_| {});
+            }
+            Data::Owned(t) => {
+                let cs = Span::call_site();
+                emit_method_turbo1(out, ctx, "try_local", t, span, |_| {});
+                emit::punct(out, '.', Spacing::Alone, cs);
+                emit::ident(out, "map", cs);
+                emit::group(out, Delimiter::Parenthesis, cs, |a| {
+                    emit::path(a, &["core", "clone", "Clone", "clone"], cs);
+                });
+            }
+            Data::OptOwned(t) => {
+                emit_method_turbo1(out, ctx, "local", t, span, |_| {});
+                emit::punct(out, '.', Spacing::Alone, span);
+                emit::ident(out, "cloned", span);
+                emit::group(out, Delimiter::Parenthesis, span, |_| {});
+            }
+        },
+        Role::LocalContext { by_ref } => {
+            if *by_ref {
+                emit::ident(out, ctx, span);
+                emit::punct(out, '.', Spacing::Alone, span);
+                emit::ident(out, "local_context", span);
+                emit::group(out, Delimiter::Parenthesis, span, |_| {});
+            } else {
+                emit::path(out, &["core", "clone", "Clone", "clone"], span);
+                emit::group(out, Delimiter::Parenthesis, span, |a| {
+                    emit::ident(a, ctx, span);
+                    emit::punct(a, '.', Spacing::Alone, span);
+                    emit::ident(a, "local_context", span);
+                    emit::group(a, Delimiter::Parenthesis, span, |_| {});
+                });
+            }
+        }
         Role::Loader { key, loader, name } => {
             emit::ident(out, ctx, span);
             emit::punct(out, '.', Spacing::Alone, span);

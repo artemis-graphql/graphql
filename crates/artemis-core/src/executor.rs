@@ -28,6 +28,7 @@ use crate::introspection::{
     IntroFieldOp, IntroObjKind, IntroSchemaObjs, IntrospectionTarget, format_input_default_value,
     resolve_introspection_field,
 };
+use crate::local_context::{LocalContext, LocalContextTree, ResolvedValue};
 use crate::map::OrderedMap;
 use crate::resolver::{
     BoxFuture, FieldResolver, RequestData, ResolveContext, ResolveFuture, ResolverRegistry,
@@ -63,6 +64,9 @@ pub struct ExecutionRequest {
     pub root_value: Value,
     /// Request-scoped context / dependency injection container.
     pub data: RequestData,
+    /// Optional initial subtree-scoped local context available at the root of
+    /// execution (defaults to empty).
+    pub local_context: LocalContext,
     /// Optional per-request resolver overrides (falls back to `schema.resolvers()`).
     pub resolvers: Option<Arc<ResolverRegistry>>,
     /// Optional batch dispatcher hook (e.g. wrapping `artemis_dataloader::LoaderRegistry`).
@@ -233,6 +237,7 @@ impl ExecutionRequest {
             extensions: OrderedMap::new(),
             root_value: Value::Null,
             data: RequestData::new(),
+            local_context: LocalContext::new(),
             resolvers: None,
             dispatcher: None,
             instrumentations: Vec::new(),
@@ -296,6 +301,24 @@ impl ExecutionRequest {
     /// Insert an `Arc`-wrapped request-scoped context value.
     pub fn with_data_arc<T: Send + Sync + 'static>(mut self, value: Arc<T>) -> Self {
         self.data.insert_arc(value);
+        self
+    }
+
+    /// Replace the initial subtree-scoped [`LocalContext`] for this request.
+    pub fn local_context(mut self, local_context: LocalContext) -> Self {
+        self.local_context = local_context;
+        self
+    }
+
+    /// Layer a typed value onto the initial subtree-scoped [`LocalContext`].
+    pub fn with_local<T: Send + Sync + 'static>(mut self, value: T) -> Self {
+        self.local_context.insert(value);
+        self
+    }
+
+    /// Layer an `Arc`-wrapped value onto the initial subtree-scoped [`LocalContext`].
+    pub fn with_local_arc<T: Send + Sync + 'static>(mut self, value: Arc<T>) -> Self {
+        self.local_context.insert_arc(value);
         self
     }
 
@@ -1502,6 +1525,7 @@ pub(crate) struct ExecCtx<'a> {
     pub(crate) fragments: &'a HashMap<String, &'a ast::FragmentDefinition>,
     pub(crate) variables: &'a OrderedMap<String, Value>,
     pub(crate) data: &'a RequestData,
+    pub(crate) root_field_local: Option<&'a LocalContextTree>,
     pub(crate) extensions: &'a OrderedMap<String, Value>,
     pub(crate) request_resolvers: Option<&'a ResolverRegistry>,
     pub(crate) instrumentations: &'a [Arc<dyn Instrumentation>],
@@ -1858,6 +1882,7 @@ async fn execute_instrumented(
                 &request.variables,
                 &request.extensions,
                 &request.data,
+                &request.local_context,
                 &request.root_value,
                 request.resolvers.as_deref(),
                 request.dispatcher.as_ref(),
@@ -1946,6 +1971,7 @@ fn start_execute_document_instrumented<'a>(
             &request.variables,
             &request.extensions,
             &request.data,
+            &request.local_context,
             &request.root_value,
             request.resolvers.as_deref(),
             request.dispatcher.as_ref(),
@@ -2054,6 +2080,7 @@ pub async fn execute_document(
         .expect("prepare_operation checked the root type");
     let env = OperationEnv {
         data,
+        local_context: overrides.local_context(request),
         extensions,
         operation_name,
         ..OperationEnv::uninstrumented(request)
@@ -2109,6 +2136,7 @@ async fn execute_document_instrumented<'a>(
         overrides.variables(request),
         extensions,
         data,
+        overrides.local_context(request),
         &request.root_value,
         request.resolvers.as_deref(),
         request.dispatcher.as_ref(),
@@ -2135,6 +2163,7 @@ async fn execute_document_parts(
     variables: &OrderedMap<String, Value>,
     extensions: &OrderedMap<String, Value>,
     data: &RequestData,
+    local_context: &LocalContext,
     root_value: &Value,
     resolvers: Option<&ResolverRegistry>,
     dispatcher: Option<&Arc<dyn BatchDispatcher>>,
@@ -2176,6 +2205,8 @@ async fn execute_document_parts(
     }
     let env = OperationEnv {
         data,
+        local_context,
+        root_field_local: None,
         extensions,
         resolvers,
         dispatcher,
@@ -2478,6 +2509,8 @@ pub(crate) fn index_fragments(
 /// and instrumentation.
 pub(crate) struct OperationEnv<'a> {
     pub(crate) data: &'a RequestData,
+    pub(crate) local_context: &'a LocalContext,
+    pub(crate) root_field_local: Option<&'a LocalContextTree>,
     pub(crate) extensions: &'a OrderedMap<String, Value>,
     pub(crate) resolvers: Option<&'a ResolverRegistry>,
     pub(crate) dispatcher: Option<&'a Arc<dyn BatchDispatcher>>,
@@ -2490,6 +2523,8 @@ impl<'a> OperationEnv<'a> {
     pub(crate) fn uninstrumented(request: &'a ExecutionRequest) -> Self {
         Self {
             data: &request.data,
+            local_context: &request.local_context,
+            root_field_local: None,
             extensions: &request.extensions,
             resolvers: request.resolvers.as_deref(),
             dispatcher: request.dispatcher.as_ref(),
@@ -2742,6 +2777,7 @@ pub(crate) async fn execute_operation_body<'a>(
         fragments,
         variables,
         data: env.data,
+        root_field_local: env.root_field_local,
         extensions: env.extensions,
         request_resolvers: env.resolvers,
         instrumentations: env.instrumentations,
@@ -2767,6 +2803,7 @@ pub(crate) async fn execute_operation_body<'a>(
                 root_value,
                 &[&operation.selection_set],
                 &mut path,
+                env.local_context,
                 serial,
             )
         } else {
@@ -2777,6 +2814,7 @@ pub(crate) async fn execute_operation_body<'a>(
                 root_value,
                 &[&operation.selection_set],
                 &mut path,
+                env.local_context,
                 serial,
             )
         };
@@ -3415,7 +3453,7 @@ enum FieldStep<'a> {
 
 /// Unboxed continuation state for a detached async resolver future.
 struct PendingDetachedField<'a> {
-    fut: BoxFuture<'a, Result<Value, crate::error::FieldError>>,
+    fut: BoxFuture<'a, Result<ResolvedValue, crate::error::FieldError>>,
     parent_type: &'a ObjectType,
     field_def: &'a FieldDef,
     response_name: &'a str,
@@ -3423,6 +3461,7 @@ struct PendingDetachedField<'a> {
     named_return_type: Option<&'a TypeDef>,
     child_selection: Option<Arc<CompiledSelection<'a>>>,
     path: SavedPath<'a>,
+    local_context: LocalContext,
     inst_states: InstStates,
 }
 
@@ -3440,6 +3479,7 @@ impl<'a> PendingDetachedField<'a> {
                 self.named_return_type,
                 self.child_selection.as_deref(),
                 self.path,
+                &self.local_context,
                 self.inst_states,
                 resolved,
             )
@@ -3637,6 +3677,7 @@ fn execute_selection_set_step<'a>(
     parent_value: ValueInput<'_>,
     selection_sets: &[&'a ast::SelectionSet],
     path: &mut ExecPath<'_, '_, 'a>,
+    local: &LocalContext,
     serial: bool,
 ) -> StepResult<'a, Result<Value, NullBubble>> {
     // Fast path for a single-field selection set with no directives (e.g. `detail { label }`):
@@ -3673,6 +3714,7 @@ fn execute_selection_set_step<'a>(
             all_leaves,
             &mut [],
             path,
+            local,
             serial,
         );
     }
@@ -3689,6 +3731,7 @@ fn execute_selection_set_step<'a>(
         all_leaves,
         &mut [],
         path,
+        local,
         serial,
     )
 }
@@ -3703,6 +3746,7 @@ fn execute_compiled_fields_step<'a>(
     all_leaves: bool,
     hints: &mut [usize],
     path: &mut ExecPath<'_, '_, 'a>,
+    local: &LocalContext,
     serial: bool,
 ) -> StepResult<'a, Result<Value, NullBubble>> {
     if !serial {
@@ -3714,6 +3758,7 @@ fn execute_compiled_fields_step<'a>(
                     parent_value,
                     collected,
                     path,
+                    local,
                 );
             }
         } else if let ValueInput::Owned(Value::Object(parent_map)) = parent_value {
@@ -3736,6 +3781,7 @@ fn execute_compiled_fields_step<'a>(
                         collected,
                         hints,
                         path,
+                        local,
                     );
                 }
                 OwnedParentMode::AllDefaultWithTypename => {
@@ -3746,6 +3792,7 @@ fn execute_compiled_fields_step<'a>(
                         collected,
                         hints,
                         path,
+                        local,
                     );
                 }
                 OwnedParentMode::HybridCustomAndDefault if !ctx.has_field_hooks => {
@@ -3756,6 +3803,7 @@ fn execute_compiled_fields_step<'a>(
                         collected,
                         hints,
                         path,
+                        local,
                     );
                 }
                 OwnedParentMode::BorrowedOnly | OwnedParentMode::HybridCustomAndDefault => {
@@ -3765,6 +3813,7 @@ fn execute_compiled_fields_step<'a>(
                         &Value::Object(parent_map),
                         collected,
                         path,
+                        local,
                         false,
                     );
                 }
@@ -3778,6 +3827,7 @@ fn execute_compiled_fields_step<'a>(
         parent_value.as_ref(),
         collected,
         path,
+        local,
         serial,
     )
 }
@@ -3789,6 +3839,7 @@ fn execute_compiled_fields_borrowed<'a>(
     parent_value: &Value,
     collected: &[CollectedField<'a>],
     path: &mut ExecPath<'_, '_, 'a>,
+    local: &LocalContext,
     serial: bool,
 ) -> StepResult<'a, Result<Value, NullBubble>> {
     if serial || collected.len() <= 1 {
@@ -3802,6 +3853,7 @@ fn execute_compiled_fields_borrowed<'a>(
                     parent_value,
                     cf,
                     field_path,
+                    local,
                     &mut detached_slot,
                 )
             });
@@ -3832,6 +3884,7 @@ fn execute_compiled_fields_borrowed<'a>(
                                 pd.named_return_type,
                                 pd.child_selection.as_deref(),
                                 pd.path,
+                                &pd.local_context,
                                 pd.inst_states,
                                 resolved,
                             )
@@ -3856,6 +3909,7 @@ fn execute_compiled_fields_borrowed<'a>(
                         response_name,
                         result_map,
                         path,
+                        local,
                         fut,
                     );
                 }
@@ -3883,6 +3937,7 @@ fn execute_compiled_fields_borrowed<'a>(
                         response_name,
                         result_map,
                         path,
+                        local,
                         fut,
                     );
                 }
@@ -3907,7 +3962,7 @@ fn execute_compiled_fields_borrowed<'a>(
             } else {
                 &mut step_detached
             };
-            execute_field_step(ctx, object_type, parent_value, cf, field_path, slot)
+            execute_field_step(ctx, object_type, parent_value, cf, field_path, local, slot)
         });
         match step {
             FieldStep::Ready(FieldOutcome::Value(val)) => {
@@ -3959,6 +4014,7 @@ fn continue_serial_pending<'a>(
     response_name: &'a str,
     mut result_map: OrderedMap<String, Value>,
     path: &ExecPath<'_, '_, 'a>,
+    local: &LocalContext,
     fut: BoxFuture<'a, FieldOutcome>,
 ) -> StepResult<'a, Result<Value, NullBubble>> {
     let remaining: Vec<OwnedCollectedField<'a>> = collected[(idx + 1)..]
@@ -3966,6 +4022,7 @@ fn continue_serial_pending<'a>(
         .map(OwnedCollectedField::from_ref)
         .collect();
     let owned_parent = parent_value.clone();
+    let owned_local = local.clone();
     let saved_path = path.to_saved();
     StepResult::Pending(Box::pin(async move {
         match fut.await {
@@ -3987,6 +4044,7 @@ fn continue_serial_pending<'a>(
                         &owned_parent,
                         &rem_cf,
                         fp,
+                        &owned_local,
                         &mut detached_slot,
                     )
                 })
@@ -4008,6 +4066,7 @@ fn continue_serial_pending<'a>(
                         pd.named_return_type,
                         pd.child_selection.as_deref(),
                         pd.path,
+                        &pd.local_context,
                         pd.inst_states,
                         resolved,
                     )
@@ -4329,6 +4388,7 @@ fn execute_compiled_fields_owned<'a, const HAS_TYPENAME: bool>(
     collected: &[CollectedField<'a>],
     hints: &mut [usize],
     path: &mut ExecPath<'_, '_, 'a>,
+    local: &LocalContext,
 ) -> StepResult<'a, Result<Value, NullBubble>> {
     let has_inst = ctx.has_field_callbacks;
     let mut raw = parent_map.into_entries();
@@ -4410,6 +4470,7 @@ fn execute_compiled_fields_owned<'a, const HAS_TYPENAME: bool>(
                     path: p.as_ref(),
                     has_custom_resolver: false,
                     data: ctx.data,
+                    local_context: local,
                     extensions: ctx.extensions,
                     request_state: None,
                 };
@@ -4422,14 +4483,20 @@ fn execute_compiled_fields_owned<'a, const HAS_TYPENAME: bool>(
             } else {
                 InstStates::None
             };
+            let local_tree = if field_path.field_depth() == 1 {
+                ctx.root_field_local.cloned().map(Box::new)
+            } else {
+                None
+            };
             finish_resolved_value_step(
                 ctx,
                 object_type,
                 field_def,
                 cf,
                 field_path,
+                local,
                 inst_states,
-                Ok(ValueInput::Owned(raw_val)),
+                Ok((ValueInput::Owned(raw_val), local_tree)),
             )
         });
         match step {
@@ -4476,6 +4543,7 @@ fn execute_compiled_fields_hybrid_owned<'a>(
     collected: &[CollectedField<'a>],
     hints: &mut [usize],
     path: &mut ExecPath<'_, '_, 'a>,
+    local: &LocalContext,
 ) -> StepResult<'a, Result<Value, NullBubble>> {
     let parent_val = Value::Object(parent_map);
     let mut custom_results = HybridResults::None;
@@ -4533,6 +4601,7 @@ fn execute_compiled_fields_hybrid_owned<'a>(
                 variables: ctx.variables,
                 path: p_cow.as_ref(),
                 data: ctx.data,
+                local_context: local,
                 operation: ctx.operation,
                 fragments: ctx.fragments,
                 errors: &ctx.errors,
@@ -4546,8 +4615,9 @@ fn execute_compiled_fields_hybrid_owned<'a>(
                         field_def,
                         cf,
                         field_path,
+                        local,
                         InstStates::None,
-                        res.map(ValueInput::Owned),
+                        res.map(|rv| (ValueInput::Owned(rv.value), rv.local_context)),
                     ) {
                         StepResult::Ready(o) => {
                             if matches!(o, FieldOutcome::NullBubble) {
@@ -4567,6 +4637,7 @@ fn execute_compiled_fields_hybrid_owned<'a>(
                             named_return_type: cf.named_return_type,
                             child_selection: cf.child_selection.clone(),
                             path: field_path.to_saved(),
+                            local_context: local.clone(),
                             inst_states: InstStates::None,
                         };
                         if single_detached.is_none() {
@@ -4579,6 +4650,7 @@ fn execute_compiled_fields_hybrid_owned<'a>(
                 }
             } else {
                 let owned_parent = parent_val.clone();
+                let owned_local = local.clone();
                 let owned_path = p_cow.into_owned();
                 let saved_path = field_path.to_saved();
                 let owned_nodes = cf.nodes.clone_ref();
@@ -4598,6 +4670,7 @@ fn execute_compiled_fields_hybrid_owned<'a>(
                         variables: ctx.variables,
                         path: &owned_path,
                         data: ctx.data,
+                        local_context: &owned_local,
                         operation: ctx.operation,
                         fragments: ctx.fragments,
                         errors: &ctx.errors,
@@ -4617,6 +4690,7 @@ fn execute_compiled_fields_hybrid_owned<'a>(
                                 variables: ctx.variables,
                                 path: &owned_path,
                                 data: ctx.data,
+                                local_context: &owned_local,
                                 operation: ctx.operation,
                                 fragments: ctx.fragments,
                                 errors: &ctx.errors,
@@ -4637,6 +4711,7 @@ fn execute_compiled_fields_hybrid_owned<'a>(
                         named_return_type,
                         child_selection.as_deref(),
                         saved_path,
+                        &owned_local,
                         InstStates::None,
                         outcome_res,
                     )
@@ -4756,14 +4831,20 @@ fn execute_compiled_fields_hybrid_owned<'a>(
                     .expect("HybridCustomAndDefault guarantees field_def");
                 let raw_val = std::mem::replace(&mut raw[idx].1, Value::Null);
                 let step = path.with_field(cf.response_name, |field_path| {
+                    let local_tree = if field_path.field_depth() == 1 {
+                        ctx.root_field_local.cloned().map(Box::new)
+                    } else {
+                        None
+                    };
                     finish_resolved_value_step(
                         ctx,
                         object_type,
                         field_def,
                         cf,
                         field_path,
+                        local,
                         InstStates::None,
-                        Ok(ValueInput::Owned(raw_val)),
+                        Ok((ValueInput::Owned(raw_val), local_tree)),
                     )
                 });
                 match step {
@@ -4904,6 +4985,7 @@ fn finalize_pending_object_results<'a>(
                     pd.named_return_type,
                     pd.child_selection.as_deref(),
                     pd.path,
+                    &pd.local_context,
                     pd.inst_states,
                     resolved,
                 )
@@ -4964,6 +5046,7 @@ fn execute_field_step<'a>(
     parent_value: &Value,
     cf: &CollectedField<'a>,
     path: &mut ExecPath<'_, '_, 'a>,
+    local: &LocalContext,
     detached_out: &mut Option<PendingDetachedField<'a>>,
 ) -> FieldStep<'a> {
     let Some(field_def) = cf.field_def else {
@@ -5065,6 +5148,7 @@ fn execute_field_step<'a>(
             field_def,
             arguments,
             path,
+            local,
         );
     }
 
@@ -5079,6 +5163,7 @@ fn execute_field_step<'a>(
             path: p.as_ref(),
             has_custom_resolver,
             data: ctx.data,
+            local_context: local,
             extensions: ctx.extensions,
             request_state: None,
         };
@@ -5108,8 +5193,9 @@ fn execute_field_step<'a>(
             field_def,
             cf,
             path,
+            local,
             inst_states,
-            Ok(ValueInput::Owned(intro_val)),
+            Ok((ValueInput::Owned(intro_val), None)),
         ) {
             StepResult::Ready(o) => FieldStep::Ready(o),
             StepResult::Pending(f) => FieldStep::PendingFuture(f),
@@ -5130,6 +5216,7 @@ fn execute_field_step<'a>(
             variables: ctx.variables,
             path: p_cow.as_ref(),
             data: ctx.data,
+            local_context: local,
             operation: ctx.operation,
             fragments: ctx.fragments,
             errors: &ctx.errors,
@@ -5144,8 +5231,9 @@ fn execute_field_step<'a>(
                         field_def,
                         cf,
                         path,
+                        local,
                         inst_states,
-                        res.map(ValueInput::Owned),
+                        res.map(|rv| (ValueInput::Owned(rv.value), rv.local_context)),
                     ) {
                         StepResult::Ready(o) => FieldStep::Ready(o),
                         StepResult::Pending(f) => FieldStep::PendingFuture(f),
@@ -5161,6 +5249,7 @@ fn execute_field_step<'a>(
                         named_return_type: cf.named_return_type,
                         child_selection: cf.child_selection.clone(),
                         path: path.to_saved(),
+                        local_context: local.clone(),
                         inst_states,
                     });
                     return FieldStep::PendingDetached;
@@ -5171,6 +5260,7 @@ fn execute_field_step<'a>(
         // Fallback for custom `FieldResolver` implementations whose `resolve()` future
         // may borrow from `ResolveContext` (e.g. `parent`, `arguments`, `path`).
         let owned_parent = parent_value.clone();
+        let owned_local = local.clone();
         let owned_path = p_cow.into_owned();
         let saved_path = path.to_saved();
         let owned_nodes = cf.nodes.clone_ref();
@@ -5188,6 +5278,7 @@ fn execute_field_step<'a>(
                 variables: ctx.variables,
                 path: &owned_path,
                 data: ctx.data,
+                local_context: &owned_local,
                 operation: ctx.operation,
                 fragments: ctx.fragments,
                 errors: &ctx.errors,
@@ -5207,6 +5298,7 @@ fn execute_field_step<'a>(
                         variables: ctx.variables,
                         path: &owned_path,
                         data: ctx.data,
+                        local_context: &owned_local,
                         operation: ctx.operation,
                         fragments: ctx.fragments,
                         errors: &ctx.errors,
@@ -5227,6 +5319,7 @@ fn execute_field_step<'a>(
                 named_return_type,
                 child_selection.as_deref(),
                 saved_path,
+                &owned_local,
                 inst_states,
                 resolved,
             )
@@ -5239,14 +5332,20 @@ fn execute_field_step<'a>(
         Value::Object(map) => map.get(field_name).unwrap_or(&NULL_VALUE),
         _ => &NULL_VALUE,
     };
+    let local_tree = if path.field_depth() == 1 {
+        ctx.root_field_local.cloned().map(Box::new)
+    } else {
+        None
+    };
     match finish_resolved_value_step(
         ctx,
         parent_type,
         field_def,
         cf,
         path,
+        local,
         inst_states,
-        Ok(ValueInput::Borrowed(borrowed)),
+        Ok((ValueInput::Borrowed(borrowed), local_tree)),
     ) {
         StepResult::Ready(o) => FieldStep::Ready(o),
         StepResult::Pending(f) => FieldStep::PendingFuture(f),
@@ -5257,6 +5356,7 @@ struct WrappedFieldBase<'a> {
     field_name: &'a str,
     is_introspection: bool,
     resolver: Option<&'a Arc<dyn FieldResolver>>,
+    root_field_local: Option<&'a LocalContextTree>,
 }
 
 impl<'b, 'a: 'b> DynFieldBase<'b> for WrappedFieldBase<'a> {
@@ -5270,15 +5370,20 @@ impl<'b, 'a: 'b> DynFieldBase<'b> for WrappedFieldBase<'a> {
                 wctx.resolve.arguments,
             )
         {
-            return ResolveFuture::Ready(Ok(intro_val));
+            return ResolveFuture::ready_value(Ok(intro_val));
         }
         if let Some(resolver) = self.resolver {
             return resolver.resolve(wctx.resolve);
         }
-        ResolveFuture::Ready(crate::resolver::default_field_resolver(
-            wctx.resolve.parent,
-            self.field_name,
-        ))
+        let local_tree = if wctx.resolve.path.len() == 1 {
+            self.root_field_local.cloned().map(Box::new)
+        } else {
+            None
+        };
+        ResolveFuture::Ready(
+            crate::resolver::default_field_resolver(wctx.resolve.parent, self.field_name)
+                .map(|v| ResolvedValue::with_tree(v, local_tree)),
+        )
     }
 }
 
@@ -5320,11 +5425,13 @@ fn execute_compiled_fields_wrapped<'a>(
     parent_value: ValueInput<'_>,
     collected: &[CollectedField<'a>],
     path: &ExecPath<'_, '_, 'a>,
+    local: &LocalContext,
 ) -> StepResult<'a, Result<Value, NullBubble>> {
     let parent_val = match parent_value {
         ValueInput::Owned(v) => v,
         ValueInput::Borrowed(v) => v.clone(),
     };
+    let owned_local = local.clone();
     let saved_parent_path = path.to_saved();
     let parent_borrowed = saved_parent_path.as_slice();
     let stride = parent_borrowed.len() + 1;
@@ -5358,6 +5465,7 @@ fn execute_compiled_fields_wrapped<'a>(
                 field_name: cf.field_name,
                 is_introspection: cf.is_introspection,
                 resolver: cf.resolver,
+                root_field_local: ctx.root_field_local,
             },
         });
     }
@@ -5411,8 +5519,9 @@ fn execute_compiled_fields_wrapped<'a>(
         let mut pending_resolve_meta: Vec<(usize, usize, Option<PendingFieldEnd<'a>>)> = Vec::new();
 
         let resolved_vals = {
-            let mut pending_resolves: Vec<BoxFuture<'_, Result<Value, crate::error::FieldError>>> =
-                Vec::new();
+            let mut pending_resolves: Vec<
+                BoxFuture<'_, Result<ResolvedValue, crate::error::FieldError>>,
+            > = Vec::new();
 
             for (idx, entry) in entries.iter_mut().enumerate() {
                 let Some(field_def) = entry.field_def else {
@@ -5442,6 +5551,7 @@ fn execute_compiled_fields_wrapped<'a>(
                     variables: ctx.variables,
                     path: field_path_slice,
                     data: ctx.data,
+                    local_context: &owned_local,
                     operation: ctx.operation,
                     fragments: ctx.fragments,
                     errors: &ctx.errors,
@@ -5464,12 +5574,12 @@ fn execute_compiled_fields_wrapped<'a>(
                     wrap_ctx,
                     &mut entry.base,
                 ) {
-                    (ResolveFuture::Ready(Ok(raw_val)), _)
+                    (ResolveFuture::Ready(Ok(rv)), _)
                         if !matches!(entry.leaf_kind, LeafKind::NotLeaf)
-                            && is_valid_leaf_fast(entry.leaf_kind, &raw_val) =>
+                            && is_valid_leaf_fast(entry.leaf_kind, &rv.value) =>
                     {
                         if !bubbled {
-                            result_map.push_unique(entry.response_name.to_owned(), raw_val);
+                            result_map.push_unique(entry.response_name.to_owned(), rv.value);
                         }
                     }
                     (ResolveFuture::Ready(res), _) => {
@@ -5487,6 +5597,7 @@ fn execute_compiled_fields_wrapped<'a>(
                             entry.child_selection.as_deref(),
                             entry.location,
                             &mut field_path,
+                            &owned_local,
                             res,
                         );
                         match step {
@@ -5538,27 +5649,29 @@ fn execute_compiled_fields_wrapped<'a>(
             // completes that field's resolver: a field's end is observed when
             // it completes, not when its slowest sibling does
             // (tests/field_end_states.rs).
-            let mut end_field = |i: usize, res: &Result<Value, crate::error::FieldError>| {
-                let (_, idx, end) = &mut pending_resolve_meta[i];
-                if let Some(end) = end.take() {
-                    let field_path_slice = &flat_paths[*idx * stride..(*idx + 1) * stride];
-                    end.ends.finish(
-                        ctx.instrumentations,
-                        ctx.request_states,
-                        ctx.field_cb_mask,
-                        end.location,
-                        ctx.execution_id,
-                        object_type,
-                        end.field_def,
-                        end.response_name,
-                        end.has_custom_resolver,
-                        field_path_slice,
-                        ctx.data,
-                        ctx.extensions,
-                        res,
-                    );
-                }
-            };
+            let mut end_field =
+                |i: usize, res: &Result<ResolvedValue, crate::error::FieldError>| {
+                    let (_, idx, end) = &mut pending_resolve_meta[i];
+                    if let Some(end) = end.take() {
+                        let field_path_slice = &flat_paths[*idx * stride..(*idx + 1) * stride];
+                        end.ends.finish(
+                            ctx.instrumentations,
+                            ctx.request_states,
+                            ctx.field_cb_mask,
+                            end.location,
+                            ctx.execution_id,
+                            object_type,
+                            end.field_def,
+                            end.response_name,
+                            end.has_custom_resolver,
+                            field_path_slice,
+                            ctx.data,
+                            &owned_local,
+                            ctx.extensions,
+                            res,
+                        );
+                    }
+                };
             if pending_resolves.is_empty() {
                 Vec::new()
             } else if pending_comps.is_empty() {
@@ -5614,12 +5727,12 @@ fn execute_compiled_fields_wrapped<'a>(
             let entry = &entries[idx];
             let field_def = entry.field_def.expect("checked above");
             match res {
-                Ok(raw_val)
+                Ok(rv)
                     if !matches!(entry.leaf_kind, LeafKind::NotLeaf)
-                        && is_valid_leaf_fast(entry.leaf_kind, &raw_val) =>
+                        && is_valid_leaf_fast(entry.leaf_kind, &rv.value) =>
                 {
                     if !bubbled && slot_idx != DISCARDED_SLOT {
-                        result_map.set_value_at(slot_idx, raw_val);
+                        result_map.set_value_at(slot_idx, rv.value);
                     }
                 }
                 res => {
@@ -5637,6 +5750,7 @@ fn execute_compiled_fields_wrapped<'a>(
                         entry.child_selection.as_deref(),
                         entry.location,
                         &mut field_path,
+                        &owned_local,
                         res,
                     );
                     match step {
@@ -5693,7 +5807,8 @@ fn complete_wrapped_field_result<'a>(
     precompiled_children: Option<&CompiledSelection<'a>>,
     location: Option<ErrorLocation>,
     path: &mut ExecPath<'_, '_, 'a>,
-    resolved: Result<Value, crate::error::FieldError>,
+    local: &LocalContext,
+    resolved: Result<ResolvedValue, crate::error::FieldError>,
 ) -> StepResult<'a, FieldOutcome> {
     let field_node = nodes.first();
     match resolved {
@@ -5706,7 +5821,10 @@ fn complete_wrapped_field_result<'a>(
                 FieldOutcome::Value(Value::Null)
             })
         }
-        Ok(raw_value) => {
+        Ok(ResolvedValue {
+            value: raw_value,
+            local_context: local_tree,
+        }) => {
             if !matches!(leaf_kind, LeafKind::NotLeaf) {
                 if is_valid_leaf_fast(leaf_kind, &raw_value) {
                     return StepResult::Ready(FieldOutcome::Value(raw_value));
@@ -5747,6 +5865,8 @@ fn complete_wrapped_field_result<'a>(
                 named_return_type,
                 precompiled_children,
                 path,
+                local,
+                local_tree,
                 ValueInput::Owned(raw_value),
             ) {
                 StepResult::Ready(Ok(val)) => StepResult::Ready(FieldOutcome::Value(val)),
@@ -5773,11 +5893,13 @@ fn execute_field_wrapped<'a>(
     field_def: &'a FieldDef,
     arguments: OrderedMap<String, Value>,
     path: &ExecPath<'_, '_, 'a>,
+    local: &LocalContext,
 ) -> FieldStep<'a> {
     let field_node = cf.nodes.first();
     let field_name = cf.field_name;
     let response_name = cf.response_name;
     let owned_parent = parent_value.clone();
+    let owned_local = local.clone();
     let owned_path = path.to_vec();
     let saved_path = path.to_saved();
     let owned_nodes = cf.nodes.clone_ref();
@@ -5798,6 +5920,7 @@ fn execute_field_wrapped<'a>(
             variables: ctx.variables,
             path: &owned_path,
             data: ctx.data,
+            local_context: &owned_local,
             operation: ctx.operation,
             fragments: ctx.fragments,
             errors: &ctx.errors,
@@ -5815,6 +5938,7 @@ fn execute_field_wrapped<'a>(
             field_name,
             is_introspection,
             resolver,
+            root_field_local: ctx.root_field_local,
         };
         let (fut, deferred) = run_field_layer_root(
             ctx.instrumentations,
@@ -5839,6 +5963,7 @@ fn execute_field_wrapped<'a>(
                 has_custom_resolver,
                 &owned_path,
                 ctx.data,
+                &owned_local,
                 ctx.extensions,
                 &field_result,
             );
@@ -5853,6 +5978,7 @@ fn execute_field_wrapped<'a>(
             named_return_type,
             child_selection.as_deref(),
             saved_path,
+            &owned_local,
             InstStates::None,
             field_result,
         )
@@ -5867,8 +5993,9 @@ fn finish_resolved_value_step<'a>(
     field_def: &'a FieldDef,
     cf: &CollectedField<'a>,
     path: &mut ExecPath<'_, '_, 'a>,
+    local: &LocalContext,
     inst_states: InstStates,
-    resolved: Result<ValueInput<'_>, crate::error::FieldError>,
+    resolved: Result<(ValueInput<'_>, Option<Box<LocalContextTree>>), crate::error::FieldError>,
 ) -> StepResult<'a, FieldOutcome> {
     let field_node = cf.nodes.first();
     match resolved {
@@ -5884,6 +6011,7 @@ fn finish_resolved_value_step<'a>(
                     path: &gql_err.path,
                     has_custom_resolver: cf.resolver.is_some(),
                     data: ctx.data,
+                    local_context: local,
                     extensions: ctx.extensions,
                     request_state: None,
                 };
@@ -5902,7 +6030,7 @@ fn finish_resolved_value_step<'a>(
                 FieldOutcome::Value(Value::Null)
             })
         }
-        Ok(raw_value) => {
+        Ok((raw_value, local_tree)) => {
             if !matches!(inst_states, InstStates::None) {
                 let p = path.as_cow();
                 let mut inst_ctx = FieldInstrumentationContext {
@@ -5913,6 +6041,7 @@ fn finish_resolved_value_step<'a>(
                     path: p.as_ref(),
                     has_custom_resolver: cf.resolver.is_some(),
                     data: ctx.data,
+                    local_context: local,
                     extensions: ctx.extensions,
                     request_state: None,
                 };
@@ -5978,6 +6107,8 @@ fn finish_resolved_value_step<'a>(
                 cf.named_return_type,
                 precompiled_children,
                 path,
+                local,
+                local_tree,
                 raw_value,
             ) {
                 StepResult::Ready(Ok(val)) => StepResult::Ready(FieldOutcome::Value(val)),
@@ -6004,8 +6135,9 @@ async fn finish_resolved_saved_async<'a>(
     named_return_type: Option<&'a TypeDef>,
     precompiled_children: Option<&CompiledSelection<'a>>,
     saved_path: SavedPath<'a>,
+    local: &LocalContext,
     inst_states: InstStates,
-    resolved: Result<Value, crate::error::FieldError>,
+    resolved: Result<ResolvedValue, crate::error::FieldError>,
 ) -> FieldOutcome {
     let field_node = field_nodes.first();
     match resolved {
@@ -6021,6 +6153,7 @@ async fn finish_resolved_saved_async<'a>(
                     path: &gql_err.path,
                     has_custom_resolver: true,
                     data: ctx.data,
+                    local_context: local,
                     extensions: ctx.extensions,
                     request_state: None,
                 };
@@ -6039,7 +6172,10 @@ async fn finish_resolved_saved_async<'a>(
                 FieldOutcome::Value(Value::Null)
             }
         }
-        Ok(raw_value) => {
+        Ok(ResolvedValue {
+            value: raw_value,
+            local_context: local_tree,
+        }) => {
             if !matches!(inst_states, InstStates::None) {
                 let path_vec = saved_path.to_vec();
                 let mut inst_ctx = FieldInstrumentationContext {
@@ -6050,6 +6186,7 @@ async fn finish_resolved_saved_async<'a>(
                     path: &path_vec,
                     has_custom_resolver: true,
                     data: ctx.data,
+                    local_context: local,
                     extensions: ctx.extensions,
                     request_state: None,
                 };
@@ -6104,6 +6241,8 @@ async fn finish_resolved_saved_async<'a>(
                     named_return_type,
                     precompiled_children,
                     &mut exec_path,
+                    local,
+                    local_tree,
                     ValueInput::Owned(raw_value),
                 )
             } else {
@@ -6117,6 +6256,8 @@ async fn finish_resolved_saved_async<'a>(
                     named_return_type,
                     precompiled_children,
                     &mut exec_path,
+                    local,
+                    local_tree,
                     ValueInput::Owned(raw_value),
                 )
             };
@@ -6161,6 +6302,8 @@ fn complete_value_step<'a>(
     pre_resolved_named: Option<&'a TypeDef>,
     precompiled_children: Option<&CompiledSelection<'a>>,
     path: &mut ExecPath<'_, '_, 'a>,
+    local: &LocalContext,
+    local_tree: Option<Box<LocalContextTree>>,
     result: ValueInput<'_>,
 ) -> StepResult<'a, Result<Value, NullBubble>> {
     if let TypeRef::NonNull(inner) = return_type {
@@ -6183,6 +6326,8 @@ fn complete_value_step<'a>(
             pre_resolved_named,
             precompiled_children,
             path,
+            local,
+            local_tree,
             result,
         );
     }
@@ -6200,6 +6345,8 @@ fn complete_value_step<'a>(
         pre_resolved_named,
         precompiled_children,
         path,
+        local,
+        local_tree,
         result,
     ) {
         StepResult::Ready(Ok(val)) => StepResult::Ready(Ok(val)),
@@ -6226,6 +6373,8 @@ fn complete_non_null_value_step<'a>(
     pre_resolved_named: Option<&'a TypeDef>,
     precompiled_children: Option<&CompiledSelection<'a>>,
     path: &mut ExecPath<'_, '_, 'a>,
+    local: &LocalContext,
+    local_tree: Option<Box<LocalContextTree>>,
     result: ValueInput<'_>,
 ) -> StepResult<'a, Result<Value, NullBubble>> {
     match return_type {
@@ -6238,18 +6387,39 @@ fn complete_non_null_value_step<'a>(
             pre_resolved_named,
             precompiled_children,
             path,
+            local,
+            local_tree,
             result,
         ),
-        TypeRef::List(inner) => complete_list_step(
-            ctx,
-            inner,
-            parent_type_name,
-            field_name,
-            field_nodes,
-            precompiled_children,
-            path,
-            result,
-        ),
+        TypeRef::List(inner) => match local_tree {
+            None => complete_list_step(
+                ctx,
+                inner,
+                parent_type_name,
+                field_name,
+                field_nodes,
+                precompiled_children,
+                path,
+                local,
+                None,
+                result,
+            ),
+            Some(tree) => {
+                let (next_local, item_locals) = tree.split_for_value(local);
+                complete_list_step(
+                    ctx,
+                    inner,
+                    parent_type_name,
+                    field_name,
+                    field_nodes,
+                    precompiled_children,
+                    path,
+                    &next_local,
+                    item_locals,
+                    result,
+                )
+            }
+        },
         TypeRef::Named(type_name) => {
             let type_def = match pre_resolved_named {
                 Some(td) => td,
@@ -6277,6 +6447,8 @@ fn complete_non_null_value_step<'a>(
                     }
                 }
                 TypeDef::Object(obj_ty) => {
+                    let owned_local = local_tree.map(|tree| tree.split_for_value(local).0);
+                    let child_local = owned_local.as_ref().unwrap_or(local);
                     if let Some(compiled) = precompiled_children {
                         execute_compiled_fields_step(
                             ctx,
@@ -6287,11 +6459,20 @@ fn complete_non_null_value_step<'a>(
                             compiled.all_leaves,
                             &mut [],
                             path,
+                            child_local,
                             false,
                         )
                     } else {
                         with_sub_selection_sets(field_nodes, |sub_sets| {
-                            execute_selection_set_step(ctx, obj_ty, result, sub_sets, path, false)
+                            execute_selection_set_step(
+                                ctx,
+                                obj_ty,
+                                result,
+                                sub_sets,
+                                path,
+                                child_local,
+                                false,
+                            )
                         })
                     }
                 }
@@ -6333,8 +6514,18 @@ fn complete_non_null_value_step<'a>(
                         concrete_obj
                     };
 
+                    let owned_local = local_tree.map(|tree| tree.split_for_value(local).0);
+                    let child_local = owned_local.as_ref().unwrap_or(local);
                     with_sub_selection_sets(field_nodes, |sub_sets| {
-                        execute_selection_set_step(ctx, concrete_obj, result, sub_sets, path, false)
+                        execute_selection_set_step(
+                            ctx,
+                            concrete_obj,
+                            result,
+                            sub_sets,
+                            path,
+                            child_local,
+                            false,
+                        )
                     })
                 }
                 TypeDef::InputObject(_) => StepResult::Ready(Ok(Value::Null)),
@@ -6354,6 +6545,8 @@ fn complete_list_step<'a>(
     field_nodes: &[&'a ast::Field],
     precompiled_children: Option<&CompiledSelection<'a>>,
     path: &mut ExecPath<'_, '_, 'a>,
+    local: &LocalContext,
+    mut item_locals: Option<Box<[Option<LocalContextTree>]>>,
     result: ValueInput<'_>,
 ) -> StepResult<'a, Result<Value, NullBubble>> {
     let is_list = matches!(result.as_ref(), Value::List(_));
@@ -6488,7 +6681,7 @@ fn complete_list_step<'a>(
                         loop_path.with_index(
                             idx,
                             |item_path| match execute_compiled_fields_borrowed(
-                                ctx, item_obj, slot, collected, item_path, false,
+                                ctx, item_obj, slot, collected, item_path, local, false,
                             ) {
                                 StepResult::Ready(r) => r,
                                 StepResult::Pending(_) => {
@@ -6521,6 +6714,12 @@ fn complete_list_step<'a>(
                     // Reuse the owned `Vec<Value>` in place (zero list buffer allocation).
                     for (idx, slot) in items.iter_mut().enumerate() {
                         let item = std::mem::replace(slot, Value::Null);
+                        let item_local_owned = item_locals
+                            .as_mut()
+                            .and_then(|arr| arr.get_mut(idx))
+                            .and_then(Option::take)
+                            .map(|tree| tree.split_for_value(local).0);
+                        let item_local = item_local_owned.as_ref().unwrap_or(local);
                         let item_step = loop_path.with_index(idx, |item_path| {
                             if item.is_null() {
                                 if item_non_null {
@@ -6544,6 +6743,7 @@ fn complete_list_step<'a>(
                                 all_leaves,
                                 hints,
                                 item_path,
+                                item_local,
                                 false,
                             )
                         });
@@ -6572,6 +6772,12 @@ fn complete_list_step<'a>(
                 ValueInput::Borrowed(Value::List(items_slice)) => {
                     let mut out = Vec::with_capacity(len);
                     for (idx, item) in items_slice.iter().enumerate() {
+                        let item_local_owned = item_locals
+                            .as_mut()
+                            .and_then(|arr| arr.get_mut(idx))
+                            .and_then(Option::take)
+                            .map(|tree| tree.split_for_value(local).0);
+                        let item_local = item_local_owned.as_ref().unwrap_or(local);
                         let item_step = loop_path.with_index(idx, |item_path| {
                             if item.is_null() {
                                 if item_non_null {
@@ -6595,6 +6801,7 @@ fn complete_list_step<'a>(
                                 all_leaves,
                                 hints,
                                 item_path,
+                                item_local,
                                 false,
                             )
                         });
@@ -6639,6 +6846,8 @@ fn complete_list_step<'a>(
                 field_name,
                 field_nodes,
                 path,
+                local,
+                item_locals,
                 result,
             );
         }
@@ -6657,6 +6866,11 @@ fn complete_list_step<'a>(
     match result {
         ValueInput::Owned(Value::List(items)) => {
             for (idx, item) in items.into_iter().enumerate() {
+                let item_tree = item_locals
+                    .as_mut()
+                    .and_then(|arr| arr.get_mut(idx))
+                    .and_then(Option::take)
+                    .map(Box::new);
                 let item_step = path.with_index(idx, |item_path| {
                     complete_value_step(
                         ctx,
@@ -6667,6 +6881,8 @@ fn complete_list_step<'a>(
                         pre_resolved_item,
                         precompiled_children,
                         item_path,
+                        local,
+                        item_tree,
                         ValueInput::Owned(item),
                     )
                 });
@@ -6686,6 +6902,11 @@ fn complete_list_step<'a>(
         }
         ValueInput::Borrowed(Value::List(items)) => {
             for (idx, item) in items.iter().enumerate() {
+                let item_tree = item_locals
+                    .as_mut()
+                    .and_then(|arr| arr.get_mut(idx))
+                    .and_then(Option::take)
+                    .map(Box::new);
                 let item_step = path.with_index(idx, |item_path| {
                     complete_value_step(
                         ctx,
@@ -6696,6 +6917,8 @@ fn complete_list_step<'a>(
                         pre_resolved_item,
                         precompiled_children,
                         item_path,
+                        local,
+                        item_tree,
                         ValueInput::Borrowed(item),
                     )
                 });
@@ -6828,6 +7051,8 @@ fn complete_abstract_list_step<'a>(
     field_name: &'a str,
     field_nodes: &[&'a ast::Field],
     path: &mut ExecPath<'_, '_, 'a>,
+    local: &LocalContext,
+    mut item_locals: Option<Box<[Option<LocalContextTree>]>>,
     result: ValueInput<'_>,
 ) -> StepResult<'a, Result<Value, NullBubble>> {
     let mut cache: Vec<CompiledAbstractMember<'a>> = Vec::new();
@@ -6904,6 +7129,12 @@ fn complete_abstract_list_step<'a>(
                 let member = &mut cache[member_idx];
                 let n = member.collected.len();
                 let hints = member.hints.as_mut_slice(n);
+                let item_local_owned = item_locals
+                    .as_mut()
+                    .and_then(|arr| arr.get_mut(idx))
+                    .and_then(Option::take)
+                    .map(|tree| tree.split_for_value(local).0);
+                let item_local = item_local_owned.as_ref().unwrap_or(local);
                 let item_step = if let Some(buf) = list_active_buf.as_mut() {
                     ExecPath::Active(buf).with_index(idx, |item_path| {
                         execute_compiled_fields_step(
@@ -6915,6 +7146,7 @@ fn complete_abstract_list_step<'a>(
                             member.all_leaves,
                             hints,
                             item_path,
+                            item_local,
                             false,
                         )
                     })
@@ -6929,6 +7161,7 @@ fn complete_abstract_list_step<'a>(
                             member.all_leaves,
                             hints,
                             item_path,
+                            item_local,
                             false,
                         )
                     })
@@ -7020,6 +7253,12 @@ fn complete_abstract_list_step<'a>(
                 let member = &mut cache[member_idx];
                 let n = member.collected.len();
                 let hints = member.hints.as_mut_slice(n);
+                let item_local_owned = item_locals
+                    .as_mut()
+                    .and_then(|arr| arr.get_mut(idx))
+                    .and_then(Option::take)
+                    .map(|tree| tree.split_for_value(local).0);
+                let item_local = item_local_owned.as_ref().unwrap_or(local);
                 let item_step = if let Some(buf) = list_active_buf.as_mut() {
                     ExecPath::Active(buf).with_index(idx, |item_path| {
                         execute_compiled_fields_step(
@@ -7031,6 +7270,7 @@ fn complete_abstract_list_step<'a>(
                             member.all_leaves,
                             hints,
                             item_path,
+                            item_local,
                             false,
                         )
                     })
@@ -7045,6 +7285,7 @@ fn complete_abstract_list_step<'a>(
                             member.all_leaves,
                             hints,
                             item_path,
+                            item_local,
                             false,
                         )
                     })
@@ -8190,6 +8431,8 @@ pub(crate) fn complete_stream_items_step<'a>(
     field_name: &'a str,
     field_nodes: &'a [&'a ast::Field],
     path: &'a [PathSegment],
+    local: &LocalContext,
+    mut item_locals: Option<Vec<Option<LocalContextTree>>>,
     start_index: usize,
     mut raw: Vec<Value>,
 ) -> StepResult<'a, StreamItemsCompleted> {
@@ -8284,6 +8527,12 @@ pub(crate) fn complete_stream_items_step<'a>(
             let mut pending_futs: Vec<BoxFuture<'a, Result<Value, NullBubble>>> = Vec::new();
             for (i, slot) in raw.iter_mut().enumerate() {
                 let item = std::mem::replace(slot, Value::Null);
+                let item_local_owned = item_locals
+                    .as_mut()
+                    .and_then(|arr| arr.get_mut(i))
+                    .and_then(Option::take)
+                    .map(|tree| tree.split_for_value(local).0);
+                let item_local = item_local_owned.as_ref().unwrap_or(local);
                 let abs_idx = start_index + i;
                 let step = loop_path.with_index(abs_idx, |item_path| {
                     if item.is_null() {
@@ -8308,6 +8557,7 @@ pub(crate) fn complete_stream_items_step<'a>(
                         *all_leaves,
                         hints,
                         item_path,
+                        item_local,
                         false,
                     )
                 });
@@ -8339,6 +8589,11 @@ pub(crate) fn complete_stream_items_step<'a>(
             let mut pending_futs: Vec<BoxFuture<'a, Result<Value, NullBubble>>> = Vec::new();
             for (i, slot) in raw.iter_mut().enumerate() {
                 let item = std::mem::replace(slot, Value::Null);
+                let item_tree = item_locals
+                    .as_mut()
+                    .and_then(|arr| arr.get_mut(i))
+                    .and_then(Option::take)
+                    .map(Box::new);
                 let abs_idx = start_index + i;
                 let step = loop_path.with_index(abs_idx, |item_path| {
                     complete_value_step(
@@ -8350,6 +8605,8 @@ pub(crate) fn complete_stream_items_step<'a>(
                         *pre_resolved,
                         None,
                         item_path,
+                        local,
+                        item_tree,
                         ValueInput::Owned(item),
                     )
                 });
@@ -8440,6 +8697,7 @@ pub(crate) fn delegate_field_step<'a>(
     response_name: &'a str,
     nodes: &[&'a ast::Field],
     parent_path: &'a [PathSegment],
+    local: &LocalContext,
 ) -> StepResult<'a, FieldOutcome> {
     let type_resolvers = ctx.get_type_resolvers(&parent_type.name);
     let is_intro_obj = is_introspection_type(&parent_type.name);
@@ -8468,6 +8726,7 @@ pub(crate) fn delegate_field_step<'a>(
             parent_value,
             &cf,
             &mut exec_path,
+            local,
             &mut detached,
         )
     } else {
@@ -8479,6 +8738,7 @@ pub(crate) fn delegate_field_step<'a>(
             parent_value,
             &cf,
             &mut exec_path,
+            local,
             &mut detached,
         )
     };
@@ -8505,6 +8765,8 @@ pub(crate) async fn delegate_complete_value<'a>(
     field_name: &'a str,
     nodes: &[&'a ast::Field],
     path: &'a [PathSegment],
+    local: &LocalContext,
+    local_tree: Option<Box<LocalContextTree>>,
     value: Value,
 ) -> Result<Value, NullBubble> {
     match delegate_complete_value_step(
@@ -8514,6 +8776,8 @@ pub(crate) async fn delegate_complete_value<'a>(
         field_name,
         nodes,
         path,
+        local,
+        local_tree,
         value,
     ) {
         StepResult::Ready(result) => result,
@@ -8523,6 +8787,7 @@ pub(crate) async fn delegate_complete_value<'a>(
 
 /// Synchronous-first [`delegate_complete_value`]: completes `value` as far
 /// as it goes without waiting.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn delegate_complete_value_step<'a>(
     ctx: &'a ExecCtx<'a>,
     return_type: &'a TypeRef,
@@ -8530,6 +8795,8 @@ pub(crate) fn delegate_complete_value_step<'a>(
     field_name: &'a str,
     nodes: &[&'a ast::Field],
     path: &'a [PathSegment],
+    local: &LocalContext,
+    local_tree: Option<Box<LocalContextTree>>,
     value: Value,
 ) -> StepResult<'a, Result<Value, NullBubble>> {
     let saved = saved_segments(path);
@@ -8545,6 +8812,8 @@ pub(crate) fn delegate_complete_value_step<'a>(
             None,
             None,
             &mut exec_path,
+            local,
+            local_tree,
             ValueInput::Owned(value),
         )
     } else {
@@ -8558,6 +8827,8 @@ pub(crate) fn delegate_complete_value_step<'a>(
             None,
             None,
             &mut exec_path,
+            local,
+            local_tree,
             ValueInput::Owned(value),
         )
     }

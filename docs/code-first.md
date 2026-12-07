@@ -85,7 +85,10 @@ Tester::new(server)
 - **`#[object]`** turns an inherent `impl` block into a GraphQL object type
   (`Query`, `Mutation`, or any object). Use `#[object(subscription)]` for a
   `Subscription` root, `#[graphql(stream)]` for `@stream` async lists, and
-  `#[graphql(default = ...)]` for default argument values.
+  `#[graphql(default = ...)]` for default argument values. Return
+  `WithLocal<T>` (or `Option<WithLocal<T>>` / `Vec<WithLocal<T>>`) to pass
+  subtree-scoped `LocalContext` down to descendant resolvers and read it with
+  `#[local]` without affecting the generated SDL.
 - **`InputObject`**, **`Enum`**, **`Union`**, **`Interface`** and **`Scalar`**
   derive the corresponding GraphQL types; `#[derive(Scalar)]` registers its
   coercer automatically when any field or argument uses it.

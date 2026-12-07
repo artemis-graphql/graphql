@@ -42,6 +42,7 @@ use crate::instrumentation::{
     ExecuteContext, ExecutionId, ExecutionInfo, FieldInstrumentationContext, FieldWrapContext,
     Instrumentation, RequestStates, field_base, run_execute_chain, run_field_layer_root,
 };
+use crate::local_context::{LocalContext, LocalContextTree, ResolvedValue};
 use crate::map::OrderedMap;
 use crate::resolver::{BoxFuture, RequestData, ResolveContext, ResolveFuture, ResolverRegistry};
 use crate::types::{FieldDef, ObjectType, Schema, TypeDef, TypeRef};
@@ -58,6 +59,7 @@ pub(crate) struct OpCtx<'a> {
     pub(crate) fragments: &'a HashMap<String, &'a ast::FragmentDefinition>,
     pub(crate) variables: &'a OrderedMap<String, Value>,
     pub(crate) data: &'a RequestData,
+    pub(crate) local_context: &'a LocalContext,
     pub(crate) extensions: &'a OrderedMap<String, Value>,
     pub(crate) resolvers: Option<&'a ResolverRegistry>,
     pub(crate) execute_instrumentations: &'a [Arc<dyn Instrumentation>],
@@ -134,6 +136,7 @@ pub(crate) struct GroupRecord<'a> {
     pub(crate) path: Vec<PathSegment>,
     pub(crate) parent_type: &'a ObjectType,
     pub(crate) parent_value: ParentValue<'a>,
+    pub(crate) local_context: LocalContext,
     pub(crate) fields: GroupedFields<'a>,
     pub(crate) defer_set: DeferSet,
     pub(crate) defer_map: DeferMap,
@@ -141,8 +144,10 @@ pub(crate) struct GroupRecord<'a> {
 
 /// Where a stream's remaining items come from.
 pub(crate) enum StreamSource {
-    /// The rest of a list a resolver returned whole.
+    /// The rest of a list a resolver returned whole (no per-item local context).
     Sync(std::vec::IntoIter<Value>),
+    /// The rest of a list a resolver returned whole with per-item local context.
+    SyncScoped(std::vec::IntoIter<ResolvedValue>),
     /// An async list's item stream.
     Async(ItemStream),
 }
@@ -153,6 +158,7 @@ pub(crate) struct StreamRecord<'a> {
     pub(crate) path: Vec<PathSegment>,
     pub(crate) label: Option<String>,
     pub(crate) source: Option<StreamSource>,
+    pub(crate) local_context: LocalContext,
     /// Index of the next item in the list.
     pub(crate) next_index: usize,
     pub(crate) item_type: &'a TypeRef,
@@ -201,6 +207,7 @@ impl<'a> Unit<'a> {
                 fragments: op.fragments,
                 variables: op.variables,
                 data: op.data,
+                root_field_local: None,
                 extensions: op.extensions,
                 request_resolvers: op.resolvers,
                 instrumentations: op.field_instrumentations,
@@ -313,8 +320,30 @@ const fn null_or_bubble(field_def: &FieldDef) -> FieldOutcome {
     }
 }
 
-async fn next_item(stream: &mut ItemStream) -> Option<Result<Value, FieldError>> {
+async fn next_item(stream: &mut ItemStream) -> Option<Result<ResolvedValue, FieldError>> {
     std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await
+}
+
+fn split_resolved_items(
+    iter: impl IntoIterator<Item = ResolvedValue>,
+) -> (Vec<Value>, Option<Vec<Option<LocalContextTree>>>) {
+    let iter = iter.into_iter();
+    let mut values = Vec::with_capacity(iter.size_hint().0);
+    let mut locals: Option<Vec<Option<LocalContextTree>>> = None;
+    for ResolvedValue {
+        value,
+        local_context,
+    } in iter
+    {
+        if let Some(tree) = local_context {
+            let vec = locals.get_or_insert_with(|| vec![None; values.len()]);
+            vec.push(Some(*tree));
+        } else if let Some(vec) = locals.as_mut() {
+            vec.push(None);
+        }
+        values.push(value);
+    }
+    (values, locals)
 }
 
 // ---------------------------------------------------------------------------
@@ -372,6 +401,7 @@ async fn run_initial_body<'a>(unit: Unit<'a>, root_value: &'a Value) -> InitialD
         root_value,
         &[(&op.operation.selection_set, None)],
         &[],
+        op.local_context,
         &DeferSet::default(),
         DeferMap::default(),
         serial,
@@ -426,6 +456,7 @@ pub(crate) fn start_group_step<'a>(
             fragments: op.fragments,
             variables: op.variables,
             data: op.data,
+            root_field_local: None,
             extensions: op.extensions,
             request_resolvers: op.resolvers,
             instrumentations: &[],
@@ -449,6 +480,7 @@ pub(crate) fn start_group_step<'a>(
                     key,
                     std::slice::from_ref(&only.node),
                     &record.path,
+                    &record.local_context,
                 )
             } else {
                 let nodes: Vec<&'a ast::Field> = group.iter().map(|d| d.node).collect();
@@ -459,6 +491,7 @@ pub(crate) fn start_group_step<'a>(
                     key,
                     &nodes,
                     &record.path,
+                    &record.local_context,
                 )
             };
             match outcome {
@@ -552,6 +585,7 @@ pub(crate) fn start_group_step<'a>(
                 variables: op.variables,
                 path: &field_path,
                 data: op.data,
+                local_context: &record.local_context,
                 operation: op.operation,
                 fragments: op.fragments,
                 errors: &errors,
@@ -608,11 +642,11 @@ fn finish_single_leaf_group<'a>(
     type_def: &TypeDef,
     key: &str,
     span: ast::Span,
-    resolved: Result<Value, FieldError>,
+    resolved: Result<ResolvedValue, FieldError>,
 ) -> GroupDone<'a> {
     let mut all_errors = errors.into_errors();
     let non_null = field_def.ty.is_non_null();
-    let outcome = match resolved {
+    let outcome = match resolved.map(|rv| rv.value) {
         Err(err) => {
             let loc = source.map(|src| ErrorLocation::from_span(src, span));
             all_errors.push(err.into_graphql_error(loc, field_path));
@@ -797,6 +831,7 @@ pub(crate) async fn run_group<'a>(op: &'a OpCtx<'a>, record: GroupRecord<'a>) ->
         path,
         parent_type,
         parent_value,
+        local_context,
         fields,
         defer_set,
         defer_map,
@@ -817,6 +852,7 @@ pub(crate) async fn run_group<'a>(op: &'a OpCtx<'a>, record: GroupRecord<'a>) ->
                 parent_value.as_ref(),
                 fields,
                 path_ref,
+                &local_context,
                 &defer_set,
                 &defer_map,
                 false,
@@ -850,6 +886,7 @@ async fn run_group_body<'a>(unit: Unit<'a>, record: GroupRecord<'a>) -> GroupDon
         path,
         parent_type,
         parent_value,
+        local_context,
         fields,
         defer_set,
         defer_map,
@@ -861,6 +898,7 @@ async fn run_group_body<'a>(unit: Unit<'a>, record: GroupRecord<'a>) -> GroupDon
         parent_value.as_ref(),
         fields,
         &path,
+        &local_context,
         &defer_set,
         &defer_map,
         false,
@@ -915,8 +953,12 @@ pub(crate) fn start_stream_batch<'a>(
     }
 
     let start = record.next_index;
-    let (raw, mut end) = match record.source.take() {
-        Some(StreamSource::Sync(rest)) => (rest.collect::<Vec<_>>(), BatchEnd::Exhausted),
+    let (raw, item_locals, mut end) = match record.source.take() {
+        Some(StreamSource::Sync(rest)) => (rest.collect::<Vec<_>>(), None, BatchEnd::Exhausted),
+        Some(StreamSource::SyncScoped(rest)) => {
+            let (vals, locals) = split_resolved_items(rest);
+            (vals, locals, BatchEnd::Exhausted)
+        }
         Some(StreamSource::Async(mut stream)) => match stream.as_mut().poll_next(cx) {
             Poll::Pending => {
                 // Keep the registered waker and hand execution off to the
@@ -924,20 +966,24 @@ pub(crate) fn start_stream_batch<'a>(
                 record.source = Some(StreamSource::Async(stream));
                 return StepResult::Pending(Box::pin(run_stream_batch(op, record)));
             }
-            Poll::Ready(None) => (Vec::new(), BatchEnd::Exhausted),
+            Poll::Ready(None) => (Vec::new(), None, BatchEnd::Exhausted),
             Poll::Ready(Some(Err(err))) => {
                 let loc = op
                     .source
                     .map(|src| ErrorLocation::from_span(src, record.nodes[0].span));
                 let err = err.into_graphql_error(loc, record.path.clone());
-                (Vec::new(), BatchEnd::Failed(vec![err]))
+                (Vec::new(), None, BatchEnd::Failed(vec![err]))
             }
-            Poll::Ready(Some(Ok(item))) => {
+            Poll::Ready(Some(Ok(ResolvedValue {
+                value,
+                local_context,
+            }))) => {
                 record.source = Some(StreamSource::Async(stream));
-                (vec![item], BatchEnd::More)
+                let locals = local_context.map(|t| vec![Some(*t)]);
+                (vec![value], locals, BatchEnd::More)
             }
         },
-        None => (Vec::new(), BatchEnd::Exhausted),
+        None => (Vec::new(), None, BatchEnd::Exhausted),
     };
 
     let plan = record
@@ -968,6 +1014,7 @@ pub(crate) fn start_stream_batch<'a>(
             fragments: op.fragments,
             variables: op.variables,
             data: op.data,
+            root_field_local: None,
             extensions: op.extensions,
             request_resolvers: op.resolvers,
             instrumentations: &[],
@@ -988,6 +1035,8 @@ pub(crate) fn start_stream_batch<'a>(
             record.field_name,
             &record.nodes,
             &record.path,
+            &record.local_context,
+            item_locals,
             start,
             raw,
         ) {
@@ -1097,20 +1146,28 @@ pub(crate) async fn run_stream_batch<'a>(
 async fn run_stream_batch_body<'a>(unit: Unit<'a>, mut record: StreamRecord<'a>) -> StreamDone<'a> {
     let op = unit.op;
     let start = record.next_index;
-    let (raw, mut end) = match record.source.take() {
-        Some(StreamSource::Sync(rest)) => (rest.collect::<Vec<_>>(), BatchEnd::Exhausted),
+    let (raw, mut item_locals, mut end) = match record.source.take() {
+        Some(StreamSource::Sync(rest)) => (rest.collect::<Vec<_>>(), None, BatchEnd::Exhausted),
+        Some(StreamSource::SyncScoped(rest)) => {
+            let (vals, locals) = split_resolved_items(rest);
+            (vals, locals, BatchEnd::Exhausted)
+        }
         Some(StreamSource::Async(mut stream)) => match next_item(&mut stream).await {
-            None => (Vec::new(), BatchEnd::Exhausted),
+            None => (Vec::new(), None, BatchEnd::Exhausted),
             Some(Err(err)) => {
                 let err = unit.located(err, record.nodes[0], record.path.clone());
-                (Vec::new(), BatchEnd::Failed(vec![err]))
+                (Vec::new(), None, BatchEnd::Failed(vec![err]))
             }
-            Some(Ok(item)) => {
+            Some(Ok(ResolvedValue {
+                value,
+                local_context,
+            })) => {
                 record.source = Some(StreamSource::Async(stream));
-                (vec![item], BatchEnd::More)
+                let locals = local_context.map(|t| vec![Some(*t)]);
+                (vec![value], locals, BatchEnd::More)
             }
         },
-        None => (Vec::new(), BatchEnd::Exhausted),
+        None => (Vec::new(), None, BatchEnd::Exhausted),
     };
 
     let StreamItemsCompleted { items, failed_at } = if let Some(plan) = record.item_plan.as_ref() {
@@ -1123,6 +1180,8 @@ async fn run_stream_batch_body<'a>(unit: Unit<'a>, mut record: StreamRecord<'a>)
             record.field_name,
             &record.nodes,
             &record.path,
+            &record.local_context,
+            item_locals,
             start,
             raw,
         ) {
@@ -1145,6 +1204,8 @@ async fn run_stream_batch_body<'a>(unit: Unit<'a>, mut record: StreamRecord<'a>)
             record.field_name,
             &record.nodes,
             &paths,
+            &record.local_context,
+            item_locals,
             raw,
         )
         .await;
@@ -1169,6 +1230,11 @@ async fn run_stream_batch_body<'a>(unit: Unit<'a>, mut record: StreamRecord<'a>)
             .into_iter()
             .enumerate()
             .map(|(i, item)| {
+                let item_tree = item_locals
+                    .as_mut()
+                    .and_then(|arr| arr.get_mut(i))
+                    .and_then(Option::take)
+                    .map(Box::new);
                 complete_item(
                     &unit,
                     record.item_type,
@@ -1178,7 +1244,8 @@ async fn run_stream_batch_body<'a>(unit: Unit<'a>, mut record: StreamRecord<'a>)
                     &record.nodes,
                     record.item_spine,
                     with_index(&record.path, start + i),
-                    item,
+                    &record.local_context,
+                    ResolvedValue::with_tree(item, item_tree),
                     DeferSet::default(),
                     DeferMap::default(),
                 )
@@ -1295,6 +1362,7 @@ fn execute_root_selection_step<'x, 'a: 'x>(
     root_value: &'a Value,
     inputs: &[(&'a ast::SelectionSet, Option<Usage>)],
     path: &'x [PathSegment],
+    local: &'x LocalContext,
     defer_set: &DeferSet,
     mut defer_map: DeferMap,
     serial: bool,
@@ -1344,6 +1412,7 @@ fn execute_root_selection_step<'x, 'a: 'x>(
                 u.op.hit(FastPath::BorrowedParent);
                 ParentValue::Borrowed(root_value)
             },
+            local_context: local.clone(),
             fields,
             defer_set: group_defer_set,
             defer_map: group_defer_map,
@@ -1355,6 +1424,7 @@ fn execute_root_selection_step<'x, 'a: 'x>(
         root_value,
         plan.current,
         path,
+        local,
         defer_set,
         &defer_map,
         serial,
@@ -1371,6 +1441,7 @@ async fn execute_owned_selection<'x, 'a: 'x>(
     value: Value,
     inputs: &[(&'a ast::SelectionSet, Option<Usage>)],
     path: &'x [PathSegment],
+    local: &'x LocalContext,
     defer_set: &'x DeferSet,
     mut defer_map: DeferMap,
 ) -> Result<OrderedMap<String, Value>, NullBubble> {
@@ -1395,6 +1466,7 @@ async fn execute_owned_selection<'x, 'a: 'x>(
             &value,
             plan.current,
             path,
+            local,
             defer_set,
             &defer_map,
             false,
@@ -1430,6 +1502,7 @@ async fn execute_owned_selection<'x, 'a: 'x>(
             path: path.to_vec(),
             parent_type: object_type,
             parent_value: ParentValue::Shared(Arc::clone(&shared)),
+            local_context: local.clone(),
             fields,
             defer_set: group_defer_set,
             defer_map: group_defer_map,
@@ -1444,6 +1517,7 @@ async fn execute_owned_selection<'x, 'a: 'x>(
         &shared,
         plan.current,
         path,
+        local,
         defer_set,
         &defer_map,
         false,
@@ -1463,6 +1537,7 @@ fn execute_fields_step<'x, 'a: 'x>(
     parent_value: &'x Value,
     fields: GroupedFields<'a>,
     path: &'x [PathSegment],
+    local: &'x LocalContext,
     defer_set: &DeferSet,
     defer_map: &DeferMap,
     serial: bool,
@@ -1486,10 +1561,11 @@ fn execute_fields_step<'x, 'a: 'x>(
                     key,
                     std::slice::from_ref(&only.node),
                     path,
+                    local,
                 )
             } else {
                 let nodes: Vec<&'a ast::Field> = group.iter().map(|d| d.node).collect();
-                delegate_field_step(&u.ctx, object_type, parent_value, key, &nodes, path)
+                delegate_field_step(&u.ctx, object_type, parent_value, key, &nodes, path, local)
             }
         } else {
             let field_path = with_field(path, key);
@@ -1505,6 +1581,7 @@ fn execute_fields_step<'x, 'a: 'x>(
                     &group,
                     &nodes,
                     field_path,
+                    local,
                     ds,
                     dm,
                 )
@@ -1542,6 +1619,7 @@ fn execute_fields_step<'x, 'a: 'x>(
                                         rkey,
                                         std::slice::from_ref(&only.node),
                                         path,
+                                        local,
                                     )
                                 } else {
                                     let nodes: Vec<&'a ast::Field> =
@@ -1553,6 +1631,7 @@ fn execute_fields_step<'x, 'a: 'x>(
                                         rkey,
                                         &nodes,
                                         path,
+                                        local,
                                     )
                                 };
                                 match step {
@@ -1570,6 +1649,7 @@ fn execute_fields_step<'x, 'a: 'x>(
                                     &rgroup,
                                     &nodes,
                                     with_field(path, rkey),
+                                    local,
                                     ds.clone(),
                                     dm.clone(),
                                 )
@@ -1621,7 +1701,7 @@ fn execute_fields_step<'x, 'a: 'x>(
 
 /// A field's resolved value before completion.
 enum Resolved {
-    Value(Value),
+    Value(ResolvedValue),
     Stream(ItemStream),
 }
 
@@ -1692,6 +1772,7 @@ async fn spine_field<'x, 'a: 'x>(
     group: &FieldGroup<'a>,
     nodes: &[&'a ast::Field],
     path: Vec<PathSegment>,
+    local: &'x LocalContext,
     defer_set: DeferSet,
     defer_map: DeferMap,
 ) -> FieldOutcome {
@@ -1769,6 +1850,7 @@ async fn spine_field<'x, 'a: 'x>(
             path: &path,
             has_custom_resolver,
             data: ctx.data,
+            local_context: local,
             extensions: ctx.extensions,
             request_state: None,
         };
@@ -1792,6 +1874,7 @@ async fn spine_field<'x, 'a: 'x>(
             variables: ctx.variables,
             path: &path,
             data: ctx.data,
+            local_context: local,
             operation: ctx.operation,
             fragments: ctx.fragments,
             errors: &ctx.errors,
@@ -1814,7 +1897,7 @@ async fn spine_field<'x, 'a: 'x>(
                 if let Some(resolver) = custom_resolver {
                     resolver.resolve(wctx.resolve)
                 } else {
-                    ResolveFuture::Ready(crate::resolver::default_field_resolver(
+                    ResolveFuture::ready_value(crate::resolver::default_field_resolver(
                         wctx.resolve.parent,
                         field_name,
                     ))
@@ -1844,6 +1927,7 @@ async fn spine_field<'x, 'a: 'x>(
                     has_custom_resolver,
                     &path,
                     ctx.data,
+                    local,
                     ctx.extensions,
                     &res,
                 );
@@ -1855,10 +1939,10 @@ async fn spine_field<'x, 'a: 'x>(
                 ResolveFuture::Pending(fut) => fut.await.map(Resolved::Value),
             }
         } else {
-            Ok(Resolved::Value(match parent_value {
+            Ok(Resolved::Value(ResolvedValue::new(match parent_value {
                 Value::Object(map) => map.get(field_name).cloned().unwrap_or(Value::Null),
                 _ => Value::Null,
-            }))
+            })))
         }
     };
 
@@ -1866,7 +1950,7 @@ async fn spine_field<'x, 'a: 'x>(
         Ok(resolved) => {
             if !matches!(inst_states, InstStates::None) {
                 let value = match &resolved {
-                    Resolved::Value(v) => v,
+                    Resolved::Value(v) => &v.value,
                     Resolved::Stream(_) => &Value::Null,
                 };
                 let mut inst_ctx = FieldInstrumentationContext {
@@ -1877,6 +1961,7 @@ async fn spine_field<'x, 'a: 'x>(
                     path: &path,
                     has_custom_resolver,
                     data: ctx.data,
+                    local_context: local,
                     extensions: ctx.extensions,
                     request_state: None,
                 };
@@ -1901,6 +1986,7 @@ async fn spine_field<'x, 'a: 'x>(
                     path: &err.path,
                     has_custom_resolver,
                     data: ctx.data,
+                    local_context: local,
                     extensions: ctx.extensions,
                     request_state: None,
                 };
@@ -1925,6 +2011,7 @@ async fn spine_field<'x, 'a: 'x>(
         group,
         nodes,
         path,
+        local,
         resolved,
         stream,
         defer_set,
@@ -1947,13 +2034,14 @@ fn complete<'x, 'a: 'x>(
     group: &'x FieldGroup<'a>,
     nodes: &'x [&'a ast::Field],
     path: Vec<PathSegment>,
+    local: &'x LocalContext,
     resolved: Resolved,
     stream: Option<StreamUsage>,
     defer_set: DeferSet,
     defer_map: DeferMap,
 ) -> BoxFuture<'x, Result<Value, NullBubble>> {
     Box::pin(async move {
-        let is_null = matches!(resolved, Resolved::Value(Value::Null));
+        let is_null = matches!(resolved, Resolved::Value(ref rv) if rv.value.is_null());
         if let TypeRef::NonNull(inner) = ty {
             if is_null {
                 push_non_null_error(&u.ctx, parent_type_name, field_name, nodes[0].span, path);
@@ -1967,6 +2055,7 @@ fn complete<'x, 'a: 'x>(
                 group,
                 nodes,
                 path,
+                local,
                 resolved,
                 stream,
                 defer_set,
@@ -1985,6 +2074,7 @@ fn complete<'x, 'a: 'x>(
             group,
             nodes,
             path,
+            local,
             resolved,
             stream,
             defer_set,
@@ -2004,6 +2094,7 @@ fn complete_non_null<'x, 'a: 'x>(
     group: &'x FieldGroup<'a>,
     nodes: &'x [&'a ast::Field],
     path: Vec<PathSegment>,
+    local: &'x LocalContext,
     resolved: Resolved,
     stream: Option<StreamUsage>,
     defer_set: DeferSet,
@@ -2021,6 +2112,7 @@ fn complete_non_null<'x, 'a: 'x>(
                     group,
                     nodes,
                     path,
+                    local,
                     resolved,
                     stream,
                     defer_set,
@@ -2037,6 +2129,7 @@ fn complete_non_null<'x, 'a: 'x>(
                     group,
                     nodes,
                     path,
+                    local,
                     resolved,
                     stream,
                     defer_set,
@@ -2045,12 +2138,28 @@ fn complete_non_null<'x, 'a: 'x>(
                 .await
             }
             TypeRef::Named(type_name) => {
-                let Resolved::Value(value) = resolved else {
+                let Resolved::Value(ResolvedValue {
+                    value,
+                    local_context: local_tree,
+                }) = resolved
+                else {
                     return Ok(Value::Null);
                 };
                 match ctx.schema.get_type(type_name) {
                     Some(TypeDef::Object(obj)) => {
-                        complete_object(u, obj, value, group, path, defer_set, defer_map).await
+                        let owned_local = local_tree.map(|t| t.split_for_value(local).0);
+                        let child_local = owned_local.as_ref().unwrap_or(local);
+                        complete_object(
+                            u,
+                            obj,
+                            value,
+                            group,
+                            path,
+                            child_local,
+                            defer_set,
+                            defer_map,
+                        )
+                        .await
                     }
                     Some(TypeDef::Interface(_) | TypeDef::Union(_)) => {
                         let Some(concrete_name) = ctx
@@ -2085,7 +2194,19 @@ fn complete_non_null<'x, 'a: 'x>(
                         else {
                             return Ok(Value::Null);
                         };
-                        complete_object(u, obj, value, group, path, defer_set, defer_map).await
+                        let owned_local = local_tree.map(|t| t.split_for_value(local).0);
+                        let child_local = owned_local.as_ref().unwrap_or(local);
+                        complete_object(
+                            u,
+                            obj,
+                            value,
+                            group,
+                            path,
+                            child_local,
+                            defer_set,
+                            defer_map,
+                        )
+                        .await
                     }
                     Some(TypeDef::Scalar(_) | TypeDef::Enum(_)) => {
                         delegate_complete_value(
@@ -2095,6 +2216,8 @@ fn complete_non_null<'x, 'a: 'x>(
                             field_name,
                             nodes,
                             &path,
+                            local,
+                            local_tree,
                             value,
                         )
                         .await
@@ -2108,12 +2231,14 @@ fn complete_non_null<'x, 'a: 'x>(
 
 /// Complete an object value: collect its subfields (with their deferral)
 /// and execute those of the current unit.
+#[allow(clippy::too_many_arguments)]
 fn complete_object<'x, 'a: 'x>(
     u: &'x Unit<'a>,
     object_type: &'a ObjectType,
     value: Value,
     group: &'x FieldGroup<'a>,
     path: Vec<PathSegment>,
+    local: &'x LocalContext,
     defer_set: DeferSet,
     defer_map: DeferMap,
 ) -> BoxFuture<'x, Result<Value, NullBubble>> {
@@ -2122,9 +2247,18 @@ fn complete_object<'x, 'a: 'x>(
         .filter_map(|d| d.node.selection_set.as_ref().map(|ss| (ss, d.tag.clone())))
         .collect();
     Box::pin(async move {
-        execute_owned_selection(u, object_type, value, &inputs, &path, &defer_set, defer_map)
-            .await
-            .map(Value::Object)
+        execute_owned_selection(
+            u,
+            object_type,
+            value,
+            &inputs,
+            &path,
+            local,
+            &defer_set,
+            defer_map,
+        )
+        .await
+        .map(Value::Object)
     })
 }
 
@@ -2139,7 +2273,8 @@ fn complete_item<'x, 'a: 'x>(
     nodes: &'x [&'a ast::Field],
     spine: bool,
     path: Vec<PathSegment>,
-    item: Value,
+    local: &'x LocalContext,
+    item: ResolvedValue,
     defer_set: DeferSet,
     defer_map: DeferMap,
 ) -> BoxFuture<'x, Result<Value, NullBubble>> {
@@ -2152,6 +2287,7 @@ fn complete_item<'x, 'a: 'x>(
             group,
             nodes,
             path,
+            local,
             Resolved::Value(item),
             None,
             defer_set,
@@ -2166,7 +2302,9 @@ fn complete_item<'x, 'a: 'x>(
                 field_name,
                 nodes,
                 &path,
-                item,
+                local,
+                item.local_context,
+                item.value,
             )
             .await
         })
@@ -2177,6 +2315,7 @@ fn complete_item<'x, 'a: 'x>(
 /// completes a list: each item as far as it goes without waiting, in order,
 /// then the suspended ones together (so errors are raised in the same order
 /// as `execute`'s).
+#[allow(clippy::too_many_arguments)]
 async fn complete_delegated_items<'x, 'a: 'x>(
     ctx: &'x ExecCtx<'a>,
     item_type: &'a TypeRef,
@@ -2184,12 +2323,19 @@ async fn complete_delegated_items<'x, 'a: 'x>(
     field_name: &'a str,
     nodes: &'x [&'a ast::Field],
     paths: &'x [Vec<PathSegment>],
+    local: &'x LocalContext,
+    mut item_locals: Option<Vec<Option<LocalContextTree>>>,
     items: Vec<Value>,
 ) -> Vec<Result<Value, NullBubble>> {
     let mut results: Vec<Result<Value, NullBubble>> = Vec::with_capacity(items.len());
     let mut pending_slots: Vec<usize> = Vec::new();
     let mut pending_futs: Vec<BoxFuture<'x, Result<Value, NullBubble>>> = Vec::new();
     for (i, item) in items.into_iter().enumerate() {
+        let item_tree = item_locals
+            .as_mut()
+            .and_then(|arr| arr.get_mut(i))
+            .and_then(Option::take)
+            .map(Box::new);
         match delegate_complete_value_step(
             ctx,
             item_type,
@@ -2197,6 +2343,8 @@ async fn complete_delegated_items<'x, 'a: 'x>(
             field_name,
             nodes,
             &paths[i],
+            local,
+            item_tree,
             item,
         ) {
             StepResult::Ready(result) => results.push(result),
@@ -2228,6 +2376,7 @@ fn complete_list<'x, 'a: 'x>(
     group: &'x FieldGroup<'a>,
     nodes: &'x [&'a ast::Field],
     path: Vec<PathSegment>,
+    local: &'x LocalContext,
     resolved: Resolved,
     stream: Option<StreamUsage>,
     defer_set: DeferSet,
@@ -2235,18 +2384,70 @@ fn complete_list<'x, 'a: 'x>(
 ) -> BoxFuture<'x, Result<Value, NullBubble>> {
     Box::pin(async move {
         let item_spine = u.items_need_spine(group);
-        let (initial, rest) = match resolved {
-            Resolved::Value(Value::List(mut items)) => match &stream {
-                Some(s) if items.len() >= s.initial_count => {
-                    if s.initial_count == 0 {
-                        (Vec::new(), Some(StreamSource::Sync(items.into_iter())))
-                    } else {
-                        let rest = items.split_off(s.initial_count);
-                        (items, Some(StreamSource::Sync(rest.into_iter())))
+        let (owned_list_local, initial, mut initial_locals, rest) = match resolved {
+            Resolved::Value(ResolvedValue {
+                value: Value::List(mut items),
+                local_context,
+            }) => {
+                let (owned_list_local, per_item) = match local_context {
+                    Some(tree) => {
+                        let (next_local, per_item) = tree.split_for_value(local);
+                        (Some(next_local), per_item.map(Vec::from))
                     }
+                    None => (None, None),
+                };
+                match &stream {
+                    Some(s) if items.len() >= s.initial_count => {
+                        if let Some(mut per_item) = per_item {
+                            let initial_count = s.initial_count;
+                            let rest_vals = if initial_count == 0 {
+                                std::mem::take(&mut items)
+                            } else {
+                                items.split_off(initial_count)
+                            };
+                            let rest_locals = if initial_count == 0 {
+                                std::mem::take(&mut per_item)
+                            } else if initial_count < per_item.len() {
+                                per_item.split_off(initial_count)
+                            } else {
+                                Vec::new()
+                            };
+                            let mut rest_locals_iter = rest_locals.into_iter();
+                            let rest_scoped: Vec<ResolvedValue> = rest_vals
+                                .into_iter()
+                                .map(|v| {
+                                    let tree = rest_locals_iter.next().flatten().map(Box::new);
+                                    ResolvedValue::with_tree(v, tree)
+                                })
+                                .collect();
+                            let init_locals =
+                                per_item.iter().any(Option::is_some).then_some(per_item);
+                            (
+                                owned_list_local,
+                                items,
+                                init_locals,
+                                Some(StreamSource::SyncScoped(rest_scoped.into_iter())),
+                            )
+                        } else if s.initial_count == 0 {
+                            (
+                                owned_list_local,
+                                Vec::new(),
+                                None,
+                                Some(StreamSource::Sync(items.into_iter())),
+                            )
+                        } else {
+                            let rest = items.split_off(s.initial_count);
+                            (
+                                owned_list_local,
+                                items,
+                                None,
+                                Some(StreamSource::Sync(rest.into_iter())),
+                            )
+                        }
+                    }
+                    _ => (owned_list_local, items, per_item, None),
                 }
-                _ => (items, None),
-            },
+            }
             Resolved::Value(_) => {
                 let mut err = GraphQLError::new(format!(
                     "Expected Iterable, but did not find one for field \"{parent_type_name}.{field_name}\"."
@@ -2261,10 +2462,22 @@ fn complete_list<'x, 'a: 'x>(
             Resolved::Stream(mut source) => {
                 let initial_count = stream.as_ref().map_or(usize::MAX, |s| s.initial_count);
                 let mut items = Vec::new();
+                let mut locals: Option<Vec<Option<LocalContextTree>>> = None;
                 let mut exhausted = false;
                 while items.len() < initial_count {
                     match next_item(&mut source).await {
-                        Some(Ok(item)) => items.push(item),
+                        Some(Ok(ResolvedValue {
+                            value,
+                            local_context,
+                        })) => {
+                            if let Some(tree) = local_context {
+                                let vec = locals.get_or_insert_with(|| vec![None; items.len()]);
+                                vec.push(Some(*tree));
+                            } else if let Some(vec) = locals.as_mut() {
+                                vec.push(None);
+                            }
+                            items.push(value);
+                        }
                         Some(Err(err)) => {
                             let err = u.located(err, nodes[0], path);
                             u.ctx.push_error(err);
@@ -2276,9 +2489,15 @@ fn complete_list<'x, 'a: 'x>(
                         }
                     }
                 }
-                (items, (!exhausted).then_some(StreamSource::Async(source)))
+                (
+                    None,
+                    items,
+                    locals,
+                    (!exhausted).then_some(StreamSource::Async(source)),
+                )
             }
         };
+        let list_local = owned_list_local.as_ref().unwrap_or(local);
 
         let will_stream = stream.is_some() && rest.is_some();
         let item_plan = (!u.op.general && !item_spine && (!initial.is_empty() || will_stream))
@@ -2293,6 +2512,8 @@ fn complete_list<'x, 'a: 'x>(
                 field_name,
                 nodes,
                 &path,
+                list_local,
+                initial_locals,
                 0,
                 initial,
             ) {
@@ -2315,6 +2536,8 @@ fn complete_list<'x, 'a: 'x>(
                 field_name,
                 nodes,
                 &paths,
+                list_local,
+                initial_locals,
                 initial,
             )
             .await;
@@ -2328,6 +2551,11 @@ fn complete_list<'x, 'a: 'x>(
                 .into_iter()
                 .enumerate()
                 .map(|(i, item)| {
+                    let item_tree = initial_locals
+                        .as_mut()
+                        .and_then(|arr| arr.get_mut(i))
+                        .and_then(Option::take)
+                        .map(Box::new);
                     complete_item(
                         u,
                         item_type,
@@ -2337,7 +2565,8 @@ fn complete_list<'x, 'a: 'x>(
                         nodes,
                         item_spine,
                         with_index(&path, i),
-                        item,
+                        list_local,
+                        ResolvedValue::with_tree(item, item_tree),
                         defer_set.clone(),
                         defer_map.clone(),
                     )
@@ -2355,6 +2584,7 @@ fn complete_list<'x, 'a: 'x>(
                 path,
                 label: stream.label,
                 source: Some(source),
+                local_context: list_local.clone(),
                 next_index: out.len(),
                 item_type,
                 parent_type_name,

@@ -64,6 +64,63 @@ Tester::new(server)
 - Request data is attached per request with `Request::data` (a transport's
   context hook does this) and read with `ctx.data::<T>()`.
 
+## Local context
+
+When a parent field computes contextual state that only applies to its own
+subtree (such as a resolved tenant, locale, currency, or authorization scope)
+without polluting sibling fields or smuggling hidden keys into `Value` maps,
+return `WithLocal<T>` and read it in descendant resolvers via
+`ctx.local::<T>()` / `ctx.try_local::<T>()` (or `#[local]` in macros):
+
+```rust
+use artemis_schema_first::resolvers;
+use artemis_server::{Server, Value, WithLocal};
+use artemis_test::Tester;
+
+#[derive(Clone)]
+struct Currency(&'static str);
+
+struct Billing;
+
+#[resolvers]
+impl Billing {
+    #[query]
+    fn org(id: String) -> WithLocal<Value> {
+        let cur = if id == "eu" { "EUR" } else { "USD" };
+        let org = Value::object([("invoice", Value::object([("cents", Value::Int(1999))]))]);
+        WithLocal::new(org, Currency(cur))
+    }
+
+    #[resolver(Invoice)]
+    fn total(#[parent("cents")] cents: i64, #[local] cur: &Currency) -> String {
+        format!("{}.{:02} {}", cents / 100, cents % 100, cur.0)
+    }
+}
+
+let server = Server::builder()
+    .sdl(r#"
+        type Query { org(id: ID!): Org! }
+        type Org { invoice: Invoice! }
+        type Invoice { total: String! }
+    "#)
+    .register(Billing)
+    .build()
+    .unwrap();
+
+Tester::new(server)
+    .execute_blocking(r#"{ eu: org(id: "eu") { invoice { total } } us: org(id: "us") { invoice { total } } }"#)
+    .assert_data(r#"{"eu":{"invoice":{"total":"19.99 EUR"}},"us":{"invoice":{"total":"19.99 USD"}}}"#);
+```
+
+- `LocalContext` is a layered, persistent, type-keyed map: child fields can add
+  new types with `WithLocal::new` / `.with(...)` without clobbering parent
+  types, shadow a parent type for their subtree only, or explicitly replace /
+  clear inherited state with `WithLocal::replace` / `WithLocal::clear`.
+- `WithLocal<T>` works in `Option<WithLocal<T>>`, `Vec<WithLocal<T>>`
+  (per-item local context), `WithLocal<Vec<WithLocal<T>>>`, federation
+  entities, subscriptions, `@defer`, and `@stream`.
+- Seed initial local context on a request with `Request::local`.
+
 ## Macros
 
 Depend on `artemis-schema-first` alongside `artemis-server`. `#[resolvers]`

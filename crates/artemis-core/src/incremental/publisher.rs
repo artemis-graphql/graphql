@@ -86,7 +86,7 @@ struct Fragment {
 /// already linked to its fragments, or a stream.
 enum Linked<'a> {
     Group(usize),
-    Stream(StreamRecord<'a>),
+    Stream(Box<StreamRecord<'a>>),
 }
 
 struct Group<'a> {
@@ -117,7 +117,7 @@ enum Task {
 
 enum Done<'a> {
     Group(usize, GroupDone<'a>),
-    Stream(usize, StreamDone<'a>),
+    Stream(usize, Box<StreamDone<'a>>),
 }
 
 /// Whose result new records were found in.
@@ -226,13 +226,13 @@ impl<'a> Graph<'a> {
                     );
                 }
                 NewRecord::Group(g) => rest.push(Linked::Group(self.link_group(g))),
-                NewRecord::Stream(s) => rest.push(Linked::Stream(s)),
+                NewRecord::Stream(s) => rest.push(Linked::Stream(Box::new(s))),
             }
         }
         for record in rest {
             match record {
                 Linked::Group(idx) => self.place_group(idx),
-                Linked::Stream(s) => self.add_stream(s, &owner_fragments),
+                Linked::Stream(s) => self.add_stream(*s, &owner_fragments),
             }
         }
     }
@@ -726,7 +726,7 @@ impl<'a> Graph<'a> {
         for d in done.drain(..) {
             match d {
                 Done::Group(g, result) => self.group_done(g, result),
-                Done::Stream(s, result) => self.stream_done(s, result),
+                Done::Stream(s, result) => self.stream_done(s, *result),
             }
         }
     }
@@ -765,10 +765,10 @@ impl<'a> Graph<'a> {
                     .expect("an idle stream has its record");
                 let was_sync = op.inline_stream_batch(&record);
                 match start_stream_batch(op, record, cx) {
-                    StepResult::Ready(done) => StepResult::Ready(Done::Stream(s, done)),
+                    StepResult::Ready(done) => StepResult::Ready(Done::Stream(s, Box::new(done))),
                     StepResult::Pending(fut) => {
                         let mut wrapped: BoxFuture<'a, Done<'a>> =
-                            Box::pin(async move { Done::Stream(s, fut.await) });
+                            Box::pin(async move { Done::Stream(s, Box::new(fut.await)) });
                         if was_sync {
                             // `start_stream_batch` already polled the underlying
                             // `ItemStream` with `cx` and got `Poll::Pending`.
