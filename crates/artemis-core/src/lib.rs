@@ -48,8 +48,10 @@ pub mod instrumentation;
 pub mod introspection;
 pub mod json;
 pub mod map;
+pub mod persisted;
 pub mod resolver;
 pub mod schema_builder;
+pub mod sha256;
 mod sub_plan;
 pub mod subscription;
 pub mod types;
@@ -79,12 +81,25 @@ pub use instrumentation::{
 };
 pub use json::JsonError;
 pub use map::OrderedMap;
+pub use persisted::{
+    APOLLO_MANIFEST_FORMAT, APOLLO_MANIFEST_VERSION, APQ_VERSION, ApqConfig,
+    CANNOT_SEND_PQ_ID_AND_BODY_CODE, CANNOT_SEND_PQ_ID_AND_BODY_MESSAGE, ManifestError,
+    ManifestOperation, OperationManifest, OperationStore, PERSISTED_QUERY_HASH_MISMATCH_CODE,
+    PERSISTED_QUERY_HASH_MISMATCH_MESSAGE, PERSISTED_QUERY_NOT_FOUND_CODE,
+    PERSISTED_QUERY_NOT_FOUND_MESSAGE, PERSISTED_QUERY_NOT_IN_LIST_CODE,
+    PERSISTED_QUERY_NOT_SUPPORTED_CODE, PERSISTED_QUERY_NOT_SUPPORTED_MESSAGE,
+    PERSISTED_QUERY_ONLY_CODE, PERSISTED_QUERY_ONLY_MESSAGE,
+    PERSISTED_QUERY_UNSUPPORTED_VERSION_MESSAGE, PersistedOperations, StoredOperation,
+    TrustedOperationsConfig, persisted_query_not_found_response,
+    persisted_query_not_supported_response,
+};
 pub use resolver::{
     AsyncResolver, BoxFuture, FieldResolver, FnTypeResolver, RequestData, ResolveContext,
     ResolveFuture, ResolverRegistry, SyncResolver, TypeResolver, default_field_resolver,
     default_type_resolver,
 };
 pub use schema_builder::{SchemaBuilder, build_schema_from_ast, build_schema_from_sdl};
+pub use sha256::{Sha256, encode_sha256_hex, sha256, sha256_hex};
 pub use subscription::{
     AsyncSubscriber, EventContext, EventScope, EventStream, ResponseStream, Stream,
     SubscribeFuture, SubscribeResult, SubscriptionResolver, SyncSubscriber, subscribe,

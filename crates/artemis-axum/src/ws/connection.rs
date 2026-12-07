@@ -22,7 +22,9 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
 use artemis_core::{GraphQLError, OrderedMap, RequestData, Value};
-use artemis_server::{Response as GraphQLResponse, ResponseStream};
+use artemis_server::{
+    Response as GraphQLResponse, ResponseStream, persisted_query_not_supported_response,
+};
 use axum::extract::ws::{CloseFrame, Message, Utf8Bytes};
 use bytes::BytesMut;
 use futures_core::Stream;
@@ -1240,7 +1242,10 @@ where
     fn start(&mut self, id: Arc<str>, params: Params) {
         let mut request = params.into_request();
         request.data = self.data.clone();
-        let state = if let Some(hook) = &self.config.context {
+        let state = if request.query.is_empty() && !self.config.server.handles_persisted_requests()
+        {
+            OpState::ImmediateError(persisted_query_not_supported_response().errors)
+        } else if let Some(hook) = &self.config.context {
             let parts = self.parts.as_ref().expect("parts kept for context hook");
             match std::panic::catch_unwind(AssertUnwindSafe(|| hook(parts, request))) {
                 Ok(Ok(hooked)) => {

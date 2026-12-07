@@ -83,6 +83,9 @@ pub enum DiagnosticCode {
     /// An async-list resolver ([`crate::ServerBuilder::list_stream`]) is
     /// registered on a field whose type is not a list.
     NotAListField,
+    /// Invalid or conflicting persisted operations configuration (for example
+    /// enabling both allow-list mode and Automatic Persisted Queries).
+    InvalidPersistedOperations,
 }
 
 impl DiagnosticCode {
@@ -120,6 +123,7 @@ impl DiagnosticCode {
             Self::NotASubscriptionField => "NOT_A_SUBSCRIPTION_FIELD",
             Self::MissingSubscribeResolver => "MISSING_SUBSCRIBE_RESOLVER",
             Self::NotAListField => "NOT_A_LIST_FIELD",
+            Self::InvalidPersistedOperations => "INVALID_PERSISTED_OPERATIONS",
         }
     }
 }

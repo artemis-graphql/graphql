@@ -26,7 +26,7 @@ use std::hint::black_box;
 
 use artemis_axum::GraphQL;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use support::Workload;
+use support::{PersistedHttpWorkload, Workload};
 
 fn bench_requests(c: &mut Criterion) {
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -56,5 +56,19 @@ fn bench_requests(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_requests);
+fn bench_persisted(c: &mut Criterion) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let mut group = c.benchmark_group("persisted");
+    for w in PersistedHttpWorkload::all(&rt) {
+        group.throughput(Throughput::Elements(1));
+        group.bench_with_input(BenchmarkId::new("service", w.name), &w, |b, w| {
+            b.iter(|| rt.block_on(async { black_box(w.run_service().await) }));
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, bench_requests, bench_persisted);
 criterion_main!(benches);
