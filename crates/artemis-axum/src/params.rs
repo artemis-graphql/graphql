@@ -273,7 +273,7 @@ pub(crate) fn from_query_string(query_string: &str) -> Result<Params, GraphQLRej
 /// parameter, its key decoded as [`from_query_string`] decodes it (so `%71uery`
 /// counts). Used to avoid answering a GraphQL GET request (including a
 /// persisted-operation GET) with the `GraphiQL` HTML page.
-#[cfg(any(feature = "graphiql", test))]
+#[cfg(feature = "graphiql")]
 pub(crate) fn has_query_key(query_string: &str) -> bool {
     query_string.split('&').any(|pair| {
         let raw_key = pair.split_once('=').map_or(pair, |(k, _)| k);
