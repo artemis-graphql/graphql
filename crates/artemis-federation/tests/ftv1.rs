@@ -728,3 +728,160 @@ async fn concurrent_requests_with_async_resolvers_do_not_bleed() {
     assert_eq!(root_fast.child.len(), 1);
     assert_eq!(find_field(&root_fast, "fast").r#type, "String!");
 }
+
+// ---------------------------------------------------------------------------
+// Implicit-state regressions (spec/README.md, TraceLifecycleAsIs.tla).
+// ---------------------------------------------------------------------------
+
+/// Answers `wrap_subscribe` itself, without calling the inner layers, with a
+/// source stream that yields one event and then fails.
+struct ShortCircuitSubscribe;
+
+impl artemis_core::Instrumentation for ShortCircuitSubscribe {
+    fn phases(&self) -> artemis_core::InstrumentationPhases {
+        artemis_core::InstrumentationPhases::SUBSCRIBE
+    }
+
+    fn wrap_subscribe<'a>(
+        &'a self,
+        _ctx: artemis_core::SubscribeContext<'a>,
+        _next: artemis_core::NextSubscribe<'a>,
+    ) -> artemis_core::BoxFuture<'a, Result<artemis_core::EventStream, ExecutionResponse>> {
+        Box::pin(async move {
+            Ok(subscription::event_stream(subscription::iter([
+                Ok(Value::Int(7)),
+                Err(FieldError::new("source broke")),
+            ])))
+        })
+    }
+}
+
+// T-1 (EmitOnlyOnSingleResponses, NoEventRecording): ftv1 learned that a
+// subscription stream started only from its own `wrap_subscribe`. When an
+// instrumentation registered before it answered `wrap_subscribe`, every
+// event's fields were recorded into the request's tree and a source error
+// after the first event got an `ftv1` trace of those events.
+#[tokio::test]
+async fn subscription_answered_by_an_outer_instrumentation_gets_no_trace() {
+    let subgraph = test_subgraph();
+    let mut stream = subscribe(
+        subgraph.schema(),
+        ExecutionRequest::new("subscription { ticks }")
+            .with_data(ftv1_headers())
+            .with_instrumentation(Arc::new(ShortCircuitSubscribe))
+            .with_instrumentation(Arc::new(FederatedTracingInstrumentation::new())),
+    )
+    .await
+    .expect("subscribed");
+    let event = stream.next().await.expect("event");
+    assert_eq!(event.data, Some(Value::object([("ticks", Value::Int(7))])));
+    assert!(
+        !event
+            .extensions
+            .contains_key(FEDERATED_TRACING_EXTENSION_KEY)
+    );
+    let failed = stream.next().await.expect("source error response");
+    assert_eq!(failed.errors[0].message, "source broke");
+    assert!(
+        !failed
+            .extensions
+            .contains_key(FEDERATED_TRACING_EXTENSION_KEY),
+        "a subscription event response must not carry an inline trace"
+    );
+    assert!(stream.next().await.is_none());
+}
+
+// T-2: with `transform_errors`, the error was hung on the node of its
+// original path while its `json` carried the transformed path.
+#[tokio::test]
+async fn transformed_error_is_placed_at_its_transformed_path() {
+    let subgraph = test_subgraph();
+    let tracer = Arc::new(FederatedTracingInstrumentation::with_options(
+        FederatedTracingOptions::new().transform_errors(|err| {
+            let mut moved = err.clone();
+            moved.path = vec![artemis_core::PathSegment::Field("user".into())];
+            Some(moved)
+        }),
+    ));
+    let resp = execute(
+        subgraph.schema(),
+        ExecutionRequest::new(r#"{ nullableFail user(id: "1") { id } }"#)
+            .with_data(ftv1_headers())
+            .with_instrumentation(tracer),
+    )
+    .await;
+    let trace = decode_ftv1(&resp);
+    let root = trace.root.as_ref().unwrap();
+    let user = find_field(root, "user");
+    assert_eq!(user.error.len(), 1, "error belongs on `user`");
+    assert!(
+        user.error[0].json.contains(r#""path":["user"]"#),
+        "{}",
+        user.error[0].json
+    );
+    assert_eq!(find_field(root, "nullableFail").error.len(), 0);
+}
+
+fn chain(depth: usize, child_first: bool) -> String {
+    let mut q = String::from("a");
+    for _ in 0..depth {
+        q = if child_first {
+            format!("child {{ {q} }} a")
+        } else {
+            format!("a child {{ {q} }}")
+        };
+    }
+    format!("{{ {q} }}")
+}
+
+fn chain_depth(node: &ProtoNode) -> usize {
+    let mut names: Vec<&str> = node
+        .child
+        .iter()
+        .map(|c| match &c.id {
+            Some(ProtoNodeId::ResponseName(n)) => n.as_str(),
+            other => panic!("unexpected node id {other:?}"),
+        })
+        .collect();
+    names.sort_unstable();
+    if names == ["a"] {
+        return 0;
+    }
+    assert_eq!(names, ["a", "child"]);
+    1 + chain_depth(find_field(node, "child"))
+}
+
+// The encoder keeps 64 pending siblings in an inline array and the rest in an
+// overflow Vec (spec/TraceEncoder.tla). Depth 98 (deep enough for the overflow,
+// shallow enough for prost's default decode recursion limit of 100).
+#[tokio::test]
+async fn traces_deeper_than_the_inline_encoder_stack_round_trip() {
+    let subgraph = SubgraphBuilder::new()
+        .add_sdl(
+            r#"
+            extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+            type Query { a: String child: Node }
+            type Node { a: String child: Node }
+            "#,
+        )
+        .sync_resolver("Query", "child", |_| {
+            Ok(Value::object([("a", Value::from("x"))]))
+        })
+        .sync_resolver("Node", "child", |_| {
+            Ok(Value::object([("a", Value::from("x"))]))
+        })
+        .build()
+        .unwrap();
+    for depth in [63, 64, 65, 98] {
+        for child_first in [true, false] {
+            let mut request = ExecutionRequest::new(chain(depth, child_first))
+                .with_data(ftv1_headers())
+                .with_instrumentation(Arc::new(FederatedTracingInstrumentation::new()));
+            request.max_depth = None;
+            let resp = execute(subgraph.schema(), request).await;
+            assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+            let trace = decode_ftv1(&resp);
+            assert_eq!(chain_depth(trace.root.as_ref().unwrap()), depth);
+        }
+    }
+}

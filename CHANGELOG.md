@@ -108,6 +108,19 @@ will contain the following.
   `GraphQLResponse` has a private field, so it can no longer be built with
   a struct literal outside the crate (use `GraphQLResponse::new`).
 
+- **`ftv1` traces follow one explicit lifecycle.** A traced request is
+  `Recording`, `Streaming` (subscriptions) or `Finished`, decided by one
+  table (`artemis-federation/spec/TraceLifecycle.tla`). Behaviour changes:
+  a subscription whose `wrap_subscribe` was answered by an instrumentation
+  registered before `FederatedTracingInstrumentation` no longer records
+  its events into the trace, and a source error response after the first
+  event no longer carries `extensions.ftv1`; a trace is emitted at most
+  once even if `on_request_end` were called again, and nothing is recorded
+  after it; `on_request_cancelled` now finishes the trace.
+- **`ftv1` errors from `transform_errors` are placed at their transformed
+  path.** An error whose transform changed its `path` used to be attached
+  to the node of its original path while its `json` carried the new one.
+
 ### Fixed
 
 - `artemis-server`: `Server::handles_persisted_requests` no longer counts
