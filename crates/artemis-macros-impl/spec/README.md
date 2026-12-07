@@ -34,24 +34,38 @@ lookups.
   the markers through the real `target`) and the derive tests in
   `tests/implicit_states.rs`.
 - [`Params.tla`](Params.tla): parameter classification (`role` in
-  `src/func.rs`) and the generated call, one row per site (resolver,
-  subscribe resolver, async-list resolver, single, batch and
-  dataloader-backed entity) x two parameters, each a
-  helper attribute (or none) x a type form. A parameter is kept only if
-  the site's call passes it (`Site::admits`) and it does not use the
-  context or representation another parameter moves (`Uses::take`).
-  Rules: every parameter of an accepted function gets an argument
-  (`EveryParamSupplied`), and a moved `Ctx` / `Representation` is used by
-  no other parameter (`MovedAtMostOnce`). The subscribe resolver site
-  (`#[subscription]`) classifies like a resolver and admits every role but
-  `#[parent]`: it runs on the subscription root, which has no parent value
-  (probe `ProbeRejectedSubscriptionParent`). The async-list resolver site
-  (`stream`) classifies like a resolver and admits every role, `#[parent]`
-  included: it runs on the list field's parent (probe `ProbeStreamParent`).
-  Pinned by `func::tests::classification_agrees_with_the_model` (6 x 7 x
-  10), `func::tests::uses_agree_with_the_model` (every state x use) and
-  `func::tests::pairs_agree_with_the_model` (all 29,400 rows through the
-  real `parse`).
+  `src/func.rs`), site admission (`Site::admits`), move/borrow tracking
+  (`Uses::take`), and registration constraints (`plan_registration` in
+  `src/item.rs`), one row per site (resolver, subscribe resolver,
+  async-list resolver, single, batch and dataloader-backed entity) x
+  sync/async x two parameters, each a helper attribute (or none,
+  including `#[local]`) x a type form (including `Option<&T>`,
+  `LocalContext`, `&LocalContext`, and wrapped `LocalContext` forms). A
+  parameter is kept only if the site's call passes it (`Site::admits`)
+  and it does not use the context or representation another parameter
+  moves (`Uses::take`). Rules: every parameter of an accepted function
+  gets an argument (`EveryParamSupplied`), a moved `Ctx` /
+  `Representation` is used by no other parameter (`MovedAtMostOnce`), no
+  accepted parameter of an `async fn` borrows from the request context
+  (`NoBorrowInAsync`), wrapped `LocalContext` forms under `#[local]`
+  (`Option<&LocalContext>`, `Option<LocalContext>`, `Arc<LocalContext>`,
+  `Option<Arc<LocalContext>>`) are never silently treated as a nested
+  `Role::Local` lookup (`LocalContextNotNestedInLocal`), and
+  `LocalContext` / `&LocalContext` behave identically with or without
+  `#[local]` at every site (`LocalContextHelperMatchesBare`). The
+  subscribe resolver site (`#[subscription]`) classifies like a resolver
+  and admits every role but `#[parent]` (probe
+  `ProbeRejectedSubscriptionParent`); it admits `#[local]` and
+  `LocalContext` (probe `ProbeSubscriptionLocal`). The async-list
+  resolver site (`stream`) admits every resolver role, `#[parent]`
+  included (probe `ProbeStreamParent`). Extractions of `#[local]` and
+  `LocalContext` bind locals before any by-value `Ctx` move, so they
+  compose with `ctx: Ctx<'_>` (probes `ProbeCtxMoveAndLocalRef`,
+  `ProbeCtxMoveAndLCtxRef`). Pinned by
+  `func::tests::classification_agrees_with_the_model` (6 x 2 x 8 x 15),
+  `func::tests::uses_agree_with_the_model` (every state x use) and
+  `func::tests::pairs_agree_with_the_model` (all 172,800 rows through
+  the real `parse`).
 - [`SchemaSource.tla`](SchemaSource.tla): where a macro gets its schema
   and how long it believes it. `decide_source` (`src/sdl.rs`) over the
   origin (`schema = ..` or `[package.metadata.artemis]`),
@@ -179,7 +193,7 @@ each `.cfg` must appear). Any other name is a bug in the code or in the
 model; drop the `grep` to see its shortest counterexample. A temporal
 violation prints `Temporal property ... was violated`. The as-is models
 (`asis/*AsIs.tla`) are expected to list the rules above. Sizes: AttrArgs
-3,386 rows, Params 29,400, SchemaSource 6,611 states (3 edits), Expansion
+3,386 rows, Params 172,800, SchemaSource 6,611 states (3 edits), Expansion
 988, InputFields 16, EntityJoin 416; each runs in seconds.
 
 ## Rerun when
@@ -210,10 +224,9 @@ violation prints `Temporal property ... was violated`. The as-is models
 - Bounds: two parameters per function (a conflict needs two), argument
   lists of up to three positional items, three edits in `SchemaSource`,
   three representations in `EntityJoin`.
-- `async` is left out of `Params.tla`: it only adds rejections (borrows
-  of the context or data), covered by `func::tests`. rustc's own errors
-  on a role's extraction (`#[arg] x: Ctx<'_>`: no `FromValue`) are
-  spanned on the parameter's type and not modelled.
+- rustc's own type errors on a role's extraction (`#[arg] x: Ctx<'_>`:
+  no `FromValue`; `#[local] x: &mut T`: `&T` vs `&mut T`) are spanned on
+  the parameter's type and not modelled in `Params.tla`.
 - `SchemaSource.tla` assumes every edit changes a file's (mtime, size)
   stamp, the assumption Cargo's own fingerprints make; an edit that keeps
   both is invisible to a long-lived process's cache, as it is to Cargo. A

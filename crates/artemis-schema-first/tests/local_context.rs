@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use artemis_schema_first::resolvers;
 use artemis_server::stream::{Stream, iter};
-use artemis_server::{Error, LocalContext, OrderedMap, Request, Server, Value, WithLocal};
+use artemis_server::{Ctx, Error, LocalContext, OrderedMap, Request, Server, Value, WithLocal};
 
 fn block_on<F: std::future::Future>(fut: F) -> F::Output {
     tokio::runtime::Builder::new_current_thread()
@@ -72,6 +72,24 @@ impl Api {
         }))
     }
 
+    #[query(stream)]
+    async fn async_stream_orgs(
+        #[local] base: Option<Arc<Tenant>>,
+        lc: LocalContext,
+    ) -> impl Stream<Item = WithLocal<Value>> + Send + 'static {
+        tokio::task::yield_now().await;
+        let prefix = base
+            .as_deref()
+            .or_else(|| lc.get::<Tenant>())
+            .map_or_else(|| "root".to_owned(), |t| t.0.clone());
+        iter((1..=2).map(move |i| {
+            WithLocal::new(
+                Value::object([("id", Value::from(format!("as{i}")))]),
+                Tenant(format!("{prefix}-a{i}")),
+            )
+        }))
+    }
+
     #[subscription]
     fn org_events(local: LocalContext) -> impl Stream<Item = WithLocal<Value>> + Send + 'static {
         let prefix = local
@@ -83,6 +101,33 @@ impl Api {
                 Tenant(format!("{prefix}-e{i}")),
             )
         }))
+    }
+
+    #[subscription]
+    async fn async_org_events(
+        #[local] tenant: Arc<Tenant>,
+        local: LocalContext,
+    ) -> impl Stream<Item = WithLocal<Value>> + Send + 'static {
+        tokio::task::yield_now().await;
+        let suffix = local
+            .get::<Locale>()
+            .map_or_else(|| "none".to_owned(), |l| l.0.clone());
+        let prefix = format!("{}:{suffix}", tenant.0);
+        iter((1..=2).map(move |i| {
+            WithLocal::new(
+                Value::object([("id", Value::from(format!("ae{i}")))]),
+                Tenant(format!("{prefix}-ae{i}")),
+            )
+        }))
+    }
+
+    // Moving `Ctx<'_>` by value alongside `&LocalContext` and `#[local] &T`
+    // (verifies `emit_pre` binds local extractions before moving `ctx`).
+    #[resolver(Org)]
+    fn with_moved_ctx(ctx: Ctx<'_>, lc: &LocalContext, #[local] tenant: &Tenant) -> String {
+        let from_ctx = ctx.local::<Tenant>().map_or("-", |t| t.0.as_str());
+        let from_lc = lc.get::<Tenant>().map_or("-", |t| t.0.as_str());
+        format!("{from_ctx}|{from_lc}|{}", tenant.0)
     }
 
     // Exercise all 6 #[local] forms + &LocalContext / LocalContext (with and without #[local]).
@@ -137,8 +182,7 @@ impl Api {
     }
 }
 
-#[test]
-fn schema_first_macros_local_context_end_to_end() {
+fn build_api_server() -> Server {
     let sdl = r#"
         extend schema
           @link(url: "https://specs.apollo.dev/federation/v2.7", import: ["@key"])
@@ -148,36 +192,45 @@ fn schema_first_macros_local_context_end_to_end() {
             maybeOrg(found: Boolean!): Org
             orgs: [Org!]!
             streamOrgs: [Org!]!
+            asyncStreamOrgs: [Org!]!
         }
 
         type Subscription {
             orgEvents: Org!
+            asyncOrgEvents: Org!
         }
 
         type Org @key(fields: "id") {
             id: ID!
             allSync: String!
             allAsync: String!
+            withMovedCtx: String!
         }
     "#;
 
-    let server = Server::builder()
+    Server::builder()
         .sdl(sdl)
         .incremental_delivery(true)
         .register(Api)
         .build()
-        .expect("server");
+        .expect("server")
+}
+
+#[test]
+fn schema_first_macros_local_context_end_to_end() {
+    let server = build_api_server();
 
     let resp = block_on(
         server.execute(
             Request::new(
                 r#"
             {
-                org(id: "acme") { allSync allAsync }
+                org(id: "acme") { allSync allAsync withMovedCtx }
                 m1: maybeOrg(found: true) { allSync allAsync }
                 m2: maybeOrg(found: false) { allSync }
                 orgs { allAsync }
                 streamOrgs { allAsync }
+                asyncStreamOrgs { allAsync }
             }
             "#,
             )
@@ -188,11 +241,12 @@ fn schema_first_macros_local_context_end_to_end() {
     assert_eq!(
         resp.data.unwrap().to_json_string(),
         concat!(
-            r#"{"org":{"allSync":"acme|en|acme|en|acme|en|acme|en","allAsync":"acme|en|acme|en|acme"},"#,
+            r#"{"org":{"allSync":"acme|en|acme|en|acme|en|acme|en","allAsync":"acme|en|acme|en|acme","withMovedCtx":"acme|acme|acme"},"#,
             r#""m1":{"allSync":"opt|-|opt|-|opt|-|opt|-","allAsync":"opt|-|opt|-|opt"},"#,
             r#""m2":null,"#,
             r#""orgs":[{"allAsync":"t1|-|t1|-|t1"},{"allAsync":"t2|-|t2|-|t2"}],"#,
-            r#""streamOrgs":[{"allAsync":"req-1|-|req-1|-|req-1"},{"allAsync":"req-2|-|req-2|-|req-2"}]}"#
+            r#""streamOrgs":[{"allAsync":"req-1|-|req-1|-|req-1"},{"allAsync":"req-2|-|req-2|-|req-2"}],"#,
+            r#""asyncStreamOrgs":[{"allAsync":"req-a1|-|req-a1|-|req-a1"},{"allAsync":"req-a2|-|req-a2|-|req-a2"}]}"#
         )
     );
 
@@ -240,6 +294,35 @@ fn schema_first_macros_local_context_end_to_end() {
     assert_eq!(
         ent_resp.data.unwrap().to_json_string(),
         r#"{"_entities":[{"id":"e42","allAsync":"gw:e42|-|gw:e42|-|gw:e42"}]}"#
+    );
+}
+
+#[test]
+fn async_subscription_with_local_context() {
+    let server = build_api_server();
+
+    let async_sub_events: Vec<String> = block_on(async {
+        let mut sub = server
+            .subscribe(
+                Request::new("subscription { asyncOrgEvents { id allAsync } }")
+                    .local(Tenant("asub".into()))
+                    .local(Locale("fr".into())),
+            )
+            .await
+            .expect("subscribe");
+        let mut out = Vec::new();
+        while let Some(r) = sub.next().await {
+            assert!(r.errors.is_empty(), "{:?}", r.errors);
+            out.push(r.data.unwrap().to_json_string());
+        }
+        out
+    });
+    assert_eq!(
+        async_sub_events,
+        vec![
+            r#"{"asyncOrgEvents":{"id":"ae1","allAsync":"asub:fr-ae1|fr|asub:fr-ae1|fr|asub:fr-ae1"}}"#,
+            r#"{"asyncOrgEvents":{"id":"ae2","allAsync":"asub:fr-ae2|fr|asub:fr-ae2|fr|asub:fr-ae2"}}"#,
+        ]
     );
 }
 
@@ -305,5 +388,112 @@ fn sdl_checked_with_local_compiles_and_runs() {
             r#"{"book":{"title":"Dune","author":{"name":"book:7"}},"#,
             r#""books":[{"title":"Book 1","author":{"name":"book:b1"}},{"title":"Book 2","author":{"name":"book:b2"}}]}"#
         )
+    );
+}
+
+// Batch entity resolvers (sync with &LocalContext / #[local] &T, and async
+// with LocalContext / #[local] Arc<T>).
+struct BatchEntities;
+
+#[resolvers]
+impl BatchEntities {
+    #[entity(SyncItem, batch)]
+    fn resolve_sync(
+        #[key("id")] ids: Vec<String>,
+        #[local] tenant: &Tenant,
+        lc: &LocalContext,
+    ) -> Vec<WithLocal<Value>> {
+        let loc = lc.get::<Locale>().map_or("-", |l| l.0.as_str());
+        ids.into_iter()
+            .map(|id| {
+                let tag = format!("{}:{loc}:{id}", tenant.0);
+                WithLocal::new(Value::object([("id", Value::from(id))]), Tenant(tag))
+            })
+            .collect()
+    }
+
+    #[entity(AsyncItem, batch)]
+    async fn resolve_async(
+        #[key("id")] ids: Vec<String>,
+        #[local] tenant: Arc<Tenant>,
+        lc: LocalContext,
+    ) -> Vec<WithLocal<Value>> {
+        tokio::task::yield_now().await;
+        let loc = lc.get::<Locale>().map_or("-", |l| l.0.as_str());
+        ids.into_iter()
+            .map(|id| {
+                let tag = format!("{}:{loc}:{id}", tenant.0);
+                WithLocal::new(Value::object([("id", Value::from(id))]), Tenant(tag))
+            })
+            .collect()
+    }
+
+    #[resolver(SyncItem.tag)]
+    fn sync_tag(#[local] tenant: &Tenant) -> String {
+        tenant.0.clone()
+    }
+
+    #[resolver(AsyncItem.tag)]
+    fn async_tag(#[local] tenant: &Tenant) -> String {
+        tenant.0.clone()
+    }
+}
+
+#[test]
+fn batch_entities_with_local_context_sync_and_async() {
+    let sdl = r#"
+        extend schema
+          @link(url: "https://specs.apollo.dev/federation/v2.7", import: ["@key"])
+
+        type Query {
+            _empty: String
+        }
+
+        type SyncItem @key(fields: "id") {
+            id: ID!
+            tag: String!
+        }
+
+        type AsyncItem @key(fields: "id") {
+            id: ID!
+            tag: String!
+        }
+    "#;
+
+    let server = Server::builder()
+        .sdl(sdl)
+        .requirements(artemis_server::ResolverRequirements::none())
+        .register(BatchEntities)
+        .build()
+        .expect("server");
+
+    let mut vars = OrderedMap::new();
+    vars.insert(
+        "reps".to_owned(),
+        Value::List(vec![
+            Value::object([
+                ("__typename", Value::from("SyncItem")),
+                ("id", Value::from("s1")),
+            ]),
+            Value::object([
+                ("__typename", Value::from("AsyncItem")),
+                ("id", Value::from("a1")),
+            ]),
+        ]),
+    );
+    let resp = block_on(
+        server.execute(
+            Request::new(
+                r"query($reps: [_Any!]!) { _entities(representations: $reps) { ... on SyncItem { id tag } ... on AsyncItem { id tag } } }",
+            )
+            .variables(vars)
+            .local(Tenant("t".into()))
+            .local(Locale("de".into())),
+        ),
+    );
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    assert_eq!(
+        resp.data.unwrap().to_json_string(),
+        r#"{"_entities":[{"id":"s1","tag":"t:de:s1"},{"id":"a1","tag":"t:de:a1"}]}"#
     );
 }

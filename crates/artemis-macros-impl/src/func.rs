@@ -185,6 +185,19 @@ pub(crate) enum Data {
     OptOwned(Type),
 }
 
+impl Data {
+    const fn inner(&self) -> &Type {
+        match self {
+            Self::Ref(t)
+            | Self::OptRef(t)
+            | Self::Arc(t)
+            | Self::OptArc(t)
+            | Self::Owned(t)
+            | Self::OptOwned(t) => t,
+        }
+    }
+}
+
 /// A parameter's role.
 #[derive(Clone)]
 pub(crate) enum Role {
@@ -655,17 +668,41 @@ fn role(
                 }
                 "local" => {
                     errors.take(args.check("#[local]", &[], 0))?;
-                    if let Some(by_ref) = named_or_ref(ty, "LocalContext") {
-                        if is_async && by_ref {
-                            errors.spanned(
-                                ty,
-                                format!("{borrow_hint}: take `LocalContext` by value"),
-                            );
-                            return None;
-                        }
-                        return Some(Role::LocalContext { by_ref });
-                    }
                     let data = data_form(ty);
+                    if is_named(data.inner(), "LocalContext") {
+                        return match data {
+                            Data::Owned(_) => Some(Role::LocalContext { by_ref: false }),
+                            Data::Ref(_) => {
+                                if is_async {
+                                    errors.spanned(
+                                        ty,
+                                        format!("{borrow_hint}: take `LocalContext` by value"),
+                                    );
+                                    None
+                                } else {
+                                    Some(Role::LocalContext { by_ref: true })
+                                }
+                            }
+                            Data::OptRef(_)
+                            | Data::Arc(_)
+                            | Data::OptArc(_)
+                            | Data::OptOwned(_) => {
+                                errors.spanned(
+                                    ty,
+                                    if is_async {
+                                        "`LocalContext` is always available and cheap to clone; \
+                                         take `LocalContext` directly (not wrapped in `Option` or \
+                                         `Arc`)"
+                                    } else {
+                                        "`LocalContext` is always available and cheap to clone; \
+                                         take `&LocalContext` or `LocalContext` directly (not \
+                                         wrapped in `Option` or `Arc`)"
+                                    },
+                                );
+                                None
+                            }
+                        };
+                    }
                     if is_async && matches!(data, Data::Ref(_) | Data::OptRef(_)) {
                         errors.spanned(
                             ty,
@@ -1634,4 +1671,516 @@ pub(crate) fn emit_entity_loader_closure(
             emit::group(body, Delimiter::Parenthesis, cs, emit_call_inner);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use syn::parse_quote;
+
+    fn parse_fn(site: Site, mut f: syn::ItemFn) -> (Func, syn::ItemFn, Errors) {
+        let mut errors = Errors::default();
+        let func = parse(&mut f.sig, site, &mut errors);
+        (func, f, errors)
+    }
+
+    fn err(site: Site, f: syn::ItemFn) -> String {
+        let (_, _, errors) = parse_fn(site, f);
+        errors
+            .finish()
+            .expect_err("expected parameter error")
+            .to_string()
+    }
+
+    #[test]
+    fn local_context_wrapped_under_local_attr_is_rejected() {
+        for (site, f) in [
+            (
+                Site::Resolver,
+                parse_quote! { fn f(#[local] x: Option<&LocalContext>) {} },
+            ),
+            (
+                Site::Resolver,
+                parse_quote! { fn f(#[local] x: Option<LocalContext>) {} },
+            ),
+            (
+                Site::Resolver,
+                parse_quote! { fn f(#[local] x: Arc<LocalContext>) {} },
+            ),
+            (
+                Site::Resolver,
+                parse_quote! { fn f(#[local] x: Option<Arc<LocalContext>>) {} },
+            ),
+            (
+                Site::Resolver,
+                parse_quote! { async fn f(#[local] x: Option<&LocalContext>) {} },
+            ),
+            (
+                Site::Resolver,
+                parse_quote! { async fn f(#[local] x: Option<LocalContext>) {} },
+            ),
+            (
+                Site::Resolver,
+                parse_quote! { async fn f(#[local] x: Arc<LocalContext>) {} },
+            ),
+            (
+                Site::Resolver,
+                parse_quote! { async fn f(#[local] x: Option<Arc<LocalContext>>) {} },
+            ),
+            (
+                Site::EntitySingle,
+                parse_quote! { fn f(#[local] x: Arc<LocalContext>, id: String) {} },
+            ),
+        ] {
+            let msg = err(site, f);
+            assert!(
+                msg.contains("LocalContext") && !msg.contains("take `Arc<T>`"),
+                "unexpected diagnostic: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_and_local_context_diagnostics() {
+        let e = err(
+            Site::Resolver,
+            parse_quote! { async fn f(#[local] x: &Tenant) {} },
+        );
+        assert!(e.contains("take `Arc<T>`"), "{e}");
+
+        let e = err(
+            Site::Resolver,
+            parse_quote! { async fn f(#[local] x: Option<&Tenant>) {} },
+        );
+        assert!(e.contains("take `Arc<T>`"), "{e}");
+
+        let e = err(
+            Site::Resolver,
+            parse_quote! { async fn f(x: &LocalContext) {} },
+        );
+        assert!(e.contains("take `LocalContext` by value"), "{e}");
+
+        let e = err(
+            Site::Resolver,
+            parse_quote! { async fn f(#[local] x: &LocalContext) {} },
+        );
+        assert!(e.contains("take `LocalContext` by value"), "{e}");
+
+        let e = err(
+            Site::Resolver,
+            parse_quote! { fn f(#[local("tenant")] x: &Tenant) {} },
+        );
+        assert!(e.contains("unexpected argument for #[local]"), "{e}");
+
+        // Duplicate helper attributes are rejected and both stripped.
+        for f in [
+            parse_quote! { fn f(#[local] #[data] x: &Tenant) {} },
+            parse_quote! { fn f(#[data] #[local] x: &Tenant) {} },
+            parse_quote! { fn f(#[local] #[local] x: &Tenant) {} },
+            parse_quote! { fn f(#[arg] #[local] x: String) {} },
+        ] {
+            let (_, stripped, errors) = parse_fn(Site::Resolver, f);
+            let msg = errors.finish().unwrap_err().to_string();
+            assert!(msg.contains("one role attribute"), "{msg}");
+            assert!(stripped.sig.inputs.iter().all(|i| match i {
+                FnArg::Typed(t) => t.attrs.is_empty(),
+                FnArg::Receiver(_) => true,
+            }));
+        }
+
+        // EntityLoader rejects both #[local] and bare LocalContext / &LocalContext.
+        let e = err(
+            Site::EntityLoader,
+            parse_quote! { fn f(#[local] t: &Tenant, id: String) -> String { id } },
+        );
+        assert!(e.contains("`#[local]` is not available here"), "{e}");
+
+        let e = err(
+            Site::EntityLoader,
+            parse_quote! { fn f(lc: LocalContext, id: String) -> String { id } },
+        );
+        assert!(e.contains("only takes key fields"), "{e}");
+
+        let e = err(
+            Site::EntityLoader,
+            parse_quote! { fn f(lc: &LocalContext, id: String) -> String { id } },
+        );
+        assert!(e.contains("only takes key fields"), "{e}");
+
+        // Subscription admits #[local] and LocalContext (sync and async).
+        let (func, _, errors) = parse_fn(
+            Site::Subscription,
+            parse_quote! {
+                async fn f(#[local] t: Arc<Tenant>, lc: LocalContext) -> impl Stream<Item = i32> {
+                    todo!()
+                }
+            },
+        );
+        assert!(errors.is_empty());
+        assert_eq!(func.params.len(), 2);
+        assert!(matches!(func.params[0].role, Role::Local(_)));
+        assert!(matches!(
+            func.params[1].role,
+            Role::LocalContext { by_ref: false }
+        ));
+    }
+
+    // -----------------------------------------------------------------------
+    // Model-agreement tests pinning `spec/Params.tla`
+    // -----------------------------------------------------------------------
+
+    const SITES: [(&str, Site); 6] = [
+        ("resolver", Site::Resolver),
+        ("subscription", Site::Subscription),
+        ("stream", Site::ListStream),
+        ("single", Site::EntitySingle),
+        ("batch", Site::EntityBatch),
+        ("loader", Site::EntityLoader),
+    ];
+
+    const HELPERS: [&str; 8] = [
+        "none", "arg", "key", "data", "local", "loader", "parent", "ctx",
+    ];
+
+    const TYPES: [&str; 15] = [
+        "CtxV",
+        "CtxR",
+        "ECtx",
+        "RepV",
+        "RepR",
+        "VecRep",
+        "DL",
+        "VecK",
+        "Plain",
+        "RefPlain",
+        "OptRefPlain",
+        "LCtxV",
+        "LCtxR",
+        "OptLCtxR",
+        "ArcLCtx",
+    ];
+
+    fn is_ref(t: &str) -> bool {
+        matches!(t, "CtxR" | "RepR" | "RefPlain" | "LCtxR")
+    }
+
+    fn is_data_ref(t: &str) -> bool {
+        is_ref(t) || matches!(t, "OptRefPlain" | "OptLCtxR")
+    }
+
+    fn is_wrapped_lctx(t: &str) -> bool {
+        matches!(t, "OptLCtxR" | "ArcLCtx")
+    }
+
+    fn is_entity_site(s: &str) -> bool {
+        !matches!(s, "resolver" | "subscription" | "stream")
+    }
+
+    /// `Classify` in `spec/Params.tla`, transcribed.
+    fn model_classify(s: &str, is_async: bool, h: &str, t: &str) -> &'static str {
+        let context = |s: &str, a: bool, t: &str| match t {
+            "CtxV" if !is_entity_site(s) && !a => "CtxV",
+            "CtxR" if !is_entity_site(s) && !a => "CtxR",
+            "ECtx" if is_entity_site(s) && !a => "ECtx",
+            _ => "err",
+        };
+        let input = |t: &str| if is_ref(t) { "err" } else { "Input" };
+        let batch_input = |t: &str| {
+            if matches!(t, "VecK" | "VecRep") {
+                "Input"
+            } else {
+                "err"
+            }
+        };
+        if s == "loader" && !matches!(h, "none" | "key") {
+            return "err";
+        }
+        match h {
+            "arg" | "key" => {
+                if (h == "arg" && is_entity_site(s)) || (h == "key" && !is_entity_site(s)) {
+                    "err"
+                } else if s == "batch" {
+                    batch_input(t)
+                } else {
+                    input(t)
+                }
+            }
+            "data" => {
+                if is_async && is_data_ref(t) {
+                    "err"
+                } else if is_data_ref(t) {
+                    "DataRef"
+                } else {
+                    "DataOwned"
+                }
+            }
+            "local" => match t {
+                "LCtxV" => "LCtxV",
+                "LCtxR" if !is_async => "LCtxR",
+                "LCtxR" => "err",
+                _ if is_wrapped_lctx(t) || (is_async && is_data_ref(t)) => "err",
+                _ if is_data_ref(t) => "LocalRef",
+                _ => "LocalOwned",
+            },
+            "loader" if t == "DL" => "Loader",
+            "loader" => "err",
+            "parent" => {
+                if is_entity_site(s) || (is_async && is_ref(t)) {
+                    "err"
+                } else if is_ref(t) {
+                    "ParentRef"
+                } else {
+                    "ParentOwned"
+                }
+            }
+            "ctx" => context(s, is_async, t),
+            "none" => match t {
+                "CtxV" | "CtxR" | "ECtx" => context(s, is_async, t),
+                "LCtxV" => "LCtxV",
+                "LCtxR" if !is_async => "LCtxR",
+                "LCtxR" => "err",
+                "DL" => "Loader",
+                "RepV" if is_entity_site(s) && s != "batch" => "RepV",
+                "RepR" if is_entity_site(s) && s != "batch" && !is_async => "RepR",
+                "RepV" | "RepR" if is_entity_site(s) => "err",
+                "VecRep" if s == "batch" => "Reps",
+                _ if s == "batch" => batch_input(t),
+                _ => input(t),
+            },
+            _ => unreachable!(),
+        }
+    }
+
+    fn model_admit(s: &str, r: &'static str) -> &'static str {
+        if r == "err"
+            || (s == "loader" && r != "Input")
+            || (s == "subscription" && matches!(r, "ParentRef" | "ParentOwned"))
+        {
+            "err"
+        } else {
+            r
+        }
+    }
+
+    fn model_use(r: &str) -> Use {
+        match r {
+            "CtxV" => Use::MoveCtx,
+            "CtxR" => Use::BorrowCtx,
+            "RepV" | "Reps" => Use::MoveRep,
+            "RepR" => Use::BorrowRep,
+            _ => Use::None,
+        }
+    }
+
+    fn model_keep(s: &str, r1: &'static str, r2: &'static str) -> (&'static str, &'static str) {
+        let k1 = model_admit(s, r1);
+        let u1 = if k1 == "err" {
+            Uses::default()
+        } else {
+            Uses::default().take(model_use(k1)).unwrap()
+        };
+        let a2 = model_admit(s, r2);
+        let k2 = if a2 == "err" || u1.take(model_use(a2)).is_err() {
+            "err"
+        } else {
+            a2
+        };
+        (k1, k2)
+    }
+
+    fn abstract_role(p: &Param) -> &'static str {
+        match &p.role {
+            Role::Input { .. } => "Input",
+            Role::Ctx { by_ref: false } => "CtxV",
+            Role::Ctx { by_ref: true } => "CtxR",
+            Role::EntityCtx { .. } => "ECtx",
+            Role::Representation { by_ref: false } => "RepV",
+            Role::Representation { by_ref: true } => "RepR",
+            Role::Representations => "Reps",
+            Role::Data(d) => match &**d {
+                Data::Ref(_) | Data::OptRef(_) => "DataRef",
+                Data::Arc(_) | Data::OptArc(_) | Data::Owned(_) | Data::OptOwned(_) => "DataOwned",
+            },
+            Role::Local(d) => match &**d {
+                Data::Ref(_) | Data::OptRef(_) => "LocalRef",
+                Data::Arc(_) | Data::OptArc(_) | Data::Owned(_) | Data::OptOwned(_) => "LocalOwned",
+            },
+            Role::LocalContext { by_ref: false } => "LCtxV",
+            Role::LocalContext { by_ref: true } => "LCtxR",
+            Role::Loader { .. } => "Loader",
+            Role::Parent { .. } => {
+                if unwrap_ref(&p.ty).is_some() {
+                    "ParentRef"
+                } else {
+                    "ParentOwned"
+                }
+            }
+        }
+    }
+
+    fn build_fn_arg(idx: usize, helper: &str, ty: &str) -> FnArg {
+        let name = format_ident!("p{idx}");
+        let attr: TokenStream = match helper {
+            "none" => quote!(),
+            "arg" => quote!(#[arg]),
+            "key" => quote!(#[key]),
+            "data" => quote!(#[data]),
+            "local" => quote!(#[local]),
+            "loader" => quote!(#[loader]),
+            "parent" => quote!(#[parent]),
+            "ctx" => quote!(#[ctx]),
+            _ => unreachable!(),
+        };
+        let ty_tok: TokenStream = match ty {
+            "CtxV" => quote!(Ctx<'_>),
+            "CtxR" => quote!(&Ctx<'_>),
+            "ECtx" => quote!(EntityCtx<'_>),
+            "RepV" => quote!(Representation),
+            "RepR" => quote!(&Representation),
+            "VecRep" => quote!(Vec<Representation>),
+            "DL" => quote!(DataLoader<K, L>),
+            "VecK" => quote!(Vec<K>),
+            "Plain" => quote!(T),
+            "RefPlain" => quote!(&T),
+            "OptRefPlain" => quote!(Option<&T>),
+            "LCtxV" => quote!(LocalContext),
+            "LCtxR" => quote!(&LocalContext),
+            "OptLCtxR" => quote!(Option<&LocalContext>),
+            "ArcLCtx" => quote!(Arc<LocalContext>),
+            _ => unreachable!(),
+        };
+        parse_quote!(#attr #name: #ty_tok)
+    }
+
+    fn empty_sig(is_async: bool) -> Signature {
+        let f: syn::ItemFn = if is_async {
+            parse_quote!(
+                async fn f() {}
+            )
+        } else {
+            parse_quote!(
+                fn f() {}
+            )
+        };
+        f.sig
+    }
+
+    #[test]
+    fn classification_agrees_with_the_model() {
+        let mut rows = 0;
+        for (site_name, site) in SITES {
+            for is_async in [false, true] {
+                let template = empty_sig(is_async);
+                for h in HELPERS {
+                    for t in TYPES {
+                        let mut sig = template.clone();
+                        sig.inputs.push(build_fn_arg(1, h, t));
+                        let mut errors = Errors::default();
+                        let func = parse(&mut sig, site, &mut errors);
+                        let got = func.params.first().map_or("err", abstract_role);
+                        let want =
+                            model_admit(site_name, model_classify(site_name, is_async, h, t));
+                        assert_eq!(got, want, "{site_name} async={is_async} {h} {t}");
+                        assert_eq!(
+                            got == "err",
+                            !errors.is_empty(),
+                            "{site_name} async={is_async} {h} {t}"
+                        );
+                        rows += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(rows, 6 * 2 * 8 * 15);
+    }
+
+    #[test]
+    fn uses_agree_with_the_model() {
+        use Taken::{Borrowed, Moved, Unused};
+        let uses = [
+            Use::None,
+            Use::MoveCtx,
+            Use::BorrowCtx,
+            Use::MoveRep,
+            Use::BorrowRep,
+        ];
+        let step = |prev: Taken, moves: bool| match (prev, moves) {
+            (Unused, true) => Some(Moved),
+            (Unused | Borrowed, false) => Some(Borrowed),
+            _ => None,
+        };
+        for ctx in [Unused, Borrowed, Moved] {
+            for rep in [Unused, Borrowed, Moved] {
+                let state = Uses { ctx, rep };
+                for u in uses {
+                    let want = match u {
+                        Use::None => Ok(state),
+                        Use::MoveCtx | Use::BorrowCtx => step(ctx, u == Use::MoveCtx)
+                            .map(|ctx| Uses { ctx, rep })
+                            .ok_or(Conflict::Ctx),
+                        Use::MoveRep | Use::BorrowRep => step(rep, u == Use::MoveRep)
+                            .map(|rep| Uses { ctx, rep })
+                            .ok_or(Conflict::Rep),
+                    };
+                    assert_eq!(state.take(u), want, "{state:?} {u:?}");
+                }
+            }
+        }
+    }
+
+    /// Every row of `spec/Params.tla` (6 sites x 2 async x 120 x 120 parameter
+    /// pairs): `parse` keeps exactly the roles the model keeps, and reports an
+    /// error exactly when it drops one.
+    #[test]
+    fn pairs_agree_with_the_model() {
+        let params: Vec<(&str, &str, FnArg, FnArg)> = HELPERS
+            .iter()
+            .flat_map(|h| {
+                TYPES
+                    .iter()
+                    .map(move |t| (*h, *t, build_fn_arg(1, h, t), build_fn_arg(2, h, t)))
+            })
+            .collect();
+        let mut rows = 0;
+        for (site_name, site) in SITES {
+            for is_async in [false, true] {
+                let template = empty_sig(is_async);
+                for (h1, t1, a1, _) in &params {
+                    let r1 = model_classify(site_name, is_async, h1, t1);
+                    for (h2, t2, _, a2) in &params {
+                        rows += 1;
+                        let mut sig = template.clone();
+                        sig.inputs.push(a1.clone());
+                        sig.inputs.push(a2.clone());
+                        let mut errors = Errors::default();
+                        let func = parse(&mut sig, site, &mut errors);
+                        let got: Vec<&str> = func.params.iter().map(abstract_role).collect();
+                        let r2 = model_classify(site_name, is_async, h2, t2);
+                        let (k1, k2) = model_keep(site_name, r1, r2);
+                        let want: Vec<&str> =
+                            [k1, k2].into_iter().filter(|k| *k != "err").collect();
+                        assert_eq!(
+                            got, want,
+                            "{site_name} async={is_async} ({h1} {t1}) ({h2} {t2})"
+                        );
+                        assert_eq!(
+                            errors.is_empty(),
+                            want.len() == 2,
+                            "{site_name} async={is_async} ({h1} {t1}) ({h2} {t2})"
+                        );
+                        assert!(func.params.iter().all(|p| site.admits(&p.role)));
+                        assert!(
+                            func.params
+                                .iter()
+                                .map(|p| Use::of(&p.role))
+                                .try_fold(Uses::default(), Uses::take)
+                                .is_ok(),
+                            "{site_name} async={is_async} ({h1} {t1}) ({h2} {t2})"
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(rows, 6 * 2 * 120 * 120);
+    }
 }
