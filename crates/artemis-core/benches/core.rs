@@ -18,8 +18,10 @@ use std::sync::Arc;
 
 use artemis_bench::corpora::graphql;
 use artemis_core::{
-    BatchDispatcher, BoxFuture, ExecutionRequest, FieldError, FieldTimingInstrumentation,
-    Instrumentation, Schema, SchemaBuilder, Value, collect_fields, execute_document, validate,
+    BatchDispatcher, BoxFuture, DocumentCache, ExecutionRequest, FieldError,
+    FieldTimingInstrumentation, Instrumentation, MaxComplexityInstrumentation,
+    MaxDepthInstrumentation, Schema, SchemaBuilder, Value, collect_fields, execute,
+    execute_document, validate,
 };
 use artemis_dataloader::{BatchLoader, DataLoader, LoaderRegistry};
 use artemis_parser::parse;
@@ -143,6 +145,36 @@ fn build_exec_schema(list_len: usize, async_resolvers: bool) -> Schema {
     builder.build().expect("valid exec schema")
 }
 
+fn deep_plain_query(depth: usize) -> String {
+    use std::fmt::Write as _;
+    let mut s = format!("{{ tree(depth: {depth}) {{ ");
+    for _ in 0..depth.saturating_sub(2) {
+        s.push_str("id child { ");
+    }
+    s.push_str("id");
+    for _ in 0..depth.saturating_sub(2) {
+        s.push_str(" }");
+    }
+    let _ = write!(s, " }} }}");
+    s
+}
+
+fn deep_frag_query(num_frags: usize) -> String {
+    use std::fmt::Write as _;
+    let depth = num_frags * 2;
+    let mut s = format!("{{ tree(depth: {depth}) {{ id ...F0 }} }}\n");
+    for i in 0..num_frags.saturating_sub(1) {
+        let _ = writeln!(
+            s,
+            "fragment F{i} on Node {{ child {{ id child {{ ...F{} }} }} }}",
+            i + 1
+        );
+    }
+    let last = num_frags.saturating_sub(1);
+    let _ = writeln!(s, "fragment F{last} on Node {{ child {{ id }} }}");
+    s
+}
+
 fn bench_schema_build(c: &mut Criterion) {
     let medium_sdl = graphql::medium_sdl();
     let large_sdl = graphql::large_sdl();
@@ -189,6 +221,9 @@ fn bench_validation(c: &mut Criterion) {
     .into_result()
     .unwrap();
 
+    let exec_schema = build_exec_schema(10, false);
+    let deep_frag_doc = parse(&deep_frag_query(20)).into_result().unwrap();
+
     let mut group = c.benchmark_group("validate");
     group.bench_function("valid_small", |b| {
         b.iter(|| black_box(validate(black_box(&schema), black_box(&valid_small))));
@@ -196,8 +231,35 @@ fn bench_validation(c: &mut Criterion) {
     group.bench_function("valid_introspection", |b| {
         b.iter(|| black_box(validate(black_box(&schema), black_box(&valid_intro))));
     });
+    group.bench_function("deep_legal_fragments_20", |b| {
+        b.iter(|| black_box(validate(black_box(&exec_schema), black_box(&deep_frag_doc))));
+    });
     group.bench_function("invalid_multi_rule", |b| {
         b.iter(|| black_box(validate(black_box(&schema), black_box(&invalid_doc))));
+    });
+    group.finish();
+
+    let depth_inst = MaxDepthInstrumentation::new(usize::MAX);
+    let complexity_inst = MaxComplexityInstrumentation::new(usize::MAX);
+    let mut group = c.benchmark_group("depth_complexity");
+    group.bench_function("max_depth_introspection", |b| {
+        b.iter(|| black_box(depth_inst.measure_document(black_box(&valid_intro))));
+    });
+    group.bench_function("max_depth_fragments_20", |b| {
+        b.iter(|| black_box(depth_inst.measure_document(black_box(&deep_frag_doc))));
+    });
+    group.bench_function("max_complexity_introspection", |b| {
+        b.iter(|| {
+            black_box(complexity_inst.measure_document(black_box(&schema), black_box(&valid_intro)))
+        });
+    });
+    group.bench_function("max_complexity_fragments_20", |b| {
+        b.iter(|| {
+            black_box(
+                complexity_inst
+                    .measure_document(black_box(&exec_schema), black_box(&deep_frag_doc)),
+            )
+        });
     });
     group.finish();
 }
@@ -329,7 +391,60 @@ fn bench_execution(c: &mut Criterion) {
         });
     });
 
-    // Collect fields micro-benchmark
+    let deep_plain_src = deep_plain_query(40);
+    let deep_plain_doc = parse(&deep_plain_src).into_result().unwrap();
+    let deep_frag_src = deep_frag_query(20);
+    let deep_frag_doc = parse(&deep_frag_src).into_result().unwrap();
+
+    group.bench_function("deep_legal_plain_40", |b| {
+        b.iter(|| {
+            rt.block_on(async {
+                black_box(execute_document(&sync_schema, &deep_plain_doc, &req_no_val).await)
+            })
+        });
+    });
+
+    group.bench_function("deep_legal_fragments_20", |b| {
+        b.iter(|| {
+            rt.block_on(async {
+                black_box(execute_document(&sync_schema, &deep_frag_doc, &req_no_val).await)
+            })
+        });
+    });
+
+    // Document-cache hit workloads where `measure_operation_depth` runs on every hit.
+    let cache: Arc<dyn Instrumentation> = Arc::new(DocumentCache::new());
+    let small_frag_src = "\
+        { tree(depth: 3) { ...NodeOuter } }\n\
+        fragment NodeOuter on Node { id child { ...NodeMid } }\n\
+        fragment NodeMid on Node { id child { ...NodeLeaf } }\n\
+        fragment NodeLeaf on Node { id label }\n";
+    let warm_small = rt.block_on(execute(
+        &sync_schema,
+        ExecutionRequest::new(small_frag_src).with_instrumentation(Arc::clone(&cache)),
+    ));
+    assert!(warm_small.is_ok(), "{:?}", warm_small.errors);
+    let warm_deep = rt.block_on(execute(
+        &sync_schema,
+        ExecutionRequest::new(deep_frag_src.as_str()).with_instrumentation(Arc::clone(&cache)),
+    ));
+    assert!(warm_deep.is_ok(), "{:?}", warm_deep.errors);
+    group.bench_function("cache_hit_fragments_3", |b| {
+        b.iter(|| {
+            let req =
+                ExecutionRequest::new(small_frag_src).with_instrumentation(Arc::clone(&cache));
+            rt.block_on(async { black_box(execute(&sync_schema, req).await) })
+        });
+    });
+    group.bench_function("cache_hit_deep_fragments_20", |b| {
+        b.iter(|| {
+            let req = ExecutionRequest::new(deep_frag_src.as_str())
+                .with_instrumentation(Arc::clone(&cache));
+            rt.block_on(async { black_box(execute(&sync_schema, req).await) })
+        });
+    });
+
+    // Collect fields micro-benchmarks (plain and with fragments/inline fragments)
     let empty_frags = HashMap::new();
     let empty_vars = artemis_core::OrderedMap::new();
     let artemis_parser::Definition::Operation(ref op) = list_doc.definitions[0] else {
@@ -343,6 +458,36 @@ fn bench_execution(c: &mut Criterion) {
                 &empty_vars,
                 sync_schema.query_type(),
                 &[&op.selection_set],
+            ))
+        });
+    });
+
+    let cf_frag_doc = parse(
+        "{ ...RootF ... on Query { nullableWithError { id } } items { id } } \
+         fragment RootF on Query { tree { id } }",
+    )
+    .into_result()
+    .unwrap();
+    let mut cf_frags = HashMap::new();
+    let mut cf_op = None;
+    for def in &cf_frag_doc.definitions {
+        match def {
+            artemis_parser::Definition::Operation(o) => cf_op = Some(o),
+            artemis_parser::Definition::Fragment(f) => {
+                cf_frags.insert(f.name.as_str().to_owned(), f);
+            }
+            _ => {}
+        }
+    }
+    let cf_op = cf_op.unwrap();
+    group.bench_function("collect_fields_fragments", |b| {
+        b.iter(|| {
+            black_box(collect_fields(
+                &sync_schema,
+                &cf_frags,
+                &empty_vars,
+                sync_schema.query_type(),
+                &[&cf_op.selection_set],
             ))
         });
     });

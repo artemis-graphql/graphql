@@ -18,9 +18,10 @@ use std::sync::Arc;
 use artemis_bench::alloc::{CountingAllocator, measure_allocs, print_alloc_table};
 use artemis_bench::corpora::graphql;
 use artemis_core::{
-    BatchDispatcher, BoxFuture, ExecutionRequest, FieldError, FieldTimingInstrumentation,
-    Instrumentation, OrderedMap, Schema, SchemaBuilder, Value, collect_fields, execute_document,
-    subscribe, validate,
+    BatchDispatcher, BoxFuture, DocumentCache, ExecutionRequest, FieldError,
+    FieldTimingInstrumentation, Instrumentation, MaxComplexityInstrumentation,
+    MaxDepthInstrumentation, OrderedMap, Schema, SchemaBuilder, Value, collect_fields, execute,
+    execute_document, subscribe, validate,
 };
 use artemis_dataloader::{BatchLoader, DataLoader, LoaderRegistry};
 use artemis_parser::{Definition, parse};
@@ -114,6 +115,60 @@ fn build_list_schema(list_len: usize, with_detail: bool) -> Schema {
         });
     }
     builder.build().expect("valid list schema")
+}
+
+fn build_tree_schema() -> Schema {
+    SchemaBuilder::new()
+        .add_sdl(
+            r"
+            type Query { tree(depth: Int = 5): Node! }
+            type Node { id: Int! label: String! child: Node }
+            ",
+        )
+        .sync_resolver("Query", "tree", |ctx| {
+            let depth = ctx.arg("depth").and_then(Value::as_i64).unwrap_or(5);
+            let mut node = Value::object([("id", Value::Int(0)), ("label", Value::from("leaf"))]);
+            for d in 1..=depth {
+                node = Value::object([
+                    ("id", Value::Int(d)),
+                    ("label", Value::String(format!("level-{d}"))),
+                    ("child", node),
+                ]);
+            }
+            Ok(node)
+        })
+        .build()
+        .expect("valid tree schema")
+}
+
+fn deep_plain_query(depth: usize) -> String {
+    use std::fmt::Write as _;
+    let mut s = format!("{{ tree(depth: {depth}) {{ ");
+    for _ in 0..depth.saturating_sub(2) {
+        s.push_str("id child { ");
+    }
+    s.push_str("id");
+    for _ in 0..depth.saturating_sub(2) {
+        s.push_str(" }");
+    }
+    let _ = write!(s, " }} }}");
+    s
+}
+
+fn deep_frag_query(num_frags: usize) -> String {
+    use std::fmt::Write as _;
+    let depth = num_frags * 2;
+    let mut s = format!("{{ tree(depth: {depth}) {{ id ...F0 }} }}\n");
+    for i in 0..num_frags.saturating_sub(1) {
+        let _ = writeln!(
+            s,
+            "fragment F{i} on Node {{ child {{ id child {{ ...F{} }} }} }}",
+            i + 1
+        );
+    }
+    let last = num_frags.saturating_sub(1);
+    let _ = writeln!(s, "fragment F{last} on Node {{ child {{ id }} }}");
+    s
 }
 
 #[allow(clippy::too_many_lines)]
@@ -349,6 +404,108 @@ fn main() {
 
     let (_, r) = measure_allocs(|| black_box(intro_resp.to_json_string()));
     rows.push(("serialize introspection response", 1, r));
+
+    // Depth guard, iterative traversals, and cache-hit workloads.
+    let tree_schema = build_tree_schema();
+    let deep_plain_src = deep_plain_query(40);
+    let deep_plain_doc = parse(&deep_plain_src).into_result().unwrap();
+    let deep_frag_src = deep_frag_query(20);
+    let deep_frag_doc = parse(&deep_frag_src).into_result().unwrap();
+    let small_frag_src = "\
+        { tree(depth: 3) { ...NodeOuter } }\n\
+        fragment NodeOuter on Node { id child { ...NodeMid } }\n\
+        fragment NodeMid on Node { id child { ...NodeLeaf } }\n\
+        fragment NodeLeaf on Node { id label }\n";
+
+    let (_, r) =
+        measure_allocs(|| black_box(validate(black_box(&tree_schema), black_box(&deep_frag_doc))));
+    rows.push(("validate deep_legal_fragments_20", 1, r));
+
+    let depth_inst = MaxDepthInstrumentation::new(usize::MAX);
+    let complexity_inst = MaxComplexityInstrumentation::new(usize::MAX);
+    let (_, r) = measure_allocs(|| black_box(depth_inst.measure_document(black_box(&intro_doc))));
+    rows.push(("max_depth introspection", 1, r));
+    let (_, r) =
+        measure_allocs(|| black_box(depth_inst.measure_document(black_box(&deep_frag_doc))));
+    rows.push(("max_depth deep_fragments_20", 1, r));
+    let (_, r) = measure_allocs(|| {
+        black_box(
+            complexity_inst.measure_document(black_box(&medium_schema), black_box(&intro_doc)),
+        )
+    });
+    rows.push(("max_complexity introspection", 1, r));
+    let (_, r) = measure_allocs(|| {
+        black_box(
+            complexity_inst.measure_document(black_box(&tree_schema), black_box(&deep_frag_doc)),
+        )
+    });
+    rows.push(("max_complexity deep_fragments_20", 1, r));
+
+    let cf_frag_doc = parse(
+        "{ ...RootF ... on Query { tree { id } } tree { label } } \
+         fragment RootF on Query { tree { id } }",
+    )
+    .into_result()
+    .unwrap();
+    let mut cf_frags = HashMap::new();
+    let mut cf_op = None;
+    for def in &cf_frag_doc.definitions {
+        match def {
+            Definition::Operation(o) => cf_op = Some(o),
+            Definition::Fragment(f) => {
+                cf_frags.insert(f.name.as_str().to_owned(), f);
+            }
+            _ => {}
+        }
+    }
+    let cf_op = cf_op.unwrap();
+    let (_, r) = measure_allocs(|| {
+        black_box(collect_fields(
+            &tree_schema,
+            &cf_frags,
+            &empty_vars,
+            tree_schema.query_type(),
+            &[&cf_op.selection_set],
+        ))
+    });
+    rows.push(("collect_fields fragments", 1, r));
+
+    let (_, r) = measure_allocs(|| {
+        rt.block_on(async {
+            black_box(execute_document(&tree_schema, &deep_plain_doc, &req).await)
+        })
+    });
+    rows.push(("execute deep_legal_plain_40", 1, r));
+
+    let (_, r) = measure_allocs(|| {
+        rt.block_on(async { black_box(execute_document(&tree_schema, &deep_frag_doc, &req).await) })
+    });
+    rows.push(("execute deep_legal_fragments_20", 1, r));
+
+    let doc_cache: Arc<dyn Instrumentation> = Arc::new(DocumentCache::new());
+    let warm_small = rt.block_on(execute(
+        &tree_schema,
+        ExecutionRequest::new(small_frag_src).with_instrumentation(Arc::clone(&doc_cache)),
+    ));
+    assert!(warm_small.is_ok(), "{:?}", warm_small.errors);
+    let warm_deep = rt.block_on(execute(
+        &tree_schema,
+        ExecutionRequest::new(deep_frag_src.as_str()).with_instrumentation(Arc::clone(&doc_cache)),
+    ));
+    assert!(warm_deep.is_ok(), "{:?}", warm_deep.errors);
+    let (_, r) = measure_allocs(|| {
+        let creq =
+            ExecutionRequest::new(small_frag_src).with_instrumentation(Arc::clone(&doc_cache));
+        rt.block_on(async { black_box(execute(&tree_schema, creq).await) })
+    });
+    rows.push(("execute cache_hit_fragments_3", 1, r));
+
+    let (_, r) = measure_allocs(|| {
+        let creq = ExecutionRequest::new(deep_frag_src.as_str())
+            .with_instrumentation(Arc::clone(&doc_cache));
+        rt.block_on(async { black_box(execute(&tree_schema, creq).await) })
+    });
+    rows.push(("execute cache_hit_deep_fragments_20", 1, r));
 
     println!("\n=== artemis-core deterministic allocation report ===");
     print_alloc_table(&rows);
