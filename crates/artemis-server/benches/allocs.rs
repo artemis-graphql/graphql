@@ -14,7 +14,7 @@ mod support;
 use std::hint::black_box;
 
 use artemis_bench::alloc::{AllocReport, CountingAllocator, measure_allocs, print_alloc_table};
-use support::{CacheWorkload, Startup, SubscriptionWorkload, Workload};
+use support::{CacheWorkload, PersistedWorkload, Startup, SubscriptionWorkload, Workload};
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
@@ -124,6 +124,7 @@ fn main() {
     }
 
     print_document_cache_allocs(&rt);
+    print_persisted_operations_allocs(&rt);
 }
 
 fn print_document_cache_allocs(rt: &tokio::runtime::Runtime) {
@@ -170,4 +171,33 @@ fn print_document_cache_allocs(rt: &tokio::runtime::Runtime) {
         .map(|(n, o, r)| (n.as_str(), *o, *r))
         .collect();
     print_alloc_table(&cache_table);
+}
+
+fn print_persisted_operations_allocs(rt: &tokio::runtime::Runtime) {
+    let mut rows: Vec<(String, u64, AllocReport)> = Vec::new();
+    for w in PersistedWorkload::all() {
+        w.warm_and_assert_equivalent(rt);
+        let (_, apq) = measure_allocs(|| {
+            rt.block_on(async { black_box(w.apq_server.execute(w.apq_request()).await) })
+        });
+        let (_, trusted) = measure_allocs(|| {
+            rt.block_on(async { black_box(w.trusted_server.execute(w.trusted_request()).await) })
+        });
+        let (_, plain) = measure_allocs(|| {
+            rt.block_on(async {
+                black_box(
+                    w.plain_server
+                        .execute(artemis_server::Request::new(w.query.as_str()))
+                        .await,
+                )
+            })
+        });
+        rows.push((format!("{} (plain cache hit)", w.name), 1, plain));
+        rows.push((format!("{} (apq hit)", w.name), 1, apq));
+        rows.push((format!("{} (trusted allow-list hit)", w.name), 1, trusted));
+    }
+    println!("\n=== persisted operations allocation report (APQ & trusted allow-list hits) ===");
+    let table: Vec<(&str, u64, AllocReport)> =
+        rows.iter().map(|(n, o, r)| (n.as_str(), *o, *r)).collect();
+    print_alloc_table(&table);
 }

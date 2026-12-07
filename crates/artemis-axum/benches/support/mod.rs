@@ -335,3 +335,158 @@ impl Workload {
         }
     }
 }
+
+/// Persisted-operation HTTP workloads (APQ hit and trusted allow-list hit over
+/// POST and GET) compared against plain cached HTTP requests on the same query.
+pub struct PersistedHttpWorkload {
+    pub name: &'static str,
+    pub service: GraphQL,
+    method: Method,
+    path_and_query: String,
+    body: Bytes,
+}
+
+impl PersistedHttpWorkload {
+    pub fn all(rt: &tokio::runtime::Runtime) -> Vec<Self> {
+        let query = LIST_QUERY;
+        let hash = artemis_server::sha256_hex(query.as_bytes());
+        let vars_json = r#"{"n":10}"#;
+        let ext_json = format!(r#"{{"persistedQuery":{{"version":1,"sha256Hash":"{hash}"}}}}"#);
+
+        // Build and warm APQ server.
+        let apq_server = server_builder()
+            .automatic_persisted_queries(artemis_server::ApqConfig::default())
+            .build()
+            .expect("valid apq bench server");
+        let apq_service = GraphQL::new(apq_server);
+        let reg_req = http::Request::builder()
+            .method(Method::POST)
+            .uri("/graphql")
+            .header("accept", GQL_ACCEPT)
+            .header("content-type", "application/json")
+            .body(Body::from(format!(
+                r#"{{"query":{},"operationName":"Items","variables":{vars_json},"extensions":{ext_json}}}"#,
+                Value::from(query).to_json_string()
+            )))
+            .unwrap();
+        let reg_resp = rt.block_on(apq_service.handle(reg_req));
+        assert_eq!(reg_resp.status(), StatusCode::OK);
+
+        // Build and warm trusted allow-list server.
+        let manifest = artemis_server::OperationManifest::new().with_operation(&hash, query);
+        let trusted_server = server_builder()
+            .trusted_operations(artemis_server::TrustedOperationsConfig::allow_list(
+                manifest,
+            ))
+            .build()
+            .expect("valid trusted bench server");
+        let trusted_service = GraphQL::new(trusted_server);
+        let warm_req = http::Request::builder()
+            .method(Method::POST)
+            .uri("/graphql")
+            .header("accept", GQL_ACCEPT)
+            .header("content-type", "application/json")
+            .body(Body::from(format!(
+                r#"{{"documentId":"{hash}","operationName":"Items","variables":{vars_json}}}"#
+            )))
+            .unwrap();
+        let warm_resp = rt.block_on(trusted_service.handle(warm_req));
+        assert_eq!(warm_resp.status(), StatusCode::OK);
+
+        let apq_post_body = Bytes::from(format!(
+            r#"{{"operationName":"Items","variables":{vars_json},"extensions":{ext_json}}}"#
+        ));
+        let trusted_post_body = Bytes::from(format!(
+            r#"{{"documentId":"{hash}","operationName":"Items","variables":{vars_json}}}"#
+        ));
+
+        let workloads = vec![
+            Self {
+                name: "post_apq_hit/items10",
+                service: apq_service.clone(),
+                method: Method::POST,
+                path_and_query: "/graphql".to_owned(),
+                body: apq_post_body,
+            },
+            Self {
+                name: "get_apq_hit/items10",
+                service: apq_service,
+                method: Method::GET,
+                path_and_query: format!(
+                    "/graphql?operationName=Items&variables={}&extensions={}",
+                    enc(vars_json),
+                    enc(&ext_json)
+                ),
+                body: Bytes::new(),
+            },
+            Self {
+                name: "post_trusted_id_hit/items10",
+                service: trusted_service.clone(),
+                method: Method::POST,
+                path_and_query: "/graphql".to_owned(),
+                body: trusted_post_body,
+            },
+            Self {
+                name: "get_trusted_id_hit/items10",
+                service: trusted_service,
+                method: Method::GET,
+                path_and_query: format!(
+                    "/graphql?documentId={}&operationName=Items&variables={}",
+                    enc(&hash),
+                    enc(vars_json)
+                ),
+                body: Bytes::new(),
+            },
+        ];
+
+        // Verify every persisted workload produces the exact same bytes as a plain request.
+        let plain = GraphQL::new(server());
+        let expected = rt.block_on(Workload::all()[1].run_service(&plain)).1;
+        for w in &workloads {
+            let (status, body) = rt.block_on(w.run_service());
+            assert_eq!(status, StatusCode::OK, "{}", w.name);
+            assert_eq!(body, expected, "{}", w.name);
+        }
+        workloads
+    }
+
+    pub fn http_request(&self) -> http::Request<Body> {
+        let mut b = http::Request::builder()
+            .method(self.method.clone())
+            .uri(&self.path_and_query)
+            .header("accept", GQL_ACCEPT);
+        if self.method == Method::POST {
+            b = b
+                .header("content-type", "application/json")
+                .header("content-length", self.body.len());
+        }
+        b.body(Body::from(self.body.clone())).unwrap()
+    }
+
+    pub async fn run_service(&self) -> (StatusCode, Bytes) {
+        let response = self.service.handle(self.http_request()).await;
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        (status, body)
+    }
+}
+
+fn server_builder() -> artemis_server::ServerBuilder {
+    Server::builder()
+        .sdl(SDL)
+        .query("items", |ctx| {
+            let first: i64 = ctx.arg("first")?;
+            Ok((0..first).map(item).collect::<Vec<_>>())
+        })
+        .query("item", |ctx| {
+            let id: String = ctx.arg("id")?;
+            Ok(id.parse::<i64>().ok().map(item))
+        })
+        .query("fail", |_| {
+            Err::<String, _>(Error::new("not today").with_code("UNAVAILABLE"))
+        })
+        .query("ingest", |ctx| match ctx.arg_value("input") {
+            Some(Value::List(items)) => Ok(i64::try_from(items.len()).unwrap_or(i64::MAX)),
+            _ => Err(Error::new("expected a list")),
+        })
+}

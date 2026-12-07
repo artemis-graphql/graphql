@@ -49,6 +49,9 @@ const EMPTY_ARGS: OrderedMap<String, Value> = OrderedMap::new();
 pub struct ExecutionRequest {
     /// GraphQL document source text (ignored when calling [`execute_document`] directly).
     pub query: String,
+    /// Optional persisted document identifier (GraphQL-over-HTTP Appendix A
+    /// `documentId`, for example `"sha256:<hex>"` or a custom operation ID).
+    pub document_id: Option<String>,
     /// Optional operation name (required when the document contains multiple operations).
     pub operation_name: Option<String>,
     /// Raw variable values (coerced against the operation's variable definitions).
@@ -98,6 +101,7 @@ impl ExecutionRequest {
     pub fn new(query: impl Into<String>) -> Self {
         Self {
             query: query.into(),
+            document_id: None,
             operation_name: None,
             variables: OrderedMap::new(),
             extensions: OrderedMap::new(),
@@ -115,6 +119,13 @@ impl ExecutionRequest {
     /// Select a specific named operation to execute.
     pub fn operation_name(mut self, name: impl Into<String>) -> Self {
         self.operation_name = Some(name.into());
+        self
+    }
+
+    /// Set a persisted document identifier (`documentId`, GraphQL-over-HTTP
+    /// Appendix A).
+    pub fn document_id(mut self, id: impl Into<String>) -> Self {
+        self.document_id = Some(id.into());
         self
     }
 
@@ -1599,6 +1610,7 @@ fn prepare_operation_parts<'d>(
                         operation_name,
                         data,
                         extensions,
+                        max_depth,
                         instrumentations,
                         states,
                         None,
@@ -1623,6 +1635,7 @@ fn prepare_operation_parts<'d>(
                         operation_name,
                         data,
                         extensions,
+                        max_depth,
                         instrumentations,
                         states,
                         Some(cache_idx),

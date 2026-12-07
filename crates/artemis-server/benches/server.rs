@@ -27,7 +27,7 @@ mod support;
 use std::hint::black_box;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use support::{CacheWorkload, Startup, SubscriptionWorkload, Workload};
+use support::{CacheWorkload, PersistedWorkload, Startup, SubscriptionWorkload, Workload};
 
 fn bench_startup(c: &mut Criterion) {
     let mut group = c.benchmark_group("startup");
@@ -156,11 +156,49 @@ fn bench_document_cache(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_persisted_operations(c: &mut Criterion) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let mut group = c.benchmark_group("persisted_operations");
+    for w in PersistedWorkload::all() {
+        w.warm_and_assert_equivalent(&rt);
+
+        group.bench_function(BenchmarkId::new("apq_hit", w.name), |b| {
+            b.iter(|| {
+                rt.block_on(async { black_box(w.apq_server.execute(w.apq_request()).await) })
+            });
+        });
+
+        group.bench_function(BenchmarkId::new("trusted_allow_list_hit", w.name), |b| {
+            b.iter(|| {
+                rt.block_on(async {
+                    black_box(w.trusted_server.execute(w.trusted_request()).await)
+                })
+            });
+        });
+
+        group.bench_function(BenchmarkId::new("plain_cache_hit", w.name), |b| {
+            b.iter(|| {
+                rt.block_on(async {
+                    black_box(
+                        w.plain_server
+                            .execute(artemis_server::Request::new(w.query.as_str()))
+                            .await,
+                    )
+                })
+            });
+        });
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_startup,
     bench_requests,
     bench_subscriptions,
-    bench_document_cache
+    bench_document_cache,
+    bench_persisted_operations
 );
 criterion_main!(benches);

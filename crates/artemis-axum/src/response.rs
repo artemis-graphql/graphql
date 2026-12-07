@@ -1,13 +1,54 @@
 //! [`GraphQLResponse`]: an executed GraphQL response encoded for HTTP.
 
+use artemis_core::{
+    PERSISTED_QUERY_NOT_FOUND_CODE, PERSISTED_QUERY_NOT_IN_LIST_CODE,
+    PERSISTED_QUERY_NOT_SUPPORTED_CODE, Value,
+};
 use axum::body::Body;
 use axum::response::{IntoResponse, Response};
 use bytes::{Bytes, BytesMut};
-use http::header::CONTENT_TYPE;
+use http::HeaderValue;
+use http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use http_body_util::Full;
 
 use crate::format::ResponseFormat;
 use crate::lifecycle::Reply;
+
+/// `Cache-Control` header attached to uncacheable persisted-query miss /
+/// unsupported responses (matching Apollo Server and Apollo Router).
+const PERSISTED_ERROR_CACHE_CONTROL: &str = "private, no-cache, must-revalidate";
+
+/// `true` when `response` is an APQ negotiation error (`PERSISTED_QUERY_NOT_FOUND`
+/// or `PERSISTED_QUERY_NOT_SUPPORTED`), which Apollo Server and Apollo Router
+/// send with HTTP `200 OK` so proxies and client network layers do not mask the
+/// retry/fallback signal.
+#[inline]
+pub(crate) fn is_apq_negotiation_error(response: &artemis_server::Response) -> bool {
+    response.data.is_none()
+        && response.errors.iter().any(|e| {
+            matches!(
+                e.extensions.get("code").and_then(Value::as_str),
+                Some(PERSISTED_QUERY_NOT_FOUND_CODE | PERSISTED_QUERY_NOT_SUPPORTED_CODE)
+            )
+        })
+}
+
+/// `true` when `response` carries a persisted-query error that proxies/CDNs
+/// must not cache (APQ miss/unsupported or trusted-store not-in-list).
+#[inline]
+fn needs_no_cache_header(response: &artemis_server::Response) -> bool {
+    response.data.is_none()
+        && response.errors.iter().any(|e| {
+            matches!(
+                e.extensions.get("code").and_then(Value::as_str),
+                Some(
+                    PERSISTED_QUERY_NOT_FOUND_CODE
+                        | PERSISTED_QUERY_NOT_SUPPORTED_CODE
+                        | PERSISTED_QUERY_NOT_IN_LIST_CODE
+                )
+            )
+        })
+}
 
 /// A GraphQL response ready to be sent: the [`artemis_server::Response`]
 /// plus the negotiated [`ResponseFormat`]. The status code is
@@ -33,15 +74,20 @@ impl GraphQLResponse {
 
     /// The HTTP status code this response is sent with.
     pub fn status(&self) -> http::StatusCode {
+        if is_apq_negotiation_error(&self.response) {
+            return http::StatusCode::OK;
+        }
         self.format.status_for(self.response.data.is_some())
     }
 
     /// The media type the body is labelled with: [`GraphQLResponse::format`]
-    /// for a `200`, `application/graphql-response+json` for a request error.
+    /// for a `200` (including APQ negotiation errors),
+    /// `application/graphql-response+json` for a `400` request error.
     pub fn content_format(&self) -> ResponseFormat {
+        let is_2xx = self.response.data.is_some() || is_apq_negotiation_error(&self.response);
         let reply = Reply::Executed {
             format: self.format,
-            has_data: self.response.data.is_some(),
+            has_data: is_2xx,
         };
         reply.format().unwrap_or(self.format)
     }
@@ -49,10 +95,20 @@ impl GraphQLResponse {
 
 impl IntoResponse for GraphQLResponse {
     fn into_response(self) -> Response {
+        let status = self.status();
+        let format = self.content_format();
+        let no_cache = needs_no_cache_header(&self.response);
         let mut buf = BytesMut::with_capacity(self.response.json_size_hint());
         self.response
             .write_json_bytes(|chunk| buf.extend_from_slice(chunk));
-        json_response_bytes(self.status(), self.content_format(), buf.freeze())
+        let mut resp = json_response_bytes(status, format, buf.freeze());
+        if no_cache {
+            resp.headers_mut().insert(
+                CACHE_CONTROL,
+                HeaderValue::from_static(PERSISTED_ERROR_CACHE_CONTROL),
+            );
+        }
+        resp
     }
 }
 

@@ -19,6 +19,8 @@ these guides is compiled and run as a doc test of the unpublished
   transport limits, custom instrumentation.
 - [Document cache](document-cache.md): built-in parse and validation caching,
   memory bounds, eviction, and request-dependent validation rules.
+- [Persisted operations and APQ](persisted-operations.md): Automatic Persisted
+  Queries, trusted operation stores, allow-list mode, and manifest formats.
 - [Testing with `artemis-test`](testing.md).
 - [Performance and profiling](performance.md).
 - [Model-checked state machines](specs.md): the TLA+ specs and how to
