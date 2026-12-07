@@ -1264,9 +1264,17 @@ where
     /// the server cannot resolve is answered with
     /// `PERSISTED_QUERY_NOT_SUPPORTED`, as over HTTP
     /// (`params::unsupported_persisted`).
-    fn subscribe(&self, request: Request) -> OpState {
+    fn subscribe(&self, mut request: Request) -> OpState {
         if crate::params::unsupported_persisted(&request, &self.config.server) {
             return OpState::ImmediateError(persisted_query_not_supported_response().errors);
+        }
+        if request.timer.is_none()
+            && self.config.server.timer().is_none()
+            && (request.timeout.is_some()
+                || request.deadline.is_some()
+                || self.config.server.timeout().is_some())
+        {
+            request.timer = crate::timer::transport_timer();
         }
         let server = self.config.server.clone();
         OpState::Subscribing(Box::pin(async move { server.subscribe(request).await }))

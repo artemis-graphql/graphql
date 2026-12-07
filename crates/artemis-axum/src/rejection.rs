@@ -53,6 +53,10 @@ impl GraphQLRejection {
         )
     }
 
+    pub(crate) fn request_timeout() -> Self {
+        Self::new(Failure::RequestTimeout, "request body timed out")
+    }
+
     pub(crate) const fn failure(&self) -> Failure {
         self.failure
     }
@@ -74,8 +78,14 @@ impl GraphQLRejection {
 
     /// The GraphQL response body.
     pub fn body(&self) -> String {
-        GraphQLResponseBody::from_errors(vec![GraphQLError::new(self.message.clone())])
-            .to_json_string()
+        let mut error = GraphQLError::new(self.message.clone());
+        if self.failure == Failure::RequestTimeout {
+            error = error.with_extension(
+                "code",
+                artemis_core::Value::from(artemis_core::REQUEST_TIMEOUT_CODE),
+            );
+        }
+        GraphQLResponseBody::from_errors(vec![error]).to_json_string()
     }
 }
 

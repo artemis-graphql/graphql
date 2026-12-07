@@ -96,6 +96,9 @@ pub(crate) enum Failure {
     UnsupportedMediaType,
     /// A POST body over the limit: `413` (§5.4).
     PayloadTooLarge,
+    /// Reading a POST request body exceeded the request timeout: `408`
+    /// (RFC 9110 §15.5.9).
+    RequestTimeout,
     /// Not a GraphQL-over-HTTP request the server can interpret: malformed
     /// JSON or query string, a missing or ill-typed parameter, an
     /// unreadable body: `400` (§5.4, see `spec/README.md` on `422`).
@@ -110,6 +113,7 @@ impl Failure {
             Self::MethodNotAllowed | Self::MutationOverGet => StatusCode::METHOD_NOT_ALLOWED,
             Self::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::RequestTimeout => StatusCode::REQUEST_TIMEOUT,
             Self::BadRequest => StatusCode::BAD_REQUEST,
         }
     }
@@ -169,15 +173,19 @@ pub(crate) enum Outcome {
     /// A trusted-store miss, `PERSISTED_QUERY_NOT_IN_LIST`: a request
     /// error (`400`) that must not be cached either.
     PersistedNotInList,
+    /// Execution aborted by a server or request timeout (`REQUEST_TIMEOUT`):
+    /// `504 Gateway Timeout`.
+    Timeout,
 }
 
 impl Outcome {
     /// Classify `response` in one pass over its errors: `data` wins; an
-    /// APQ retry code anywhere wins over a not-in-list code anywhere.
+    /// APQ retry code anywhere wins; then a timeout error; then a not-in-list
+    /// code.
     pub(crate) fn of(response: &artemis_server::Response) -> Self {
         use artemis_core::{
             PERSISTED_QUERY_NOT_FOUND_CODE, PERSISTED_QUERY_NOT_IN_LIST_CODE,
-            PERSISTED_QUERY_NOT_SUPPORTED_CODE, Value,
+            PERSISTED_QUERY_NOT_SUPPORTED_CODE, REQUEST_TIMEOUT_CODE, Value,
         };
         if response.data.is_some() {
             return Self::Data;
@@ -188,7 +196,10 @@ impl Outcome {
                 Some(PERSISTED_QUERY_NOT_FOUND_CODE | PERSISTED_QUERY_NOT_SUPPORTED_CODE) => {
                     return Self::PersistedRetry;
                 }
-                Some(PERSISTED_QUERY_NOT_IN_LIST_CODE) => outcome = Self::PersistedNotInList,
+                Some(REQUEST_TIMEOUT_CODE) => outcome = Self::Timeout,
+                Some(PERSISTED_QUERY_NOT_IN_LIST_CODE) if outcome != Self::Timeout => {
+                    outcome = Self::PersistedNotInList;
+                }
                 _ => {}
             }
         }
@@ -252,6 +263,10 @@ impl Reply {
                 outcome: Outcome::RequestError | Outcome::PersistedNotInList,
                 ..
             } => Some(StatusCode::BAD_REQUEST),
+            Self::Executed {
+                outcome: Outcome::Timeout,
+                ..
+            } => Some(StatusCode::GATEWAY_TIMEOUT),
             Self::Rejected(failure) => Some(failure.status()),
             Self::Hook => None,
         }
@@ -268,7 +283,7 @@ impl Reply {
                 outcome: Outcome::Data | Outcome::PersistedRetry,
             } => Some(format),
             Self::Executed {
-                outcome: Outcome::RequestError | Outcome::PersistedNotInList,
+                outcome: Outcome::RequestError | Outcome::PersistedNotInList | Outcome::Timeout,
                 ..
             } => Some(ResponseFormat::GraphQLResponseJson),
             Self::Rejected(failure) => Some(failure.format()),
@@ -384,13 +399,14 @@ pub(crate) const fn transition(stage: Stage, event: Event) -> Option<Stage> {
         }
         (S::Executing(Delivery::EventStream), E::Streamed) => S::Done(Reply::EventStream),
         (S::Executing(Delivery::Multipart), E::Streamed) => S::Done(Reply::Multipart),
-        // A request error: one GraphQL response (it has no payloads).
+        // A request error or timeout: one GraphQL response (it has no payloads).
         (
             S::Executing(Delivery::Multipart),
             E::Executed(
                 outcome @ (Outcome::RequestError
                 | Outcome::PersistedRetry
-                | Outcome::PersistedNotInList),
+                | Outcome::PersistedNotInList
+                | Outcome::Timeout),
             ),
         ) => S::Done(Reply::Executed {
             format: ResponseFormat::GraphQLResponseJson,
@@ -802,13 +818,14 @@ mod tests {
         [Gql, Json]
     }
 
-    fn failures() -> [Failure; 6] {
+    fn failures() -> [Failure; 7] {
         [
             Failure::NotAcceptable,
             Failure::MethodNotAllowed,
             Failure::MutationOverGet,
             Failure::UnsupportedMediaType,
             Failure::PayloadTooLarge,
+            Failure::RequestTimeout,
             Failure::BadRequest,
         ]
     }
@@ -838,12 +855,13 @@ mod tests {
         r
     }
 
-    fn outcomes() -> [Outcome; 4] {
+    fn outcomes() -> [Outcome; 5] {
         [
             Outcome::Data,
             Outcome::RequestError,
             Outcome::PersistedRetry,
             Outcome::PersistedNotInList,
+            Outcome::Timeout,
         ]
     }
 
@@ -965,11 +983,11 @@ mod tests {
                 defined += usize::from(spec(s, e).is_some());
             }
         }
-        assert_eq!(stages().len(), 41);
-        assert_eq!(events().len(), 30);
+        assert_eq!(stages().len(), 44);
+        assert_eq!(events().len(), 33);
         assert_eq!(
             defined,
-            5 * 3 + 1 + 2 * (8 + 2 + 7 + 2 + 4) + (8 + 2 + 7 + 2 + 1) + (8 + 2 + 7 + 2 + 4)
+            5 * 3 + 1 + 2 * (9 + 2 + 8 + 2 + 5) + (9 + 2 + 8 + 2 + 1) + (9 + 2 + 8 + 2 + 5)
         );
     }
 
@@ -978,7 +996,7 @@ mod tests {
     #[test]
     fn reply_table_agrees_with_the_model() {
         use Outcome::{
-            Data, PersistedNotInList as NotInList, PersistedRetry as Retry, RequestError,
+            Data, PersistedNotInList as NotInList, PersistedRetry as Retry, RequestError, Timeout,
         };
         use StatusCode as C;
         type Row = (
@@ -990,7 +1008,7 @@ mod tests {
         );
         const NC: Option<&str> = Some(PERSISTED_ERROR_CACHE_CONTROL);
         #[rustfmt::skip]
-        let rows: [Row; 18] = [
+        let rows: [Row; 21] = [
             (Reply::Page,                                    Some(C::OK),                     None,      None, None),
             (Reply::EventStream,                             Some(C::OK),                     None,      None, None),
             (Reply::Multipart,                               Some(C::OK),                     None,      None, None),
@@ -1000,17 +1018,20 @@ mod tests {
             (Reply::Rejected(Failure::MutationOverGet),      Some(C::METHOD_NOT_ALLOWED),     Some(Gql), Some("POST"), None),
             (Reply::Rejected(Failure::UnsupportedMediaType), Some(C::UNSUPPORTED_MEDIA_TYPE), Some(Gql), None, None),
             (Reply::Rejected(Failure::PayloadTooLarge),      Some(C::PAYLOAD_TOO_LARGE),      Some(Gql), None, None),
+            (Reply::Rejected(Failure::RequestTimeout),       Some(C::REQUEST_TIMEOUT),        Some(Gql), None, None),
             (Reply::Rejected(Failure::BadRequest),           Some(C::BAD_REQUEST),            Some(Gql), None, None),
             // Every 2xx GraphQL body is in the negotiated type, every
             // other one in application/graphql-response+json (but 406).
-            (Reply::Executed { format: Gql,  outcome: Data },         Some(C::OK),          Some(Gql),  None, None),
-            (Reply::Executed { format: Gql,  outcome: RequestError }, Some(C::BAD_REQUEST), Some(Gql),  None, None),
-            (Reply::Executed { format: Gql,  outcome: Retry },        Some(C::OK),          Some(Gql),  None, NC),
-            (Reply::Executed { format: Gql,  outcome: NotInList },    Some(C::BAD_REQUEST), Some(Gql),  None, NC),
-            (Reply::Executed { format: Json, outcome: Data },         Some(C::OK),          Some(Json), None, None),
-            (Reply::Executed { format: Json, outcome: RequestError }, Some(C::BAD_REQUEST), Some(Gql),  None, None),
-            (Reply::Executed { format: Json, outcome: Retry },        Some(C::OK),          Some(Json), None, NC),
-            (Reply::Executed { format: Json, outcome: NotInList },    Some(C::BAD_REQUEST), Some(Gql),  None, NC),
+            (Reply::Executed { format: Gql,  outcome: Data },         Some(C::OK),              Some(Gql),  None, None),
+            (Reply::Executed { format: Gql,  outcome: RequestError }, Some(C::BAD_REQUEST),     Some(Gql),  None, None),
+            (Reply::Executed { format: Gql,  outcome: Retry },        Some(C::OK),              Some(Gql),  None, NC),
+            (Reply::Executed { format: Gql,  outcome: NotInList },    Some(C::BAD_REQUEST),     Some(Gql),  None, NC),
+            (Reply::Executed { format: Gql,  outcome: Timeout },      Some(C::GATEWAY_TIMEOUT), Some(Gql),  None, None),
+            (Reply::Executed { format: Json, outcome: Data },         Some(C::OK),              Some(Json), None, None),
+            (Reply::Executed { format: Json, outcome: RequestError }, Some(C::BAD_REQUEST),     Some(Gql),  None, None),
+            (Reply::Executed { format: Json, outcome: Retry },        Some(C::OK),              Some(Json), None, NC),
+            (Reply::Executed { format: Json, outcome: NotInList },    Some(C::BAD_REQUEST),     Some(Gql),  None, NC),
+            (Reply::Executed { format: Json, outcome: Timeout },      Some(C::GATEWAY_TIMEOUT), Some(Gql),  None, None),
         ];
         for (reply, status, format, allow, cache) in rows {
             assert_eq!(reply.status(), status, "{reply:?}");
@@ -1028,7 +1049,7 @@ mod tests {
     fn outcome_agrees_with_the_three_scans_on_every_error_sequence() {
         use artemis_core::{
             GraphQLError, PERSISTED_QUERY_NOT_FOUND_CODE, PERSISTED_QUERY_NOT_IN_LIST_CODE,
-            PERSISTED_QUERY_NOT_SUPPORTED_CODE, Value,
+            PERSISTED_QUERY_NOT_SUPPORTED_CODE, REQUEST_TIMEOUT_CODE, Value,
         };
         let codes = [
             None,
@@ -1036,6 +1057,7 @@ mod tests {
             Some(PERSISTED_QUERY_NOT_FOUND_CODE),
             Some(PERSISTED_QUERY_NOT_SUPPORTED_CODE),
             Some(PERSISTED_QUERY_NOT_IN_LIST_CODE),
+            Some(REQUEST_TIMEOUT_CODE),
         ];
         let error = |code: Option<&str>| {
             let mut e = GraphQLError::new("e");
@@ -1071,17 +1093,16 @@ mod tests {
                     PERSISTED_QUERY_NOT_FOUND_CODE,
                     PERSISTED_QUERY_NOT_SUPPORTED_CODE,
                 ]);
-                let no_cache = any(&[
-                    PERSISTED_QUERY_NOT_FOUND_CODE,
-                    PERSISTED_QUERY_NOT_SUPPORTED_CODE,
-                    PERSISTED_QUERY_NOT_IN_LIST_CODE,
-                ]);
+                let timeout = !retry && any(&[REQUEST_TIMEOUT_CODE]);
+                let no_cache = retry || (!timeout && any(&[PERSISTED_QUERY_NOT_IN_LIST_CODE]));
                 let reply = Reply::Executed {
                     format: Json,
                     outcome: Outcome::of(&response),
                 };
                 let status = if retry {
                     StatusCode::OK
+                } else if timeout {
+                    StatusCode::GATEWAY_TIMEOUT
                 } else {
                     Json.status_for(has_data)
                 };
@@ -1093,7 +1114,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(sequences.len(), 1 + 5 + 25 + 125);
+        assert_eq!(sequences.len(), 1 + 6 + 36 + 216);
     }
 
     /// `Decide` in `spec/Negotiation.tla` for every row: each of the seven

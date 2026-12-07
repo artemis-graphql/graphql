@@ -206,7 +206,7 @@ impl GraphQLRequest {
     /// parameters with inline `query` text were already checked by the
     /// extractor). A persisted request to a server that handles none is
     /// answered with `PERSISTED_QUERY_NOT_SUPPORTED`.
-    pub async fn execute(self, server: &Server) -> GraphQLResponse {
+    pub async fn execute(mut self, server: &Server) -> GraphQLResponse {
         if self.get_check_pending {
             let request = &self.request;
             let selects = params::selects_mutation_for(
@@ -226,6 +226,14 @@ impl GraphQLRequest {
             if let Stage::Done(Reply::Rejected(_)) = stage {
                 return GraphQLResponse::refused(&mutation_over_get(), self.format);
             }
+        }
+        if self.request.timer.is_none()
+            && server.timer().is_none()
+            && (self.request.timeout.is_some()
+                || self.request.deadline.is_some()
+                || server.timeout().is_some())
+        {
+            self.request.timer = crate::timer::transport_timer();
         }
         let response = if params::unsupported_persisted(&self.request, server) {
             persisted_query_not_supported_response()

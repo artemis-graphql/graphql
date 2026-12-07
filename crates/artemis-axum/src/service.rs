@@ -6,8 +6,12 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
-use artemis_server::{Request, Server, persisted_query_not_supported_response};
+use artemis_core::{TimeoutFuture, resolve_timeout};
+use artemis_server::{
+    Request, Server, persisted_query_not_supported_response, request_timeout_response,
+};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use http::header::CONTENT_LENGTH;
@@ -178,6 +182,7 @@ enum ContextHook {
 pub struct GraphQL {
     server: Server,
     body_limit: usize,
+    timeout: Option<Duration>,
     context: Option<ContextHook>,
     #[cfg(feature = "graphiql")]
     graphiql: bool,
@@ -195,6 +200,7 @@ impl fmt::Debug for GraphQL {
         let mut s = f.debug_struct("GraphQL");
         s.field("server", &self.server)
             .field("body_limit", &self.body_limit)
+            .field("timeout", &self.timeout)
             .field("context", &self.context.is_some())
             .field("multipart", &self.multipart);
         #[cfg(feature = "graphiql")]
@@ -214,6 +220,7 @@ impl GraphQL {
         Self {
             server,
             body_limit: DEFAULT_BODY_LIMIT,
+            timeout: None,
             context: None,
             #[cfg(feature = "graphiql")]
             graphiql: true,
@@ -237,6 +244,23 @@ impl GraphQL {
     #[must_use]
     pub const fn body_limit(mut self, limit: usize) -> Self {
         self.body_limit = limit;
+        self
+    }
+
+    /// Set a per-endpoint HTTP request timeout (default `None`: inherits
+    /// [`Server::timeout`]).
+    ///
+    /// When a timeout is active (either configured here or on [`Server`]), the
+    /// deadline starts as soon as the HTTP request arrives and is shared across
+    /// reading the POST body (`408 Request Timeout` on expiry), running an
+    /// async context hook (`504 Gateway Timeout`), and executing the operation
+    /// (`504 Gateway Timeout` for single responses; terminal timeout payload
+    /// for in-flight `multipart/mixed` streams).
+    ///
+    /// Pass `None` to fall back to [`Server::timeout`].
+    #[must_use]
+    pub const fn timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.timeout = timeout;
         self
     }
 
@@ -408,6 +432,17 @@ impl GraphQL {
         B: http_body::Body<Data = Bytes> + Send + 'static,
         B::Error: Into<BoxError>,
     {
+        let effective_timeout = self.timeout.or_else(|| self.server.timeout());
+        let budget = effective_timeout.and_then(|t| resolve_timeout(None, Some(t)));
+        let timer = if budget.is_some() {
+            self.server
+                .timer()
+                .cloned()
+                .or_else(crate::timer::transport_timer)
+        } else {
+            None
+        };
+
         let method = MethodKind::of(&parts.method);
         let negotiation = negotiate(
             &parts.headers,
@@ -430,7 +465,21 @@ impl GraphQL {
                 if let Err(rejection) = checked {
                     (stage, Err(rejection))
                 } else {
-                    let decoded = match self.read_body(&parts, body).await {
+                    let read_result = if let Some(b) = budget {
+                        if b.is_expired() {
+                            Err(GraphQLRejection::request_timeout())
+                        } else {
+                            match TimeoutFuture::new(self.read_body(&parts, body), b, timer.clone())
+                                .await
+                            {
+                                Ok(res) => res,
+                                Err(_) => Err(GraphQLRejection::request_timeout()),
+                            }
+                        }
+                    } else {
+                        self.read_body(&parts, body).await
+                    };
+                    let decoded = match read_result {
                         Ok(body) => params::from_json_body(&body),
                         Err(rejection) => Err(rejection),
                     };
@@ -451,10 +500,30 @@ impl GraphQL {
         };
         let stage = Stage::Decoded(delivery);
         let mut request = self.attach_federated_trace(&parts.headers, params.into_request());
+        if let Some(b) = budget {
+            request.deadline = Some(b.deadline);
+            if self.timeout.is_some() {
+                request.timeout = self.timeout;
+            }
+        }
         let hooked = match &self.context {
             None => Ok(request),
             Some(ContextHook::Sync(hook)) => hook(&parts, request),
-            Some(ContextHook::Async(hook)) => hook(parts, request).await,
+            Some(ContextHook::Async(hook)) => {
+                if let Some(b) = budget {
+                    let rem = resolve_timeout(Some(b.deadline), effective_timeout).unwrap_or(b);
+                    if rem.is_expired() {
+                        Err(timeout_http_response())
+                    } else {
+                        match TimeoutFuture::new(hook(parts, request), rem, timer.clone()).await {
+                            Ok(res) => res,
+                            Err(_) => Err(timeout_http_response()),
+                        }
+                    }
+                } else {
+                    hook(parts, request).await
+                }
+            }
         };
         let stage = stage.on(Event::Context(hooked.is_ok()));
         match hooked {
@@ -464,7 +533,15 @@ impl GraphQL {
         self.execute_stage(stage, request).await
     }
 
-    async fn execute_stage(&self, stage: Stage, request: Request) -> Response {
+    async fn execute_stage(&self, stage: Stage, mut request: Request) -> Response {
+        if request.timer.is_none()
+            && self.server.timer().is_none()
+            && (request.timeout.is_some()
+                || request.deadline.is_some()
+                || self.server.timeout().is_some())
+        {
+            request.timer = crate::timer::transport_timer();
+        }
         // A persisted request (no `query`; `extensions.persistedQuery` or
         // `documentId`) to a server that resolves none is answered with
         // `PersistedQueryNotSupported` so Apollo Client / Apollo Router can
@@ -601,6 +678,18 @@ impl GraphQL {
         }
         Ok(joined.map_or(first, Bytes::from))
     }
+}
+
+/// A `504 Gateway Timeout` GraphQL error response for an aborted async context
+/// hook.
+fn timeout_http_response() -> Response {
+    crate::response::reply_response(
+        Reply::Executed {
+            format: crate::format::ResponseFormat::GraphQLResponseJson,
+            outcome: Outcome::Timeout,
+        },
+        &request_timeout_response(),
+    )
 }
 
 /// A HEAD response: GET's status and headers, with `Content-Length` kept

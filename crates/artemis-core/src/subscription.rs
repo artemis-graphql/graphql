@@ -76,6 +76,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use artemis_parser as ast;
 
@@ -90,6 +91,7 @@ use crate::executor::{
     has_any_field_wrapper, index_fragments, parse_query_uninstrumented, parse_request,
     prepare_operation,
 };
+use crate::incremental::StreamTimeout;
 use crate::instrumentation::{
     CloseEvent, ExecutionId, InstrumentationPhases, OwnedInstrumentations, PhaseMasks,
     RequestHooks, RequestStates, SubscribeContext, close_request_hooks, run_subscribe_chain,
@@ -98,6 +100,10 @@ use crate::instrumentation::{
 use crate::map::OrderedMap;
 use crate::resolver::{BoxFuture, RequestData, ResolveContext, ResolverRegistry};
 use crate::sub_plan::{CompiledSubPlan, SourceLocator};
+use crate::timeout::{
+    CancelGuard, Cancellation, TimeoutBudget, TimeoutFuture, Timer, request_timeout_response,
+    resolve_timeout,
+};
 use crate::types::Schema;
 use crate::value::Value;
 
@@ -597,6 +603,11 @@ struct Subscription<S> {
     root_location: Option<ErrorLocation>,
     /// `true` when no field resolver is registered for the root field.
     event_is_value: bool,
+    /// Optional per-event execution timeout (does not time out idle waiting
+    /// between source events).
+    event_timeout: Option<Duration>,
+    /// Optional custom timer for per-event timeouts.
+    timer: Option<Arc<dyn Timer>>,
 }
 
 impl<S: Deref<Target = Schema>> Subscription<S> {
@@ -652,7 +663,11 @@ impl<S: Deref<Target = Schema>> Subscription<S> {
     /// `MapSourceToResponseEvent` for one event when no `EXECUTE`-phase hooks
     /// are installed: calls `execute_operation_body` directly so the per-event
     /// boxed future stays small (~528 B instead of embedding `run_execute_chain`).
-    async fn execute_event_direct(&self, event: Value) -> ExecutionResponse {
+    async fn execute_event_direct(
+        &self,
+        event: Value,
+        cancellation: Option<Cancellation>,
+    ) -> ExecutionResponse {
         let root_value = if self.event_is_value {
             let mut root = OrderedMap::with_capacity(1);
             root.push_unique(self.root_field.clone(), event);
@@ -660,10 +675,22 @@ impl<S: Deref<Target = Schema>> Subscription<S> {
         } else {
             event
         };
-        let scoped = self
+        let mut scoped = self
             .event_scope
             .as_ref()
             .map(|scope| scope.event_context(&self.data));
+        let owned_data = match (scoped.as_mut(), cancellation) {
+            (Some(c), Some(cancel)) => {
+                c.data.insert(cancel);
+                None
+            }
+            (None, Some(cancel)) => {
+                let mut d = self.data.clone();
+                d.insert(cancel);
+                Some(d)
+            }
+            (_, None) => None,
+        };
         let (has_field, insts, request_states, field_mask, field_cb_mask, has_field_wrappers) =
             match self.instrumentation.as_deref() {
                 Some(sub_inst) if sub_inst.active.contains(InstrumentationPhases::FIELD) => (
@@ -677,7 +704,10 @@ impl<S: Deref<Target = Schema>> Subscription<S> {
                 _ => (false, &[][..], &EMPTY_REQUEST_STATES, 0, 0, false),
             };
         let env = OperationEnv {
-            data: scoped.as_ref().map_or(&self.data, |c| &c.data),
+            data: owned_data
+                .as_ref()
+                .or_else(|| scoped.as_ref().map(|c| &c.data))
+                .unwrap_or(&self.data),
             extensions: &self.extensions,
             resolvers: self.resolvers.as_deref(),
             dispatcher: match &scoped {
@@ -726,7 +756,11 @@ impl<S: Deref<Target = Schema>> Subscription<S> {
 
     /// `MapSourceToResponseEvent` for one event when `EXECUTE`-phase hooks are
     /// installed.
-    async fn execute_event_with_hooks(&self, event: Value) -> ExecutionResponse {
+    async fn execute_event_with_hooks(
+        &self,
+        event: Value,
+        cancellation: Option<Cancellation>,
+    ) -> ExecutionResponse {
         let sub_inst = self
             .instrumentation
             .as_deref()
@@ -738,12 +772,27 @@ impl<S: Deref<Target = Schema>> Subscription<S> {
         } else {
             event
         };
-        let scoped = self
+        let mut scoped = self
             .event_scope
             .as_ref()
             .map(|scope| scope.event_context(&self.data));
+        let owned_data = match (scoped.as_mut(), cancellation) {
+            (Some(c), Some(cancel)) => {
+                c.data.insert(cancel);
+                None
+            }
+            (None, Some(cancel)) => {
+                let mut d = self.data.clone();
+                d.insert(cancel);
+                Some(d)
+            }
+            (_, None) => None,
+        };
         let env = OperationEnv {
-            data: scoped.as_ref().map_or(&self.data, |c| &c.data),
+            data: owned_data
+                .as_ref()
+                .or_else(|| scoped.as_ref().map(|c| &c.data))
+                .unwrap_or(&self.data),
             extensions: &self.extensions,
             resolvers: self.resolvers.as_deref(),
             dispatcher: match &scoped {
@@ -774,6 +823,38 @@ impl<S: Deref<Target = Schema>> Subscription<S> {
             sub_inst.field_cb_mask,
         )
         .await
+    }
+
+    async fn execute_event_timed(&self, event: Value, with_hooks: bool) -> ExecutionResponse {
+        let Some(budget) = resolve_timeout(None, self.event_timeout) else {
+            return if with_hooks {
+                self.execute_event_with_hooks(event, None).await
+            } else {
+                self.execute_event_direct(event, None).await
+            };
+        };
+        if budget.is_expired() {
+            return request_timeout_response();
+        }
+        let (cancel_guard, cancellation) = CancelGuard::new(Some(budget.deadline));
+        let res = if with_hooks {
+            TimeoutFuture::with_cancel_guard(
+                self.execute_event_with_hooks(event, Some(cancellation)),
+                budget,
+                self.timer.clone(),
+                cancel_guard,
+            )
+            .await
+        } else {
+            TimeoutFuture::with_cancel_guard(
+                self.execute_event_direct(event, Some(cancellation)),
+                budget,
+                self.timer.clone(),
+                cancel_guard,
+            )
+            .await
+        };
+        res.unwrap_or_else(|_| request_timeout_response())
     }
 
     /// The response a source error ends the stream with.
@@ -946,16 +1027,22 @@ where
                         }
                         SubscriptionRunner::Dynamic(sub) => {
                             let subscription = Arc::clone(sub);
-                            let execution: BoxFuture<'s, ExecutionResponse> =
-                                if subscription.instrumentation.as_deref().is_some_and(|si| {
+                            let with_hooks =
+                                subscription.instrumentation.as_deref().is_some_and(|si| {
                                     si.active.contains(InstrumentationPhases::EXECUTE)
-                                }) {
+                                });
+                            let execution: BoxFuture<'s, ExecutionResponse> =
+                                if subscription.event_timeout.is_some() {
                                     Box::pin(async move {
-                                        subscription.execute_event_with_hooks(event).await
+                                        subscription.execute_event_timed(event, with_hooks).await
+                                    })
+                                } else if with_hooks {
+                                    Box::pin(async move {
+                                        subscription.execute_event_with_hooks(event, None).await
                                     })
                                 } else {
                                     Box::pin(async move {
-                                        subscription.execute_event_direct(event).await
+                                        subscription.execute_event_direct(event, None).await
                                     })
                                 };
                             this.advance(SubscriptionEvent::EventReceived, |s| {
@@ -1047,7 +1134,71 @@ impl<S: Deref<Target = Schema>> Drop for SourceEventMapper<'_, S> {
 /// stream borrows it) or a shared handle such as `Arc<Schema>` (the stream
 /// is `'static` and can be moved to another task).
 #[allow(clippy::result_large_err, clippy::too_many_lines)]
-pub async fn subscribe<'s, S>(schema: S, request: ExecutionRequest) -> SubscribeResult<'s>
+pub async fn subscribe<'s, S>(schema: S, mut request: ExecutionRequest) -> SubscribeResult<'s>
+where
+    S: Deref<Target = Schema> + Send + Sync + 's,
+{
+    let event_timeout = request.timeout;
+    let timer = request.timer.clone();
+    if let Some(budget) = resolve_timeout(request.deadline, request.timeout) {
+        if budget.is_expired() {
+            return Err(request_timeout_response());
+        }
+        let (cancel_guard, cancellation) = CancelGuard::new(Some(budget.deadline));
+        request.data.insert(cancellation);
+        let setup_timer = timer.clone();
+        let mut cancel_slot = Some(cancel_guard);
+        let setup = subscribe_inner(
+            schema,
+            request,
+            Some((budget, timer.clone())),
+            event_timeout,
+            timer,
+            &mut cancel_slot,
+        );
+        let result = TimeoutFuture::new(setup, budget, setup_timer).await;
+        return match result {
+            Ok(Ok(stream)) => {
+                if let Some(mut guard) = cancel_slot {
+                    if guard.is_cancelled() {
+                        guard.cancel();
+                    } else {
+                        guard.disarm();
+                    }
+                }
+                Ok(stream)
+            }
+            Ok(Err(resp)) => {
+                if let Some(mut guard) = cancel_slot {
+                    if guard.is_cancelled() {
+                        guard.cancel();
+                    } else {
+                        guard.disarm();
+                    }
+                }
+                Err(resp)
+            }
+            Err(_) => {
+                if let Some(mut guard) = cancel_slot {
+                    guard.cancel();
+                }
+                Err(request_timeout_response())
+            }
+        };
+    }
+    let mut no_cancel = None;
+    subscribe_inner(schema, request, None, event_timeout, timer, &mut no_cancel).await
+}
+
+#[allow(clippy::result_large_err, clippy::too_many_lines)]
+async fn subscribe_inner<'s, S>(
+    schema: S,
+    request: ExecutionRequest,
+    stream_timeout: Option<(TimeoutBudget, Option<Arc<dyn Timer>>)>,
+    event_timeout: Option<Duration>,
+    timer: Option<Arc<dyn Timer>>,
+    cancel_slot: &mut Option<CancelGuard>,
+) -> SubscribeResult<'s>
 where
     S: Deref<Target = Schema> + Send + Sync + 's,
 {
@@ -1062,7 +1213,16 @@ where
             .union(InstrumentationPhases::EXECUTE)
             .union(InstrumentationPhases::FIELD),
     ) {
-        return Box::pin(subscribe_instrumented(schema, request, masks)).await;
+        return Box::pin(subscribe_instrumented(
+            schema,
+            request,
+            masks,
+            stream_timeout,
+            event_timeout,
+            timer,
+            cancel_slot,
+        ))
+        .await;
     }
     let (document, validated_by) = if masks.active.contains(InstrumentationPhases::PARSE) {
         parse_request(&schema, &request, &EMPTY_REQUEST_STATES, masks)?
@@ -1087,6 +1247,15 @@ where
             if let Some(analysis) = crate::incremental::analyse(&schema, &prepared, &request.data) {
                 let index = prepared.index;
                 let variables = prepared.variables;
+                let timeout = stream_timeout.and_then(|(budget, t)| {
+                    cancel_slot.take().map(|cancel| StreamTimeout {
+                        budget,
+                        timer: t,
+                        sleep: None,
+                        cancel,
+                        emitted_any: false,
+                    })
+                });
                 return Ok(crate::incremental::response_stream(
                     schema,
                     request,
@@ -1097,6 +1266,7 @@ where
                     RequestStates::EMPTY,
                     PhaseMasks::EMPTY,
                     0,
+                    timeout,
                 ));
             }
             let root_type = schema
@@ -1147,13 +1317,17 @@ where
     let ExecutionRequest {
         query,
         operation_name,
-        data,
+        mut data,
         extensions,
         resolvers,
         dispatcher,
         event_scope,
         ..
     } = request;
+    // Strip the setup-phase `Cancellation` so live subscription events do not
+    // observe an expired subscribe-time deadline; each event gets its own fresh
+    // `event_timeout` budget instead.
+    data.remove::<Cancellation>();
     let dispatcher = dispatcher.filter(|d| d.is_active());
     let runner = if let Some(plan) = root_info.compiled_plan {
         let event_scope = event_scope
@@ -1184,6 +1358,8 @@ where
             root_response_name: root_info.root_response_name,
             root_location: root_info.root_location,
             event_is_value: root_info.event_is_value,
+            event_timeout,
+            timer,
         }))
     };
     Ok(ResponseStream::new(SourceEventMapper {
@@ -1199,6 +1375,10 @@ async fn subscribe_instrumented<'s, S>(
     schema: S,
     mut request: ExecutionRequest,
     masks: PhaseMasks,
+    stream_timeout: Option<(TimeoutBudget, Option<Arc<dyn Timer>>)>,
+    event_timeout: Option<Duration>,
+    timer: Option<Arc<dyn Timer>>,
+    cancel_slot: &mut Option<CancelGuard>,
 ) -> SubscribeResult<'s>
 where
     S: Deref<Target = Schema> + Send + Sync + 's,
@@ -1387,10 +1567,18 @@ where
                         }
                     }
                     Ok((_, Some(mut response), _)) => {
-                        if let Some(h) = request_hooks {
-                            h.finish(Some(&mut response));
+                        if let Some(cancel) = request.data.get::<Cancellation>()
+                            && cancel.is_cancelled()
+                        {
+                            cancel.trigger();
+                            drop(request_hooks);
+                            SetupOutcome::Error(request_timeout_response())
+                        } else {
+                            if let Some(h) = request_hooks {
+                                h.finish(Some(&mut response));
+                            }
+                            SetupOutcome::Single(response)
                         }
-                        SetupOutcome::Single(response)
                     }
                     Ok((_, _, Some((op_index, variables, has_fragments, source, root_info)))) => {
                         if let Some(h) = request_hooks {
@@ -1418,17 +1606,29 @@ where
             index,
             variables,
             analysis,
-        } => Ok(crate::incremental::response_stream(
-            schema,
-            request,
-            document,
-            index,
-            variables,
-            analysis,
-            states,
-            effective_masks,
-            started,
-        )),
+        } => {
+            let timeout = stream_timeout.and_then(|(budget, t)| {
+                cancel_slot.take().map(|cancel| StreamTimeout {
+                    budget,
+                    timer: t,
+                    sleep: None,
+                    cancel,
+                    emitted_any: false,
+                })
+            });
+            Ok(crate::incremental::response_stream(
+                schema,
+                request,
+                document,
+                index,
+                variables,
+                analysis,
+                states,
+                effective_masks,
+                started,
+                timeout,
+            ))
+        }
         SetupOutcome::Single(response) => {
             if response.data.is_some() {
                 Ok(ResponseStream::once(response))
@@ -1448,13 +1648,14 @@ where
             let ExecutionRequest {
                 query,
                 operation_name,
-                data,
+                mut data,
                 extensions,
                 resolvers,
                 dispatcher,
                 event_scope,
                 ..
             } = request;
+            data.remove::<Cancellation>();
             // Drop an inactive subscribe-time dispatcher (e.g. a lazy loader scope
             // from which the subscribe resolver took no loader) so source polls need
             // no DispatchDriver wrapper.
@@ -1517,6 +1718,8 @@ where
                     root_response_name: root_info.root_response_name,
                     root_location: root_info.root_location,
                     event_is_value: root_info.event_is_value,
+                    event_timeout,
+                    timer,
                 }))
             };
             Ok(ResponseStream::new(SourceEventMapper {

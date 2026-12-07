@@ -122,8 +122,8 @@ mod value;
 
 pub use artemis_core::{
     APOLLO_MANIFEST_FORMAT, APOLLO_MANIFEST_VERSION, APQ_VERSION, ApqConfig,
-    CANNOT_SEND_PQ_ID_AND_BODY_CODE, CANNOT_SEND_PQ_ID_AND_BODY_MESSAGE,
-    DEFAULT_DOCUMENT_CACHE_MAX_BYTES, DEFAULT_DOCUMENT_CACHE_MAX_DOCUMENT_BYTES,
+    CANNOT_SEND_PQ_ID_AND_BODY_CODE, CANNOT_SEND_PQ_ID_AND_BODY_MESSAGE, Cancellation,
+    CancelledFuture, DEFAULT_DOCUMENT_CACHE_MAX_BYTES, DEFAULT_DOCUMENT_CACHE_MAX_DOCUMENT_BYTES,
     DEFAULT_DOCUMENT_CACHE_MAX_ENTRIES, DEFAULT_MAX_DEPTH, DocumentCache, DocumentCacheConfig,
     DocumentCacheStats, DocumentKey, FieldError, ManifestError, ManifestOperation,
     OperationManifest, OperationStore, OrderedMap, PERSISTED_QUERY_HASH_MISMATCH_CODE,
@@ -131,9 +131,11 @@ pub use artemis_core::{
     PERSISTED_QUERY_NOT_FOUND_MESSAGE, PERSISTED_QUERY_NOT_IN_LIST_CODE,
     PERSISTED_QUERY_NOT_SUPPORTED_CODE, PERSISTED_QUERY_NOT_SUPPORTED_MESSAGE,
     PERSISTED_QUERY_ONLY_CODE, PERSISTED_QUERY_ONLY_MESSAGE,
-    PERSISTED_QUERY_UNSUPPORTED_VERSION_MESSAGE, PathSegment, PersistedOperations, Sha256,
-    StoredOperation, TrustedOperationsConfig, Value, encode_sha256_hex, parse_sha256_hex,
-    persisted_query_not_found_response, persisted_query_not_supported_response, sha256, sha256_hex,
+    PERSISTED_QUERY_UNSUPPORTED_VERSION_MESSAGE, PathSegment, PersistedOperations,
+    REQUEST_TIMEOUT_CODE, REQUEST_TIMEOUT_MESSAGE, Sha256, StoredOperation, Timer,
+    TrustedOperationsConfig, Value, encode_sha256_hex, is_timeout_response, parse_sha256_hex,
+    persisted_query_not_found_response, persisted_query_not_supported_response,
+    request_timeout_error, request_timeout_response, sha256, sha256_hex,
 };
 pub use artemis_federation::{
     FEDERATED_TRACING_EXTENSION_KEY, FEDERATED_TRACING_HEADER_NAME, FEDERATED_TRACING_HEADER_VALUE,

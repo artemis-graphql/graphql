@@ -7,6 +7,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use artemis_parser as ast;
 
@@ -16,6 +17,7 @@ use crate::incremental::list_stream::{
 };
 use crate::map::OrderedMap;
 use crate::subscription::{AsyncSubscriber, EventStream, SubscriptionResolver, SyncSubscriber};
+use crate::timeout::Cancellation;
 use crate::types::{FieldDef, ObjectType, Schema};
 use crate::value::Value;
 
@@ -139,6 +141,13 @@ impl RequestData {
             .get(&TypeId::of::<T>())
             .and_then(|arc| Arc::clone(arc).downcast::<T>().ok())
     }
+
+    /// Remove and return a stored value of type `T`, if present.
+    pub fn remove<T: Send + Sync + 'static>(&mut self) -> Option<Arc<T>> {
+        self.entries
+            .shift_remove(&TypeId::of::<T>())
+            .and_then(|arc| arc.downcast::<T>().ok())
+    }
 }
 
 /// Execution context passed to every [`FieldResolver::resolve`] invocation.
@@ -189,6 +198,33 @@ impl<'a> ResolveContext<'a> {
     #[inline]
     pub fn data_arc<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
         self.data.get_arc::<T>()
+    }
+
+    /// Cooperative cancellation and deadline handle for this request, if a
+    /// timeout or deadline is active.
+    #[inline]
+    pub fn cancellation(&self) -> Option<&'a Cancellation> {
+        self.data.get::<Cancellation>()
+    }
+
+    /// Absolute deadline for this request, if a timeout is configured.
+    #[inline]
+    pub fn deadline(&self) -> Option<Instant> {
+        self.cancellation().and_then(Cancellation::deadline)
+    }
+
+    /// Remaining time until this request's deadline (`Some(Duration::ZERO)`
+    /// once expired or cancelled, `None` if no timeout is configured).
+    #[inline]
+    pub fn remaining_timeout(&self) -> Option<Duration> {
+        self.cancellation().and_then(Cancellation::remaining)
+    }
+
+    /// Return `true` if this request has been cancelled or its deadline has
+    /// elapsed.
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancellation().is_some_and(Cancellation::is_cancelled)
     }
 
     /// Report an additional error located at this field, at the response path

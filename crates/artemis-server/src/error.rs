@@ -47,6 +47,8 @@ pub mod codes {
     pub const UNAUTHENTICATED: &str = "UNAUTHENTICATED";
     /// The caller may not perform this operation.
     pub const FORBIDDEN: &str = "FORBIDDEN";
+    /// The request exceeded its configured timeout and was aborted.
+    pub const REQUEST_TIMEOUT: &str = artemis_core::REQUEST_TIMEOUT_CODE;
 }
 
 /// The message clients see for an unmapped internal error.
