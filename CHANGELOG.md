@@ -100,6 +100,17 @@ will contain the following.
   (`artemis-core`) or `ServerBuilder::max_depth` (`artemis-server`). When
   combined with `MaxDepthInstrumentation`, both limits apply (the stricter
   limit wins).
+- **`artemis-axum`: persisted requests (fixes to #53, found by
+  `spec/HttpRequest.tla`).** An empty `query` (`{"query":""}`, `?query=`)
+  without `documentId` or `extensions.persistedQuery` is executed again (a
+  syntax error, `400`) instead of being answered
+  `200 PERSISTED_QUERY_NOT_SUPPORTED`, over HTTP, the `GraphQLRequest`
+  extractor and WebSocket. `GraphQLRequest::execute` refuses a GET (or
+  HEAD) naming a persisted mutation with `405` and `Allow: POST`, as
+  `GraphQL` does (it executed it). Over WebSocket, the context hook now
+  runs before the `PERSISTED_QUERY_NOT_SUPPORTED` answer, as over HTTP.
+  `GraphQLResponse` has a private field, so it can no longer be built with
+  a struct literal outside the crate (use `GraphQLResponse::new`).
 
 - **`ftv1` traces follow one explicit lifecycle.** A traced request is
   `Recording`, `Streaming` (subscriptions) or `Finished`, decided by one

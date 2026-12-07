@@ -109,9 +109,21 @@ repository rather than run as published. Read them with this page in mind.
   before seeing `&Server`); with the default document cache enabled on
   `Server`, repeat GET requests through `GraphQL` reuse the cached AST for
   both the mutation check and execution (#20, #22, #29). For the same reason,
-  the `GraphQLRequest` extractor (unlike the `GraphQL` service) cannot inspect
-  the server's persisted-operation store during `FromRequest` to reject a
-  persisted mutation over GET with `405`.
+  the `GraphQLRequest` extractor cannot inspect the server's
+  persisted-operation store during `FromRequest`: it checks a GET naming a
+  persisted operation in `GraphQLRequest::execute` instead (`405`), so a
+  handler that executes `into_parts()` itself must check it itself.
+- A persisted mutation can still be executed over GET in two ways the
+  transport cannot see (`crates/artemis-axum/spec/README.md`, O-1, O-2):
+  an APQ hash (or a custom `OperationStore` entry) registered between the
+  GET's check and execution, and a custom `REQUEST`-phase instrumentation
+  that resolves the document itself. Closing them needs an execution-time
+  operation-type guard in `artemis-server`. Two `#[ignore]`d tests in
+  `crates/artemis-axum/tests/persisted_states.rs` reproduce them.
+- An APQ retry signal to a request that negotiated `multipart/mixed` is
+  `200` labelled `application/graphql-response+json`, which the client may
+  not have listed: "200 in the negotiated media type" has no JSON type to
+  use there (`crates/artemis-axum/spec/README.md`, M-1).
 - The macros' SDL cache keys files by modification time and size, and does
   not notice a file added to a schema directory (#25).
 - The trybuild UI tests fail when `CARGO_TARGET_DIR` is set to a custom
@@ -182,6 +194,14 @@ repository rather than run as published. Read them with this page in mind.
   number in the pull requests was measured on a developer machine. There
   are no comparative benchmarks against other GraphQL implementations in
   this repository (#36).
+- **`artemis-axum`'s persisted-operation rows of `HttpRequest.tla`** model
+  the store as "a peek sees the stored operation or a miss": the APQ
+  cache's eviction, the trusted manifest's cold and warm slots and
+  `artemis-core`'s resolution order are taken from the code, not modelled.
+  The per-transport table in that crate's `spec/README.md` was checked by
+  reading and by the tests named there; the WebSocket rows are not in a
+  model (`WsConnection.tla` abstracts message contents). The `ftv1` header
+  translation has no state and is not modelled.
 - **`ftv1` (`artemis-federation`).** The trace models are small: one
   query shape of 5 fields for the trace tree, trees of 8 nodes with a
   1-slot inline stack for the encoder, and 2 subscription events for the

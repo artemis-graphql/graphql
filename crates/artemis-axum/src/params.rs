@@ -364,26 +364,53 @@ fn percent_decode_from(
     Ok(())
 }
 
-/// `true` if `params` resolves to a GraphQL document whose selected operation
-/// is a mutation (checking both inline `query` text and any known persisted
-/// operation when `server` is available).
-pub(crate) fn selects_mutation_for_params(params: &Params, server: Option<&Server>) -> bool {
+/// A GET's mutation check (§4.3; GraphQL-over-HTTP Appendix A for a
+/// persisted `documentId`): `Some(true)` if the request's document selects
+/// a mutation, `Some(false)` if it does not (or cannot be resolved, which
+/// execution reports), `None` if it names a persisted operation and there
+/// is no `server` to look it up in yet (the [`crate::GraphQLRequest`]
+/// extractor, which finishes the check in `execute`).
+///
+/// Inline `query` text is checked as written. A persisted operation is
+/// peeked in the server's store without touching its statistics; the
+/// server resolves it again when it executes, so a store that changes in
+/// between (an APQ registration by a concurrent request) or a custom
+/// `REQUEST`-phase resolver is not covered: see `spec/README.md` (O-1,
+/// O-2).
+pub(crate) fn selects_mutation_for(
+    query: &str,
+    document_id: Option<&str>,
+    operation_name: Option<&str>,
+    extensions: &OrderedMap<String, Value>,
+    server: Option<&Server>,
+) -> Option<bool> {
     let cache = server.and_then(|s| s.document_cache().map(Arc::as_ref));
-    if !params.query.is_empty() {
-        return selects_mutation(&params.query, params.operation_name.as_deref(), cache);
+    if !query.is_empty() || !has_persisted_identifier(document_id, extensions) {
+        return Some(selects_mutation(query, operation_name, cache));
     }
-    let Some(persisted) = server.and_then(|s| s.persisted_operations()) else {
-        return false;
+    let Some(persisted) = server?.persisted_operations() else {
+        return Some(false);
     };
-    match persisted.peek_operation(params.document_id.as_deref(), &params.extensions) {
-        Some(StoredOperation::Validated(doc)) => {
-            document_selects_mutation(&doc, params.operation_name.as_deref())
-        }
-        Some(StoredOperation::Source(src)) => {
-            selects_mutation(&src, params.operation_name.as_deref(), cache)
-        }
+    Some(match persisted.peek_operation(document_id, extensions) {
+        Some(StoredOperation::Validated(doc)) => document_selects_mutation(&doc, operation_name),
+        Some(StoredOperation::Source(src)) => selects_mutation(&src, operation_name, cache),
         None => false,
-    }
+    })
+}
+
+/// `true` if `request` is a persisted request (no `query` text, a
+/// `documentId` or `extensions.persistedQuery`) that `server` cannot
+/// resolve: neither built-in persisted operations nor a custom
+/// `REQUEST`-phase instrumentation. Every transport answers it with
+/// `PERSISTED_QUERY_NOT_SUPPORTED` (the APQ fallback signal for Apollo
+/// Client and Apollo Router) instead of executing it. An empty `query`
+/// without an identifier is not one: it is executed, and fails to parse.
+///
+/// Decided on the request as it is executed, after the context hook.
+pub(crate) fn unsupported_persisted(request: &Request, server: &Server) -> bool {
+    request.query.is_empty()
+        && has_persisted_identifier(request.document_id.as_deref(), &request.extensions)
+        && !server.handles_persisted_requests()
 }
 
 /// `true` if `query` parses and the operation `operation_name` selects is

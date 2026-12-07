@@ -70,9 +70,147 @@ streaming transports. "§" is the
     response, `400 application/graphql-response+json`, as without
     multipart. Probes `ProbeMultipart`, `ProbeMultipartRequestError`.
 
+  - Persisted operations (PRs #52, #53, #57; this pass). Since PR #53 a
+    request may carry only a persisted identifier (`documentId`, or
+    `extensions.persistedQuery` without `query`) that the server resolves
+    from its store when it executes. The model adds the entry point
+    (`GraphQL` service or `GraphQLRequest` extractor), the server's
+    persisted mode (none, built-in `PersistedOperations`, a custom
+    `REQUEST`-phase instrumentation), what the request carries (`query`
+    text, `query: ""`, an identifier), what a GET's check peeks in the store
+    when it is decoded, and what execution resolves; and the execution
+    outcome is one of four (`Outcome` in `lifecycle.rs`: `data`, a request
+    error, an APQ retry signal, a trusted-store miss), classified once and
+    sent through the reply table, which now also gives `Cache-Control`.
+    New rules: `ApqRetryIs200`, `NotInListIs400`,
+    `NoCacheOnlyForPersistedErrors` (`200` + `Cache-Control: private,
+    no-cache, must-revalidate` for `PERSISTED_QUERY_NOT_FOUND` /
+    `PERSISTED_QUERY_NOT_SUPPORTED`, `400` + the same for
+    `PERSISTED_QUERY_NOT_IN_LIST`, as Apollo Server and Apollo Router send
+    them; nothing else carries it), `EmptyQueryIsRequestError`,
+    `NotSupportedOnlyForIdentifiers`; `NoMutationOverSafeMethod` is now
+    about the operation *executed*, not the one the check saw (§4.3;
+    Appendix A repeats it for `documentId`). Eleven new probes reach an
+    APQ retry, a not-in-list miss, the unsupported answer, a persisted hit
+    over GET, a persisted mutation refused by the service and by the
+    extractor, an empty `query`, a persisted mutation over POST, an APQ
+    retry as an event stream and under multipart, and a custom resolver
+    over GET. A GET naming a persisted operation through the extractor
+    (which has no server when it decodes) stays in `DecodingQuery`;
+    `GraphQLRequest::execute` sends `QueryDecoded` once it has the server
+    (`ResolveAtExecute`).
+  - `RequestErrorIsNot2xx` has one exception, the APQ retry signal: §5.4
+    says a result without `data` "MUST" be 4xx, Apollo's APQ protocol (PR
+    #53's sources: Apollo Server `requestPipeline.ts`, Apollo Router
+    `layers/apq`) sends it as `200` so clients and routers retry. The two
+    specifications conflict; the crate follows Apollo, as PR #53 decided.
+    Recorded here, not changed (M-2).
+  - `SuccessIsNegotiated` has one exception too (M-1): an APQ retry to a
+    request that negotiated `multipart/mixed` is `200` labelled
+    `application/graphql-response+json` (the multipart request-error
+    path), which the client may not have listed (Apollo Client sends
+    `multipart/mixed;deferSpec=20220824, application/json`). PR #53's
+    rule, "200 in the negotiated media type", has no JSON type to use when
+    multipart was negotiated. Reported, not changed; pinned by
+    `tests/persisted_states.rs`
+    `an_apq_retry_under_multipart_is_labelled_graphql_response_json`.
+
   Pinned by `lifecycle::tests::transition_agrees_with_the_model_on_every_pair`
-  (all 37 × 28 `(Stage, Event)` pairs, 99 defined) and
-  `lifecycle::tests::reply_table_agrees_with_the_model` (every `Reply`).
+  (all 41 × 30 `(Stage, Event)` pairs, 105 defined),
+  `lifecycle::tests::reply_table_agrees_with_the_model` (every `Reply`,
+  `Cache-Control` included) and
+  `lifecycle::tests::outcome_agrees_with_the_three_scans_on_every_error_sequence`
+  (PR #57 collapsed PR #53's three scans of the errors into one; it
+  classifies every sequence of up to three error codes, with and without
+  `data`, as the three scans did).
+- [`asis/HttpRequestPersistedAsIs.cfg`](asis/HttpRequestPersistedAsIs.cfg)
+  (`Fixed = FALSE`): `HttpRequest.tla` for the code as PRs #52, #53 and #57
+  left it. It reports:
+  - `EmptyQueryIsRequestError` and `NotSupportedOnlyForIdentifiers` (P-1,
+    5 steps: `GET ?query=`, or a POST `{"query":""}`, to a server without
+    persisted operations): the transport took an empty `query` for a
+    persisted request and answered `200 PERSISTED_QUERY_NOT_SUPPORTED`,
+    telling the client to retry with the query it had just sent (before
+    PR #53: executed, a syntax error, `400`). The same in
+    `GraphQLRequest::execute` and over WebSocket. Reproduced by
+    `tests/persisted_states.rs`
+    `an_empty_query_is_a_request_error_not_an_apq_signal`,
+    `an_empty_query_is_a_request_error_through_the_extractor` and
+    `ws::an_empty_query_is_a_syntax_error_over_websocket`. Fixed: one rule,
+    `params::unsupported_persisted` (no `query` text *and* a persisted
+    identifier *and* a server that resolves none), used by all four
+    routes.
+  - `NoMutationOverSafeMethod` (P-2, 5 steps: a GET naming a persisted
+    mutation, by `documentId` or APQ hash, through the `GraphQLRequest`
+    extractor): the extractor decodes without a server
+    (`decode_get(query, None)`), so the check PR #53 added for persisted
+    operations never ran there and the mutation was executed over GET.
+    Reproduced by `the_extractor_refuses_a_persisted_mutation_over_get`
+    and `the_extractor_refuses_an_apq_mutation_over_get`. Fixed: the
+    extractor leaves such a GET in `DecodingQuery` and
+    `GraphQLRequest::execute` finishes the check with the server (`405`,
+    `Allow: POST`, the rejection's body). A handler that executes
+    `GraphQLRequest::into_parts` itself bypasses it (documented there).
+- WebSocket `subscribe` (P-3): the unsupported answer was decided before
+  the connection's context hook, so a refusing hook (authentication) was
+  hidden behind `PERSISTED_QUERY_NOT_SUPPORTED` over WebSocket while HTTP
+  ran the hook first. Now decided after the hook, as over HTTP, by the same
+  function. `WsConnection.tla` abstracts message contents and the hook's
+  verdict, so it is unchanged; reproduced by
+  `ws::the_context_hook_runs_before_the_unsupported_answer_over_websocket`.
+- [`HttpRequestOpenEnv.cfg`](HttpRequestOpenEnv.cfg) (`OpenEnv = TRUE`):
+  the store may change between a GET's check and execution, and a custom
+  resolver may resolve a GET to a mutation. `NoMutationOverSafeMethod`
+  fails (5 steps); open, the fix belongs to `artemis-server`:
+  - O-1: the check peeks the APQ cache when the GET is decoded; the server
+    resolves the hash again when it executes. A hash registered in between
+    (by a concurrent POST; deterministically, while an async context hook
+    awaits) is a mutation executed over GET. The same for a custom
+    `OperationStore` whose entry changes. Reproduced by
+    `a_mutation_registered_between_the_check_and_execution_is_not_run_over_get`
+    (`#[ignore]`d).
+  - O-2: a custom `REQUEST`-phase instrumentation that resolves
+    `documentId` itself (what `Server::handles_persisted_requests`
+    advertises) is opaque to the transport, which can only peek the
+    built-in store. Reproduced by
+    `a_custom_resolver_does_not_run_a_mutation_over_get` (`#[ignore]`d).
+  No check in the transport can close either: the document is chosen by
+  the server after the transport's last look. It needs an execution-time
+  guard: the request tells the server which operation types it may run
+  (for instance a `Request` flag set by the transport for GET and HEAD),
+  and the executor refuses a mutation after operation selection, with an
+  error code the transport maps to `405` and `Allow: POST`.
+- Transports compared (persisted requests). The four entry points decode
+  the same members; what each does with them:
+
+  | Request | POST JSON | GET | SSE (`GraphQL`) | WebSocket `subscribe` |
+  |---|---|---|---|---|
+  | `query` text | executed | executed; a mutation `405` | streamed | subscribed |
+  | `query: ""` (or `?query=`), no identifier | executed: syntax error `400` | the same | streamed request error | `error` |
+  | `query` absent or `null`, no identifier | `400` "missing query" | `400` | `400` | `4400` close |
+  | identifier only (`documentId`, `sha256:` prefix included, or `extensions.persistedQuery`), persisted on | server resolves (hit, retry `200`, not in list `400`) | the same; a stored mutation `405` (peeked; O-1, O-2) | streamed | subscribed or `error` |
+  | identifier only, persisted off, no custom `REQUEST` hook | `200 PERSISTED_QUERY_NOT_SUPPORTED` (after the context hook) | the same | streamed `next` with it | `error` with it (after the hook) |
+  | `documentId` and `extensions.persistedQuery`, persisted on | server: `BAD_REQUEST` `400` | the same | streamed | `error` |
+  | `query` and `documentId`, persisted on | server: `CANNOT_SEND_PQ_ID_AND_BODY` (`PERSISTED_QUERY_ONLY` in allow-list mode) `400` | the same (text checked for a mutation) | streamed | `error` |
+  | `query` and an identifier, persisted off | `query` executed, identifier ignored | the same | streamed | subscribed |
+  | `documentId` not a string | `400` | n/a (always a string) | `400` | `4400` close |
+
+  `documentId: ""` (or `?documentId=`) counts as absent everywhere. An
+  `extensions` member without `persistedQuery` is not an identifier. The
+  `GraphiQL` page is never served to a GET with a `query`, `documentId` or
+  `extensions` key (`params::has_query_key`, `PageOnlyWithoutQuery`), so a
+  persisted GET reaches execution and a browser navigation still gets the
+  page.
+- Federated tracing header (PRs #54, #58): no machine. `GraphQL` attaches
+  `FederatedTraceRequest::Ftv1` before the context hook (so the hook sees
+  it and may replace it) when the server has federated tracing on and the
+  first `apollo-federation-include-trace` value, trimmed, is `ftv1`; other
+  values, or `ftv1` in a later repeated header, attach nothing. SSE
+  requests go through the same service (the server sends no inline trace
+  for streamed responses). The `GraphQLRequest` extractor and WebSocket
+  attach nothing; `federated_trace_request(&headers)` is for handlers that
+  want it (documented on both). Checked by reading; `tests/ftv1.rs`
+  covers the service path.
 - [`Negotiation.tla`](Negotiation.tla) is the decision table for the
   response media type (`lifecycle::negotiate`, also behind
   `ResponseFormat::negotiate`): one scan of every `Accept` header gives each
@@ -337,7 +475,14 @@ Needs Node only; the checker (`tla`, a TLC reimplementation) is fetched by
 
 ```bash
 cd crates/artemis-axum/spec
-npx --yes tla@0.0.11 -continue HttpRequest.tla | grep "is violated" | sort | uniq -c
+npx --yes tla@0.0.11 HttpRequest.tla | grep -E "violated|distinct states found"   # rules: none
+for p in $(grep -o "Probe[A-Za-z]*" HttpRequestProbes.cfg | sort -u); do        # each: 1
+  printf '%s ' $p; npx --yes tla@0.0.11 -config HttpRequestProbes.cfg -inv $p HttpRequest.tla | grep -c "is violated"
+done
+for inv in NoMutationOverSafeMethod EmptyQueryIsRequestError NotSupportedOnlyForIdentifiers; do
+  npx --yes tla@0.0.11 -config "$PWD/asis/HttpRequestPersistedAsIs.cfg" -inv $inv HttpRequest.tla | grep "is violated"
+done
+npx --yes tla@0.0.11 -config "$PWD/HttpRequestOpenEnv.cfg" HttpRequest.tla | grep "is violated"  # O-1, O-2
 npx --yes tla@0.0.11 -continue Negotiation.tla | grep "is violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue SseResponse.tla | grep "is violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue WsConnection.tla | grep "is violated" | sort | uniq -c
@@ -365,8 +510,8 @@ done
 ```
 
 Invariants named `Probe*` are reachability probes and are *supposed* to be
-listed: each proves the model reaches that outcome (all 18 in
-`HttpRequest.cfg`, all 10 in `Negotiation.cfg`, all 4 in `SseResponse.cfg`,
+listed: each proves the model reaches that outcome (all 29 in
+`HttpRequestProbes.cfg`, one run each, all 10 in `Negotiation.cfg`, all 4 in `SseResponse.cfg`,
 all 13 in `WsConnection.cfg`, all 7 in `WsDriver.cfg`, all 9 in
 `MultipartBody.cfg`; `ProbeKeptAfterClose` comes after the stage probes,
 so check it alone with a `.cfg` listing only it). `MultipartBodyNoRefCheck.cfg`
@@ -381,7 +526,11 @@ violated`. The as-is models are expected to list `RequestErrorIsNot2xx`,
 `ChoiceIsHighest`, `PageRespectsAccept` (`NegotiationAsIs`),
 `PeerCloseAnswered`, `ControlBounded` (`WsDriverAsIs`) and the temporal
 `ShutdownEnds` (`SseResponseAsIs`, and `MultipartBodyAsIs.cfg`). Distinct states: `HttpRequest.tla`
-262,000 (since #39 added the multipart reply; its probes run slowly under `-continue`, so check the properties without them), `Negotiation.tla` 262,144, `SseResponse.tla` 550 (as-is 508),
+1,879,594 (262,000 before the persisted-operation dimensions; about a
+minute; the as-is configuration 1,876,122 without its three rules,
+`HttpRequestOpenEnv.cfg` 2,201,018 without `NoMutationOverSafeMethod`; the
+probes are in their own configuration because a probe found at depth 2
+would stop the run before the rules are checked), `Negotiation.tla` 262,144, `SseResponse.tla` 550 (as-is 508),
 `WsConnection.tla` 4,691, `WsDriver.tla` 153,768 (as-is
 223,194; a few seconds each, with 4 client messages and 3 keep-alive
 ticks), `ShutdownWait.tla` 116, `WsOpTable.tla` 174,118,858 with
@@ -399,7 +548,14 @@ probe. The others take seconds.
   (they must send exactly the events the table expects; a pair outside it
   panics); a new rejection, method or media type is supported (e.g. the
   incremental-delivery transports); or `params::has_query_key`,
-  `decode_get`, `check_content_type`, `read_body` change what they accept.
+  `decode_get`, `check_content_type`, `read_body` change what they accept;
+  or, for persisted operations, `Outcome::of`, `Reply::cache_control`,
+  `params::selects_mutation_for`, `params::unsupported_persisted`,
+  `has_persisted_identifier`, `GraphQLRequest::execute`, or how
+  `artemis-core`'s `PersistedOperations` (`peek_operation`,
+  `decide_parts`) or `Server::handles_persisted_requests` resolve a
+  request; and once `artemis-server` has an execution-time guard for
+  O-1 / O-2 (then `OpenEnv` should pass).
 - `Negotiation.tla`: `scan_accept`, `decide_format`, `decide`, `MediaRange`
   or `parse_q` change, or a media type is added.
 - `SseResponse.tla`: `sse_transition` or `EventStreamBody::poll_frame`
