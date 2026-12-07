@@ -23,10 +23,13 @@ will contain the following.
   depth guard (`DEFAULT_MAX_DEPTH = 50`, configurable/disableable via
   `ExecutionRequest::max_depth`), a bounded sharded parse & validation cache
   (`DocumentCache` with TinyLFU doorkeeper + Count-Min Sketch + CLOCK eviction,
-  source and SHA-256 keys), extensible instrumentation (wrapping, replacing
-  and short-circuiting request, parse, validate, subscribe, execute and field
-  resolution phases, per-request state, `RequestAction::Skip`, phase narrowing
-  via `InstrumentationPhases`, `FieldWrapper::wraps_field`,
+  source and SHA-256 keys), persisted operations (`PersistedOperations` with
+  Automatic Persisted Queries, trusted `OperationManifest` / `OperationStore`
+  backends, strict allow-list mode, `documentId` support, and a dependency-free
+  FIPS 180-4 SHA-256 implementation), extensible instrumentation (wrapping,
+  replacing and short-circuiting request, parse, validate, subscribe, execute
+  and field resolution phases, per-request state, `RequestAction::Skip`, phase
+  narrowing via `InstrumentationPhases`, `FieldWrapper::wraps_field`,
   `ValidationCacheability` for safe validation reuse, onion composition, depth
   and complexity limits, field timing), and a serde-free JSON codec.
 - `artemis-federation`: Apollo Federation 2 subgraphs: `@link`, the
@@ -40,18 +43,23 @@ will contain the following.
   build time, `ServerBuilder::max_depth` (default `Some(DEFAULT_MAX_DEPTH)`),
   a default-on parse & validation `DocumentCache` (configurable/disableable
   via `ServerBuilder::document_cache` / `document_cache_arc`, inspectable via
-  `Server::document_cache`), `ServerBuilder::federated_tracing`, and
-  `list_stream` async list fields.
+  `Server::document_cache`), opt-in persisted operations
+  (`ServerBuilder::automatic_persisted_queries`,
+  `ServerBuilder::trusted_operations`, `ServerBuilder::persisted_operations`),
+  `ServerBuilder::federated_tracing`, and `list_stream` async list fields.
 - `artemis-macros` and `artemis-macros-impl`: `#[resolvers]` and the
   related attributes, plus `InputObject`, `Enum` and `Scalar` derives,
   with optional compile-time checks against the SDL.
 - `artemis-codegenerator`: `build.rs` generation of types, borrowed parent
   views, resolver traits and registration from SDL.
-- `artemis-axum`: GraphQL over HTTP, SSE (on by default), WebSocket
-  (`graphql-transport-ws`, feature `ws`), `multipart/mixed` incremental
-  delivery, `ftv1` federated tracing header translation (automatic on
-  `GraphQL` when enabled on the server, plus `federated_trace_request`), and
-  an optional GraphiQL page.
+- `artemis-axum`: GraphQL over HTTP (including APQ and GraphQL-over-HTTP
+  Appendix A `documentId` over POST and GET, `200 OK` + `no-cache` for APQ
+  negotiation errors, and `405` for persisted mutations over GET), SSE (on by
+  default), WebSocket (`graphql-transport-ws`, feature `ws`, including
+  persisted/APQ subscriptions), `multipart/mixed` incremental delivery,
+  `ftv1` federated tracing header translation (automatic on `GraphQL` when
+  enabled on the server, plus `federated_trace_request`), and an optional
+  GraphiQL page.
 - `artemis-opentelemetry`: optional OpenTelemetry tracing instrumentation
   (API crate only) emitting request, parse, validate, execute, subscribe,
   per-event subscription, and opt-in configurable field spans following the

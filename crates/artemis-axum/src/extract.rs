@@ -1,7 +1,8 @@
 //! [`GraphQLRequest`]: an axum extractor for GraphQL-over-HTTP requests.
 
 use artemis_server::{
-    DocumentCache, FEDERATED_TRACING_HEADER_NAME, FederatedTraceRequest, Request, Server,
+    FEDERATED_TRACING_HEADER_NAME, FederatedTraceRequest, Request, Server,
+    persisted_query_not_supported_response,
 };
 use axum::extract::FromRequest;
 use bytes::Bytes;
@@ -34,10 +35,10 @@ pub fn federated_trace_request(headers: &HeaderMap) -> Option<FederatedTraceRequ
 /// (`405`).
 pub(crate) fn decode_get(
     query_string: Option<&str>,
-    cache: Option<&DocumentCache>,
+    server: Option<&Server>,
 ) -> Result<Params, GraphQLRejection> {
     let params = params::from_query_string(query_string.unwrap_or_default())?;
-    if params::selects_mutation(&params.query, params.operation_name.as_deref(), cache) {
+    if params::selects_mutation_for_params(&params, server) {
         return Err(GraphQLRejection::new(
             Failure::MutationOverGet,
             "mutations cannot be executed over GET; use POST",
@@ -165,7 +166,12 @@ impl GraphQLRequest {
     /// Execute on `server` and pair the response with the negotiated media
     /// type.
     pub async fn execute(self, server: &Server) -> GraphQLResponse {
-        GraphQLResponse::new(server.execute(self.request).await, self.format)
+        let response = if self.request.query.is_empty() && !server.handles_persisted_requests() {
+            persisted_query_not_supported_response()
+        } else {
+            server.execute(self.request).await
+        };
+        GraphQLResponse::new(response, self.format)
     }
 }
 

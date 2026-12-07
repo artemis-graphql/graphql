@@ -44,6 +44,13 @@ repository rather than run as published. Read them with this page in mind.
 - **GraphQL over HTTP.** Rules were quoted from the draft as fetched on
   2026-12-05 (#22). The optional `422` and `294` behaviours were not adopted
   (#22).
+- **Persisted operations and APQ interoperability.** The wire protocol, error
+  messages, extension codes, HTTP status codes, `Cache-Control` headers, and
+  manifest format were verified against fetched sources on 2026-12-06 (Apollo
+  Server, Apollo Router, GraphQL-over-HTTP Appendix A PR #264, and GraphQL
+  Yoga), and SHA-256 was tested against published FIPS 180-4 / RFC 6234 test
+  vectors. End-to-end execution against a live Apollo Client or Apollo Router
+  binary has not been run locally.
 - **graphql-js ports are partial.** The subscription ports skip the
   JavaScript-only cases, and the PRs list deliberate deviations (#32).
 
@@ -95,7 +102,10 @@ repository rather than run as published. Read them with this page in mind.
   is disabled, or when using the `GraphQLRequest` extractor, which decodes
   before seeing `&Server`); with the default document cache enabled on
   `Server`, repeat GET requests through `GraphQL` reuse the cached AST for
-  both the mutation check and execution (#20, #22, #29).
+  both the mutation check and execution (#20, #22, #29). For the same reason,
+  the `GraphQLRequest` extractor (unlike the `GraphQL` service) cannot inspect
+  the server's persisted-operation store during `FromRequest` to reject a
+  persisted mutation over GET with `405`.
 - The macros' SDL cache keys files by modification time and size, and does
   not notice a file added to a schema directory (#25).
 - The trybuild UI tests fail when `CARGO_TARGET_DIR` is set to a custom

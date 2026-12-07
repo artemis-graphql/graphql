@@ -46,6 +46,8 @@ pub mod limits {}
 pub mod document_cache {}
 #[doc = include_str!("../opentelemetry.md")]
 pub mod opentelemetry_guide {}
+#[doc = include_str!("../persisted-operations.md")]
+pub mod persisted_operations {}
 #[doc = include_str!("../testing.md")]
 pub mod testing {}
 #[doc = include_str!("../performance.md")]

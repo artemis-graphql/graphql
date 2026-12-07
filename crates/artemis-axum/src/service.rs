@@ -7,7 +7,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use artemis_server::{Request, Server};
+use artemis_server::{Request, Server, persisted_query_not_supported_response};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use http::header::CONTENT_LENGTH;
@@ -49,7 +49,7 @@ enum ContextHook {
 ///
 /// ```
 /// use artemis_axum::GraphQL;
-/// use artemis_server::{Request, Server};
+/// use artemis_server::{Request, Server, persisted_query_not_supported_response};
 /// use axum::Router;
 /// use axum::http::request::Parts;
 ///
@@ -418,10 +418,7 @@ impl GraphQL {
         let stage = Stage::Received(method).on(Event::Negotiated(negotiation));
         let (stage, decoded) = match stage {
             Stage::DecodingQuery(_) => {
-                let decoded = decode_get(
-                    parts.uri.query(),
-                    self.server.document_cache().map(Arc::as_ref),
-                );
+                let decoded = decode_get(parts.uri.query(), Some(&self.server));
                 (stage.on(query_event(&decoded)), decoded)
             }
             Stage::CheckingContentType(_) => {
@@ -458,9 +455,24 @@ impl GraphQL {
             Ok(r) => request = r,
             Err(response) => return response,
         }
+        self.execute_stage(stage, request).await
+    }
+
+    async fn execute_stage(&self, stage: Stage, request: Request) -> Response {
+        // A request carrying only `extensions.persistedQuery` or `documentId`
+        // (empty `query`) when the server has neither built-in persisted
+        // operations nor a custom `REQUEST`-phase instrumentation gets
+        // `PersistedQueryNotSupported` so Apollo Client / Apollo Router can
+        // fall back cleanly to full queries.
+        let unsupported_persisted =
+            request.query.is_empty() && !self.server.handles_persisted_requests();
         match stage {
             Stage::Executing(Delivery::Single(_)) => {
-                let response = self.server.execute(request).await;
+                let response = if unsupported_persisted {
+                    persisted_query_not_supported_response()
+                } else {
+                    self.server.execute(request).await
+                };
                 let has_data = response.data.is_some();
                 match stage.on(Event::Executed { has_data }) {
                     Stage::Done(Reply::Executed { format, .. }) => {
@@ -473,9 +485,13 @@ impl GraphQL {
             Stage::Executing(Delivery::EventStream) => {
                 // Any operation streams; a request error is the stream's
                 // only response (GraphQL over SSE, distinct connections).
-                let stream = match self.server.subscribe(request).await {
-                    Ok(stream) => stream,
-                    Err(response) => artemis_server::ResponseStream::once(response),
+                let stream = if unsupported_persisted {
+                    artemis_server::ResponseStream::once(persisted_query_not_supported_response())
+                } else {
+                    match self.server.subscribe(request).await {
+                        Ok(stream) => stream,
+                        Err(response) => artemis_server::ResponseStream::once(response),
+                    }
                 };
                 match stage.on(Event::Streamed) {
                     Stage::Done(Reply::EventStream) => {
@@ -485,7 +501,12 @@ impl GraphQL {
                 }
             }
             Stage::Executing(Delivery::Multipart) => {
-                match self.server.execute_incremental(request).await {
+                let result = if unsupported_persisted {
+                    Err(persisted_query_not_supported_response())
+                } else {
+                    self.server.execute_incremental(request).await
+                };
+                match result {
                     Ok(stream) => match stage.on(Event::Streamed) {
                         Stage::Done(Reply::Multipart) => crate::multipart::response(
                             stream,

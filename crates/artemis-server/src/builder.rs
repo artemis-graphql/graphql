@@ -12,10 +12,11 @@ use std::sync::Arc;
 
 use artemis_core::incremental::ListStreamResolver;
 use artemis_core::{
-    DEFAULT_MAX_DEPTH, DocumentCache, DocumentCacheConfig, FieldResolver, FnTypeResolver,
-    Instrumentation, RequestData, ResolveContext, ResolveFuture, ResolverRegistry, ScalarCoercer,
-    Schema, SchemaBuilder, Stream, SubscriptionResolver, TypeDef, TypeResolver, Value,
-    is_builtin_scalar, is_introspection_type,
+    ApqConfig, DEFAULT_MAX_DEPTH, DocumentCache, DocumentCacheConfig, FieldResolver,
+    FnTypeResolver, Instrumentation, InstrumentationPhases, PersistedOperations, RequestData,
+    ResolveContext, ResolveFuture, ResolverRegistry, ScalarCoercer, Schema, SchemaBuilder, Stream,
+    SubscriptionResolver, TrustedOperationsConfig, TypeDef, TypeResolver, Value, is_builtin_scalar,
+    is_introspection_type,
 };
 use artemis_dataloader::{BatchLoader, DataLoader, LoaderConfig};
 use artemis_federation::{
@@ -301,6 +302,9 @@ pub struct ServerBuilder {
     instrumentations: Vec<Arc<dyn Instrumentation>>,
     document_cache: DocumentCacheSetting,
     federated_tracing: Option<FederatedTracingOptions>,
+    apq: Option<ApqConfig>,
+    trusted_operations: Option<TrustedOperationsConfig>,
+    persisted_operations: Option<Arc<PersistedOperations>>,
     max_depth: MaxDepthSetting,
     incremental_delivery: bool,
 }
@@ -1493,6 +1497,47 @@ impl ServerBuilder {
         self
     }
 
+    /// Enable Automatic Persisted Queries (APQ), off by default.
+    ///
+    /// Clients speak the Apollo APQ v1 protocol
+    /// (`extensions.persistedQuery = { version: 1, sha256Hash }`). Registrations
+    /// are admitted only after SHA-256 verification, full validation, and the
+    /// built-in `max_depth` guard succeed, and are stored in a bounded
+    /// [`DocumentCache`] (dedicated by default, or shared via
+    /// [`ApqConfig::with_shared_cache`]).
+    ///
+    /// Cannot be combined with strict allow-list mode
+    /// ([`TrustedOperationsConfig::allow_list`]): doing so is reported by
+    /// [`ServerBuilder::build`].
+    pub fn automatic_persisted_queries(mut self, config: ApqConfig) -> Self {
+        self.apq = Some(config);
+        self
+    }
+
+    /// Enable a trusted persisted operation store (with allow-list mode on by
+    /// default via [`TrustedOperationsConfig::allow_list`], or permissive via
+    /// [`TrustedOperationsConfig::permissive`]), off by default.
+    ///
+    /// Trusted operations are resolved by ID from `extensions.persistedQuery`
+    /// or GraphQL-over-HTTP Appendix A `documentId` and are never evicted by
+    /// client traffic.
+    pub fn trusted_operations(mut self, config: TrustedOperationsConfig) -> Self {
+        self.trusted_operations = Some(config);
+        self
+    }
+
+    /// Install a pre-created shared [`PersistedOperations`] instance (for
+    /// example [`PersistedOperations::apq_not_supported`] or a handle shared
+    /// to inspect [`PersistedOperations::apq_cache`] statistics).
+    ///
+    /// Do not combine with [`ServerBuilder::automatic_persisted_queries`] or
+    /// [`ServerBuilder::trusted_operations`], and do not share one instance
+    /// across servers with different schemas.
+    pub fn persisted_operations(mut self, persisted: Arc<PersistedOperations>) -> Self {
+        self.persisted_operations = Some(persisted);
+        self
+    }
+
     // ------------------------------------------------------------------
     // Build
     // ------------------------------------------------------------------
@@ -2009,6 +2054,37 @@ impl ServerBuilder {
             apply_wirings(schema, federated, &valid_wirings, &mut diags);
         }
 
+        // 6. Persisted operations configuration check.
+        let persisted_operations: Option<Arc<PersistedOperations>> =
+            match (self.persisted_operations, self.trusted_operations, self.apq) {
+                (Some(persisted), None, None) => Some(persisted),
+                (Some(_), _, _) => {
+                    diags.push(Diagnostic::new(
+                        DiagnosticCode::InvalidPersistedOperations,
+                        "ServerBuilder::persisted_operations cannot be combined with \
+                         automatic_persisted_queries or trusted_operations",
+                    ));
+                    None
+                }
+                (None, Some(trusted), Some(apq)) => {
+                    match PersistedOperations::trusted_and_apq(trusted, apq) {
+                        Ok(p) => Some(Arc::new(p)),
+                        Err(msg) => {
+                            diags.push(Diagnostic::new(
+                                DiagnosticCode::InvalidPersistedOperations,
+                                msg,
+                            ));
+                            None
+                        }
+                    }
+                }
+                (None, Some(trusted), None) => {
+                    Some(Arc::new(PersistedOperations::trusted(trusted)))
+                }
+                (None, None, Some(apq)) => Some(Arc::new(PersistedOperations::apq(apq))),
+                (None, None, None) => None,
+            };
+
         if !diags.is_empty() {
             return Err(BuildError { diagnostics: diags });
         }
@@ -2020,22 +2096,31 @@ impl ServerBuilder {
             DocumentCacheSetting::Shared(cache) => Some(cache),
         };
         let has_federated_tracing = self.federated_tracing.is_some();
-        let extra = usize::from(has_federated_tracing) + usize::from(document_cache.is_some());
+        let extra = usize::from(has_federated_tracing)
+            + usize::from(persisted_operations.is_some())
+            + usize::from(document_cache.is_some());
         let mut insts = Vec::with_capacity(self.instrumentations.len() + extra);
         if let Some(opts) = self.federated_tracing {
             // Place federated tracing outermost so its duration covers the
             // full request and its `on_request_end` runs after inner hooks.
-            // It does not observe PARSE or VALIDATE, so `document_cache`
-            // remains the outermost parse/validation instrumentation.
+            // It does not observe PARSE or VALIDATE, so persisted operations
+            // and `document_cache` remain the outermost parse/validation
+            // instrumentations.
             insts.push(
                 Arc::new(FederatedTracingInstrumentation::with_options(opts))
                     as Arc<dyn Instrumentation>,
             );
         }
+        if let Some(persisted) = &persisted_operations {
+            insts.push(Arc::clone(persisted) as Arc<dyn Instrumentation>);
+        }
         if let Some(cache) = &document_cache {
             insts.push(Arc::clone(cache) as Arc<dyn Instrumentation>);
         }
         insts.extend(self.instrumentations);
+        let has_request_hooks = insts
+            .iter()
+            .any(|inst| inst.phases().contains(InstrumentationPhases::REQUEST));
         let instrumentations = (!insts.is_empty()).then(|| Arc::from(insts));
         Ok(Server::from_inner(ServerInner {
             schema,
@@ -2044,6 +2129,8 @@ impl ServerBuilder {
             instrumentations,
             document_cache,
             has_federated_tracing,
+            persisted_operations,
+            has_request_hooks,
             max_depth: self.max_depth.0,
         }))
     }

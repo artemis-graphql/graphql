@@ -21,6 +21,8 @@ these guides is compiled and run as a doc test of the unpublished
   memory bounds, eviction, and request-dependent validation rules.
 - [OpenTelemetry tracing](opentelemetry.md): spans, semantic conventions,
   opt-in field spans, and W3C `traceparent` context propagation.
+- [Persisted operations and APQ](persisted-operations.md): Automatic Persisted
+  Queries, trusted operation stores, allow-list mode, and manifest formats.
 - [Testing with `artemis-test`](testing.md).
 - [Performance and profiling](performance.md).
 - [Model-checked state machines](specs.md): the TLA+ specs and how to

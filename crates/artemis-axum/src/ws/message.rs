@@ -15,7 +15,7 @@ use artemis_server::Response;
 use axum::extract::ws::Utf8Bytes;
 use bytes::BytesMut;
 
-use crate::params::Params;
+use crate::params::{Params, has_persisted_identifier};
 
 /// A message a client may send (PROTOCOL.md "Message types": the ones
 /// marked "Client -> Server" or bidirectional).
@@ -128,9 +128,15 @@ fn plain_non_empty_str(bytes: &[u8]) -> Option<&str> {
 /// top-level members after `payload`) so the caller falls back to
 /// [`decode_general`].
 fn decode_subscribe_payload_members(payload: &[u8]) -> Option<Result<Params, Invalid>> {
-    const KEYS: [&str; 4] = ["query", "operationName", "variables", "extensions"];
-    let mut slots: [Option<Value>; 4] = Default::default();
-    let mut order = [0usize; 4];
+    const KEYS: [&str; 5] = [
+        "query",
+        "operationName",
+        "variables",
+        "extensions",
+        "documentId",
+    ];
+    let mut slots: [Option<Value>; 5] = Default::default();
+    let mut order = [0usize; 5];
     let mut seen = 0usize;
     let top = json::parse_object_members(payload, |key, value| {
         let Some(i) = KEYS.iter().position(|k| *k == key) else {
@@ -153,6 +159,7 @@ fn decode_subscribe_payload_members(payload: &[u8]) -> Option<Result<Params, Inv
         match i {
             0 => match value {
                 Value::String(q) => query = Some(q),
+                Value::Null => query = None,
                 _ => {
                     return Some(Err(invalid(
                         "Subscribe message payload 'query' property must be a string",
@@ -174,18 +181,30 @@ fn decode_subscribe_payload_members(payload: &[u8]) -> Option<Result<Params, Inv
                 Ok(v) => params.variables = v,
                 Err(e) => return Some(Err(e)),
             },
-            _ => match record_or_null(value, "extensions") {
+            3 => match record_or_null(value, "extensions") {
                 Ok(v) => params.extensions = v,
                 Err(e) => return Some(Err(e)),
             },
+            _ => {
+                params.document_id = match value {
+                    Value::String(id) => (!id.is_empty()).then_some(id),
+                    Value::Null => None,
+                    _ => {
+                        return Some(Err(invalid(
+                            "Subscribe message payload 'documentId' property must be a string or null",
+                        )));
+                    }
+                };
+            }
         }
     }
-    let Some(q) = query else {
+    if let Some(q) = query {
+        params.query = q;
+    } else if !has_persisted_identifier(params.document_id.as_deref(), &params.extensions) {
         return Some(Err(invalid(
             "Subscribe message payload 'query' property must be a string",
         )));
-    };
-    params.query = q;
+    }
     Some(Ok(params))
 }
 
@@ -245,7 +264,7 @@ fn operation_id(id: Option<Value>) -> Result<String, Invalid> {
     }
 }
 
-/// `payload: { query: string; operationName?: string | null;
+/// `payload: { query?: string; documentId?: string | null; operationName?: string | null;
 /// variables?: Record | null; extensions?: Record | null }`.
 fn subscribe_payload(payload: Option<Value>) -> Result<Params, Invalid> {
     let Some(Value::Object(payload)) = payload else {
@@ -259,12 +278,24 @@ fn subscribe_payload(payload: Option<Value>) -> Result<Params, Invalid> {
         match key.as_str() {
             "query" => match value {
                 Value::String(q) => query = Some(q),
+                Value::Null => query = None,
                 _ => {
                     return Err(invalid(
                         "Subscribe message payload 'query' property must be a string",
                     ));
                 }
             },
+            "documentId" => {
+                params.document_id = match value {
+                    Value::String(id) => (!id.is_empty()).then_some(id),
+                    Value::Null => None,
+                    _ => {
+                        return Err(invalid(
+                            "Subscribe message payload 'documentId' property must be a string or null",
+                        ));
+                    }
+                };
+            }
             "operationName" => {
                 params.operation_name = match value {
                     Value::String(name) => Some(name),
@@ -281,8 +312,13 @@ fn subscribe_payload(payload: Option<Value>) -> Result<Params, Invalid> {
             _ => {}
         }
     }
-    params.query = query
-        .ok_or_else(|| invalid("Subscribe message payload 'query' property must be a string"))?;
+    if let Some(q) = query {
+        params.query = q;
+    } else if !has_persisted_identifier(params.document_id.as_deref(), &params.extensions) {
+        return Err(invalid(
+            "Subscribe message payload 'query' property must be a string",
+        ));
+    }
     Ok(params)
 }
 

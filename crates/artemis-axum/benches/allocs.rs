@@ -16,7 +16,7 @@ use std::hint::black_box;
 
 use artemis_axum::GraphQL;
 use artemis_bench::alloc::{AllocReport, CountingAllocator, measure_allocs, print_alloc_table};
-use support::Workload;
+use support::{PersistedHttpWorkload, Workload};
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
@@ -104,4 +104,19 @@ fn main() {
             .first()
             .map_or(0, |(_, _, _, harness)| harness.allocs)
     );
+
+    let mut persisted_rows: Vec<(String, AllocReport)> = Vec::new();
+    for w in PersistedHttpWorkload::all(&rt) {
+        for _ in 0..3 {
+            rt.block_on(w.run_service());
+        }
+        let (_, rep) = measure_allocs(|| rt.block_on(async { black_box(w.run_service().await) }));
+        persisted_rows.push((format!("{} (service)", w.name), rep));
+    }
+    println!("\n=== persisted operations HTTP allocation report ===");
+    let persisted_table: Vec<(&str, u64, AllocReport)> = persisted_rows
+        .iter()
+        .map(|(n, r)| (n.as_str(), 1, *r))
+        .collect();
+    print_alloc_table(&persisted_table);
 }

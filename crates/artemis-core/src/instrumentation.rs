@@ -467,6 +467,7 @@ impl<T: Clone> MutOrCow<'_, T> {
 pub struct RequestContext<'a> {
     schema: &'a Schema,
     query: MutOrCow<'a, String>,
+    document_id: MutOrCow<'a, Option<String>>,
     operation_name: MutOrCow<'a, Option<String>>,
     variables: MutOrCow<'a, OrderedMap<String, Value>>,
     extensions: MutOrCow<'a, OrderedMap<String, Value>>,
@@ -486,6 +487,7 @@ impl<'a> RequestContext<'a> {
         Self {
             schema,
             query: MutOrCow::Mut(&mut request.query),
+            document_id: MutOrCow::Mut(&mut request.document_id),
             operation_name: MutOrCow::Mut(&mut request.operation_name),
             variables: MutOrCow::Mut(&mut request.variables),
             extensions: MutOrCow::Mut(&mut request.extensions),
@@ -505,6 +507,7 @@ impl<'a> RequestContext<'a> {
         Self {
             schema,
             query: MutOrCow::Borrowed(&request.query),
+            document_id: MutOrCow::Borrowed(&request.document_id),
             operation_name: MutOrCow::Borrowed(&request.operation_name),
             variables: MutOrCow::Borrowed(&request.variables),
             extensions: MutOrCow::Borrowed(&request.extensions),
@@ -551,6 +554,18 @@ impl<'a> RequestContext<'a> {
     #[inline]
     pub fn query_mut(&mut self) -> &mut String {
         self.query.get_mut()
+    }
+
+    /// The persisted document identifier (`documentId`), if supplied.
+    #[inline]
+    pub fn document_id(&self) -> Option<&str> {
+        self.document_id.get().as_deref()
+    }
+
+    /// Set or clear the persisted document identifier (`documentId`).
+    #[inline]
+    pub fn set_document_id(&mut self, id: Option<String>) {
+        *self.document_id.get_mut() = id;
     }
 
     /// The selected operation name, if any.
@@ -873,6 +888,7 @@ pub struct ValidateContext<'a> {
     pub(crate) document_arc: Option<&'a Arc<ast::Document>>,
     pub(crate) request_state: Option<&'a (dyn Any + Send + Sync)>,
     pub(crate) already_validated: bool,
+    pub(crate) max_depth: Option<usize>,
 }
 
 impl<'a> ValidateContext<'a> {
@@ -900,6 +916,13 @@ impl<'a> ValidateContext<'a> {
     #[inline]
     pub const fn already_validated(&self) -> bool {
         self.already_validated
+    }
+
+    /// The built-in selection-set depth limit (`ExecutionRequest::max_depth`)
+    /// configured for this request, or `None` if disabled.
+    #[inline]
+    pub const fn max_depth(&self) -> Option<usize> {
+        self.max_depth
     }
 }
 
@@ -1768,6 +1791,7 @@ pub(crate) fn run_validate_chain<'a>(
     operation_name: Option<&'a str>,
     data: &'a RequestData,
     extensions: &'a OrderedMap<String, Value>,
+    max_depth: Option<usize>,
     instrumentations: &'a [Arc<dyn Instrumentation>],
     states: &'a RequestStates,
     validated_by: Option<usize>,
@@ -1782,6 +1806,7 @@ pub(crate) fn run_validate_chain<'a>(
         document_arc,
         request_state: None,
         already_validated: validated_by.is_some(),
+        max_depth,
     };
     NextValidate {
         instrumentations,

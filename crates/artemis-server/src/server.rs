@@ -3,8 +3,8 @@
 use std::sync::{Arc, OnceLock};
 
 use artemis_core::{
-    DocumentCache, ExecutionRequest, ExecutionResponse, Instrumentation, OrderedMap, RequestData,
-    Schema, Value, execute,
+    DocumentCache, ExecutionRequest, ExecutionResponse, Instrumentation, OrderedMap,
+    PersistedOperations, RequestData, Schema, Value, execute,
 };
 use artemis_federation::SubgraphMetadata;
 
@@ -28,6 +28,9 @@ pub type Response = ExecutionResponse;
 pub struct Request {
     /// The GraphQL document.
     pub query: String,
+    /// Optional persisted document identifier (`documentId`, GraphQL-over-HTTP
+    /// Appendix A).
+    pub document_id: Option<String>,
     /// The operation to run when the document has several.
     pub operation_name: Option<String>,
     /// Variable values (coerced against the operation's definitions).
@@ -44,6 +47,7 @@ impl Request {
     pub fn new(query: impl Into<String>) -> Self {
         Self {
             query: query.into(),
+            document_id: None,
             operation_name: None,
             variables: OrderedMap::new(),
             extensions: OrderedMap::new(),
@@ -54,6 +58,13 @@ impl Request {
     /// Select the operation to run.
     pub fn operation_name(mut self, name: impl Into<String>) -> Self {
         self.operation_name = Some(name.into());
+        self
+    }
+
+    /// Set a persisted document identifier (`documentId`, GraphQL-over-HTTP
+    /// Appendix A).
+    pub fn document_id(mut self, id: impl Into<String>) -> Self {
+        self.document_id = Some(id.into());
         self
     }
 
@@ -102,6 +113,8 @@ pub(crate) struct ServerInner {
     pub(crate) instrumentations: Option<Arc<[Arc<dyn Instrumentation>]>>,
     pub(crate) document_cache: Option<Arc<DocumentCache>>,
     pub(crate) has_federated_tracing: bool,
+    pub(crate) persisted_operations: Option<Arc<PersistedOperations>>,
+    pub(crate) has_request_hooks: bool,
     pub(crate) max_depth: Option<usize>,
 }
 
@@ -276,6 +289,7 @@ impl Server {
     fn execution_request(&self, request: Request) -> ExecutionRequest {
         let Request {
             query,
+            document_id,
             operation_name,
             variables,
             extensions,
@@ -284,6 +298,7 @@ impl Server {
         let shared = &self.inner.shared;
         let has_loaders = !shared.loaders.is_empty();
         let mut exec = ExecutionRequest::new(query);
+        exec.document_id = document_id;
         exec.operation_name = operation_name;
         exec.variables = variables;
         if !extensions.is_empty() {
@@ -353,6 +368,19 @@ impl Server {
     /// disabled via [`ServerBuilder::document_cache`].
     pub fn document_cache(&self) -> Option<&Arc<DocumentCache>> {
         self.inner.document_cache.as_ref()
+    }
+
+    /// The server's persisted operations configuration (APQ and/or trusted
+    /// operation store), or `None` if disabled (the default).
+    pub fn persisted_operations(&self) -> Option<&Arc<PersistedOperations>> {
+        self.inner.persisted_operations.as_ref()
+    }
+
+    /// `true` if built-in persisted operations or a custom `REQUEST`-phase
+    /// [`Instrumentation`] is installed and can resolve a request with no
+    /// `query` text (such as an APQ hash or `documentId`).
+    pub fn handles_persisted_requests(&self) -> bool {
+        self.inner.persisted_operations.is_some() || self.inner.has_request_hooks
     }
 
     /// Map `error` to the GraphQL error clients would see (for transports

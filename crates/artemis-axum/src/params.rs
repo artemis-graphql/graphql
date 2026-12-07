@@ -2,22 +2,25 @@
 //! a POST `application/json` body.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use artemis_core::json::{self, TopLevel};
-use artemis_core::{OrderedMap, Value};
+use artemis_core::{OrderedMap, StoredOperation, Value};
 use artemis_parser::{Definition, Document, Lexer, OperationType, TokenKind};
-use artemis_server::{DocumentCache, Request};
+use artemis_server::{DocumentCache, Request, Server};
 use http::HeaderMap;
 use http::header::CONTENT_TYPE;
 
 use crate::lifecycle::Failure;
 use crate::rejection::GraphQLRejection;
 
-/// The GraphQL-over-HTTP request parameters (`query`, `operationName`,
-/// `variables`, `extensions`), transport-decoded but not yet executed.
+/// The GraphQL-over-HTTP request parameters (`query`, `documentId`,
+/// `operationName`, `variables`, `extensions`), transport-decoded but not yet
+/// executed.
 #[derive(Debug, Default)]
 pub(crate) struct Params {
     pub(crate) query: String,
+    pub(crate) document_id: Option<String>,
     pub(crate) operation_name: Option<String>,
     pub(crate) variables: OrderedMap<String, Value>,
     pub(crate) extensions: OrderedMap<String, Value>,
@@ -28,9 +31,21 @@ impl Params {
         let mut request = Request::new(self.query)
             .variables(self.variables)
             .extensions(self.extensions);
+        request.document_id = self.document_id;
         request.operation_name = self.operation_name;
         request
     }
+}
+
+/// `true` when `document_id` (non-empty) or `extensions.persistedQuery` is
+/// present, making a missing `query` parameter legal for persisted operations
+/// and APQ requests.
+#[inline]
+pub(crate) fn has_persisted_identifier(
+    document_id: Option<&str>,
+    extensions: &OrderedMap<String, Value>,
+) -> bool {
+    document_id.is_some_and(|id| !id.is_empty()) || extensions.contains_key("persistedQuery")
 }
 
 fn bad_request(message: impl Into<String>) -> GraphQLRejection {
@@ -69,19 +84,25 @@ pub(crate) fn check_content_type(headers: &HeaderMap) -> Result<(), GraphQLRejec
 }
 
 /// The parameters a POST body may carry, in [`from_json_body`]'s slots.
-const PARAMS: [&str; 4] = ["query", "operationName", "variables", "extensions"];
+const PARAMS: [&str; 5] = [
+    "query",
+    "operationName",
+    "variables",
+    "extensions",
+    "documentId",
+];
 
 /// Decode a POST body.
 ///
 /// The body is read member by member ([`json::parse_object_members`]):
-/// only the four parameters are kept, the last occurrence of a repeated
+/// only the five parameters are kept, the last occurrence of a repeated
 /// one winning, and they are checked in the order they first appear —
 /// exactly as if the body were decoded into an object first (which keeps
 /// a repeated key's first position and last value) and its members read
 /// in order.
 pub(crate) fn from_json_body(body: &[u8]) -> Result<Params, GraphQLRejection> {
-    let mut slots: [Option<Value>; 4] = Default::default();
-    let mut order = [0usize; 4];
+    let mut slots: [Option<Value>; 5] = Default::default();
+    let mut order = [0usize; 5];
     let mut seen = 0;
     let top = json::parse_object_members(body, |key, value| {
         let Some(i) = PARAMS.iter().position(|p| *p == key) else {
@@ -121,10 +142,21 @@ pub(crate) fn from_json_body(body: &[u8]) -> Result<Params, GraphQLRejection> {
                 };
             }
             2 => params.variables = map_or_null(value, "variables")?,
-            _ => params.extensions = map_or_null(value, "extensions")?,
+            3 => params.extensions = map_or_null(value, "extensions")?,
+            _ => {
+                params.document_id = match value {
+                    Value::String(id) => (!id.is_empty()).then_some(id),
+                    Value::Null => None,
+                    _ => return Err(bad_request("\"documentId\" must be a string or null")),
+                };
+            }
         }
     }
-    params.query = query.ok_or_else(|| bad_request("missing \"query\""))?;
+    if let Some(q) = query {
+        params.query = q;
+    } else if !has_persisted_identifier(params.document_id.as_deref(), &params.extensions) {
+        return Err(bad_request("missing \"query\""));
+    }
     Ok(params)
 }
 
@@ -141,6 +173,7 @@ fn map_or_null(value: Value, name: &str) -> Result<OrderedMap<String, Value>, Gr
 /// Decode GET query-string parameters.
 pub(crate) fn from_query_string(query_string: &str) -> Result<Params, GraphQLRejection> {
     let mut query = None;
+    let mut document_id = None;
     let mut operation_name = None;
     let mut variables = None;
     let mut extensions = None;
@@ -149,6 +182,7 @@ pub(crate) fn from_query_string(query_string: &str) -> Result<Params, GraphQLRej
         let key = percent_decode(raw_key)?;
         let slot = match &*key {
             "query" => &mut query,
+            "documentId" => &mut document_id,
             "operationName" => &mut operation_name,
             "variables" => &mut variables,
             "extensions" => &mut extensions,
@@ -161,29 +195,37 @@ pub(crate) fn from_query_string(query_string: &str) -> Result<Params, GraphQLRej
         }
         *slot = Some(percent_decode(raw_value)?);
     }
-    let Some(query) = query else {
-        return Err(bad_request("missing \"query\" query parameter"));
+    let variables = decode_json_map(variables.as_deref(), "variables")?;
+    let extensions = decode_json_map(extensions.as_deref(), "extensions")?;
+    let document_id = document_id.filter(|id| !id.is_empty()).map(Cow::into_owned);
+    let query = match query {
+        Some(q) => q.into_owned(),
+        None if has_persisted_identifier(document_id.as_deref(), &extensions) => String::new(),
+        None => return Err(bad_request("missing \"query\" query parameter")),
     };
     Ok(Params {
-        query: query.into_owned(),
+        query,
+        document_id,
         operation_name: operation_name
             .filter(|n| !n.is_empty())
             .map(Cow::into_owned),
-        variables: decode_json_map(variables.as_deref(), "variables")?,
-        extensions: decode_json_map(extensions.as_deref(), "extensions")?,
+        variables,
+        extensions,
     })
 }
 
-/// `true` if the query string has a `query` parameter, its key decoded as
-/// [`from_query_string`] decodes it (so `%71uery` counts). Keys that do not
-/// decode are not `query`.
+/// `true` if the query string carries a `query`, `documentId`, or `extensions`
+/// parameter, its key decoded as [`from_query_string`] decodes it (so `%71uery`
+/// counts). Used to avoid answering a GraphQL GET request (including a
+/// persisted-operation GET) with the `GraphiQL` HTML page.
 #[cfg(any(feature = "graphiql", test))]
 pub(crate) fn has_query_key(query_string: &str) -> bool {
     query_string.split('&').any(|pair| {
         let raw_key = pair.split_once('=').map_or(pair, |(k, _)| k);
-        raw_key == "query"
+        matches!(raw_key, "query" | "documentId" | "extensions")
             || (raw_key.bytes().any(|b| b == b'%' || b == b'+')
-                && percent_decode(raw_key).is_ok_and(|k| k == "query"))
+                && percent_decode(raw_key)
+                    .is_ok_and(|k| matches!(&*k, "query" | "documentId" | "extensions")))
     })
 }
 
@@ -228,6 +270,28 @@ fn percent_decode(input: &str) -> Result<Cow<'_, str>, GraphQLRejection> {
     String::from_utf8(out)
         .map(Cow::Owned)
         .map_err(|_| bad_request("query string is not valid UTF-8"))
+}
+
+/// `true` if `params` resolves to a GraphQL document whose selected operation
+/// is a mutation (checking both inline `query` text and any known persisted
+/// operation when `server` is available).
+pub(crate) fn selects_mutation_for_params(params: &Params, server: Option<&Server>) -> bool {
+    let cache = server.and_then(|s| s.document_cache().map(Arc::as_ref));
+    if !params.query.is_empty() {
+        return selects_mutation(&params.query, params.operation_name.as_deref(), cache);
+    }
+    let Some(persisted) = server.and_then(|s| s.persisted_operations()) else {
+        return false;
+    };
+    match persisted.peek_operation(params.document_id.as_deref(), &params.extensions) {
+        Some(StoredOperation::Validated(doc)) => {
+            document_selects_mutation(&doc, params.operation_name.as_deref())
+        }
+        Some(StoredOperation::Source(src)) => {
+            selects_mutation(&src, params.operation_name.as_deref(), cache)
+        }
+        None => false,
+    }
 }
 
 /// `true` if `query` parses and the operation `operation_name` selects is
@@ -373,18 +437,29 @@ mod tests {
                 }
                 "variables" => params.variables = map_or_null(value, "variables")?,
                 "extensions" => params.extensions = map_or_null(value, "extensions")?,
+                "documentId" => {
+                    params.document_id = match value {
+                        Value::String(id) => (!id.is_empty()).then_some(id),
+                        Value::Null => None,
+                        _ => return Err(bad_request("\"documentId\" must be a string or null")),
+                    };
+                }
                 _ => {}
             }
         }
-        params.query = query.ok_or_else(|| bad_request("missing \"query\""))?;
+        if let Some(q) = query {
+            params.query = q;
+        } else if !has_persisted_identifier(params.document_id.as_deref(), &params.extensions) {
+            return Err(bad_request("missing \"query\""));
+        }
         Ok(params)
     }
 
     fn outcome(r: Result<Params, GraphQLRejection>) -> String {
         match r {
             Ok(p) => format!(
-                "ok {:?} {:?} {:?} {:?}",
-                p.query, p.operation_name, p.variables, p.extensions
+                "ok {:?} {:?} {:?} {:?} {:?}",
+                p.query, p.document_id, p.operation_name, p.variables, p.extensions
             ),
             Err(e) => format!("err {:?} {}", e.failure(), e.message()),
         }

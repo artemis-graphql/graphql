@@ -1153,3 +1153,188 @@ fn cache_complex() -> CacheWorkload {
         miss_queries,
     }
 }
+
+// ---------------------------------------------------------------------------
+// Persisted operations (APQ hit & trusted allow-list hit)
+// ---------------------------------------------------------------------------
+
+pub struct PersistedWorkload {
+    pub name: &'static str,
+    pub apq_server: Server,
+    pub trusted_server: Server,
+    pub plain_server: Server,
+    pub query: String,
+    pub hash: String,
+}
+
+impl PersistedWorkload {
+    pub fn all() -> Vec<Self> {
+        vec![persisted_small(), persisted_complex()]
+    }
+
+    pub fn apq_request(&self) -> Request {
+        let mut exts = OrderedMap::with_capacity(1);
+        exts.insert(
+            "persistedQuery".to_owned(),
+            Value::object([
+                ("version", Value::Int(1)),
+                ("sha256Hash", Value::from(self.hash.as_str())),
+            ]),
+        );
+        Request::new("").extensions(exts)
+    }
+
+    pub fn trusted_request(&self) -> Request {
+        Request::new("").document_id(self.hash.as_str())
+    }
+
+    pub fn warm_and_assert_equivalent(&self, rt: &tokio::runtime::Runtime) {
+        let mut reg_exts = OrderedMap::with_capacity(1);
+        reg_exts.insert(
+            "persistedQuery".to_owned(),
+            Value::object([
+                ("version", Value::Int(1)),
+                ("sha256Hash", Value::from(self.hash.as_str())),
+            ]),
+        );
+        let plain = rt.block_on(self.plain_server.execute(Request::new(self.query.as_str())));
+        let reg = rt.block_on(
+            self.apq_server
+                .execute(Request::new(self.query.as_str()).extensions(reg_exts)),
+        );
+        let apq_hit = rt.block_on(self.apq_server.execute(self.apq_request()));
+        let trusted_cold = rt.block_on(self.trusted_server.execute(self.trusted_request()));
+        let trusted_hit = rt.block_on(self.trusted_server.execute(self.trusted_request()));
+        let expected = plain.to_json_string();
+        assert!(plain.errors.is_empty(), "{}: {:?}", self.name, plain.errors);
+        assert_eq!(reg.to_json_string(), expected, "{} (apq reg)", self.name);
+        assert_eq!(
+            apq_hit.to_json_string(),
+            expected,
+            "{} (apq hit)",
+            self.name
+        );
+        assert_eq!(
+            trusted_cold.to_json_string(),
+            expected,
+            "{} (trusted cold)",
+            self.name
+        );
+        assert_eq!(
+            trusted_hit.to_json_string(),
+            expected,
+            "{} (trusted hit)",
+            self.name
+        );
+    }
+}
+
+fn persisted_small() -> PersistedWorkload {
+    let query = r#"{ items(n: 1) { id name label(prefix: "no.") price viewer } }"#.to_owned();
+    let hash = artemis_server::sha256_hex(query.as_bytes());
+    let make_base = || {
+        Server::builder()
+            .sdl(CONTEXT_SDL)
+            .app_data(Catalog { currency: "EUR" })
+            .query("items", |ctx| Ok(items(ctx.arg::<i64>("n")?)))
+            .resolver("Item", "label", |ctx| {
+                let prefix: String = ctx.arg("prefix")?;
+                let id: i64 = ctx.parent_as("id")?;
+                Ok(format!("{prefix}{id}"))
+            })
+            .resolver("Item", "price", |ctx| {
+                let catalog = ctx.try_data::<Catalog>()?;
+                let id: i64 = ctx.parent_as("id")?;
+                Ok(format!("{id} {}", catalog.currency))
+            })
+            .resolver("Item", "viewer", |ctx| {
+                Ok(ctx.data::<Viewer>().map(|v| v.name))
+            })
+    };
+    let manifest = artemis_server::OperationManifest::new().with_operation(&hash, &query);
+    PersistedWorkload {
+        name: "small query (6 fields)",
+        apq_server: make_base()
+            .automatic_persisted_queries(artemis_server::ApqConfig::default())
+            .build()
+            .unwrap(),
+        trusted_server: make_base()
+            .trusted_operations(artemis_server::TrustedOperationsConfig::allow_list(
+                manifest,
+            ))
+            .build()
+            .unwrap(),
+        plain_server: make_base().build().unwrap(),
+        query,
+        hash,
+    }
+}
+
+fn persisted_complex() -> PersistedWorkload {
+    let query = r"
+            query ShopPage($first: Int = 5) {
+              featured: products(first: $first) {
+                ...ProductCore
+                category { ...CategoryFields }
+                reviews(first: 2) { ...ReviewFields }
+              }
+              categories { ...CategoryFields }
+              viewer {
+                id
+                name
+                cart { id total items { quantity product { ...ProductCore } } }
+                orders(first: 2) { id total items { quantity product { id name price } } }
+              }
+            }
+            fragment ProductCore on Product { id name price }
+            fragment CategoryFields on Category { id name products(first: 2) { ...ProductCore } }
+            fragment ReviewFields on Review { id rating body author { id name } }
+            "
+    .to_owned();
+    let hash = artemis_server::sha256_hex(query.as_bytes());
+    let make_base = || {
+        Server::builder()
+            .sdl(SHOP_SDL)
+            .query("products", |_| {
+                Ok(Value::List(vec![Value::object([
+                    ("id", Value::from("p1")),
+                    ("name", Value::from("Widget")),
+                    ("price", Value::from("$10")),
+                    (
+                        "category",
+                        Value::object([
+                            ("id", Value::from("c1")),
+                            ("name", Value::from("Tools")),
+                            ("products", Value::List(Vec::new())),
+                        ]),
+                    ),
+                    ("reviews", Value::List(Vec::new())),
+                ])]))
+            })
+            .query("product", |_| Ok(Value::Null))
+            .query("categories", |_| Ok(Vec::<Value>::new()))
+            .query("viewer", |_| Ok(Value::Null))
+            .mutation("addToCart", |_| Ok(Value::Null))
+            .mutation("checkout", |_| Ok(Value::Null))
+            .resolver("Product", "reviews", |_| Ok(Vec::<Value>::new()))
+            .resolver("Category", "products", |_| Ok(Vec::<Value>::new()))
+            .resolver("User", "orders", |_| Ok(Vec::<Value>::new()))
+    };
+    let manifest = artemis_server::OperationManifest::new().with_operation(&hash, &query);
+    PersistedWorkload {
+        name: "complex query (3 fragments)",
+        apq_server: make_base()
+            .automatic_persisted_queries(artemis_server::ApqConfig::default())
+            .build()
+            .unwrap(),
+        trusted_server: make_base()
+            .trusted_operations(artemis_server::TrustedOperationsConfig::allow_list(
+                manifest,
+            ))
+            .build()
+            .unwrap(),
+        plain_server: make_base().build().unwrap(),
+        query,
+        hash,
+    }
+}
