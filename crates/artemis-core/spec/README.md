@@ -348,6 +348,56 @@ This directory holds TLA+ specifications for the explicit state machines in
     `tests/local_context_states.rs::with_local_empty_with_noop_update_stays_none`.
     Fixed: canonicalization collapses empty `ExtendMany` to `None`, 1-entry
     `ExtendMany` to `ExtendOne`, and empty/all-`None` `items` to `None`.
+- [`StreamLocal.tla`](StreamLocal.tla) models `@stream` list splitting and
+  batch continuation with `LocalContext` (`src/incremental/exec.rs`,
+  `src/incremental/publisher.rs`). `SplitPlan(mode, prefix, tail)` is the exact
+  12-row transition table of `stream_split_plan` and
+  `BatchTransition(srcKind, ev)` is the exact 32-pair transition table of
+  `stream_batch_transition` (`src/incremental/exec.rs`), pinned on every row
+  by `incremental::exec::tests::stream_split_plan_agrees_with_spec_on_every_triple`
+  and `incremental::exec::tests::stream_batch_transition_agrees_with_spec_on_every_pair`.
+  `StreamRecord::source` is a non-optional `StreamSource` (`Empty | Sync |
+  SyncScoped | Async`), and `BatchEnd::More(Box<StreamRecord>)` owns the live
+  continuation so `Exhausted` and `Failed` drop the record and any `ItemStream`
+  at the type level; `pull_sync_source`, `pull_async_ready`, and
+  `finish_stream_batch` deduplicate batch extraction and error splitting across
+  `start_stream_batch` (inline fast path) and `run_stream_batch_body`
+  (compiled, delegated, and `item_spine` paths). It checks exact local-context
+  equivalence with non-streamed `execute`
+  (`DeliveredContextMatchesNonStreamed`), contiguous ordering
+  (`DeliveredInOrderNoGaps`), `next_index` tracking
+  (`NextIndexMatchesDelivered`), record/source ownership
+  (`RecordOwnershipValid`, `NoInvalidBatchTransition`), terminal item count
+  (`ExactTerminalCount`), and canonical representation
+  (`CanonicalInitialLocals`, `CanonicalSyncSource`,
+  `CanonicalBatchItemLocals`). 6,260 distinct states with `MaxItems = 2`
+  (10,968 at `MaxItems = 3`), all 14 probes reached.
+  [`asis/StreamLocalAsIs.tla`](asis/StreamLocalAsIs.tla) models the code before
+  the refactor (12,916 distinct states, all 12 probes reached). It violates:
+  - `CanonicalInitialLocals` (SL-1): `complete_list` kept raw `per_item` when
+    `items.len() < initial_count` (even when empty, all-`None`, longer than
+    `items.len()` with only out-of-bounds `Some`, or holding no-op
+    `LocalContextTree`s), and retained no-op trees on both sync streaming
+    prefixes and `Resolved::Stream`. Reproduced by
+    `incremental::exec::tests::canonical_initial_locals_drops_oob_and_noop_entries`.
+    Fixed: `canonicalize_item_locals` truncates to slice length, canonicalizes
+    entries, and collapses all-`None` slices to `None`.
+  - `CanonicalSyncSource` (SL-2): `complete_list` always boxed tail items into
+    `Vec<ResolvedValue>` and built `StreamSource::SyncScoped` whenever
+    `per_item` was `Some`, even when `items.len() == initial_count` (empty
+    tail), `per_item.len() <= initial_count` (shorter `per_item`), or every
+    tail slot was `None` / no-op. Reproduced by
+    `incremental::exec::tests::canonical_sync_source_uses_empty_or_sync_when_tail_has_no_locals`.
+    Fixed: `stream_split_plan` selects `StreamSource::Empty` for empty tails,
+    `StreamSource::Sync(Vec<Value>)` when the tail has no canonical per-item
+    trees, and `StreamSource::SyncScoped { values, locals }` (without
+    `ResolvedValue` re-boxing) only when the tail has real per-item context.
+  - `CanonicalBatchItemLocals` (SL-3): `split_resolved_items`,
+    `start_stream_batch`, and `run_stream_batch_body` kept non-canonical no-op
+    `LocalContextTree`s as `Some(vec![Some(noop)])`. Reproduced by
+    `incremental::exec::tests::canonical_batch_item_locals_drops_noop_async_item_tree`.
+    Fixed: `canonicalize_single_item_local` canonicalizes async item trees on
+    extraction and `SyncScoped` stores pre-canonicalized `locals`.
 
 ## Run them
 
@@ -427,6 +477,21 @@ Expected: `LocalContextTree.tla` passes with all 13 probes reached;
 `ReplaceLocalReplacesItems`, `NodeSemanticsMatch`, `ItemSemanticsMatch`, and
 `TreeCanonical` (masking `ProbeRvClearOnList` and `ProbeRvReplaceOnList`).
 
+The `StreamLocal` models run the same way:
+
+```bash
+node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-core/spec/StreamLocal.tla"
+
+node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-core/spec/asis/StreamLocalAsIs.tla"
+```
+
+Expected: `StreamLocal.tla` passes with all 14 probes reached;
+`asis/StreamLocalAsIs.tla` violates `CanonicalInitialLocals`,
+`CanonicalSyncSource`, and `CanonicalBatchItemLocals` with all 12 probes
+reached.
+
 Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that situation (all 5 probes in
 `DispatchDriver.cfg`, all 4 probes in `DefaultCoercion.cfg`, all 4 probes
@@ -477,6 +542,15 @@ Any other name in the list is a bug in the code or in the model; drop the
   `crates/artemis-server/src/local.rs` change (rerun `LocalContextTree.tla`,
   `local_context::tests::tree_transition_plan_agrees_with_spec_on_every_triple`,
   and `tests/local_context_states.rs`).
+- `stream_split_plan`, `stream_batch_transition`, `split_sync_list`,
+  `StreamSource`, `StreamRecord`, `BatchEnd`, `pull_sync_source`,
+  `pull_async_ready`, `finish_stream_batch`, `start_stream_batch`,
+  `run_stream_batch`, `run_stream_batch_body`, or `complete_list` in
+  `src/incremental/exec.rs` (or `Graph::stream_done` in
+  `src/incremental/publisher.rs`) change (rerun `StreamLocal.tla`,
+  `incremental::exec::tests::stream_split_plan_agrees_with_spec_on_every_triple`,
+  `incremental::exec::tests::stream_batch_transition_agrees_with_spec_on_every_pair`,
+  and `tests/local_context_stream.rs`).
 
 ## What they do not cover
 
@@ -529,3 +603,10 @@ Any other name in the list is a bug in the code or in the model; drop the
   (also checked at `MaxSteps = 3`, 18,967 states); deeper 2D nested lists
   (`[[Item!]]`) and bimodule associativity are covered by
   `tests/local_context_states.rs::tree_bimodule_laws_and_canonicality_hold_on_nested_lists`.
+- `StreamLocal.tla` bounds list length to `MaxItems = 2` (also checked at
+  `MaxItems = 3`, 10,968 states) with 1 level of list nesting and abstracts
+  item completion into `Ok` / `Bubble` (non-null error) / `SrcErr` across
+  inline-eligible vs general execution; nested `[[Item!]!]!` lists,
+  abstract `Interface` items, `@defer` inside `@stream`, `@stream` inside
+  `@defer`, and exact payload equivalence across `execute`, fast paths, and
+  `force_general` are covered by `tests/local_context_stream.rs`.

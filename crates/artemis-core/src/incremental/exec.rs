@@ -143,13 +143,177 @@ pub(crate) struct GroupRecord<'a> {
 }
 
 /// Where a stream's remaining items come from.
+///
+/// Canonical invariants enforced by [`split_sync_list`] and
+/// [`stream_split_plan`]:
+/// - `Empty`: zero remaining sync items (e.g. `items.len() == initial_count`).
+/// - `Sync(values)`: `!values.is_empty()` and no remaining item has a
+///   per-item [`LocalContextTree`].
+/// - `SyncScoped { values, locals }`: `!values.is_empty()`,
+///   `locals.len() <= values.len()`, and at least one entry in `locals` is
+///   `Some(tree)` where `tree` is canonical (non-noop).
+/// - `Async(stream)`: live async [`ItemStream`].
 pub(crate) enum StreamSource {
+    /// An empty sync tail (announces the stream and completes empty on its
+    /// first batch with zero allocations).
+    Empty,
     /// The rest of a list a resolver returned whole (no per-item local context).
-    Sync(std::vec::IntoIter<Value>),
-    /// The rest of a list a resolver returned whole with per-item local context.
-    SyncScoped(std::vec::IntoIter<ResolvedValue>),
+    Sync(Vec<Value>),
+    /// The rest of a list a resolver returned whole with at least one canonical
+    /// per-item [`LocalContextTree`].
+    SyncScoped {
+        values: Vec<Value>,
+        locals: Vec<Option<LocalContextTree>>,
+    },
     /// An async list's item stream.
     Async(ItemStream),
+}
+
+impl StreamSource {
+    #[inline]
+    pub(crate) const fn kind(&self) -> StreamSourceKind {
+        match self {
+            Self::Empty => StreamSourceKind::Empty,
+            Self::Sync(_) => StreamSourceKind::Sync,
+            Self::SyncScoped { .. } => StreamSourceKind::SyncScoped,
+            Self::Async(_) => StreamSourceKind::Async,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Explicit `@stream` list splitting & batch continuation state machine
+// (model-checked in crates/artemis-core/spec/StreamLocal.tla)
+// ---------------------------------------------------------------------------
+
+/// Abstract kind of a [`StreamSource`], used by [`stream_batch_transition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreamSourceKind {
+    Empty,
+    Sync,
+    SyncScoped,
+    Async,
+}
+
+/// How a resolved sync list splits against `StreamUsage::initial_count`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreamSplitMode {
+    /// No active `@stream`, or `items.len() < initial_count`.
+    NoStream,
+    /// Active `@stream` with `items.len() == initial_count` (empty tail).
+    StreamEmptyTail,
+    /// Active `@stream` with `items.len() > initial_count` (non-empty tail).
+    StreamNonEmptyTail,
+}
+
+/// Whether a canonicalized per-item local-context slice has any active entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LocalPresence {
+    None,
+    Some,
+}
+
+/// Plan for `initial_locals` produced by [`stream_split_plan`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InitialLocalsPlan {
+    None,
+    Scoped,
+}
+
+/// Plan for the sync stream tail produced by [`stream_split_plan`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SyncSourcePlan {
+    NoStream,
+    Empty,
+    Sync,
+    SyncScoped,
+}
+
+/// Pure decision produced by [`stream_split_plan`] for a
+/// `(StreamSplitMode, LocalPresence, LocalPresence)` triple.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StreamSplitPlan {
+    pub(crate) initial_locals: InitialLocalsPlan,
+    pub(crate) source: SyncSourcePlan,
+}
+
+/// Pure 12-row transition table for splitting a resolved sync list with
+/// optional per-item [`LocalContextTree`]s, matching
+/// `SplitPlan(mode, prefix, tail)` in `crates/artemis-core/spec/StreamLocal.tla`.
+pub(crate) const fn stream_split_plan(
+    mode: StreamSplitMode,
+    prefix: LocalPresence,
+    tail: LocalPresence,
+) -> StreamSplitPlan {
+    let initial_locals = match prefix {
+        LocalPresence::None => InitialLocalsPlan::None,
+        LocalPresence::Some => InitialLocalsPlan::Scoped,
+    };
+    let source = match (mode, tail) {
+        (StreamSplitMode::NoStream, _) => SyncSourcePlan::NoStream,
+        (StreamSplitMode::StreamEmptyTail, _) => SyncSourcePlan::Empty,
+        (StreamSplitMode::StreamNonEmptyTail, LocalPresence::None) => SyncSourcePlan::Sync,
+        (StreamSplitMode::StreamNonEmptyTail, LocalPresence::Some) => SyncSourcePlan::SyncScoped,
+    };
+    StreamSplitPlan {
+        initial_locals,
+        source,
+    }
+}
+
+/// Event observed while executing one batch of a live [`StreamRecord`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreamBatchEvent {
+    /// A sync batch (`Empty`, `Sync`, or `SyncScoped`) finished item completion.
+    SyncItems { item_failed: bool },
+    /// An inline poll of `StreamSource::Async` returned `Poll::Pending`.
+    AsyncPending,
+    /// `StreamSource::Async` yielded `None`.
+    AsyncExhausted,
+    /// `StreamSource::Async` yielded `Some(Err(_))`.
+    AsyncSourceError,
+    /// `StreamSource::Async` yielded `Some(Ok(_))` and item completion finished.
+    AsyncItem { item_failed: bool },
+    /// `wrap_execute` short-circuited the batch without running its body.
+    WrapShortCircuit,
+}
+
+/// Next lifecycle outcome produced by [`stream_batch_transition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreamBatchOutcome {
+    /// Keep the live `Async` source in the record and hand off to the async
+    /// batch future (`StepResult::Pending`).
+    HandoffToAsync,
+    /// Put the live `Async` source back in the record, advance `next_index`,
+    /// and return `BatchEnd::More`.
+    ContinueAsync,
+    /// Drop the record/source and return `BatchEnd::Exhausted`.
+    FinishExhausted,
+    /// Drop the record/source and return `BatchEnd::Failed`.
+    FinishFailed,
+}
+
+/// Pure 28-pair transition table for stream batch continuation, matching
+/// `BatchTransition(srcKind, ev)` in `crates/artemis-core/spec/StreamLocal.tla`.
+/// Returns `None` for impossible `(StreamSourceKind, StreamBatchEvent)` pairs.
+pub(crate) const fn stream_batch_transition(
+    source: StreamSourceKind,
+    event: StreamBatchEvent,
+) -> Option<StreamBatchOutcome> {
+    use StreamBatchEvent as E;
+    use StreamBatchOutcome as O;
+    use StreamSourceKind as S;
+
+    Some(match (source, event) {
+        (S::Empty | S::Sync | S::SyncScoped, E::SyncItems { item_failed: false })
+        | (S::Async, E::AsyncExhausted)
+        | (_, E::WrapShortCircuit) => O::FinishExhausted,
+        (S::Sync | S::SyncScoped, E::SyncItems { item_failed: true })
+        | (S::Async, E::AsyncSourceError | E::AsyncItem { item_failed: true }) => O::FinishFailed,
+        (S::Async, E::AsyncPending) => O::HandoffToAsync,
+        (S::Async, E::AsyncItem { item_failed: false }) => O::ContinueAsync,
+        _ => return None,
+    })
 }
 
 /// A stream discovered by a unit: a `@stream` list field past its
@@ -157,7 +321,7 @@ pub(crate) enum StreamSource {
 pub(crate) struct StreamRecord<'a> {
     pub(crate) path: Vec<PathSegment>,
     pub(crate) label: Option<String>,
-    pub(crate) source: Option<StreamSource>,
+    pub(crate) source: StreamSource,
     pub(crate) local_context: LocalContext,
     /// Index of the next item in the list.
     pub(crate) next_index: usize,
@@ -170,6 +334,59 @@ pub(crate) struct StreamRecord<'a> {
     pub(crate) item_spine: bool,
     /// Pre-compiled item completion plan when `!item_spine`.
     pub(crate) item_plan: Option<CompiledItemPlan<'a>>,
+}
+
+/// Metadata of a [`StreamRecord`] separated from its owned [`StreamSource`]
+/// during a single batch step so no dummy placeholder source is ever needed.
+struct StreamMeta<'a> {
+    path: Vec<PathSegment>,
+    label: Option<String>,
+    local_context: LocalContext,
+    next_index: usize,
+    item_type: &'a TypeRef,
+    parent_type_name: &'a str,
+    field_name: &'a str,
+    nodes: Vec<&'a ast::Field>,
+    item_spine: bool,
+    item_plan: Option<CompiledItemPlan<'a>>,
+}
+
+impl<'a> StreamRecord<'a> {
+    fn into_parts(self) -> (StreamMeta<'a>, StreamSource) {
+        (
+            StreamMeta {
+                path: self.path,
+                label: self.label,
+                local_context: self.local_context,
+                next_index: self.next_index,
+                item_type: self.item_type,
+                parent_type_name: self.parent_type_name,
+                field_name: self.field_name,
+                nodes: self.nodes,
+                item_spine: self.item_spine,
+                item_plan: self.item_plan,
+            },
+            self.source,
+        )
+    }
+}
+
+impl<'a> StreamMeta<'a> {
+    fn into_record(self, source: StreamSource, next_index: usize) -> StreamRecord<'a> {
+        StreamRecord {
+            path: self.path,
+            label: self.label,
+            source,
+            local_context: self.local_context,
+            next_index,
+            item_type: self.item_type,
+            parent_type_name: self.parent_type_name,
+            field_name: self.field_name,
+            nodes: self.nodes,
+            item_spine: self.item_spine,
+            item_plan: self.item_plan,
+        }
+    }
 }
 
 /// Work discovered by a unit.
@@ -324,26 +541,35 @@ async fn next_item(stream: &mut ItemStream) -> Option<Result<ResolvedValue, Fiel
     std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await
 }
 
-fn split_resolved_items(
-    iter: impl IntoIterator<Item = ResolvedValue>,
-) -> (Vec<Value>, Option<Vec<Option<LocalContextTree>>>) {
-    let iter = iter.into_iter();
-    let mut values = Vec::with_capacity(iter.size_hint().0);
-    let mut locals: Option<Vec<Option<LocalContextTree>>> = None;
-    for ResolvedValue {
-        value,
-        local_context,
-    } in iter
-    {
-        if let Some(tree) = local_context {
-            let vec = locals.get_or_insert_with(|| vec![None; values.len()]);
-            vec.push(Some(*tree));
-        } else if let Some(vec) = locals.as_mut() {
-            vec.push(None);
+/// Canonicalize a per-item local-context slice for a list slice of length
+/// `len`: truncates any out-of-bounds trailing entries beyond `len`,
+/// canonicalizes every entry (dropping no-op trees), and collapses all-`None`
+/// slices to `None`.
+fn canonicalize_item_locals(
+    mut locals: Vec<Option<LocalContextTree>>,
+    len: usize,
+) -> Option<Vec<Option<LocalContextTree>>> {
+    locals.truncate(len);
+    let mut any_some = false;
+    for slot in &mut locals {
+        if let Some(tree) = slot.take()
+            && let Some(canon) = tree.canonicalize()
+        {
+            any_some = true;
+            *slot = Some(canon);
         }
-        values.push(value);
     }
-    (values, locals)
+    any_some.then_some(locals)
+}
+
+/// Canonicalize a single async item's optional [`LocalContextTree`] into a
+/// 1-element `item_locals` vec (or `None` when absent or a no-op).
+fn canonicalize_single_item_local(
+    local_context: Option<Box<LocalContextTree>>,
+) -> Option<Vec<Option<LocalContextTree>>> {
+    local_context
+        .and_then(|tree| (*tree).canonicalize())
+        .map(|tree| vec![Some(tree)])
 }
 
 // ---------------------------------------------------------------------------
@@ -918,24 +1144,158 @@ async fn run_group_body<'a>(unit: Unit<'a>, record: GroupRecord<'a>) -> GroupDon
 }
 
 /// How a stream batch ended.
-pub(crate) enum BatchEnd {
-    /// More items may follow: the source is back in the record.
-    More,
-    /// The source has no more items.
+pub(crate) enum BatchEnd<'a> {
+    /// More items may follow: carries the live [`StreamRecord`] back to the
+    /// publisher (only possible for `StreamSource::Async`).
+    More(Box<StreamRecord<'a>>),
+    /// The source has no more items; the record and any async stream have
+    /// already been dropped.
     Exhausted,
     /// The stream ended with these errors (a non-null item error or a
-    /// source error).
+    /// source error); the record and any async stream have already been dropped.
     Failed(Vec<GraphQLError>),
 }
 
 /// A finished stream item batch.
 pub(crate) struct StreamDone<'a> {
-    pub(crate) record: StreamRecord<'a>,
     pub(crate) items: Vec<Value>,
     pub(crate) errors: Vec<GraphQLError>,
     pub(crate) extensions: OrderedMap<String, Value>,
-    pub(crate) end: BatchEnd,
+    pub(crate) end: BatchEnd<'a>,
     pub(crate) records: Vec<NewRecord<'a>>,
+}
+
+/// Result of extracting one batch from a [`StreamSource`], shared between
+/// `start_stream_batch` (inline fast path) and `run_stream_batch_body`
+/// (async/general path).
+enum BatchPull {
+    /// Items ready to complete (`next_stream` is `Some` iff the source was
+    /// `StreamSource::Async` and more items may follow).
+    Items {
+        source_kind: StreamSourceKind,
+        raw: Vec<Value>,
+        item_locals: Option<Vec<Option<LocalContextTree>>>,
+        next_stream: Option<ItemStream>,
+    },
+    /// `StreamSource::Async` returned `None`.
+    Exhausted,
+    /// `StreamSource::Async` returned `Some(Err(error))`.
+    SourceError(FieldError),
+}
+
+/// Extract a synchronous [`StreamSource`] directly, or hand back the owned
+/// [`ItemStream`] for polling/awaiting.
+fn pull_sync_source(source: StreamSource) -> Result<BatchPull, ItemStream> {
+    match source {
+        StreamSource::Empty => Ok(BatchPull::Items {
+            source_kind: StreamSourceKind::Empty,
+            raw: Vec::new(),
+            item_locals: None,
+            next_stream: None,
+        }),
+        StreamSource::Sync(values) => Ok(BatchPull::Items {
+            source_kind: StreamSourceKind::Sync,
+            raw: values,
+            item_locals: None,
+            next_stream: None,
+        }),
+        StreamSource::SyncScoped { values, locals } => Ok(BatchPull::Items {
+            source_kind: StreamSourceKind::SyncScoped,
+            raw: values,
+            item_locals: Some(locals),
+            next_stream: None,
+        }),
+        StreamSource::Async(stream) => Err(stream),
+    }
+}
+
+/// Turn a resolved [`ItemStream`] poll into a [`BatchPull`], canonicalizing
+/// any per-item [`LocalContextTree`].
+fn pull_async_ready(
+    next: Option<Result<ResolvedValue, FieldError>>,
+    stream: ItemStream,
+) -> BatchPull {
+    match next {
+        None => BatchPull::Exhausted,
+        Some(Err(error)) => BatchPull::SourceError(error),
+        Some(Ok(ResolvedValue {
+            value,
+            local_context,
+        })) => BatchPull::Items {
+            source_kind: StreamSourceKind::Async,
+            raw: vec![value],
+            item_locals: canonicalize_single_item_local(local_context),
+            next_stream: Some(stream),
+        },
+    }
+}
+
+/// Apply [`stream_batch_transition`] to a completed batch, split errors around
+/// `failed_at`, advance `next_index`, and either return the live continuation
+/// (`BatchEnd::More`) or drop the record/source on terminal endings.
+#[allow(clippy::too_many_arguments)]
+fn finish_stream_batch<'a>(
+    meta: StreamMeta<'a>,
+    source_kind: StreamSourceKind,
+    next_stream: Option<ItemStream>,
+    items: Vec<Value>,
+    failed_at: Option<usize>,
+    all_errors: Vec<GraphQLError>,
+    records: Vec<NewRecord<'a>>,
+) -> StreamDone<'a> {
+    let event = match source_kind {
+        StreamSourceKind::Async => StreamBatchEvent::AsyncItem {
+            item_failed: failed_at.is_some(),
+        },
+        StreamSourceKind::Empty | StreamSourceKind::Sync | StreamSourceKind::SyncScoped => {
+            StreamBatchEvent::SyncItems {
+                item_failed: failed_at.is_some(),
+            }
+        }
+    };
+    let outcome = stream_batch_transition(source_kind, event)
+        .unwrap_or_else(|| panic!("invalid stream batch transition {source_kind:?} on {event:?}"));
+
+    let (errors, terminal) = if let Some(failed) = failed_at {
+        // Errors of the failed item end the stream; errors of earlier items
+        // go with them; later items were dropped.
+        let depth = meta.path.len();
+        let mut errors = Vec::new();
+        let mut terminal = Vec::new();
+        for err in all_errors {
+            match err.path.get(depth) {
+                Some(PathSegment::Index(idx)) if *idx == failed => terminal.push(err),
+                Some(PathSegment::Index(idx)) if *idx > failed => {}
+                _ => errors.push(err),
+            }
+        }
+        (errors, terminal)
+    } else {
+        (all_errors, Vec::new())
+    };
+
+    let end = match outcome {
+        StreamBatchOutcome::ContinueAsync => {
+            let stream = next_stream.expect("ContinueAsync requires live async ItemStream");
+            let next_index = meta.next_index + items.len();
+            BatchEnd::More(Box::new(
+                meta.into_record(StreamSource::Async(stream), next_index),
+            ))
+        }
+        StreamBatchOutcome::FinishExhausted => BatchEnd::Exhausted,
+        StreamBatchOutcome::FinishFailed => BatchEnd::Failed(terminal),
+        StreamBatchOutcome::HandoffToAsync => {
+            unreachable!("HandoffToAsync is handled before item completion")
+        }
+    };
+
+    StreamDone {
+        items,
+        errors,
+        extensions: OrderedMap::new(),
+        end,
+        records,
+    }
 }
 
 /// Poll the next batch of a stream inline when uninstrumented, its item plan
@@ -945,61 +1305,106 @@ pub(crate) struct StreamDone<'a> {
 #[allow(clippy::too_many_lines)]
 pub(crate) fn start_stream_batch<'a>(
     op: &'a OpCtx<'a>,
-    mut record: StreamRecord<'a>,
+    record: StreamRecord<'a>,
     cx: &mut Context<'_>,
 ) -> StepResult<'a, StreamDone<'a>> {
     if !op.inline_stream_batch(&record) {
         return StepResult::Pending(Box::pin(run_stream_batch(op, record)));
     }
 
-    let start = record.next_index;
-    let (raw, item_locals, mut end) = match record.source.take() {
-        Some(StreamSource::Sync(rest)) => (rest.collect::<Vec<_>>(), None, BatchEnd::Exhausted),
-        Some(StreamSource::SyncScoped(rest)) => {
-            let (vals, locals) = split_resolved_items(rest);
-            (vals, locals, BatchEnd::Exhausted)
-        }
-        Some(StreamSource::Async(mut stream)) => match stream.as_mut().poll_next(cx) {
+    let (meta, source) = record.into_parts();
+    let pulled = match pull_sync_source(source) {
+        Ok(batch) => batch,
+        Err(mut stream) => match stream.as_mut().poll_next(cx) {
             Poll::Pending => {
+                let outcome = stream_batch_transition(
+                    StreamSourceKind::Async,
+                    StreamBatchEvent::AsyncPending,
+                )
+                .expect("Async + AsyncPending is valid");
+                debug_assert_eq!(outcome, StreamBatchOutcome::HandoffToAsync);
                 // Keep the registered waker and hand execution off to the
                 // boxed future.
-                record.source = Some(StreamSource::Async(stream));
+                let next_index = meta.next_index;
+                let record = meta.into_record(StreamSource::Async(stream), next_index);
                 return StepResult::Pending(Box::pin(run_stream_batch(op, record)));
             }
-            Poll::Ready(None) => (Vec::new(), None, BatchEnd::Exhausted),
-            Poll::Ready(Some(Err(err))) => {
-                let loc = op
-                    .source
-                    .map(|src| ErrorLocation::from_span(src, record.nodes[0].span));
-                let err = err.into_graphql_error(loc, record.path.clone());
-                (Vec::new(), None, BatchEnd::Failed(vec![err]))
-            }
-            Poll::Ready(Some(Ok(ResolvedValue {
-                value,
-                local_context,
-            }))) => {
-                record.source = Some(StreamSource::Async(stream));
-                let locals = local_context.map(|t| vec![Some(*t)]);
-                (vec![value], locals, BatchEnd::More)
-            }
+            Poll::Ready(next) => pull_async_ready(next, stream),
         },
-        None => (Vec::new(), None, BatchEnd::Exhausted),
     };
 
-    let plan = record
+    let plan = meta
         .item_plan
         .as_ref()
         .expect("checked always-sync plan above");
     op.hit(FastPath::InlineStreamBatch);
-    let mut all_errors = Vec::new();
-    let StreamItemsCompleted { items, failed_at } = if plan.is_leaf() {
+    let is_leaf = plan.is_leaf();
+    if is_leaf {
         op.hit(FastPath::LeafItems);
+    }
+
+    let (source_kind, raw, item_locals, next_stream) = match pulled {
+        BatchPull::Exhausted => {
+            let outcome =
+                stream_batch_transition(StreamSourceKind::Async, StreamBatchEvent::AsyncExhausted)
+                    .expect("Async + AsyncExhausted is valid");
+            debug_assert_eq!(outcome, StreamBatchOutcome::FinishExhausted);
+            return StepResult::Ready(StreamDone {
+                items: Vec::new(),
+                errors: Vec::new(),
+                extensions: OrderedMap::new(),
+                end: BatchEnd::Exhausted,
+                records: Vec::new(),
+            });
+        }
+        BatchPull::SourceError(err) => {
+            let outcome = stream_batch_transition(
+                StreamSourceKind::Async,
+                StreamBatchEvent::AsyncSourceError,
+            )
+            .expect("Async + AsyncSourceError is valid");
+            debug_assert_eq!(outcome, StreamBatchOutcome::FinishFailed);
+            let loc = op
+                .source
+                .map(|src| ErrorLocation::from_span(src, meta.nodes[0].span));
+            let err = err.into_graphql_error(loc, meta.path);
+            return StepResult::Ready(StreamDone {
+                items: Vec::new(),
+                errors: Vec::new(),
+                extensions: OrderedMap::new(),
+                end: BatchEnd::Failed(vec![err]),
+                records: Vec::new(),
+            });
+        }
+        BatchPull::Items {
+            source_kind,
+            raw,
+            item_locals,
+            next_stream,
+        } => (source_kind, raw, item_locals, next_stream),
+    };
+
+    if raw.is_empty() {
+        return StepResult::Ready(finish_stream_batch(
+            meta,
+            source_kind,
+            next_stream,
+            Vec::new(),
+            None,
+            Vec::new(),
+            Vec::new(),
+        ));
+    }
+
+    let start = meta.next_index;
+    let mut all_errors = Vec::new();
+    let StreamItemsCompleted { items, failed_at } = if is_leaf {
         plan.complete_leaf_items(
             op.source,
-            record.parent_type_name,
-            record.field_name,
-            record.nodes[0].span,
-            &record.path,
+            meta.parent_type_name,
+            meta.field_name,
+            meta.nodes[0].span,
+            &meta.path,
             start,
             raw,
             &mut all_errors,
@@ -1030,12 +1435,12 @@ pub(crate) fn start_stream_batch<'a>(
         let done = match complete_stream_items_step(
             &ctx,
             plan,
-            record.item_type,
-            record.parent_type_name,
-            record.field_name,
-            &record.nodes,
-            &record.path,
-            &record.local_context,
+            meta.item_type,
+            meta.parent_type_name,
+            meta.field_name,
+            &meta.nodes,
+            &meta.path,
+            &meta.local_context,
             item_locals,
             start,
             raw,
@@ -1046,32 +1451,16 @@ pub(crate) fn start_stream_batch<'a>(
         all_errors = ctx.errors.into_errors();
         done
     };
-    let mut errors = Vec::new();
-    if let Some(failed) = failed_at {
-        let depth = record.path.len();
-        let mut terminal = Vec::new();
-        for err in all_errors {
-            match err.path.get(depth) {
-                Some(PathSegment::Index(idx)) if *idx == failed => terminal.push(err),
-                Some(PathSegment::Index(idx)) if *idx > failed => {}
-                _ => errors.push(err),
-            }
-        }
-        end = BatchEnd::Failed(terminal);
-        record.source = None;
-    } else {
-        errors = all_errors;
-    }
-    record.next_index = start + items.len();
 
-    StepResult::Ready(StreamDone {
-        record,
+    StepResult::Ready(finish_stream_batch(
+        meta,
+        source_kind,
+        next_stream,
         items,
-        errors,
-        extensions: OrderedMap::new(),
-        end,
-        records: Vec::new(),
-    })
+        failed_at,
+        all_errors,
+        Vec::new(),
+    ))
 }
 
 /// Execute the next batch of a stream: every remaining item of a list, or the
@@ -1091,7 +1480,7 @@ pub(crate) async fn run_stream_batch<'a>(
     };
     let record_in = Mutex::new(Some(record));
     let record_in_ref = &record_in;
-    let out_slot = Mutex::new(None::<(StreamRecord<'a>, BatchEnd, Vec<NewRecord<'a>>)>);
+    let out_slot = Mutex::new(None::<(BatchEnd<'a>, Vec<NewRecord<'a>>)>);
     let out_ref = &out_slot;
     let response = run_execute_chain(
         op.execute_instrumentations,
@@ -1108,7 +1497,7 @@ pub(crate) async fn run_stream_batch<'a>(
             *out_ref
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                Some((done.record, done.end, done.records));
+                Some((done.end, done.records));
             ExecutionResponse::new(Some(Value::List(done.items)), done.errors)
         },
     )
@@ -1117,23 +1506,26 @@ pub(crate) async fn run_stream_batch<'a>(
         Some(Value::List(items)) => items,
         _ => Vec::new(),
     };
-    let (record, end, records) = if let Some(parts) = out_slot
+    let (end, records) = if let Some(parts) = out_slot
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
     {
         parts
     } else {
-        // `wrap_execute` short-circuited this batch without running the stream.
-        let mut rec = record_in
+        // `wrap_execute` short-circuited this batch without running the stream:
+        // transition through `WrapShortCircuit` and drop the record/source.
+        let rec = record_in
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .expect("stream record still present after short-circuit");
-        rec.next_index += items.len();
-        rec.source = None;
-        (rec, BatchEnd::Exhausted, Vec::new())
+        let outcome =
+            stream_batch_transition(rec.source.kind(), StreamBatchEvent::WrapShortCircuit)
+                .expect("WrapShortCircuit is valid for every source kind");
+        debug_assert_eq!(outcome, StreamBatchOutcome::FinishExhausted);
+        drop(rec);
+        (BatchEnd::Exhausted, Vec::new())
     };
     StreamDone {
-        record,
         items,
         errors: response.errors,
         extensions: response.extensions,
@@ -1143,44 +1535,67 @@ pub(crate) async fn run_stream_batch<'a>(
 }
 
 #[allow(clippy::too_many_lines)]
-async fn run_stream_batch_body<'a>(unit: Unit<'a>, mut record: StreamRecord<'a>) -> StreamDone<'a> {
+async fn run_stream_batch_body<'a>(unit: Unit<'a>, record: StreamRecord<'a>) -> StreamDone<'a> {
     let op = unit.op;
-    let start = record.next_index;
-    let (raw, mut item_locals, mut end) = match record.source.take() {
-        Some(StreamSource::Sync(rest)) => (rest.collect::<Vec<_>>(), None, BatchEnd::Exhausted),
-        Some(StreamSource::SyncScoped(rest)) => {
-            let (vals, locals) = split_resolved_items(rest);
-            (vals, locals, BatchEnd::Exhausted)
+    let (meta, source) = record.into_parts();
+    let pulled = match pull_sync_source(source) {
+        Ok(batch) => batch,
+        Err(mut stream) => {
+            let next = next_item(&mut stream).await;
+            pull_async_ready(next, stream)
         }
-        Some(StreamSource::Async(mut stream)) => match next_item(&mut stream).await {
-            None => (Vec::new(), None, BatchEnd::Exhausted),
-            Some(Err(err)) => {
-                let err = unit.located(err, record.nodes[0], record.path.clone());
-                (Vec::new(), None, BatchEnd::Failed(vec![err]))
-            }
-            Some(Ok(ResolvedValue {
-                value,
-                local_context,
-            })) => {
-                record.source = Some(StreamSource::Async(stream));
-                let locals = local_context.map(|t| vec![Some(*t)]);
-                (vec![value], locals, BatchEnd::More)
-            }
-        },
-        None => (Vec::new(), None, BatchEnd::Exhausted),
     };
 
-    let StreamItemsCompleted { items, failed_at } = if let Some(plan) = record.item_plan.as_ref() {
+    let (source_kind, raw, mut item_locals, next_stream) = match pulled {
+        BatchPull::Exhausted => {
+            let outcome =
+                stream_batch_transition(StreamSourceKind::Async, StreamBatchEvent::AsyncExhausted)
+                    .expect("Async + AsyncExhausted is valid");
+            debug_assert_eq!(outcome, StreamBatchOutcome::FinishExhausted);
+            return StreamDone {
+                items: Vec::new(),
+                errors: Vec::new(),
+                extensions: OrderedMap::new(),
+                end: BatchEnd::Exhausted,
+                records: Vec::new(),
+            };
+        }
+        BatchPull::SourceError(err) => {
+            let outcome = stream_batch_transition(
+                StreamSourceKind::Async,
+                StreamBatchEvent::AsyncSourceError,
+            )
+            .expect("Async + AsyncSourceError is valid");
+            debug_assert_eq!(outcome, StreamBatchOutcome::FinishFailed);
+            let err = unit.located(err, meta.nodes[0], meta.path);
+            return StreamDone {
+                items: Vec::new(),
+                errors: Vec::new(),
+                extensions: OrderedMap::new(),
+                end: BatchEnd::Failed(vec![err]),
+                records: Vec::new(),
+            };
+        }
+        BatchPull::Items {
+            source_kind,
+            raw,
+            item_locals,
+            next_stream,
+        } => (source_kind, raw, item_locals, next_stream),
+    };
+
+    let start = meta.next_index;
+    let StreamItemsCompleted { items, failed_at } = if let Some(plan) = meta.item_plan.as_ref() {
         op.hit(FastPath::CompiledItems);
         match complete_stream_items_step(
             &unit.ctx,
             plan,
-            record.item_type,
-            record.parent_type_name,
-            record.field_name,
-            &record.nodes,
-            &record.path,
-            &record.local_context,
+            meta.item_type,
+            meta.parent_type_name,
+            meta.field_name,
+            &meta.nodes,
+            &meta.path,
+            &meta.local_context,
             item_locals,
             start,
             raw,
@@ -1193,18 +1608,18 @@ async fn run_stream_batch_body<'a>(unit: Unit<'a>, mut record: StreamRecord<'a>)
             items: raw,
             failed_at: None,
         }
-    } else if !record.item_spine {
+    } else if !meta.item_spine {
         let paths: Vec<Vec<PathSegment>> = (0..raw.len())
-            .map(|i| with_index(&record.path, start + i))
+            .map(|i| with_index(&meta.path, start + i))
             .collect();
         let results = complete_delegated_items(
             &unit.ctx,
-            record.item_type,
-            record.parent_type_name,
-            record.field_name,
-            &record.nodes,
+            meta.item_type,
+            meta.parent_type_name,
+            meta.field_name,
+            &meta.nodes,
             &paths,
-            &record.local_context,
+            &meta.local_context,
             item_locals,
             raw,
         )
@@ -1221,7 +1636,7 @@ async fn run_stream_batch_body<'a>(unit: Unit<'a>, mut record: StreamRecord<'a>)
         }
         StreamItemsCompleted { items, failed_at }
     } else {
-        let group: FieldGroup<'a> = record
+        let group: FieldGroup<'a> = meta
             .nodes
             .iter()
             .map(|node| crate::incremental::plan::FieldDetail { node, tag: None })
@@ -1237,14 +1652,14 @@ async fn run_stream_batch_body<'a>(unit: Unit<'a>, mut record: StreamRecord<'a>)
                     .map(Box::new);
                 complete_item(
                     &unit,
-                    record.item_type,
-                    record.parent_type_name,
-                    record.field_name,
+                    meta.item_type,
+                    meta.parent_type_name,
+                    meta.field_name,
                     &group,
-                    &record.nodes,
-                    record.item_spine,
-                    with_index(&record.path, start + i),
-                    &record.local_context,
+                    &meta.nodes,
+                    meta.item_spine,
+                    with_index(&meta.path, start + i),
+                    &meta.local_context,
                     ResolvedValue::with_tree(item, item_tree),
                     DeferSet::default(),
                     DeferMap::default(),
@@ -1266,38 +1681,20 @@ async fn run_stream_batch_body<'a>(unit: Unit<'a>, mut record: StreamRecord<'a>)
     };
 
     let items_value = Value::List(items);
-    let (all_errors, records) = unit.finish(&record.path, Some(&items_value), Some(start));
+    let (all_errors, records) = unit.finish(&meta.path, Some(&items_value), Some(start));
     let Value::List(items) = items_value else {
         unreachable!("built as a list")
     };
-    let mut errors = Vec::new();
-    if let Some(failed) = failed_at {
-        // Errors of the failed item end the stream; errors of earlier items
-        // go with them; later items were dropped.
-        let depth = record.path.len();
-        let mut terminal = Vec::new();
-        for err in all_errors {
-            match err.path.get(depth) {
-                Some(PathSegment::Index(idx)) if *idx == failed => terminal.push(err),
-                Some(PathSegment::Index(idx)) if *idx > failed => {}
-                _ => errors.push(err),
-            }
-        }
-        end = BatchEnd::Failed(terminal);
-        record.source = None;
-    } else {
-        errors = all_errors;
-    }
-    record.next_index = start + items.len();
 
-    StreamDone {
-        record,
+    finish_stream_batch(
+        meta,
+        source_kind,
+        next_stream,
         items,
-        errors,
-        extensions: OrderedMap::new(),
-        end,
+        failed_at,
+        all_errors,
         records,
-    }
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -2384,70 +2781,16 @@ fn complete_list<'x, 'a: 'x>(
 ) -> BoxFuture<'x, Result<Value, NullBubble>> {
     Box::pin(async move {
         let item_spine = u.items_need_spine(group);
-        let (owned_list_local, initial, mut initial_locals, rest) = match resolved {
+        let SplitListResult {
+            owned_list_local,
+            initial,
+            mut initial_locals,
+            rest,
+        } = match resolved {
             Resolved::Value(ResolvedValue {
-                value: Value::List(mut items),
+                value: Value::List(items),
                 local_context,
-            }) => {
-                let (owned_list_local, per_item) = match local_context {
-                    Some(tree) => {
-                        let (next_local, per_item) = tree.split_for_value(local);
-                        (Some(next_local), per_item.map(Vec::from))
-                    }
-                    None => (None, None),
-                };
-                match &stream {
-                    Some(s) if items.len() >= s.initial_count => {
-                        if let Some(mut per_item) = per_item {
-                            let initial_count = s.initial_count;
-                            let rest_vals = if initial_count == 0 {
-                                std::mem::take(&mut items)
-                            } else {
-                                items.split_off(initial_count)
-                            };
-                            let rest_locals = if initial_count == 0 {
-                                std::mem::take(&mut per_item)
-                            } else if initial_count < per_item.len() {
-                                per_item.split_off(initial_count)
-                            } else {
-                                Vec::new()
-                            };
-                            let mut rest_locals_iter = rest_locals.into_iter();
-                            let rest_scoped: Vec<ResolvedValue> = rest_vals
-                                .into_iter()
-                                .map(|v| {
-                                    let tree = rest_locals_iter.next().flatten().map(Box::new);
-                                    ResolvedValue::with_tree(v, tree)
-                                })
-                                .collect();
-                            let init_locals =
-                                per_item.iter().any(Option::is_some).then_some(per_item);
-                            (
-                                owned_list_local,
-                                items,
-                                init_locals,
-                                Some(StreamSource::SyncScoped(rest_scoped.into_iter())),
-                            )
-                        } else if s.initial_count == 0 {
-                            (
-                                owned_list_local,
-                                Vec::new(),
-                                None,
-                                Some(StreamSource::Sync(items.into_iter())),
-                            )
-                        } else {
-                            let rest = items.split_off(s.initial_count);
-                            (
-                                owned_list_local,
-                                items,
-                                None,
-                                Some(StreamSource::Sync(rest.into_iter())),
-                            )
-                        }
-                    }
-                    _ => (owned_list_local, items, per_item, None),
-                }
-            }
+            }) => split_sync_list(local, items, local_context, stream.as_ref()),
             Resolved::Value(_) => {
                 let mut err = GraphQLError::new(format!(
                     "Expected Iterable, but did not find one for field \"{parent_type_name}.{field_name}\"."
@@ -2470,9 +2813,9 @@ fn complete_list<'x, 'a: 'x>(
                             value,
                             local_context,
                         })) => {
-                            if let Some(tree) = local_context {
+                            if let Some(tree) = local_context.and_then(|t| (*t).canonicalize()) {
                                 let vec = locals.get_or_insert_with(|| vec![None; items.len()]);
-                                vec.push(Some(*tree));
+                                vec.push(Some(tree));
                             } else if let Some(vec) = locals.as_mut() {
                                 vec.push(None);
                             }
@@ -2489,12 +2832,12 @@ fn complete_list<'x, 'a: 'x>(
                         }
                     }
                 }
-                (
-                    None,
-                    items,
-                    locals,
-                    (!exhausted).then_some(StreamSource::Async(source)),
-                )
+                SplitListResult {
+                    owned_list_local: None,
+                    initial: items,
+                    initial_locals: locals,
+                    rest: (!exhausted).then_some(StreamSource::Async(source)),
+                }
             }
         };
         let list_local = owned_list_local.as_ref().unwrap_or(local);
@@ -2583,7 +2926,7 @@ fn complete_list<'x, 'a: 'x>(
             u.record(NewRecord::Stream(StreamRecord {
                 path,
                 label: stream.label,
-                source: Some(source),
+                source,
                 local_context: list_local.clone(),
                 next_index: out.len(),
                 item_type,
@@ -2596,4 +2939,368 @@ fn complete_list<'x, 'a: 'x>(
         }
         Ok(Value::List(out))
     })
+}
+
+/// Canonical output of splitting a resolved list into its initial prefix and
+/// optional streamed tail.
+struct SplitListResult {
+    owned_list_local: Option<LocalContext>,
+    initial: Vec<Value>,
+    initial_locals: Option<Vec<Option<LocalContextTree>>>,
+    rest: Option<StreamSource>,
+}
+
+/// Split a resolved synchronous `Value::List` + optional [`LocalContextTree`]
+/// against `stream`, driven by [`stream_split_plan`] so both `initial_locals`
+/// and the returned [`StreamSource`] are canonical.
+fn split_sync_list(
+    local: &LocalContext,
+    mut items: Vec<Value>,
+    local_context: Option<Box<LocalContextTree>>,
+    stream: Option<&StreamUsage>,
+) -> SplitListResult {
+    let (owned_list_local, per_item) = match local_context {
+        Some(tree) => match *tree {
+            LocalContextTree::Scoped { update, items } => (
+                update.canonicalize().map(|u| local.apply(u)),
+                items.map(Vec::from),
+            ),
+            LocalContextTree::List(items) => (None, Some(Vec::from(items))),
+        },
+        None => (None, None),
+    };
+
+    let (split_mode, initial, rest_vals, initial_count) = match stream {
+        Some(s) if items.len() > s.initial_count => {
+            let ic = s.initial_count;
+            let (init, rest) = if ic == 0 {
+                (Vec::new(), items)
+            } else {
+                let rest = items.split_off(ic);
+                (items, rest)
+            };
+            (StreamSplitMode::StreamNonEmptyTail, init, rest, ic)
+        }
+        Some(s) if items.len() == s.initial_count => (
+            StreamSplitMode::StreamEmptyTail,
+            items,
+            Vec::new(),
+            s.initial_count,
+        ),
+        _ => {
+            let len = items.len();
+            (StreamSplitMode::NoStream, items, Vec::new(), len)
+        }
+    };
+
+    let (prefix_locals, tail_locals) = match per_item {
+        None => (None, None),
+        Some(mut per_item) => match split_mode {
+            StreamSplitMode::NoStream | StreamSplitMode::StreamEmptyTail => {
+                (canonicalize_item_locals(per_item, initial.len()), None)
+            }
+            StreamSplitMode::StreamNonEmptyTail => {
+                let (prefix_raw, tail_raw) = if initial_count == 0 {
+                    (Vec::new(), per_item)
+                } else if initial_count < per_item.len() {
+                    let tail = per_item.split_off(initial_count);
+                    (per_item, tail)
+                } else {
+                    (per_item, Vec::new())
+                };
+                (
+                    canonicalize_item_locals(prefix_raw, initial.len()),
+                    canonicalize_item_locals(tail_raw, rest_vals.len()),
+                )
+            }
+        },
+    };
+
+    let prefix_presence = if prefix_locals.is_some() {
+        LocalPresence::Some
+    } else {
+        LocalPresence::None
+    };
+    let tail_presence = if tail_locals.is_some() {
+        LocalPresence::Some
+    } else {
+        LocalPresence::None
+    };
+    let plan = stream_split_plan(split_mode, prefix_presence, tail_presence);
+
+    let initial_locals = match plan.initial_locals {
+        InitialLocalsPlan::None => None,
+        InitialLocalsPlan::Scoped => prefix_locals,
+    };
+    let rest = match plan.source {
+        SyncSourcePlan::NoStream => None,
+        SyncSourcePlan::Empty => Some(StreamSource::Empty),
+        SyncSourcePlan::Sync => Some(StreamSource::Sync(rest_vals)),
+        SyncSourcePlan::SyncScoped => Some(StreamSource::SyncScoped {
+            values: rest_vals,
+            locals: tail_locals.expect("SyncScoped only planned when tail_locals is Some"),
+        }),
+    };
+
+    SplitListResult {
+        owned_list_local,
+        initial,
+        initial_locals,
+        rest,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::local_context::LocalContextUpdate;
+
+    fn noop_tree() -> LocalContextTree {
+        LocalContextTree::Scoped {
+            update: LocalContextUpdate::ExtendMany(OrderedMap::new()),
+            items: None,
+        }
+    }
+
+    /// Pins every one of the 12 `(StreamSplitMode, LocalPresence, LocalPresence)`
+    /// triples of `stream_split_plan` against `SplitPlan(mode, prefix, tail)` in
+    /// `crates/artemis-core/spec/StreamLocal.tla`.
+    #[test]
+    fn stream_split_plan_agrees_with_spec_on_every_triple() {
+        use InitialLocalsPlan as I;
+        use LocalPresence as P;
+        use StreamSplitMode as M;
+        use SyncSourcePlan as S;
+
+        let table: &[(M, P, P, I, S)] = &[
+            (M::NoStream, P::None, P::None, I::None, S::NoStream),
+            (M::NoStream, P::None, P::Some, I::None, S::NoStream),
+            (M::NoStream, P::Some, P::None, I::Scoped, S::NoStream),
+            (M::NoStream, P::Some, P::Some, I::Scoped, S::NoStream),
+            (M::StreamEmptyTail, P::None, P::None, I::None, S::Empty),
+            (M::StreamEmptyTail, P::None, P::Some, I::None, S::Empty),
+            (M::StreamEmptyTail, P::Some, P::None, I::Scoped, S::Empty),
+            (M::StreamEmptyTail, P::Some, P::Some, I::Scoped, S::Empty),
+            (M::StreamNonEmptyTail, P::None, P::None, I::None, S::Sync),
+            (
+                M::StreamNonEmptyTail,
+                P::None,
+                P::Some,
+                I::None,
+                S::SyncScoped,
+            ),
+            (M::StreamNonEmptyTail, P::Some, P::None, I::Scoped, S::Sync),
+            (
+                M::StreamNonEmptyTail,
+                P::Some,
+                P::Some,
+                I::Scoped,
+                S::SyncScoped,
+            ),
+        ];
+
+        assert_eq!(table.len(), 12, "3 split modes x 2 prefix x 2 tail");
+        for &(mode, prefix, tail, initial_locals, source) in table {
+            assert_eq!(
+                stream_split_plan(mode, prefix, tail),
+                StreamSplitPlan {
+                    initial_locals,
+                    source,
+                },
+                "mismatch for ({mode:?}, {prefix:?}, {tail:?})"
+            );
+        }
+    }
+
+    /// Pins every one of the 28 `(StreamSourceKind, StreamBatchEvent)` pairs of
+    /// `stream_batch_transition` against `BatchTransition(srcKind, ev)` in
+    /// `crates/artemis-core/spec/StreamLocal.tla`.
+    #[test]
+    fn stream_batch_transition_agrees_with_spec_on_every_pair() {
+        use StreamBatchEvent as E;
+        use StreamBatchOutcome as O;
+        use StreamSourceKind as S;
+
+        let table: &[(S, E, Option<O>)] = &[
+            // Empty
+            (
+                S::Empty,
+                E::SyncItems { item_failed: false },
+                Some(O::FinishExhausted),
+            ),
+            (S::Empty, E::SyncItems { item_failed: true }, None),
+            (S::Empty, E::AsyncPending, None),
+            (S::Empty, E::AsyncExhausted, None),
+            (S::Empty, E::AsyncSourceError, None),
+            (S::Empty, E::AsyncItem { item_failed: false }, None),
+            (S::Empty, E::AsyncItem { item_failed: true }, None),
+            (S::Empty, E::WrapShortCircuit, Some(O::FinishExhausted)),
+            // Sync
+            (
+                S::Sync,
+                E::SyncItems { item_failed: false },
+                Some(O::FinishExhausted),
+            ),
+            (
+                S::Sync,
+                E::SyncItems { item_failed: true },
+                Some(O::FinishFailed),
+            ),
+            (S::Sync, E::AsyncPending, None),
+            (S::Sync, E::AsyncExhausted, None),
+            (S::Sync, E::AsyncSourceError, None),
+            (S::Sync, E::AsyncItem { item_failed: false }, None),
+            (S::Sync, E::AsyncItem { item_failed: true }, None),
+            (S::Sync, E::WrapShortCircuit, Some(O::FinishExhausted)),
+            // SyncScoped
+            (
+                S::SyncScoped,
+                E::SyncItems { item_failed: false },
+                Some(O::FinishExhausted),
+            ),
+            (
+                S::SyncScoped,
+                E::SyncItems { item_failed: true },
+                Some(O::FinishFailed),
+            ),
+            (S::SyncScoped, E::AsyncPending, None),
+            (S::SyncScoped, E::AsyncExhausted, None),
+            (S::SyncScoped, E::AsyncSourceError, None),
+            (S::SyncScoped, E::AsyncItem { item_failed: false }, None),
+            (S::SyncScoped, E::AsyncItem { item_failed: true }, None),
+            (S::SyncScoped, E::WrapShortCircuit, Some(O::FinishExhausted)),
+            // Async
+            (S::Async, E::SyncItems { item_failed: false }, None),
+            (S::Async, E::SyncItems { item_failed: true }, None),
+            (S::Async, E::AsyncPending, Some(O::HandoffToAsync)),
+            (S::Async, E::AsyncExhausted, Some(O::FinishExhausted)),
+            (S::Async, E::AsyncSourceError, Some(O::FinishFailed)),
+            (
+                S::Async,
+                E::AsyncItem { item_failed: false },
+                Some(O::ContinueAsync),
+            ),
+            (
+                S::Async,
+                E::AsyncItem { item_failed: true },
+                Some(O::FinishFailed),
+            ),
+            (S::Async, E::WrapShortCircuit, Some(O::FinishExhausted)),
+        ];
+
+        assert_eq!(table.len(), 32, "4 source kinds x 8 batch events");
+        for &(source, event, expected) in table {
+            assert_eq!(
+                stream_batch_transition(source, event),
+                expected,
+                "mismatch for ({source:?}, {event:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_initial_locals_drops_oob_and_noop_entries() {
+        let base = LocalContext::new();
+        // Non-streaming (initial_count > len) with only out-of-bounds Some:
+        let tree = LocalContextTree::List(Box::new([
+            None,
+            Some(LocalContextTree::scoped(LocalContextUpdate::extend(42u32))),
+        ]));
+        let stream = StreamUsage {
+            label: None,
+            initial_count: 2,
+        };
+        let split = split_sync_list(
+            &base,
+            vec![Value::Int(0)],
+            Some(Box::new(tree)),
+            Some(&stream),
+        );
+        assert!(split.rest.is_none());
+        assert!(split.initial_locals.is_none());
+        assert!(split.owned_list_local.is_none());
+
+        // No-op trees in initial prefix also collapse to None:
+        let noop_list = LocalContextTree::Scoped {
+            update: LocalContextUpdate::ExtendMany(OrderedMap::new()),
+            items: Some(Box::new([Some(noop_tree()), Some(noop_tree())])),
+        };
+        let split_noop = split_sync_list(
+            &base,
+            vec![Value::Int(0), Value::Int(1)],
+            Some(Box::new(noop_list)),
+            Some(&StreamUsage {
+                label: None,
+                initial_count: 1,
+            }),
+        );
+        assert!(split_noop.owned_list_local.is_none());
+        assert!(split_noop.initial_locals.is_none());
+        assert!(matches!(split_noop.rest, Some(StreamSource::Sync(ref v)) if v.len() == 1));
+    }
+
+    #[test]
+    fn canonical_sync_source_uses_empty_or_sync_when_tail_has_no_locals() {
+        let base = LocalContext::new();
+        // 1. Only initial item 0 has local context; streamed tail [1, 2] has none -> Sync.
+        let tree = LocalContextTree::List(Box::new([
+            Some(LocalContextTree::scoped(LocalContextUpdate::extend(1u32))),
+            None,
+            None,
+        ]));
+        let split = split_sync_list(
+            &base,
+            vec![Value::Int(0), Value::Int(1), Value::Int(2)],
+            Some(Box::new(tree)),
+            Some(&StreamUsage {
+                label: None,
+                initial_count: 1,
+            }),
+        );
+        assert!(split.initial_locals.is_some());
+        assert!(matches!(split.rest, Some(StreamSource::Sync(ref v)) if v.len() == 2));
+
+        // 2. initial_count == len -> Empty (even with per_item present).
+        let tree_eq = LocalContextTree::List(Box::new([
+            Some(LocalContextTree::scoped(LocalContextUpdate::extend(1u32))),
+            Some(LocalContextTree::scoped(LocalContextUpdate::extend(2u32))),
+        ]));
+        let split_eq = split_sync_list(
+            &base,
+            vec![Value::Int(0), Value::Int(1)],
+            Some(Box::new(tree_eq)),
+            Some(&StreamUsage {
+                label: None,
+                initial_count: 2,
+            }),
+        );
+        assert!(split_eq.initial_locals.is_some());
+        assert!(matches!(split_eq.rest, Some(StreamSource::Empty)));
+
+        // 3. Shorter per_item than initial_count -> Sync (not SyncScoped).
+        let tree_short = LocalContextTree::List(Box::new([Some(LocalContextTree::scoped(
+            LocalContextUpdate::extend(1u32),
+        ))]));
+        let split_short = split_sync_list(
+            &base,
+            vec![Value::Int(0), Value::Int(1), Value::Int(2)],
+            Some(Box::new(tree_short)),
+            Some(&StreamUsage {
+                label: None,
+                initial_count: 2,
+            }),
+        );
+        assert!(split_short.initial_locals.is_some());
+        assert!(matches!(split_short.rest, Some(StreamSource::Sync(ref v)) if v.len() == 1));
+    }
+
+    #[test]
+    fn canonical_batch_item_locals_drops_noop_async_item_tree() {
+        let locals = canonicalize_single_item_local(Some(Box::new(noop_tree())));
+        assert!(locals.is_none());
+
+        let real = LocalContextTree::scoped(LocalContextUpdate::extend(7u32));
+        let locals_real = canonicalize_single_item_local(Some(Box::new(real)));
+        assert!(matches!(locals_real.as_deref(), Some([Some(_)])));
+    }
 }
