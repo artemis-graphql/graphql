@@ -51,8 +51,13 @@ impl Shared {
     }
 }
 
+/// Lightweight per-request extensions storage inserted into [`RequestData`]
+/// when the server has no dataloaders (avoids allocating `OnceLock<LoaderRegistry>`
+/// inside [`RequestScope`]).
+pub(crate) struct RequestExtensions(pub(crate) OrderedMap<String, Value>);
+
 /// Per-request state the server injects into [`RequestData`] when the server
-/// has dataloaders or the request carries `extensions`.
+/// has dataloaders.
 ///
 /// The [`LoaderRegistry`] is instantiated lazily on the first [`Ctx::loader`]
 /// or [`EntityCtx::loader`] call so requests and subscription events that touch
@@ -338,6 +343,9 @@ impl<'a> Ctx<'a> {
     /// The request's `extensions` map (from the GraphQL-over-HTTP body).
     #[inline]
     pub fn request_extensions(&self) -> Option<&'a OrderedMap<String, Value>> {
+        if let Some(ext) = self.inner.data.get::<RequestExtensions>() {
+            return Some(&ext.0);
+        }
         Some(scope(self.inner.data).map_or(&EMPTY_EXTENSIONS, |s| &s.extensions))
     }
 

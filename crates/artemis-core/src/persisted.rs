@@ -43,7 +43,7 @@ use std::sync::{Arc, OnceLock};
 
 use artemis_parser as ast;
 
-use crate::cache::{DocumentCache, DocumentCacheConfig, parse_sha256_hex};
+use crate::cache::{DocumentCache, DocumentCacheConfig};
 use crate::depth::measure_document_depth;
 use crate::error::GraphQLError;
 use crate::executor::ExecutionResponse;
@@ -53,7 +53,7 @@ use crate::instrumentation::{
 };
 use crate::json;
 use crate::map::OrderedMap;
-use crate::sha256::{ct_eq_digest, sha256, sha256_hex};
+use crate::sha256::{ct_eq_digest, parse_sha256_hex_fast as parse_sha256_hex, sha256, sha256_hex};
 use crate::value::Value;
 
 /// Supported APQ protocol version (`1`).
@@ -738,12 +738,46 @@ impl TrustedOperationsConfig {
 // Internal runtime state & instrumentation
 // ---------------------------------------------------------------------------
 
+struct CachedManifestEntry {
+    doc: Arc<ast::Document>,
+    /// Pre-wrapped `PARSE`-only instrumentation slice returning
+    /// `ParseResult::validated(doc)` so `artemis-server` can serve manifest
+    /// hits on the unboxed fast path with zero per-request `Arc`/`Vec`
+    /// allocations via `ExecutionRequest::with_shared_instrumentations`.
+    parse_hit: Arc<[Arc<dyn Instrumentation>]>,
+}
+
+/// Minimal `PARSE`-only [`Instrumentation`] returning a pre-validated
+/// `Arc<ast::Document>` via [`ParseResult::validated`].
+///
+/// Declaring only [`InstrumentationPhases::PARSE`] keeps `artemis_core::execute`
+/// on its unboxed parse/validate-only fast path while preserving
+/// `validated_by = Some(0)`, `max_depth`, and source-location semantics.
+struct PreValidatedDoc(Arc<ast::Document>);
+
+impl Instrumentation for PreValidatedDoc {
+    #[inline]
+    fn phases(&self) -> InstrumentationPhases {
+        InstrumentationPhases::PARSE
+    }
+
+    #[inline]
+    fn validation_cacheability(&self) -> ValidationCacheability {
+        ValidationCacheability::DocumentOnly
+    }
+
+    #[inline]
+    fn wrap_parse<'a>(&'a self, _ctx: ParseContext<'a>, _next: NextParse<'a>) -> ParseResult {
+        ParseResult::validated(Arc::clone(&self.0))
+    }
+}
+
 enum TrustedRuntime {
     Manifest {
         manifest: OperationManifest,
         /// Server-local, fixed-size, un-evictable validated AST cache indexed
         /// 1:1 with `manifest.entries`. Populated on first valid execution.
-        validated: Box<[OnceLock<Arc<ast::Document>>]>,
+        validated: Box<[OnceLock<CachedManifestEntry>]>,
     },
     Custom(Arc<dyn OperationStore>),
 }
@@ -784,8 +818,11 @@ impl TrustedRuntime {
                 validated,
             } => {
                 let idx = manifest.index_of(id)?;
-                if let Some(doc) = validated[idx].get() {
-                    Some(TrustedHit::Validated(Arc::clone(doc)))
+                if let Some(entry) = validated[idx].get() {
+                    Some(TrustedHit::ManifestValidated {
+                        doc: Arc::clone(&entry.doc),
+                        parse_hit: Arc::clone(&entry.parse_hit),
+                    })
                 } else {
                     Some(TrustedHit::ManifestCold {
                         index: idx,
@@ -804,15 +841,31 @@ impl TrustedRuntime {
         if let Self::Manifest { validated, .. } = self
             && let Some(slot) = validated.get(index)
         {
-            let _ = slot.set(doc);
+            let inst: Arc<dyn Instrumentation> = Arc::new(PreValidatedDoc(Arc::clone(&doc)));
+            let parse_hit: Arc<[Arc<dyn Instrumentation>]> = Arc::from([inst]);
+            let _ = slot.set(CachedManifestEntry { doc, parse_hit });
         }
     }
 }
 
 enum TrustedHit {
+    ManifestValidated {
+        doc: Arc<ast::Document>,
+        parse_hit: Arc<[Arc<dyn Instrumentation>]>,
+    },
     Validated(Arc<ast::Document>),
-    ManifestCold { index: usize, body: Arc<str> },
+    ManifestCold {
+        index: usize,
+        body: Arc<str>,
+    },
     CustomSource(Arc<str>),
+}
+
+/// Deferred APQ admission metadata (boxed inside [`PersistedState`] so the
+/// common `ValidatedHit` variant stays 16 bytes instead of 48 bytes).
+struct PendingApqRegistration {
+    digest: [u8; 32],
+    source_bytes: usize,
 }
 
 /// Per-request state passed from `on_request_start` to `wrap_parse` /
@@ -823,10 +876,7 @@ enum PersistedState {
     ValidatedHit(Arc<ast::Document>),
     /// APQ registration (`query` + verified `sha256Hash`) waiting for
     /// validation and built-in depth checks to succeed before admission.
-    PendingApqRegister {
-        digest: [u8; 32],
-        source_bytes: usize,
-    },
+    PendingApqRegister(Box<PendingApqRegistration>),
     /// First execution of a trusted manifest entry; store its validated AST in
     /// the un-evictable `OnceLock` slot once validation succeeds.
     PendingManifestCache { index: usize },
@@ -1014,16 +1064,64 @@ impl PersistedOperations {
     fn peek_trusted(&self, id: &str) -> Option<StoredOperation> {
         let trusted = self.trusted.as_ref()?;
         match trusted.lookup(id)? {
-            TrustedHit::Validated(doc) => Some(StoredOperation::Validated(doc)),
+            TrustedHit::ManifestValidated { doc, .. } | TrustedHit::Validated(doc) => {
+                Some(StoredOperation::Validated(doc))
+            }
             TrustedHit::ManifestCold { body, .. } | TrustedHit::CustomSource(body) => {
                 Some(StoredOperation::Source(body))
             }
         }
     }
 
+    /// Internal fast-path resolution for `artemis-server`'s `Server::execute`
+    /// when no user-installed `Instrumentation` is active.
+    ///
+    /// Resolves validated trusted-store / APQ hits, plain freeform queries, and
+    /// short-circuit rejections without entering the boxed `REQUEST`-phase
+    /// instrumentation executor; cold manifest entries and APQ registrations
+    /// return [`ServerPersistedResolution::NeedsFullPipeline`] so the normal
+    /// parse/validate/admit chain runs unchanged.
+    #[doc(hidden)]
+    pub fn __resolve_for_server(
+        &self,
+        query: &str,
+        document_id: Option<&str>,
+        extensions: &OrderedMap<String, Value>,
+    ) -> ServerPersistedResolution {
+        // Avoid double-hashing on APQ registration (`query` + `persistedQuery`):
+        // let the full instrumentation pipeline verify, parse, validate, and admit.
+        if self.allow_arbitrary
+            && !self.explicit_not_supported
+            && !query.is_empty()
+            && document_id.is_none_or(str::is_empty)
+            && matches!(
+                parse_persisted_query_ext(extensions),
+                PersistedExt::V1 { .. }
+            )
+        {
+            return ServerPersistedResolution::NeedsFullPipeline;
+        }
+        match self.decide_parts(query, document_id, extensions) {
+            StartAction::Continue => ServerPersistedResolution::PlainQuery,
+            StartAction::Respond(resp) => ServerPersistedResolution::Respond(resp),
+            StartAction::ValidatedManifestHit { parse_hit, .. } => {
+                ServerPersistedResolution::ValidatedSharedHit(parse_hit)
+            }
+            StartAction::ValidatedDocHit(doc) => {
+                ServerPersistedResolution::ValidatedHit(Arc::new(PreValidatedDoc(doc)))
+            }
+            StartAction::SetState(_) | StartAction::SetQueryAndState { .. } => {
+                ServerPersistedResolution::NeedsFullPipeline
+            }
+        }
+    }
+
     fn apply_trusted_hit(hit: TrustedHit) -> StartAction {
         match hit {
-            TrustedHit::Validated(doc) => StartAction::SetState(PersistedState::ValidatedHit(doc)),
+            TrustedHit::ManifestValidated { doc, parse_hit } => {
+                StartAction::ValidatedManifestHit { doc, parse_hit }
+            }
+            TrustedHit::Validated(doc) => StartAction::ValidatedDocHit(doc),
             TrustedHit::ManifestCold { index, body } => StartAction::SetQueryAndState {
                 query: body,
                 state: Some(PersistedState::PendingManifestCache { index }),
@@ -1036,11 +1134,19 @@ impl PersistedOperations {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn decide(&self, ctx: &RequestContext<'_>) -> StartAction {
-        let query = ctx.query();
+    fn decide_parts(
+        &self,
+        query: &str,
+        document_id: Option<&str>,
+        extensions: &OrderedMap<String, Value>,
+    ) -> StartAction {
         let has_query = !query.is_empty();
-        let doc_id = ctx.document_id().filter(|id| !id.is_empty());
-        let pq_ext = parse_persisted_query_ext(ctx.extensions());
+        let doc_id = document_id.filter(|id| !id.is_empty());
+        let pq_ext = if extensions.is_empty() {
+            PersistedExt::Absent
+        } else {
+            parse_persisted_query_ext(extensions)
+        };
 
         // 0. Explicit `PersistedQueryNotSupported` responder.
         if self.explicit_not_supported {
@@ -1136,7 +1242,7 @@ impl PersistedOperations {
                         if let Some(digest) = parse_sha256_hex(id)
                             && let Some(doc) = apq.get_by_sha256(&digest)
                         {
-                            return StartAction::SetState(PersistedState::ValidatedHit(doc));
+                            return StartAction::ValidatedDocHit(doc);
                         }
                         return StartAction::Respond(persisted_query_not_found_response());
                     }
@@ -1156,21 +1262,47 @@ impl PersistedOperations {
                 }
                 // Already registered and validated in the APQ cache: reuse directly.
                 if let Some(doc) = apq.get_by_sha256(&provided_digest) {
-                    return StartAction::SetState(PersistedState::ValidatedHit(doc));
+                    return StartAction::ValidatedDocHit(doc);
                 }
                 // Defer APQ admission until `wrap_validate` succeeds.
-                StartAction::SetState(PersistedState::PendingApqRegister {
-                    digest: provided_digest,
-                    source_bytes: query.len(),
-                })
+                StartAction::SetState(PersistedState::PendingApqRegister(Box::new(
+                    PendingApqRegistration {
+                        digest: provided_digest,
+                        source_bytes: query.len(),
+                    },
+                )))
             }
         }
     }
 }
 
+/// Internal result of [`PersistedOperations::__resolve_for_server`].
+#[doc(hidden)]
+#[allow(clippy::large_enum_variant)]
+pub enum ServerPersistedResolution {
+    /// Request does not use persisted operations (plain freeform query).
+    PlainQuery,
+    /// Immediate error response (allow-list rejection, APQ miss, bad version, etc.).
+    Respond(ExecutionResponse),
+    /// Validated manifest hit pre-wrapped as a shared `PARSE`-only
+    /// [`Instrumentation`] slice for zero-allocation unboxed execution.
+    ValidatedSharedHit(Arc<[Arc<dyn Instrumentation>]>),
+    /// Validated AST hit wrapped as a `PARSE`-only [`Instrumentation`] for
+    /// unboxed fast-path execution.
+    ValidatedHit(Arc<dyn Instrumentation>),
+    /// Cold manifest entry or APQ registration that needs the full
+    /// `REQUEST`/`PARSE`/`VALIDATE` instrumentation pipeline.
+    NeedsFullPipeline,
+}
+
 enum StartAction {
     Continue,
     Respond(ExecutionResponse),
+    ValidatedManifestHit {
+        doc: Arc<ast::Document>,
+        parse_hit: Arc<[Arc<dyn Instrumentation>]>,
+    },
+    ValidatedDocHit(Arc<ast::Document>),
     SetState(PersistedState),
     SetQueryAndState {
         query: Arc<str>,
@@ -1190,9 +1322,13 @@ impl Instrumentation for PersistedOperations {
     }
 
     fn on_request_start(&self, ctx: &mut RequestContext<'_>) -> RequestAction {
-        match self.decide(ctx) {
+        match self.decide_parts(ctx.query(), ctx.document_id(), ctx.extensions()) {
             StartAction::Continue => RequestAction::Continue,
             StartAction::Respond(resp) => RequestAction::Respond(resp),
+            StartAction::ValidatedManifestHit { doc, .. } | StartAction::ValidatedDocHit(doc) => {
+                ctx.set_state(PersistedState::ValidatedHit(doc));
+                RequestAction::Continue
+            }
             StartAction::SetState(state) => {
                 ctx.set_state(state);
                 RequestAction::Continue
@@ -1237,12 +1373,9 @@ impl Instrumentation for PersistedOperations {
             return result;
         }
         match state {
-            PersistedState::PendingApqRegister {
-                digest,
-                source_bytes,
-            } => {
+            PersistedState::PendingApqRegister(pending) => {
                 if let Some(apq) = &self.apq {
-                    apq.insert_by_sha256(*digest, *source_bytes, Arc::clone(doc));
+                    apq.insert_by_sha256(pending.digest, pending.source_bytes, Arc::clone(doc));
                 }
             }
             PersistedState::PendingManifestCache { index } => {

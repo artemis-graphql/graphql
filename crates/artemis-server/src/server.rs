@@ -3,6 +3,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use artemis_core::persisted::ServerPersistedResolution;
 use artemis_core::{
     DocumentCache, ExecutionRequest, ExecutionResponse, Instrumentation, OrderedMap,
     PersistedOperations, RequestData, Schema, Value, execute,
@@ -10,7 +11,7 @@ use artemis_core::{
 use artemis_federation::SubgraphMetadata;
 
 use crate::builder::ServerBuilder;
-use crate::context::{RequestScope, Shared};
+use crate::context::{RequestExtensions, RequestScope, Shared};
 use crate::error::{Error, ErrorPolicy};
 use crate::subscription::{EventLoaders, ResponseStream, ServerSchema};
 
@@ -118,6 +119,11 @@ thread_local! {
 
 pub(crate) type SharedInstrumentations = Arc<[Arc<dyn Instrumentation>]>;
 
+enum ExecInstrumentations {
+    ServerDefault,
+    Shared(SharedInstrumentations),
+    Owned(Vec<Arc<dyn Instrumentation>>),
+}
 pub(crate) struct ServerInner {
     pub(crate) schema: Schema,
     pub(crate) shared: Arc<Shared>,
@@ -130,6 +136,7 @@ pub(crate) struct ServerInner {
     pub(crate) has_federated_tracing: bool,
     pub(crate) persisted_operations: Option<Arc<PersistedOperations>>,
     pub(crate) has_request_hooks: bool,
+    pub(crate) has_custom_instrumentations: bool,
     pub(crate) max_depth: Option<usize>,
 }
 
@@ -200,6 +207,49 @@ impl Server {
     /// The returned future is `Send` and does not depend on any async
     /// runtime.
     pub async fn execute(&self, request: Request) -> Response {
+        if !self.inner.has_custom_instrumentations
+            && !self.inner.has_federated_tracing
+            && let Some(persisted) = &self.inner.persisted_operations
+        {
+            match persisted.__resolve_for_server(
+                &request.query,
+                request.document_id.as_deref(),
+                &request.extensions,
+            ) {
+                ServerPersistedResolution::Respond(resp) => return resp,
+                ServerPersistedResolution::ValidatedSharedHit(shared_insts) => {
+                    let exec = self.execution_request_with(
+                        request,
+                        ExecInstrumentations::Shared(shared_insts),
+                        false,
+                    );
+                    return execute(&self.inner.schema, exec).await;
+                }
+                ServerPersistedResolution::ValidatedHit(parse_hit) => {
+                    let exec = self.execution_request_with(
+                        request,
+                        ExecInstrumentations::Owned(vec![parse_hit]),
+                        false,
+                    );
+                    return execute(&self.inner.schema, exec).await;
+                }
+                ServerPersistedResolution::PlainQuery => {
+                    let insts = self
+                        .inner
+                        .document_cache
+                        .as_ref()
+                        .map(|c| vec![Arc::clone(c) as Arc<dyn Instrumentation>])
+                        .unwrap_or_default();
+                    let exec = self.execution_request_with(
+                        request,
+                        ExecInstrumentations::Owned(insts),
+                        false,
+                    );
+                    return execute(&self.inner.schema, exec).await;
+                }
+                ServerPersistedResolution::NeedsFullPipeline => {}
+            }
+        }
         let exec = self.execution_request(request);
         execute(&self.inner.schema, exec).await
     }
@@ -302,6 +352,25 @@ impl Server {
     /// (`spec/RequestScope.tla`): skipped when there is nothing to put in it
     /// (no loaders, no extensions).
     fn execution_request(&self, request: Request) -> ExecutionRequest {
+        // Only copy `extensions` into `ExecutionRequest::extensions` when an
+        // instrumentation can observe it (custom hooks, federated tracing, or
+        // persisted operations; `DocumentCache` never reads `extensions`).
+        let needs_exec_extensions = self.inner.has_custom_instrumentations
+            || self.inner.has_federated_tracing
+            || self.inner.persisted_operations.is_some();
+        self.execution_request_with(
+            request,
+            ExecInstrumentations::ServerDefault,
+            needs_exec_extensions,
+        )
+    }
+
+    fn execution_request_with(
+        &self,
+        request: Request,
+        instrumentations: ExecInstrumentations,
+        needs_exec_extensions: bool,
+    ) -> ExecutionRequest {
         let Request {
             query,
             document_id,
@@ -316,23 +385,33 @@ impl Server {
         exec.document_id = document_id;
         exec.operation_name = operation_name;
         exec.variables = variables;
-        if !extensions.is_empty() {
+        if needs_exec_extensions && !extensions.is_empty() {
             exec.extensions = extensions.clone();
         }
-        if has_loaders || !extensions.is_empty() {
+        if has_loaders {
             let scope = Arc::new(RequestScope::new(extensions));
             data.insert_arc(Arc::clone(&scope));
-            if has_loaders {
-                exec.dispatcher = Some(scope);
-            }
+            exec.dispatcher = Some(scope);
+        } else if !extensions.is_empty() {
+            data.insert(RequestExtensions(extensions));
         }
         exec.data = data;
         exec.max_depth = self.inner.max_depth;
-        if let Some(insts) = &self.inner.instrumentations {
-            let stripe = THREAD_INST_STRIPE.with(|&i| i);
-            let shared_insts =
-                self.inner.inst_stripes[stripe].get_or_init(|| Arc::from(insts.as_ref()));
-            exec = exec.with_shared_instrumentations(Arc::clone(shared_insts));
+        match instrumentations {
+            ExecInstrumentations::ServerDefault => {
+                if let Some(insts) = &self.inner.instrumentations {
+                    let stripe = THREAD_INST_STRIPE.with(|&i| i);
+                    let shared_insts =
+                        self.inner.inst_stripes[stripe].get_or_init(|| Arc::from(insts.as_ref()));
+                    exec = exec.with_shared_instrumentations(Arc::clone(shared_insts));
+                }
+            }
+            ExecInstrumentations::Shared(insts) => {
+                exec = exec.with_shared_instrumentations(insts);
+            }
+            ExecInstrumentations::Owned(insts) => {
+                exec.instrumentations = insts;
+            }
         }
         exec
     }

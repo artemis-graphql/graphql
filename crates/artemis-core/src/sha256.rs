@@ -144,37 +144,42 @@ impl Sha256 {
     }
 
     /// Finalize the digest and return the 32-byte SHA-256 output.
-    pub fn finalize(mut self) -> [u8; 32] {
-        let bit_len = self.total_len.wrapping_mul(8);
-
-        self.block[self.block_len] = 0x80;
-        self.block_len += 1;
-
-        if self.block_len > 56 {
-            self.block[self.block_len..64].fill(0);
-            compress(&mut self.state, &self.block);
-            self.block[..56].fill(0);
-        } else {
-            self.block[self.block_len..56].fill(0);
-        }
-
-        self.block[56..64].copy_from_slice(&bit_len.to_be_bytes());
-        compress(&mut self.state, &self.block);
-
-        let mut out = [0u8; 32];
-        for (i, word) in self.state.iter().enumerate() {
-            out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
-        }
-        out
+    pub fn finalize(self) -> [u8; 32] {
+        finish_state(self.state, &self.block[..self.block_len], self.total_len)
     }
+}
+
+#[inline]
+fn finish_state(mut state: [u32; 8], rem: &[u8], total_len: u64) -> [u8; 32] {
+    let bit_len = total_len.wrapping_mul(8);
+    let mut block = [0u8; 64];
+    block[..rem.len()].copy_from_slice(rem);
+    block[rem.len()] = 0x80;
+
+    if rem.len() >= 56 {
+        compress(&mut state, &block);
+        block = [0u8; 64];
+    }
+
+    block[56..64].copy_from_slice(&bit_len.to_be_bytes());
+    compress(&mut state, &block);
+
+    let mut out = [0u8; 32];
+    for (i, word) in state.iter().enumerate() {
+        out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
 }
 
 /// Compute the 32-byte SHA-256 digest of `data`.
 #[inline]
 pub fn sha256(data: &[u8]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    hasher.finalize()
+    let mut state = INITIAL_STATE;
+    let (chunks, rem) = data.as_chunks::<64>();
+    for block in chunks {
+        compress(&mut state, block);
+    }
+    finish_state(state, rem, data.len() as u64)
 }
 
 /// Compute the 64-character lowercase hexadecimal SHA-256 digest of `data`.
@@ -187,12 +192,50 @@ pub fn sha256_hex(data: &[u8]) -> String {
 /// string (the inverse of [`crate::parse_sha256_hex`]).
 pub fn encode_sha256_hex(digest: &[u8; 32]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = Vec::with_capacity(64);
-    for &b in digest {
-        out.push(HEX[usize::from(b >> 4)]);
-        out.push(HEX[usize::from(b & 0x0f)]);
+    let mut buf = [0u8; 64];
+    for (i, &b) in digest.iter().enumerate() {
+        buf[i * 2] = HEX[usize::from(b >> 4)];
+        buf[i * 2 + 1] = HEX[usize::from(b & 0x0f)];
     }
-    String::from_utf8(out).expect("ASCII hex is valid UTF-8")
+    String::from_utf8(buf.to_vec()).expect("ASCII hex is valid UTF-8")
+}
+
+/// Lookup table mapping an ASCII byte to its 4-bit hex value (`0..=15`), or
+/// `0x80` if the byte is not a valid ASCII hexadecimal digit.
+const HEX_DECODE_LUT: [u8; 256] = {
+    let mut lut = [0x80u8; 256];
+    let mut i = 0u8;
+    while i < 10 {
+        lut[(b'0' + i) as usize] = i;
+        i += 1;
+    }
+    let mut j = 0u8;
+    while j < 6 {
+        lut[(b'a' + j) as usize] = 10 + j;
+        lut[(b'A' + j) as usize] = 10 + j;
+        j += 1;
+    }
+    lut
+};
+
+/// Fast table-driven 64-character ASCII hexadecimal SHA-256 decoder (no
+/// per-nibble branches).
+#[inline]
+pub(crate) fn parse_sha256_hex_fast(hex: &str) -> Option<[u8; 32]> {
+    let bytes = hex.as_bytes();
+    let (pairs, rem) = bytes.as_chunks::<2>();
+    if !rem.is_empty() || pairs.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    let mut bad = 0u8;
+    for (slot, &[hi_b, lo_b]) in out.iter_mut().zip(pairs) {
+        let hi = HEX_DECODE_LUT[usize::from(hi_b)];
+        let lo = HEX_DECODE_LUT[usize::from(lo_b)];
+        bad |= hi | lo;
+        *slot = (hi << 4) | lo;
+    }
+    if bad & 0x80 == 0 { Some(out) } else { None }
 }
 
 /// Constant-time comparison of two 32-byte digests.
@@ -205,50 +248,160 @@ pub(crate) fn ct_eq_digest(a: &[u8; 32], b: &[u8; 32]) -> bool {
     diff == 0
 }
 
-#[allow(clippy::many_single_char_names)]
+#[allow(clippy::many_single_char_names, clippy::too_many_lines)]
 fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
-    let mut w = [0u32; 64];
-    for (i, word) in w.iter_mut().take(16).enumerate() {
-        let base = i * 4;
-        *word = u32::from_be_bytes([
-            block[base],
-            block[base + 1],
-            block[base + 2],
-            block[base + 3],
-        ]);
+    let (words, _) = block.as_chunks::<4>();
+    let mut w = [
+        u32::from_be_bytes(words[0]),
+        u32::from_be_bytes(words[1]),
+        u32::from_be_bytes(words[2]),
+        u32::from_be_bytes(words[3]),
+        u32::from_be_bytes(words[4]),
+        u32::from_be_bytes(words[5]),
+        u32::from_be_bytes(words[6]),
+        u32::from_be_bytes(words[7]),
+        u32::from_be_bytes(words[8]),
+        u32::from_be_bytes(words[9]),
+        u32::from_be_bytes(words[10]),
+        u32::from_be_bytes(words[11]),
+        u32::from_be_bytes(words[12]),
+        u32::from_be_bytes(words[13]),
+        u32::from_be_bytes(words[14]),
+        u32::from_be_bytes(words[15]),
+    ];
+
+    macro_rules! round {
+        ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $g:ident, $h:ident, $kw:expr) => {{
+            let s1 = $e.rotate_right(6) ^ $e.rotate_right(11) ^ $e.rotate_right(25);
+            let ch = $g ^ ($e & ($f ^ $g));
+            let t1 = $h.wrapping_add($kw).wrapping_add(s1).wrapping_add(ch);
+            let s0 = $a.rotate_right(2) ^ $a.rotate_right(13) ^ $a.rotate_right(22);
+            let maj = ($a & $b) | ($c & ($a | $b));
+            $d = $d.wrapping_add(t1);
+            $h = t1.wrapping_add(s0.wrapping_add(maj));
+        }};
     }
-    for i in 16..64 {
-        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-        w[i] = w[i - 16]
-            .wrapping_add(s0)
-            .wrapping_add(w[i - 7])
-            .wrapping_add(s1);
+
+    macro_rules! sched {
+        ($i:expr) => {{
+            let w15 = w[($i + 1) & 15];
+            let w2 = w[($i + 14) & 15];
+            let s0 = w15.rotate_right(7) ^ w15.rotate_right(18) ^ (w15 >> 3);
+            let s1 = w2.rotate_right(17) ^ w2.rotate_right(19) ^ (w2 >> 10);
+            w[$i] = w[$i]
+                .wrapping_add(s0)
+                .wrapping_add(w[($i + 9) & 15])
+                .wrapping_add(s1);
+            w[$i]
+        }};
     }
 
     let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
 
-    for i in 0..64 {
-        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-        let ch = (e & f) ^ ((!e) & g);
-        let temp1 = h
-            .wrapping_add(s1)
-            .wrapping_add(ch)
-            .wrapping_add(K[i])
-            .wrapping_add(w[i]);
-        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-        let maj = (a & b) ^ (a & c) ^ (b & c);
-        let temp2 = s0.wrapping_add(maj);
+    // Rounds 0..16: message words come directly from the input block.
+    round!(a, b, c, d, e, f, g, h, K[0].wrapping_add(w[0]));
+    round!(h, a, b, c, d, e, f, g, K[1].wrapping_add(w[1]));
+    round!(g, h, a, b, c, d, e, f, K[2].wrapping_add(w[2]));
+    round!(f, g, h, a, b, c, d, e, K[3].wrapping_add(w[3]));
+    round!(e, f, g, h, a, b, c, d, K[4].wrapping_add(w[4]));
+    round!(d, e, f, g, h, a, b, c, K[5].wrapping_add(w[5]));
+    round!(c, d, e, f, g, h, a, b, K[6].wrapping_add(w[6]));
+    round!(b, c, d, e, f, g, h, a, K[7].wrapping_add(w[7]));
 
-        h = g;
-        g = f;
-        f = e;
-        e = d.wrapping_add(temp1);
-        d = c;
-        c = b;
-        b = a;
-        a = temp1.wrapping_add(temp2);
+    round!(a, b, c, d, e, f, g, h, K[8].wrapping_add(w[8]));
+    round!(h, a, b, c, d, e, f, g, K[9].wrapping_add(w[9]));
+    round!(g, h, a, b, c, d, e, f, K[10].wrapping_add(w[10]));
+    round!(f, g, h, a, b, c, d, e, K[11].wrapping_add(w[11]));
+    round!(e, f, g, h, a, b, c, d, K[12].wrapping_add(w[12]));
+    round!(d, e, f, g, h, a, b, c, K[13].wrapping_add(w[13]));
+    round!(c, d, e, f, g, h, a, b, K[14].wrapping_add(w[14]));
+    round!(b, c, d, e, f, g, h, a, K[15].wrapping_add(w[15]));
+
+    macro_rules! round_group {
+        ($base:expr) => {{
+            round!(a, b, c, d, e, f, g, h, K[$base].wrapping_add(sched!(0)));
+            round!(h, a, b, c, d, e, f, g, K[$base + 1].wrapping_add(sched!(1)));
+            round!(g, h, a, b, c, d, e, f, K[$base + 2].wrapping_add(sched!(2)));
+            round!(f, g, h, a, b, c, d, e, K[$base + 3].wrapping_add(sched!(3)));
+            round!(e, f, g, h, a, b, c, d, K[$base + 4].wrapping_add(sched!(4)));
+            round!(d, e, f, g, h, a, b, c, K[$base + 5].wrapping_add(sched!(5)));
+            round!(c, d, e, f, g, h, a, b, K[$base + 6].wrapping_add(sched!(6)));
+            round!(b, c, d, e, f, g, h, a, K[$base + 7].wrapping_add(sched!(7)));
+
+            round!(a, b, c, d, e, f, g, h, K[$base + 8].wrapping_add(sched!(8)));
+            round!(h, a, b, c, d, e, f, g, K[$base + 9].wrapping_add(sched!(9)));
+            round!(
+                g,
+                h,
+                a,
+                b,
+                c,
+                d,
+                e,
+                f,
+                K[$base + 10].wrapping_add(sched!(10))
+            );
+            round!(
+                f,
+                g,
+                h,
+                a,
+                b,
+                c,
+                d,
+                e,
+                K[$base + 11].wrapping_add(sched!(11))
+            );
+            round!(
+                e,
+                f,
+                g,
+                h,
+                a,
+                b,
+                c,
+                d,
+                K[$base + 12].wrapping_add(sched!(12))
+            );
+            round!(
+                d,
+                e,
+                f,
+                g,
+                h,
+                a,
+                b,
+                c,
+                K[$base + 13].wrapping_add(sched!(13))
+            );
+            round!(
+                c,
+                d,
+                e,
+                f,
+                g,
+                h,
+                a,
+                b,
+                K[$base + 14].wrapping_add(sched!(14))
+            );
+            round!(
+                b,
+                c,
+                d,
+                e,
+                f,
+                g,
+                h,
+                a,
+                K[$base + 15].wrapping_add(sched!(15))
+            );
+        }};
     }
+
+    round_group!(16);
+    round_group!(32);
+    round_group!(48);
 
     state[0] = state[0].wrapping_add(a);
     state[1] = state[1].wrapping_add(b);
@@ -348,5 +501,31 @@ mod tests {
         assert!(ct_eq_digest(&a, &b));
         b[31] ^= 1;
         assert!(!ct_eq_digest(&a, &b));
+    }
+
+    #[test]
+    fn fast_hex_decoder_matches_reference() {
+        let digest = sha256(b"artemis persisted query");
+        let lower = encode_sha256_hex(&digest);
+        let upper = lower.to_ascii_uppercase();
+        assert_eq!(parse_sha256_hex_fast(&lower), Some(digest));
+        assert_eq!(parse_sha256_hex_fast(&upper), Some(digest));
+        assert_eq!(parse_sha256_hex_fast(&lower[..63]), None);
+        assert_eq!(parse_sha256_hex_fast(&format!("{lower}0")), None);
+
+        // Every byte position & every non-hex ASCII byte rejected.
+        for bad_byte in 0u8..=127 {
+            if bad_byte.is_ascii_hexdigit() {
+                continue;
+            }
+            let mut candidate = lower.as_bytes().to_vec();
+            candidate[0] = bad_byte;
+            let s = std::str::from_utf8(&candidate).unwrap();
+            assert_eq!(parse_sha256_hex_fast(s), None, "byte {bad_byte}");
+            let mut candidate_end = lower.as_bytes().to_vec();
+            candidate_end[63] = bad_byte;
+            let s_end = std::str::from_utf8(&candidate_end).unwrap();
+            assert_eq!(parse_sha256_hex_fast(s_end), None, "end byte {bad_byte}");
+        }
     }
 }
