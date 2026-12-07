@@ -1,69 +1,29 @@
 //! [`GraphQLResponse`]: an executed GraphQL response encoded for HTTP.
 
-use artemis_core::{
-    PERSISTED_QUERY_NOT_FOUND_CODE, PERSISTED_QUERY_NOT_IN_LIST_CODE,
-    PERSISTED_QUERY_NOT_SUPPORTED_CODE, Value,
-};
+use artemis_core::GraphQLError;
 use axum::body::Body;
 use axum::response::{IntoResponse, Response};
 use bytes::{Bytes, BytesMut};
 use http::HeaderValue;
-use http::header::{CACHE_CONTROL, CONTENT_TYPE};
+use http::header::{ALLOW, CACHE_CONTROL, CONTENT_TYPE};
 use http_body_util::Full;
 
 use crate::format::ResponseFormat;
-use crate::lifecycle::Reply;
-
-/// `Cache-Control` header attached to uncacheable persisted-query miss /
-/// unsupported responses (matching Apollo Server and Apollo Router).
-const PERSISTED_ERROR_CACHE_CONTROL: &str = "private, no-cache, must-revalidate";
-
-/// Single-pass classification of persisted-operation error responses for HTTP
-/// status and `Cache-Control` handling.
-#[derive(Clone, Copy)]
-enum PersistedErrorKind {
-    None,
-    ApqNegotiation,
-    NotInList,
-}
-
-#[inline]
-fn classify_persisted_error(response: &artemis_server::Response) -> PersistedErrorKind {
-    if response.data.is_some() {
-        return PersistedErrorKind::None;
-    }
-    let mut kind = PersistedErrorKind::None;
-    for e in &response.errors {
-        match e.extensions.get("code").and_then(Value::as_str) {
-            Some(PERSISTED_QUERY_NOT_FOUND_CODE | PERSISTED_QUERY_NOT_SUPPORTED_CODE) => {
-                return PersistedErrorKind::ApqNegotiation;
-            }
-            Some(PERSISTED_QUERY_NOT_IN_LIST_CODE) => {
-                kind = PersistedErrorKind::NotInList;
-            }
-            _ => {}
-        }
-    }
-    kind
-}
-
-/// `true` when `response` is an APQ negotiation error (`PERSISTED_QUERY_NOT_FOUND`
-/// or `PERSISTED_QUERY_NOT_SUPPORTED`), which Apollo Server and Apollo Router
-/// send with HTTP `200 OK` so proxies and client network layers do not mask the
-/// retry/fallback signal.
-#[inline]
-pub(crate) fn is_apq_negotiation_error(response: &artemis_server::Response) -> bool {
-    matches!(
-        classify_persisted_error(response),
-        PersistedErrorKind::ApqNegotiation
-    )
-}
+use crate::lifecycle::{Failure, Outcome, Reply};
+use crate::rejection::GraphQLRejection;
 
 /// A GraphQL response ready to be sent: the [`artemis_server::Response`]
-/// plus the negotiated [`ResponseFormat`]. The status code is
-/// [`ResponseFormat::status_for`]; a `200` is labelled with the negotiated
-/// media type and a request error (no `data`, `400`) with
-/// `application/graphql-response+json` (GraphQL-over-HTTP draft §5.1).
+/// plus the negotiated [`ResponseFormat`]. What is sent is the request
+/// lifecycle's reply table (`src/lifecycle.rs`, `spec/HttpRequest.tla`):
+/// a result with `data` is `200` in the negotiated media type, a request
+/// error `400` in `application/graphql-response+json` (GraphQL-over-HTTP
+/// draft §5.1, §5.4); an APQ retry signal (`PERSISTED_QUERY_NOT_FOUND`,
+/// `PERSISTED_QUERY_NOT_SUPPORTED`) is `200` in the negotiated media type
+/// and a trusted-store miss (`PERSISTED_QUERY_NOT_IN_LIST`) `400`, both
+/// with `Cache-Control: private, no-cache, must-revalidate`, as Apollo
+/// Server and Apollo Router send them. [`crate::GraphQLRequest::execute`]
+/// may also return a GET's refusal of a persisted mutation: `405` with
+/// `Allow: POST`.
 ///
 /// The body is encoded with `artemis-core`'s JSON serializer
 /// ([`artemis_server::Response::to_json_string`]).
@@ -73,64 +33,82 @@ pub struct GraphQLResponse {
     pub response: artemis_server::Response,
     /// The media type to encode it as.
     pub format: ResponseFormat,
+    /// Set when the request was refused rather than executed; `response`
+    /// then holds the refusal's error.
+    refused: Option<Failure>,
 }
 
 impl GraphQLResponse {
     /// Pair `response` with the media type to send it as.
     pub const fn new(response: artemis_server::Response, format: ResponseFormat) -> Self {
-        Self { response, format }
+        Self {
+            response,
+            format,
+            refused: None,
+        }
+    }
+
+    /// A request refused before execution, answered like the rejection.
+    pub(crate) fn refused(rejection: &GraphQLRejection, format: ResponseFormat) -> Self {
+        Self {
+            response: artemis_server::Response::from_errors(vec![GraphQLError::new(
+                rejection.message(),
+            )]),
+            format,
+            refused: Some(rejection.failure()),
+        }
+    }
+
+    /// The lifecycle's final reply for this response.
+    fn reply(&self) -> Reply {
+        match self.refused {
+            Some(failure) => Reply::Rejected(failure),
+            None => Reply::Executed {
+                format: self.format,
+                outcome: Outcome::of(&self.response),
+            },
+        }
     }
 
     /// The HTTP status code this response is sent with.
     pub fn status(&self) -> http::StatusCode {
-        if is_apq_negotiation_error(&self.response) {
-            return http::StatusCode::OK;
-        }
-        self.format.status_for(self.response.data.is_some())
+        self.reply().status().unwrap_or(http::StatusCode::OK)
     }
 
     /// The media type the body is labelled with: [`GraphQLResponse::format`]
-    /// for a `200` (including APQ negotiation errors),
-    /// `application/graphql-response+json` for a `400` request error.
+    /// for a `200` (including APQ retry signals),
+    /// `application/graphql-response+json` otherwise.
     pub fn content_format(&self) -> ResponseFormat {
-        let is_2xx = self.response.data.is_some() || is_apq_negotiation_error(&self.response);
-        let reply = Reply::Executed {
-            format: self.format,
-            has_data: is_2xx,
-        };
-        reply.format().unwrap_or(self.format)
+        self.reply().format().unwrap_or(self.format)
     }
 }
 
 impl IntoResponse for GraphQLResponse {
     fn into_response(self) -> Response {
-        let kind = classify_persisted_error(&self.response);
-        let is_apq_200 = matches!(kind, PersistedErrorKind::ApqNegotiation);
-        let is_2xx = self.response.data.is_some() || is_apq_200;
-        let status = if is_apq_200 {
-            http::StatusCode::OK
-        } else {
-            self.format.status_for(self.response.data.is_some())
-        };
-        let format = Reply::Executed {
-            format: self.format,
-            has_data: is_2xx,
-        }
-        .format()
-        .unwrap_or(self.format);
-        let no_cache = !matches!(kind, PersistedErrorKind::None);
-        let mut buf = BytesMut::with_capacity(self.response.json_size_hint());
-        self.response
-            .write_json_bytes(|chunk| buf.extend_from_slice(chunk));
-        let mut resp = json_response_bytes(status, format, buf.freeze());
-        if no_cache {
-            resp.headers_mut().insert(
-                CACHE_CONTROL,
-                HeaderValue::from_static(PERSISTED_ERROR_CACHE_CONTROL),
-            );
-        }
-        resp
+        let reply = self.reply();
+        reply_response(reply, &self.response)
     }
+}
+
+/// Encode `response` as `reply` says: status, media type, `Allow` and
+/// `Cache-Control` all come from the reply table, the one route from an
+/// executed (or refused) request to its HTTP response.
+pub(crate) fn reply_response(reply: Reply, response: &artemis_server::Response) -> Response {
+    let (Some(status), Some(format)) = (reply.status(), reply.format()) else {
+        unreachable!("not a GraphQL body: {reply:?}")
+    };
+    let mut buf = BytesMut::with_capacity(response.json_size_hint());
+    response.write_json_bytes(|chunk| buf.extend_from_slice(chunk));
+    let mut resp = json_response_bytes(status, format, buf.freeze());
+    if let Some(allow) = reply.allow() {
+        resp.headers_mut()
+            .insert(ALLOW, HeaderValue::from_static(allow));
+    }
+    if let Some(cache) = reply.cache_control() {
+        resp.headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static(cache));
+    }
+    resp
 }
 
 /// A response with `body` as its content, labelled `format`: the encoded

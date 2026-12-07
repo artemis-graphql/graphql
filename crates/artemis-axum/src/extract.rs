@@ -34,29 +34,51 @@ pub fn federated_trace_request(headers: &HeaderMap) -> Option<FederatedTraceRequ
         .and_then(FederatedTraceRequest::from_header_value)
 }
 
+/// A decoded GET (or HEAD): its parameters, and whether its mutation check
+/// still needs the server (`Pending`: it names a persisted operation and
+/// the extractor has no server yet).
+pub(crate) enum GetParams {
+    Checked(Params),
+    Pending(Params),
+}
+
+fn mutation_over_get() -> GraphQLRejection {
+    GraphQLRejection::new(
+        Failure::MutationOverGet,
+        "mutations cannot be executed over GET; use POST",
+    )
+}
+
 /// Decode a GET (or HEAD) request's parameters, rejecting mutations
-/// (`405`).
+/// (`405`): inline `query` text always, a persisted operation when
+/// `server` is given (else the check is [`GetParams::Pending`]).
 pub(crate) fn decode_get(
     query_string: Option<&str>,
     server: Option<&Server>,
-) -> Result<Params, GraphQLRejection> {
+) -> Result<GetParams, GraphQLRejection> {
     let params = params::from_query_string(query_string.unwrap_or_default())?;
-    if params::selects_mutation_for_params(&params, server) {
-        return Err(GraphQLRejection::new(
-            Failure::MutationOverGet,
-            "mutations cannot be executed over GET; use POST",
-        ));
+    match params::selects_mutation_for(
+        &params.query,
+        params.document_id.as_deref(),
+        params.operation_name.as_deref(),
+        &params.extensions,
+        server,
+    ) {
+        Some(true) => Err(mutation_over_get()),
+        Some(false) => Ok(GetParams::Checked(params)),
+        None => Ok(GetParams::Pending(params)),
     }
-    Ok(params)
 }
 
-/// The [`Event::QueryDecoded`] for a [`decode_get`] result.
-pub(crate) fn query_event(decoded: &Result<Params, GraphQLRejection>) -> Event {
-    Event::QueryDecoded(match decoded {
-        Ok(_) => Selection::Query,
+/// The [`Event::QueryDecoded`] for a [`decode_get`] result; `None` while
+/// the check is pending (the stage stays `DecodingQuery`).
+pub(crate) fn query_event(decoded: &Result<GetParams, GraphQLRejection>) -> Option<Event> {
+    Some(Event::QueryDecoded(match decoded {
+        Ok(GetParams::Checked(_)) => Selection::Query,
+        Ok(GetParams::Pending(_)) => return None,
         Err(r) if r.failure() == Failure::MutationOverGet => Selection::Mutation,
         Err(r) => Selection::Failed(r.failure()),
-    })
+    }))
 }
 
 /// The [`Event::BodyDecoded`] for a read-and-decoded POST body.
@@ -84,10 +106,10 @@ pub(crate) fn early_rejection(reply: Reply, method: &Method) -> GraphQLRejection
 /// with.
 pub(crate) fn finish_decoding(
     stage: Stage,
-    decoded: Result<Params, GraphQLRejection>,
+    decoded: Result<GetParams, GraphQLRejection>,
 ) -> Result<(Delivery, Params), GraphQLRejection> {
     match (stage, decoded) {
-        (Stage::Decoded(delivery), Ok(params)) => Ok((delivery, params)),
+        (Stage::Decoded(delivery), Ok(GetParams::Checked(params))) => Ok((delivery, params)),
         (Stage::Done(Reply::Rejected(failure)), Err(rejection)) => {
             debug_assert_eq!(failure, rejection.failure());
             Err(rejection)
@@ -136,6 +158,10 @@ pub(crate) fn finish_decoding(
 pub struct GraphQLRequest {
     request: Request,
     format: ResponseFormat,
+    /// A GET (or HEAD) naming a persisted operation: its mutation check
+    /// needs the server, and runs in [`GraphQLRequest::execute`] (the
+    /// lifecycle's `DecodingQuery` stage, finished there).
+    get_check_pending: bool,
 }
 
 impl GraphQLRequest {
@@ -162,14 +188,46 @@ impl GraphQLRequest {
     }
 
     /// Split into the GraphQL request and the negotiated media type.
+    ///
+    /// A GET (or HEAD) naming a persisted operation (`documentId` or
+    /// `extensions.persistedQuery`, no `query`) has not been checked for a
+    /// mutation yet: the extractor has no server to look it up in.
+    /// [`GraphQLRequest::execute`] checks it; a handler that executes the
+    /// parts itself must refuse persisted mutations over GET itself.
     pub fn into_parts(self) -> (Request, ResponseFormat) {
         (self.request, self.format)
     }
 
     /// Execute on `server` and pair the response with the negotiated media
     /// type.
+    ///
+    /// A GET (or HEAD) naming a persisted mutation is refused here, with
+    /// `405` and `Allow: POST`, as [`crate::GraphQL`] refuses it (GET
+    /// parameters with inline `query` text were already checked by the
+    /// extractor). A persisted request to a server that handles none is
+    /// answered with `PERSISTED_QUERY_NOT_SUPPORTED`.
     pub async fn execute(self, server: &Server) -> GraphQLResponse {
-        let response = if self.request.query.is_empty() && !server.handles_persisted_requests() {
+        if self.get_check_pending {
+            let request = &self.request;
+            let selects = params::selects_mutation_for(
+                &request.query,
+                request.document_id.as_deref(),
+                request.operation_name.as_deref(),
+                &request.extensions,
+                Some(server),
+            );
+            let selection = if selects == Some(true) {
+                Selection::Mutation
+            } else {
+                Selection::Query
+            };
+            let stage = Stage::DecodingQuery(Delivery::Single(self.format))
+                .on(Event::QueryDecoded(selection));
+            if let Stage::Done(Reply::Rejected(_)) = stage {
+                return GraphQLResponse::refused(&mutation_over_get(), self.format);
+            }
+        }
+        let response = if params::unsupported_persisted(&self.request, server) {
             persisted_query_not_supported_response()
         } else {
             server.execute(self.request).await
@@ -198,7 +256,8 @@ impl<S: Send + Sync> FromRequest<S> for GraphQLRequest {
         let (stage, decoded) = match stage {
             Stage::DecodingQuery(_) => {
                 let decoded = decode_get(req.uri().query(), None);
-                (stage.on(query_event(&decoded)), decoded)
+                let stage = query_event(&decoded).map_or(stage, |event| stage.on(event));
+                (stage, decoded)
             }
             Stage::CheckingContentType(_) => {
                 let checked = params::check_content_type(req.headers());
@@ -216,19 +275,32 @@ impl<S: Send + Sync> FromRequest<S> for GraphQLRequest {
                             format!("failed to read the request body: {}", e.body_text()),
                         )),
                     };
-                    (stage.on(body_event(&decoded)), decoded)
+                    (
+                        stage.on(body_event(&decoded)),
+                        decoded.map(GetParams::Checked),
+                    )
                 }
             }
             Stage::Done(reply) => return Err(early_rejection(reply, req.method())),
             stage => unreachable!("after negotiation: {stage:?}"),
         };
-        let (delivery, params) = finish_decoding(stage, decoded)?;
+        let (delivery, params, get_check_pending) = match (stage, decoded) {
+            // The GET's mutation check finishes in `execute`.
+            (Stage::DecodingQuery(delivery), Ok(GetParams::Pending(params))) => {
+                (delivery, params, true)
+            }
+            (stage, decoded) => {
+                let (delivery, params) = finish_decoding(stage, decoded)?;
+                (delivery, params, false)
+            }
+        };
         let Delivery::Single(format) = delivery else {
             unreachable!("event streams are not negotiated here")
         };
         Ok(Self {
             request: params.into_request(),
             format,
+            get_check_pending,
         })
     }
 }

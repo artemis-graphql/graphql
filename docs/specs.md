@@ -17,7 +17,7 @@ properties on purpose, as evidence of the bug.
 | `artemis-core` | dispatch driver, default-value coercion, field timing, subscription stream, incremental dispatch, publisher |
 | `artemis-federation` | entities, `@link` resolution |
 | `artemis-server` | build, request scope, subscription scope, instrumentation pipeline and request routes |
-| `artemis-axum` | HTTP request lifecycle, negotiation, SSE, multipart body, shutdown, WebSocket connection, driver and operation table |
+| `artemis-axum` | HTTP request lifecycle (with persisted operations: GET mutation check, APQ status and `Cache-Control`), negotiation, SSE, multipart body, shutdown, WebSocket connection, driver and operation table |
 | `artemis-macros-impl` | attribute arguments, parameters, input fields, expansion, entity join, schema source |
 | `artemis-codegenerator` | classification, naming, options, build-script output |
 | `artemis-test` | `block_on`, stream observation, the incremental merge's protocol checker, the WebSocket client's protocol checker (against the server's model), the SSE reader (against the server's model) |
