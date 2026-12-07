@@ -255,7 +255,11 @@ impl Server {
                     );
                     return execute(&self.inner.schema, exec).await;
                 }
-                ServerPersistedResolution::NeedsFullPipeline => {}
+                ServerPersistedResolution::NeedsFullPipeline(decision) => {
+                    let mut exec = self.execution_request(request);
+                    decision.attach(&mut exec);
+                    return execute(&self.inner.schema, exec).await;
+                }
             }
         }
         let exec = self.execution_request(request);

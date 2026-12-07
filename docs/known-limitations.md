@@ -87,7 +87,13 @@ repository rather than run as published. Read them with this page in mind.
   untrusted queries re-exposes the stack to deep documents (worst-case
   nested-list `@defer`/`@stream` execution overflows a 2 MiB debug thread at
   depth 77; plain synchronous execution overflows at 129 in debug and 337 in
-  release). See [instrumentation and limits](limits.md).
+  release). The instrumented and field-wrapped routes keep the default
+  safe: on a 2 MiB debug thread with `max_depth(None)`, nested objects
+  overflow past depth 247 with a `FieldWrapper` installed (255 without),
+  and nested lists past 242 with a wrapper, 87 with field callbacks alone
+  and 96 uninstrumented (`tests/default_depth_guard.rs` checks every
+  combination at the default limit, #64). See
+  [instrumentation and limits](limits.md).
 - **Siblings are not cancelled when a null propagates.** Sibling fields that
   are still pending run to completion and report their own errors. Changing
   this would change responses, so #44 left it as is.
@@ -137,12 +143,13 @@ repository rather than run as published. Read them with this page in mind.
   instrumentation chain give the same responses and cache statistics is
   checked on the real server for five configurations and one script of 21
   requests, not exhaustively. On the fast path, a cold manifest entry or a
-  custom `OperationStore` source runs the decision twice, so a custom
-  store's `get` is called twice per request (P-2, to be fixed in
-  `artemis-core`'s `__resolve_for_server`). A caller's `REQUEST`-phase
-  instrumentation that only observes (such as the OpenTelemetry one) makes
-  `Server::handles_persisted_requests` true, because the `Instrumentation`
-  trait cannot say whether a hook resolves requests without `query` text.
+  custom `OperationStore` source used to run the decision twice (P-2,
+  fixed in #64: the decision is carried to the hook). A caller's
+  `REQUEST`-phase instrumentation that only observes (such as the
+  OpenTelemetry one) makes `Server::handles_persisted_requests` true:
+  `Instrumentation::supplies_documents` (#64) can now say whether a hook
+  resolves requests without `query` text, but the server does not use it
+  yet.
   A resolver's `Ctx::request_extensions` sees the request's `extensions` as
   sent, not as a `REQUEST` hook rewrote them with
   `RequestContext::extensions_mut` (`ResolveContext` does not expose the
@@ -155,6 +162,26 @@ repository rather than run as published. Read them with this page in mind.
   `Context` passed as request data when the request is skipped. The
   concurrent-callers race in the old operation metadata is not reachable
   through artemis-core today, so it has no regression test.
+- **`artemis-core`'s models of the wrapping hooks, persisted operations and
+  `DocumentCache` (#64) are bounded.** `HookClose.tla` closes 3 hooks with up
+  to 2 panicking hook calls; `RequestEntry.tla` covers 2 hooks with the
+  phases abstracted into two groups (the Rust pinning test enumerates all
+  64 phase sets); `PersistedApq.tla` models one document, one caller
+  validator and every order of the three hooks, not the request-shape
+  decision (`decide_parts`, covered instead by an exhaustive test comparing
+  `__resolve_for_server` with the hook route); `DocumentCacheTable.tla`
+  models one shard with 3 colliding keys, up to 3 entries and the TinyLFU
+  sketch abstracted to "any frequency". That bound cannot catch a repair of
+  only the first hole of a multi-victim eviction (4 keys did not finish in
+  ten minutes); the unit test
+  `cache::tests::multi_victim_eviction_keeps_every_resident_findable`
+  covers that case on the real table instead. Concurrency between shards (`clear`,
+  `len` and `stats` are not atomic across shards) and the sketch's counters
+  are not modelled. The field-wrapping fast paths (`wraps_field`,
+  `any_collected_field_wrapped`, the inline incremental units) were audited
+  by reading and the existing tests, not modelled. `execute_document`
+  ignores `RequestContext::set_query` by design, so a `PersistedOperations`
+  hook on `execute_document` resolves an id but runs the caller's document.
 - **The differential tests do not cover** multi-threaded runtimes, resolver
   panics on the inline paths, federation entities under `@defer` (there is
   only a targeted test), or invalid and cyclic generated documents (#43,

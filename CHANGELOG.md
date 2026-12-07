@@ -73,6 +73,10 @@ will contain the following.
 - Guides under `docs/`, compiled as doc tests, and a README per crate.
 - Package metadata for publishing (except the licence, see
   `RELEASING.md`), a documentation build and a 1.88 MSRV check in CI.
+- `artemis-core`: `Instrumentation::supplies_documents()` (default
+  `false`) says whether an instrumentation can supply the document of a
+  request that carries no `query`. `PersistedOperations` returns `true`
+  when it resolves APQ hashes or trusted ids.
 
 ### Changed
 
@@ -150,6 +154,40 @@ will contain the following.
   context. A shut-down tracer used to leave resolvers with no span while
   `RequestTraceContext` held the parent, and a suppressed parent's span was
   hidden behind an empty span.
+- `artemis-core`: a panicking `on_request_end`, `on_request_cancelled` or
+  `on_execute_end` hook no longer breaks the "exactly one of end and
+  cancelled after every start" guarantee for the other instrumentations.
+  Before, a panic in one hook's `on_request_end` cancelled the hooks that
+  had already ended (`execute`, `execute_document`), and a panic in any close
+  hook on the other paths (execute hooks, subscription and incremental
+  streams, a `RequestAction::Respond`, a dropped future) left the outer
+  hooks with no close at all. Now every hook is closed once: the hooks after
+  a panicking end hook get their cancelled hook, and the first panic is
+  re-raised once all of them ran (`spec/HookClose.tla`).
+- `artemis-core`: on `execute_document`, request edits made by an
+  `on_request_start` hook that then returned `RequestAction::Skip`
+  (variables, operation name, extensions, data, `validate`) were dropped
+  when no hook stayed active or only parse and validate hooks did. They now
+  apply on every branch, as on `execute`, `subscribe` and
+  `execute_incremental` (`spec/RequestEntry.tla`).
+- `artemis-core`: `PersistedOperations` now declares
+  `ValidationCacheability::PerRequest`. With a `DocumentCache` placed
+  before it in the instrumentation list, a registration (`query` +
+  `sha256Hash`) served by the cache skipped its validate hook, so the
+  document was never registered (and a trusted manifest entry never cached)
+  and every hash-only request answered `PersistedQueryNotFound`. The order
+  `artemis-server` uses (persisted operations first) was not affected
+  (`spec/PersistedApq.tla`).
+- `artemis-core`: with a `FieldWrapper` installed (for example
+  OpenTelemetry field spans), `on_field_end` for an async field ran only
+  after all its async siblings had finished, so a 1 ms field was reported
+  with its slowest sibling's duration. Each field's end hooks now run in
+  the poll where that field completes, as without a wrapper.
+- `artemis-core`, `artemis-server`: a request that needs the full pipeline
+  (an APQ registration, or a persisted id plus a query) looked the hash or
+  id up in the `OperationStore` twice, once in the server's fast route and
+  again in `on_request_start`. The decision made by the first lookup is now
+  carried to the hook, so a custom store sees one `get` per request.
 
 ### Known limitations
 

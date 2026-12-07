@@ -190,6 +190,105 @@ This directory holds TLA+ specifications for the explicit state machines in
   its execute hooks closed with `on_execute_cancelled`, exactly once per
   unit).
 
+- [`HookClose.tla`](HookClose.tla) models the close half of the wrapping
+  hooks' pairing guarantee: one guard closing `N` open hooks in reverse
+  order when the request finishes or is dropped, with any hook call able to
+  panic. Every guard (`RequestHooks`, `OwnedRequestHooks`,
+  `ExecuteHooksRange`, `RequestStartGuard`, the `Respond` loops of
+  `start_request_mut` / `start_request_ref`, the subscription's
+  `finish_request` / `cancel_request`) now goes through `close_transition`
+  and `close_hooks` (`src/instrumentation.rs`). `Transition(p, ev)` is
+  `close_transition`, pinned on all 16 `(ClosePhase, CloseEvent)` pairs by
+  `instrumentation::tests::close_transition_agrees_with_spec_on_every_pair`.
+  It checks that each hook is closed at most once (`AtMostOneClose`) and,
+  unless the process aborted on a double panic, exactly once
+  (`ExactlyOneClose`), that a clean finish cancels nobody
+  (`NoCancelOnCleanFinish`), that once a close panicked the rest are
+  cancelled (`EndsThenCancels`) and that a guard ends `Closed`
+  (`ClosedWhenDone`). 40 distinct states with `N = 3`, `MaxPanics = 2`,
+  all 4 probes reached. The as-is models are evidence (H-1):
+  [`asis/HookCloseAsIsBorrowed.cfg`](asis/HookCloseAsIsBorrowed.cfg)
+  (`RequestHooks` before the fix, 46 states) violates `AtMostOneClose`
+  and `ExactlyOneClose`: a panicking `on_request_end` dropped the guard,
+  whose `Drop` called `on_request_cancelled` on hooks that had already
+  ended. [`asis/HookCloseAsIsDisarmed.cfg`](asis/HookCloseAsIsDisarmed.cfg)
+  (the other guards, 25 states) violates `ExactlyOneClose`: they disarmed
+  before the loop, so a panic left the remaining hooks unclosed, and a
+  panicking `on_*_cancelled` during `Drop` did the same. Reproduced by
+  `tests/hook_states.rs` (`a_panicking_on_request_end_*`,
+  `a_panicking_on_execute_end_still_closes_outer_execute_hooks`,
+  `a_panicking_on_request_cancelled_still_cancels_outer_hooks`). Fixed:
+  each close hook runs under `catch_unwind`, a panic turns the remaining
+  closes into cancels, and the first payload is resumed once every hook is
+  closed. (`ProbeUnwoundEnding` is unreachable in the as-is models: the old
+  code never continued after a panic.)
+- [`RequestEntry.tla`](RequestEntry.tla) models the start of a request on
+  each entry path (`execute`, `execute_document`, `subscribe`,
+  `execute_incremental`): two hooks, each with any phases, any outcome of
+  `on_request_start` and optional request edits, then the branch chosen
+  from the phases still active. `Branch(effective)` is `entry_branch`
+  (`src/executor.rs`), pinned on all 64 sets of active phases by
+  `executor::tests::entry_branch_agrees_with_spec_on_every_phase_set`. It
+  checks that edits made in `on_request_start` (also by a hook that then
+  returned `Skip`) reach the request that runs (`EditsApplied`), that a
+  `Continue` hook is always closed by a guard (`ContinueIsGuarded`) and no
+  guard is built without one (`GuardOnlyWhenActive`). 24,832 distinct
+  states, all 4 probes reached.
+  [`asis/RequestEntryAsIs.cfg`](asis/RequestEntryAsIs.cfg) violates
+  `EditsApplied` (H-2): on `execute_document`, which borrows the request
+  and keeps edits in `RequestRefOverrides`, the `Uninstrumented` and
+  `ParseValidateOnly` branches dropped them (variables, operation name,
+  extensions, data set before a `Skip`). Reproduced by
+  `tests/hook_states.rs::request_edits_before_skip_apply_on_execute_document*`.
+  Fixed: both branches carry the overrides into `execute_document`.
+- [`PersistedApq.tla`](PersistedApq.tla) models automatic persisted
+  queries across requests: the APQ registry for one document, a
+  `DocumentCache`, a caller's `DocumentOnly` validator, any instrumentation
+  order (the server's and any order a caller of `artemis-core` may pass),
+  any number of plain, registration and hash-only requests, and eviction of
+  either cache at any time. It checks that the registry only holds a
+  document that passed the built-in rules, the depth guard and every
+  validator inner to `PersistedOperations` (`RegisteredIsValid`), that a
+  hash-only request only runs a valid document (`HashOnlyServesValid`),
+  and that a registration answered with data is found by the next
+  hash-only request until evicted (`RegistrationSticks`). 197 distinct
+  states, all 5 probes reached.
+  [`asis/PersistedApqAsIs.cfg`](asis/PersistedApqAsIs.cfg)
+  (`PersistedOperations::validation_cacheability() == DocumentOnly`, 209
+  states) violates `RegistrationSticks` (H-3): with a `DocumentCache`
+  outer to `PersistedOperations` and the source already cached, the
+  registration was served from the cache, `PersistedOperations`'
+  `wrap_validate` was skipped and the hash was never registered, so every
+  hash-only request answered `PersistedQueryNotFound`. Reproduced by
+  `tests/persisted_states.rs::apq_registers_when_an_outer_document_cache_serves_the_registration`.
+  Fixed: `PersistedOperations` reports `PerRequest`, so its validate hook
+  runs on every cache hit. The security properties held in both versions.
+  The server's single-lookup route (`__resolve_for_server`) and the hook
+  route are checked to agree exhaustively by
+  `persisted_states::server_route_and_hook_route_agree_on_every_request_shape`
+  (5 configurations, warm and cold, every request shape), not by a model.
+- [`DocumentCacheTable.tla`](DocumentCacheTable.tla) models one shard of
+  `DocumentCache` (`ShardState`, `src/cache.rs`): the open-addressing
+  table that is also the CLOCK ring, its growth, cluster repair after a
+  removal, single- and multi-victim CLOCK eviction, in-place update and
+  TinyLFU admission (the sketch abstracted to any candidate frequency and
+  ageing at any time), with any insert, lookup, removal or clear in any
+  order. It checks that every resident entry is reachable from its home
+  slot (`Findable`), no key is resident twice (`NoDuplicates`), a probe
+  always ends (`ProbingTerminates`), the table never grows past
+  `2 * max_entries` (`NoSlotsBeyondCap`), `len` and `bytes` match the table
+  (`LenAccurate`, `BytesAccurate`) and stay within the limits
+  (`WithinBounds`), and resident frequencies and the hand stay in range
+  (`ResidentFreqPositive`, `HandInRing`). 53,762 distinct states with
+  three colliding keys, all 6 probes reached; no violation (there is no
+  Rust transition table to pin: the machine is the data structure). The
+  bound cannot tell a repair of only the first of several holes from the
+  real one, so
+  `cache::tests::multi_victim_eviction_keeps_every_resident_findable`
+  checks the same table properties on the real `ShardState` after every
+  step of a colliding workload; it fails when only the first hole is
+  repaired.
+
 ## Run them
 
 Needs Node only; the checker (`tla`, a TLC reimplementation) is fetched by `npx`.
@@ -233,6 +332,26 @@ or, with `npx` alone, `npx --yes tla@0.0.11 -config "$PWD/crates/artemis-core/sp
 `ProbeNestedAnnouncedLater` unreached); `IncrementalDispatchAsIs.cfg`
 violates `DeferredLoadResolves`.
 
+The models added for PRs #50 to #59 run the same way:
+
+```bash
+cd crates/artemis-core/spec
+for m in HookClose.cfg asis/HookCloseAsIsBorrowed.cfg asis/HookCloseAsIsDisarmed.cfg \
+         RequestEntry.cfg asis/RequestEntryAsIs.cfg \
+         PersistedApq.cfg asis/PersistedApqAsIs.cfg DocumentCacheTable.cfg; do
+  TLA_VERSION=0.0.11 node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+    "$PWD/$(basename ${m%.cfg} | sed -E 's/AsIs.*$//').tla" -config "$PWD/$m"
+done
+```
+
+Expected: `HookClose.cfg`, `RequestEntry.cfg`, `PersistedApq.cfg` and
+`DocumentCacheTable.cfg` pass with every probe reached;
+`HookCloseAsIsBorrowed.cfg` violates `ExactlyOneClose` and
+`AtMostOneClose`, `HookCloseAsIsDisarmed.cfg` violates `ExactlyOneClose`
+(both leave `ProbeUnwoundEnding` unreached), `RequestEntryAsIs.cfg`
+violates `EditsApplied` (masking `ProbeParseValidate`) and
+`PersistedApqAsIs.cfg` violates `RegistrationSticks`.
+
 Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that situation (all 5 probes in
 `DispatchDriver.cfg`, all 4 probes in `DefaultCoercion.cfg`, all 4 probes
@@ -264,7 +383,19 @@ Any other name in the list is a bug in the code or in the model; drop the
   `Publisher.tla`), the executor starts recording fragments, groups or
   streams in a different order (`Disc` in the model), or the loop's
   dispatch (`drive`, the top-of-loop wave) changes (rerun
-  `IncrementalDispatch.tla`).
+  `IncrementalDispatch.tla`);
+- `close_transition`, `close_hooks`, `close_request_hooks` or any hook
+  guard in `src/instrumentation.rs` / `src/subscription.rs` changes, or a
+  new place starts or closes request or execute hooks (rerun
+  `HookClose.tla`);
+- `entry_branch`, `StartExecute*` or `RequestRefOverrides` in
+  `src/executor.rs` change, or a new entry path or phase is added (rerun
+  `RequestEntry.tla`);
+- `PersistedOperations`' hooks, `validation_cacheability`,
+  `needs_cached_validate` or `validated_by` change, or the server's
+  instrumentation order changes (rerun `PersistedApq.tla`);
+- `ShardState` in `src/cache.rs` changes (rerun `DocumentCacheTable.tla`
+  and `cache::tests`).
 
 ## What they do not cover
 
@@ -297,3 +428,18 @@ Any other name in the list is a bug in the code or in the model; drop the
   shared, streamed and orphaned records, not every document. Dataloader
   waves are `IncrementalDispatch.tla`'s, which models one deferred unit
   and one stream (one load each).
+- `HookClose.tla` closes one guard with three hooks; nesting (request
+  guard around execute guard) is the same machine twice and is covered by
+  `tests/hook_states.rs`. It treats a panic inside a close hook while the
+  thread already unwinds as an abort, as Rust does.
+- `RequestEntry.tla` abstracts the six phases to three and two hooks; the
+  pinning test covers all 64 real phase sets.
+- `PersistedApq.tla` models one document, one validator and three hook
+  positions, not trusted-document manifests (covered by
+  `tests/persisted_states.rs`) or concurrent registrations (each is one
+  `insert` under the store's lock).
+- `DocumentCacheTable.tla` is one shard with three keys; shard selection,
+  the `get` read path's atomics and the real TinyLFU counters are not
+  modelled (see the multi-victim note above).
+- Field wrapping (`execute_compiled_fields_wrapped`) has no model: the
+  field-end timing it got wrong is checked by `tests/field_end_states.rs`.
