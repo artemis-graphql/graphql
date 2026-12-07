@@ -414,7 +414,8 @@ This directory holds TLA+ specifications for the explicit state machines in
   `RootWrapperOuterScopeConsistent`, `WrapperApplyOnTopAndClearExact`),
   absence of dead/unroutable `root_field_local` when a custom root field
   resolver is registered (`CustomResolverNoRootFieldLocal`), absence of
-  cross-field or depth-2 leaks (`NoForeignRootFieldLeak`), canonical
+  `root_field_local` leaks to sibling or depth-2 same-name fields
+  (`NoForeignRootFieldLeak`), canonical
   `root_field_local` representation (`RootFieldLocalCanonical`), exact child
   and list-item local contexts (`ChildAndItemsExact`), multi-event isolation
   (`NoCrossEventLeakage`), and zero extra `LocalContext` allocation on
@@ -699,4 +700,10 @@ Any other name in the list is a bug in the code or in the model; drop the
   `MaxEvents = 3`, 1,504 states); 2D nested lists (`[[Alpha!]!]!`), abstract
   interface lists (`[Node!]!`), aliased root fields, and `Compiled` vs
   `Dynamic` execution equivalence are covered by
-  `tests/local_context_subscription.rs`.
+  `tests/local_context_subscription.rs`. The model tracks only the
+  `root_field_local` a sibling root field receives, not the operation-wide
+  `env.local_context` it inherits: an event's node-level update is applied
+  to `env.local_context` by design (so root hooks and wrappers see it), so
+  under `validate(false)` with several root fields every sibling also sees
+  it, as `ScopedOnly` events already did before routing was made explicit.
+  Spec-valid subscriptions select exactly one root field.
