@@ -20,9 +20,9 @@ use artemis_core::{
 };
 use artemis_dataloader::{BatchLoader, DataLoader, LoaderConfig};
 use artemis_federation::{
-    EntityResolver, FederationDirective, FederationError, Representation,
-    RepresentationEntityResolver, SubgraphBuilder, SubgraphMetadata, TransformedSubgraph,
-    transform,
+    EntityResolver, FederatedTracingInstrumentation, FederatedTracingOptions, FederationDirective,
+    FederationError, Representation, RepresentationEntityResolver, SubgraphBuilder,
+    SubgraphMetadata, TransformedSubgraph, transform,
 };
 use artemis_parser::{self as ast, OperationType};
 
@@ -301,6 +301,7 @@ pub struct ServerBuilder {
     internal_hook: Option<Arc<InternalErrorHook>>,
     instrumentations: Vec<Arc<dyn Instrumentation>>,
     document_cache: DocumentCacheSetting,
+    federated_tracing: Option<FederatedTracingOptions>,
     apq: Option<ApqConfig>,
     trusted_operations: Option<TrustedOperationsConfig>,
     persisted_operations: Option<Arc<PersistedOperations>>,
@@ -1474,6 +1475,28 @@ impl ServerBuilder {
         self
     }
 
+    /// Enable or disable Apollo federated inline tracing (`ftv1`, default
+    /// `false`).
+    ///
+    /// When enabled, requests carrying [`artemis_federation::FederatedTraceRequest::Ftv1`]
+    /// in their request context return a base64-encoded protobuf `Trace` in
+    /// `extensions.ftv1`. `artemis-axum`'s `GraphQL` service automatically
+    /// translates the `apollo-federation-include-trace: ftv1` HTTP header into
+    /// that context value whenever federated tracing is enabled here. Requests
+    /// without it skip tracing with zero allocation and zero per-field work.
+    pub fn federated_tracing(mut self, enabled: bool) -> Self {
+        self.federated_tracing = enabled.then(FederatedTracingOptions::default);
+        self
+    }
+
+    /// Enable Apollo federated inline tracing (`ftv1`) with custom
+    /// [`FederatedTracingOptions`] (for example error masking or a custom
+    /// activation predicate).
+    pub fn federated_tracing_options(mut self, options: FederatedTracingOptions) -> Self {
+        self.federated_tracing = Some(options);
+        self
+    }
+
     /// Enable Automatic Persisted Queries (APQ), off by default.
     ///
     /// Clients speak the Apollo APQ v1 protocol
@@ -2072,30 +2095,40 @@ impl ServerBuilder {
             DocumentCacheSetting::Config(cfg) => Some(Arc::new(DocumentCache::with_config(cfg))),
             DocumentCacheSetting::Shared(cache) => Some(cache),
         };
-        let extra =
-            usize::from(persisted_operations.is_some()) + usize::from(document_cache.is_some());
-        let instrumentations = if extra > 0 {
-            let mut insts = Vec::with_capacity(self.instrumentations.len() + extra);
-            if let Some(persisted) = &persisted_operations {
-                insts.push(Arc::clone(persisted) as Arc<dyn Instrumentation>);
-            }
-            if let Some(cache) = &document_cache {
-                insts.push(Arc::clone(cache) as Arc<dyn Instrumentation>);
-            }
-            insts.extend(self.instrumentations);
-            insts
-        } else {
-            self.instrumentations
-        };
-        let has_request_hooks = instrumentations
+        let has_federated_tracing = self.federated_tracing.is_some();
+        let extra = usize::from(has_federated_tracing)
+            + usize::from(persisted_operations.is_some())
+            + usize::from(document_cache.is_some());
+        let mut insts = Vec::with_capacity(self.instrumentations.len() + extra);
+        if let Some(opts) = self.federated_tracing {
+            // Place federated tracing outermost so its duration covers the
+            // full request and its `on_request_end` runs after inner hooks.
+            // It does not observe PARSE or VALIDATE, so persisted operations
+            // and `document_cache` remain the outermost parse/validation
+            // instrumentations.
+            insts.push(
+                Arc::new(FederatedTracingInstrumentation::with_options(opts))
+                    as Arc<dyn Instrumentation>,
+            );
+        }
+        if let Some(persisted) = &persisted_operations {
+            insts.push(Arc::clone(persisted) as Arc<dyn Instrumentation>);
+        }
+        if let Some(cache) = &document_cache {
+            insts.push(Arc::clone(cache) as Arc<dyn Instrumentation>);
+        }
+        insts.extend(self.instrumentations);
+        let has_request_hooks = insts
             .iter()
             .any(|inst| inst.phases().contains(InstrumentationPhases::REQUEST));
+        let instrumentations = (!insts.is_empty()).then(|| Arc::from(insts));
         Ok(Server::from_inner(ServerInner {
             schema,
             shared,
             federation,
             instrumentations,
             document_cache,
+            has_federated_tracing,
             persisted_operations,
             has_request_hooks,
             max_depth: self.max_depth.0,

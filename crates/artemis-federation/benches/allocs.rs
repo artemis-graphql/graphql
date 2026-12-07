@@ -10,12 +10,15 @@
 mod support;
 
 use std::hint::black_box;
+use std::sync::Arc;
 
 use artemis_bench::alloc::{CountingAllocator, measure_allocs, print_alloc_table};
 use artemis_bench::corpora::federation::{ENTITIES_QUERY, EntityMix, PRODUCTS_SDL};
 use artemis_bench::corpora::graphql;
 use artemis_core::{ExecutionRequest, execute_document};
-use artemis_federation::{SubgraphBuilder, transform_sdl};
+use artemis_federation::{
+    FederatedTraceRequest, FederatedTracingInstrumentation, SubgraphBuilder, transform_sdl,
+};
 use artemis_parser::parse;
 
 #[global_allocator]
@@ -77,6 +80,38 @@ fn main() {
             ));
         }
     }
+
+    let tracer: Arc<dyn artemis_core::Instrumentation> =
+        Arc::new(FederatedTracingInstrumentation::new());
+    let shared: Arc<[Arc<dyn artemis_core::Instrumentation>]> = Arc::from([tracer]);
+    let req_absent = support::entities_request(100, EntityMix::MixedTypes)
+        .with_shared_instrumentations(Arc::clone(&shared));
+    let (resp, r) = measure_allocs(|| {
+        rt.block_on(async {
+            black_box(execute_document(subgraph.schema(), &entities_doc, &req_absent).await)
+        })
+    });
+    assert!(resp.extensions.get("ftv1").is_none());
+    rows.push((
+        "_entities mixed_types x100 ftv1 absent (per rep)".to_owned(),
+        100,
+        r,
+    ));
+
+    let req_present = support::entities_request(100, EntityMix::MixedTypes)
+        .with_data(FederatedTraceRequest::Ftv1)
+        .with_shared_instrumentations(shared);
+    let (resp, r) = measure_allocs(|| {
+        rt.block_on(async {
+            black_box(execute_document(subgraph.schema(), &entities_doc, &req_present).await)
+        })
+    });
+    assert!(resp.extensions.get("ftv1").is_some());
+    rows.push((
+        "_entities mixed_types x100 ftv1 present (per rep)".to_owned(),
+        100,
+        r,
+    ));
 
     println!("\n=== artemis-federation deterministic allocation report ===");
     let table: Vec<_> = rows.iter().map(|(n, o, r)| (n.as_str(), *o, *r)).collect();

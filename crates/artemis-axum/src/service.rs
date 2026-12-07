@@ -15,7 +15,9 @@ use http::request::Parts;
 use http::{HeaderValue, Method};
 use http_body_util::{BodyExt, LengthLimitError, Limited};
 
-use crate::extract::{body_event, decode_get, early_rejection, finish_decoding, query_event};
+use crate::extract::{
+    body_event, decode_get, early_rejection, federated_trace_request, finish_decoding, query_event,
+};
 use crate::lifecycle::{Delivery, Event, Failure, MethodKind, Reply, Stage, negotiate};
 use crate::params;
 use crate::rejection::GraphQLRejection;
@@ -442,7 +444,7 @@ impl GraphQL {
             Err(rejection) => return rejection.into_response(),
         };
         let stage = Stage::Decoded(delivery);
-        let mut request = params.into_request();
+        let mut request = self.attach_federated_trace(&parts.headers, params.into_request());
         let hooked = match &self.context {
             None => Ok(request),
             Some(ContextHook::Sync(hook)) => hook(&parts, request),
@@ -524,6 +526,15 @@ impl GraphQL {
             }
             stage => unreachable!("after the context hook: {stage:?}"),
         }
+    }
+
+    fn attach_federated_trace(&self, headers: &http::HeaderMap, request: Request) -> Request {
+        if self.server.has_federated_tracing()
+            && let Some(trace) = federated_trace_request(headers)
+        {
+            return request.data(trace);
+        }
+        request
     }
 
     async fn read_body<B>(&self, parts: &Parts, body: B) -> Result<Bytes, GraphQLRejection>

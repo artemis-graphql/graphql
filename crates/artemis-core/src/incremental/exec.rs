@@ -61,6 +61,7 @@ pub(crate) struct OpCtx<'a> {
     pub(crate) resolvers: Option<&'a ResolverRegistry>,
     pub(crate) instrumentations: &'a [Arc<dyn Instrumentation>],
     pub(crate) request_states: &'a RequestStates,
+    pub(crate) has_field_hooks: bool,
     pub(crate) has_field_wrappers: bool,
     pub(crate) operation_name: Option<&'a str>,
     pub(crate) analysis: &'a Analysis,
@@ -197,6 +198,7 @@ impl<'a> Unit<'a> {
                 request_resolvers: op.resolvers,
                 instrumentations: op.instrumentations,
                 request_states: op.request_states,
+                has_field_hooks: op.has_field_hooks,
                 has_field_wrappers: op.has_field_wrappers,
                 execution_id: ExecutionId::next(),
                 errors: ErrorSink::new(op.source),
@@ -410,6 +412,7 @@ pub(crate) fn start_group_step<'a>(
             request_resolvers: op.resolvers,
             instrumentations: op.instrumentations,
             request_states: op.request_states,
+            has_field_hooks: false,
             has_field_wrappers: false,
             execution_id: ExecutionId::next(),
             errors: ErrorSink::new(op.source),
@@ -947,6 +950,7 @@ pub(crate) fn start_stream_batch<'a>(
             request_resolvers: op.resolvers,
             instrumentations: op.instrumentations,
             request_states: op.request_states,
+            has_field_hooks: false,
             has_field_wrappers: false,
             execution_id: ExecutionId::next(),
             errors: ErrorSink::new(op.source),
@@ -1714,9 +1718,20 @@ async fn spine_field<'x, 'a: 'x>(
             })
     });
 
-    let use_wrappers = ctx.has_field_wrappers && list_stream.is_none();
+    let custom_resolver = ctx.get_type_resolvers(&parent_type.name).get(field_name);
+    let has_custom_resolver = custom_resolver.is_some();
+    let use_wrappers = ctx.has_field_wrappers
+        && list_stream.is_none()
+        && crate::executor::any_wrapper_wraps_field(
+            ctx.instrumentations,
+            ctx.request_states,
+            parent_type,
+            field_def,
+            has_custom_resolver,
+            crate::instrumentation::field_depth_of_path(&path),
+        );
 
-    let inst_states = if ctx.instrumentations.is_empty() || use_wrappers {
+    let inst_states = if !ctx.has_field_hooks || use_wrappers {
         InstStates::None
     } else {
         let mut inst_ctx = FieldInstrumentationContext {
@@ -1725,6 +1740,7 @@ async fn spine_field<'x, 'a: 'x>(
             field_def,
             response_name: key,
             path: &path,
+            has_custom_resolver,
             data: ctx.data,
             extensions: ctx.extensions,
             request_state: None,
@@ -1754,16 +1770,16 @@ async fn spine_field<'x, 'a: 'x>(
                 ListStreamFuture::Pending(fut) => fut.await.map(Resolved::Stream),
             }
         } else if use_wrappers {
-            let resolver = ctx.get_type_resolvers(&parent_type.name).get(field_name);
             let wrap_ctx = FieldWrapContext {
                 execution_id: ctx.execution_id,
                 response_name: key,
+                has_custom_resolver,
                 resolve: rctx,
                 extensions: ctx.extensions,
                 request_state: None,
             };
             let mut base = field_base(move |wctx: FieldWrapContext<'_>| {
-                if let Some(resolver) = resolver {
+                if let Some(resolver) = custom_resolver {
                     resolver.resolve(wctx.resolve)
                 } else {
                     ResolveFuture::Ready(crate::resolver::default_field_resolver(
@@ -1782,7 +1798,7 @@ async fn spine_field<'x, 'a: 'x>(
             )
             .await
             .map(Resolved::Value)
-        } else if let Some(resolver) = ctx.get_type_resolvers(&parent_type.name).get(field_name) {
+        } else if let Some(resolver) = custom_resolver {
             match resolver.resolve(rctx) {
                 ResolveFuture::Ready(r) => r.map(Resolved::Value),
                 ResolveFuture::Pending(fut) => fut.await.map(Resolved::Value),
@@ -1808,6 +1824,7 @@ async fn spine_field<'x, 'a: 'x>(
                     field_def,
                     response_name: key,
                     path: &path,
+                    has_custom_resolver,
                     data: ctx.data,
                     extensions: ctx.extensions,
                     request_state: None,
@@ -1830,6 +1847,7 @@ async fn spine_field<'x, 'a: 'x>(
                     field_def,
                     response_name: key,
                     path: &err.path,
+                    has_custom_resolver,
                     data: ctx.data,
                     extensions: ctx.extensions,
                     request_state: None,

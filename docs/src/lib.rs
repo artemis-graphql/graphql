@@ -11,10 +11,13 @@ use artemis_codegenerator as _;
 use artemis_core as _;
 use artemis_dataloader as _;
 use artemis_federation as _;
+use artemis_opentelemetry as _;
 use artemis_parser as _;
 use artemis_server as _;
 use artemis_test as _;
 use axum as _;
+use opentelemetry as _;
+use opentelemetry_sdk as _;
 use tokio as _;
 
 #[doc = include_str!("../../README.md")]
@@ -41,6 +44,8 @@ pub mod incremental_delivery {}
 pub mod limits {}
 #[doc = include_str!("../document-cache.md")]
 pub mod document_cache {}
+#[doc = include_str!("../opentelemetry.md")]
+pub mod opentelemetry_guide {}
 #[doc = include_str!("../persisted-operations.md")]
 pub mod persisted_operations {}
 #[doc = include_str!("../testing.md")]

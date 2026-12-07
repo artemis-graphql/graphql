@@ -19,9 +19,9 @@ use crate::error::{ErrorLocation, ErrorSink, GraphQLError, PathSegment};
 use crate::incremental::IncrementalParts;
 use crate::instrumentation::{
     ExecuteContext, ExecutionId, ExecutionInfo, FieldInstrumentationContext, FieldWrapContext,
-    Instrumentation, InstrumentationPhases, RequestHooks, RequestStates, active_phases, field_base,
-    needs_cached_validate, run_execute_chain, run_field_layer, run_parse_chain, run_validate_chain,
-    start_request_mut, start_request_ref,
+    Instrumentation, InstrumentationPhases, OwnedInstrumentations, RequestHooks, RequestStates,
+    active_phases, active_phases_for, field_base, needs_cached_validate, run_execute_chain,
+    run_field_layer, run_parse_chain, run_validate_chain, start_request_mut, start_request_ref,
 };
 use crate::introspection::{
     IntroFieldOp, IntroObjKind, IntroSchemaObjs, IntrospectionTarget, format_input_default_value,
@@ -74,6 +74,9 @@ pub struct ExecutionRequest {
     pub dispatcher: Option<Arc<dyn BatchDispatcher>>,
     /// Optional instrumentation hooks (empty = zero-overhead fast path).
     pub instrumentations: Vec<Arc<dyn Instrumentation>>,
+    /// Shared immutable instrumentation list (e.g. from `artemis-server`) so
+    /// per-request execution avoids cloning a `Vec` on every request.
+    shared_instrumentations: Option<Arc<[Arc<dyn Instrumentation>]>>,
     /// Whether to validate the document before execution (default `true`).
     pub validate: bool,
     /// Maximum allowed selection-set nesting depth (default
@@ -110,6 +113,7 @@ impl ExecutionRequest {
             resolvers: None,
             dispatcher: None,
             instrumentations: Vec::new(),
+            shared_instrumentations: None,
             validate: true,
             max_depth: Some(crate::depth::DEFAULT_MAX_DEPTH),
             event_scope: None,
@@ -185,8 +189,68 @@ impl ExecutionRequest {
 
     /// Attach an [`Instrumentation`] hook.
     pub fn with_instrumentation(mut self, inst: Arc<dyn Instrumentation>) -> Self {
+        if let Some(shared) = self.shared_instrumentations.take() {
+            self.instrumentations.extend(shared.iter().cloned());
+        }
         self.instrumentations.push(inst);
         self
+    }
+
+    /// Attach a shared slice of [`Instrumentation`] hooks without per-request
+    /// `Vec` allocation (useful for servers sharing one list across requests).
+    pub fn with_shared_instrumentations(
+        mut self,
+        instrumentations: Arc<[Arc<dyn Instrumentation>]>,
+    ) -> Self {
+        if instrumentations.is_empty() {
+            return self;
+        }
+        if self.instrumentations.is_empty() && self.shared_instrumentations.is_none() {
+            self.shared_instrumentations = Some(instrumentations);
+        } else {
+            if let Some(prev) = self.shared_instrumentations.take() {
+                self.instrumentations.extend(prev.iter().cloned());
+            }
+            self.instrumentations
+                .extend(instrumentations.iter().cloned());
+        }
+        self
+    }
+
+    #[inline]
+    pub(crate) fn has_instrumentations(&self) -> bool {
+        !self.instrumentations.is_empty() || self.shared_instrumentations.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn effective_instrumentations(&self) -> &[Arc<dyn Instrumentation>] {
+        if !self.instrumentations.is_empty() {
+            &self.instrumentations
+        } else if let Some(shared) = &self.shared_instrumentations {
+            shared
+        } else {
+            &[]
+        }
+    }
+
+    pub(crate) fn take_owned_instrumentations(&mut self) -> OwnedInstrumentations {
+        if let Some(shared) = self.shared_instrumentations.take() {
+            if self.instrumentations.is_empty() {
+                return OwnedInstrumentations::Shared(shared);
+            }
+            let mut merged = Vec::with_capacity(shared.len() + self.instrumentations.len());
+            merged.extend(shared.iter().cloned());
+            merged.append(&mut self.instrumentations);
+            return OwnedInstrumentations::Vec(merged);
+        }
+        OwnedInstrumentations::Vec(std::mem::take(&mut self.instrumentations))
+    }
+
+    pub(crate) fn restore_owned_instrumentations(&mut self, owned: OwnedInstrumentations) {
+        match owned {
+            OwnedInstrumentations::Vec(v) => self.instrumentations = v,
+            OwnedInstrumentations::Shared(s) => self.shared_instrumentations = Some(s),
+        }
     }
 
     /// Attach a per-event [`EventScope`] for subscriptions (see
@@ -436,7 +500,9 @@ impl InstStates {
         match instrumentations {
             [] => Self::None,
             [inst] => {
-                if !inst.phases().contains(InstrumentationPhases::FIELD) {
+                if !request_states.is_active(0)
+                    || !inst.phases().contains(InstrumentationPhases::FIELD)
+                {
                     return Self::None;
                 }
                 ctx.request_state = request_states.get(0);
@@ -445,7 +511,9 @@ impl InstStates {
             many => {
                 let mut states = Vec::with_capacity(many.len());
                 for (i, inst) in many.iter().enumerate() {
-                    if inst.phases().contains(InstrumentationPhases::FIELD) {
+                    if request_states.is_active(i)
+                        && inst.phases().contains(InstrumentationPhases::FIELD)
+                    {
                         ctx.request_state = request_states.get(i);
                         states.push(inst.on_field_start(ctx));
                     } else {
@@ -468,14 +536,19 @@ impl InstStates {
         match self {
             Self::None => {}
             Self::One(state) => {
-                if let Some(inst) = instrumentations.first() {
+                if let Some(inst) = instrumentations.first()
+                    && request_states.is_active(0)
+                    && inst.phases().contains(InstrumentationPhases::FIELD)
+                {
                     ctx.request_state = request_states.get(0);
                     inst.on_field_end(ctx, state, result);
                 }
             }
             Self::Many(states) => {
                 for (i, (inst, state)) in instrumentations.iter().zip(states).enumerate().rev() {
-                    if inst.phases().contains(InstrumentationPhases::FIELD) {
+                    if request_states.is_active(i)
+                        && inst.phases().contains(InstrumentationPhases::FIELD)
+                    {
                         ctx.request_state = request_states.get(i);
                         inst.on_field_end(ctx, state, result);
                     }
@@ -639,6 +712,32 @@ enum PathNode<'p, 'a> {
 }
 
 impl<'a> PathNode<'_, 'a> {
+    #[inline]
+    fn field_depth(self) -> usize {
+        let mut depth = 0usize;
+        let mut cur = self;
+        loop {
+            match cur {
+                Self::Root => return depth,
+                Self::Saved(slice) => {
+                    for seg in slice {
+                        if matches!(seg, BorrowedPathSeg::Field(_)) {
+                            depth += 1;
+                        }
+                    }
+                    return depth;
+                }
+                Self::Field(parent, _) => {
+                    depth += 1;
+                    cur = *parent;
+                }
+                Self::Index(parent, _) => {
+                    cur = *parent;
+                }
+            }
+        }
+    }
+
     fn to_saved(self) -> SavedPath<'a> {
         let mut extra = 0usize;
         let mut cur = self;
@@ -866,6 +965,14 @@ impl<'a> ExecPath<'_, '_, 'a> {
     }
 
     #[inline]
+    fn field_depth(&self) -> usize {
+        match self {
+            Self::Lazy(node) => node.field_depth(),
+            Self::Active(buf) => crate::instrumentation::field_depth_of_path(&buf.segments),
+        }
+    }
+
+    #[inline]
     fn with_field<R>(
         &mut self,
         response_name: &'a str,
@@ -1051,7 +1158,7 @@ impl<'a> TypeResolvers<'a> {
 }
 
 /// Shared empty per-request state table for uninstrumented/fast paths.
-pub(crate) static EMPTY_REQUEST_STATES: RequestStates = RequestStates::None;
+pub(crate) static EMPTY_REQUEST_STATES: RequestStates = RequestStates::EMPTY;
 
 /// Parsed AST document: owned directly on the uninstrumented fast path (zero
 /// extra `Arc` allocation) or shared via `Arc` when instrumentation is active
@@ -1095,17 +1202,43 @@ pub(crate) struct ExecCtx<'a> {
     pub(crate) request_resolvers: Option<&'a ResolverRegistry>,
     pub(crate) instrumentations: &'a [Arc<dyn Instrumentation>],
     pub(crate) request_states: &'a RequestStates,
+    pub(crate) has_field_hooks: bool,
     pub(crate) has_field_wrappers: bool,
     pub(crate) execution_id: ExecutionId,
     pub(crate) errors: ErrorSink<'a>,
 }
 
-/// Return `true` if any instrumentation provides a [`crate::FieldWrapper`].
+/// Return `true` if any active instrumentation provides a [`crate::FieldWrapper`].
 #[inline]
-pub(crate) fn has_any_field_wrapper(instrumentations: &[Arc<dyn Instrumentation>]) -> bool {
-    instrumentations
-        .iter()
-        .any(|i| i.phases().contains(InstrumentationPhases::FIELD) && i.field_wrapper().is_some())
+pub(crate) fn has_any_field_wrapper(
+    instrumentations: &[Arc<dyn Instrumentation>],
+    states: &RequestStates,
+) -> bool {
+    instrumentations.iter().enumerate().any(|(i, inst)| {
+        states.is_active(i)
+            && inst.phases().contains(InstrumentationPhases::FIELD)
+            && inst.field_wrapper().is_some()
+    })
+}
+
+/// Return `true` if any active instrumentation's [`crate::FieldWrapper`] opts
+/// into wrapping this specific field.
+#[inline]
+pub(crate) fn any_wrapper_wraps_field(
+    instrumentations: &[Arc<dyn Instrumentation>],
+    states: &RequestStates,
+    parent_type: &ObjectType,
+    field_def: &FieldDef,
+    has_custom_resolver: bool,
+    depth: usize,
+) -> bool {
+    instrumentations.iter().enumerate().any(|(i, inst)| {
+        states.is_active(i)
+            && inst.phases().contains(InstrumentationPhases::FIELD)
+            && inst
+                .field_wrapper()
+                .is_some_and(|w| w.wraps_field(parent_type, field_def, has_custom_resolver, depth))
+    })
 }
 
 impl<'a> ExecCtx<'a> {
@@ -1147,38 +1280,100 @@ impl<'a> ExecCtx<'a> {
     }
 }
 
-/// Parse, validate, and execute a GraphQL [`ExecutionRequest`] against a [`Schema`].
-pub async fn execute(schema: &Schema, request: ExecutionRequest) -> ExecutionResponse {
-    if request.instrumentations.is_empty() {
-        let doc = match parse_query_uninstrumented(&request.query) {
-            Ok(doc) => doc,
-            Err(response) => return response,
-        };
-        return execute_document_uninstrumented(schema, &doc, Some(&request.query), &request).await;
+enum StartExecute<'a> {
+    Uninstrumented(ExecutionRequest),
+    ParseValidateOnly(ExecutionRequest, RequestStates),
+    ShortCircuit(ExecutionResponse),
+    Instrumented(BoxFuture<'a, ExecutionResponse>),
+}
+
+#[cold]
+#[inline(never)]
+fn start_execute_instrumented(
+    schema: &Schema,
+    mut request: ExecutionRequest,
+    active: InstrumentationPhases,
+) -> StartExecute<'_> {
+    let mut states = RequestStates::EMPTY;
+    let has_request = active.contains(InstrumentationPhases::REQUEST);
+    let started = if has_request {
+        match start_request_mut(schema, &mut request, &mut states) {
+            Ok(started) => started,
+            Err(response) => return StartExecute::ShortCircuit(response),
+        }
+    } else {
+        0
+    };
+    let effective = active_phases_for(request.effective_instrumentations(), &states);
+    if effective.is_empty() {
+        return StartExecute::Uninstrumented(request);
     }
-    let active = active_phases(&request.instrumentations);
-    if !active.intersects(
+    if !effective.intersects(
         InstrumentationPhases::REQUEST
             .union(InstrumentationPhases::EXECUTE)
             .union(InstrumentationPhases::FIELD),
     ) {
-        let (doc, validated_by) = match parse_request(schema, &request, &EMPTY_REQUEST_STATES) {
-            Ok(ok) => ok,
-            Err(response) => return response,
-        };
-        return execute_document_parse_validate_only(
-            schema,
-            &doc,
-            doc.as_arc(),
-            Some(&request.query),
-            &request,
-            validated_by,
-        )
-        .await;
+        return StartExecute::ParseValidateOnly(request, states);
     }
-    Box::pin(execute_instrumented(schema, request, active)).await
+    let has_active_request = has_request && effective.contains(InstrumentationPhases::REQUEST);
+    StartExecute::Instrumented(Box::pin(execute_instrumented(
+        schema,
+        request,
+        states,
+        started,
+        has_active_request,
+    )))
 }
 
+/// Parse, validate, and execute a GraphQL [`ExecutionRequest`] against a [`Schema`].
+pub async fn execute(schema: &Schema, mut request: ExecutionRequest) -> ExecutionResponse {
+    if request.has_instrumentations() {
+        let active = active_phases(request.effective_instrumentations());
+        if !active.intersects(
+            InstrumentationPhases::REQUEST
+                .union(InstrumentationPhases::EXECUTE)
+                .union(InstrumentationPhases::FIELD),
+        ) {
+            return execute_parse_validate_only(schema, &request, &EMPTY_REQUEST_STATES).await;
+        }
+        match start_execute_instrumented(schema, request, active) {
+            StartExecute::Uninstrumented(req) => request = req,
+            StartExecute::ParseValidateOnly(req, states) => {
+                return execute_parse_validate_only(schema, &req, &states).await;
+            }
+            StartExecute::ShortCircuit(response) => return response,
+            StartExecute::Instrumented(fut) => return fut.await,
+        }
+    }
+    let doc = match parse_query_uninstrumented(&request.query) {
+        Ok(doc) => doc,
+        Err(response) => return response,
+    };
+    execute_document_uninstrumented(schema, &doc, Some(&request.query), &request).await
+}
+
+async fn execute_parse_validate_only(
+    schema: &Schema,
+    request: &ExecutionRequest,
+    states: &RequestStates,
+) -> ExecutionResponse {
+    let (doc, validated_by) = match parse_request(schema, request, states) {
+        Ok(ok) => ok,
+        Err(response) => return response,
+    };
+    execute_document_parse_validate_only(
+        schema,
+        &doc,
+        doc.as_arc(),
+        Some(&request.query),
+        request,
+        validated_by,
+        states,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn execute_document_parse_validate_only(
     schema: &Schema,
     document: &ast::Document,
@@ -1186,6 +1381,7 @@ async fn execute_document_parse_validate_only(
     source: Option<&str>,
     request: &ExecutionRequest,
     validated_by: Option<usize>,
+    states: &RequestStates,
 ) -> ExecutionResponse {
     let prepared = match prepare_operation_parts(
         schema,
@@ -1196,11 +1392,11 @@ async fn execute_document_parse_validate_only(
         &request.variables,
         &request.extensions,
         &request.data,
-        &request.instrumentations,
+        request.effective_instrumentations(),
         request.validate,
         request.max_depth,
         validated_by,
-        &EMPTY_REQUEST_STATES,
+        states,
     ) {
         Ok(prepared) => prepared,
         Err(response) => return response,
@@ -1223,6 +1419,7 @@ async fn execute_document_parse_validate_only(
         ValueInput::Borrowed(&request.root_value),
         ExecutionId::next(),
         false,
+        false,
     )
     .await
 }
@@ -1231,25 +1428,18 @@ async fn execute_document_parse_validate_only(
 #[inline(never)]
 async fn execute_instrumented(
     schema: &Schema,
-    mut request: ExecutionRequest,
-    active: InstrumentationPhases,
+    request: ExecutionRequest,
+    states: RequestStates,
+    started: usize,
+    has_request: bool,
 ) -> ExecutionResponse {
-    let mut states = RequestStates::None;
-    let has_request = active.contains(InstrumentationPhases::REQUEST);
-    let started = if has_request {
-        match start_request_mut(schema, &mut request, &mut states) {
-            Ok(started) => started,
-            Err(response) => return response,
-        }
-    } else {
-        0
-    };
+    let insts = request.effective_instrumentations();
     let request_hooks = has_request.then(|| {
         RequestHooks::new(
             schema,
             &request.data,
             &request.extensions,
-            &request.instrumentations,
+            insts,
             &states,
             started,
         )
@@ -1268,7 +1458,7 @@ async fn execute_instrumented(
                 &request.root_value,
                 request.resolvers.as_deref(),
                 request.dispatcher.as_ref(),
-                &request.instrumentations,
+                insts,
                 request.validate,
                 request.max_depth,
                 validated_by,
@@ -1308,8 +1498,9 @@ pub(crate) fn parse_request(
     request: &ExecutionRequest,
     states: &RequestStates,
 ) -> Result<(ParsedDoc, Option<usize>), ExecutionResponse> {
-    if request.instrumentations.is_empty()
-        || !active_phases(&request.instrumentations).contains(InstrumentationPhases::PARSE)
+    if !request.has_instrumentations()
+        || !active_phases_for(request.effective_instrumentations(), states)
+            .contains(InstrumentationPhases::PARSE)
     {
         return parse_query_uninstrumented(&request.query).map(|doc| (ParsedDoc::Owned(doc), None));
     }
@@ -1321,6 +1512,61 @@ pub(crate) fn parse_request(
     }
 }
 
+enum StartExecuteDocument<'a> {
+    Uninstrumented,
+    ParseValidateOnly(RequestStates),
+    ShortCircuit(ExecutionResponse),
+    Instrumented(BoxFuture<'a, ExecutionResponse>),
+}
+
+#[cold]
+#[inline(never)]
+fn start_execute_document_instrumented<'a>(
+    schema: &'a Schema,
+    document: &'a ast::Document,
+    request: &'a ExecutionRequest,
+    active: InstrumentationPhases,
+) -> StartExecuteDocument<'a> {
+    if !active.contains(InstrumentationPhases::REQUEST) {
+        return StartExecuteDocument::Instrumented(Box::pin(execute_document_parts(
+            schema,
+            document,
+            None,
+            None,
+            request.operation_name.as_deref(),
+            &request.variables,
+            &request.extensions,
+            &request.data,
+            &request.root_value,
+            request.resolvers.as_deref(),
+            request.dispatcher.as_ref(),
+            request.effective_instrumentations(),
+            request.validate,
+            request.max_depth,
+            None,
+            &EMPTY_REQUEST_STATES,
+        )));
+    }
+    let (started, states, overrides) = match start_request_ref(schema, request) {
+        Ok(ok) => ok,
+        Err(response) => return StartExecuteDocument::ShortCircuit(response),
+    };
+    let effective = active_phases_for(request.effective_instrumentations(), &states);
+    if effective.is_empty() {
+        return StartExecuteDocument::Uninstrumented;
+    }
+    if !effective.intersects(
+        InstrumentationPhases::REQUEST
+            .union(InstrumentationPhases::EXECUTE)
+            .union(InstrumentationPhases::FIELD),
+    ) {
+        return StartExecuteDocument::ParseValidateOnly(states);
+    }
+    StartExecuteDocument::Instrumented(Box::pin(execute_document_instrumented(
+        schema, document, request, started, states, overrides,
+    )))
+}
+
 /// Execute an already-parsed [`ast::Document`] against a [`Schema`].
 ///
 /// Useful when the caller caches parsed ASTs (or in benchmarks measuring
@@ -1330,19 +1576,37 @@ pub async fn execute_document(
     document: &ast::Document,
     request: &ExecutionRequest,
 ) -> ExecutionResponse {
-    if request.instrumentations.is_empty() {
-        return execute_document_uninstrumented(schema, document, None, request).await;
-    }
-    let active = active_phases(&request.instrumentations);
-    if !active.intersects(
-        InstrumentationPhases::REQUEST
-            .union(InstrumentationPhases::EXECUTE)
-            .union(InstrumentationPhases::FIELD),
-    ) {
-        return execute_document_parse_validate_only(schema, document, None, None, request, None)
+    if request.has_instrumentations() {
+        let active = active_phases(request.effective_instrumentations());
+        if !active.intersects(
+            InstrumentationPhases::REQUEST
+                .union(InstrumentationPhases::EXECUTE)
+                .union(InstrumentationPhases::FIELD),
+        ) {
+            return execute_document_parse_validate_only(
+                schema,
+                document,
+                None,
+                None,
+                request,
+                None,
+                &EMPTY_REQUEST_STATES,
+            )
             .await;
+        }
+        match start_execute_document_instrumented(schema, document, request, active) {
+            StartExecuteDocument::Uninstrumented => {}
+            StartExecuteDocument::ParseValidateOnly(states) => {
+                return execute_document_parse_validate_only(
+                    schema, document, None, None, request, None, &states,
+                )
+                .await;
+            }
+            StartExecuteDocument::ShortCircuit(response) => return response,
+            StartExecuteDocument::Instrumented(fut) => return fut.await,
+        }
     }
-    execute_document_instrumented(schema, document, request, active).await
+    execute_document_uninstrumented(schema, document, None, request).await
 }
 
 async fn execute_document_uninstrumented(
@@ -1375,7 +1639,7 @@ async fn execute_document_uninstrumented(
     let root_type = schema
         .root_type(prepared.operation.operation_type)
         .expect("prepare_operation checked the root type");
-    let env = OperationEnv::of(request, &EMPTY_REQUEST_STATES);
+    let env = OperationEnv::uninstrumented(request);
     execute_operation_body(
         schema,
         source,
@@ -1387,52 +1651,25 @@ async fn execute_document_uninstrumented(
         ValueInput::Borrowed(&request.root_value),
         ExecutionId::next(),
         false,
+        false,
     )
     .await
 }
 
+#[cold]
 #[inline(never)]
-async fn execute_document_instrumented(
-    schema: &Schema,
-    document: &ast::Document,
-    request: &ExecutionRequest,
-    active: InstrumentationPhases,
+async fn execute_document_instrumented<'a>(
+    schema: &'a Schema,
+    document: &'a ast::Document,
+    request: &'a ExecutionRequest,
+    started: usize,
+    states: RequestStates,
+    overrides: crate::instrumentation::RequestRefOverrides<'a>,
 ) -> ExecutionResponse {
-    if !active.contains(InstrumentationPhases::REQUEST) {
-        return execute_document_parts(
-            schema,
-            document,
-            None,
-            None,
-            request.operation_name.as_deref(),
-            &request.variables,
-            &request.extensions,
-            &request.data,
-            &request.root_value,
-            request.resolvers.as_deref(),
-            request.dispatcher.as_ref(),
-            &request.instrumentations,
-            request.validate,
-            request.max_depth,
-            None,
-            &EMPTY_REQUEST_STATES,
-        )
-        .await;
-    }
-    let (started, states, overrides) = match start_request_ref(schema, request) {
-        Ok(ok) => ok,
-        Err(response) => return response,
-    };
     let data = overrides.data.get();
     let extensions = overrides.extensions.get();
-    let request_hooks = RequestHooks::new(
-        schema,
-        data,
-        extensions,
-        &request.instrumentations,
-        &states,
-        started,
-    );
+    let insts = request.effective_instrumentations();
+    let request_hooks = RequestHooks::new(schema, data, extensions, insts, &states, started);
     let mut response = execute_document_parts(
         schema,
         document,
@@ -1445,7 +1682,7 @@ async fn execute_document_instrumented(
         &request.root_value,
         request.resolvers.as_deref(),
         request.dispatcher.as_ref(),
-        &request.instrumentations,
+        insts,
         overrides.validate,
         request.max_depth,
         None,
@@ -1564,7 +1801,7 @@ pub(crate) fn prepare_operation<'d>(
         &request.variables,
         &request.extensions,
         &request.data,
-        &request.instrumentations,
+        request.effective_instrumentations(),
         request.validate,
         request.max_depth,
         validated_by,
@@ -1600,7 +1837,8 @@ fn prepare_operation_parts<'d>(
         let (val_errors, saw) = match validated_by {
             None => {
                 if !instrumentations.is_empty()
-                    && active_phases(instrumentations).contains(InstrumentationPhases::VALIDATE)
+                    && active_phases_for(instrumentations, states)
+                        .contains(InstrumentationPhases::VALIDATE)
                 {
                     let res = run_validate_chain(
                         schema,
@@ -1622,11 +1860,9 @@ fn prepare_operation_parts<'d>(
                 }
             }
             Some(cache_idx) => {
-                if instrumentations
-                    .iter()
-                    .enumerate()
-                    .any(|(i, inst)| needs_cached_validate(i, inst.as_ref(), cache_idx))
-                {
+                if instrumentations.iter().enumerate().any(|(i, inst)| {
+                    states.is_active(i) && needs_cached_validate(i, inst.as_ref(), cache_idx)
+                }) {
                     let res = run_validate_chain(
                         schema,
                         document,
@@ -1770,7 +2006,11 @@ impl<'a> OperationEnv<'a> {
             extensions: &request.extensions,
             resolvers: request.resolvers.as_deref(),
             dispatcher: request.dispatcher.as_ref(),
-            instrumentations: &request.instrumentations,
+            instrumentations: if request_states.any_active() {
+                request.effective_instrumentations()
+            } else {
+                &[]
+            },
             request_states,
             operation_name: request.operation_name.as_deref(),
         }
@@ -1810,7 +2050,7 @@ pub(crate) async fn execute_operation<'a>(
     let active = if env.instrumentations.is_empty() {
         InstrumentationPhases::NONE
     } else {
-        active_phases(env.instrumentations)
+        active_phases_for(env.instrumentations, env.request_states)
     };
     let has_execute = active.contains(InstrumentationPhases::EXECUTE);
     let has_field = active.contains(InstrumentationPhases::FIELD);
@@ -1829,7 +2069,8 @@ pub(crate) async fn execute_operation<'a>(
     };
 
     if !has_execute {
-        let has_field_wrappers = has_field && has_any_field_wrapper(body_env.instrumentations);
+        let has_field_wrappers =
+            has_field && has_any_field_wrapper(body_env.instrumentations, body_env.request_states);
         return execute_operation_body(
             schema,
             source,
@@ -1840,6 +2081,7 @@ pub(crate) async fn execute_operation<'a>(
             body_env,
             root_value,
             execution_id,
+            has_field,
             has_field_wrappers,
         )
         .await;
@@ -1859,7 +2101,8 @@ pub(crate) async fn execute_operation<'a>(
         info: exec_info,
         variables,
     };
-    let has_field_wrappers = has_field && has_any_field_wrapper(body_env.instrumentations);
+    let has_field_wrappers =
+        has_field && has_any_field_wrapper(body_env.instrumentations, body_env.request_states);
     run_execute_chain(
         env.instrumentations,
         env.request_states,
@@ -1875,6 +2118,7 @@ pub(crate) async fn execute_operation<'a>(
                 body_env,
                 root_value,
                 execution_id,
+                has_field,
                 has_field_wrappers,
             )
         },
@@ -1893,9 +2137,9 @@ async fn execute_operation_body<'a>(
     env: &'a OperationEnv<'a>,
     root_value: ValueInput<'a>,
     execution_id: ExecutionId,
+    has_field_hooks: bool,
     has_field_wrappers: bool,
 ) -> ExecutionResponse {
-    let has_inst = !env.instrumentations.is_empty();
     let ctx = ExecCtx {
         schema,
         source,
@@ -1907,6 +2151,7 @@ async fn execute_operation_body<'a>(
         request_resolvers: env.resolvers,
         instrumentations: env.instrumentations,
         request_states: env.request_states,
+        has_field_hooks,
         has_field_wrappers,
         execution_id,
         errors: ErrorSink::new(source),
@@ -1915,7 +2160,7 @@ async fn execute_operation_body<'a>(
     // Execute the root selection set (serial for mutations, concurrent otherwise).
     let serial = operation.operation_type == ast::OperationType::Mutation;
     let data_result = {
-        let step = if has_inst {
+        let step = if has_field_hooks {
             let mut path_buf = ActivePathBuf::with_capacity(8);
             let mut path = ExecPath::Active(&mut path_buf);
             execute_selection_set_step(
@@ -2319,7 +2564,7 @@ fn precompile_object_children<'a>(
     if max_depth == 0 {
         return;
     }
-    let has_inst = !ctx.instrumentations.is_empty();
+    let has_inst = ctx.has_field_hooks;
     for cf in collected.iter_mut() {
         if cf.is_introspection {
             continue;
@@ -2819,8 +3064,7 @@ fn execute_selection_set_step<'a>(
             response_name,
             field,
         );
-        let mode =
-            classify_owned_parent_mode(std::slice::from_ref(&cf), !ctx.instrumentations.is_empty());
+        let mode = classify_owned_parent_mode(std::slice::from_ref(&cf), ctx.has_field_hooks);
         let all_leaves = !matches!(cf.leaf_kind, LeafKind::NotLeaf);
         return execute_compiled_fields_step(
             ctx,
@@ -2836,7 +3080,7 @@ fn execute_selection_set_step<'a>(
     }
 
     let collected = collect_compiled_fields(ctx, object_type, selection_sets);
-    let mode = classify_owned_parent_mode(&collected, !ctx.instrumentations.is_empty());
+    let mode = classify_owned_parent_mode(&collected, ctx.has_field_hooks);
     let all_leaves = is_all_leaves(&collected);
     execute_compiled_fields_step(
         ctx,
@@ -2869,7 +3113,7 @@ fn execute_compiled_fields_step<'a>(
     {
         match mode {
             OwnedParentMode::AllDefault => {
-                if all_leaves && ctx.instrumentations.is_empty() {
+                if all_leaves && !ctx.has_field_hooks {
                     return StepResult::Ready(execute_all_leaf_fields_owned(
                         ctx,
                         object_type,
@@ -2898,7 +3142,7 @@ fn execute_compiled_fields_step<'a>(
                     path,
                 );
             }
-            OwnedParentMode::HybridCustomAndDefault if ctx.instrumentations.is_empty() => {
+            OwnedParentMode::HybridCustomAndDefault if !ctx.has_field_hooks => {
                 return execute_compiled_fields_hybrid_owned(
                     ctx,
                     object_type,
@@ -3479,7 +3723,7 @@ fn execute_compiled_fields_owned<'a, const HAS_TYPENAME: bool>(
     hints: &mut [usize],
     path: &mut ExecPath<'_, '_, 'a>,
 ) -> StepResult<'a, Result<Value, NullBubble>> {
-    let has_inst = !ctx.instrumentations.is_empty();
+    let has_inst = ctx.has_field_hooks;
     let mut raw = parent_map.into_entries();
     let n = collected.len();
     let mut bubbled = false;
@@ -3557,6 +3801,7 @@ fn execute_compiled_fields_owned<'a, const HAS_TYPENAME: bool>(
                     field_def,
                     response_name: cf.response_name,
                     path: p.as_ref(),
+                    has_custom_resolver: false,
                     data: ctx.data,
                     extensions: ctx.extensions,
                     request_state: None,
@@ -4117,7 +4362,7 @@ fn execute_field_step<'a>(
     let field_node = cf.nodes.first();
     let field_name = cf.field_name;
     let response_name = cf.response_name;
-    let has_inst = !ctx.instrumentations.is_empty();
+    let has_inst = ctx.has_field_hooks;
 
     // Zero-allocation borrowed introspection fast path (when no instrumentation needs raw descriptors).
     if cf.is_introspection && !has_inst {
@@ -4184,9 +4429,21 @@ fn execute_field_step<'a>(
         }
     };
 
+    let has_custom_resolver = cf.resolver.is_some();
+
     // Field wrappers: run the full onion chain (on_field_start -> wrap_field -> on_field_end)
-    // around custom resolvers, introspection, and default property lookups.
-    if ctx.has_field_wrappers {
+    // around custom resolvers, introspection, and default property lookups,
+    // unless every active wrapper opted out for this field via `wraps_field`.
+    if ctx.has_field_wrappers
+        && any_wrapper_wraps_field(
+            ctx.instrumentations,
+            ctx.request_states,
+            parent_type,
+            field_def,
+            has_custom_resolver,
+            path.field_depth(),
+        )
+    {
         return execute_field_wrapped(
             ctx,
             parent_type,
@@ -4207,6 +4464,7 @@ fn execute_field_step<'a>(
             field_def,
             response_name,
             path: p.as_ref(),
+            has_custom_resolver,
             data: ctx.data,
             extensions: ctx.extensions,
             request_state: None,
@@ -4420,6 +4678,7 @@ fn execute_field_wrapped<'a>(
         let wrap_ctx = FieldWrapContext {
             execution_id: ctx.execution_id,
             response_name,
+            has_custom_resolver: resolver.is_some(),
             resolve: rctx,
             extensions: ctx.extensions,
             request_state: None,
@@ -4492,6 +4751,7 @@ fn finish_resolved_value_step<'a>(
                     field_def,
                     response_name: cf.response_name,
                     path: &gql_err.path,
+                    has_custom_resolver: cf.resolver.is_some(),
                     data: ctx.data,
                     extensions: ctx.extensions,
                     request_state: None,
@@ -4519,6 +4779,7 @@ fn finish_resolved_value_step<'a>(
                     field_def,
                     response_name: cf.response_name,
                     path: p.as_ref(),
+                    has_custom_resolver: cf.resolver.is_some(),
                     data: ctx.data,
                     extensions: ctx.extensions,
                     request_state: None,
@@ -4616,6 +4877,7 @@ async fn finish_resolved_saved_async<'a>(
                     field_def,
                     response_name,
                     path: &gql_err.path,
+                    has_custom_resolver: true,
                     data: ctx.data,
                     extensions: ctx.extensions,
                     request_state: None,
@@ -4643,6 +4905,7 @@ async fn finish_resolved_saved_async<'a>(
                     field_def,
                     response_name,
                     path: &path_vec,
+                    has_custom_resolver: true,
                     data: ctx.data,
                     extensions: ctx.extensions,
                     request_state: None,
@@ -4685,8 +4948,9 @@ async fn finish_resolved_saved_async<'a>(
                 };
             }
 
-            let step = if ctx.instrumentations.is_empty() {
-                let mut exec_path = ExecPath::Lazy(PathNode::Saved(saved_path.as_slice()));
+            let step = if ctx.has_field_hooks {
+                let mut active = ActivePathBuf::from_saved(&saved_path);
+                let mut exec_path = ExecPath::Active(&mut active);
                 complete_value_step(
                     ctx,
                     &field_def.ty,
@@ -4699,8 +4963,7 @@ async fn finish_resolved_saved_async<'a>(
                     ValueInput::Owned(raw_value),
                 )
             } else {
-                let mut active = ActivePathBuf::from_saved(&saved_path);
-                let mut exec_path = ExecPath::Active(&mut active);
+                let mut exec_path = ExecPath::Lazy(PathNode::Saved(saved_path.as_slice()));
                 complete_value_step(
                     ctx,
                     &field_def.ty,
@@ -4997,7 +5260,7 @@ fn complete_list_step<'a>(
                     collect_compiled_fields(ctx, item_obj, sub_sets)
                 });
                 precompile_object_children(ctx, &mut c, 8);
-                let mode = classify_owned_parent_mode(&c, !ctx.instrumentations.is_empty());
+                let mode = classify_owned_parent_mode(&c, ctx.has_field_hooks);
                 let all_leaves = is_all_leaves(&c);
                 let has_custom = has_any_custom_resolver(&c);
                 owned_collected = c;
@@ -5020,7 +5283,7 @@ fn complete_list_step<'a>(
             };
             let mut loop_path = if let Some(buf) = list_active_buf.as_mut() {
                 ExecPath::Active(buf)
-            } else if !has_custom && ctx.instrumentations.is_empty() {
+            } else if !has_custom && !ctx.has_field_hooks {
                 match path {
                     ExecPath::Lazy(node) => ExecPath::Lazy(*node),
                     ExecPath::Active(buf) => {
@@ -5038,7 +5301,7 @@ fn complete_list_step<'a>(
             // (zero StepResult / FieldOutcome / InstStates / pending-Vec overhead).
             if matches!(mode, OwnedParentMode::AllDefault)
                 && all_leaves
-                && ctx.instrumentations.is_empty()
+                && !ctx.has_field_hooks
                 && let ValueInput::Owned(Value::List(mut items)) = result
             {
                 let mut bubbled = false;
@@ -5391,7 +5654,7 @@ fn resolve_abstract_list_member<'a>(
         collect_compiled_fields(ctx, concrete_obj, sub_sets)
     });
     precompile_object_children(ctx, &mut collected, 8);
-    let mode = classify_owned_parent_mode(&collected, !ctx.instrumentations.is_empty());
+    let mode = classify_owned_parent_mode(&collected, ctx.has_field_hooks);
     let all_leaves = is_all_leaves(&collected);
     let has_custom = has_any_custom_resolver(&collected);
     let hints = SlotHints::new(collected.len());
@@ -6619,8 +6882,7 @@ impl<'a> CompiledItemPlan<'a> {
                         collect_compiled_fields(ctx, object_type, sub_sets)
                     });
                     precompile_object_children(ctx, &mut collected, 8);
-                    let mode =
-                        classify_owned_parent_mode(&collected, !ctx.instrumentations.is_empty());
+                    let mode = classify_owned_parent_mode(&collected, ctx.has_field_hooks);
                     let all_leaves = is_all_leaves(&collected);
                     let has_custom = has_any_custom_resolver(&collected);
                     CompiledItemPlanInner::Object {
@@ -6792,7 +7054,7 @@ pub(crate) fn complete_stream_items_step<'a>(
     }
 
     let saved = saved_segments(path);
-    let mut active_buf = if !ctx.instrumentations.is_empty()
+    let mut active_buf = if ctx.has_field_hooks
         || (raw.len() > 1
             && matches!(
                 plan.0,
@@ -7049,9 +7311,10 @@ pub(crate) fn delegate_field_step<'a>(
     }
     let saved = saved_segments(parent_path);
     let mut detached: Option<PendingDetachedField<'a>> = None;
-    let step = if ctx.instrumentations.is_empty() {
-        let parent_node = PathNode::Saved(saved.as_slice());
-        let mut exec_path = ExecPath::Lazy(PathNode::Field(&parent_node, response_name));
+    let step = if ctx.has_field_hooks {
+        let mut active = ActivePathBuf::from_saved(&saved);
+        active.push_field(response_name);
+        let mut exec_path = ExecPath::Active(&mut active);
         execute_field_step(
             ctx,
             parent_type,
@@ -7061,9 +7324,8 @@ pub(crate) fn delegate_field_step<'a>(
             &mut detached,
         )
     } else {
-        let mut active = ActivePathBuf::from_saved(&saved);
-        active.push_field(response_name);
-        let mut exec_path = ExecPath::Active(&mut active);
+        let parent_node = PathNode::Saved(saved.as_slice());
+        let mut exec_path = ExecPath::Lazy(PathNode::Field(&parent_node, response_name));
         execute_field_step(
             ctx,
             parent_type,
@@ -7124,8 +7386,9 @@ pub(crate) fn delegate_complete_value_step<'a>(
     value: Value,
 ) -> StepResult<'a, Result<Value, NullBubble>> {
     let saved = saved_segments(path);
-    if ctx.instrumentations.is_empty() {
-        let mut exec_path = ExecPath::Lazy(PathNode::Saved(saved.as_slice()));
+    if ctx.has_field_hooks {
+        let mut active = ActivePathBuf::from_saved(&saved);
+        let mut exec_path = ExecPath::Active(&mut active);
         complete_value_step(
             ctx,
             return_type,
@@ -7138,8 +7401,7 @@ pub(crate) fn delegate_complete_value_step<'a>(
             ValueInput::Owned(value),
         )
     } else {
-        let mut active = ActivePathBuf::from_saved(&saved);
-        let mut exec_path = ExecPath::Active(&mut active);
+        let mut exec_path = ExecPath::Lazy(PathNode::Saved(saved.as_slice()));
         complete_value_step(
             ctx,
             return_type,

@@ -78,6 +78,73 @@ the projection rejects) becomes a per-item error at `_entities.<i>`.
 `FederationMode` (`ServerBuilder::federation`) forces federation on or off
 when auto-detection is not what you want.
 
+## Federated tracing (`ftv1`)
+
+Apollo Router and Gateway request subgraph field-level traces by sending the
+HTTP header `apollo-federation-include-trace: ftv1`. Enable inline tracing on
+a server with a single builder call, `ServerBuilder::federated_tracing(true)`
+(or `federated_tracing_options` for error masking or a custom activation
+predicate):
+
+```rust
+use artemis_server::{
+    FEDERATED_TRACING_EXTENSION_KEY, FederatedTraceRequest, Request, Server, Value,
+};
+
+const SDL: &str = r#"
+    extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+    type Query { ping: String! }
+    type Product @key(fields: "upc") { upc: String! name: String! }
+"#;
+
+let server = Server::builder()
+    .sdl(SDL)
+    .query("ping", |_| Ok("pong"))
+    .entity_fn("Product", |_ctx, rep| {
+        let upc = rep.get("upc").and_then(Value::as_str).unwrap_or("");
+        Ok(Value::object([
+            ("upc", Value::from(upc)),
+            ("name", Value::from(format!("Widget {upc}"))),
+        ]))
+    })
+    .federated_tracing(true)
+    .build()
+    .unwrap();
+
+let resp = artemis_test::block_on(
+    server.execute(Request::new("{ ping }").data(FederatedTraceRequest::Ftv1)),
+);
+assert!(resp.extensions.get(FEDERATED_TRACING_EXTENSION_KEY).and_then(Value::as_str).is_some());
+
+// Without the context value, tracing is skipped with zero allocation and no extension.
+let plain = artemis_test::block_on(server.execute(Request::new("{ ping }")));
+assert!(plain.extensions.get(FEDERATED_TRACING_EXTENSION_KEY).is_none());
+```
+
+- **Context-driven, transport-wired.** Instrumentations never read HTTP
+  headers directly; `FederatedTracingInstrumentation` checks for the typed
+  `FederatedTraceRequest::Ftv1` value in `RequestData`. `artemis-axum`'s
+  `GraphQL` service automatically parses `apollo-federation-include-trace: ftv1`
+  into `FederatedTraceRequest::Ftv1` whenever `ServerBuilder::federated_tracing`
+  is enabled, so no manual context hook is needed. Custom handlers using
+  `GraphQLRequest` can call `artemis_axum::federated_trace_request(&headers)`.
+- **Off by default.** Federated tracing is opt-in (matching `federation-jvm`
+  and Artemis's zero-overhead-by-default server builder) so a subgraph reached
+  without a trusted router does not expose resolver timings or schema type
+  names to unsolicited headers. When enabled, requests without the header
+  return `RequestAction::Skip` from `on_request_start` and incur zero
+  allocations and zero per-field work.
+- **Errors, `_entities` and null propagation.** Field errors, non-null
+  propagation errors, and per-representation `_entities` errors are attached to
+  their exact path node (including list-index nodes); parse, validation, and
+  depth-limit errors before execution are attached to the root node.
+- **Subscriptions and `@defer`/`@stream`.** Inline `ftv1` traces belong to
+  single subgraph HTTP responses. Active `@defer`/`@stream` incremental
+  responses and subscriptions emit no `extensions.ftv1` (matching Apollo
+  Server's `ApolloServerPluginInlineTrace`), and subscriptions disable
+  per-field recording once subscribed. Request errors before streaming starts
+  still attach an error trace when the header is present.
+
 ## What was and was not verified
 
 - **Verified in this repository.** The Apollo subgraph-compatibility
@@ -87,9 +154,11 @@ when auto-detection is not what you want.
   `@requires`, `@provides`, `@external`, `@shareable`, `@override`,
   `@inaccessible`, `@tag`, `@interfaceObject` and `@composeDirective`
   handling, and `_service`, `_entities` with per-item errors and null
-  propagation.
-- **Not verified.** Composition with `rover supergraph compose`, and
-  execution through a real router, have not been run. The example's
-  `rover_composes` test is `#[ignore]`d and needs `rover` installed. The
-  compatibility suite was not run as the published harness, and `ftv1`
-  tracing is not implemented. See [known limitations](known-limitations.md).
+  propagation. `ftv1` traces are verified against `reports.proto` and
+  independent `prost` + `base64` decoders in `artemis-federation/tests/ftv1.rs`
+  and end to end over HTTP in `artemis-axum/tests/ftv1.rs`.
+- **Not verified.** Composition with `rover supergraph compose`, execution
+  through a real Apollo Router, and ingestion of `ftv1` traces by Apollo
+  Studio have not been run. The example's `rover_composes` test is
+  `#[ignore]`d and needs `rover` installed. The compatibility suite was not
+  run as the published harness. See [known limitations](known-limitations.md).

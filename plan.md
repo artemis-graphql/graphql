@@ -31,6 +31,7 @@ parser and dataloader crates.
 | `artemis-macros` | Proc macros for resolvers, entities and derives | DGS annotations |
 | `artemis-codegenerator` | `build.rs` codegen from SDL to Rust types and resolver traits | DGS codegen |
 | `artemis-axum` | HTTP transport | Spring MVC / WebFlux layer |
+| `artemis-opentelemetry` | Optional OpenTelemetry tracing instrumentation (API crate only) | Micrometer / OTel GraphQL instrumentation |
 | `artemis-test` | Test helpers (later) | DGS test utilities |
 
 ### Dependency graph
@@ -42,6 +43,7 @@ artemis-parser
             │       └── artemis-server ── artemis-axum
             │               ├── artemis-macros
             │               └── artemis-dataloader
+            ├── artemis-opentelemetry (also uses artemis-parser, opentelemetry API)
             └── artemis-codegenerator (also uses artemis-parser)
 ```
 
@@ -63,6 +65,7 @@ crates/
   artemis-macros/
   artemis-codegenerator/
   artemis-axum/
+  artemis-opentelemetry/
 bench/                # internal (publish = false) shared corpora, profiling helpers, cross-crate suites
 examples/
   subgraph/           # a federated subgraph, used as the end-to-end test
@@ -197,6 +200,7 @@ batches), allocation counters, and percentile-reporting helpers.
 | `artemis-macros` | Direct macro-expansion benches over representative token streams (resolvers, entities, derives) + `cargo build --timings`; runtime execution of macro-generated code vs hand-written `artemis-server` registrations | Macro expansion latency (µs–ms); runtime overhead delta vs hand-written API |
 | `artemis-codegenerator` | SDL-to-Rust code generation across small, medium, and large schemas; runtime execution through generated resolver traits/types vs dynamic `artemis-server` | Build-time generation latency & memory; runtime overhead delta vs dynamic API |
 | `artemis-axum` | In-process `tower::Service` calls and loopback HTTP concurrency tests: POST JSON, GET query params, `application/graphql-response+json` encoding, error responses, and (later) WS/SSE frame throughput | Latency percentiles (p50/p95/p99/p99.9), req/s, transport/JSON delta vs `artemis-server` |
+| `artemis-opentelemetry` | Query execution uninstrumented vs OpenTelemetry spans (`FieldSpans::Disabled`, `NonTrivial`, `All`) with no-op SDK provider | Latency (µs) and allocs/field delta vs uninstrumented execution |
 
 ## Milestones
 

@@ -90,8 +90,8 @@ use crate::executor::{
     prepare_operation,
 };
 use crate::instrumentation::{
-    Instrumentation, InstrumentationPhases, RequestEndContext, RequestHooks, RequestStates,
-    SubscribeContext, active_phases, run_subscribe_chain, start_request_mut,
+    InstrumentationPhases, OwnedInstrumentations, RequestEndContext, RequestHooks, RequestStates,
+    SubscribeContext, active_phases, active_phases_for, run_subscribe_chain, start_request_mut,
 };
 use crate::map::OrderedMap;
 use crate::resolver::{BoxFuture, RequestData, ResolveContext, ResolverRegistry};
@@ -565,7 +565,7 @@ struct Subscription<S> {
     extensions: OrderedMap<String, Value>,
     resolvers: Option<Arc<ResolverRegistry>>,
     dispatcher: Option<Arc<dyn BatchDispatcher>>,
-    instrumentations: Vec<Arc<dyn Instrumentation>>,
+    instrumentations: OwnedInstrumentations,
     request_states: RequestStates,
     request_started: usize,
     request_closed: AtomicBool,
@@ -599,10 +599,10 @@ impl<S: Deref<Target = Schema>> Subscription<S> {
         if self.request_started == 0 || self.request_closed.swap(true, Ordering::AcqRel) {
             return;
         }
+        let insts = self.instrumentations.as_slice();
         for i in (0..self.request_started).rev() {
-            if !self.instrumentations[i]
-                .phases()
-                .contains(InstrumentationPhases::REQUEST)
+            if !(self.request_states.is_active(i)
+                && insts[i].phases().contains(InstrumentationPhases::REQUEST))
             {
                 continue;
             }
@@ -612,7 +612,7 @@ impl<S: Deref<Target = Schema>> Subscription<S> {
                 &self.extensions,
                 self.request_states.get(i),
             );
-            self.instrumentations[i].on_request_end(&ctx, response.as_deref_mut());
+            insts[i].on_request_end(&ctx, response.as_deref_mut());
         }
     }
 
@@ -620,10 +620,10 @@ impl<S: Deref<Target = Schema>> Subscription<S> {
         if self.request_started == 0 || self.request_closed.swap(true, Ordering::AcqRel) {
             return;
         }
+        let insts = self.instrumentations.as_slice();
         for i in (0..self.request_started).rev() {
-            if !self.instrumentations[i]
-                .phases()
-                .contains(InstrumentationPhases::REQUEST)
+            if !(self.request_states.is_active(i)
+                && insts[i].phases().contains(InstrumentationPhases::REQUEST))
             {
                 continue;
             }
@@ -633,7 +633,7 @@ impl<S: Deref<Target = Schema>> Subscription<S> {
                 &self.extensions,
                 self.request_states.get(i),
             );
-            self.instrumentations[i].on_request_cancelled(&ctx);
+            insts[i].on_request_cancelled(&ctx);
         }
     }
 
@@ -659,7 +659,11 @@ impl<S: Deref<Target = Schema>> Subscription<S> {
                 Some(c) => c.dispatcher.as_ref(),
                 None => self.dispatcher.as_ref(),
             },
-            instrumentations: &self.instrumentations,
+            instrumentations: if self.request_states.any_active() {
+                self.instrumentations.as_slice()
+            } else {
+                &[]
+            },
             request_states: &self.request_states,
             operation_name: self.operation_name.as_deref(),
         };
@@ -945,10 +949,10 @@ pub async fn subscribe<'s, S>(schema: S, request: ExecutionRequest) -> Subscribe
 where
     S: Deref<Target = Schema> + Send + Sync + 's,
 {
-    let active = if request.instrumentations.is_empty() {
-        InstrumentationPhases::NONE
+    let active = if request.has_instrumentations() {
+        active_phases(request.effective_instrumentations())
     } else {
-        active_phases(&request.instrumentations)
+        InstrumentationPhases::NONE
     };
     if active.intersects(
         InstrumentationPhases::REQUEST
@@ -987,7 +991,7 @@ where
                     index,
                     variables,
                     analysis,
-                    RequestStates::None,
+                    RequestStates::EMPTY,
                     0,
                 ));
             }
@@ -1058,8 +1062,8 @@ where
             extensions,
             resolvers,
             dispatcher,
-            instrumentations: Vec::new(),
-            request_states: RequestStates::None,
+            instrumentations: OwnedInstrumentations::Vec(Vec::new()),
+            request_states: RequestStates::EMPTY,
             request_started: 0,
             request_closed: AtomicBool::new(true),
             event_scope,
@@ -1109,13 +1113,7 @@ where
     }
 
     let has_request = active.contains(InstrumentationPhases::REQUEST);
-    let has_subscribe = active.contains(InstrumentationPhases::SUBSCRIBE);
-    let allow_compiled_plan = !active.intersects(
-        InstrumentationPhases::REQUEST
-            .union(InstrumentationPhases::EXECUTE)
-            .union(InstrumentationPhases::FIELD),
-    );
-    let mut states = RequestStates::None;
+    let mut states = RequestStates::EMPTY;
     let started = if has_request {
         match start_request_mut(&schema, &mut request, &mut states) {
             Ok(started) => started,
@@ -1130,14 +1128,22 @@ where
     } else {
         0
     };
+    let effective = active_phases_for(request.effective_instrumentations(), &states);
+    let has_active_request = has_request && effective.contains(InstrumentationPhases::REQUEST);
+    let has_subscribe = effective.contains(InstrumentationPhases::SUBSCRIBE);
+    let allow_compiled_plan = !effective.intersects(
+        InstrumentationPhases::REQUEST
+            .union(InstrumentationPhases::EXECUTE)
+            .union(InstrumentationPhases::FIELD),
+    );
 
     let outcome = {
-        let request_hooks = has_request.then(|| {
+        let request_hooks = has_active_request.then(|| {
             RequestHooks::new(
                 &schema,
                 &request.data,
                 &request.extensions,
-                &request.instrumentations,
+                request.effective_instrumentations(),
                 &states,
                 started,
             )
@@ -1296,6 +1302,7 @@ where
             source,
             root_info,
         } => {
+            let owned_instrumentations = request.take_owned_instrumentations();
             let ExecutionRequest {
                 query,
                 operation_name,
@@ -1303,7 +1310,6 @@ where
                 extensions,
                 resolvers,
                 dispatcher,
-                instrumentations,
                 event_scope,
                 ..
             } = request;
@@ -1334,10 +1340,10 @@ where
                     extensions,
                     resolvers,
                     dispatcher,
-                    instrumentations,
+                    instrumentations: owned_instrumentations,
                     request_states: states,
-                    request_started: started,
-                    request_closed: AtomicBool::new(false),
+                    request_started: if has_active_request { started } else { 0 },
+                    request_closed: AtomicBool::new(!has_active_request),
                     event_scope,
                     op_index,
                     has_fragments,
@@ -1382,7 +1388,7 @@ async fn create_source_event_stream_instrumented<'d>(
     let root_info_slot = std::sync::Mutex::new(None::<RootFieldInfo>);
     let root_info_ref = &root_info_slot;
     let stream = run_subscribe_chain(
-        &request.instrumentations,
+        request.effective_instrumentations(),
         states,
         sub_ctx,
         move || async move {

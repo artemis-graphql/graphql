@@ -110,8 +110,9 @@ pub(crate) struct ServerInner {
     pub(crate) schema: Schema,
     pub(crate) shared: Arc<Shared>,
     pub(crate) federation: Option<FederationInfo>,
-    pub(crate) instrumentations: Vec<Arc<dyn Instrumentation>>,
+    pub(crate) instrumentations: Option<Arc<[Arc<dyn Instrumentation>]>>,
     pub(crate) document_cache: Option<Arc<DocumentCache>>,
+    pub(crate) has_federated_tracing: bool,
     pub(crate) persisted_operations: Option<Arc<PersistedOperations>>,
     pub(crate) has_request_hooks: bool,
     pub(crate) max_depth: Option<usize>,
@@ -312,11 +313,24 @@ impl Server {
         }
         exec.data = data;
         exec.max_depth = self.inner.max_depth;
-        if !self.inner.instrumentations.is_empty() {
-            exec.instrumentations
-                .clone_from(&self.inner.instrumentations);
+        if let Some(insts) = &self.inner.instrumentations {
+            exec = exec.with_shared_instrumentations(Arc::clone(insts));
         }
         exec
+    }
+
+    /// `true` if any [`Instrumentation`] is installed on this server.
+    #[inline]
+    pub fn has_instrumentations(&self) -> bool {
+        self.inner.instrumentations.is_some()
+    }
+
+    /// `true` if Apollo federated tracing (`ftv1`) was enabled via
+    /// [`ServerBuilder::federated_tracing`] or
+    /// [`ServerBuilder::federated_tracing_options`].
+    #[inline]
+    pub fn has_federated_tracing(&self) -> bool {
+        self.inner.has_federated_tracing
     }
 
     /// The executable schema.

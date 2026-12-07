@@ -1,0 +1,730 @@
+//! Integration tests for Apollo federated tracing (`ftv1`), decoding every
+//! produced `extensions.ftv1` string with independent `base64` + `prost`
+//! decoders whose message definitions mirror `reports.proto` and
+//! `google/protobuf/timestamp.proto`.
+
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use artemis_core::{
+    ExecutionRequest, ExecutionResponse, FieldError, Value, execute, execute_incremental,
+    subscribe, subscription,
+};
+use artemis_federation::{
+    FEDERATED_TRACING_EXTENSION_KEY, FederatedTraceRequest, FederatedTracingInstrumentation,
+    FederatedTracingOptions, SubgraphBuilder,
+};
+use base64::Engine as _;
+use prost::Message as _;
+
+// ---------------------------------------------------------------------------
+// Independent `prost` decoder matching Apollo's `reports.proto`
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct ProtoTimestamp {
+    #[prost(int64, tag = "1")]
+    seconds: i64,
+    #[prost(int32, tag = "2")]
+    nanos: i32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct ProtoLocation {
+    #[prost(uint32, tag = "1")]
+    line: u32,
+    #[prost(uint32, tag = "2")]
+    column: u32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct ProtoError {
+    #[prost(string, tag = "1")]
+    message: String,
+    #[prost(message, repeated, tag = "2")]
+    location: Vec<ProtoLocation>,
+    #[prost(uint64, tag = "3")]
+    time_ns: u64,
+    #[prost(string, tag = "4")]
+    json: String,
+}
+
+#[derive(Clone, PartialEq, prost::Oneof)]
+enum ProtoNodeId {
+    #[prost(string, tag = "1")]
+    ResponseName(String),
+    #[prost(uint32, tag = "2")]
+    Index(u32),
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct ProtoNode {
+    #[prost(oneof = "ProtoNodeId", tags = "1, 2")]
+    id: Option<ProtoNodeId>,
+    #[prost(string, tag = "14")]
+    original_field_name: String,
+    #[prost(string, tag = "3")]
+    r#type: String,
+    #[prost(string, tag = "13")]
+    parent_type: String,
+    #[prost(uint64, tag = "8")]
+    start_time: u64,
+    #[prost(uint64, tag = "9")]
+    end_time: u64,
+    #[prost(message, repeated, tag = "11")]
+    error: Vec<ProtoError>,
+    #[prost(message, repeated, tag = "12")]
+    child: Vec<ProtoNode>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct ProtoTrace {
+    #[prost(message, optional, tag = "4")]
+    start_time: Option<ProtoTimestamp>,
+    #[prost(message, optional, tag = "3")]
+    end_time: Option<ProtoTimestamp>,
+    #[prost(uint64, tag = "11")]
+    duration_ns: u64,
+    #[prost(message, optional, tag = "14")]
+    root: Option<ProtoNode>,
+}
+
+fn decode_ftv1(resp: &ExecutionResponse) -> ProtoTrace {
+    let encoded = resp
+        .extensions
+        .get(FEDERATED_TRACING_EXTENSION_KEY)
+        .and_then(Value::as_str)
+        .expect("response must contain string extensions.ftv1");
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .expect("extensions.ftv1 must be valid standard base64");
+    ProtoTrace::decode(bytes.as_slice()).expect("extensions.ftv1 must decode as reports.Trace")
+}
+
+fn find_field<'a>(node: &'a ProtoNode, response_name: &str) -> &'a ProtoNode {
+    node.child
+        .iter()
+        .find(|c| matches!(&c.id, Some(ProtoNodeId::ResponseName(n)) if n == response_name))
+        .unwrap_or_else(|| panic!("missing field child `{response_name}` in {node:?}"))
+}
+
+fn find_index(node: &ProtoNode, index: u32) -> &ProtoNode {
+    node.child
+        .iter()
+        .find(|c| matches!(c.id, Some(ProtoNodeId::Index(i)) if i == index))
+        .unwrap_or_else(|| panic!("missing index child `{index}` in {node:?}"))
+}
+
+fn ftv1_headers() -> FederatedTraceRequest {
+    FederatedTraceRequest::Ftv1
+}
+
+fn test_subgraph() -> artemis_federation::Subgraph {
+    SubgraphBuilder::new()
+        .add_sdl(
+            r#"
+            extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+
+            type Query {
+                user(id: ID!): User
+                items(count: Int = 2): [Item!]!
+                matrix: [[Item!]!]!
+                nullableFail: String
+                boomHolder: BoomHolder
+            }
+
+            type User {
+                id: ID!
+                name: String!
+                profile: Profile!
+            }
+
+            type Profile {
+                bio: String
+            }
+
+            type Item {
+                id: Int!
+                label: String!
+            }
+
+            type BoomHolder {
+                ok: String!
+                requiredFail: String!
+                requiredNull: String!
+            }
+
+            type Product @key(fields: "upc") {
+                upc: String!
+                name: String!
+                price: Int!
+            }
+
+            type Subscription {
+                ticks: Int!
+            }
+            "#,
+        )
+        .map_schema_builder(|b| {
+            b.incremental_delivery(true)
+                .sync_subscription("Subscription", "ticks", |_| {
+                    Ok(subscription::event_stream(subscription::iter([
+                        Ok(Value::Int(1)),
+                        Ok(Value::Int(2)),
+                    ])))
+                })
+        })
+        .sync_resolver("Query", "user", |ctx| {
+            let id = ctx.arg("id").and_then(Value::as_str).unwrap_or("0");
+            Ok(Value::object([
+                ("id", Value::from(id)),
+                ("name", Value::from("Ada")),
+                ("profile", Value::object([("bio", Value::from("Pioneer"))])),
+            ]))
+        })
+        .sync_resolver("Query", "items", |ctx| {
+            let count = ctx.arg("count").and_then(Value::as_i64).unwrap_or(2);
+            Ok(Value::List(
+                (0..count)
+                    .map(|i| {
+                        Value::object([
+                            ("id", Value::Int(i)),
+                            ("label", Value::String(format!("item-{i}"))),
+                        ])
+                    })
+                    .collect(),
+            ))
+        })
+        .sync_resolver("Query", "matrix", |_| {
+            Ok(Value::List(vec![Value::List(vec![
+                Value::object([("id", Value::Int(10)), ("label", Value::from("m00"))]),
+                Value::object([("id", Value::Int(11)), ("label", Value::from("m01"))]),
+            ])]))
+        })
+        .sync_resolver("Query", "nullableFail", |_| {
+            Err(FieldError::new("nullable exploded").with_extension("code", Value::from("BOOM")))
+        })
+        .sync_resolver("Query", "boomHolder", |_| {
+            Ok(Value::object([
+                ("ok", Value::from("fine")),
+                ("requiredNull", Value::Null),
+            ]))
+        })
+        .sync_resolver("BoomHolder", "requiredFail", |_| {
+            Err(FieldError::new("non-null exploded"))
+        })
+        .entity_resolver_fn("Product", |_ctx, rep| {
+            let upc = rep.get("upc").and_then(Value::as_str).unwrap_or("");
+            if upc == "bad" {
+                return Err(FieldError::new("product lookup failed")
+                    .with_extension("code", Value::from("NOT_FOUND")));
+            }
+            Ok(Value::object([
+                ("upc", Value::from(upc)),
+                ("name", Value::String(format!("Product {upc}"))),
+                ("price", Value::Int(42)),
+            ]))
+        })
+        .build()
+        .expect("valid test subgraph")
+}
+
+#[tokio::test]
+async fn nested_query_and_aliases_produce_valid_proto_trace() {
+    let subgraph = test_subgraph();
+    let tracer = Arc::new(FederatedTracingInstrumentation::new());
+
+    let before_secs = i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    )
+    .unwrap();
+
+    let resp = execute(
+        subgraph.schema(),
+        ExecutionRequest::new(r#"{ member: user(id: "1") { id fullName: name profile { bio } } }"#)
+            .with_data(ftv1_headers())
+            .with_instrumentation(tracer),
+    )
+    .await;
+
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    let trace = decode_ftv1(&resp);
+
+    // Wall-clock timestamps and monotonic duration.
+    let start_ts = trace.start_time.expect("start_time");
+    let end_ts = trace.end_time.expect("end_time");
+    assert!(start_ts.seconds >= before_secs - 1);
+    assert!(end_ts.seconds >= start_ts.seconds);
+    assert!((0..1_000_000_000).contains(&start_ts.nanos));
+    assert!((0..1_000_000_000).contains(&end_ts.nanos));
+
+    let root = trace.root.expect("root node");
+    assert_eq!(root.id, None);
+    assert_eq!(root.error.len(), 0);
+
+    let member = find_field(&root, "member");
+    assert_eq!(member.original_field_name, "user");
+    assert_eq!(member.parent_type, "Query");
+    assert_eq!(member.r#type, "User");
+    assert!(member.start_time <= member.end_time);
+    assert!(member.end_time <= trace.duration_ns);
+
+    let id = find_field(member, "id");
+    assert_eq!(
+        id.original_field_name, "",
+        "unaliased field omits original_field_name"
+    );
+    assert_eq!(id.parent_type, "User");
+    assert_eq!(id.r#type, "ID!");
+
+    let full_name = find_field(member, "fullName");
+    assert_eq!(full_name.original_field_name, "name");
+    assert_eq!(full_name.parent_type, "User");
+    assert_eq!(full_name.r#type, "String!");
+
+    let profile = find_field(member, "profile");
+    assert_eq!(profile.parent_type, "User");
+    assert_eq!(profile.r#type, "Profile!");
+
+    let bio = find_field(profile, "bio");
+    assert_eq!(bio.parent_type, "Profile");
+    assert_eq!(bio.r#type, "String");
+    assert!(bio.start_time <= bio.end_time);
+    assert!(bio.end_time <= trace.duration_ns);
+}
+
+#[tokio::test]
+async fn lists_and_nested_lists_encode_zero_and_wide_index_nodes() {
+    let subgraph = test_subgraph();
+    let tracer = Arc::new(FederatedTracingInstrumentation::new());
+
+    // 25 items exercises the >16 indexed child map transition as well as index 0.
+    let resp = execute(
+        subgraph.schema(),
+        ExecutionRequest::new("{ items(count: 25) { id label } matrix { id label } }")
+            .with_data(ftv1_headers())
+            .with_instrumentation(tracer),
+    )
+    .await;
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+
+    let trace = decode_ftv1(&resp);
+    let root = trace.root.expect("root");
+
+    let items = find_field(&root, "items");
+    assert_eq!(items.r#type, "[Item!]!");
+    assert_eq!(items.child.len(), 25);
+
+    // Crucial proto3 oneof check: index 0 MUST be explicitly encoded and decoded as Index(0)!
+    let item0 = find_index(items, 0);
+    assert_eq!(item0.id, Some(ProtoNodeId::Index(0)));
+    assert_eq!(item0.r#type, "");
+    assert_eq!(item0.parent_type, "");
+    assert_eq!(item0.start_time, 0);
+    assert_eq!(item0.end_time, 0);
+    assert_eq!(find_field(item0, "id").parent_type, "Item");
+    assert_eq!(find_field(item0, "label").r#type, "String!");
+
+    let item24 = find_index(items, 24);
+    assert_eq!(find_field(item24, "id").r#type, "Int!");
+
+    // Nested list `matrix: [[Item!]!]!`: matrix -> 0 -> 1 -> label
+    let matrix = find_field(&root, "matrix");
+    let row0 = find_index(matrix, 0);
+    let cell0 = find_index(row0, 0);
+    let cell1 = find_index(row0, 1);
+    assert_eq!(find_field(cell0, "id").parent_type, "Item");
+    assert_eq!(find_field(cell1, "label").parent_type, "Item");
+}
+
+#[tokio::test]
+async fn entities_request_traces_resolved_fields_and_per_item_errors() {
+    let subgraph = test_subgraph();
+    let tracer = Arc::new(FederatedTracingInstrumentation::new());
+
+    let query = r"
+        query($reps: [_Any!]!) {
+            _entities(representations: $reps) {
+                ... on Product {
+                    upc
+                    title: name
+                    price
+                }
+            }
+        }
+    ";
+    let reps = Value::List(vec![
+        Value::object([
+            ("__typename", Value::from("Product")),
+            ("upc", Value::from("1")),
+        ]),
+        Value::object([
+            ("__typename", Value::from("Product")),
+            ("upc", Value::from("bad")),
+        ]),
+        Value::object([
+            ("__typename", Value::from("Product")),
+            ("upc", Value::from("3")),
+        ]),
+    ]);
+
+    let resp = execute(
+        subgraph.schema(),
+        ExecutionRequest::new(query)
+            .variable("reps", reps)
+            .with_data(ftv1_headers())
+            .with_instrumentation(tracer),
+    )
+    .await;
+
+    assert_eq!(resp.errors.len(), 1);
+    let trace = decode_ftv1(&resp);
+    let root = trace.root.expect("root");
+    assert_eq!(root.error.len(), 0);
+
+    let entities = find_field(&root, "_entities");
+    assert_eq!(entities.parent_type, "Query");
+    assert_eq!(entities.r#type, "[_Entity]!");
+
+    // Entity 0 resolved cleanly.
+    let e0 = find_index(entities, 0);
+    assert_eq!(e0.error.len(), 0);
+    assert_eq!(find_field(e0, "upc").parent_type, "Product");
+    let title0 = find_field(e0, "title");
+    assert_eq!(title0.original_field_name, "name");
+    assert_eq!(title0.parent_type, "Product");
+    assert_eq!(find_field(e0, "price").r#type, "Int!");
+
+    // Entity 1 failed with a per-representation error at `_entities.1`.
+    let e1 = find_index(entities, 1);
+    assert_eq!(e1.error.len(), 1);
+    assert_eq!(e1.error[0].message, "product lookup failed");
+    assert_eq!(e1.error[0].location.len(), 1);
+    assert!(e1.error[0].json.contains("NOT_FOUND"));
+
+    // Entity 2 resolved cleanly.
+    let e2 = find_index(entities, 2);
+    assert_eq!(e2.error.len(), 0);
+    assert_eq!(find_field(e2, "upc").parent_type, "Product");
+}
+
+#[tokio::test]
+async fn field_errors_and_null_propagation_attach_errors_to_exact_nodes() {
+    let subgraph = test_subgraph();
+    let tracer = Arc::new(FederatedTracingInstrumentation::new());
+
+    let resp = execute(
+        subgraph.schema(),
+        ExecutionRequest::new("{ nullableFail boomHolder { ok requiredFail } }")
+            .with_data(ftv1_headers())
+            .with_instrumentation(tracer.clone()),
+    )
+    .await;
+
+    // `requiredFail` bubbles null up to nullable `boomHolder`.
+    assert_eq!(
+        resp.data,
+        Some(Value::object([
+            ("nullableFail", Value::Null),
+            ("boomHolder", Value::Null),
+        ]))
+    );
+    assert_eq!(resp.errors.len(), 2);
+
+    let trace = decode_ftv1(&resp);
+    let root = trace.root.expect("root");
+    assert_eq!(root.error.len(), 0);
+
+    let nullable_fail = find_field(&root, "nullableFail");
+    assert_eq!(nullable_fail.error.len(), 1);
+    assert_eq!(nullable_fail.error[0].message, "nullable exploded");
+    assert!(nullable_fail.error[0].json.contains("BOOM"));
+
+    let holder = find_field(&root, "boomHolder");
+    assert_eq!(holder.error.len(), 0);
+    let req_fail = find_field(holder, "requiredFail");
+    assert_eq!(req_fail.error.len(), 1);
+    assert_eq!(req_fail.error[0].message, "non-null exploded");
+
+    // Non-null field returning Value::Null (error raised in CompleteValue, not resolver Err).
+    let resp2 = execute(
+        subgraph.schema(),
+        ExecutionRequest::new("{ boomHolder { ok requiredNull } }")
+            .with_data(ftv1_headers())
+            .with_instrumentation(tracer),
+    )
+    .await;
+    assert_eq!(
+        resp2.data,
+        Some(Value::object([("boomHolder", Value::Null)]))
+    );
+    assert_eq!(resp2.errors.len(), 1);
+
+    let null_trace = decode_ftv1(&resp2);
+    let holder2 = find_field(null_trace.root.as_ref().unwrap(), "boomHolder");
+    let req_null = find_field(holder2, "requiredNull");
+    assert_eq!(req_null.error.len(), 1);
+    assert!(req_null.error[0].message.contains("Cannot return null"));
+}
+
+#[tokio::test]
+async fn request_errors_before_execution_attach_errors_to_root() {
+    let subgraph = test_subgraph();
+    let tracer = Arc::new(FederatedTracingInstrumentation::new());
+
+    // 1. Parse error
+    let parse_err = execute(
+        subgraph.schema(),
+        ExecutionRequest::new("{ ???")
+            .with_data(ftv1_headers())
+            .with_instrumentation(tracer.clone()),
+    )
+    .await;
+    assert!(parse_err.data.is_none());
+    let trace = decode_ftv1(&parse_err);
+    let root = trace.root.expect("root");
+    assert_eq!(root.child.len(), 0);
+    assert_ne!(root.error.len(), 0);
+    assert_ne!(root.error[0].location.len(), 0);
+
+    // 2. Validation error
+    let val_err = execute(
+        subgraph.schema(),
+        ExecutionRequest::new("{ doesNotExist }")
+            .with_data(ftv1_headers())
+            .with_instrumentation(tracer.clone()),
+    )
+    .await;
+    assert!(val_err.data.is_none());
+    let trace = decode_ftv1(&val_err);
+    let root = trace.root.expect("root");
+    assert_eq!(root.child.len(), 0);
+    assert_eq!(root.error.len(), 1);
+    assert!(root.error[0].message.contains("doesNotExist"));
+
+    // 3. Built-in depth limit error
+    let depth_err = execute(
+        subgraph.schema(),
+        ExecutionRequest::new(r#"{ user(id: "1") { profile { bio } } }"#)
+            .max_depth(Some(1))
+            .with_data(ftv1_headers())
+            .with_instrumentation(tracer),
+    )
+    .await;
+    assert!(depth_err.data.is_none());
+    let trace = decode_ftv1(&depth_err);
+    let root = trace.root.expect("root");
+    assert_eq!(root.child.len(), 0);
+    assert_eq!(root.error.len(), 1);
+    assert!(root.error[0].message.contains("depth"));
+}
+
+#[tokio::test]
+async fn absent_or_mismatched_header_emits_no_trace_and_marker_activates_trace() {
+    let subgraph = test_subgraph();
+    let tracer = Arc::new(FederatedTracingInstrumentation::new());
+
+    // Absent header -> no ftv1 extension.
+    let no_hdr = execute(
+        subgraph.schema(),
+        ExecutionRequest::new(r#"{ user(id: "1") { name } }"#).with_instrumentation(tracer.clone()),
+    )
+    .await;
+    assert!(no_hdr.is_ok());
+    assert!(
+        no_hdr
+            .extensions
+            .get(FEDERATED_TRACING_EXTENSION_KEY)
+            .is_none()
+    );
+
+    // `from_header_value` rejects unknown values and trims surrounding whitespace.
+    assert_eq!(FederatedTraceRequest::from_header_value("ftv2"), None);
+    assert_eq!(FederatedTraceRequest::from_header_value("FTV1"), None);
+    assert_eq!(
+        FederatedTraceRequest::from_header_value(" ftv1 "),
+        Some(FederatedTraceRequest::Ftv1)
+    );
+
+    // Typed context value `FederatedTraceRequest::Ftv1` -> activates trace.
+    let marked = execute(
+        subgraph.schema(),
+        ExecutionRequest::new(r#"{ user(id: "1") { name } }"#)
+            .with_data(FederatedTraceRequest::Ftv1)
+            .with_instrumentation(tracer),
+    )
+    .await;
+    let trace = decode_ftv1(&marked);
+    assert_eq!(
+        find_field(trace.root.as_ref().unwrap(), "user").r#type,
+        "User"
+    );
+}
+
+#[tokio::test]
+async fn error_masking_and_custom_transform_options() {
+    let subgraph = test_subgraph();
+
+    // Masked mode
+    let masked = Arc::new(FederatedTracingInstrumentation::with_options(
+        FederatedTracingOptions::new().mask_errors(),
+    ));
+    let resp = execute(
+        subgraph.schema(),
+        ExecutionRequest::new("{ nullableFail }")
+            .with_data(ftv1_headers())
+            .with_instrumentation(masked),
+    )
+    .await;
+    // Client response still has the real error; trace has `<masked>`.
+    assert_eq!(resp.errors[0].message, "nullable exploded");
+    let trace = decode_ftv1(&resp);
+    let node = find_field(trace.root.as_ref().unwrap(), "nullableFail");
+    assert_eq!(node.error.len(), 1);
+    assert_eq!(node.error[0].message, "<masked>");
+    assert!(node.error[0].json.contains("maskedBy"));
+
+    // Custom transform that drops errors
+    let drop_errs = Arc::new(FederatedTracingInstrumentation::with_options(
+        FederatedTracingOptions::new().transform_errors(|_| None),
+    ));
+    let resp2 = execute(
+        subgraph.schema(),
+        ExecutionRequest::new("{ nullableFail }")
+            .with_data(ftv1_headers())
+            .with_instrumentation(drop_errs),
+    )
+    .await;
+    let trace2 = decode_ftv1(&resp2);
+    let node2 = find_field(trace2.root.as_ref().unwrap(), "nullableFail");
+    assert_eq!(node2.error.len(), 0);
+}
+
+#[tokio::test]
+async fn subscriptions_and_incremental_delivery_behaviour() {
+    let subgraph = test_subgraph();
+    let tracer = Arc::new(FederatedTracingInstrumentation::new());
+
+    // 1. Active subscription streams events without ftv1 extension.
+    let mut stream = subscribe(
+        subgraph.schema(),
+        ExecutionRequest::new("subscription { ticks }")
+            .with_data(ftv1_headers())
+            .with_instrumentation(tracer.clone()),
+    )
+    .await
+    .expect("subscribed");
+    let ev1 = stream.next().await.expect("event 1");
+    assert!(
+        ev1.extensions
+            .get(FEDERATED_TRACING_EXTENSION_KEY)
+            .is_none()
+    );
+    let ev2 = stream.next().await.expect("event 2");
+    assert!(
+        ev2.extensions
+            .get(FEDERATED_TRACING_EXTENSION_KEY)
+            .is_none()
+    );
+    assert!(stream.next().await.is_none());
+
+    // 2. Request error before subscribing still attaches error trace.
+    let err_resp = subscribe(
+        subgraph.schema(),
+        ExecutionRequest::new("subscription { missingSub }")
+            .with_data(ftv1_headers())
+            .with_instrumentation(tracer.clone()),
+    )
+    .await
+    .expect_err("expected validation error");
+    let trace = decode_ftv1(&err_resp);
+    assert_eq!(trace.root.unwrap().error.len(), 1);
+
+    // 3. Active @defer incremental delivery omits ftv1 on streamed payloads.
+    let mut inc = execute_incremental(
+        subgraph.schema(),
+        ExecutionRequest::new(r#"{ user(id: "1") { id ... @defer { name } } }"#)
+            .with_data(ftv1_headers())
+            .with_instrumentation(tracer.clone()),
+    )
+    .await
+    .expect("incremental stream");
+    while let Some(payload) = inc.next().await {
+        assert!(
+            payload
+                .extensions
+                .get(FEDERATED_TRACING_EXTENSION_KEY)
+                .is_none()
+        );
+    }
+
+    // 4. Non-incremental query through execute_incremental still gets ftv1!
+    let mut single_inc = execute_incremental(
+        subgraph.schema(),
+        ExecutionRequest::new(r#"{ user(id: "1") { id } }"#)
+            .with_data(ftv1_headers())
+            .with_instrumentation(tracer),
+    )
+    .await
+    .expect("single stream");
+    let first = single_inc.next().await.expect("single response");
+    let trace = decode_ftv1(&first);
+    assert_eq!(
+        find_field(trace.root.as_ref().unwrap(), "user").r#type,
+        "User"
+    );
+    assert!(single_inc.next().await.is_none());
+}
+
+#[tokio::test]
+async fn concurrent_requests_with_async_resolvers_do_not_bleed() {
+    let subgraph = SubgraphBuilder::new()
+        .add_sdl(
+            r#"
+            extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+            type Query { slow: String! fast: String! }
+            "#,
+        )
+        .async_resolver("Query", "slow", |_| async {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            Ok(Value::from("slow"))
+        })
+        .sync_resolver("Query", "fast", |_| Ok(Value::from("fast")))
+        .build()
+        .unwrap();
+
+    let tracer = Arc::new(FederatedTracingInstrumentation::new());
+    let (r_slow, r_fast) = tokio::join!(
+        execute(
+            subgraph.schema(),
+            ExecutionRequest::new("{ slow }")
+                .with_data(ftv1_headers())
+                .with_instrumentation(tracer.clone()),
+        ),
+        execute(
+            subgraph.schema(),
+            ExecutionRequest::new("{ fast }")
+                .with_data(ftv1_headers())
+                .with_instrumentation(tracer),
+        ),
+    );
+
+    let t_slow = decode_ftv1(&r_slow);
+    let t_fast = decode_ftv1(&r_fast);
+
+    let root_slow = t_slow.root.unwrap();
+    let root_fast = t_fast.root.unwrap();
+    assert_eq!(root_slow.child.len(), 1);
+    assert_eq!(find_field(&root_slow, "slow").r#type, "String!");
+    assert!(
+        t_slow.duration_ns >= 10_000_000,
+        "slow trace took {}ns",
+        t_slow.duration_ns
+    );
+
+    assert_eq!(root_fast.child.len(), 1);
+    assert_eq!(find_field(&root_fast, "fast").r#type, "String!");
+}

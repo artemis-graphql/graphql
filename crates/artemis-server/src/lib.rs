@@ -134,7 +134,11 @@ pub use artemis_core::{
     StoredOperation, TrustedOperationsConfig, Value, encode_sha256_hex, parse_sha256_hex,
     persisted_query_not_found_response, persisted_query_not_supported_response, sha256, sha256_hex,
 };
-pub use artemis_federation::Representation;
+pub use artemis_federation::{
+    FEDERATED_TRACING_EXTENSION_KEY, FEDERATED_TRACING_HEADER_NAME, FEDERATED_TRACING_HEADER_VALUE,
+    FederatedTraceRequest, FederatedTracingErrors, FederatedTracingInstrumentation,
+    FederatedTracingOptions, Representation,
+};
 pub use builder::{FederationMode, ResolverRequirements, ServerBuilder};
 pub use context::{Ctx, EntityCtx};
 pub use diagnostics::{BuildError, Diagnostic, DiagnosticCode};

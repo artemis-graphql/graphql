@@ -1,0 +1,608 @@
+//! Integration tests for `artemis-opentelemetry` capturing real span trees
+//! with `opentelemetry_sdk`'s `InMemorySpanExporter`.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+#[cfg(feature = "http")]
+use artemis_axum::GraphQL;
+use artemis_opentelemetry::{
+    DocumentRecording, FieldSpans, OpenTelemetryInstrumentation, extract_context, semconv,
+};
+#[cfg(feature = "http")]
+use artemis_opentelemetry::{
+    RequestTraceContext, current_context, current_span_context, extract_http_context,
+    inject_current_context,
+};
+use artemis_server::{Error, FieldError, Request, Server, Value, stream};
+#[cfg(feature = "http")]
+use axum::Router;
+#[cfg(feature = "http")]
+use axum::body::Body;
+#[cfg(feature = "http")]
+use axum::http::{Request as HttpRequest, StatusCode};
+#[cfg(feature = "http")]
+use opentelemetry::trace::Span;
+use opentelemetry::trace::{SpanId, SpanKind, Status, TraceId, Tracer, TracerProvider};
+use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider, SpanData};
+use tokio::sync::Notify;
+#[cfg(feature = "http")]
+use tower::ServiceExt;
+
+fn test_tracer() -> (SdkTracerProvider, InMemorySpanExporter) {
+    let exporter = InMemorySpanExporter::default();
+    let provider = SdkTracerProvider::builder()
+        .with_simple_exporter(exporter.clone())
+        .build();
+    (provider, exporter)
+}
+
+fn attr_str<'a>(span: &'a SpanData, key: &str) -> Option<&'a str> {
+    span.attributes.iter().find_map(|kv| {
+        if kv.key.as_str() == key {
+            match &kv.value {
+                opentelemetry::Value::String(s) => Some(s.as_str()),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    })
+}
+
+fn attr_bool(span: &SpanData, key: &str) -> Option<bool> {
+    span.attributes.iter().find_map(|kv| {
+        if kv.key.as_str() == key {
+            match &kv.value {
+                opentelemetry::Value::Bool(b) => Some(*b),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    })
+}
+
+fn find_span<'a>(spans: &'a [SpanData], name: &str) -> &'a SpanData {
+    spans.iter().find(|s| s.name == name).unwrap_or_else(|| {
+        panic!(
+            "missing span `{name}` in {:?}",
+            spans.iter().map(|s| &s.name).collect::<Vec<_>>()
+        )
+    })
+}
+
+fn build_server<T>(inst: OpenTelemetryInstrumentation<T>) -> Server
+where
+    T: Tracer + Send + Sync + 'static,
+    T::Span: Send + Sync + 'static,
+{
+    Server::builder()
+        .sdl(
+            r"
+            type Query {
+                user(id: ID!): User
+                fail: String
+                items: [Item!]!
+            }
+            type Mutation {
+                renameUser(id: ID!, name: String!): User!
+            }
+            type Subscription {
+                ticks(count: Int!): Int!
+                badSub: Int!
+            }
+            type User {
+                id: ID!
+                name: String!
+                profile: Profile!
+            }
+            type Profile {
+                bio: String!
+            }
+            type Item {
+                id: Int!
+                computed: String!
+            }
+            ",
+        )
+        .query("user", |ctx| {
+            let id: String = ctx.arg("id")?;
+            Ok(Some(Value::object([
+                ("id", Value::from(id)),
+                ("name", Value::from("Ada")),
+                ("profile", Value::object([("bio", Value::from("Pioneer"))])),
+            ])))
+        })
+        .query("fail", |_| {
+            Err::<Option<String>, _>(Error::public(
+                FieldError::new("boom").with_extension("code", Value::from("EXPLODED")),
+            ))
+        })
+        .query("items", |_| {
+            Ok(vec![
+                Value::object([("id", Value::Int(1))]),
+                Value::object([("id", Value::Int(2))]),
+            ])
+        })
+        .resolver("Item", "computed", |ctx| {
+            let id: i64 = ctx.parent_as("id")?;
+            Ok(format!("item-{id}"))
+        })
+        .mutation("renameUser", |ctx| {
+            let id: String = ctx.arg("id")?;
+            let name: String = ctx.arg("name")?;
+            Ok(Value::object([
+                ("id", Value::from(id)),
+                ("name", Value::from(name)),
+                ("profile", Value::object([("bio", Value::from("Updated"))])),
+            ]))
+        })
+        .subscription("ticks", |ctx| {
+            let count: i64 = ctx.arg("count")?;
+            Ok(stream::iter(1..=count))
+        })
+        .subscription("badSub", |_| {
+            Err::<artemis_server::stream::Iter<std::iter::Empty<i64>>, _>(Error::public(
+                FieldError::new("subscription refused")
+                    .with_extension("code", Value::from("REFUSED")),
+            ))
+        })
+        .instrumentation(inst)
+        .build()
+        .expect("valid server")
+}
+
+#[tokio::test]
+async fn query_emits_request_parse_validate_execute_hierarchy() {
+    let (provider, exporter) = test_tracer();
+    let server = build_server(OpenTelemetryInstrumentation::new(provider.tracer("test")));
+
+    let resp = server
+        .execute(Request::new(
+            r#"query GetUser { user(id: "42") { id name } }"#,
+        ))
+        .await;
+    assert!(resp.is_ok());
+
+    let spans = exporter.get_finished_spans().unwrap();
+    assert_eq!(
+        spans.len(),
+        4,
+        "expected request + parse + validate + execute"
+    );
+
+    let root = find_span(&spans, "query");
+    let parse = find_span(&spans, semconv::SPAN_PARSE);
+    let validate = find_span(&spans, semconv::SPAN_VALIDATE);
+    let execute = find_span(&spans, semconv::SPAN_EXECUTE);
+
+    assert_eq!(root.span_kind, SpanKind::Server);
+    assert_eq!(root.parent_span_id, SpanId::INVALID);
+    assert_eq!(
+        attr_str(root, semconv::GRAPHQL_OPERATION_TYPE),
+        Some("query")
+    );
+    assert_eq!(
+        attr_str(root, semconv::GRAPHQL_OPERATION_NAME),
+        Some("GetUser")
+    );
+    assert_eq!(
+        attr_str(root, semconv::GRAPHQL_DOCUMENT),
+        None,
+        "off by default"
+    );
+    assert_eq!(root.status, Status::Unset);
+
+    let root_id = root.span_context.span_id();
+    let trace_id = root.span_context.trace_id();
+    for child in [parse, validate, execute] {
+        assert_eq!(child.span_kind, SpanKind::Internal);
+        assert_eq!(child.span_context.trace_id(), trace_id);
+        assert_eq!(child.parent_span_id, root_id);
+        assert_eq!(child.status, Status::Unset);
+    }
+}
+
+#[tokio::test]
+async fn mutation_and_opt_in_operation_name_in_span_name() {
+    let (provider, exporter) = test_tracer();
+    let inst = OpenTelemetryInstrumentation::new(provider.tracer("test"))
+        .include_operation_name_in_span_name(true);
+    let server = build_server(inst);
+
+    let resp = server
+        .execute(Request::new(
+            r#"mutation RenameUser { renameUser(id: "1", name: "Grace") { name } }"#,
+        ))
+        .await;
+    assert!(resp.is_ok());
+
+    let spans = exporter.get_finished_spans().unwrap();
+    let root = find_span(&spans, "mutation RenameUser");
+    assert_eq!(root.span_kind, SpanKind::Server);
+    assert_eq!(
+        attr_str(root, semconv::GRAPHQL_OPERATION_TYPE),
+        Some("mutation")
+    );
+    assert_eq!(
+        attr_str(root, semconv::GRAPHQL_OPERATION_NAME),
+        Some("RenameUser")
+    );
+
+    let exec = find_span(&spans, semconv::SPAN_EXECUTE);
+    assert_eq!(exec.parent_span_id, root.span_context.span_id());
+}
+
+#[tokio::test]
+async fn subscription_emits_subscribe_and_per_event_spans() {
+    let (provider, exporter) = test_tracer();
+    let server = build_server(OpenTelemetryInstrumentation::new(provider.tracer("test")));
+
+    let mut sub = server
+        .subscribe(Request::new("subscription WatchTicks { ticks(count: 2) }"))
+        .await
+        .expect("subscribed");
+    let e1 = sub.next().await.expect("event 1");
+    assert!(e1.is_ok());
+    let e2 = sub.next().await.expect("event 2");
+    assert!(e2.is_ok());
+    assert!(sub.next().await.is_none());
+
+    let spans = exporter.get_finished_spans().unwrap();
+    let root = find_span(&spans, "subscription");
+    let parse = find_span(&spans, semconv::SPAN_PARSE);
+    let validate = find_span(&spans, semconv::SPAN_VALIDATE);
+    let sub_span = find_span(&spans, semconv::SPAN_SUBSCRIBE);
+    let events: Vec<&SpanData> = spans
+        .iter()
+        .filter(|s| s.name == semconv::SPAN_SUBSCRIPTION_EVENT)
+        .collect();
+    assert_eq!(events.len(), 2, "one span per yielded event");
+
+    let root_id = root.span_context.span_id();
+    let trace_id = root.span_context.trace_id();
+    assert_eq!(
+        attr_str(root, semconv::GRAPHQL_OPERATION_TYPE),
+        Some("subscription")
+    );
+    assert_eq!(
+        attr_str(root, semconv::GRAPHQL_OPERATION_NAME),
+        Some("WatchTicks")
+    );
+    for child in [parse, validate, sub_span, events[0], events[1]] {
+        assert_eq!(child.span_context.trace_id(), trace_id);
+        assert_eq!(child.parent_span_id, root_id);
+        assert_eq!(child.status, Status::Unset);
+    }
+}
+
+#[tokio::test]
+async fn parse_validate_execute_and_subscribe_errors_set_status_and_events() {
+    let (provider, exporter) = test_tracer();
+    let server = build_server(OpenTelemetryInstrumentation::new(provider.tracer("test")));
+
+    // 1. Parse error -> fallback span name "GraphQL Operation".
+    let r1 = server.execute(Request::new("{ ???")).await;
+    assert_ne!(r1.errors.len(), 0);
+    let spans = exporter.get_finished_spans().unwrap();
+    let root = find_span(&spans, semconv::DEFAULT_OPERATION_SPAN_NAME);
+    let parse = find_span(&spans, semconv::SPAN_PARSE);
+    assert!(matches!(root.status, Status::Error { .. }));
+    assert!(matches!(parse.status, Status::Error { .. }));
+    assert_eq!(attr_str(parse, semconv::ERROR_TYPE), Some("graphql.parse"));
+    assert!(!parse.events.is_empty());
+    exporter.reset();
+
+    // 2. Validation error
+    let r2 = server
+        .execute(Request::new("query BadQuery { nope }"))
+        .await;
+    assert_eq!(r2.errors.len(), 1);
+    let spans = exporter.get_finished_spans().unwrap();
+    let root = find_span(&spans, "query");
+    let validate = find_span(&spans, semconv::SPAN_VALIDATE);
+    assert!(matches!(root.status, Status::Error { .. }));
+    assert!(matches!(validate.status, Status::Error { .. }));
+    assert_eq!(
+        attr_str(validate, semconv::ERROR_TYPE),
+        Some("graphql.validate")
+    );
+    assert!(!validate.events.is_empty());
+    exporter.reset();
+
+    // 3. Execution / resolver error
+    let r3 = server.execute(Request::new("{ fail }")).await;
+    assert_eq!(r3.errors.len(), 1);
+    let spans = exporter.get_finished_spans().unwrap();
+    let root = find_span(&spans, "query");
+    let exec = find_span(&spans, semconv::SPAN_EXECUTE);
+    assert!(matches!(root.status, Status::Error { .. }));
+    assert!(matches!(exec.status, Status::Error { .. }));
+    assert_eq!(
+        attr_str(exec, semconv::ERROR_TYPE),
+        Some("graphql.execution")
+    );
+    assert_eq!(exec.events.len(), 1);
+    assert_eq!(exec.events[0].name, semconv::EVENT_GRAPHQL_ERROR);
+    exporter.reset();
+
+    // 4. Subscribe error
+    let r4 = server
+        .subscribe(Request::new("subscription { badSub }"))
+        .await;
+    assert!(r4.is_err());
+    let spans = exporter.get_finished_spans().unwrap();
+    let root = find_span(&spans, "subscription");
+    let sub_span = find_span(&spans, semconv::SPAN_SUBSCRIBE);
+    assert!(matches!(root.status, Status::Error { .. }));
+    assert!(matches!(sub_span.status, Status::Error { .. }));
+    assert_eq!(
+        attr_str(sub_span, semconv::ERROR_TYPE),
+        Some("graphql.subscribe")
+    );
+}
+
+#[tokio::test]
+async fn cancelled_query_and_subscription_close_all_open_spans() {
+    let (provider, exporter) = test_tracer();
+    let entered = Arc::new(Notify::new());
+    let gate = Arc::new(Notify::new());
+    let entered_clone = Arc::clone(&entered);
+    let gate_clone = Arc::clone(&gate);
+
+    let server = Server::builder()
+        .sdl("type Query { hang: String! } type Subscription { forever: Int! }")
+        .query_async("hang", move |_| {
+            let entered = Arc::clone(&entered_clone);
+            let gate = Arc::clone(&gate_clone);
+            async move {
+                entered.notify_one();
+                gate.notified().await;
+                Ok("never")
+            }
+        })
+        .subscription("forever", |_| Ok(stream::iter(1..=100_i64)))
+        .instrumentation(
+            OpenTelemetryInstrumentation::new(provider.tracer("test"))
+                .field_spans(FieldSpans::NonTrivial),
+        )
+        .build()
+        .unwrap();
+
+    // 1. Cancel an in-flight async query while suspended inside a field resolver.
+    let mut fut = Box::pin(server.execute(Request::new("{ hang }")));
+    tokio::select! {
+        _ = &mut fut => panic!("hang should not complete"),
+        () = entered.notified() => {}
+    }
+    drop(fut);
+
+    let spans = exporter.get_finished_spans().unwrap();
+    let root = find_span(&spans, "query");
+    let exec = find_span(&spans, semconv::SPAN_EXECUTE);
+    let field = find_span(&spans, "Query.hang");
+    assert_eq!(attr_bool(root, semconv::GRAPHQL_CANCELLED), Some(true));
+    assert_eq!(attr_bool(exec, semconv::GRAPHQL_CANCELLED), Some(true));
+    assert_eq!(attr_bool(field, semconv::GRAPHQL_CANCELLED), Some(true));
+    exporter.reset();
+
+    // 2. Drop a subscription stream after consuming only 1 of 100 events.
+    let mut sub = server
+        .subscribe(Request::new("subscription { forever }"))
+        .await
+        .expect("subscribed");
+    let _first = sub.next().await.expect("first event");
+    drop(sub);
+
+    let spans = exporter.get_finished_spans().unwrap();
+    let root = find_span(&spans, "subscription");
+    assert_eq!(attr_bool(root, semconv::GRAPHQL_CANCELLED), Some(true));
+}
+
+#[cfg(feature = "http")]
+#[tokio::test]
+async fn incoming_traceparent_and_resolver_outbound_span_propagation_through_axum() {
+    let (provider, exporter) = test_tracer();
+    let outbound_tracer = provider.tracer("outbound");
+
+    let server = Server::builder()
+        .sdl("type Query { callDownstream: String! }")
+        .query_async("callDownstream", move |ctx| {
+            let tracer = outbound_tracer.clone();
+            let req_trace_id = ctx
+                .data::<RequestTraceContext>()
+                .map(|c| c.span_context().trace_id().to_string());
+            async move {
+                // Inside the async resolver, `current_context()` and
+                // `current_span_context()` point at the active GraphQL span.
+                let active_sc = current_span_context();
+                assert!(active_sc.is_valid());
+                assert_eq!(
+                    req_trace_id.as_deref(),
+                    Some(active_sc.trace_id().to_string().as_str())
+                );
+
+                let mut headers = HashMap::<String, String>::new();
+                inject_current_context(&mut headers);
+                let outbound_tp = headers.get("traceparent").cloned().unwrap_or_default();
+
+                // Emit a child outbound span linked via `current_context()`.
+                let mut child = tracer
+                    .span_builder("db.query")
+                    .with_kind(SpanKind::Client)
+                    .start_with_context(&tracer, &current_context());
+                child.end();
+
+                Ok(outbound_tp)
+            }
+        })
+        .instrumentation(
+            OpenTelemetryInstrumentation::new(provider.tracer("test"))
+                .field_spans(FieldSpans::NonTrivial),
+        )
+        .build()
+        .unwrap();
+
+    let graphql = GraphQL::new(server).context(|parts, mut request| {
+        if let Some(parent) = extract_http_context(&parts.headers) {
+            request = request.data(parent);
+        }
+        Ok(request)
+    });
+    let app = Router::new().route_service("/graphql", graphql);
+
+    let incoming_trace_id = "0af7651916cd43dd8448eb211c80319c";
+    let incoming_parent_id = "b7ad6b7169203331";
+    let traceparent = format!("00-{incoming_trace_id}-{incoming_parent_id}-01");
+
+    let req = HttpRequest::post("/graphql")
+        .header("content-type", "application/json")
+        .header("accept", "application/graphql-response+json")
+        .header("traceparent", &traceparent)
+        .body(Body::from(r#"{"query":"{ callDownstream }"}"#))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let spans = exporter.get_finished_spans().unwrap();
+    let expected_trace = TraceId::from_hex(incoming_trace_id).unwrap();
+    let expected_parent = SpanId::from_hex(incoming_parent_id).unwrap();
+
+    let root = find_span(&spans, "query");
+    let exec = find_span(&spans, semconv::SPAN_EXECUTE);
+    let field = find_span(&spans, "Query.callDownstream");
+    let db = find_span(&spans, "db.query");
+
+    assert_eq!(root.span_context.trace_id(), expected_trace);
+    assert_eq!(root.parent_span_id, expected_parent);
+    assert_eq!(exec.span_context.trace_id(), expected_trace);
+    assert_eq!(exec.parent_span_id, root.span_context.span_id());
+    assert_eq!(field.span_context.trace_id(), expected_trace);
+    assert_eq!(field.parent_span_id, exec.span_context.span_id());
+    assert_eq!(db.span_context.trace_id(), expected_trace);
+    assert_eq!(db.parent_span_id, field.span_context.span_id());
+}
+
+#[tokio::test]
+async fn parent_trace_context_and_raw_otel_context_link_without_http() {
+    let (provider, exporter) = test_tracer();
+    let server = build_server(OpenTelemetryInstrumentation::new(provider.tracer("test")));
+
+    let incoming_trace_id = "0af7651916cd43dd8448eb211c80319c";
+    let incoming_parent_id = "b7ad6b7169203331";
+    let mut carrier = HashMap::new();
+    carrier.insert(
+        "traceparent".to_owned(),
+        format!("00-{incoming_trace_id}-{incoming_parent_id}-01"),
+    );
+
+    // 1. Typed `ParentTraceContext` via `extract_context`.
+    let parent = extract_context(&carrier).expect("valid traceparent");
+    let resp = server
+        .execute(Request::new(r#"{ user(id: "1") { id } }"#).data(parent.clone()))
+        .await;
+    assert!(resp.is_ok());
+
+    let spans = exporter.get_finished_spans().unwrap();
+    let root = find_span(&spans, "query");
+    assert_eq!(
+        root.span_context.trace_id(),
+        TraceId::from_hex(incoming_trace_id).unwrap()
+    );
+    assert_eq!(
+        root.parent_span_id,
+        SpanId::from_hex(incoming_parent_id).unwrap()
+    );
+    exporter.reset();
+
+    // 2. Raw `opentelemetry::Context` attached directly to request data.
+    let resp2 = server
+        .execute(Request::new(r#"{ user(id: "1") { id } }"#).data(parent.into_inner()))
+        .await;
+    assert!(resp2.is_ok());
+
+    let spans2 = exporter.get_finished_spans().unwrap();
+    let root2 = find_span(&spans2, "query");
+    assert_eq!(
+        root2.span_context.trace_id(),
+        TraceId::from_hex(incoming_trace_id).unwrap()
+    );
+    assert_eq!(
+        root2.parent_span_id,
+        SpanId::from_hex(incoming_parent_id).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn field_spans_filter_non_trivial_and_max_depth_and_record_document() {
+    // 1. NonTrivial + Sanitized document recording
+    let (provider, exporter) = test_tracer();
+    let inst = OpenTelemetryInstrumentation::new(provider.tracer("test"))
+        .field_spans(FieldSpans::NonTrivial)
+        .document_recording(DocumentRecording::Sanitized);
+    let server = build_server(inst);
+
+    let resp = server
+        .execute(Request::new(
+            r#"query Q { user(id: "secret-user-99") { id name } items { id computed } }"#,
+        ))
+        .await;
+    assert!(resp.is_ok());
+
+    let spans = exporter.get_finished_spans().unwrap();
+    let root = find_span(&spans, "query");
+    let doc = attr_str(root, semconv::GRAPHQL_DOCUMENT).expect("sanitized document recorded");
+    assert!(
+        doc.contains("user(id: ?)"),
+        "expected sanitized literal in `{doc}`"
+    );
+    assert!(!doc.contains("secret-user-99"));
+
+    // Custom-resolved fields: Query.user, Query.items, Item.computed (x2).
+    // Default property lookups (User.id, User.name, Item.id) are NOT spanned.
+    let field_names: Vec<&str> = spans
+        .iter()
+        .filter(|s| s.name.contains('.'))
+        .filter(|s| !s.name.starts_with("graphql."))
+        .map(|s| s.name.as_ref())
+        .collect();
+    assert_eq!(
+        field_names.iter().filter(|&&n| n == "Query.user").count(),
+        1
+    );
+    assert_eq!(
+        field_names.iter().filter(|&&n| n == "Query.items").count(),
+        1
+    );
+    assert_eq!(
+        field_names
+            .iter()
+            .filter(|&&n| n == "Item.computed")
+            .count(),
+        2
+    );
+    assert!(!field_names.contains(&"User.id"));
+    assert!(!field_names.contains(&"User.name"));
+    assert!(!field_names.contains(&"Item.id"));
+
+    // 2. MaxDepth(1) + Raw document recording
+    let (provider2, exporter2) = test_tracer();
+    let inst2 = OpenTelemetryInstrumentation::new(provider2.tracer("test"))
+        .field_spans(FieldSpans::MaxDepth(1))
+        .document_recording(DocumentRecording::Raw);
+    let server2 = build_server(inst2);
+    let raw_query = r#"{ user(id: "7") { id profile { bio } } }"#;
+    let resp2 = server2.execute(Request::new(raw_query)).await;
+    assert!(resp2.is_ok());
+
+    let spans2 = exporter2.get_finished_spans().unwrap();
+    let root2 = find_span(&spans2, "query");
+    assert_eq!(attr_str(root2, semconv::GRAPHQL_DOCUMENT), Some(raw_query));
+    let field_names2: Vec<&str> = spans2
+        .iter()
+        .filter(|s| s.name.contains('.') && !s.name.starts_with("graphql."))
+        .map(|s| s.name.as_ref())
+        .collect();
+    assert_eq!(field_names2, vec!["Query.user"]);
+}

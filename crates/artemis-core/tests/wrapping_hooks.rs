@@ -1807,3 +1807,159 @@ async fn subscription_source_error_passes_error_response_to_on_request_end() {
     );
     assert!(stream.next().await.is_none());
 }
+
+// ===========================================================================
+// 9. Per-request `RequestAction::Skip`, `observes_fields`, `wraps_field`
+// ===========================================================================
+
+#[tokio::test]
+async fn request_action_skip_bypasses_all_subsequent_hooks_for_that_instrumentation() {
+    struct ConditionalSkip {
+        hooks_called: AtomicUsize,
+    }
+
+    impl Instrumentation for ConditionalSkip {
+        fn on_request_start(&self, ctx: &mut RequestContext<'_>) -> RequestAction {
+            if ctx
+                .data()
+                .get::<TraceHeader>()
+                .is_some_and(|h| h.include_trace)
+            {
+                RequestAction::Continue
+            } else {
+                RequestAction::Skip
+            }
+        }
+
+        fn on_parse_start(&self, _source: &str) {
+            self.hooks_called.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn on_validate_start(&self, _schema: &Schema, _document: &ast::Document) {
+            self.hooks_called.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn on_execute_start(&self, _info: &ExecutionInfo<'_>) {
+            self.hooks_called.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn on_field_start(
+            &self,
+            _ctx: &FieldInstrumentationContext<'_>,
+        ) -> Option<Box<dyn std::any::Any + Send>> {
+            self.hooks_called.fetch_add(1, Ordering::SeqCst);
+            None
+        }
+
+        fn on_request_end(
+            &self,
+            _ctx: &RequestEndContext<'_>,
+            _response: Option<&mut ExecutionResponse>,
+        ) {
+            self.hooks_called.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let schema = simple_schema();
+    let skipper = Arc::new(ConditionalSkip {
+        hooks_called: AtomicUsize::new(0),
+    });
+
+    // When skipped alone, zero subsequent hooks run.
+    let r = execute(
+        &schema,
+        ExecutionRequest::new("{ items { id label } }")
+            .with_shared_instrumentations(Arc::from([skipper.clone() as Arc<dyn Instrumentation>])),
+    )
+    .await;
+    assert!(r.is_ok());
+    assert_eq!(skipper.hooks_called.load(Ordering::SeqCst), 0);
+
+    // When paired with another active instrumentation, only the active one runs.
+    let counter = Arc::new(PhaseCounter::default());
+    let r2 = execute(
+        &schema,
+        ExecutionRequest::new("{ hello }")
+            .with_instrumentation(skipper.clone())
+            .with_instrumentation(counter.clone()),
+    )
+    .await;
+    assert!(r2.is_ok());
+    assert_eq!(skipper.hooks_called.load(Ordering::SeqCst), 0);
+    assert_eq!(counter.parse.load(Ordering::SeqCst), 1);
+    assert_eq!(counter.execute.load(Ordering::SeqCst), 1);
+
+    // When header is present, ConditionalSkip runs normally.
+    let r3 = execute(
+        &schema,
+        ExecutionRequest::new("{ hello }")
+            .with_data(TraceHeader {
+                include_trace: true,
+            })
+            .with_instrumentation(skipper.clone()),
+    )
+    .await;
+    assert!(r3.is_ok());
+    assert!(skipper.hooks_called.load(Ordering::SeqCst) >= 5);
+}
+
+#[tokio::test]
+async fn field_wrapper_filter_skips_trivial_fields() {
+    struct CustomOnlyWrapper {
+        wrapped: Mutex<Vec<(String, bool)>>,
+    }
+
+    impl FieldWrapper for CustomOnlyWrapper {
+        fn wraps_field(
+            &self,
+            _parent_type: &artemis_core::ObjectType,
+            _field_def: &artemis_core::FieldDef,
+            has_custom_resolver: bool,
+            _depth: usize,
+        ) -> bool {
+            has_custom_resolver
+        }
+
+        fn wrap_field<'a>(
+            &'a self,
+            ctx: FieldWrapContext<'a>,
+            next: NextField<'a>,
+        ) -> ResolveFuture<'a> {
+            self.wrapped.lock().unwrap().push((
+                format!(
+                    "{}.{}",
+                    ctx.resolve.parent_type.name, ctx.resolve.field_def.name
+                ),
+                ctx.has_custom_resolver,
+            ));
+            next.resolve(ctx)
+        }
+    }
+
+    impl Instrumentation for CustomOnlyWrapper {
+        fn phases(&self) -> artemis_core::InstrumentationPhases {
+            artemis_core::InstrumentationPhases::FIELD
+        }
+
+        fn field_wrapper(&self) -> Option<&dyn FieldWrapper> {
+            Some(self)
+        }
+    }
+
+    let schema = simple_schema();
+    let wrapper = Arc::new(CustomOnlyWrapper {
+        wrapped: Mutex::new(Vec::new()),
+    });
+
+    // `items` has a custom resolver; `Item.id` and `Item.label` use default lookup.
+    let resp = execute(
+        &schema,
+        ExecutionRequest::new("{ items { id label } }").with_instrumentation(wrapper.clone()),
+    )
+    .await;
+    assert!(resp.is_ok());
+    assert_eq!(
+        *wrapper.wrapped.lock().unwrap(),
+        vec![("Query.items".to_owned(), true)]
+    );
+}

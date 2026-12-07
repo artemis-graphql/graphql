@@ -28,12 +28,16 @@ will contain the following.
   backends, strict allow-list mode, `documentId` support, and a dependency-free
   FIPS 180-4 SHA-256 implementation), extensible instrumentation (wrapping,
   replacing and short-circuiting request, parse, validate, subscribe, execute
-  and field resolution phases, per-request state, phase narrowing via
-  `InstrumentationPhases`, `ValidationCacheability` for safe validation reuse,
-  onion composition, depth and complexity limits, field timing), and a
-  serde-free JSON codec.
+  and field resolution phases, per-request state, `RequestAction::Skip`, phase
+  narrowing via `InstrumentationPhases`, `FieldWrapper::wraps_field`,
+  `ValidationCacheability` for safe validation reuse, onion composition, depth
+  and complexity limits, field timing), and a serde-free JSON codec.
 - `artemis-federation`: Apollo Federation 2 subgraphs: `@link`, the
-  federation directives, `_service` and `_entities` with per-type routing.
+  federation directives, `_service`, `_entities` with per-type routing, and
+  opt-in Apollo federated inline tracing (`ftv1` via
+  `FederatedTracingInstrumentation` with a hand-written protobuf + base64
+  encoder and zero cost when the `apollo-federation-include-trace: ftv1` header
+  is absent).
 - `artemis-server`: the schema-first framework, with resolver, entity,
   scalar, directive, dataloader and error-mapper registration checked at
   build time, `ServerBuilder::max_depth` (default `Some(DEFAULT_MAX_DEPTH)`),
@@ -42,7 +46,7 @@ will contain the following.
   `Server::document_cache`), opt-in persisted operations
   (`ServerBuilder::automatic_persisted_queries`,
   `ServerBuilder::trusted_operations`, `ServerBuilder::persisted_operations`),
-  and `list_stream` async list fields.
+  `ServerBuilder::federated_tracing`, and `list_stream` async list fields.
 - `artemis-macros` and `artemis-macros-impl`: `#[resolvers]` and the
   related attributes, plus `InputObject`, `Enum` and `Scalar` derives,
   with optional compile-time checks against the SDL.
@@ -52,8 +56,15 @@ will contain the following.
   Appendix A `documentId` over POST and GET, `200 OK` + `no-cache` for APQ
   negotiation errors, and `405` for persisted mutations over GET), SSE (on by
   default), WebSocket (`graphql-transport-ws`, feature `ws`, including
-  persisted/APQ subscriptions), `multipart/mixed` incremental delivery and an
-  optional GraphiQL page.
+  persisted/APQ subscriptions), `multipart/mixed` incremental delivery,
+  `ftv1` federated tracing header translation (automatic on `GraphQL` when
+  enabled on the server, plus `federated_trace_request`), and an optional
+  GraphiQL page.
+- `artemis-opentelemetry`: optional OpenTelemetry tracing instrumentation
+  (API crate only) emitting request, parse, validate, execute, subscribe,
+  per-event subscription, and opt-in configurable field spans following the
+  OpenTelemetry GraphQL semantic conventions, with W3C `traceparent`
+  propagation and resolver context helpers.
 - `artemis-test`: in-process requests and assertions with typed
   extraction, federation helpers, deterministic stream collection, an
   incremental payload merge, a dependency-free `block_on`, and in-process
