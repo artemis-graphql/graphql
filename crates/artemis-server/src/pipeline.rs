@@ -11,7 +11,11 @@
 //! `Server::handles_persisted_requests` each reconstructed the case they
 //! needed from them. `has_request_hooks` counted federated tracing as an
 //! instrumentation that can resolve a request without `query` text (bug P-1
-//! in `spec/README.md`).
+//! in `spec/README.md`). Whether an instrumentation can is now its own
+//! answer, [`artemis_core::Instrumentation::supplies_documents`], recorded
+//! here for the built-in persisted operations ([`PersistedHooks`]) and the
+//! caller's ([`UserHooks`]): a `REQUEST`-phase hook that only observes, such
+//! as OpenTelemetry's, no longer counts (bug P-3).
 //!
 //! The tables here are model-checked by `spec/Pipeline.tla` and pinned to it
 //! row by row by the tests at the bottom of this file; change both together.
@@ -66,17 +70,65 @@ pub(crate) const fn decide_persisted(
     }
 }
 
+/// What the installed built-in persisted operations do with a request
+/// without `query` text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PersistedHooks {
+    /// None installed.
+    Off,
+    /// Installed, and they answer it without supplying a document
+    /// ([`artemis_core::PersistedOperations::apq_not_supported`]:
+    /// `supplies_documents()` is `false`).
+    Answering,
+    /// Installed, and they resolve hashes or ids (APQ or a trusted store:
+    /// `supplies_documents()` is `true`).
+    Supplying,
+}
+
+impl PersistedHooks {
+    /// What `instance` does (`None`: not installed).
+    pub(crate) fn of(instance: Option<&artemis_core::PersistedOperations>) -> Self {
+        use artemis_core::Instrumentation as _;
+        match instance {
+            None => Self::Off,
+            Some(p) if p.supplies_documents() => Self::Supplying,
+            Some(_) => Self::Answering,
+        }
+    }
+
+    const fn installed(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
 /// What the instrumentations the caller installed
 /// ([`crate::ServerBuilder::instrumentation`] and `instrumentation_arc`)
-/// observe.
+/// do with a request without `query` text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UserHooks {
     None,
-    /// At least one, none with a `REQUEST`-phase hook.
+    /// At least one, none supplying documents: they observe (with any
+    /// phases, a `REQUEST` hook included, such as OpenTelemetry's).
     Observing,
-    /// At least one with a `REQUEST`-phase hook: it may resolve a request
-    /// without `query` text (`RequestContext::set_query`).
-    Request,
+    /// At least one whose `supplies_documents()` is `true`: it may resolve a
+    /// request without `query` text (`RequestContext::set_query`) or answer
+    /// it.
+    Supplying,
+}
+
+impl UserHooks {
+    /// What `instrumentations` (the caller's) do.
+    pub(crate) fn of(
+        instrumentations: &[std::sync::Arc<dyn artemis_core::Instrumentation>],
+    ) -> Self {
+        if instrumentations.is_empty() {
+            Self::None
+        } else if instrumentations.iter().any(|i| i.supplies_documents()) {
+            Self::Supplying
+        } else {
+            Self::Observing
+        }
+    }
 }
 
 /// The assembled instrumentation list, outermost first: federated tracing,
@@ -90,12 +142,13 @@ pub(crate) enum Pipeline {
     /// Built-in persisted operations (and possibly the document cache),
     /// nothing else: `Server::execute` resolves persisted requests before
     /// the instrumentation chain (the fast path), since no other hook would
-    /// observe the request.
-    Persisted,
+    /// observe the request. `supplies`: they resolve hashes or ids
+    /// ([`PersistedHooks::Supplying`]).
+    Persisted { supplies: bool },
     /// Federated tracing or the caller's instrumentations (with any of the
     /// built-ins): every request runs the whole chain.
     Instrumented {
-        persisted: bool,
+        persisted: PersistedHooks,
         tracing: bool,
         user: UserHooks,
     },
@@ -105,7 +158,7 @@ pub(crate) enum Pipeline {
 /// `spec/Pipeline.tla`).
 pub(crate) const fn assemble(
     tracing: bool,
-    persisted: bool,
+    persisted: PersistedHooks,
     cache: bool,
     user: UserHooks,
 ) -> Pipeline {
@@ -115,8 +168,10 @@ pub(crate) const fn assemble(
             tracing,
             user,
         }
-    } else if persisted {
-        Pipeline::Persisted
+    } else if persisted.installed() {
+        Pipeline::Persisted {
+            supplies: matches!(persisted, PersistedHooks::Supplying),
+        }
     } else if cache {
         Pipeline::Cached
     } else {
@@ -144,21 +199,27 @@ impl Pipeline {
     #[inline]
     pub(crate) const fn execute_route(self) -> Route {
         match self {
-            Self::Persisted => Route::Resolve,
+            Self::Persisted { .. } => Route::Resolve,
             Self::Bare | Self::Cached | Self::Instrumented { .. } => Route::Full,
         }
     }
 
-    /// An installed instrumentation may resolve a request without `query`
-    /// text: the built-in persisted operations, or a caller's `REQUEST`-phase
-    /// hook. Federated tracing has a `REQUEST` hook but never does.
+    /// Some installed instrumentation supplies documents
+    /// (`Instrumentation::supplies_documents`): the built-in persisted
+    /// operations when they resolve hashes or ids, or a caller's
+    /// instrumentation that says it does. Federated tracing and the document
+    /// cache never do, so this is the same answer as asking every installed
+    /// instrumentation (`build_installs_the_pipeline_it_records`).
     #[inline]
     pub(crate) const fn handles_persisted_requests(self) -> bool {
         match self {
-            Self::Persisted => true,
+            Self::Persisted { supplies } => supplies,
             Self::Instrumented {
                 persisted, user, ..
-            } => persisted || matches!(user, UserHooks::Request),
+            } => {
+                matches!(persisted, PersistedHooks::Supplying)
+                    || matches!(user, UserHooks::Supplying)
+            }
             Self::Bare | Self::Cached => false,
         }
     }
@@ -168,7 +229,7 @@ impl Pipeline {
     /// document cache never does).
     #[inline]
     pub(crate) const fn copies_extensions(self) -> bool {
-        matches!(self, Self::Persisted | Self::Instrumented { .. })
+        matches!(self, Self::Persisted { .. } | Self::Instrumented { .. })
     }
 
     /// Federated tracing is installed.
@@ -187,7 +248,12 @@ mod tests {
         TrustedSetting::AllowList,
         TrustedSetting::Permissive,
     ];
-    const USERS: [UserHooks; 3] = [UserHooks::None, UserHooks::Observing, UserHooks::Request];
+    const USERS: [UserHooks; 3] = [UserHooks::None, UserHooks::Observing, UserHooks::Supplying];
+    const PERSISTED: [PersistedHooks; 3] = [
+        PersistedHooks::Off,
+        PersistedHooks::Answering,
+        PersistedHooks::Supplying,
+    ];
 
     /// `DecidePersisted(explicit, trusted, apq)` in `spec/Pipeline.tla`, all
     /// 12 rows.
@@ -229,89 +295,111 @@ mod tests {
     }
 
     /// `Assemble`, `RouteOf`, `Handles`, `CopiesExtensions` and `Tracing` in
-    /// `spec/Pipeline.tla`, for all 24 inputs.
+    /// `spec/Pipeline.tla`, for all 36 inputs.
     #[test]
     fn assemble_and_queries_agree_with_the_model() {
+        let mut seen = 0;
         for tracing in [false, true] {
-            for persisted in [false, true] {
+            for persisted in PERSISTED {
                 for cache in [false, true] {
                     for user in USERS {
                         let p = assemble(tracing, persisted, cache, user);
                         let instrumented = tracing || user != UserHooks::None;
+                        let installed = persisted != PersistedHooks::Off;
                         let want = if instrumented {
                             Pipeline::Instrumented {
                                 persisted,
                                 tracing,
                                 user,
                             }
-                        } else if persisted {
-                            Pipeline::Persisted
+                        } else if installed {
+                            Pipeline::Persisted {
+                                supplies: persisted == PersistedHooks::Supplying,
+                            }
                         } else if cache {
                             Pipeline::Cached
                         } else {
                             Pipeline::Bare
                         };
-                        let row = format!("{tracing} {persisted} {cache} {user:?}");
+                        let row = format!("{tracing} {persisted:?} {cache} {user:?}");
                         assert_eq!(p, want, "{row}");
                         // The fast path only when nothing but built-in
                         // persisted operations and the cache is installed.
-                        let fast = persisted && !instrumented;
+                        let fast = installed && !instrumented;
                         assert_eq!(p.execute_route() == Route::Resolve, fast, "{row}");
+                        // `Handles`: some installed instrumentation supplies
+                        // documents; tracing and the cache never do.
                         assert_eq!(
                             p.handles_persisted_requests(),
-                            persisted || user == UserHooks::Request,
+                            persisted == PersistedHooks::Supplying || user == UserHooks::Supplying,
                             "{row}"
                         );
-                        assert_eq!(p.copies_extensions(), persisted || instrumented, "{row}");
+                        assert_eq!(p.copies_extensions(), installed || instrumented, "{row}");
                         assert_eq!(p.has_federated_tracing(), tracing, "{row}");
+                        seen += 1;
                     }
                 }
             }
         }
+        assert_eq!(seen, 36);
     }
 
+    /// Observes every phase, `REQUEST` included, and supplies nothing (the
+    /// shape of `artemis-opentelemetry`'s instrumentation).
     struct Observing;
-    impl artemis_core::Instrumentation for Observing {
-        fn phases(&self) -> artemis_core::InstrumentationPhases {
-            artemis_core::InstrumentationPhases::FIELD
-        }
-    }
-    struct RequestHook;
-    impl artemis_core::Instrumentation for RequestHook {
+    impl artemis_core::Instrumentation for Observing {}
+    /// Says it supplies documents.
+    struct Supplying;
+    impl artemis_core::Instrumentation for Supplying {
         fn phases(&self) -> artemis_core::InstrumentationPhases {
             artemis_core::InstrumentationPhases::REQUEST
+        }
+        fn supplies_documents(&self) -> bool {
+            true
         }
     }
 
     /// `build` stores the pipeline `assemble` describes, and the list it
     /// installs is that pipeline's (`ListOf` in `spec/Pipeline.tla`): the
-    /// value the routes read cannot disagree with what runs.
+    /// value the routes read cannot disagree with what runs. And
+    /// `handles_persisted_requests` is exactly "some installed
+    /// instrumentation supplies documents", asked of the installed list
+    /// itself (federated tracing included: it answers `false`, so it needs
+    /// no special case).
     #[test]
     fn build_installs_the_pipeline_it_records() {
         for tracing in [false, true] {
-            for persisted in [false, true] {
+            for persisted in PERSISTED {
                 for cache in [false, true] {
                     for user in USERS {
                         let mut b = crate::Server::builder()
                             .sdl("type Query { a: Int }")
                             .query("a", |_| Ok(1))
                             .federated_tracing(tracing);
-                        if persisted {
-                            b = b.automatic_persisted_queries(artemis_core::ApqConfig::default());
-                        }
+                        b = match persisted {
+                            PersistedHooks::Off => b,
+                            PersistedHooks::Answering => {
+                                b.persisted_operations(std::sync::Arc::new(
+                                    artemis_core::PersistedOperations::apq_not_supported(),
+                                ))
+                            }
+                            PersistedHooks::Supplying => {
+                                b.automatic_persisted_queries(artemis_core::ApqConfig::default())
+                            }
+                        };
                         if !cache {
                             b = b.document_cache(None);
                         }
                         b = match user {
                             UserHooks::None => b,
                             UserHooks::Observing => b.instrumentation(Observing),
-                            UserHooks::Request => {
-                                b.instrumentation(Observing).instrumentation(RequestHook)
+                            UserHooks::Supplying => {
+                                b.instrumentation(Observing).instrumentation(Supplying)
                             }
                         };
                         let server = b.build().expect("valid server");
                         let inner = server.inner();
-                        let row = format!("{tracing} {persisted} {cache} {user:?}");
+                        let row = format!("{tracing} {persisted:?} {cache} {user:?}");
                         assert_eq!(
                             inner.pipeline,
                             assemble(tracing, persisted, cache, user),
@@ -320,18 +408,21 @@ mod tests {
                         let users = match user {
                             UserHooks::None => 0,
                             UserHooks::Observing => 1,
-                            UserHooks::Request => 2,
+                            UserHooks::Supplying => 2,
                         };
+                        let installed = persisted != PersistedHooks::Off;
                         let len = usize::from(tracing)
-                            + usize::from(persisted)
+                            + usize::from(installed)
                             + usize::from(cache)
                             + users;
+                        let list = inner.instrumentations.as_deref().unwrap_or_default();
+                        assert_eq!(list.len(), len, "{row}");
                         assert_eq!(
-                            inner.instrumentations.as_ref().map_or(0, |l| l.len()),
-                            len,
+                            server.handles_persisted_requests(),
+                            list.iter().any(|i| i.supplies_documents()),
                             "{row}"
                         );
-                        assert_eq!(inner.persisted_operations.is_some(), persisted, "{row}");
+                        assert_eq!(inner.persisted_operations.is_some(), installed, "{row}");
                         assert_eq!(inner.document_cache.is_some(), cache, "{row}");
                         assert_eq!(server.has_instrumentations(), len > 0, "{row}");
                     }

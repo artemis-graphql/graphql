@@ -67,8 +67,8 @@ pub use depth::DEFAULT_MAX_DEPTH;
 pub use dispatch::BatchDispatcher;
 pub use error::{ErrorLocation, ErrorSink, FieldError, GraphQLError, PathSegment, SchemaError};
 pub use executor::{
-    ExecutionRequest, ExecutionResponse, SUBSCRIPTION_NEEDS_STREAM, collect_fields, execute,
-    execute_document,
+    ExecutionRequest, ExecutionResponse, OPERATION_NOT_ALLOWED_CODE, OperationTypes,
+    SUBSCRIPTION_NEEDS_STREAM, collect_fields, execute, execute_document,
 };
 pub use incremental::execute_incremental;
 pub use instrumentation::{

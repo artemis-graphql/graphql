@@ -74,6 +74,93 @@ async fn tracing_server_answers_hash_only_apq_with_not_supported() {
     );
 }
 
+/// P-3: a caller's instrumentation with a `REQUEST` hook that only observes
+/// (the shape of `artemis-opentelemetry`'s, which has every phase) made the
+/// server claim it resolves requests without `query` text, the same
+/// symptom as P-1 through a user instrumentation. Whether it does is now
+/// its own answer, `Instrumentation::supplies_documents`.
+struct RequestObserver;
+impl artemis_core::Instrumentation for RequestObserver {}
+
+/// A caller's resolver of `documentId`s, which says so.
+struct IdResolver;
+impl artemis_core::Instrumentation for IdResolver {
+    fn phases(&self) -> artemis_core::InstrumentationPhases {
+        artemis_core::InstrumentationPhases::REQUEST
+    }
+    fn supplies_documents(&self) -> bool {
+        true
+    }
+    fn on_request_start(
+        &self,
+        ctx: &mut artemis_core::RequestContext<'_>,
+    ) -> artemis_core::RequestAction {
+        if ctx.document_id() == Some("hello-op") {
+            ctx.set_query("{ hello }");
+        }
+        artemis_core::RequestAction::Continue
+    }
+}
+
+/// What `artemis-axum` does with a request before calling `execute`
+/// (`params::unsupported_persisted`).
+async fn through_transport(server: &Server, request: Request) -> artemis_server::Response {
+    if request.query.is_empty() && !server.handles_persisted_requests() {
+        artemis_server::persisted_query_not_supported_response()
+    } else {
+        server.execute(request).await
+    }
+}
+
+#[tokio::test]
+async fn an_observing_request_hook_does_not_handle_persisted_requests() {
+    for b in [
+        builder().instrumentation(RequestObserver),
+        builder()
+            .instrumentation(RequestObserver)
+            .federated_tracing(true),
+        builder()
+            .instrumentation(RequestObserver)
+            .persisted_operations(Arc::new(PersistedOperations::apq_not_supported())),
+    ] {
+        let server = b.build().unwrap();
+        assert!(!server.handles_persisted_requests());
+        for request in [
+            Request::new("").extensions(apq_hash_only("{ hello }")),
+            Request::new("").document_id("hello-op"),
+        ] {
+            let response = through_transport(&server, request).await;
+            assert_eq!(
+                response.errors[0].extensions.get("code"),
+                Some(&Value::from(PERSISTED_QUERY_NOT_SUPPORTED_CODE)),
+                "{}",
+                response.to_json_string()
+            );
+        }
+    }
+}
+
+/// A caller's instrumentation that supplies documents still gets requests
+/// without `query` text through to execution, alone, beside an observer,
+/// and behind federated tracing.
+#[tokio::test]
+async fn a_supplying_instrumentation_handles_persisted_requests() {
+    for b in [
+        builder().instrumentation(IdResolver),
+        builder()
+            .instrumentation(RequestObserver)
+            .instrumentation(IdResolver),
+        builder()
+            .federated_tracing(true)
+            .instrumentation(IdResolver),
+    ] {
+        let server = b.build().unwrap();
+        assert!(server.handles_persisted_requests());
+        let response = through_transport(&server, Request::new("").document_id("hello-op")).await;
+        assert_eq!(response.to_json_string(), r#"{"data":{"hello":"world"}}"#);
+    }
+}
+
 struct CountingStore {
     gets: AtomicUsize,
     entries: HashMap<&'static str, StoredOperation>,
