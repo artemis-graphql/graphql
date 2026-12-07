@@ -324,7 +324,7 @@ impl<'a> Graph<'a> {
     /// execute elsewhere is never announced, and its children wait for its
     /// nearest ancestor that has fields (or are released at once).
     fn attach(&mut self, key: usize) {
-        let mut chain: Vec<(usize, usize)> = Vec::new();
+        let mut chain = crate::depth::InlineStack::<(usize, usize), 8>::new((0, 0));
         let mut cur = key;
         let root_to_release = loop {
             let Some(frag) = self.frag_mut(cur) else {
@@ -352,7 +352,7 @@ impl<'a> Graph<'a> {
         if let Some(root) = root_to_release {
             self.release_fragment(root);
         }
-        for (child, parent) in chain.into_iter().rev() {
+        while let Some((child, parent)) = chain.pop() {
             self.attach_fragment(child, parent);
         }
     }
@@ -381,7 +381,8 @@ impl<'a> Graph<'a> {
     }
 
     fn release_fragment(&mut self, key: usize) {
-        let mut to_release = vec![key];
+        let mut to_release = crate::depth::InlineStack::<usize, 8>::new(0);
+        to_release.push(key);
         while let Some(cur) = to_release.pop() {
             if self.release_fragment_one(cur) {
                 self.check_complete_one(cur, &mut to_release);
@@ -436,7 +437,7 @@ impl<'a> Graph<'a> {
     /// settled: deliver their data (once), then `completed`, then release
     /// its children.
     fn check_complete(&mut self, key: usize) {
-        let mut to_release = Vec::new();
+        let mut to_release = crate::depth::InlineStack::<usize, 8>::new(0);
         self.check_complete_one(key, &mut to_release);
         while let Some(cur) = to_release.pop() {
             if self.release_fragment_one(cur) {
@@ -445,7 +446,11 @@ impl<'a> Graph<'a> {
         }
     }
 
-    fn check_complete_one(&mut self, key: usize, to_release: &mut Vec<usize>) {
+    fn check_complete_one(
+        &mut self,
+        key: usize,
+        to_release: &mut crate::depth::InlineStack<usize, 8>,
+    ) {
         let Some(frag) = self.frag(key) else {
             return;
         };
@@ -556,7 +561,8 @@ impl<'a> Graph<'a> {
     }
 
     fn cancel_descendants(&mut self, root: usize) {
-        let mut stack = vec![root];
+        let mut stack = crate::depth::InlineStack::<usize, 8>::new(0);
+        stack.push(root);
         while let Some(key) = stack.pop() {
             let frag = self.frag_mut(key).expect("fragment exists");
             let children = std::mem::take(&mut frag.child_fragments);

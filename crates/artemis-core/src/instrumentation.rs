@@ -2385,6 +2385,44 @@ impl MaxComplexityInstrumentation {
 
     /// Compute the maximum static complexity across all operations in `document`.
     pub fn measure_document(&self, schema: &Schema, document: &ast::Document) -> usize {
+        let frags = crate::depth::FragTable::from_document(document);
+        if frags.is_empty() {
+            let mut max_seen = 0usize;
+            for def in &document.definitions {
+                if let ast::Definition::Operation(op) = def {
+                    let parent = schema.root_type(op.operation_type).map(|o| o.name.as_str());
+                    let op_cost = self.collect_cost_plain(schema, parent, &op.selection_set);
+                    max_seen = max_seen.max(op_cost);
+                }
+            }
+            return max_seen;
+        }
+
+        let mut memo = crate::depth::FragMemo::new();
+        let mut max_seen = 0usize;
+        let mut had_cycle = false;
+        for def in &document.definitions {
+            if let ast::Definition::Operation(op) = def {
+                let parent = schema.root_type(op.operation_type).map(|o| o.name.as_str());
+                if let Some(op_cost) =
+                    self.measure_cost_dag(schema, parent, &op.selection_set, &frags, &mut memo)
+                {
+                    max_seen = max_seen.max(op_cost);
+                } else {
+                    had_cycle = true;
+                    break;
+                }
+            }
+        }
+        if !had_cycle {
+            return max_seen;
+        }
+
+        self.measure_document_cyclic(schema, document)
+    }
+
+    #[cold]
+    fn measure_document_cyclic(&self, schema: &Schema, document: &ast::Document) -> usize {
         let frag_index = FragmentIndex::from_document(document);
         let frag_nodes: Vec<(usize, Vec<(usize, usize)>)> = frag_index
             .defs
@@ -2406,10 +2444,11 @@ impl MaxComplexityInstrumentation {
         let frag_costs = solve_fragment_costs(&frag_nodes);
 
         let mut max_seen = 0usize;
+        let mut edges = Vec::new();
         for def in &document.definitions {
             if let ast::Definition::Operation(op) = def {
                 let parent = schema.root_type(op.operation_type).map(|o| o.name.as_str());
-                let mut edges = Vec::new();
+                edges.clear();
                 let own_cost = self.collect_cost(
                     schema,
                     parent,
@@ -2419,13 +2458,215 @@ impl MaxComplexityInstrumentation {
                     &mut edges,
                 );
                 let mut op_cost = own_cost;
-                for (target, mult) in edges {
+                for &(target, mult) in &edges {
                     op_cost = op_cost.saturating_add(mult.saturating_mul(frag_costs[target]));
                 }
                 max_seen = max_seen.max(op_cost);
             }
         }
         max_seen
+    }
+
+    fn field_cost_step<'a>(
+        &self,
+        schema: &'a Schema,
+        cur_parent: Option<&'a str>,
+        field: &ast::Field,
+        cur_mult: usize,
+    ) -> (usize, Option<&'a str>, usize) {
+        let fdef = cur_parent.and_then(|p| schema.get_field_def(p, field.name.as_str()));
+        let is_list = fdef
+            .as_ref()
+            .is_some_and(|fd| fd.ty.nullable_type().is_list());
+        let child_parent = fdef
+            .as_ref()
+            .and_then(|fd| schema.get_type(fd.ty.named_type()))
+            .filter(|t| t.is_composite_type())
+            .map(TypeDef::name);
+
+        let field_multiplier = if is_list {
+            match extract_limit_arg(field) {
+                Some(LimitArg::Literal(n)) => n,
+                Some(LimitArg::Variable) => self
+                    .variable_list_multiplier
+                    .max(self.default_list_multiplier),
+                None => self.default_list_multiplier,
+            }
+        } else {
+            1
+        };
+
+        let self_cost = cur_mult.saturating_mul(self.default_field_cost);
+        let child_multiplier = cur_mult.saturating_mul(field_multiplier);
+        (self_cost, child_parent, child_multiplier)
+    }
+
+    fn collect_cost_plain<'a>(
+        &self,
+        schema: &'a Schema,
+        parent_type: Option<&'a str>,
+        ss: &'a ast::SelectionSet,
+    ) -> usize {
+        let mut total = 0usize;
+        let mut stack = crate::depth::InlineStack::<
+            (Option<&'a str>, &'a ast::SelectionSet, usize),
+            32,
+        >::new((None, ss, 0));
+        stack.push((parent_type, ss, 1));
+        while let Some((cur_parent, cur_ss, cur_mult)) = stack.pop() {
+            for sel in &cur_ss.selections {
+                match sel {
+                    ast::Selection::Field(field) => {
+                        let (self_cost, child_parent, child_mult) =
+                            self.field_cost_step(schema, cur_parent, field, cur_mult);
+                        total = total.saturating_add(self_cost);
+                        if let Some(sub) = &field.selection_set
+                            && child_mult > 0
+                        {
+                            stack.push((child_parent, sub, child_mult));
+                        }
+                    }
+                    ast::Selection::InlineFragment(inline) => {
+                        let next_parent = inline
+                            .type_condition
+                            .as_ref()
+                            .map_or(cur_parent, |tc| Some(tc.as_str()));
+                        stack.push((next_parent, &inline.selection_set, cur_mult));
+                    }
+                    ast::Selection::FragmentSpread(_) => {}
+                }
+            }
+        }
+        total
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn measure_cost_dag<'a>(
+        &self,
+        schema: &'a Schema,
+        parent_type: Option<&'a str>,
+        ss: &'a ast::SelectionSet,
+        frags: &crate::depth::FragTable<'a>,
+        memo: &mut crate::depth::FragMemo,
+    ) -> Option<usize> {
+        #[derive(Clone, Copy)]
+        enum CostWork<'a> {
+            Sels {
+                parent_type: Option<&'a str>,
+                sels: &'a [ast::Selection],
+                mult: usize,
+            },
+            EndFrag {
+                id: usize,
+                edge_mult: usize,
+                saved_total: usize,
+            },
+        }
+
+        let mut stack = crate::depth::InlineStack::<CostWork<'a>, 24>::new(CostWork::Sels {
+            parent_type: None,
+            sels: &[],
+            mult: 0,
+        });
+        stack.push(CostWork::Sels {
+            parent_type,
+            sels: &ss.selections,
+            mult: 1,
+        });
+        let mut cur_total = 0usize;
+
+        while let Some(work) = stack.pop() {
+            match work {
+                CostWork::EndFrag {
+                    id,
+                    edge_mult,
+                    saved_total,
+                } => {
+                    let frag_cost = cur_total;
+                    memo.set_done(id, frag_cost);
+                    cur_total = saved_total.saturating_add(edge_mult.saturating_mul(frag_cost));
+                }
+                CostWork::Sels {
+                    parent_type: cur_parent,
+                    sels,
+                    mult: cur_mult,
+                } => {
+                    let mut i = 0;
+                    while i < sels.len() {
+                        let sel = &sels[i];
+                        i += 1;
+                        match sel {
+                            ast::Selection::Field(field) => {
+                                let (self_cost, child_parent, child_mult) =
+                                    self.field_cost_step(schema, cur_parent, field, cur_mult);
+                                cur_total = cur_total.saturating_add(self_cost);
+                                if let Some(sub) = &field.selection_set
+                                    && child_mult > 0
+                                {
+                                    stack.push(CostWork::Sels {
+                                        parent_type: child_parent,
+                                        sels: &sub.selections,
+                                        mult: child_mult,
+                                    });
+                                }
+                            }
+                            ast::Selection::InlineFragment(inline) => {
+                                let next_parent = inline
+                                    .type_condition
+                                    .as_ref()
+                                    .map_or(cur_parent, |tc| Some(tc.as_str()));
+                                stack.push(CostWork::Sels {
+                                    parent_type: next_parent,
+                                    sels: &inline.selection_set.selections,
+                                    mult: cur_mult,
+                                });
+                            }
+                            ast::Selection::FragmentSpread(spread) => {
+                                if cur_mult == 0 {
+                                    continue;
+                                }
+                                let Some(frag) = frags.get(spread.fragment_name.as_str()) else {
+                                    continue;
+                                };
+                                let ptr = std::ptr::from_ref(frag).addr();
+                                if let Some(state) = memo.get(ptr) {
+                                    match state {
+                                        crate::depth::FragMetricState::Done(frag_cost) => {
+                                            cur_total = cur_total
+                                                .saturating_add(cur_mult.saturating_mul(frag_cost));
+                                        }
+                                        crate::depth::FragMetricState::Visiting => return None,
+                                    }
+                                } else {
+                                    let id = memo.insert_visiting(ptr);
+                                    if i < sels.len() {
+                                        stack.push(CostWork::Sels {
+                                            parent_type: cur_parent,
+                                            sels: &sels[i..],
+                                            mult: cur_mult,
+                                        });
+                                    }
+                                    stack.push(CostWork::EndFrag {
+                                        id,
+                                        edge_mult: cur_mult,
+                                        saved_total: cur_total,
+                                    });
+                                    cur_total = 0;
+                                    stack.push(CostWork::Sels {
+                                        parent_type: Some(frag.type_condition.as_str()),
+                                        sels: &frag.selection_set.selections,
+                                        mult: 1,
+                                    });
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Some(cur_total)
     }
 
     fn collect_cost<'a>(
@@ -2438,39 +2679,18 @@ impl MaxComplexityInstrumentation {
         edges: &mut Vec<(usize, usize)>,
     ) -> usize {
         let mut total = 0usize;
-        let mut stack: Vec<(Option<&'a str>, &'a ast::SelectionSet, usize)> =
-            vec![(parent_type, ss, enclosing_multiplier)];
+        let mut stack = crate::depth::InlineStack::<
+            (Option<&'a str>, &'a ast::SelectionSet, usize),
+            32,
+        >::new((None, ss, 0));
+        stack.push((parent_type, ss, enclosing_multiplier));
         while let Some((cur_parent, cur_ss, cur_mult)) = stack.pop() {
             for sel in &cur_ss.selections {
                 match sel {
                     ast::Selection::Field(field) => {
-                        let fdef =
-                            cur_parent.and_then(|p| schema.get_field_def(p, field.name.as_str()));
-                        let is_list = fdef
-                            .as_ref()
-                            .is_some_and(|fd| fd.ty.nullable_type().is_list());
-                        let child_parent = fdef
-                            .as_ref()
-                            .and_then(|fd| schema.get_type(fd.ty.named_type()))
-                            .filter(|t| t.is_composite_type())
-                            .map(TypeDef::name);
-
-                        let field_multiplier = if is_list {
-                            match extract_limit_arg(field) {
-                                Some(LimitArg::Literal(n)) => n,
-                                Some(LimitArg::Variable) => self
-                                    .variable_list_multiplier
-                                    .max(self.default_list_multiplier),
-                                None => self.default_list_multiplier,
-                            }
-                        } else {
-                            1
-                        };
-
-                        total =
-                            total.saturating_add(cur_mult.saturating_mul(self.default_field_cost));
-
-                        let child_multiplier = cur_mult.saturating_mul(field_multiplier);
+                        let (self_cost, child_parent, child_multiplier) =
+                            self.field_cost_step(schema, cur_parent, field, cur_mult);
+                        total = total.saturating_add(self_cost);
                         if let Some(sub) = &field.selection_set
                             && child_multiplier > 0
                         {
@@ -3023,9 +3243,9 @@ impl<'a> FragmentIndex<'a> {
 
 fn solve_fragment_costs(nodes: &[(usize, Vec<(usize, usize)>)]) -> Vec<usize> {
     let mut costs = vec![0usize; nodes.len()];
-    let mut in_scc = vec![false; nodes.len()];
+    let mut in_scc: Vec<bool> = Vec::new();
 
-    for scc in crate::depth::sccs_reverse_topo(nodes) {
+    crate::depth::for_each_scc_reverse_topo(nodes, |scc| {
         let is_cyclic = scc.len() > 1
             || (scc.len() == 1 && nodes[scc[0]].1.iter().any(|&(target, _)| target == scc[0]));
 
@@ -3036,17 +3256,21 @@ fn solve_fragment_costs(nodes: &[(usize, Vec<(usize, usize)>)]) -> Vec<usize> {
                 total = total.saturating_add(mult.saturating_mul(costs[target]));
             }
             costs[u] = total;
-            continue;
+            return;
+        }
+
+        if in_scc.is_empty() {
+            in_scc.resize(nodes.len(), false);
         }
 
         // Cyclic SCC: if any node in the cycle contributes positive cost (directly
         // or via an outgoing acyclic edge), unrolling the cycle has unbounded cost.
-        for &u in &scc {
+        for &u in scc {
             in_scc[u] = true;
         }
 
         let mut has_positive_cost = false;
-        for &u in &scc {
+        for &u in scc {
             if nodes[u].0 > 0 {
                 has_positive_cost = true;
             }
@@ -3058,11 +3282,11 @@ fn solve_fragment_costs(nodes: &[(usize, Vec<(usize, usize)>)]) -> Vec<usize> {
         }
 
         let scc_cost = if has_positive_cost { usize::MAX } else { 0 };
-        for &u in &scc {
+        for &u in scc {
             costs[u] = scc_cost;
             in_scc[u] = false;
         }
-    }
+    });
 
     costs
 }

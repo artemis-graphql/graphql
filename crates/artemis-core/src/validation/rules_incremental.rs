@@ -106,7 +106,8 @@ fn collect_used_fragments<'a>(
     fragments: &OrderedMap<&'a str, FragmentEntry<'a>>,
     out: &mut HashSet<&'a str>,
 ) {
-    let mut stack: Vec<&'a ast::SelectionSet> = vec![ss];
+    let mut stack = crate::depth::InlineStack::<&'a ast::SelectionSet, 16>::new(ss);
+    stack.push(ss);
     while let Some(cur) = stack.pop() {
         for sel in &cur.selections {
             if can_be_skipped(selection_directives(sel)) {
