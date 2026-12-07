@@ -293,7 +293,7 @@ pub(crate) enum StreamBatchOutcome {
     FinishFailed,
 }
 
-/// Pure 28-pair transition table for stream batch continuation, matching
+/// Pure 32-pair transition table for stream batch continuation, matching
 /// `BatchTransition(srcKind, ev)` in `crates/artemis-core/spec/StreamLocal.tla`.
 /// Returns `None` for impossible `(StreamSourceKind, StreamBatchEvent)` pairs.
 pub(crate) const fn stream_batch_transition(
@@ -3112,7 +3112,7 @@ mod tests {
         }
     }
 
-    /// Pins every one of the 28 `(StreamSourceKind, StreamBatchEvent)` pairs of
+    /// Pins every one of the 32 `(StreamSourceKind, StreamBatchEvent)` pairs of
     /// `stream_batch_transition` against `BatchTransition(srcKind, ev)` in
     /// `crates/artemis-core/spec/StreamLocal.tla`.
     #[test]
