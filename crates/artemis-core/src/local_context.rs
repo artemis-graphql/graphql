@@ -164,14 +164,16 @@ impl LocalContext {
                     value,
                     parent,
                 } => {
-                    if *type_id == target {
-                        return value.downcast_ref::<T>();
+                    if *type_id == target
+                        && let Some(v) = value.downcast_ref::<T>()
+                    {
+                        return Some(v);
                     }
                     cur = parent.as_deref();
                 }
                 LocalNode::Many { entries, parent } => {
-                    if let Some(value) = entries.get(&target) {
-                        return value.downcast_ref::<T>();
+                    if let Some(v) = entries.get(&target).and_then(|v| v.downcast_ref::<T>()) {
+                        return Some(v);
                     }
                     cur = parent.as_deref();
                 }
@@ -192,14 +194,19 @@ impl LocalContext {
                     value,
                     parent,
                 } => {
-                    if *type_id == target {
-                        return Arc::clone(value).downcast::<T>().ok();
+                    if *type_id == target
+                        && let Ok(v) = Arc::clone(value).downcast::<T>()
+                    {
+                        return Some(v);
                     }
                     cur = parent.as_deref();
                 }
                 LocalNode::Many { entries, parent } => {
-                    if let Some(value) = entries.get(&target) {
-                        return Arc::clone(value).downcast::<T>().ok();
+                    if let Some(v) = entries
+                        .get(&target)
+                        .and_then(|v| Arc::clone(v).downcast::<T>().ok())
+                    {
+                        return Some(v);
                     }
                     cur = parent.as_deref();
                 }
