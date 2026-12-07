@@ -489,29 +489,338 @@ struct ObjectAugmentation {
     implements: Vec<String>,
 }
 
+impl ObjectAugmentation {
+    fn is_empty(&self) -> bool {
+        self.fields.is_empty() && self.directives.is_empty() && self.implements.is_empty()
+    }
+
+    fn extend(&mut self, other: Self) {
+        self.fields.extend(other.fields);
+        self.directives.extend(other.directives);
+        for iface in other.implements {
+            if !self.implements.contains(&iface) {
+                self.implements.push(iface);
+            }
+        }
+    }
+
+    fn apply_to_ast(self, obj: &mut ast::ObjectTypeDefinition) {
+        obj.fields.extend(self.fields.iter().map(FieldMeta::to_ast));
+        obj.directives
+            .extend(self.directives.iter().map(DirectiveMeta::to_ast));
+        for iface in self.implements {
+            if !obj.implements.iter().any(|n| n.as_str() == iface) {
+                obj.implements.push(ast_name(&iface));
+            }
+        }
+    }
+
+    fn into_extension_ast(self, name: &str) -> ast::Definition {
+        ast::Definition::TypeExtension(ast::TypeExtension::Object(ast::ObjectTypeExtension {
+            name: ast_name(name),
+            implements: self.implements.iter().map(|i| ast_name(i)).collect(),
+            directives: self.directives.iter().map(DirectiveMeta::to_ast).collect(),
+            fields: self.fields.iter().map(FieldMeta::to_ast).collect(),
+            span: Span::default(),
+        }))
+    }
+}
+
+/// Explicit lifecycle phase for a single GraphQL type name inside [`TypeRegistry`].
+///
+/// Mirrors `spec/TypeRegistration.tla`:
+///
+/// - [`Absent`](Self::Absent): never seen, no definition, no pending augmentation.
+/// - [`Seen`](Self::Seen): `begin_type` called (cycle guard active); awaiting
+///   definition.
+/// - [`PendingUnseen`](Self::PendingUnseen): non-empty object augmentation queued
+///   before `begin_type` or `register_object` ran (`has_type` stays `false` so
+///   a subsequent `GraphQLType::register` passes `begin_type`).
+/// - [`PendingSeen`](Self::PendingSeen): `begin_type` called and a non-empty
+///   object augmentation is queued (e.g. recursive `Object -> Interface -> Object`).
+/// - [`DefinedObject`](Self::DefinedObject): object definition lives in
+///   `definitions[def_idx]`; augmentations apply in place.
+/// - [`DefinedNonObject`](Self::DefinedNonObject): non-object type definition
+///   lives in `definitions`; duplicate definitions and object augmentations are
+///   ignored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TypePhase {
+    Absent,
+    Seen,
+    PendingUnseen,
+    PendingSeen,
+    DefinedObject,
+    DefinedNonObject,
+}
+
+impl TypePhase {
+    /// Derived predicate backing [`TypeRegistry::has_type`].
+    const fn is_seen(self) -> bool {
+        matches!(
+            self,
+            Self::Seen | Self::PendingSeen | Self::DefinedObject | Self::DefinedNonObject
+        )
+    }
+}
+
+/// Events accepted by the per-type registration and augmentation state machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TypeEvent {
+    BeginType,
+    RegisterObject,
+    AugmentObject,
+    RegisterNonObject,
+    Finalize,
+}
+
+/// Effect returned by [`type_transition`] for [`TypeRegistry`] to carry out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TypeEffect {
+    BeginAccepted,
+    BeginRejected,
+    InsertObject,
+    InsertObjectWithPending,
+    QueuePending,
+    AppendPending,
+    ApplyAugmentationInPlace,
+    InsertNonObject,
+    InsertNonObjectDiscardPending,
+    Ignore,
+    FlushPendingAsExtension,
+    NoOp,
+}
+
+/// Pure transition table for per-type registration and augmentation.
+///
+/// Exhaustive over every `(TypePhase, TypeEvent)` pair; pinned to
+/// `spec/TypeRegistration.tla` by `registry::tests::type_transition_agrees_with_spec`.
+pub(crate) const fn type_transition(phase: TypePhase, event: TypeEvent) -> (TypePhase, TypeEffect) {
+    match (phase, event) {
+        (TypePhase::Absent, TypeEvent::BeginType) => (TypePhase::Seen, TypeEffect::BeginAccepted),
+        (TypePhase::PendingUnseen, TypeEvent::BeginType) => {
+            (TypePhase::PendingSeen, TypeEffect::BeginAccepted)
+        }
+        (
+            TypePhase::Seen
+            | TypePhase::PendingSeen
+            | TypePhase::DefinedObject
+            | TypePhase::DefinedNonObject,
+            TypeEvent::BeginType,
+        ) => (phase, TypeEffect::BeginRejected),
+
+        (TypePhase::Absent | TypePhase::Seen, TypeEvent::RegisterObject) => {
+            (TypePhase::DefinedObject, TypeEffect::InsertObject)
+        }
+        (TypePhase::PendingUnseen | TypePhase::PendingSeen, TypeEvent::RegisterObject) => (
+            TypePhase::DefinedObject,
+            TypeEffect::InsertObjectWithPending,
+        ),
+        (
+            TypePhase::DefinedObject | TypePhase::DefinedNonObject,
+            TypeEvent::RegisterObject | TypeEvent::RegisterNonObject,
+        ) => (phase, TypeEffect::Ignore),
+
+        (TypePhase::Absent, TypeEvent::AugmentObject) => {
+            (TypePhase::PendingUnseen, TypeEffect::QueuePending)
+        }
+        (TypePhase::Seen, TypeEvent::AugmentObject) => {
+            (TypePhase::PendingSeen, TypeEffect::QueuePending)
+        }
+        (TypePhase::PendingUnseen | TypePhase::PendingSeen, TypeEvent::AugmentObject) => {
+            (phase, TypeEffect::AppendPending)
+        }
+        (TypePhase::DefinedObject, TypeEvent::AugmentObject) => (
+            TypePhase::DefinedObject,
+            TypeEffect::ApplyAugmentationInPlace,
+        ),
+        (TypePhase::DefinedNonObject, TypeEvent::AugmentObject) => {
+            (TypePhase::DefinedNonObject, TypeEffect::Ignore)
+        }
+
+        (TypePhase::Absent | TypePhase::Seen, TypeEvent::RegisterNonObject) => {
+            (TypePhase::DefinedNonObject, TypeEffect::InsertNonObject)
+        }
+        (TypePhase::PendingUnseen | TypePhase::PendingSeen, TypeEvent::RegisterNonObject) => (
+            TypePhase::DefinedNonObject,
+            TypeEffect::InsertNonObjectDiscardPending,
+        ),
+
+        (
+            TypePhase::Absent
+            | TypePhase::Seen
+            | TypePhase::DefinedObject
+            | TypePhase::DefinedNonObject,
+            TypeEvent::Finalize,
+        ) => (phase, TypeEffect::NoOp),
+        (TypePhase::PendingUnseen | TypePhase::PendingSeen, TypeEvent::Finalize) => {
+            (phase, TypeEffect::FlushPendingAsExtension)
+        }
+    }
+}
+
+/// Data-carrying per-type state stored in [`TypeRegistry::types`].
+///
+/// Absence from the map represents [`TypePhase::Absent`].
+enum TypeEntry {
+    Seen,
+    Pending {
+        seen: bool,
+        order: usize,
+        augmentation: ObjectAugmentation,
+    },
+    DefinedObject {
+        def_idx: usize,
+    },
+    DefinedNonObject,
+}
+
+impl TypeEntry {
+    const fn phase(entry: Option<&Self>) -> TypePhase {
+        match entry {
+            None => TypePhase::Absent,
+            Some(Self::Seen) => TypePhase::Seen,
+            Some(Self::Pending { seen: false, .. }) => TypePhase::PendingUnseen,
+            Some(Self::Pending { seen: true, .. }) => TypePhase::PendingSeen,
+            Some(Self::DefinedObject { .. }) => TypePhase::DefinedObject,
+            Some(Self::DefinedNonObject) => TypePhase::DefinedNonObject,
+        }
+    }
+}
+
+/// Explicit state for Apollo Federation 2 `@link` emission.
+///
+/// Mirrors `spec/SchemaEmission.tla`. Replaces the separate
+/// `federation: Option<FederationVersion>` and `suppress_federation_link: bool`
+/// fields so contradictory enable+suppress states are unrepresentable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum FederationLinkMode {
+    /// Emit `@link` with default v2.3 iff federation directive imports were recorded.
+    #[default]
+    Auto,
+    /// Explicitly emit `@link` with the given version.
+    Explicit(FederationVersion),
+    /// Explicitly suppress `@link` emission.
+    Suppressed,
+}
+
+/// Events accepted by [`federation_link_transition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FederationLinkEvent {
+    SetFederation(FederationVersion),
+    DisableFederationLink,
+}
+
+/// Pure transition function for [`FederationLinkMode`].
+pub(crate) const fn federation_link_transition(
+    _mode: FederationLinkMode,
+    event: FederationLinkEvent,
+) -> FederationLinkMode {
+    match event {
+        FederationLinkEvent::SetFederation(version) => FederationLinkMode::Explicit(version),
+        FederationLinkEvent::DisableFederationLink => FederationLinkMode::Suppressed,
+    }
+}
+
+/// Pure decision function for `@link` emission at finalization.
+pub(crate) const fn federation_link_emission(
+    mode: FederationLinkMode,
+    has_imports: bool,
+) -> Option<FederationVersion> {
+    match mode {
+        FederationLinkMode::Auto => {
+            if has_imports {
+                Some(FederationVersion::V2_3)
+            } else {
+                None
+            }
+        }
+        FederationLinkMode::Explicit(version) => Some(version),
+        FederationLinkMode::Suppressed => None,
+    }
+}
+
+/// Classification of one root operation slot (`Query`, `Mutation`, or `Subscription`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RootSlot {
+    /// Not explicitly configured via `set_*_type`.
+    Unset,
+    /// Explicitly configured to its GraphQL default name.
+    Default,
+    /// Explicitly configured to a non-default name.
+    Custom,
+}
+
+impl RootSlot {
+    fn classify(configured: Option<&str>, default_name: &str) -> Self {
+        match configured {
+            None => Self::Unset,
+            Some(name) if name == default_name => Self::Default,
+            Some(_) => Self::Custom,
+        }
+    }
+}
+
+/// Pure decision for `schema { ... }` emission at finalization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SchemaRootEmission {
+    /// All configured roots use default names; omit `schema { ... }`.
+    Omit,
+    /// At least one root uses a custom name; emit `schema { ... }` with the
+    /// indicated root entries.
+    Emit {
+        include_query: bool,
+        include_mutation: bool,
+        include_subscription: bool,
+    },
+}
+
+/// Pure decision function for `schema { ... }` emission at finalization.
+///
+/// Whenever any root uses a custom name, GraphQL disables implicit root binding,
+/// so any registered default root object (`Query`, `Mutation`, `Subscription`)
+/// must be emitted alongside explicitly configured roots.
+pub(crate) const fn schema_root_emission(
+    query: RootSlot,
+    mutation: RootSlot,
+    subscription: RootSlot,
+    has_default_query: bool,
+    has_default_mutation: bool,
+    has_default_subscription: bool,
+) -> SchemaRootEmission {
+    let emit_schema_def = matches!(query, RootSlot::Custom)
+        || matches!(mutation, RootSlot::Custom)
+        || matches!(subscription, RootSlot::Custom);
+    if !emit_schema_def {
+        return SchemaRootEmission::Omit;
+    }
+    SchemaRootEmission::Emit {
+        include_query: !matches!(query, RootSlot::Unset) || has_default_query,
+        include_mutation: !matches!(mutation, RootSlot::Unset) || has_default_mutation,
+        include_subscription: !matches!(subscription, RootSlot::Unset) || has_default_subscription,
+    }
+}
+
 /// Collects GraphQL type definitions, extensions, federation directive imports,
 /// and [`ServerBuilder`] registrations while walking a Rust type graph.
 #[derive(Default)]
 pub struct TypeRegistry {
-    /// Types whose registration has already started (cycle guard for recursive types).
-    seen: HashSet<String>,
+    /// Explicit per-type lifecycle state (replaces separate `seen`,
+    /// `object_indices`, and `pending_augmentations` tables).
+    types: HashMap<String, TypeEntry>,
+    /// Monotonic counter giving deterministic emission order to pending
+    /// augmentations flushed as `extend type` at finalization.
+    next_pending_order: usize,
     /// Definitions in deterministic registration order.
     definitions: Vec<ast::Definition>,
-    /// Index of object definitions by name in `definitions` for in-place augmentation.
-    object_indices: HashMap<String, usize>,
-    /// Augmentations queued before the target object definition was inserted.
-    pending_augmentations: HashMap<String, ObjectAugmentation>,
     /// Deferred `ServerBuilder` registration callbacks.
     registrations: Vec<BuilderStep>,
     /// Root operation type names (set by `CodeFirstSchemaBuilder`).
     query_type: Option<String>,
     mutation_type: Option<String>,
     subscription_type: Option<String>,
-    /// Explicit federation version, if requested.
-    federation: Option<FederationVersion>,
-    /// When `true`, suppress automatic `extend schema @link(...)` emission.
-    suppress_federation_link: bool,
-    /// Federation directives encountered on registered types/fields (e.g. `"@key"`).
+    /// Explicit federation `@link` emission mode.
+    federation_link: FederationLinkMode,
+    /// Federation directives encountered on emitted types/fields (e.g. `"@key"`).
     federation_imports: Vec<String>,
     federation_import_set: HashSet<String>,
 }
@@ -522,18 +831,45 @@ impl TypeRegistry {
         Self::default()
     }
 
+    fn type_phase(&self, type_name: &str) -> TypePhase {
+        TypeEntry::phase(self.types.get(type_name))
+    }
+
+    fn has_object(&self, type_name: &str) -> bool {
+        self.type_phase(type_name) == TypePhase::DefinedObject
+    }
+
     /// Mark `type_name` as being registered.
     ///
     /// Returns `true` the first time `type_name` is seen and `false` on
-    /// subsequent calls. Call this at the top of [`crate::GraphQLType::register`]
-    /// before registering field types so recursive types terminate cleanly.
+    /// subsequent calls (or once `type_name` has already been registered via
+    /// any `register_*` or `add_definition` call). Call this at the top of
+    /// [`crate::GraphQLType::register`] before registering field types so
+    /// recursive types terminate cleanly.
     pub fn begin_type(&mut self, type_name: &str) -> bool {
-        self.seen.insert(type_name.to_owned())
+        let phase = self.type_phase(type_name);
+        let (_next, effect) = type_transition(phase, TypeEvent::BeginType);
+        match effect {
+            TypeEffect::BeginAccepted => {
+                match self.types.get_mut(type_name) {
+                    None => {
+                        self.types.insert(type_name.to_owned(), TypeEntry::Seen);
+                    }
+                    Some(TypeEntry::Pending { seen, .. }) => {
+                        *seen = true;
+                    }
+                    Some(_) => unreachable!("BeginAccepted only from Absent or PendingUnseen"),
+                }
+                true
+            }
+            TypeEffect::BeginRejected => false,
+            other => unreachable!("unexpected effect for BeginType: {other:?}"),
+        }
     }
 
-    /// Check whether `type_name` has already been registered.
+    /// Check whether `type_name` has already been seen or registered.
     pub fn has_type(&self, type_name: &str) -> bool {
-        self.seen.contains(type_name)
+        self.type_phase(type_name).is_seen()
     }
 
     /// Record a federation directive import (for example `"@key"`).
@@ -561,6 +897,11 @@ impl TypeRegistry {
         }
     }
 
+    fn record_augmentation_directives(&mut self, aug: &ObjectAugmentation) {
+        self.record_directives(&aug.directives);
+        self.record_field_directives(&aug.fields);
+    }
+
     /// Set the root `Query` type name.
     pub fn set_query_type(&mut self, name: impl Into<String>) {
         self.query_type = Some(name.into());
@@ -578,50 +919,100 @@ impl TypeRegistry {
 
     /// Explicitly enable Apollo Federation 2 `@link` emission with `version`.
     pub fn set_federation(&mut self, version: FederationVersion) {
-        self.federation = Some(version);
+        self.federation_link = federation_link_transition(
+            self.federation_link,
+            FederationLinkEvent::SetFederation(version),
+        );
     }
 
     /// Suppress automatic `extend schema @link(...)` emission (useful in hybrid
     /// subgraphs where an SDL file already carries the `@link` directive).
     pub fn disable_federation_link(&mut self) {
-        self.suppress_federation_link = true;
+        self.federation_link = federation_link_transition(
+            self.federation_link,
+            FederationLinkEvent::DisableFederationLink,
+        );
+    }
+
+    fn insert_object_ast(
+        &mut self,
+        name: String,
+        mut obj: ast::ObjectTypeDefinition,
+        record_base_fed: impl FnOnce(&mut Self),
+    ) {
+        let phase = self.type_phase(&name);
+        let (_next, effect) = type_transition(phase, TypeEvent::RegisterObject);
+        match effect {
+            TypeEffect::InsertObject => {
+                record_base_fed(self);
+                let def_idx = self.definitions.len();
+                self.definitions
+                    .push(ast::Definition::Type(ast::TypeDefinition::Object(obj)));
+                self.types
+                    .insert(name, TypeEntry::DefinedObject { def_idx });
+            }
+            TypeEffect::InsertObjectWithPending => {
+                record_base_fed(self);
+                if let Some(TypeEntry::Pending { augmentation, .. }) = self.types.remove(&name) {
+                    self.record_augmentation_directives(&augmentation);
+                    augmentation.apply_to_ast(&mut obj);
+                }
+                let def_idx = self.definitions.len();
+                self.definitions
+                    .push(ast::Definition::Type(ast::TypeDefinition::Object(obj)));
+                self.types
+                    .insert(name, TypeEntry::DefinedObject { def_idx });
+            }
+            TypeEffect::Ignore => {}
+            other => unreachable!("unexpected effect for RegisterObject: {other:?}"),
+        }
+    }
+
+    fn register_non_object_type(
+        &mut self,
+        name: String,
+        record_fed: impl FnOnce(&mut Self),
+        build_def: impl FnOnce() -> ast::Definition,
+    ) {
+        let phase = self.type_phase(&name);
+        let (_next, effect) = type_transition(phase, TypeEvent::RegisterNonObject);
+        match effect {
+            TypeEffect::InsertNonObject | TypeEffect::InsertNonObjectDiscardPending => {
+                record_fed(self);
+                self.definitions.push(build_def());
+                self.types.insert(name, TypeEntry::DefinedNonObject);
+            }
+            TypeEffect::Ignore => {}
+            other => unreachable!("unexpected effect for RegisterNonObject: {other:?}"),
+        }
     }
 
     /// Register a GraphQL object type definition.
-    pub fn register_object(&mut self, mut meta: ObjectMeta) {
-        self.record_directives(&meta.directives);
-        self.record_field_directives(&meta.fields);
-
-        // Apply any augmentations queued before this object was inserted.
-        if let Some(pending) = self.pending_augmentations.remove(&meta.name) {
-            self.record_directives(&pending.directives);
-            self.record_field_directives(&pending.fields);
-            meta.fields.extend(pending.fields);
-            meta.directives.extend(pending.directives);
-            for iface in pending.implements {
-                if !meta.implements.contains(&iface) {
-                    meta.implements.push(iface);
-                }
+    pub fn register_object(&mut self, meta: ObjectMeta) {
+        let name = meta.name.clone();
+        let mut implements = Vec::with_capacity(meta.implements.len());
+        for iface in &meta.implements {
+            if !implements
+                .iter()
+                .any(|existing: &ast::Name| existing.as_str() == iface)
+            {
+                implements.push(ast_name(iface));
             }
         }
-
-        let name = meta.name.clone();
-        let def = ast::Definition::Type(ast::TypeDefinition::Object(ast::ObjectTypeDefinition {
+        let obj = ast::ObjectTypeDefinition {
             description: ast_description(meta.description.as_deref()),
             name: ast_name(&meta.name),
-            implements: meta.implements.iter().map(|i| ast_name(i)).collect(),
+            implements,
             directives: meta.directives.iter().map(DirectiveMeta::to_ast).collect(),
             fields: meta.fields.iter().map(FieldMeta::to_ast).collect(),
             span: Span::default(),
-        }));
-
-        if let Some(&idx) = self.object_indices.get(&name) {
-            self.definitions[idx] = def;
-        } else {
-            let idx = self.definitions.len();
-            self.definitions.push(def);
-            self.object_indices.insert(name, idx);
-        }
+        };
+        let directives = meta.directives;
+        let fields = meta.fields;
+        self.insert_object_ast(name, obj, move |reg| {
+            reg.record_directives(&directives);
+            reg.record_field_directives(&fields);
+        });
     }
 
     /// Merge computed fields, directives, and implemented interfaces into an
@@ -629,6 +1020,9 @@ impl TypeRegistry {
     ///
     /// Used by `#[object(complex)]` so computed fields live directly inside
     /// `type Product { ... }` rather than in a separate `extend type`.
+    /// If `type_name` is never defined as a code-first object (for example an
+    /// SDL-defined external object in a hybrid subgraph), pending augmentations
+    /// are emitted as an `extend type` definition during finalization.
     pub fn augment_object(
         &mut self,
         type_name: &str,
@@ -636,34 +1030,58 @@ impl TypeRegistry {
         directives: Vec<DirectiveMeta>,
         implements: Vec<String>,
     ) {
-        self.record_directives(&directives);
-        self.record_field_directives(&fields);
-
-        if let Some(&idx) = self.object_indices.get(type_name)
-            && let ast::Definition::Type(ast::TypeDefinition::Object(obj)) =
-                &mut self.definitions[idx]
-        {
-            obj.fields.extend(fields.iter().map(FieldMeta::to_ast));
-            obj.directives
-                .extend(directives.iter().map(DirectiveMeta::to_ast));
-            for iface in implements {
-                if !obj.implements.iter().any(|n| n.as_str() == iface) {
-                    obj.implements.push(ast_name(&iface));
-                }
+        let mut dedup_impls = Vec::with_capacity(implements.len());
+        for iface in implements {
+            if !dedup_impls.contains(&iface) {
+                dedup_impls.push(iface);
             }
+        }
+        let aug = ObjectAugmentation {
+            fields,
+            directives,
+            implements: dedup_impls,
+        };
+        if aug.is_empty() {
             return;
         }
 
-        let entry = self
-            .pending_augmentations
-            .entry(type_name.to_owned())
-            .or_default();
-        entry.fields.extend(fields);
-        entry.directives.extend(directives);
-        for iface in implements {
-            if !entry.implements.contains(&iface) {
-                entry.implements.push(iface);
+        let phase = self.type_phase(type_name);
+        let (_next, effect) = type_transition(phase, TypeEvent::AugmentObject);
+        match effect {
+            TypeEffect::QueuePending => {
+                let order = self.next_pending_order;
+                self.next_pending_order += 1;
+                let seen = phase.is_seen();
+                self.types.insert(
+                    type_name.to_owned(),
+                    TypeEntry::Pending {
+                        seen,
+                        order,
+                        augmentation: aug,
+                    },
+                );
             }
+            TypeEffect::AppendPending => {
+                if let Some(TypeEntry::Pending { augmentation, .. }) = self.types.get_mut(type_name)
+                {
+                    augmentation.extend(aug);
+                } else {
+                    unreachable!("AppendPending only from PendingUnseen or PendingSeen");
+                }
+            }
+            TypeEffect::ApplyAugmentationInPlace => {
+                self.record_augmentation_directives(&aug);
+                if let Some(&TypeEntry::DefinedObject { def_idx }) = self.types.get(type_name)
+                    && let ast::Definition::Type(ast::TypeDefinition::Object(obj)) =
+                        &mut self.definitions[def_idx]
+                {
+                    aug.apply_to_ast(obj);
+                } else {
+                    unreachable!("ApplyAugmentationInPlace requires DefinedObject");
+                }
+            }
+            TypeEffect::Ignore => {}
+            other => unreachable!("unexpected effect for AugmentObject: {other:?}"),
         }
     }
 
@@ -699,99 +1117,139 @@ impl TypeRegistry {
     /// Register a GraphQL `input` object type definition.
     #[allow(clippy::needless_pass_by_value)]
     pub fn register_input_object(&mut self, meta: InputObjectMeta) {
-        self.record_directives(&meta.directives);
-        for f in &meta.fields {
-            self.record_directives(&f.directives);
-        }
-
-        self.definitions
-            .push(ast::Definition::Type(ast::TypeDefinition::InputObject(
-                ast::InputObjectTypeDefinition {
-                    description: ast_description(meta.description.as_deref()),
-                    name: ast_name(&meta.name),
-                    directives: meta.directives.iter().map(DirectiveMeta::to_ast).collect(),
-                    fields: meta.fields.iter().map(InputValueMeta::to_ast).collect(),
-                    span: Span::default(),
-                },
-            )));
+        let name = meta.name.clone();
+        self.register_non_object_type(
+            name,
+            |reg| {
+                reg.record_directives(&meta.directives);
+                for f in &meta.fields {
+                    reg.record_directives(&f.directives);
+                }
+            },
+            || {
+                ast::Definition::Type(ast::TypeDefinition::InputObject(
+                    ast::InputObjectTypeDefinition {
+                        description: ast_description(meta.description.as_deref()),
+                        name: ast_name(&meta.name),
+                        directives: meta.directives.iter().map(DirectiveMeta::to_ast).collect(),
+                        fields: meta.fields.iter().map(InputValueMeta::to_ast).collect(),
+                        span: Span::default(),
+                    },
+                ))
+            },
+        );
     }
 
     /// Register a GraphQL `enum` type definition.
     #[allow(clippy::needless_pass_by_value)]
     pub fn register_enum(&mut self, meta: EnumMeta) {
-        self.record_directives(&meta.directives);
-        for v in &meta.values {
-            self.record_directives(&v.directives);
-        }
-
-        self.definitions
-            .push(ast::Definition::Type(ast::TypeDefinition::Enum(
-                ast::EnumTypeDefinition {
+        let name = meta.name.clone();
+        self.register_non_object_type(
+            name,
+            |reg| {
+                reg.record_directives(&meta.directives);
+                for v in &meta.values {
+                    reg.record_directives(&v.directives);
+                }
+            },
+            || {
+                ast::Definition::Type(ast::TypeDefinition::Enum(ast::EnumTypeDefinition {
                     description: ast_description(meta.description.as_deref()),
                     name: ast_name(&meta.name),
                     directives: meta.directives.iter().map(DirectiveMeta::to_ast).collect(),
                     values: meta.values.iter().map(EnumValueMeta::to_ast).collect(),
                     span: Span::default(),
-                },
-            )));
+                }))
+            },
+        );
     }
 
     /// Register a GraphQL `union` type definition.
     #[allow(clippy::needless_pass_by_value)]
     pub fn register_union(&mut self, meta: UnionMeta) {
-        self.record_directives(&meta.directives);
-
-        self.definitions
-            .push(ast::Definition::Type(ast::TypeDefinition::Union(
-                ast::UnionTypeDefinition {
+        let name = meta.name.clone();
+        self.register_non_object_type(
+            name,
+            |reg| {
+                reg.record_directives(&meta.directives);
+            },
+            || {
+                ast::Definition::Type(ast::TypeDefinition::Union(ast::UnionTypeDefinition {
                     description: ast_description(meta.description.as_deref()),
                     name: ast_name(&meta.name),
                     directives: meta.directives.iter().map(DirectiveMeta::to_ast).collect(),
                     member_types: meta.members.iter().map(|m| ast_name(m)).collect(),
                     span: Span::default(),
-                },
-            )));
+                }))
+            },
+        );
     }
 
     /// Register a GraphQL `interface` type definition.
     #[allow(clippy::needless_pass_by_value)]
     pub fn register_interface(&mut self, meta: InterfaceMeta) {
-        self.record_directives(&meta.directives);
-        self.record_field_directives(&meta.fields);
-
-        self.definitions
-            .push(ast::Definition::Type(ast::TypeDefinition::Interface(
-                ast::InterfaceTypeDefinition {
-                    description: ast_description(meta.description.as_deref()),
-                    name: ast_name(&meta.name),
-                    implements: meta.implements.iter().map(|i| ast_name(i)).collect(),
-                    directives: meta.directives.iter().map(DirectiveMeta::to_ast).collect(),
-                    fields: meta.fields.iter().map(FieldMeta::to_ast).collect(),
-                    span: Span::default(),
-                },
-            )));
+        let name = meta.name.clone();
+        self.register_non_object_type(
+            name,
+            |reg| {
+                reg.record_directives(&meta.directives);
+                reg.record_field_directives(&meta.fields);
+            },
+            || {
+                ast::Definition::Type(ast::TypeDefinition::Interface(
+                    ast::InterfaceTypeDefinition {
+                        description: ast_description(meta.description.as_deref()),
+                        name: ast_name(&meta.name),
+                        implements: meta.implements.iter().map(|i| ast_name(i)).collect(),
+                        directives: meta.directives.iter().map(DirectiveMeta::to_ast).collect(),
+                        fields: meta.fields.iter().map(FieldMeta::to_ast).collect(),
+                        span: Span::default(),
+                    },
+                ))
+            },
+        );
     }
 
     /// Register a custom GraphQL `scalar` type definition.
     #[allow(clippy::needless_pass_by_value)]
     pub fn register_scalar(&mut self, meta: ScalarMeta) {
-        self.record_directives(&meta.directives);
-
-        self.definitions
-            .push(ast::Definition::Type(ast::TypeDefinition::Scalar(
-                ast::ScalarTypeDefinition {
+        let name = meta.name.clone();
+        self.register_non_object_type(
+            name,
+            |reg| {
+                reg.record_directives(&meta.directives);
+            },
+            || {
+                ast::Definition::Type(ast::TypeDefinition::Scalar(ast::ScalarTypeDefinition {
                     description: ast_description(meta.description.as_deref()),
                     name: ast_name(&meta.name),
                     directives: meta.directives.iter().map(DirectiveMeta::to_ast).collect(),
                     span: Span::default(),
-                },
-            )));
+                }))
+            },
+        );
     }
 
     /// Add an arbitrary AST definition (for example a custom `directive @auth ...`
     /// definition).
+    ///
+    /// Type definitions added through this escape hatch participate in the
+    /// same per-type lifecycle as `register_*` (deduplication, `has_type`, and
+    /// object augmentation merging).
     pub fn add_definition(&mut self, def: ast::Definition) {
-        self.definitions.push(def);
+        match def {
+            ast::Definition::Type(ast::TypeDefinition::Object(obj)) => {
+                let name = obj.name.as_str().to_owned();
+                self.insert_object_ast(name, obj, |_| {});
+            }
+            ast::Definition::Type(other) => {
+                let name = other.name().as_str().to_owned();
+                self.register_non_object_type(name, |_| {}, move || ast::Definition::Type(other));
+            }
+            other => {
+                self.definitions.push(other);
+            }
+        }
     }
 
     /// Queue a [`ServerBuilder`] registration (resolver, entity, scalar, etc.).
@@ -800,17 +1258,55 @@ impl TypeRegistry {
             .push(Box::new(move |b| registration.register(b)));
     }
 
+    fn flush_pending_augmentations(&mut self) {
+        let mut pending_to_flush: Vec<(usize, String, ObjectAugmentation)> = Vec::new();
+        for (name, entry) in self.types.drain() {
+            let phase = TypeEntry::phase(Some(&entry));
+            let (_next, effect) = type_transition(phase, TypeEvent::Finalize);
+            match effect {
+                TypeEffect::FlushPendingAsExtension => {
+                    if let TypeEntry::Pending {
+                        order,
+                        augmentation,
+                        ..
+                    } = entry
+                    {
+                        pending_to_flush.push((order, name, augmentation));
+                    } else {
+                        unreachable!("FlushPendingAsExtension only from Pending");
+                    }
+                }
+                TypeEffect::NoOp => {}
+                other => unreachable!("unexpected effect for Finalize: {other:?}"),
+            }
+        }
+        pending_to_flush.sort_by_key(|(order, _, _)| *order);
+        for (_, name, aug) in pending_to_flush {
+            self.record_augmentation_directives(&aug);
+            self.definitions.push(aug.into_extension_ast(&name));
+        }
+    }
+
     /// Finalize the registry into a type-system [`ast::Document`] and its
     /// queued [`ServerBuilder`] registrations.
-    pub(crate) fn into_parts(self) -> (ast::Document, Vec<BuilderStep>) {
+    pub(crate) fn into_parts(mut self) -> (ast::Document, Vec<BuilderStep>) {
+        // Check default root presence before draining `self.types`.
+        let has_default_query = self.has_object("Query");
+        let has_default_mutation = self.has_object("Mutation");
+        let has_default_subscription = self.has_object("Subscription");
+
+        // Flush any remaining pending augmentations (e.g. for SDL-defined
+        // external types in a hybrid subgraph) as `extend type` definitions
+        // in deterministic insertion order, recording their federation imports
+        // before emitting `@link`.
+        self.flush_pending_augmentations();
+
         let mut definitions = Vec::with_capacity(self.definitions.len() + 2);
 
-        // Emit `extend schema @link(...)` when federation is enabled explicitly
-        // or detected from federation directives on any registered type/field.
-        let emit_link = !self.suppress_federation_link
-            && (self.federation.is_some() || !self.federation_imports.is_empty());
-        if emit_link {
-            let version = self.federation.unwrap_or_default();
+        // Emit `extend schema @link(...)` according to the explicit mode.
+        if let Some(version) =
+            federation_link_emission(self.federation_link, !self.federation_imports.is_empty())
+        {
             let mut link = DirectiveMeta::new("link").string_arg("url", version.url());
             if !self.federation_imports.is_empty() {
                 let items = self
@@ -830,36 +1326,42 @@ impl TypeRegistry {
             }));
         }
 
-        // Emit `schema { ... }` when any root operation uses a non-default name.
-        let needs_schema_def = self.query_type.as_deref().is_some_and(|n| n != "Query")
-            || self
-                .mutation_type
-                .as_deref()
-                .is_some_and(|n| n != "Mutation")
-            || self
-                .subscription_type
-                .as_deref()
-                .is_some_and(|n| n != "Subscription");
-        if needs_schema_def {
+        // Emit `schema { ... }` when any root operation uses a non-default name,
+        // preserving any registered default-named root objects alongside custom roots.
+        if let SchemaRootEmission::Emit {
+            include_query,
+            include_mutation,
+            include_subscription,
+        } = schema_root_emission(
+            RootSlot::classify(self.query_type.as_deref(), "Query"),
+            RootSlot::classify(self.mutation_type.as_deref(), "Mutation"),
+            RootSlot::classify(self.subscription_type.as_deref(), "Subscription"),
+            has_default_query,
+            has_default_mutation,
+            has_default_subscription,
+        ) {
             let mut roots = Vec::new();
-            if let Some(q) = &self.query_type {
+            if include_query {
+                let name = self.query_type.as_deref().unwrap_or("Query");
                 roots.push(ast::RootOperationTypeDefinition {
                     operation_type: OperationType::Query,
-                    named_type: ast_name(q),
+                    named_type: ast_name(name),
                     span: Span::default(),
                 });
             }
-            if let Some(m) = &self.mutation_type {
+            if include_mutation {
+                let name = self.mutation_type.as_deref().unwrap_or("Mutation");
                 roots.push(ast::RootOperationTypeDefinition {
                     operation_type: OperationType::Mutation,
-                    named_type: ast_name(m),
+                    named_type: ast_name(name),
                     span: Span::default(),
                 });
             }
-            if let Some(s) = &self.subscription_type {
+            if include_subscription {
+                let name = self.subscription_type.as_deref().unwrap_or("Subscription");
                 roots.push(ast::RootOperationTypeDefinition {
                     operation_type: OperationType::Subscription,
-                    named_type: ast_name(s),
+                    named_type: ast_name(name),
                     span: Span::default(),
                 });
             }
@@ -878,5 +1380,604 @@ impl TypeRegistry {
             span: Span::default(),
         };
         (doc, self.registrations)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL_PHASES: [TypePhase; 6] = [
+        TypePhase::Absent,
+        TypePhase::Seen,
+        TypePhase::PendingUnseen,
+        TypePhase::PendingSeen,
+        TypePhase::DefinedObject,
+        TypePhase::DefinedNonObject,
+    ];
+
+    const ALL_EVENTS: [TypeEvent; 5] = [
+        TypeEvent::BeginType,
+        TypeEvent::RegisterObject,
+        TypeEvent::AugmentObject,
+        TypeEvent::RegisterNonObject,
+        TypeEvent::Finalize,
+    ];
+
+    use TypeEffect as Eff;
+    use TypeEvent as Ev;
+    use TypePhase as P;
+
+    // Exact 6 x 5 = 30-entry transition table from `spec/TypeRegistration.tla`.
+    const SPEC_TABLE: [(P, Ev, P, Eff); 30] = [
+        // BeginType
+        (P::Absent, Ev::BeginType, P::Seen, Eff::BeginAccepted),
+        (P::Seen, Ev::BeginType, P::Seen, Eff::BeginRejected),
+        (
+            P::PendingUnseen,
+            Ev::BeginType,
+            P::PendingSeen,
+            Eff::BeginAccepted,
+        ),
+        (
+            P::PendingSeen,
+            Ev::BeginType,
+            P::PendingSeen,
+            Eff::BeginRejected,
+        ),
+        (
+            P::DefinedObject,
+            Ev::BeginType,
+            P::DefinedObject,
+            Eff::BeginRejected,
+        ),
+        (
+            P::DefinedNonObject,
+            Ev::BeginType,
+            P::DefinedNonObject,
+            Eff::BeginRejected,
+        ),
+        // RegisterObject
+        (
+            P::Absent,
+            Ev::RegisterObject,
+            P::DefinedObject,
+            Eff::InsertObject,
+        ),
+        (
+            P::Seen,
+            Ev::RegisterObject,
+            P::DefinedObject,
+            Eff::InsertObject,
+        ),
+        (
+            P::PendingUnseen,
+            Ev::RegisterObject,
+            P::DefinedObject,
+            Eff::InsertObjectWithPending,
+        ),
+        (
+            P::PendingSeen,
+            Ev::RegisterObject,
+            P::DefinedObject,
+            Eff::InsertObjectWithPending,
+        ),
+        (
+            P::DefinedObject,
+            Ev::RegisterObject,
+            P::DefinedObject,
+            Eff::Ignore,
+        ),
+        (
+            P::DefinedNonObject,
+            Ev::RegisterObject,
+            P::DefinedNonObject,
+            Eff::Ignore,
+        ),
+        // AugmentObject
+        (
+            P::Absent,
+            Ev::AugmentObject,
+            P::PendingUnseen,
+            Eff::QueuePending,
+        ),
+        (
+            P::Seen,
+            Ev::AugmentObject,
+            P::PendingSeen,
+            Eff::QueuePending,
+        ),
+        (
+            P::PendingUnseen,
+            Ev::AugmentObject,
+            P::PendingUnseen,
+            Eff::AppendPending,
+        ),
+        (
+            P::PendingSeen,
+            Ev::AugmentObject,
+            P::PendingSeen,
+            Eff::AppendPending,
+        ),
+        (
+            P::DefinedObject,
+            Ev::AugmentObject,
+            P::DefinedObject,
+            Eff::ApplyAugmentationInPlace,
+        ),
+        (
+            P::DefinedNonObject,
+            Ev::AugmentObject,
+            P::DefinedNonObject,
+            Eff::Ignore,
+        ),
+        // RegisterNonObject
+        (
+            P::Absent,
+            Ev::RegisterNonObject,
+            P::DefinedNonObject,
+            Eff::InsertNonObject,
+        ),
+        (
+            P::Seen,
+            Ev::RegisterNonObject,
+            P::DefinedNonObject,
+            Eff::InsertNonObject,
+        ),
+        (
+            P::PendingUnseen,
+            Ev::RegisterNonObject,
+            P::DefinedNonObject,
+            Eff::InsertNonObjectDiscardPending,
+        ),
+        (
+            P::PendingSeen,
+            Ev::RegisterNonObject,
+            P::DefinedNonObject,
+            Eff::InsertNonObjectDiscardPending,
+        ),
+        (
+            P::DefinedObject,
+            Ev::RegisterNonObject,
+            P::DefinedObject,
+            Eff::Ignore,
+        ),
+        (
+            P::DefinedNonObject,
+            Ev::RegisterNonObject,
+            P::DefinedNonObject,
+            Eff::Ignore,
+        ),
+        // Finalize
+        (P::Absent, Ev::Finalize, P::Absent, Eff::NoOp),
+        (P::Seen, Ev::Finalize, P::Seen, Eff::NoOp),
+        (
+            P::PendingUnseen,
+            Ev::Finalize,
+            P::PendingUnseen,
+            Eff::FlushPendingAsExtension,
+        ),
+        (
+            P::PendingSeen,
+            Ev::Finalize,
+            P::PendingSeen,
+            Eff::FlushPendingAsExtension,
+        ),
+        (P::DefinedObject, Ev::Finalize, P::DefinedObject, Eff::NoOp),
+        (
+            P::DefinedNonObject,
+            Ev::Finalize,
+            P::DefinedNonObject,
+            Eff::NoOp,
+        ),
+    ];
+
+    /// Exhaustive table-driven agreement test pinning `type_transition` and
+    /// `TypePhase::is_seen` to `spec/TypeRegistration.tla`.
+    #[test]
+    fn type_transition_agrees_with_spec() {
+        for phase in ALL_PHASES {
+            let expected_seen = matches!(
+                phase,
+                TypePhase::Seen
+                    | TypePhase::PendingSeen
+                    | TypePhase::DefinedObject
+                    | TypePhase::DefinedNonObject
+            );
+            assert_eq!(
+                phase.is_seen(),
+                expected_seen,
+                "is_seen mismatch for {phase:?}"
+            );
+        }
+
+        let mut covered = 0usize;
+        for phase in ALL_PHASES {
+            for event in ALL_EVENTS {
+                let row = SPEC_TABLE
+                    .iter()
+                    .find(|(p, e, _, _)| *p == phase && *e == event)
+                    .expect("SPEC_TABLE covers every (phase, event) pair");
+                assert_eq!(
+                    type_transition(phase, event),
+                    (row.2, row.3),
+                    "mismatch for ({phase:?}, {event:?})"
+                );
+                covered += 1;
+            }
+        }
+        assert_eq!(covered, SPEC_TABLE.len());
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum StepOp {
+        BeginType,
+        RegisterObject,
+        AugmentPlain,
+        AugmentFed,
+        RegisterEnum,
+        AddRawObject,
+        RegisterExt,
+    }
+
+    const ALL_OPS: [StepOp; 7] = [
+        StepOp::BeginType,
+        StepOp::RegisterObject,
+        StepOp::AugmentPlain,
+        StepOp::AugmentFed,
+        StepOp::RegisterEnum,
+        StepOp::AddRawObject,
+        StepOp::RegisterExt,
+    ];
+
+    struct ModelOracle {
+        phase: TypePhase,
+        submitted_aug_fields: usize,
+        expected_fed_emitted: bool,
+        pending_has_fed: bool,
+    }
+
+    fn apply_step(reg: &mut TypeRegistry, oracle: &mut ModelOracle, step_idx: usize, op: StepOp) {
+        match op {
+            StepOp::BeginType => {
+                let (next, eff) = type_transition(oracle.phase, TypeEvent::BeginType);
+                let got = reg.begin_type("T");
+                assert_eq!(got, eff == TypeEffect::BeginAccepted);
+                oracle.phase = next;
+            }
+            StepOp::RegisterObject => {
+                let (next, eff) = type_transition(oracle.phase, TypeEvent::RegisterObject);
+                reg.register_object(ObjectMeta::new("T").field(FieldMeta::new(
+                    format!("base_{step_idx}"),
+                    TypeRef::non_null(TypeRef::named("ID")),
+                )));
+                if eff == TypeEffect::InsertObjectWithPending {
+                    oracle.expected_fed_emitted |= oracle.pending_has_fed;
+                    oracle.pending_has_fed = false;
+                }
+                oracle.phase = next;
+            }
+            StepOp::AddRawObject => {
+                let (next, eff) = type_transition(oracle.phase, TypeEvent::RegisterObject);
+                let raw =
+                    ast::Definition::Type(ast::TypeDefinition::Object(ast::ObjectTypeDefinition {
+                        description: None,
+                        name: ast_name("T"),
+                        implements: Vec::new(),
+                        directives: Vec::new(),
+                        fields: vec![
+                            FieldMeta::new(
+                                format!("raw_{step_idx}"),
+                                TypeRef::non_null(TypeRef::named("ID")),
+                            )
+                            .to_ast(),
+                        ],
+                        span: Span::default(),
+                    }));
+                reg.add_definition(raw);
+                if eff == TypeEffect::InsertObjectWithPending {
+                    oracle.expected_fed_emitted |= oracle.pending_has_fed;
+                    oracle.pending_has_fed = false;
+                }
+                oracle.phase = next;
+            }
+            StepOp::AugmentPlain | StepOp::AugmentFed => {
+                let has_fed = matches!(op, StepOp::AugmentFed);
+                let (next, eff) = type_transition(oracle.phase, TypeEvent::AugmentObject);
+                let mut field = FieldMeta::new(
+                    format!("aug_{step_idx}"),
+                    TypeRef::non_null(TypeRef::named("String")),
+                );
+                if has_fed {
+                    field = field.directive(DirectiveMeta::shareable());
+                }
+                reg.augment_object("T", vec![field], Vec::new(), Vec::new());
+                match eff {
+                    TypeEffect::QueuePending | TypeEffect::AppendPending => {
+                        oracle.submitted_aug_fields += 1;
+                        oracle.pending_has_fed |= has_fed;
+                    }
+                    TypeEffect::ApplyAugmentationInPlace => {
+                        oracle.submitted_aug_fields += 1;
+                        oracle.expected_fed_emitted |= has_fed;
+                    }
+                    TypeEffect::Ignore => {}
+                    other => unreachable!("{other:?}"),
+                }
+                oracle.phase = next;
+            }
+            StepOp::RegisterEnum => {
+                let (next, eff) = type_transition(oracle.phase, TypeEvent::RegisterNonObject);
+                reg.register_enum(EnumMeta::new("T").value(EnumValueMeta::new("V")));
+                if eff == TypeEffect::InsertNonObjectDiscardPending {
+                    oracle.pending_has_fed = false;
+                }
+                oracle.phase = next;
+            }
+            StepOp::RegisterExt => {
+                reg.register_object_extension(ObjectExtensionMeta::new("T").field(FieldMeta::new(
+                    format!("ext_{step_idx}"),
+                    TypeRef::non_null(TypeRef::named("Int")),
+                )));
+            }
+        }
+    }
+
+    fn assert_final_doc(doc: &ast::Document, oracle: &ModelOracle, ops: &[StepOp]) {
+        // R-2: At most one TypeDefinition named "T".
+        let def_count = doc
+            .definitions
+            .iter()
+            .filter(|d| matches!(d, ast::Definition::Type(td) if td.name().as_str() == "T"))
+            .count();
+        let expected_def_count = usize::from(matches!(
+            oracle.phase,
+            TypePhase::DefinedObject | TypePhase::DefinedNonObject
+        ));
+        assert_eq!(
+            def_count, expected_def_count,
+            "def count mismatch for {ops:?}"
+        );
+
+        // R-3a & R-3b: All submitted aug_* fields emitted for non-conflicting types.
+        let mut emitted_aug_fields = 0usize;
+        let mut emitted_shareable_directive = false;
+        for def in &doc.definitions {
+            let fields: Option<&[ast::FieldDefinition]> = match def {
+                ast::Definition::Type(ast::TypeDefinition::Object(o)) if o.name.as_str() == "T" => {
+                    Some(&o.fields)
+                }
+                ast::Definition::TypeExtension(ast::TypeExtension::Object(e))
+                    if e.name.as_str() == "T" =>
+                {
+                    Some(&e.fields)
+                }
+                _ => None,
+            };
+            if let Some(fields) = fields {
+                for f in fields {
+                    if f.name.as_str().starts_with("aug_") {
+                        emitted_aug_fields += 1;
+                    }
+                    if f.directives.iter().any(|d| d.name.as_str() == "shareable") {
+                        emitted_shareable_directive = true;
+                    }
+                }
+            }
+        }
+        if oracle.phase == TypePhase::DefinedNonObject {
+            assert_eq!(
+                emitted_aug_fields, 0,
+                "non-object must not emit object augmentations for {ops:?}"
+            );
+        } else {
+            assert_eq!(
+                emitted_aug_fields, oracle.submitted_aug_fields,
+                "augmentation count mismatch for {ops:?}"
+            );
+        }
+
+        // R-4: @link emitted iff expected_fed_emitted == emitted_shareable_directive.
+        let has_link = doc
+            .definitions
+            .iter()
+            .any(|d| matches!(d, ast::Definition::SchemaExtension(_)));
+        assert_eq!(
+            emitted_shareable_directive, oracle.expected_fed_emitted,
+            "shareable directive mismatch for {ops:?}"
+        );
+        assert_eq!(
+            has_link, oracle.expected_fed_emitted,
+            "@link emission mismatch for {ops:?}"
+        );
+    }
+
+    fn check_sequence(ops: &[StepOp]) {
+        let mut reg = TypeRegistry::new();
+        let mut oracle = ModelOracle {
+            phase: TypePhase::Absent,
+            submitted_aug_fields: 0,
+            expected_fed_emitted: false,
+            pending_has_fed: false,
+        };
+
+        for (step_idx, &op) in ops.iter().enumerate() {
+            apply_step(&mut reg, &mut oracle, step_idx, op);
+            assert_eq!(
+                reg.type_phase("T"),
+                oracle.phase,
+                "phase mismatch for {ops:?}"
+            );
+            assert_eq!(
+                reg.has_type("T"),
+                oracle.phase.is_seen(),
+                "has_type mismatch for {ops:?}"
+            );
+        }
+
+        let (_, fin_eff) = type_transition(oracle.phase, TypeEvent::Finalize);
+        if fin_eff == TypeEffect::FlushPendingAsExtension {
+            oracle.expected_fed_emitted |= oracle.pending_has_fed;
+        }
+
+        let (doc, _) = reg.into_parts();
+        assert_final_doc(&doc, &oracle, ops);
+    }
+
+    /// Drives the real `TypeRegistry` through every sequence of up to 4
+    /// operations and verifies it conforms to `spec/TypeRegistration.tla`.
+    #[test]
+    fn type_registry_conforms_to_spec() {
+        let mut seq = Vec::with_capacity(4);
+        check_sequence(&seq);
+        for &a in &ALL_OPS {
+            seq.push(a);
+            check_sequence(&seq);
+            for &b in &ALL_OPS {
+                seq.push(b);
+                check_sequence(&seq);
+                for &c in &ALL_OPS {
+                    seq.push(c);
+                    check_sequence(&seq);
+                    for &d in &ALL_OPS {
+                        seq.push(d);
+                        check_sequence(&seq);
+                        seq.pop();
+                    }
+                    seq.pop();
+                }
+                seq.pop();
+            }
+            seq.pop();
+        }
+    }
+
+    /// Exhaustive table-driven agreement test pinning `federation_link_transition`
+    /// and `federation_link_emission` to `spec/SchemaEmission.tla`.
+    #[test]
+    fn federation_link_agrees_with_spec() {
+        let modes = [
+            FederationLinkMode::Auto,
+            FederationLinkMode::Explicit(FederationVersion::V2_3),
+            FederationLinkMode::Explicit(FederationVersion::V2_7),
+            FederationLinkMode::Suppressed,
+        ];
+        let events = [
+            FederationLinkEvent::SetFederation(FederationVersion::V2_3),
+            FederationLinkEvent::SetFederation(FederationVersion::V2_7),
+            FederationLinkEvent::DisableFederationLink,
+        ];
+
+        for mode in modes {
+            for event in events {
+                let expected = match event {
+                    FederationLinkEvent::SetFederation(v) => FederationLinkMode::Explicit(v),
+                    FederationLinkEvent::DisableFederationLink => FederationLinkMode::Suppressed,
+                };
+                assert_eq!(federation_link_transition(mode, event), expected);
+            }
+
+            for has_imports in [false, true] {
+                let expected = match mode {
+                    FederationLinkMode::Auto => has_imports.then_some(FederationVersion::V2_3),
+                    FederationLinkMode::Explicit(v) => Some(v),
+                    FederationLinkMode::Suppressed => None,
+                };
+                assert_eq!(federation_link_emission(mode, has_imports), expected);
+            }
+        }
+    }
+
+    /// Exhaustive table-driven agreement test pinning `schema_root_emission` to
+    /// `spec/SchemaEmission.tla` across all 216 `(RootSlot^3 x bool^3)` inputs
+    /// and verifying real `TypeRegistry::into_parts` emission on all 216 cases.
+    #[test]
+    fn schema_root_emission_agrees_with_spec() {
+        let slots = [RootSlot::Unset, RootSlot::Default, RootSlot::Custom];
+        for q in slots {
+            for m in slots {
+                for s in slots {
+                    for has_q in [false, true] {
+                        for has_m in [false, true] {
+                            for has_s in [false, true] {
+                                let d = schema_root_emission(q, m, s, has_q, has_m, has_s);
+                                let needs = matches!(q, RootSlot::Custom)
+                                    || matches!(m, RootSlot::Custom)
+                                    || matches!(s, RootSlot::Custom);
+                                let expected = if needs {
+                                    SchemaRootEmission::Emit {
+                                        include_query: q != RootSlot::Unset || has_q,
+                                        include_mutation: m != RootSlot::Unset || has_m,
+                                        include_subscription: s != RootSlot::Unset || has_s,
+                                    }
+                                } else {
+                                    SchemaRootEmission::Omit
+                                };
+                                assert_eq!(d, expected);
+
+                                // Drive the real TypeRegistry through this exact combination.
+                                let mut reg = TypeRegistry::new();
+                                match q {
+                                    RootSlot::Unset => {}
+                                    RootSlot::Default => reg.set_query_type("Query"),
+                                    RootSlot::Custom => reg.set_query_type("AppQuery"),
+                                }
+                                match m {
+                                    RootSlot::Unset => {}
+                                    RootSlot::Default => reg.set_mutation_type("Mutation"),
+                                    RootSlot::Custom => reg.set_mutation_type("AppMutation"),
+                                }
+                                match s {
+                                    RootSlot::Unset => {}
+                                    RootSlot::Default => reg.set_subscription_type("Subscription"),
+                                    RootSlot::Custom => {
+                                        reg.set_subscription_type("AppSubscription");
+                                    }
+                                }
+                                if has_q {
+                                    reg.register_object(ObjectMeta::new("Query"));
+                                }
+                                if has_m {
+                                    reg.register_object(ObjectMeta::new("Mutation"));
+                                }
+                                if has_s {
+                                    reg.register_object(ObjectMeta::new("Subscription"));
+                                }
+
+                                let (doc, _) = reg.into_parts();
+                                let schema_def = doc.definitions.iter().find_map(|def| match def {
+                                    ast::Definition::Schema(sd) => Some(sd),
+                                    _ => None,
+                                });
+                                match d {
+                                    SchemaRootEmission::Omit => assert!(schema_def.is_none()),
+                                    SchemaRootEmission::Emit {
+                                        include_query,
+                                        include_mutation,
+                                        include_subscription,
+                                    } => {
+                                        let sd = schema_def.expect("expected schema block");
+                                        let has_op = |op: OperationType| {
+                                            sd.root_operation_types
+                                                .iter()
+                                                .any(|r| r.operation_type == op)
+                                        };
+                                        assert_eq!(has_op(OperationType::Query), include_query);
+                                        assert_eq!(
+                                            has_op(OperationType::Mutation),
+                                            include_mutation
+                                        );
+                                        assert_eq!(
+                                            has_op(OperationType::Subscription),
+                                            include_subscription
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
