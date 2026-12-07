@@ -213,11 +213,6 @@ impl Server {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn inner(&self) -> &ServerInner {
-        &self.inner
-    }
-
     /// Execute `request`: a query or a mutation, answered with one response.
     ///
     /// Each call gets its own request scope: a fresh dataloader registry

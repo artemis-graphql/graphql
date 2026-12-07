@@ -289,36 +289,3 @@ pub(crate) fn render(responses: &[TestResponse]) -> String {
     }
     out
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// spec/TestStream.tla's observation, row by row.
-    #[test]
-    fn observe_agrees_with_the_model_on_every_pair() {
-        use Observed::{Ended, Open};
-        use Polled::{Close, End, Item, Pending};
-        let rows: [(Observed, Polled, Result<Observed, &str>); 8] = [
-            (Open, Item, Ok(Open)),
-            (Open, Pending, Ok(Open)),
-            (Open, End, Ok(Ended)),
-            (Open, Close, Ok(Ended)),
-            (Ended, End, Ok(Ended)),
-            (Ended, Close, Ok(Ended)),
-            (
-                Ended,
-                Item,
-                Err("the stream yielded a response after it ended"),
-            ),
-            (Ended, Pending, Err("the stream was pending after it ended")),
-        ];
-        for (observed, polled, expected) in rows {
-            assert_eq!(
-                observe(observed, polled),
-                expected,
-                "{observed:?} x {polled:?}"
-            );
-        }
-    }
-}

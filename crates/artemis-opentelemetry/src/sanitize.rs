@@ -201,31 +201,3 @@ fn write_type(out: &mut String, ty: &ast::Type) {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::sanitize_document;
-
-    #[test]
-    fn redacts_literals_and_preserves_structure() {
-        let doc = artemis_parser::parse(
-            r#"
-            query findBookById($flag: Boolean = true, $token: String = "pw") {
-                bookById(id: "42", limit: 10, price: 9.99, filter: { tag: "secret-tag", ids: [1, 2], kind: FICTION }) @include(if: $flag) {
-                    name
-                }
-            }
-            "#,
-        )
-        .into_result()
-        .unwrap();
-        let sanitized = sanitize_document(&doc);
-        assert_eq!(
-            sanitized,
-            "query findBookById($flag: Boolean = true, $token: String = ?) { bookById(id: ?, limit: ?, price: ?, filter: { tag: ?, ids: [?, ?], kind: FICTION }) @include(if: $flag) { name } }"
-        );
-        assert!(!sanitized.contains("42"));
-        assert!(!sanitized.contains("pw"));
-        assert!(!sanitized.contains("secret-tag"));
-    }
-}

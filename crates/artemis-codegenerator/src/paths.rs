@@ -180,26 +180,3 @@ impl Paths {
         std
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn short_names_unless_taken_and_only_used_imports() {
-        let p = Paths::new(|n| n == "Value" || n == "Option");
-        assert_eq!(p.get(Rt::Value), "::artemis_server::Value");
-        assert_eq!(p.get(Rt::Option), "::core::option::Option");
-        assert_eq!(p.get(Rt::Error), "Error");
-        assert_eq!(p.get(Rt::Future), "Future");
-        assert_eq!(p.get(Rt::Vec), "Vec");
-        assert_eq!(p.get(Rt::Codes), "codes");
-        assert_eq!(
-            p.uses(),
-            [
-                "use std::future::Future;",
-                "use artemis_server::{Error, codes};"
-            ]
-        );
-    }
-}

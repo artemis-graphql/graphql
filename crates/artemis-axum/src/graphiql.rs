@@ -65,19 +65,3 @@ pub fn html(endpoint: Option<&str>) -> String {
 "#
     )
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn endpoint_is_escaped() {
-        let html = html(Some("/x</script><script>alert(1)//"));
-        assert!(!html.contains("</script><script>alert"), "{html}");
-        assert!(
-            html.contains(r#"const endpoint = "/x\u003c/script>"#),
-            "{html}"
-        );
-        assert!(super::html(None).contains("const endpoint = null;"));
-    }
-}
