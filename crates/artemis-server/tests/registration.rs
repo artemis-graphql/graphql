@@ -302,3 +302,37 @@ fn try_async_resolvers_short_circuit_setup_errors_and_map_future_errors() {
     assert_eq!(resp.errors[1].message, "boom");
     assert_eq!(batches.load(Ordering::SeqCst) - before, 1);
 }
+
+#[test]
+fn sdl_ast_builds_standalone_and_merges_with_sdl_strings() {
+    let base = artemis_parser::parse_type_system("type Query { hello: String! }")
+        .into_result()
+        .unwrap();
+    let ext = artemis_parser::parse_type_system("extend type Query { extra: Int! }")
+        .into_result()
+        .unwrap();
+
+    // Standalone AST document.
+    let standalone = Server::builder()
+        .sdl_ast(base.clone())
+        .query("hello", |_| Ok("from-ast"))
+        .build()
+        .unwrap();
+    assert_eq!(
+        data(&standalone, Request::new("{ hello }")),
+        r#"{"hello":"from-ast"}"#
+    );
+
+    // Hybrid: SDL string merged with an AST extension.
+    let hybrid = Server::builder()
+        .sdl("type Query { hello: String! }")
+        .sdl_ast(ext)
+        .query("hello", |_| Ok("from-sdl"))
+        .query("extra", |_| Ok(42_i64))
+        .build()
+        .unwrap();
+    assert_eq!(
+        data(&hybrid, Request::new("{ hello extra }")),
+        r#"{"hello":"from-sdl","extra":42}"#
+    );
+}

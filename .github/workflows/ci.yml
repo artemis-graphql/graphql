@@ -46,6 +46,10 @@ jobs:
           cargo clippy -p artemis-axum --all-targets -- -D warnings
           cargo clippy -p artemis-axum --all-targets --no-default-features -- -D warnings
 
+      # Check artemis-code-first without its default `macros` feature.
+      - name: Check artemis-code-first without macros feature
+        run: cargo clippy -p artemis-code-first --all-targets --no-default-features -- -D warnings
+
       # The workspace build unifies `artemis-test/ws` on (the examples'
       # tests use it); check that it builds without axum or tokio.
       - name: Check artemis-test without optional features
@@ -67,6 +71,7 @@ jobs:
           cargo test -p artemis-axum
           cargo test -p artemis-axum --no-default-features
           cargo test -p artemis-axum --all-features
+          cargo test -p artemis-code-first --no-default-features
           cargo test -p artemis-test
           cargo test -p artemis-test --features axum
           cargo test -p artemis-test --features ws

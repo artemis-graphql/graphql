@@ -274,18 +274,25 @@ enum DocumentCacheSetting {
     Shared(Arc<DocumentCache>),
 }
 
+/// A schema source added to [`ServerBuilder`]: raw SDL text or an already
+/// constructed [`ast::Document`] (for example from `artemis-code-first`).
+enum SchemaInput {
+    Sdl(SdlSource),
+    Ast(ast::Document),
+}
+
 /// Builds a [`Server`]: load SDL, register resolvers and everything else
 /// against type and field names, then [`build`](ServerBuilder::build),
 /// which verifies every registration against the schema and fails with all
 /// problems at once.
 ///
 /// Registration calls are plain, explicit method calls taking type and
-/// field names; `artemis-schema-first` and `artemis-codegenerator` generate the
-/// same calls.
+/// field names; `artemis-schema-first`, `artemis-code-first`, and
+/// `artemis-codegenerator` generate the same calls.
 #[derive(Default)]
 #[must_use]
 pub struct ServerBuilder {
-    sources: Vec<SdlSource>,
+    sources: Vec<SchemaInput>,
     read_errors: Vec<Diagnostic>,
     federation: FederationMode,
     requirements: ResolverRequirements,
@@ -326,19 +333,28 @@ impl ServerBuilder {
     /// all documents are merged (types may be extended across documents).
     pub fn sdl(mut self, sdl: impl Into<String>) -> Self {
         let name = format!("sdl #{}", self.sources.len() + 1);
-        self.sources.push(SdlSource {
+        self.sources.push(SchemaInput::Sdl(SdlSource {
             name,
             text: sdl.into(),
-        });
+        }));
         self
     }
 
     /// Add an SDL document with a name used in diagnostics.
     pub fn sdl_named(mut self, name: impl Into<String>, sdl: impl Into<String>) -> Self {
-        self.sources.push(SdlSource {
+        self.sources.push(SchemaInput::Sdl(SdlSource {
             name: name.into(),
             text: sdl.into(),
-        });
+        }));
+        self
+    }
+
+    /// Add an already-constructed type-system [`ast::Document`] (for example
+    /// from `artemis-code-first`). Documents added this way are merged with
+    /// any SDL strings or files in registration order without printing and
+    /// re-parsing.
+    pub fn sdl_ast(mut self, doc: ast::Document) -> Self {
+        self.sources.push(SchemaInput::Ast(doc));
         self
     }
 
@@ -346,15 +362,21 @@ impl ServerBuilder {
     /// under a directory (recursively, in path order). Read errors are
     /// reported by [`ServerBuilder::build`].
     pub fn sdl_file(mut self, path: impl AsRef<Path>) -> Self {
-        read_path(path.as_ref(), &mut self.sources, &mut self.read_errors);
+        let mut loaded = Vec::new();
+        read_path(path.as_ref(), &mut loaded, &mut self.read_errors);
+        self.sources
+            .extend(loaded.into_iter().map(SchemaInput::Sdl));
         self
     }
 
     /// Add several SDL files or directories.
     pub fn sdl_files<P: AsRef<Path>>(mut self, paths: impl IntoIterator<Item = P>) -> Self {
+        let mut loaded = Vec::new();
         for p in paths {
-            read_path(p.as_ref(), &mut self.sources, &mut self.read_errors);
+            read_path(p.as_ref(), &mut loaded, &mut self.read_errors);
         }
+        self.sources
+            .extend(loaded.into_iter().map(SchemaInput::Sdl));
         self
     }
 
@@ -1558,27 +1580,30 @@ impl ServerBuilder {
             ));
         }
 
-        // 1. Parse every source; report every syntax error.
+        // 1. Parse every SDL source (AST sources pass through directly); report every syntax error.
         let mut docs = Vec::with_capacity(self.sources.len());
         let mut syntax_ok = true;
-        for src in &self.sources {
-            match ast::parse_type_system(&src.text).into_result() {
-                Ok(doc) => docs.push(doc),
-                Err(errors) => {
-                    syntax_ok = false;
-                    for e in errors {
-                        diags.push(
-                            Diagnostic::new(
-                                DiagnosticCode::SdlSyntax,
-                                format!(
-                                    "{} ({}:{})",
-                                    e.message, e.location.line, e.location.column
-                                ),
-                            )
-                            .at(src.name.clone()),
-                        );
+        for src in self.sources {
+            match src {
+                SchemaInput::Ast(doc) => docs.push(doc),
+                SchemaInput::Sdl(src) => match ast::parse_type_system(&src.text).into_result() {
+                    Ok(doc) => docs.push(doc),
+                    Err(errors) => {
+                        syntax_ok = false;
+                        for e in errors {
+                            diags.push(
+                                Diagnostic::new(
+                                    DiagnosticCode::SdlSyntax,
+                                    format!(
+                                        "{} ({}:{})",
+                                        e.message, e.location.line, e.location.column
+                                    ),
+                                )
+                                .at(src.name.clone()),
+                            );
+                        }
                     }
-                }
+                },
             }
         }
         // The build's state is one `Stage` (see `lifecycle.rs` and

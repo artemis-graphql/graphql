@@ -41,6 +41,9 @@ return_self_not_must_use = "allow"
 # path-only (cargo drops versionless dev-dependencies from the package).
 artemis-axum = { path = "crates/artemis-axum", version = "0.1.0" }
 artemis-bench = { path = "bench" }
+artemis-code-first = { path = "crates/artemis-code-first", version = "0.1.0" }
+# Exact: artemis-code-first-macros is released in lockstep with artemis-code-first.
+artemis-code-first-macros = { path = "crates/artemis-code-first-macros", version = "=0.1.0" }
 artemis-codegenerator = { path = "crates/artemis-codegenerator", version = "0.1.0" }
 artemis-core = { path = "crates/artemis-core", version = "0.1.0" }
 artemis-dataloader = { path = "crates/artemis-dataloader", version = "0.1.0" }

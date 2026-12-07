@@ -7,12 +7,14 @@
 
 // Only the doc tests use the dependencies.
 use artemis_axum as _;
+use artemis_code_first as _;
 use artemis_codegenerator as _;
 use artemis_core as _;
 use artemis_dataloader as _;
 use artemis_federation as _;
 use artemis_opentelemetry as _;
 use artemis_parser as _;
+use artemis_schema_first as _;
 use artemis_server as _;
 use artemis_test as _;
 use axum as _;
@@ -28,6 +30,8 @@ pub mod index {}
 pub mod getting_started {}
 #[doc = include_str!("../resolvers.md")]
 pub mod resolvers {}
+#[doc = include_str!("../code-first.md")]
+pub mod code_first {}
 #[doc = include_str!("../dataloaders.md")]
 pub mod dataloaders {}
 #[doc = include_str!("../federation.md")]

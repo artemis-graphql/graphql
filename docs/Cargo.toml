@@ -13,6 +13,7 @@ workspace = true
 # are plain dependencies, available to the doc tests.
 [dependencies]
 artemis-axum = { workspace = true, features = ["sse", "ws"] }
+artemis-code-first = { workspace = true }
 artemis-codegenerator = { workspace = true }
 artemis-core = { workspace = true }
 artemis-dataloader = { workspace = true }
