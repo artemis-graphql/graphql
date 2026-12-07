@@ -149,10 +149,7 @@ impl<T> WithLocal<T> {
     /// attached to `self`.
     #[inline]
     pub fn with_update(mut self, update: LocalContextUpdate) -> Self {
-        self.update = Some(match self.update {
-            Some(prev) => LocalContextUpdate::compose(prev, update),
-            None => update,
-        });
+        self.update = LocalContextUpdate::compose_opt(self.update, Some(update));
         self
     }
 
@@ -217,7 +214,7 @@ impl<T: IntoResolveOutput> IntoResolveOutput for WithLocal<T> {
     fn into_resolve_output(self) -> ResolvedValue {
         let out = self.value.into_resolve_output();
         match self.update {
-            Some(update) => out.with_update(update),
+            Some(update) => out.wrap_update(update),
             None => out,
         }
     }

@@ -288,6 +288,66 @@ This directory holds TLA+ specifications for the explicit state machines in
   checks the same table properties on the real `ShardState` after every
   step of a colliding workload; it fails when only the first hole is
   repaired.
+- [`LocalContextTree.tla`](LocalContextTree.tla) models `LocalContextUpdate`
+  (`ExtendOne`, `ExtendMany`, `Replace`), `LocalContextTree` (`Scoped`,
+  `List`), `ResolvedValue::with_update` / `replace_local` / `clear_local` /
+  `wrap_update`, and `WithLocal::into_resolve_output` (`src/local_context.rs`,
+  `artemis-server/src/local.rs`). `TransitionPlan(state, mode, updKind)` is
+  the exact 24-row transition table of `tree_transition_plan`
+  (`src/local_context.rs`), pinned across all 24 `(TreeStateKind,
+  TreeComposeMode, UpdateKind)` triples by
+  `local_context::tests::tree_transition_plan_agrees_with_spec_on_every_triple`.
+  `Option<LocalContextTree>` is modeled as a bimodule over the monoid
+  `(Option<LocalContextUpdate>, compose_opt, None)`:
+  `TreeComposeMode::OuterScope` is the left action (`eval(u · T, base, p) =
+  eval(T, base.apply(u), p)`, used by `WithLocal::into_resolve_output` and
+  `LocalContextTree::wrap` / `compose_outer`) and
+  `TreeComposeMode::ApplyOnTop` is the right action (`eval(T · u, base, p) =
+  eval(T, base, p).apply(u)`, used by `ResolvedValue::with_update` /
+  `with_local` / `replace_local` / `clear_local`). It checks algebraic
+  update laws (`UpdateAlgebraicLaws`, `UpdateComposeAssociative`),
+  per-item clearing and replacement (`ClearLocalClearsItems`,
+  `ReplaceLocalReplacesItems`), node- and item-level semantic agreement
+  under arbitrary interleavings (`NodeSemanticsMatch`, `ItemSemanticsMatch`),
+  and canonical representation (`TreeCanonical`: no empty or 1-entry
+  `ExtendMany`, no empty or all-`None` `items`). 1,217 distinct states with
+  `MaxSteps = 2` (18,967 at `MaxSteps = 3`), all 13 probes reached.
+  [`asis/LocalContextTreeAsIs.tla`](asis/LocalContextTreeAsIs.tla) models
+  the code before the fix (PR #71, 1,418 distinct states). It violates:
+  - `ClearLocalClearsItems` (LC-1) and `ReplaceLocalReplacesItems` (LC-2):
+    calling `ResolvedValue::clear_local()` or `replace_local()` on a list
+    with per-item context (e.g., from a `FieldWrapper`) kept `items`
+    intact, leaking item-level context past the clear/replace. Reproduced by
+    `tests/local_context_states.rs::clear_local_on_list_clears_per_item_context`
+    and `replace_local_on_list_replaces_per_item_context`. Fixed: `ApplyOnTop`
+    with `Replace` drops `items`.
+  - `ItemSemanticsMatch` (LC-3): calling `ResolvedValue::with_local()` on a
+    list with per-item context left conflicting item keys shadowing the
+    wrapper and let item-level `clear_local()` wipe out the wrapper's
+    update. Reproduced by
+    `tests/local_context_states.rs::with_local_on_list_overrides_item_key_and_applies_on_top_of_item_clear`.
+    Fixed: `ApplyOnTop` with `Extend` pushes the extension into items
+    (`PushExtend`), removing overridden item keys and re-applying the
+    extension on top of item `Replace` nodes.
+  - `NodeSemanticsMatch` (LC-4): `WithLocal<T>::into_resolve_output` and
+    `LocalContextTree::wrap` inverted shadowing and `clear`/`replace`
+    precedence between `WithLocal<WithLocal<T>>` (outer won) and
+    `WithLocal<Vec<WithLocal<T>>>` (inner won), and violated the left-action
+    law `wrap(u1, wrap(u2, T)) == wrap(compose(u1, u2), T)`. Reproduced by
+    `tests/local_context_states.rs::wrap_obeys_outer_wraps_inner_precedence_and_action_law`
+    and `artemis-server`'s
+    `tests/local_context_states.rs::nested_with_local_matches_list_with_local_precedence_and_clear_semantics`.
+    Fixed: `OuterScope` composes `compose(outer, inner)` and
+    `WithLocal::into_resolve_output` calls `ResolvedValue::wrap_update`.
+  - `TreeCanonical` (LC-5): empty and 1-entry `ExtendMany` survived
+    `and_with_arc`, `compose`, `ResolvedValue::with_update`,
+    `WithLocal::with_update`, and `LocalContextTree::list`, and all-`None`
+    `items` survived `wrap`. Reproduced by
+    `tests/local_context_states.rs::canonical_update_and_tree_representation`
+    and `artemis-server`'s
+    `tests/local_context_states.rs::with_local_empty_with_noop_update_stays_none`.
+    Fixed: canonicalization collapses empty `ExtendMany` to `None`, 1-entry
+    `ExtendMany` to `ExtendOne`, and empty/all-`None` `items` to `None`.
 
 ## Run them
 
@@ -352,6 +412,21 @@ Expected: `HookClose.cfg`, `RequestEntry.cfg`, `PersistedApq.cfg` and
 violates `EditsApplied` (masking `ProbeParseValidate`) and
 `PersistedApqAsIs.cfg` violates `RegistrationSticks`.
 
+The `LocalContextTree` models run the same way:
+
+```bash
+node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-core/spec/LocalContextTree.tla"
+
+node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-core/spec/asis/LocalContextTreeAsIs.tla"
+```
+
+Expected: `LocalContextTree.tla` passes with all 13 probes reached;
+`asis/LocalContextTreeAsIs.tla` violates `ClearLocalClearsItems`,
+`ReplaceLocalReplacesItems`, `NodeSemanticsMatch`, `ItemSemanticsMatch`, and
+`TreeCanonical` (masking `ProbeRvClearOnList` and `ProbeRvReplaceOnList`).
+
 Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that situation (all 5 probes in
 `DispatchDriver.cfg`, all 4 probes in `DefaultCoercion.cfg`, all 4 probes
@@ -396,6 +471,12 @@ Any other name in the list is a bug in the code or in the model; drop the
   instrumentation order changes (rerun `PersistedApq.tla`);
 - `ShardState` in `src/cache.rs` changes (rerun `DocumentCacheTable.tla`
   and `cache::tests`).
+- `tree_transition_plan`, `LocalContextUpdate`, `LocalContextTree`,
+  `ResolvedValue::with_update` / `wrap_update` in `src/local_context.rs`, or
+  `WithLocal::into_resolve_output` / `with_update` in
+  `crates/artemis-server/src/local.rs` change (rerun `LocalContextTree.tla`,
+  `local_context::tests::tree_transition_plan_agrees_with_spec_on_every_triple`,
+  and `tests/local_context_states.rs`).
 
 ## What they do not cover
 
@@ -443,3 +524,8 @@ Any other name in the list is a bug in the code or in the model; drop the
   modelled (see the multi-victim note above).
 - Field wrapping (`execute_compiled_fields_wrapped`) has no model: the
   field-end timing it got wrong is checked by `tests/field_end_states.rs`.
+- `LocalContextTree.tla` bounds the type universe to 2 concrete `TypeId`s
+  (`"A"`, `"B"`), 2 list items at 1 level of list nesting, and `MaxSteps = 2`
+  (also checked at `MaxSteps = 3`, 18,967 states); deeper 2D nested lists
+  (`[[Item!]]`) and bimodule associativity are covered by
+  `tests/local_context_states.rs::tree_bimodule_laws_and_canonicality_hold_on_nested_lists`.
