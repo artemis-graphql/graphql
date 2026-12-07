@@ -36,7 +36,26 @@ pub(crate) enum MethodKind {
     Other,
 }
 
+/// The operation types a GET or HEAD request may run: everything but
+/// mutations (§4.3: "GET requests MUST NOT be used for executing mutation
+/// operations"; subscriptions stay allowed for GraphQL over SSE).
+pub(crate) const SAFE_METHOD_OPERATIONS: artemis_server::OperationTypes =
+    artemis_server::OperationTypes::ALL.without(artemis_server::OperationTypes::MUTATION);
+
 impl MethodKind {
+    /// Restrict `request` to the operation types this method may run
+    /// ([`artemis_server::Request::allowed_operations`]): no mutations for
+    /// GET and HEAD, so the server refuses one whatever resolves the
+    /// document (persisted operations, an instrumentation), after the
+    /// transport's last look at it. Narrows, never widens.
+    pub(crate) fn restrict(self, request: &mut artemis_server::Request) {
+        if self == Self::Safe {
+            request.allowed_operations = request
+                .allowed_operations
+                .intersection(SAFE_METHOD_OPERATIONS);
+        }
+    }
+
     pub(crate) fn of(method: &http::Method) -> Self {
         if *method == http::Method::GET || *method == http::Method::HEAD {
             Self::Safe
@@ -339,6 +358,31 @@ pub(crate) enum Event {
     /// request error in its place) is ready to send. From `Executing` a
     /// multipart response: the payload stream is ready to send.
     Streamed,
+    /// From `Executing` (any delivery): the server refused the operation it
+    /// selected because the request's operation types exclude it
+    /// (`OPERATION_NOT_ALLOWED`; the transport excludes mutations for GET
+    /// and HEAD). Nothing was executed. Answered as the GET's decode-time
+    /// check answers a mutation it can see.
+    Refused,
+}
+
+impl Event {
+    /// What an executed (or refused) request's response is: [`Event::Refused`]
+    /// for the server's refusal by the request's operation types
+    /// ([`artemis_server::OPERATION_NOT_ALLOWED_CODE`] on a response without
+    /// `data`), else [`Event::Executed`] with [`Outcome::of`].
+    pub(crate) fn of_response(response: &artemis_server::Response) -> Self {
+        use artemis_core::{OPERATION_NOT_ALLOWED_CODE, Value};
+        if response.data.is_none()
+            && response.errors.iter().any(|e| {
+                e.extensions.get("code").and_then(Value::as_str) == Some(OPERATION_NOT_ALLOWED_CODE)
+            })
+        {
+            Self::Refused
+        } else {
+            Self::Executed(Outcome::of(response))
+        }
+    }
 }
 
 /// The request's transition table. `None` for pairs that cannot happen (the
@@ -382,6 +426,8 @@ pub(crate) const fn transition(stage: Stage, event: Event) -> Option<Stage> {
         (S::Executing(Delivery::Single(format)), E::Executed(outcome)) => {
             S::Done(Reply::Executed { format, outcome })
         }
+        // The server's late refusal answers as the decode-time check.
+        (S::Executing(_), E::Refused) => S::Done(Reply::Rejected(Failure::MutationOverGet)),
         (S::Executing(Delivery::EventStream), E::Streamed) => S::Done(Reply::EventStream),
         (S::Executing(Delivery::Multipart), E::Streamed) => S::Done(Reply::Multipart),
         // A request error: one GraphQL response (it has no payloads).
@@ -876,6 +922,7 @@ mod tests {
             Event::Negotiated(Negotiation::EventStream),
             Event::Negotiated(Negotiation::Multipart),
             Event::Streamed,
+            Event::Refused,
         ];
         e.extend(outcomes().map(Event::Executed));
         e.extend(formats().map(|f| Event::Negotiated(Negotiation::Format(f))));
@@ -943,6 +990,7 @@ mod tests {
                     done(Reply::Executed { format, outcome })
                 }
                 // Stream
+                (S::Executing(_), E::Refused) => reject(Failure::MutationOverGet),
                 (S::Executing(Delivery::EventStream), E::Streamed) => done(Reply::EventStream),
                 // Multipart: the payload stream, or a request error as one
                 // GraphQL response.
@@ -966,10 +1014,10 @@ mod tests {
             }
         }
         assert_eq!(stages().len(), 41);
-        assert_eq!(events().len(), 30);
+        assert_eq!(events().len(), 31);
         assert_eq!(
             defined,
-            5 * 3 + 1 + 2 * (8 + 2 + 7 + 2 + 4) + (8 + 2 + 7 + 2 + 1) + (8 + 2 + 7 + 2 + 4)
+            5 * 3 + 1 + 2 * (8 + 2 + 7 + 2 + 5) + (8 + 2 + 7 + 2 + 2) + (8 + 2 + 7 + 2 + 5)
         );
     }
 

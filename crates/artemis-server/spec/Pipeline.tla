@@ -37,16 +37,30 @@
 \*   - "full": every instrumentation in the list; the persisted operations'
 \*     `on_request_start` runs the decision.
 \*
-\* `AsIs` = TRUE models the code before this pass: `handles_persisted_requests`
+\* Whether a server handles requests without `query` text
+\* (`handles_persisted_requests`) is whether some installed instrumentation
+\* supplies documents (`Instrumentation::supplies_documents`): the persisted
+\* operations when they resolve hashes or ids (`explicitSupplies` is FALSE
+\* for a caller's `PersistedOperations::apq_not_supported`, which answers
+\* them without supplying one), and a caller's instrumentation that says it
+\* does ("supplying"). Federated tracing and the document cache never do.
+\* A caller's instrumentation is "observing" (no REQUEST hook),
+\* "requestObserving" (a REQUEST hook that supplies nothing, such as
+\* artemis-opentelemetry's) or "supplying".
+\*
+\* `AsIs` = TRUE models the code before PR #60: `handles_persisted_requests`
 \* was `persisted_operations.is_some() || has_request_hooks`, with
 \* `has_request_hooks` computed over the whole list, federated tracing
-\* (a REQUEST-phase instrumentation) included.
+\* (a REQUEST-phase instrumentation) included (P-1).
+\* `AsIsRequestHooks` = TRUE models the code from PR #60 to PR #64: the
+\* built-in persisted operations, or any caller's instrumentation with a
+\* REQUEST hook, counted as handling them (P-3).
 EXTENDS Naturals, FiniteSets
 
-CONSTANTS AsIs
+CONSTANTS AsIs, AsIsRequestHooks
 
 Trusted == {"none", "allowList", "permissive"}
-Users == {"none", "observing", "request"}
+Users == {"none", "observing", "requestObserving", "supplying"}
 Kinds == {"respond", "validated", "plain", "register", "cold"}
 Steps == {"idle", "transport", "resolving", "full", "answered"}
 Outcomes == {"none", "notSupported", "persistedError", "executed", "syntaxError"}
@@ -55,6 +69,7 @@ Pipelines == {"bare", "cached", "persisted", "instrumented"}
 
 VARIABLES
     explicit, trusted, apq, tracing, cache, user,   \* the builder's inputs
+    explicitSupplies, \* the caller's PersistedOperations resolves hashes or ids
     stage,      \* "configuring", "rejected", "built"
     entry,      \* "execute" or "stream"
     queryless,  \* the request has no `query` text
@@ -65,7 +80,8 @@ VARIABLES
     registered, \* an APQ registration was admitted
     outcome
 
-vars == <<explicit, trusted, apq, tracing, cache, user, stage, entry, queryless, kind,
+vars == <<explicit, trusted, apq, tracing, cache, user, explicitSupplies, stage, entry,
+          queryless, kind,
           step, visited, decisions, registered, outcome>>
 
 \* `decide_persisted` (src/pipeline.rs).
@@ -79,6 +95,9 @@ DecidePersisted ==
            [] OTHER -> "off"
 Rejected == DecidePersisted \in {"rejectExplicitCombined", "rejectAllowListWithApq"}
 PersistedOn == DecidePersisted \in {"explicit", "trusted", "apq", "trustedAndApq"}
+\* `PersistedHooks::Supplying`: the installed persisted operations resolve
+\* hashes or ids. Trusted stores and APQ do; a caller's instance may not.
+PersistedSupplies == PersistedOn /\ (DecidePersisted /= "explicit" \/ explicitSupplies)
 
 \* What the builder's documentation promises: the explicit instance is not
 \* combined with the other two setters, and an allow-list not with APQ.
@@ -101,14 +120,26 @@ RouteOf == IF Assemble = "persisted" /\ entry = "execute" THEN "resolve" ELSE "f
 
 \* The instrumentations with a REQUEST-phase hook.
 RequestHooked ==
-    (ListOf \cap {"tracing", "persisted"}) \cup (IF user = "request" THEN {"user"} ELSE {})
+    (ListOf \cap {"tracing", "persisted"})
+    \cup (IF user \in {"requestObserving", "supplying"} THEN {"user"} ELSE {})
 
-\* `Server::handles_persisted_requests`.
+\* `Instrumentation::supplies_documents` of each installed instrumentation
+\* (FederatedTracingInstrumentation and DocumentCache keep the default,
+\* FALSE; pinned by pipeline::tests::build_installs_the_pipeline_it_records).
+Supplies(i) == CASE i = "persisted" -> PersistedSupplies
+                 [] i = "user" -> user = "supplying"
+                 [] OTHER -> FALSE
+
+\* `Server::handles_persisted_requests` (`Pipeline::handles_persisted_requests`).
 Handles ==
     IF AsIs
     THEN PersistedOn \/ RequestHooked /= {}   \* has_request_hooks over the whole list
-    ELSE \/ Assemble = "persisted"
-         \/ Assemble = "instrumented" /\ (PersistedOn \/ user = "request")
+    ELSE IF AsIsRequestHooks
+    THEN \/ Assemble = "persisted"
+         \/ Assemble = "instrumented" /\ (PersistedOn \/ user \in {"requestObserving", "supplying"})
+    ELSE CASE Assemble = "persisted" -> PersistedSupplies
+           [] Assemble = "instrumented" -> PersistedSupplies \/ user = "supplying"
+           [] OTHER -> FALSE
 
 \* `Pipeline::copies_extensions`: the full route copies the extensions for
 \* the instrumentations that read them.
@@ -118,12 +149,13 @@ ReadsExtensions == ListOf \cap {"tracing", "persisted", "user"} /= {}
 \* What the full route answers: the reference the fast route must match.
 FullOutcome ==
     CASE kind = "respond" -> "persistedError"
-      [] queryless /\ ~PersistedOn -> "syntaxError"   \* unless a caller's hook resolves it
+      [] queryless /\ ~PersistedSupplies -> "syntaxError"   \* unless a caller's hook resolves it
       [] OTHER -> "executed"
 
 TypeOK ==
     /\ explicit \in BOOLEAN /\ trusted \in Trusted /\ apq \in BOOLEAN
     /\ tracing \in BOOLEAN /\ cache \in BOOLEAN /\ user \in Users
+    /\ explicitSupplies \in BOOLEAN
     /\ stage \in {"configuring", "rejected", "built"}
     /\ entry \in {"execute", "stream"} /\ queryless \in BOOLEAN /\ kind \in Kinds
     /\ step \in Steps /\ visited \subseteq Insts /\ decisions \in 0..2
@@ -132,12 +164,14 @@ TypeOK ==
 Init ==
     /\ explicit \in BOOLEAN /\ trusted \in Trusted /\ apq \in BOOLEAN
     /\ tracing \in BOOLEAN /\ cache \in BOOLEAN /\ user \in Users
+    \* Only a caller's instance can supply nothing.
+    /\ explicitSupplies \in (IF explicit THEN BOOLEAN ELSE {TRUE})
     /\ stage = "configuring"
     /\ entry = "execute" /\ queryless = FALSE /\ kind = "plain"
     /\ step = "idle" /\ visited = {} /\ decisions = 0 /\ registered = FALSE
     /\ outcome = "none"
 
-Inputs == <<explicit, trusted, apq, tracing, cache, user>>
+Inputs == <<explicit, trusted, apq, tracing, cache, user, explicitSupplies>>
 
 \* `ServerBuilder::build`: step 6, then the assembly.
 Build ==
@@ -147,10 +181,14 @@ Build ==
 
 \* A request arrives at a transport. Without persisted operations, the
 \* decision is "plain" for every request (there is nothing to decide).
+\* Persisted operations that supply nothing answer every request that
+\* names a hash or id (PERSISTED_QUERY_NOT_SUPPORTED) and pass the rest.
 Arrive ==
     /\ stage = "built" /\ step = "idle"
     /\ \E e \in {"execute", "stream"}, q \in BOOLEAN, k \in Kinds :
         /\ PersistedOn \/ k = "plain"
+        /\ (PersistedOn /\ ~PersistedSupplies) =>
+             (IF q THEN k = "respond" ELSE k \in {"respond", "plain"})
         /\ q => k \in {"respond", "validated", "cold", "plain"}
         /\ ~q => k \in {"respond", "validated", "cold", "plain", "register"}
         /\ entry' = e /\ queryless' = q /\ kind' = k
@@ -194,7 +232,7 @@ Full ==
     /\ visited' = ListOf
     /\ decisions' = IF PersistedOn THEN decisions + 1 ELSE decisions
     /\ registered' = (kind = "register")
-    /\ \E o \in IF queryless /\ ~PersistedOn /\ user = "request"
+    /\ \E o \in IF queryless /\ kind /= "respond" /\ ~PersistedSupplies /\ user = "supplying"
                 THEN {"executed", "syntaxError"}   \* a caller's hook may resolve it
                 ELSE {FullOutcome} :
          outcome' = o
@@ -224,20 +262,27 @@ ServesWhatWasAsked ==
         /\ (Assemble = "instrumented") <=> (tracing \/ user /= "none")
         /\ CopiesExtensions <=> ReadsExtensions
 \* A server says it handles queryless requests exactly when an installed
-\* instrumentation may resolve one: the persisted operations, or a caller's
-\* REQUEST-phase hook. Federated tracing never does.
-HandlesPersistedIsTrue == stage = "built" => (Handles <=> (PersistedOn \/ user = "request"))
+\* instrumentation may supply a document for one: persisted operations that
+\* resolve hashes or ids, or a caller's instrumentation that says it
+\* supplies documents. Federated tracing and a hook that only observes
+\* (OpenTelemetry's) never do.
+HandlesPersistedIsTrue ==
+    stage = "built" => (Handles <=> (PersistedSupplies \/ user = "supplying"))
+\* The pipeline's answer, which never mentions tracing, is the answer of
+\* asking every installed instrumentation, tracing included: PR #60's
+\* special case for tracing is not needed.
+HandlesIsAnyInstalled == stage = "built" => (Handles <=> \E i \in ListOf : Supplies(i))
 \* So a queryless request only fails to parse when a caller's hook chose
 \* not to resolve it; otherwise the client is told to send the query.
 QuerylessNotMisanswered ==
-    (step = "answered" /\ queryless /\ outcome = "syntaxError") => user = "request"
+    (step = "answered" /\ queryless /\ outcome = "syntaxError") => user = "supplying"
 \* No route skips the federated tracing or a caller's instrumentation.
 NoSkippedInstrumentation ==
     (step = "answered" /\ outcome /= "notSupported") =>
         ListOf \cap {"tracing", "user"} \subseteq visited
 \* The resolve route answers as the full route does...
 RoutesAgree ==
-    (step = "answered" /\ outcome /= "notSupported" /\ ~(queryless /\ user = "request"))
+    (step = "answered" /\ outcome /= "notSupported" /\ ~(queryless /\ user = "supplying"))
         => outcome = FullOutcome
 \* ... and an APQ registration is admitted on either.
 RegistersOnEitherRoute == (step = "answered" /\ kind = "register") => registered
@@ -260,6 +305,13 @@ ProbeFastRespond == ~(step = "answered" /\ kind = "respond" /\ visited = {"persi
 ProbeRegisteredFromResolve == ~(registered /\ Assemble = "persisted" /\ entry = "execute")
 ProbeStreamOnPersisted == ~(step = "answered" /\ entry = "stream" /\ Assemble = "persisted")
 ProbeTracingQueryless == ~(step = "answered" /\ queryless /\ tracing /\ ~PersistedOn)
+\* P-3: a caller's observing REQUEST hook is told apart from a supplier.
+ProbeObserverQueryless ==
+    ~(step = "answered" /\ queryless /\ user = "requestObserving" /\ ~PersistedOn)
+ProbeSupplierResolves ==
+    ~(step = "answered" /\ queryless /\ user = "supplying" /\ ~PersistedOn /\ outcome = "executed")
+ProbeAnsweringPersisted ==
+    ~(step = "answered" /\ queryless /\ PersistedOn /\ ~PersistedSupplies)
 \* Bug P-2 (artemis-core): a cold manifest entry or a custom store's source
 \* on the resolve route runs the persisted decision twice (the store is
 \* consulted twice); the full route runs it once.

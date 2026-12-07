@@ -375,8 +375,10 @@ fn percent_decode_from(
 /// peeked in the server's store without touching its statistics; the
 /// server resolves it again when it executes, so a store that changes in
 /// between (an APQ registration by a concurrent request) or a custom
-/// `REQUEST`-phase resolver is not covered: see `spec/README.md` (O-1,
-/// O-2).
+/// `REQUEST`-phase resolver is not seen here. Those are refused at
+/// execution instead: GET and HEAD requests carry
+/// `Request::allowed_operations` without mutations (see `spec/README.md`,
+/// O-1, O-2).
 pub(crate) fn selects_mutation_for(
     query: &str,
     document_id: Option<&str>,
@@ -400,8 +402,8 @@ pub(crate) fn selects_mutation_for(
 
 /// `true` if `request` is a persisted request (no `query` text, a
 /// `documentId` or `extensions.persistedQuery`) that `server` cannot
-/// resolve: neither built-in persisted operations nor a custom
-/// `REQUEST`-phase instrumentation. Every transport answers it with
+/// resolve: no installed persisted operations or instrumentation supplies
+/// documents. Every transport answers it with
 /// `PERSISTED_QUERY_NOT_SUPPORTED` (the APQ fallback signal for Apollo
 /// Client and Apollo Router) instead of executing it. An empty `query`
 /// without an identifier is not one: it is executed, and fails to parse.

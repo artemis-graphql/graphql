@@ -77,8 +77,40 @@ will contain the following.
   `false`) says whether an instrumentation can supply the document of a
   request that carries no `query`. `PersistedOperations` returns `true`
   when it resolves APQ hashes or trusted ids.
+- `artemis-core`: `OperationTypes` (a set of `QUERY`, `MUTATION`,
+  `SUBSCRIPTION`), `ExecutionRequest::allowed_operations` (default
+  `OperationTypes::ALL`) and `OPERATION_NOT_ALLOWED_CODE`. A request whose
+  selected operation is not allowed is refused before validation with a
+  request error (no `data`, `extensions.code` `OPERATION_NOT_ALLOWED`), on
+  every entry point and whatever supplied the document. `artemis-server`:
+  `Request::allowed_operations`, and both re-exported.
 
 ### Changed
+
+- **`artemis-axum`: no mutation over GET or HEAD, decided at execution.**
+  GET and HEAD requests (the `GraphQL` service, also after the context
+  hook, and the `GraphQLRequest` extractor, `into_parts` included) carry
+  `Request::allowed_operations` without mutations. A mutation the
+  transport could not see when it decoded the request (an APQ hash
+  registered by a concurrent request, a custom `OperationStore` entry that
+  changed, a custom `REQUEST`-phase resolver) is refused by the server and
+  answered as the decode-time check answers one: `405`, `Allow: POST`, the
+  same body. A refused APQ registration registers nothing. Subscriptions
+  over GET (SSE) still stream. Any response without `data` whose errors
+  carry `OPERATION_NOT_ALLOWED` is answered `405 Allow: POST`, also for a
+  POST whose restriction a handler set itself.
+- **`Server::handles_persisted_requests` follows
+  `Instrumentation::supplies_documents`.** It is `true` exactly when some
+  installed instrumentation supplies documents (APQ or a trusted store, or
+  a caller's instrumentation that overrides `supplies_documents()`). A
+  `REQUEST` hook that only observes, such as `artemis-opentelemetry`'s, no
+  longer makes it `true`, so a hash-only request to such a server gets
+  `PERSISTED_QUERY_NOT_SUPPORTED` instead of a syntax error. **A custom
+  instrumentation that resolves requests without `query` text must now
+  override `supplies_documents()` to return `true`**, or `artemis-axum`
+  answers those requests `PERSISTED_QUERY_NOT_SUPPORTED` before they reach
+  it. `persisted_operations(PersistedOperations::apq_not_supported())`
+  alone now reports `false` (the transport gives the same answer it did).
 
 - **Default parse & validation document cache.** `Server` now enables a
   bounded, sharded `DocumentCache` by default (`1,024` entries, `4 MiB` total

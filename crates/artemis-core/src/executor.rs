@@ -93,11 +93,133 @@ pub struct ExecutionRequest {
     /// allow queries deeper than [`DEFAULT_MAX_DEPTH`](crate::DEFAULT_MAX_DEPTH),
     /// raise or disable `max_depth` as well.
     pub max_depth: Option<usize>,
+    /// The operation types this request may run (default
+    /// [`OperationTypes::ALL`]).
+    ///
+    /// Once the operation is selected, and before anything else looks at it
+    /// (validation and its hooks, the depth guard, any resolver), an
+    /// operation of a type outside this set is refused with a request error
+    /// coded [`OPERATION_NOT_ALLOWED_CODE`]. Every entry point checks it:
+    /// [`execute`], [`execute_document`], [`crate::subscribe`] and
+    /// [`crate::execute_incremental`], whatever document a hook resolved or
+    /// a cache supplied, with validation on or off. Instrumentation hooks
+    /// cannot change it. A transport sets it for requests that must not
+    /// change state, such as GraphQL over HTTP's GET
+    /// (`OperationTypes::ALL.without(OperationTypes::MUTATION)`).
+    pub allowed_operations: OperationTypes,
     /// Optional per-event scope for subscriptions: called before each source
     /// event is executed to give that execution its own context data and
     /// batch dispatcher (see [`EventScope`]). Without one, every event
     /// execution shares the request's `data` and `dispatcher`.
     pub event_scope: Option<Arc<dyn EventScope>>,
+}
+
+/// A set of operation types: the ones a request may run
+/// ([`ExecutionRequest::allowed_operations`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct OperationTypes(u8);
+
+impl OperationTypes {
+    /// `query` operations.
+    pub const QUERY: Self = Self(1 << 0);
+    /// `mutation` operations.
+    pub const MUTATION: Self = Self(1 << 1);
+    /// `subscription` operations.
+    pub const SUBSCRIPTION: Self = Self(1 << 2);
+    /// Every operation type (the default: no restriction).
+    pub const ALL: Self = Self(Self::QUERY.0 | Self::MUTATION.0 | Self::SUBSCRIPTION.0);
+
+    /// The types in either set.
+    #[inline]
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// The types in both sets.
+    #[inline]
+    #[must_use]
+    pub const fn intersection(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
+    /// The types in `self` but not in `other`.
+    #[inline]
+    #[must_use]
+    pub const fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+    /// `true` if operations of type `ty` are in the set.
+    #[inline]
+    pub const fn allows(self, ty: ast::OperationType) -> bool {
+        let bit = match ty {
+            ast::OperationType::Query => Self::QUERY.0,
+            ast::OperationType::Mutation => Self::MUTATION.0,
+            ast::OperationType::Subscription => Self::SUBSCRIPTION.0,
+        };
+        self.0 & bit != 0
+    }
+}
+
+impl Default for OperationTypes {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
+/// The `extensions.code` of the request error returned for an operation
+/// whose type the request does not allow
+/// ([`ExecutionRequest::allowed_operations`]). Nothing was executed.
+pub const OPERATION_NOT_ALLOWED_CODE: &str = "OPERATION_NOT_ALLOWED";
+
+/// The request error for an operation of type `ty` refused by
+/// [`ExecutionRequest::allowed_operations`].
+fn operation_not_allowed(ty: ast::OperationType) -> ExecutionResponse {
+    let message = match ty {
+        ast::OperationType::Query => "This request may not run a query operation.",
+        ast::OperationType::Mutation => "This request may not run a mutation operation.",
+        ast::OperationType::Subscription => "This request may not run a subscription operation.",
+    };
+    ExecutionResponse::from_errors(vec![
+        GraphQLError::new(message).with_extension("code", Value::from(OPERATION_NOT_ALLOWED_CODE)),
+    ])
+}
+
+/// The operation guard of [`ExecutionRequest::allowed_operations`]: the
+/// operation `operation_name` selects from `document`, if its type is not
+/// in `allowed`, refused. `None` when it is allowed, or when no operation
+/// can be selected (selection reports that after validation; nothing runs).
+///
+/// It runs before validation, so a validation hook never admits a refused
+/// document (an APQ registration, a trusted manifest slot), and it selects
+/// as `select_operation` does: by name, or the only operation.
+#[cold]
+#[inline(never)]
+fn refuse_operation(
+    document: &ast::Document,
+    operation_name: Option<&str>,
+    allowed: OperationTypes,
+) -> Option<ExecutionResponse> {
+    let mut selected = None;
+    for def in &document.definitions {
+        let ast::Definition::Operation(op) = def else {
+            continue;
+        };
+        if let Some(name) = operation_name {
+            if op.name.as_ref().is_some_and(|n| n.as_str() == name) {
+                selected = Some(op.operation_type);
+                break;
+            }
+        } else {
+            if selected.is_some() {
+                return None; // ambiguous: selection fails later
+            }
+            selected = Some(op.operation_type);
+        }
+    }
+    let ty = selected?;
+    (!allowed.allows(ty)).then(|| operation_not_allowed(ty))
 }
 
 impl ExecutionRequest {
@@ -117,6 +239,7 @@ impl ExecutionRequest {
             shared_instrumentations: None,
             validate: true,
             max_depth: Some(crate::depth::DEFAULT_MAX_DEPTH),
+            allowed_operations: OperationTypes::ALL,
             event_scope: None,
         }
     }
@@ -286,6 +409,13 @@ impl ExecutionRequest {
     /// attached, both limits apply (the stricter limit wins).
     pub fn max_depth(mut self, max_depth: Option<usize>) -> Self {
         self.max_depth = max_depth;
+        self
+    }
+
+    /// Set the operation types this request may run (see
+    /// [`ExecutionRequest::allowed_operations`]).
+    pub fn allowed_operations(mut self, allowed: OperationTypes) -> Self {
+        self.allowed_operations = allowed;
         self
     }
 }
@@ -1659,6 +1789,7 @@ pub async fn execute(schema: &Schema, mut request: ExecutionRequest) -> Executio
         insts,
         request.validate,
         request.max_depth,
+        request.allowed_operations,
         validated_by,
         states_ref,
         has_validate,
@@ -1733,6 +1864,7 @@ async fn execute_instrumented(
                 insts,
                 request.validate,
                 request.max_depth,
+                request.allowed_operations,
                 validated_by,
                 &states,
                 masks,
@@ -1820,6 +1952,7 @@ fn start_execute_document_instrumented<'a>(
             request.effective_instrumentations(),
             request.validate,
             request.max_depth,
+            request.allowed_operations,
             None,
             &EMPTY_REQUEST_STATES,
             masks,
@@ -1903,6 +2036,7 @@ pub async fn execute_document(
         insts,
         overrides.validate,
         request.max_depth,
+        request.allowed_operations,
         None,
         states_ref,
         has_validate,
@@ -1981,6 +2115,7 @@ async fn execute_document_instrumented<'a>(
         insts,
         overrides.validate,
         request.max_depth,
+        request.allowed_operations,
         None,
         &states,
         masks,
@@ -2006,6 +2141,7 @@ async fn execute_document_parts(
     instrumentations: &[Arc<dyn Instrumentation>],
     validate: bool,
     max_depth: Option<usize>,
+    allowed: OperationTypes,
     validated_by: Option<usize>,
     states: &RequestStates,
     masks: PhaseMasks,
@@ -2022,6 +2158,7 @@ async fn execute_document_parts(
         instrumentations,
         validate,
         max_depth,
+        allowed,
         validated_by,
         states,
         masks.active.contains(InstrumentationPhases::VALIDATE),
@@ -2109,6 +2246,7 @@ pub(crate) fn prepare_operation<'d>(
         request.effective_instrumentations(),
         request.validate,
         request.max_depth,
+        request.allowed_operations,
         validated_by,
         states,
         masks.active.contains(InstrumentationPhases::VALIDATE),
@@ -2133,11 +2271,24 @@ fn prepare_operation_parts<'d>(
     instrumentations: &[Arc<dyn Instrumentation>],
     validate: bool,
     max_depth: Option<usize>,
+    allowed: OperationTypes,
     validated_by: Option<usize>,
     states: &RequestStates,
     has_validate: bool,
     validate_mask: u64,
 ) -> Result<PreparedOperation<'d>, ExecutionResponse> {
+    // 0. The request's operation types (`ExecutionRequest::allowed_operations`).
+    // Every entry point passes here with the document it will run, whoever
+    // supplied it (the query text, a persisted-operation or custom
+    // `REQUEST` hook, a parse cache, `execute_document`'s caller). Before
+    // validation, so no validation hook admits a refused document (an APQ
+    // registration happens in `PersistedOperations::wrap_validate`).
+    if allowed != OperationTypes::ALL
+        && let Some(refusal) = refuse_operation(document, operation_name, allowed)
+    {
+        return Err(refusal);
+    }
+
     // 1. Validate document (if enabled). When `validated_by` is `Some(cache_idx)`,
     // built-in validation and inner `DocumentOnly` validators are skipped, while
     // outer and `PerRequest` validators still run.

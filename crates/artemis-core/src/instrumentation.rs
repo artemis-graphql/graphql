@@ -2823,11 +2823,15 @@ pub trait Instrumentation: Send + Sync {
     /// `extensions.persistedQuery` or a `documentId`), by substituting the
     /// query in [`Self::on_request_start`] or answering the request itself.
     ///
-    /// Transports use it to decide whether such a request may proceed to
+    /// `artemis-server`'s `Server::handles_persisted_requests` is `true`
+    /// exactly when some installed instrumentation returns `true` here, and
+    /// transports use that to decide whether such a request may proceed to
     /// execution or should be answered `PERSISTED_QUERY_NOT_SUPPORTED`, which
     /// clients such as Apollo Router need before they fall back to sending
     /// full queries. Defaults to `false`: most instrumentations, including
-    /// ones with request hooks, only observe.
+    /// ones with request hooks, only observe. An instrumentation that
+    /// resolves requests without `query` text must override it, or such
+    /// requests never reach it through a transport.
     /// [`crate::PersistedOperations`] returns `true` when it resolves hashes
     /// or ids (APQ or a trusted operation store).
     fn supplies_documents(&self) -> bool {

@@ -25,11 +25,12 @@
 \*   Executing(EventStream) --Streamed--> Done(EventStream)
 \*   Executing(Multipart) --Streamed--> Done(Multipart)
 \*   Executing(Multipart) --Executed(outcome /= data)--> Done(Executed(gql, outcome))
+\*   Executing(f) --Refused--> Done(Rejected(MutationOverGet))   (any f)
 \* and what is sent is decided by one table on the final `Reply`
 \* (`Reply::status`, `Reply::format`, `Reply::allow`, `Reply::cache_control`;
 \* Respond below).
 \* Pinned by lifecycle::tests::transition_agrees_with_the_model_on_every_pair
-\* (all 37 x 28 (Stage, Event) pairs) and
+\* (all 41 x 31 (Stage, Event) pairs) and
 \* lifecycle::tests::reply_table_agrees_with_the_model (every Reply). The
 \* `Accept` decision is abstracted to qualities here; its full table (ranges,
 \* wildcards, specificity, ties) is Negotiation.tla.
@@ -60,10 +61,18 @@
 \* request (P-1), and the `GraphQLRequest` extractor, which has no server
 \* when it decodes, never checked a persisted operation's type (P-2).
 \* `OpenEnv = TRUE` (HttpRequestOpenEnv.cfg) lets the store change between
-\* the check and execution: open findings O-1 and O-2 (spec/README.md).
+\* the check and execution, or a custom resolver the transport cannot peek
+\* resolve a GET to a mutation: findings O-1 and O-2 (spec/README.md).
+\* `Guard = TRUE` is the fix: the transport restricts a GET's (and HEAD's)
+\* request to queries and subscriptions (`Request::allowed_operations`), and
+\* the server refuses a mutation it selects for it before running anything
+\* (`OPERATION_NOT_ALLOWED`), whatever resolved the document; the transport
+\* answers that refusal (`Refused`) as its own decode-time check answers a
+\* mutation it can see. `Guard = FALSE` is the code before it
+\* (asis/HttpRequestOpenEnvAsIs.cfg, asis/HttpRequestPersistedAsIs.cfg).
 EXTENDS Naturals
 
-CONSTANTS Fixed, OpenEnv
+CONSTANTS Fixed, OpenEnv, Guard
 
 Q == 0..2
 Methods == {"GET", "HEAD", "POST", "PUT"}
@@ -98,14 +107,15 @@ Seen == [
                                   \* identifier, or only an identifier
     peeked      : {Unset, "miss", "query", "mutation", "subscription"},  \* GET: the
                                   \* stored operation as the check saw it (Unset: not peeked)
-    operation   : {Unset, "none", "query", "mutation", "subscription"},  \* what was
-                                  \* executed ("none": no operation resolved)
+    operation   : {Unset, "none", "query", "mutation", "subscription", "refused"},
+                                  \* what was executed ("none": no operation resolved;
+                                  \* "refused": a mutation the server selected and refused)
     contentType : {Unset, "json", "other"},
     declared    : {Unset, "none", "small", "large"},  \* Content-Length vs limit
     actual      : {Unset, "small", "large"},          \* bytes the body yields
     bodyOk      : {Unset, "yes", "no"},   \* JSON parses into well-formed params
     hook        : {Unset, "none", "accept", "reject"},
-    outcome     : {Unset, "data", "requestError", "apqRetry", "notInList"}
+    outcome     : {Unset, "data", "requestError", "apqRetry", "notInList", "refused"}
 ]
 NothingSeen == [paramsOk |-> Unset, selects |-> Unset, contentType |-> Unset,
                 declared |-> Unset, actual |-> Unset, bodyOk |-> Unset,
@@ -335,6 +345,15 @@ Outcomes(op) ==
 ReplyOf(o) == CASE o = "data" -> "data" [] o = "requestError" -> "noData"
                 [] o = "apqRetry" -> "apqRetry" [] o = "notInList" -> "notInList"
 
+\* The server's operation guard: a GET's (or HEAD's) request may not run a
+\* mutation, so one the server selects is refused before anything runs, on
+\* every entry point (`execute`, `subscribe`, `execute_incremental`).
+Refuses(op) == Guard /\ Safe /\ op = "mutation"
+\* (Executing(f), Refused): answered as the decode-time check (any f).
+Refuse ==
+    /\ seen' = [seen EXCEPT !.outcome = "refused", !.operation = "refused"]
+    /\ Finish("mutationOverGet")
+
 \* (Executing(Single(f)), Executed(outcome)). `Server::execute` answers a
 \* subscription operation with a request error before any subscribe
 \* resolver runs (SUBSCRIPTION_NEEDS_STREAM, no `data`).
@@ -342,7 +361,8 @@ Execute ==
     /\ stage = "executing"
     /\ fmt \notin {"sse", "multipart"}
     /\ \E op \in Resolves :
-         \E o \in Outcomes(op) :
+         IF Refuses(op) THEN Refuse
+         ELSE \E o \in Outcomes(op) :
          /\ seen' = [seen EXCEPT !.outcome = o, !.operation = op]
          /\ Finish(ReplyOf(o))
     /\ executed' = TRUE
@@ -357,7 +377,8 @@ Stream ==
     /\ stage = "executing"
     /\ fmt = "sse"
     /\ \E op \in Resolves :
-         \E o \in (Outcomes(op) \cup (IF op = "subscription" THEN {"data"} ELSE {})) :
+         IF Refuses(op) THEN Refuse
+         ELSE \E o \in (Outcomes(op) \cup (IF op = "subscription" THEN {"data"} ELSE {})) :
          /\ seen' = [seen EXCEPT !.outcome = o, !.operation = op]
          /\ Finish("eventStream")
     /\ executed' = TRUE
@@ -372,7 +393,8 @@ Multipart ==
     /\ stage = "executing"
     /\ fmt = "multipart"
     /\ \E op \in Resolves :
-         \E o \in Outcomes(op) :
+         IF Refuses(op) THEN Refuse
+         ELSE \E o \in Outcomes(op) :
          /\ seen' = [seen EXCEPT !.outcome = o, !.operation = op]
          /\ IF o = "data" THEN Finish("multipart")
             ELSE LET out == Respond(ReplyOf(o), "gql") IN
@@ -465,11 +487,19 @@ NotAcceptableIffNothingAcceptable ==
 
 \* RFC 9110 §9.1 "All general-purpose servers MUST support the methods GET
 \* and HEAD", which the draft defers to (§5 Note): HEAD is answered like GET.
-HeadIsServed == (Done /\ in.method = "HEAD" /\ status = 405) => seen.selects = "mutation"
+HeadIsServed == (Done /\ in.method = "HEAD" /\ status = 405)
+                    => (seen.selects = "mutation" \/ seen.outcome = "refused")
 \* §4.3: "GET requests MUST NOT be used for executing mutation operations";
 \* Appendix A (persisted documents) repeats it for a `documentId` naming a
 \* mutation. About the operation executed, not the one the check saw.
 NoMutationOverSafeMethod == (executed /\ Safe) => seen.operation /= "mutation"
+\* The server's refusal is answered exactly as the decode-time check's
+\* (status, Allow, media type; the body is the same rejection), on every
+\* delivery, and only a GET or HEAD is refused.
+LateRefusalIsTheEarlyOne ==
+    (Done /\ seen.outcome = "refused")
+        => (reply = "mutationOverGet" /\ <<status, ctype, allow>> = Respond("mutationOverGet", fmt))
+RefusedOnlyOverSafeMethod == (seen.outcome = "refused") => Safe
 \* §4.3 Note / RFC 9110 §15.5.6: 405 carries Allow.
 AllowIff405 == Done => ((status = 405) <=> (allow /= "none"))
 \* A subscription over plain HTTP is a request error (400,
@@ -480,7 +510,8 @@ SubscriptionIsRequestError ==
 \* GraphQL over SSE: a request that negotiated the stream and is
 \* well-formed is always a 200 text/event-stream (subscriptions, other
 \* operations and request errors alike), unless the hook answers itself.
-StreamIs200 == (Done /\ executed /\ fmt = "sse") => (status = 200 /\ ctype = "sse")
+StreamIs200 == (Done /\ executed /\ fmt = "sse" /\ seen.outcome /= "refused")
+                  => (status = 200 /\ ctype = "sse")
 \* A stream is sent only to a client that listed text/event-stream at least
 \* as high as the GraphQL JSON types, with streams on.
 StreamRespectsAccept == (Done /\ ctype = "sse") => (SseQ > 0 /\ SseQ >= MaxQ)
@@ -529,4 +560,14 @@ ProbePersistedMutationOverPost == ~(Done /\ executed /\ seen.carries = "id" /\ s
 ProbeApqRetryStreams == ~(Done /\ ApqRetry /\ ctype = "sse")
 ProbeApqRetryUnderMultipart == ~(Done /\ ApqRetry /\ fmt = "multipart" /\ status = 200)
 ProbeCustomResolver == ~(Done /\ executed /\ Safe /\ in.persisted = "custom" /\ seen.carries = "id")
+\* The operation guard (OpenEnv only: in the closed environment the
+\* decode-time check sees every mutation a GET can select).
+ProbeLateRefusal == ~(Done /\ seen.outcome = "refused" /\ in.entry = "service" /\ fmt = "gql")
+ProbeLateRefusalExtractor == ~(Done /\ seen.outcome = "refused" /\ in.entry = "extractor")
+ProbeLateRefusalHead == ~(Done /\ seen.outcome = "refused" /\ in.method = "HEAD")
+ProbeLateRefusalStream == ~(Done /\ seen.outcome = "refused" /\ fmt = "sse")
+ProbeLateRefusalMultipart == ~(Done /\ seen.outcome = "refused" /\ fmt = "multipart")
+ProbeLateRefusalCustom == ~(Done /\ seen.outcome = "refused" /\ in.persisted = "custom")
+ProbeSubscriptionStreamsOverGet ==
+    ~(Done /\ Safe /\ ctype = "sse" /\ seen.operation = "subscription" /\ seen.carries = "id")
 =============================================================================

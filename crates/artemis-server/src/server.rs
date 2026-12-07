@@ -5,8 +5,8 @@ use std::sync::{Arc, OnceLock};
 
 use artemis_core::persisted::ServerPersistedResolution;
 use artemis_core::{
-    DocumentCache, ExecutionRequest, ExecutionResponse, Instrumentation, OrderedMap,
-    PersistedOperations, RequestData, Schema, Value, execute,
+    DocumentCache, ExecutionRequest, ExecutionResponse, Instrumentation, OperationTypes,
+    OrderedMap, PersistedOperations, RequestData, Schema, Value, execute,
 };
 use artemis_federation::SubgraphMetadata;
 
@@ -43,6 +43,19 @@ pub struct Request {
     pub extensions: OrderedMap<String, Value>,
     /// Request-scoped injected values (see [`crate::Ctx::data`]).
     pub data: RequestData,
+    /// The operation types this request may run (default
+    /// [`OperationTypes::ALL`]): an operation of another type is refused
+    /// before it is validated or executed, with a request error coded
+    /// [`artemis_core::OPERATION_NOT_ALLOWED_CODE`], on every entry point
+    /// ([`Server::execute`], [`Server::subscribe`],
+    /// [`Server::execute_incremental`]) and whatever resolved the document
+    /// (`query` text, persisted operations, an instrumentation, a cache).
+    /// See [`ExecutionRequest::allowed_operations`].
+    ///
+    /// A transport sets it for requests that must not change state:
+    /// `artemis-axum` allows only queries and subscriptions over GET and
+    /// HEAD (`OperationTypes::ALL.without(OperationTypes::MUTATION)`).
+    pub allowed_operations: OperationTypes,
 }
 
 impl Request {
@@ -55,6 +68,7 @@ impl Request {
             variables: OrderedMap::new(),
             extensions: OrderedMap::new(),
             data: RequestData::new(),
+            allowed_operations: OperationTypes::ALL,
         }
     }
 
@@ -98,6 +112,13 @@ impl Request {
     /// Attach an already shared request-scoped value.
     pub fn data_arc<T: Send + Sync + 'static>(mut self, value: Arc<T>) -> Self {
         self.data.insert_arc(value);
+        self
+    }
+
+    /// Set the operation types this request may run (see
+    /// [`Request::allowed_operations`]).
+    pub fn allowed_operations(mut self, allowed: OperationTypes) -> Self {
+        self.allowed_operations = allowed;
         self
     }
 }
@@ -391,6 +412,7 @@ impl Server {
             variables,
             extensions,
             mut data,
+            allowed_operations,
         } = request;
         let shared = &self.inner.shared;
         let has_loaders = !shared.loaders.is_empty();
@@ -410,6 +432,7 @@ impl Server {
         }
         exec.data = data;
         exec.max_depth = self.inner.max_depth;
+        exec.allowed_operations = allowed_operations;
         match instrumentations {
             ExecInstrumentations::ServerDefault => {
                 if let Some(insts) = &self.inner.instrumentations {
@@ -486,10 +509,13 @@ impl Server {
         self.inner.persisted_operations.as_ref()
     }
 
-    /// `true` if built-in persisted operations or a custom `REQUEST`-phase
-    /// [`Instrumentation`] is installed and can resolve a request with no
-    /// `query` text (such as an APQ hash or `documentId`). Federated tracing
-    /// does not count: it never resolves one.
+    /// `true` if some installed hook can resolve a request with no `query`
+    /// text (such as an APQ hash or `documentId`): built-in persisted
+    /// operations that look requests up (APQ or a trusted store), or an
+    /// [`Instrumentation`] whose
+    /// [`supplies_documents`](Instrumentation::supplies_documents) is
+    /// `true`. A hook that only observes requests (federated tracing,
+    /// OpenTelemetry) does not count.
     ///
     /// Transports answer a request without `query` text with
     /// [`artemis_core::persisted_query_not_supported_response`] when this is

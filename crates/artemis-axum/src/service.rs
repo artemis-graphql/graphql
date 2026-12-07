@@ -451,6 +451,10 @@ impl GraphQL {
         };
         let stage = Stage::Decoded(delivery);
         let mut request = self.attach_federated_trace(&parts.headers, params.into_request());
+        // GET and HEAD may not run a mutation: the server refuses one it
+        // resolves after the check above could see it (a persisted
+        // operation registered since, a custom resolver).
+        method.restrict(&mut request);
         let hooked = match &self.context {
             None => Ok(request),
             Some(ContextHook::Sync(hook)) => hook(&parts, request),
@@ -461,6 +465,8 @@ impl GraphQL {
             Ok(r) => request = r,
             Err(response) => return response,
         }
+        // Again after the hook, which may have replaced the request.
+        method.restrict(&mut request);
         self.execute_stage(stage, request).await
     }
 
@@ -477,12 +483,7 @@ impl GraphQL {
                 } else {
                     self.server.execute(request).await
                 };
-                match stage.on(Event::Executed(Outcome::of(&response))) {
-                    Stage::Done(reply @ Reply::Executed { .. }) => {
-                        crate::response::reply_response(reply, &response)
-                    }
-                    stage => unreachable!("after execution: {stage:?}"),
-                }
+                finish_executed(stage.on(Event::of_response(&response)), &response)
             }
             #[cfg(feature = "sse")]
             Stage::Executing(Delivery::EventStream) => {
@@ -493,6 +494,11 @@ impl GraphQL {
                 } else {
                     match self.server.subscribe(request).await {
                         Ok(stream) => stream,
+                        // A GET's mutation, refused by the server: `405`, as
+                        // the decode-time check answers it, not an event.
+                        Err(response) if Event::of_response(&response) == Event::Refused => {
+                            return finish_executed(stage.on(Event::Refused), &response);
+                        }
                         Err(response) => artemis_server::ResponseStream::once(response),
                     }
                 };
@@ -520,16 +526,13 @@ impl GraphQL {
                     },
                     // A request error has no payloads: one GraphQL response.
                     Err(response) => {
-                        let outcome = match Outcome::of(&response) {
-                            Outcome::Data => Outcome::RequestError,
-                            outcome => outcome,
-                        };
-                        match stage.on(Event::Executed(outcome)) {
-                            Stage::Done(reply @ Reply::Executed { .. }) => {
-                                crate::response::reply_response(reply, &response)
+                        let event = match Event::of_response(&response) {
+                            Event::Executed(Outcome::Data) => {
+                                Event::Executed(Outcome::RequestError)
                             }
-                            stage => unreachable!("after executing: {stage:?}"),
-                        }
+                            event => event,
+                        };
+                        finish_executed(stage.on(event), &response)
                     }
                 }
             }
@@ -600,6 +603,22 @@ impl GraphQL {
             }
         }
         Ok(joined.map_or(first, Bytes::from))
+    }
+}
+
+/// The response for the stage an executed (or refused) request finished
+/// in: the GraphQL response as its reply says, or, for the server's refusal
+/// of a GET's mutation, the decode-time check's `405` (the same status,
+/// `Allow`, media type and body).
+fn finish_executed(stage: Stage, response: &artemis_server::Response) -> Response {
+    match stage {
+        Stage::Done(reply @ Reply::Executed { .. }) => {
+            crate::response::reply_response(reply, response)
+        }
+        Stage::Done(Reply::Rejected(Failure::MutationOverGet)) => {
+            crate::extract::mutation_over_get().into_response()
+        }
+        stage => unreachable!("after execution: {stage:?}"),
     }
 }
 

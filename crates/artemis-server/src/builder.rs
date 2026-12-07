@@ -13,8 +13,8 @@ use std::sync::Arc;
 use artemis_core::incremental::ListStreamResolver;
 use artemis_core::{
     ApqConfig, DEFAULT_MAX_DEPTH, DocumentCache, DocumentCacheConfig, FieldResolver,
-    FnTypeResolver, Instrumentation, InstrumentationPhases, PersistedOperations, RequestData,
-    ResolveContext, ResolveFuture, ResolverRegistry, ScalarCoercer, Schema, SchemaBuilder, Stream,
+    FnTypeResolver, Instrumentation, PersistedOperations, RequestData, ResolveContext,
+    ResolveFuture, ResolverRegistry, ScalarCoercer, Schema, SchemaBuilder, Stream,
     SubscriptionResolver, TrustedOperationsConfig, TypeDef, TypeResolver, Value, is_builtin_scalar,
     is_introspection_type,
 };
@@ -38,7 +38,9 @@ use crate::lifecycle::{
     decide_federation, transition,
 };
 use crate::loaders::{LoaderFactory, LoaderKey, LoaderLookup, LoaderType};
-use crate::pipeline::{PersistedDecision, TrustedSetting, UserHooks, assemble, decide_persisted};
+use crate::pipeline::{
+    PersistedDecision, PersistedHooks, TrustedSetting, UserHooks, assemble, decide_persisted,
+};
 use crate::registration::Registration;
 use crate::resolver::{AsyncFn, PropertyResolver, SyncFn, TryAsyncFn};
 use crate::scalar::FnScalar;
@@ -2119,22 +2121,11 @@ impl ServerBuilder {
             DocumentCacheSetting::Config(cfg) => Some(Arc::new(DocumentCache::with_config(cfg))),
             DocumentCacheSetting::Shared(cache) => Some(cache),
         };
-        let user_hooks = if self.instrumentations.is_empty() {
-            UserHooks::None
-        } else if self
-            .instrumentations
-            .iter()
-            .any(|inst| inst.phases().contains(InstrumentationPhases::REQUEST))
-        {
-            UserHooks::Request
-        } else {
-            UserHooks::Observing
-        };
         let pipeline = assemble(
             self.federated_tracing.is_some(),
-            persisted_operations.is_some(),
+            PersistedHooks::of(persisted_operations.as_deref()),
             document_cache.is_some(),
-            user_hooks,
+            UserHooks::of(&self.instrumentations),
         );
         // The list `pipeline` describes, outermost first.
         let extra = usize::from(self.federated_tracing.is_some())

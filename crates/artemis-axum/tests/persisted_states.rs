@@ -1,9 +1,11 @@
 //! Regression tests for the findings of `spec/HttpRequest.tla`'s persisted
 //! operations rows (`spec/README.md`, "Persisted operations"): each test
 //! drives the real transport through the counterexample the model checker
-//! printed. P-1 to P-3 failed before the fix; the two `#[ignore]`d tests
-//! reproduce the open findings (O-1, O-2) whose fix belongs to
-//! `artemis-server` / `artemis-core` (see `docs/known-limitations.md`).
+//! printed. P-1 to P-3 failed before the fix. O-1 and O-2, found by the
+//! same model, needed the server's help: they were `#[ignore]`d until the
+//! request carried the operation types a GET may run
+//! (`Request::allowed_operations`) and the executor refused a mutation
+//! after selecting it. Both failed before that fix.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -240,13 +242,13 @@ async fn the_extractor_refuses_an_apq_mutation_over_get() {
     assert_eq!(bumps.load(Ordering::SeqCst), 1, "the mutation ran over GET");
 }
 
-/// O-1 (open, `artemis-server`): the GET mutation check peeks the APQ
-/// cache when the request is decoded and the server resolves the hash
-/// again when it executes. A hash that is registered in between (here
-/// while an async context hook awaits; in production by a concurrent POST)
-/// is a mutation executed over GET.
+/// O-1: the GET mutation check peeks the APQ cache when the request is
+/// decoded and the server resolves the hash again when it executes. A hash
+/// that is registered in between (here while an async context hook awaits;
+/// in production by a concurrent POST, see `tests/get_mutation_race.rs`)
+/// was a mutation executed over GET. Now the server refuses it, and the
+/// answer is the decode-time check's.
 #[tokio::test]
-#[ignore = "open finding O-1: needs an execution-time operation-type guard in artemis-server"]
 async fn a_mutation_registered_between_the_check_and_execution_is_not_run_over_get() {
     let bumps = Arc::new(AtomicUsize::new(0));
     let server = builder(&bumps)
@@ -284,14 +286,14 @@ async fn a_mutation_registered_between_the_check_and_execution_is_not_run_over_g
         "{status} {}",
         body.to_json_string()
     );
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
 }
 
-/// O-2 (open, `artemis-server` / `artemis-core`): a custom `REQUEST`-phase
-/// instrumentation that resolves `documentId` itself (what
-/// `Server::handles_persisted_requests` advertises) is opaque to the
-/// transport's GET check, which can only peek the built-in store.
+/// O-2: a custom `REQUEST`-phase instrumentation that resolves `documentId`
+/// itself (what `Server::handles_persisted_requests` advertises) is opaque
+/// to the transport's GET check, which can only peek the built-in store.
+/// It used to run the mutation; now the server refuses it.
 #[tokio::test]
-#[ignore = "open finding O-2: needs an execution-time operation-type guard in artemis-server"]
 async fn a_custom_resolver_does_not_run_a_mutation_over_get() {
     use artemis_core::{Instrumentation, InstrumentationPhases, RequestAction, RequestContext};
 
@@ -299,6 +301,9 @@ async fn a_custom_resolver_does_not_run_a_mutation_over_get() {
     impl Instrumentation for Resolver {
         fn phases(&self) -> InstrumentationPhases {
             InstrumentationPhases::REQUEST
+        }
+        fn supplies_documents(&self) -> bool {
+            true
         }
         fn on_request_start(&self, ctx: &mut RequestContext<'_>) -> RequestAction {
             if ctx.document_id() == Some("bump-op") {
@@ -319,6 +324,7 @@ async fn a_custom_resolver_does_not_run_a_mutation_over_get() {
         "{status} {}",
         body.to_json_string()
     );
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
 }
 
 /// The WebSocket transport applies the same rule as HTTP

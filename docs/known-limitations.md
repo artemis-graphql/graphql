@@ -111,15 +111,11 @@ repository rather than run as published. Read them with this page in mind.
   both the mutation check and execution (#20, #22, #29). For the same reason,
   the `GraphQLRequest` extractor cannot inspect the server's
   persisted-operation store during `FromRequest`: it checks a GET naming a
-  persisted operation in `GraphQLRequest::execute` instead (`405`), so a
-  handler that executes `into_parts()` itself must check it itself.
-- A persisted mutation can still be executed over GET in two ways the
-  transport cannot see (`crates/artemis-axum/spec/README.md`, O-1, O-2):
-  an APQ hash (or a custom `OperationStore` entry) registered between the
-  GET's check and execution, and a custom `REQUEST`-phase instrumentation
-  that resolves the document itself. Closing them needs an execution-time
-  operation-type guard in `artemis-server`. Two `#[ignore]`d tests in
-  `crates/artemis-axum/tests/persisted_states.rs` reproduce them.
+  persisted operation in `GraphQLRequest::execute` instead (`405`). A
+  handler that executes `into_parts()` itself is still covered: the
+  request carries `Request::allowed_operations` without mutations, and the
+  server refuses a mutation at execution (`OPERATION_NOT_ALLOWED`; turn the
+  response into a `GraphQLResponse` to send the `405`).
 - An APQ retry signal to a request that negotiated `multipart/mixed` is
   `200` labelled `application/graphql-response+json`, which the client may
   not have listed: "200 in the negotiated media type" has no JSON type to
@@ -144,12 +140,11 @@ repository rather than run as published. Read them with this page in mind.
   checked on the real server for five configurations and one script of 21
   requests, not exhaustively. On the fast path, a cold manifest entry or a
   custom `OperationStore` source used to run the decision twice (P-2,
-  fixed in #64: the decision is carried to the hook). A caller's
-  `REQUEST`-phase instrumentation that only observes (such as the
-  OpenTelemetry one) makes `Server::handles_persisted_requests` true:
-  `Instrumentation::supplies_documents` (#64) can now say whether a hook
-  resolves requests without `query` text, but the server does not use it
-  yet.
+  fixed in #64: the decision is carried to the hook).
+  `Server::handles_persisted_requests` trusts each instrumentation's
+  `Instrumentation::supplies_documents`: a hook that resolves requests
+  without `query` text but does not say so gets
+  `PERSISTED_QUERY_NOT_SUPPORTED` from the transports instead.
   A resolver's `Ctx::request_extensions` sees the request's `extensions` as
   sent, not as a `REQUEST` hook rewrote them with
   `RequestContext::extensions_mut` (`ResolveContext` does not expose the
