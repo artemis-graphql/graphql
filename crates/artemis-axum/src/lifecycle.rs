@@ -150,6 +150,66 @@ pub(crate) enum Selection {
     Failed(Failure),
 }
 
+/// What an executed request's response is, for the status code and
+/// headers it is sent with: the one classification of its errors
+/// ([`Outcome::of`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    /// The result has `data`.
+    Data,
+    /// A request error (no `data`).
+    RequestError,
+    /// An APQ retry signal: `PERSISTED_QUERY_NOT_FOUND` (register the
+    /// query) or `PERSISTED_QUERY_NOT_SUPPORTED` (send the full query).
+    /// Apollo Server and Apollo Router send it as `200` with
+    /// `Cache-Control: private, no-cache, must-revalidate`, so client and
+    /// router retry logic sees it (a request error, which the
+    /// GraphQL-over-HTTP draft would make `4xx`: see `spec/README.md`).
+    PersistedRetry,
+    /// A trusted-store miss, `PERSISTED_QUERY_NOT_IN_LIST`: a request
+    /// error (`400`) that must not be cached either.
+    PersistedNotInList,
+}
+
+impl Outcome {
+    /// Classify `response` in one pass over its errors: `data` wins; an
+    /// APQ retry code anywhere wins over a not-in-list code anywhere.
+    pub(crate) fn of(response: &artemis_server::Response) -> Self {
+        use artemis_core::{
+            PERSISTED_QUERY_NOT_FOUND_CODE, PERSISTED_QUERY_NOT_IN_LIST_CODE,
+            PERSISTED_QUERY_NOT_SUPPORTED_CODE, Value,
+        };
+        if response.data.is_some() {
+            return Self::Data;
+        }
+        let mut outcome = Self::RequestError;
+        for error in &response.errors {
+            match error.extensions.get("code").and_then(Value::as_str) {
+                Some(PERSISTED_QUERY_NOT_FOUND_CODE | PERSISTED_QUERY_NOT_SUPPORTED_CODE) => {
+                    return Self::PersistedRetry;
+                }
+                Some(PERSISTED_QUERY_NOT_IN_LIST_CODE) => outcome = Self::PersistedNotInList,
+                _ => {}
+            }
+        }
+        outcome
+    }
+
+    /// The outcome of a result with or without `data` and no persisted
+    /// operation error.
+    pub(crate) const fn from_has_data(has_data: bool) -> Self {
+        if has_data {
+            Self::Data
+        } else {
+            Self::RequestError
+        }
+    }
+}
+
+/// `Cache-Control` of a persisted-operation error (Apollo Server and
+/// Apollo Router send the same).
+pub(crate) const PERSISTED_ERROR_CACHE_CONTROL: &str = "private, no-cache, must-revalidate";
+
 /// What is sent. Terminal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Reply {
@@ -162,7 +222,7 @@ pub(crate) enum Reply {
     /// The executed GraphQL response.
     Executed {
         format: ResponseFormat,
-        has_data: bool,
+        outcome: Outcome,
     },
     /// An event stream, `200 text/event-stream`: the operation's responses
     /// as `next` events, then `complete` — a request error too, as one
@@ -176,16 +236,21 @@ pub(crate) enum Reply {
 impl Reply {
     /// The status code (§5.4): a result with `data` is `200` (it MUST be
     /// 2xx; see `spec/README.md` on `294`), one without is a request error
-    /// and MUST be 4xx under every media type, `400` here.
+    /// and MUST be 4xx under every media type, `400` here, except the APQ
+    /// retry signal, `200` as Apollo sends it ([`Outcome::PersistedRetry`]).
     /// `None` for [`Reply::Hook`] (the hook's own).
     pub(crate) const fn status(self) -> Option<StatusCode> {
         match self {
             Self::Page
             | Self::EventStream
             | Self::Multipart
-            | Self::Executed { has_data: true, .. } => Some(StatusCode::OK),
+            | Self::Executed {
+                outcome: Outcome::Data | Outcome::PersistedRetry,
+                ..
+            } => Some(StatusCode::OK),
             Self::Executed {
-                has_data: false, ..
+                outcome: Outcome::RequestError | Outcome::PersistedNotInList,
+                ..
             } => Some(StatusCode::BAD_REQUEST),
             Self::Rejected(failure) => Some(failure.status()),
             Self::Hook => None,
@@ -200,10 +265,11 @@ impl Reply {
         match self {
             Self::Executed {
                 format,
-                has_data: true,
+                outcome: Outcome::Data | Outcome::PersistedRetry,
             } => Some(format),
             Self::Executed {
-                has_data: false, ..
+                outcome: Outcome::RequestError | Outcome::PersistedNotInList,
+                ..
             } => Some(ResponseFormat::GraphQLResponseJson),
             Self::Rejected(failure) => Some(failure.format()),
             Self::Page | Self::EventStream | Self::Multipart | Self::Hook => None,
@@ -214,6 +280,18 @@ impl Reply {
     pub(crate) const fn allow(self) -> Option<&'static str> {
         match self {
             Self::Rejected(failure) => failure.allow(),
+            _ => None,
+        }
+    }
+
+    /// The `Cache-Control` header: persisted-operation errors must not be
+    /// cached (a later request with the same hash or id may succeed).
+    pub(crate) const fn cache_control(self) -> Option<&'static str> {
+        match self {
+            Self::Executed {
+                outcome: Outcome::PersistedRetry | Outcome::PersistedNotInList,
+                ..
+            } => Some(PERSISTED_ERROR_CACHE_CONTROL),
             _ => None,
         }
     }
@@ -254,8 +332,9 @@ pub(crate) enum Event {
     BodyDecoded(Result<(), Failure>),
     /// From `Decoded`: whether the context hook (if any) accepted it.
     Context(bool),
-    /// From `Executing` a single response: whether it has `data`.
-    Executed { has_data: bool },
+    /// From `Executing` a single response (or a multipart request's
+    /// request error): what the response is.
+    Executed(Outcome),
     /// From `Executing` an event stream: the response stream (or the
     /// request error in its place) is ready to send. From `Executing` a
     /// multipart response: the payload stream is ready to send.
@@ -300,18 +379,23 @@ pub(crate) const fn transition(stage: Stage, event: Event) -> Option<Stage> {
         }
         (S::Decoded(f), E::Context(true)) => S::Executing(f),
         (S::Decoded(_), E::Context(false)) => S::Done(Reply::Hook),
-        (S::Executing(Delivery::Single(format)), E::Executed { has_data }) => {
-            S::Done(Reply::Executed { format, has_data })
+        (S::Executing(Delivery::Single(format)), E::Executed(outcome)) => {
+            S::Done(Reply::Executed { format, outcome })
         }
         (S::Executing(Delivery::EventStream), E::Streamed) => S::Done(Reply::EventStream),
         (S::Executing(Delivery::Multipart), E::Streamed) => S::Done(Reply::Multipart),
         // A request error: one GraphQL response (it has no payloads).
-        (S::Executing(Delivery::Multipart), E::Executed { has_data: false }) => {
-            S::Done(Reply::Executed {
-                format: ResponseFormat::GraphQLResponseJson,
-                has_data: false,
-            })
-        }
+        (
+            S::Executing(Delivery::Multipart),
+            E::Executed(
+                outcome @ (Outcome::RequestError
+                | Outcome::PersistedRetry
+                | Outcome::PersistedNotInList),
+            ),
+        ) => S::Done(Reply::Executed {
+            format: ResponseFormat::GraphQLResponseJson,
+            outcome,
+        }),
         _ => return None,
     })
 }
@@ -747,11 +831,20 @@ mod tests {
         ];
         r.extend(failures().map(Reply::Rejected));
         for format in formats() {
-            for has_data in [false, true] {
-                r.push(Reply::Executed { format, has_data });
+            for outcome in outcomes() {
+                r.push(Reply::Executed { format, outcome });
             }
         }
         r
+    }
+
+    fn outcomes() -> [Outcome; 4] {
+        [
+            Outcome::Data,
+            Outcome::RequestError,
+            Outcome::PersistedRetry,
+            Outcome::PersistedNotInList,
+        ]
     }
 
     fn stages() -> Vec<Stage> {
@@ -780,12 +873,11 @@ mod tests {
             Event::BodyDecoded(Ok(())),
             Event::Context(true),
             Event::Context(false),
-            Event::Executed { has_data: true },
-            Event::Executed { has_data: false },
             Event::Negotiated(Negotiation::EventStream),
             Event::Negotiated(Negotiation::Multipart),
             Event::Streamed,
         ];
+        e.extend(outcomes().map(Event::Executed));
         e.extend(formats().map(|f| Event::Negotiated(Negotiation::Format(f))));
         e.extend(failures().map(|f| Event::QueryDecoded(Selection::Failed(f))));
         e.extend(failures().map(|f| Event::BodyDecoded(Err(f))));
@@ -847,18 +939,20 @@ mod tests {
                     }
                 }
                 // Execute
-                (S::Executing(Delivery::Single(format)), E::Executed { has_data }) => {
-                    done(Reply::Executed { format, has_data })
+                (S::Executing(Delivery::Single(format)), E::Executed(outcome)) => {
+                    done(Reply::Executed { format, outcome })
                 }
                 // Stream
                 (S::Executing(Delivery::EventStream), E::Streamed) => done(Reply::EventStream),
                 // Multipart: the payload stream, or a request error as one
                 // GraphQL response.
                 (S::Executing(Delivery::Multipart), E::Streamed) => done(Reply::Multipart),
-                (S::Executing(Delivery::Multipart), E::Executed { has_data: false }) => {
+                (S::Executing(Delivery::Multipart), E::Executed(outcome))
+                    if outcome != Outcome::Data =>
+                {
                     done(Reply::Executed {
                         format: Gql,
-                        has_data: false,
+                        outcome,
                     })
                 }
                 _ => None,
@@ -871,52 +965,135 @@ mod tests {
                 defined += usize::from(spec(s, e).is_some());
             }
         }
-        assert_eq!(stages().len(), 37);
-        assert_eq!(events().len(), 28);
+        assert_eq!(stages().len(), 41);
+        assert_eq!(events().len(), 30);
         assert_eq!(
             defined,
-            5 * 3 + 1 + 2 * (8 + 2 + 7 + 2 + 2) + (8 + 2 + 7 + 2 + 1) + (8 + 2 + 7 + 2 + 2)
+            5 * 3 + 1 + 2 * (8 + 2 + 7 + 2 + 4) + (8 + 2 + 7 + 2 + 1) + (8 + 2 + 7 + 2 + 4)
         );
     }
 
-    /// `Respond` in `spec/HttpRequest.tla`: status, media type and `Allow`
-    /// for every reply.
+    /// `Respond` and `CacheOf` in `spec/HttpRequest.tla`: status, media
+    /// type, `Allow` and `Cache-Control` for every reply.
     #[test]
     fn reply_table_agrees_with_the_model() {
+        use Outcome::{
+            Data, PersistedNotInList as NotInList, PersistedRetry as Retry, RequestError,
+        };
         use StatusCode as C;
         type Row = (
             Reply,
             Option<C>,
             Option<ResponseFormat>,
             Option<&'static str>,
+            Option<&'static str>,
         );
+        const NC: Option<&str> = Some(PERSISTED_ERROR_CACHE_CONTROL);
         #[rustfmt::skip]
-        let rows: [Row; 16] = [
-            (Reply::Page,                                    Some(C::OK),                     None,      None),
-            (Reply::EventStream,                             Some(C::OK),                     None,      None),
-            (Reply::Multipart,                               Some(C::OK),                     None,      None),
-            (Reply::Hook,                                    None,                            None,      None),
-            (Reply::Rejected(Failure::NotAcceptable),        Some(C::NOT_ACCEPTABLE),         Some(Json), None),
-            (Reply::Rejected(Failure::MethodNotAllowed),     Some(C::METHOD_NOT_ALLOWED),     Some(Gql), Some("GET, HEAD, POST")),
-            (Reply::Rejected(Failure::MutationOverGet),      Some(C::METHOD_NOT_ALLOWED),     Some(Gql), Some("POST")),
-            (Reply::Rejected(Failure::UnsupportedMediaType), Some(C::UNSUPPORTED_MEDIA_TYPE), Some(Gql), None),
-            (Reply::Rejected(Failure::PayloadTooLarge),      Some(C::PAYLOAD_TOO_LARGE),      Some(Gql), None),
-            (Reply::Rejected(Failure::BadRequest),           Some(C::BAD_REQUEST),            Some(Gql), None),
-            (Reply::Executed { format: Gql,  has_data: true  }, Some(C::OK),          Some(Gql),  None),
-            (Reply::Executed { format: Gql,  has_data: false }, Some(C::BAD_REQUEST), Some(Gql),  None),
-            (Reply::Executed { format: Json, has_data: true  }, Some(C::OK),          Some(Json), None),
-            (Reply::Executed { format: Json, has_data: false }, Some(C::BAD_REQUEST), Some(Gql),  None),
+        let rows: [Row; 18] = [
+            (Reply::Page,                                    Some(C::OK),                     None,      None, None),
+            (Reply::EventStream,                             Some(C::OK),                     None,      None, None),
+            (Reply::Multipart,                               Some(C::OK),                     None,      None, None),
+            (Reply::Hook,                                    None,                            None,      None, None),
+            (Reply::Rejected(Failure::NotAcceptable),        Some(C::NOT_ACCEPTABLE),         Some(Json), None, None),
+            (Reply::Rejected(Failure::MethodNotAllowed),     Some(C::METHOD_NOT_ALLOWED),     Some(Gql), Some("GET, HEAD, POST"), None),
+            (Reply::Rejected(Failure::MutationOverGet),      Some(C::METHOD_NOT_ALLOWED),     Some(Gql), Some("POST"), None),
+            (Reply::Rejected(Failure::UnsupportedMediaType), Some(C::UNSUPPORTED_MEDIA_TYPE), Some(Gql), None, None),
+            (Reply::Rejected(Failure::PayloadTooLarge),      Some(C::PAYLOAD_TOO_LARGE),      Some(Gql), None, None),
+            (Reply::Rejected(Failure::BadRequest),           Some(C::BAD_REQUEST),            Some(Gql), None, None),
             // Every 2xx GraphQL body is in the negotiated type, every
             // other one in application/graphql-response+json (but 406).
-            (Reply::Executed { format: Json, has_data: true  }, Some(C::OK),          Some(Json), None),
-            (Reply::Executed { format: Gql,  has_data: true  }, Some(C::OK),          Some(Gql),  None),
+            (Reply::Executed { format: Gql,  outcome: Data },         Some(C::OK),          Some(Gql),  None, None),
+            (Reply::Executed { format: Gql,  outcome: RequestError }, Some(C::BAD_REQUEST), Some(Gql),  None, None),
+            (Reply::Executed { format: Gql,  outcome: Retry },        Some(C::OK),          Some(Gql),  None, NC),
+            (Reply::Executed { format: Gql,  outcome: NotInList },    Some(C::BAD_REQUEST), Some(Gql),  None, NC),
+            (Reply::Executed { format: Json, outcome: Data },         Some(C::OK),          Some(Json), None, None),
+            (Reply::Executed { format: Json, outcome: RequestError }, Some(C::BAD_REQUEST), Some(Gql),  None, None),
+            (Reply::Executed { format: Json, outcome: Retry },        Some(C::OK),          Some(Json), None, NC),
+            (Reply::Executed { format: Json, outcome: NotInList },    Some(C::BAD_REQUEST), Some(Gql),  None, NC),
         ];
-        for (reply, status, format, allow) in rows {
+        for (reply, status, format, allow, cache) in rows {
             assert_eq!(reply.status(), status, "{reply:?}");
             assert_eq!(reply.format(), format, "{reply:?}");
             assert_eq!(reply.allow(), allow, "{reply:?}");
+            assert_eq!(reply.cache_control(), cache, "{reply:?}");
         }
-        assert_eq!(replies().len(), 14);
+        assert_eq!(replies().len(), rows.len());
+    }
+
+    /// `Outcome::of` classifies a response by its errors exactly as PR
+    /// #53's three scans did (`data` wins; any retry code, then any
+    /// not-in-list code), for every sequence of up to three error codes.
+    #[test]
+    fn outcome_agrees_with_the_three_scans_on_every_error_sequence() {
+        use artemis_core::{
+            GraphQLError, PERSISTED_QUERY_NOT_FOUND_CODE, PERSISTED_QUERY_NOT_IN_LIST_CODE,
+            PERSISTED_QUERY_NOT_SUPPORTED_CODE, Value,
+        };
+        let codes = [
+            None,
+            Some("OTHER"),
+            Some(PERSISTED_QUERY_NOT_FOUND_CODE),
+            Some(PERSISTED_QUERY_NOT_SUPPORTED_CODE),
+            Some(PERSISTED_QUERY_NOT_IN_LIST_CODE),
+        ];
+        let error = |code: Option<&str>| {
+            let mut e = GraphQLError::new("e");
+            if let Some(code) = code {
+                e.extensions
+                    .insert("code".to_owned(), Value::String(code.to_owned()));
+            }
+            e
+        };
+        let mut sequences: Vec<Vec<Option<&str>>> = vec![vec![]];
+        for len in 1..=3 {
+            let mut next = Vec::new();
+            for seq in sequences.iter().filter(|s| s.len() == len - 1) {
+                for c in codes {
+                    let mut s = seq.clone();
+                    s.push(c);
+                    next.push(s);
+                }
+            }
+            sequences.extend(next);
+        }
+        for seq in &sequences {
+            for has_data in [false, true] {
+                let mut response =
+                    artemis_server::Response::from_errors(seq.iter().map(|c| error(*c)).collect());
+                if has_data {
+                    response.data = Some(Value::Null);
+                }
+                let any = |set: &[&str]| {
+                    !has_data && seq.iter().any(|c| c.is_some_and(|c| set.contains(&c)))
+                };
+                let retry = any(&[
+                    PERSISTED_QUERY_NOT_FOUND_CODE,
+                    PERSISTED_QUERY_NOT_SUPPORTED_CODE,
+                ]);
+                let no_cache = any(&[
+                    PERSISTED_QUERY_NOT_FOUND_CODE,
+                    PERSISTED_QUERY_NOT_SUPPORTED_CODE,
+                    PERSISTED_QUERY_NOT_IN_LIST_CODE,
+                ]);
+                let reply = Reply::Executed {
+                    format: Json,
+                    outcome: Outcome::of(&response),
+                };
+                let status = if retry {
+                    StatusCode::OK
+                } else {
+                    Json.status_for(has_data)
+                };
+                assert_eq!(reply.status(), Some(status), "{seq:?} {has_data}");
+                assert_eq!(
+                    reply.cache_control().is_some(),
+                    no_cache,
+                    "{seq:?} {has_data}"
+                );
+            }
+        }
+        assert_eq!(sequences.len(), 1 + 5 + 25 + 125);
     }
 
     /// `Decide` in `spec/Negotiation.tla` for every row: each of the seven

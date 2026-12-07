@@ -54,7 +54,7 @@ impl ResponseFormat {
     pub const fn status_for(self, has_data: bool) -> http::StatusCode {
         let reply = crate::lifecycle::Reply::Executed {
             format: self,
-            has_data,
+            outcome: crate::lifecycle::Outcome::from_has_data(has_data),
         };
         match reply.status() {
             Some(status) => status,

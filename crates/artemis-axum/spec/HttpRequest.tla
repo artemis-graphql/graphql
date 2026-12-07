@@ -15,16 +15,19 @@
 \*     Done(Rejected(MethodNotAllowed)) (other methods)
 \*   DecodingQuery(f) --QueryDecoded(query | mutation | failed)-->
 \*     Decoded(f) | Done(Rejected(MutationOverGet)) | Done(Rejected(failure))
+\*     (the extractor sends it for a persisted GET only in
+\*     GraphQLRequest::execute, once it has the server: ResolveAtExecute)
 \*   CheckingContentType(f) --ContentType(ok)--> ReadingBody(f) |
 \*     Done(Rejected(UnsupportedMediaType))
 \*   ReadingBody(f) --BodyDecoded(ok | failure)--> Decoded(f) | Done(Rejected(failure))
 \*   Decoded(f) --Context(ok)--> Executing(f) | Done(Hook)
-\*   Executing(Single(f)) --Executed(hasData)--> Done(Executed(f, hasData))
+\*   Executing(Single(f)) --Executed(outcome)--> Done(Executed(f, outcome))
 \*   Executing(EventStream) --Streamed--> Done(EventStream)
 \*   Executing(Multipart) --Streamed--> Done(Multipart)
-\*   Executing(Multipart) --Executed(no data)--> Done(Executed(gql, no data))
+\*   Executing(Multipart) --Executed(outcome /= data)--> Done(Executed(gql, outcome))
 \* and what is sent is decided by one table on the final `Reply`
-\* (`Reply::status`, `Reply::format`, `Reply::allow`; Respond below).
+\* (`Reply::status`, `Reply::format`, `Reply::allow`, `Reply::cache_control`;
+\* Respond below).
 \* Pinned by lifecycle::tests::transition_agrees_with_the_model_on_every_pair
 \* (all 37 x 28 (Stage, Event) pairs) and
 \* lifecycle::tests::reply_table_agrees_with_the_model (every Reply). The
@@ -33,8 +36,34 @@
 \*
 \* One request is modelled: the service holds no mutable state shared
 \* between requests (`poll_ready` is always ready, `call` clones Arc'd
-\* configuration), so requests do not interact.
+\* configuration), so requests do not interact. The server does: since
+\* PR #53 a request may name its document by a persisted identifier
+\* (`documentId`, or `extensions.persistedQuery` with no `query`) that the
+\* server resolves from its store (APQ cache, trusted manifest, a custom
+\* store or a custom REQUEST-phase instrumentation) when it executes. The
+\* store is the environment: what a GET's check peeks when the request is
+\* decoded (`seen.peeked`) and what execution resolves (`seen.operation`)
+\* are chosen separately; they agree unless `OpenEnv` lets the store change
+\* in between (an APQ registration by a concurrent request) or lets a
+\* custom resolver the transport cannot peek resolve to a mutation.
+\*
+\* The execution outcome is one of four (`Outcome` in lifecycle.rs, one
+\* classification of the response's errors in response.rs): `data`; a
+\* request error; an APQ retry signal (PERSISTED_QUERY_NOT_FOUND /
+\* PERSISTED_QUERY_NOT_SUPPORTED: 200 and `Cache-Control: private,
+\* no-cache, must-revalidate`, as Apollo Server and Router send them); a
+\* trusted-store miss (PERSISTED_QUERY_NOT_IN_LIST: 400, the same
+\* `Cache-Control`).
+\*
+\* `Fixed = FALSE` (asis/HttpRequestPersistedAsIs.cfg) is the code as PRs
+\* #52, #53 and #57 left it: an empty `query` counted as a persisted
+\* request (P-1), and the `GraphQLRequest` extractor, which has no server
+\* when it decodes, never checked a persisted operation's type (P-2).
+\* `OpenEnv = TRUE` (HttpRequestOpenEnv.cfg) lets the store change between
+\* the check and execution: open findings O-1 and O-2 (spec/README.md).
 EXTENDS Naturals
+
+CONSTANTS Fixed, OpenEnv
 
 Q == 0..2
 Methods == {"GET", "HEAD", "POST", "PUT"}
@@ -56,22 +85,32 @@ Heads == [
     graphiql   : BOOLEAN,         \* feature on and GraphQL::graphiql(true)
     sseOn      : BOOLEAN,         \* feature on and GraphQL::sse(true)
     mixedOn    : BOOLEAN,         \* GraphQL::multipart(true)
-    queryKey   : {"none", "plain", "encoded"}  \* GET: no key, `query`, `%71uery`
+    queryKey   : {"none", "plain", "encoded"}, \* GET: no key, `query`, `%71uery`
+                                  \* (or `documentId`, `extensions`: has_query_key)
+    entry      : {"service", "extractor"},     \* GraphQL::handle or GraphQLRequest
+    persisted  : {"off", "builtin", "custom"}  \* the server's handles_persisted_requests():
+                                  \* neither, PersistedOperations, a custom REQUEST hook
 ]
 Seen == [
     paramsOk    : {Unset, "yes", "no"},   \* GET: the query string decodes
-    selects     : {Unset, "query", "mutation", "subscription"},  \* GET: query + operationName
-    operation   : {Unset, "query", "mutation", "subscription"},  \* what was executed
+    selects     : {Unset, "query", "mutation", "subscription"},  \* GET: the check's verdict
+    carries     : {Unset, "text", "empty", "id"},  \* `query` text, `query: ""` and no
+                                  \* identifier, or only an identifier
+    peeked      : {Unset, "miss", "query", "mutation", "subscription"},  \* GET: the
+                                  \* stored operation as the check saw it (Unset: not peeked)
+    operation   : {Unset, "none", "query", "mutation", "subscription"},  \* what was
+                                  \* executed ("none": no operation resolved)
     contentType : {Unset, "json", "other"},
     declared    : {Unset, "none", "small", "large"},  \* Content-Length vs limit
     actual      : {Unset, "small", "large"},          \* bytes the body yields
     bodyOk      : {Unset, "yes", "no"},   \* JSON parses into well-formed params
     hook        : {Unset, "none", "accept", "reject"},
-    hasData     : {Unset, "yes", "no"}    \* the executed response has `data`
+    outcome     : {Unset, "data", "requestError", "apqRetry", "notInList"}
 ]
 NothingSeen == [paramsOk |-> Unset, selects |-> Unset, contentType |-> Unset,
                 declared |-> Unset, actual |-> Unset, bodyOk |-> Unset,
-                hook |-> Unset, hasData |-> Unset, operation |-> Unset]
+                hook |-> Unset, outcome |-> Unset, operation |-> Unset,
+                carries |-> Unset, peeked |-> Unset]
 
 VARIABLES
     in,       \* request line and headers (fixed)
@@ -82,15 +121,16 @@ VARIABLES
     status,   \* HTTP status sent (0 before done)        } Respond(reply),
     ctype,    \* Content-Type sent                       } set once, when
     allow,    \* Allow header                            } stage is Done
-    executed  \* whether Server::execute ran
+    cache,    \* Cache-Control set by the reply          }
+    executed  \* whether the server (or the unsupported-persisted answer) ran
 
-vars == <<in, seen, stage, fmt, reply, status, ctype, allow, executed>>
+vars == <<in, seen, stage, fmt, reply, status, ctype, allow, cache, executed>>
 
 Stages == {"received", "decodingQuery", "checkingContentType", "readingBody",
            "decoded", "executing", "done"}
 Replies == {"page", "hook", "notAcceptable", "methodNotAllowed", "mutationOverGet",
             "unsupportedMediaType", "payloadTooLarge", "badRequest", "data", "noData",
-            "eventStream", "multipart"}
+            "apqRetry", "notInList", "eventStream", "multipart"}
 
 TypeOK ==
     /\ in \in Heads
@@ -101,6 +141,7 @@ TypeOK ==
     /\ status \in {0, 200, 400, 401, 405, 406, 413, 415}
     /\ ctype \in {"gql", "json", "html", "sse", "multipart", "custom", "none"}
     /\ allow \in {"none", "POST", "GET, HEAD, POST"}
+    /\ cache \in {"none", "noCache"}
     /\ executed \in BOOLEAN
 
 Init ==
@@ -108,14 +149,20 @@ Init ==
     /\ in.acceptSent = FALSE =>
          (in.qGql = 0 /\ in.qJson = 0 /\ in.qHtml = 0 /\ in.qSse = 0 /\ in.qMixed = 0)
     /\ in.method \notin {"GET", "HEAD"} => in.queryKey = "none"
+    \* The extractor negotiates without the page, streams or multipart, and
+    \* has no context hook.
+    /\ in.entry = "extractor" => (~in.graphiql /\ ~in.sseOn /\ ~in.mixedOn)
     /\ seen = NothingSeen
     /\ stage = "received" /\ fmt = "none" /\ reply = "none"
-    /\ status = 0 /\ ctype = "none" /\ allow = "none" /\ executed = FALSE
+    /\ status = 0 /\ ctype = "none" /\ allow = "none" /\ cache = "none"
+    /\ executed = FALSE
 
-\* Reply::status / Reply::format / Reply::allow (lifecycle.rs). "hook" is the
-\* hook's own response (401 stands for it). A 2xx GraphQL body is in the
-\* negotiated type; every other GraphQL body in graphql-response+json (§5.1),
-\* except 406.
+\* Reply::status / Reply::format / Reply::allow / Reply::cache_control
+\* (lifecycle.rs). "hook" is the hook's own response (401 stands for it). A
+\* 2xx GraphQL body is in the negotiated type; every other GraphQL body in
+\* graphql-response+json (§5.1), except 406. "apqRetry" and "notInList" are
+\* Reply::Executed with Outcome::PersistedRetry / PersistedNotInList.
+CacheOf(r) == IF r \in {"apqRetry", "notInList"} THEN "noCache" ELSE "none"
 Respond(r, f) ==
     CASE r = "page"                 -> <<200, "html", "none">>
       [] r = "hook"                 -> <<401, "custom", "none">>
@@ -127,6 +174,8 @@ Respond(r, f) ==
       [] r = "badRequest"           -> <<400, "gql", "none">>
       [] r = "data"                 -> <<200, f, "none">>
       [] r = "noData"               -> <<400, "gql", "none">>
+      [] r = "apqRetry"             -> <<200, f, "none">>
+      [] r = "notInList"            -> <<400, "gql", "none">>
       [] r = "eventStream"          -> <<200, "sse", "none">>
       [] r = "multipart"            -> <<200, "multipart", "none">>
 
@@ -134,7 +183,8 @@ Finish(r) ==
     LET out == Respond(r, fmt) IN
     /\ stage' = "done" /\ reply' = r
     /\ status' = out[1] /\ ctype' = out[2] /\ allow' = out[3]
-Goto(st) == stage' = st /\ UNCHANGED <<reply, status, ctype, allow>>
+    /\ cache' = CacheOf(r)
+Goto(st) == stage' = st /\ UNCHANGED <<reply, status, ctype, allow, cache>>
 
 Safe == in.method \in {"GET", "HEAD"}
 
@@ -171,16 +221,53 @@ Receive ==
                  [] OTHER -> Finish("methodNotAllowed")
     /\ UNCHANGED <<in, seen, executed>>
 
+\* Whether the check can peek the store when the GET is decoded: the
+\* service passes its server to decode_get; the extractor has none
+\* (`decode_get(query, None)`), and a custom REQUEST hook has no store
+\* to peek (`Server::persisted_operations()` is None).
+PeekAtDecode == in.entry = "service" /\ in.persisted = "builtin"
+\* What a peek of the store may see: nothing, or the stored operation.
+Peeks == {"miss", "query", "mutation", "subscription"}
+\* The check's verdict on a peeked operation: `selects_mutation` only tells
+\* a mutation from the rest.
+Verdict(p) == IF p = "mutation" THEN "mutation" ELSE "query"
+
 \* (DecodingQuery(f), QueryDecoded(sel)): extract.rs decode_get + query_event.
+\* `query` text is checked as written (a subscription is decoded like a
+\* query); `query: ""` defines nothing; an identifier is peeked when there
+\* is a store to peek (params::selects_mutation_for_params). Fixed: when
+\* there is none yet (the extractor), the GET stays in DecodingQuery and
+\* the check runs when GraphQLRequest::execute is given the server
+\* (ResolveAtExecute).
 DecodeQuery ==
     /\ stage = "decodingQuery"
-    \* `selects_mutation` (params.rs) only tells a mutation from the rest: a
-    \* subscription is decoded like a query.
-    /\ \E ok \in {"yes", "no"}, sel \in {"query", "mutation", "subscription"} :
-         /\ seen' = [seen EXCEPT !.paramsOk = ok, !.selects = sel]
-         /\ IF in.queryKey = "none" \/ ok = "no" THEN Finish("badRequest")
-            ELSE IF sel = "mutation" THEN Finish("mutationOverGet")
-            ELSE Goto("decoded")
+    /\ seen.paramsOk = Unset
+    /\ \E ok \in {"yes", "no"}, c \in {"text", "empty", "id"},
+         sel \in {"query", "mutation", "subscription"}, p \in Peeks :
+         /\ c /= "text" => sel = "query"
+         /\ (c /= "id" \/ ~PeekAtDecode) => p = "miss"
+         /\ LET peeked == IF c = "id" /\ PeekAtDecode THEN p ELSE Unset
+                 verdict == IF c = "id" /\ PeekAtDecode THEN Verdict(p) ELSE sel
+                 deferred == Fixed /\ c = "id" /\ in.entry = "extractor"
+                             /\ in.persisted = "builtin"
+             IN
+             /\ seen' = [seen EXCEPT !.paramsOk = ok, !.selects = IF deferred THEN Unset ELSE verdict,
+                                     !.carries = c, !.peeked = peeked]
+             /\ IF in.queryKey = "none" \/ ok = "no" THEN Finish("badRequest")
+                ELSE IF deferred THEN Goto("decodingQuery")
+                ELSE IF verdict = "mutation" THEN Finish("mutationOverGet")
+                ELSE Goto("decoded")
+    /\ UNCHANGED <<in, fmt, executed>>
+
+\* Fixed only: GraphQLRequest::execute finishes the extractor's GET check
+\* with the server (QueryDecoded from DecodingQuery, the same pair as the
+\* service's), then executes.
+ResolveAtExecute ==
+    /\ stage = "decodingQuery"
+    /\ seen.paramsOk = "yes"
+    /\ \E p \in Peeks :
+         /\ seen' = [seen EXCEPT !.selects = Verdict(p), !.peeked = p]
+         /\ IF Verdict(p) = "mutation" THEN Finish("mutationOverGet") ELSE Goto("decoded")
     /\ UNCHANGED <<in, fmt, executed>>
 
 \* (CheckingContentType(f), ContentType(ok)): params::check_content_type.
@@ -196,7 +283,8 @@ CheckContentType ==
 ReadBody ==
     /\ stage = "readingBody"
     /\ \E d \in {"none", "small", "large"}, a \in {"small", "large"}, ok \in {"yes", "no"} :
-         /\ seen' = [seen EXCEPT !.declared = d, !.actual = a, !.bodyOk = ok]
+         /\ \E c \in {"text", "empty", "id"} :
+              seen' = [seen EXCEPT !.declared = d, !.actual = a, !.bodyOk = ok, !.carries = c]
          /\ IF d = "large" \/ a = "large" THEN Finish("payloadTooLarge")
             ELSE IF ok = "no" THEN Finish("badRequest")
             ELSE Goto("decoded")
@@ -205,60 +293,97 @@ ReadBody ==
 \* (Decoded(f), Context(ok))
 Context ==
     /\ stage = "decoded"
-    /\ \E h \in {"none", "accept", "reject"} :
+    /\ \E h \in (IF in.entry = "extractor" THEN {"none"} ELSE {"none", "accept", "reject"}) :
          /\ seen' = [seen EXCEPT !.hook = h]
          /\ IF h = "reject" THEN Finish("hook") ELSE Goto("executing")
     /\ UNCHANGED <<in, fmt, executed>>
 
-\* (Executing(Single(f)), Executed(hasData)). `Server::execute` answers a
-\* subscription operation with a request error before any subscribe resolver
-\* runs (SUBSCRIPTION_NEEDS_STREAM, no `data`); a GET's operation is what its
-\* parameters selected, a POST's is read from its body here.
+\* What the request executes, and with what outcome. The transport answers
+\* PERSISTED_QUERY_NOT_SUPPORTED itself (an APQ retry signal) when the
+\* server handles no persisted requests and the request is a persisted
+\* one (service.rs execute_stage, GraphQLRequest::execute, params.rs
+\* unsupported_persisted); as-is (P-1) an empty `query` counted as one.
+\* Otherwise: text is the operation its parameters select (any for a
+\* POST); an empty query is a syntax error; an identifier resolves to the
+\* stored operation, or to none (a miss: an APQ retry, not in the list, or
+\* another request error). A store peeked when the GET was decoded holds
+\* the same operation now, or (OpenEnv) any. A custom resolver is opaque:
+\* it may resolve a GET to a mutation only under OpenEnv.
+Unsupported ==
+    /\ in.persisted = "off"
+    /\ IF Fixed THEN seen.carries = "id" ELSE seen.carries \in {"empty", "id"}
+AnyOp == {"none", "query", "mutation", "subscription"}
+Resolves ==
+    IF Unsupported THEN {"none"}
+    ELSE IF seen.carries = "text"
+         THEN (IF Safe THEN {seen.selects} ELSE {"query", "mutation", "subscription"})
+    ELSE IF seen.carries = "empty" THEN {"none"}
+    ELSE IF seen.peeked \in {"query", "mutation", "subscription"}
+         THEN (IF OpenEnv THEN AnyOp ELSE {seen.peeked})
+    ELSE IF seen.peeked = "miss" /\ in.persisted = "builtin"
+         THEN (IF OpenEnv THEN AnyOp ELSE {"none"})
+    ELSE IF Safe /\ in.persisted = "custom" /\ ~OpenEnv
+         THEN {"none", "query", "subscription"}
+    ELSE AnyOp
+Outcomes(op) ==
+    IF Unsupported THEN {"apqRetry"}
+    ELSE CASE op = "none"         -> (IF seen.carries = "id"
+                                      THEN {"apqRetry", "notInList", "requestError"}
+                                      ELSE {"requestError"})
+           [] op = "subscription" -> {"requestError"}
+           [] OTHER               -> {"data", "requestError"}
+ReplyOf(o) == CASE o = "data" -> "data" [] o = "requestError" -> "noData"
+                [] o = "apqRetry" -> "apqRetry" [] o = "notInList" -> "notInList"
+
+\* (Executing(Single(f)), Executed(outcome)). `Server::execute` answers a
+\* subscription operation with a request error before any subscribe
+\* resolver runs (SUBSCRIPTION_NEEDS_STREAM, no `data`).
 Execute ==
     /\ stage = "executing"
     /\ fmt \notin {"sse", "multipart"}
-    /\ \E op \in (IF Safe THEN {seen.selects} ELSE {"query", "mutation", "subscription"}),
-         d \in {"yes", "no"} :
-         /\ op = "subscription" => d = "no"
-         /\ seen' = [seen EXCEPT !.hasData = d, !.operation = op]
-         /\ Finish(IF d = "yes" THEN "data" ELSE "noData")
+    /\ \E op \in Resolves :
+         \E o \in Outcomes(op) :
+         /\ seen' = [seen EXCEPT !.outcome = o, !.operation = op]
+         /\ Finish(ReplyOf(o))
     /\ executed' = TRUE
     /\ UNCHANGED <<in, fmt>>
 
 \* (Executing(EventStream), Streamed): `Server::subscribe` runs any
-\* operation; a request error (no `data`) is the stream's one `next` event
-\* (GraphQL over SSE: validation errors "MUST be reported through an
-\* accepted SSE connection"), so every outcome is a 200 event stream.
+\* operation; a request error (an APQ signal too) is the stream's one
+\* `next` event (GraphQL over SSE: validation errors "MUST be reported
+\* through an accepted SSE connection"), so every outcome is a 200 event
+\* stream.
 Stream ==
     /\ stage = "executing"
     /\ fmt = "sse"
-    /\ \E op \in (IF Safe THEN {seen.selects} ELSE {"query", "mutation", "subscription"}),
-         d \in {"yes", "no"} :
-         /\ seen' = [seen EXCEPT !.hasData = d, !.operation = op]
+    /\ \E op \in Resolves :
+         \E o \in (Outcomes(op) \cup (IF op = "subscription" THEN {"data"} ELSE {})) :
+         /\ seen' = [seen EXCEPT !.outcome = o, !.operation = op]
          /\ Finish("eventStream")
     /\ executed' = TRUE
     /\ UNCHANGED <<in, fmt>>
 
-\* (Executing(Multipart), Streamed | Executed(no data)):
+\* (Executing(Multipart), Streamed | Executed(outcome)):
 \* `Server::execute_incremental` runs a query or mutation as its payloads, a
-\* 200 multipart response; a request error (a subscription operation among
-\* them) has no payloads and is one GraphQL response, 400 in
+\* 200 multipart response; anything else (a request error, a subscription,
+\* an APQ signal) has no payloads and is one GraphQL response labelled
 \* graphql-response+json.
 Multipart ==
     /\ stage = "executing"
     /\ fmt = "multipart"
-    /\ \E op \in (IF Safe THEN {seen.selects} ELSE {"query", "mutation", "subscription"}),
-         d \in {"yes", "no"} :
-         /\ op = "subscription" => d = "no"
-         /\ seen' = [seen EXCEPT !.hasData = d, !.operation = op]
-         /\ IF d = "yes" THEN Finish("multipart")
-            ELSE /\ stage' = "done" /\ reply' = "noData"
-                 /\ status' = 400 /\ ctype' = "gql" /\ allow' = "none"
+    /\ \E op \in Resolves :
+         \E o \in Outcomes(op) :
+         /\ seen' = [seen EXCEPT !.outcome = o, !.operation = op]
+         /\ IF o = "data" THEN Finish("multipart")
+            ELSE LET out == Respond(ReplyOf(o), "gql") IN
+                 /\ stage' = "done" /\ reply' = ReplyOf(o)
+                 /\ status' = out[1] /\ ctype' = out[2] /\ allow' = out[3]
+                 /\ cache' = CacheOf(ReplyOf(o))
     /\ executed' = TRUE
     /\ UNCHANGED <<in, fmt>>
 
-Steps == Receive \/ DecodeQuery \/ CheckContentType \/ ReadBody \/ Context \/ Execute \/ Stream
-         \/ Multipart
+Steps == Receive \/ DecodeQuery \/ ResolveAtExecute \/ CheckContentType \/ ReadBody
+         \/ Context \/ Execute \/ Stream \/ Multipart
 Terminated == stage = "done" /\ UNCHANGED vars
 
 Next == Steps \/ Terminated
@@ -281,9 +406,33 @@ WellFormed ==
 
 \* §5.4: "If the GraphQL result does not contain the data entry ... the
 \* server MUST reply with an appropriate 4xx or 5xx status code" (for every
-\* media type), and a result with non-null data MUST be 2xx.
-RequestErrorIsNot2xx == (Done /\ GraphQLBody /\ ~(executed /\ seen.hasData = "yes")) => status >= 400
-DataIs2xx == (Done /\ executed /\ seen.hasData = "yes") => status = 200
+\* media type), and a result with non-null data MUST be 2xx. The one
+\* exception is the APQ retry signal, which Apollo Server and Router send
+\* as 200 (PR #53's sources) so that client and router retry logic sees
+\* it: a conflict between the two specifications, recorded in
+\* spec/README.md, not resolved here.
+ApqRetry == executed /\ seen.outcome = "apqRetry"
+RequestErrorIsNot2xx ==
+    (Done /\ GraphQLBody /\ ~(executed /\ seen.outcome = "data") /\ ~ApqRetry) => status >= 400
+DataIs2xx == (Done /\ executed /\ seen.outcome = "data") => status = 200
+\* Apollo's APQ protocol: the retry signal is 200, never cached; a
+\* trusted-store miss is 400, never cached; nothing else carries the
+\* header.
+ApqRetryIs200 == (Done /\ GraphQLBody /\ ApqRetry) => (status = 200 /\ cache = "noCache")
+NotInListIs400 ==
+    (Done /\ GraphQLBody /\ executed /\ seen.outcome = "notInList")
+        => (status = 400 /\ ctype = "gql" /\ cache = "noCache")
+NoCacheOnlyForPersistedErrors ==
+    (Done /\ cache = "noCache") => (executed /\ seen.outcome \in {"apqRetry", "notInList"})
+\* An empty `query` with no identifier is not a persisted request: it is
+\* executed and fails to parse (a request error), as before PR #53, never
+\* answered with the APQ retry signal (P-1).
+EmptyQueryIsRequestError ==
+    (Done /\ executed /\ seen.carries = "empty") => seen.outcome = "requestError"
+\* The transport answers PERSISTED_QUERY_NOT_SUPPORTED only for a persisted
+\* request to a server that handles none.
+NotSupportedOnlyForIdentifiers ==
+    (executed /\ seen.operation = "none" /\ seen.outcome = "apqRetry") => seen.carries = "id"
 
 \* §5.1: a legacy client (application/json, or no Accept) is served "as if
 \* the request had specified Accept: application/graphql-response+json,
@@ -291,7 +440,12 @@ DataIs2xx == (Done /\ executed /\ seen.hasData = "yes") => status = 200
 \* Content-Type header with Content-Type: application/json".
 Non2xxIsGraphQLResponseJson ==
     (Done /\ GraphQLBody /\ status >= 400 /\ status /= 406) => ctype = "gql"
-SuccessIsNegotiated == (Done /\ GraphQLBody /\ status < 300) => ctype = fmt
+\* The exception: an APQ retry signal to a request that negotiated
+\* multipart/mixed is labelled graphql-response+json, which the client may
+\* not have listed (M-1 in spec/README.md: "200 in the negotiated media
+\* type" has no JSON type to use; reported, not changed).
+SuccessIsNegotiated ==
+    (Done /\ GraphQLBody /\ status < 300) => (ctype = fmt \/ (fmt = "multipart" /\ ApqRetry))
 
 \* §5.1: "the server MUST respect the given Accept header and attempt to
 \* encode the response in the highest priority media type listed that is
@@ -299,7 +453,8 @@ SuccessIsNegotiated == (Done /\ GraphQLBody /\ status < 300) => ctype = fmt
 PageRespectsAccept == (Done /\ ctype = "html")
                           => (in.qHtml >= MaxQ /\ in.qHtml >= SseQ /\ in.qHtml >= MixedQ)
 NegotiatedIsPreferred ==
-    (Done /\ GraphQLBody /\ status < 300 /\ in.acceptSent) => QOf(ctype) = MaxQ /\ MaxQ > 0
+    (Done /\ GraphQLBody /\ status < 300 /\ in.acceptSent /\ fmt /= "multipart")
+        => QOf(ctype) = MaxQ /\ MaxQ > 0
 \* A request that carries a query is a GraphQL request, never the page.
 PageOnlyWithoutQuery == (Done /\ ctype = "html") => in.queryKey = "none"
 \* §5.1: 406 "and stop processing the request" only when nothing is acceptable.
@@ -311,8 +466,10 @@ NotAcceptableIffNothingAcceptable ==
 \* RFC 9110 §9.1 "All general-purpose servers MUST support the methods GET
 \* and HEAD", which the draft defers to (§5 Note): HEAD is answered like GET.
 HeadIsServed == (Done /\ in.method = "HEAD" /\ status = 405) => seen.selects = "mutation"
-\* §4.3: "GET requests MUST NOT be used for executing mutation operations."
-NoMutationOverSafeMethod == executed => ~(Safe /\ seen.selects = "mutation")
+\* §4.3: "GET requests MUST NOT be used for executing mutation operations";
+\* Appendix A (persisted documents) repeats it for a `documentId` naming a
+\* mutation. About the operation executed, not the one the check saw.
+NoMutationOverSafeMethod == (executed /\ Safe) => seen.operation /= "mutation"
 \* §4.3 Note / RFC 9110 §15.5.6: 405 carries Allow.
 AllowIff405 == Done => ((status = 405) <=> (allow /= "none"))
 \* A subscription over plain HTTP is a request error (400,
@@ -332,7 +489,7 @@ StreamRespectsAccept == (Done /\ ctype = "sse") => (SseQ > 0 /\ SseQ >= MaxQ)
 MultipartRespectsAccept == (Done /\ ctype = "multipart")
                                => (MixedQ > 0 /\ MixedQ >= MaxQ /\ MixedQ > SseQ)
 \* A multipart response always carries data: request errors are not parts.
-MultipartHasData == (Done /\ ctype = "multipart") => seen.hasData = "yes"
+MultipartHasData == (Done /\ ctype = "multipart") => seen.outcome = "data"
 \* Malformed requests are rejected before any stream, with their status.
 MalformedIsNotStreamed == (Done /\ ~executed) => ctype \notin {"sse", "multipart"}
 ExecutesOnlyWellFormed == executed => (WellFormed /\ seen.hook /= "reject")
@@ -355,9 +512,21 @@ ProbeHookRejects == ~(Done /\ ctype = "custom")
 ProbePage == ~(Done /\ ctype = "html")
 ProbeSubscriptionOverPost == ~(Done /\ executed /\ in.method = "POST" /\ seen.operation = "subscription" /\ fmt /= "sse")
 ProbeSubscriptionStreams == ~(Done /\ ctype = "sse" /\ seen.operation = "subscription")
-ProbeStreamedRequestError == ~(Done /\ ctype = "sse" /\ seen.hasData = "no")
+ProbeStreamedRequestError == ~(Done /\ ctype = "sse" /\ seen.outcome = "requestError")
 ProbeStreamRejected == ~(Done /\ fmt = "sse" /\ ~executed /\ status = 400)
 ProbeMultipart == ~(Done /\ ctype = "multipart")
 ProbeMultipartRequestError == ~(Done /\ fmt = "multipart" /\ executed /\ status = 400)
 ProbeSubscriptionOverGet == ~(Done /\ executed /\ Safe /\ seen.operation = "subscription" /\ fmt /= "sse")
+\* Persisted operations (PR #53).
+ProbeApqRetry == ~(Done /\ ApqRetry /\ status = 200 /\ ctype = "json" /\ cache = "noCache")
+ProbeNotInList == ~(Done /\ executed /\ seen.outcome = "notInList")
+ProbeUnsupported == ~(Done /\ ApqRetry /\ in.persisted = "off")
+ProbePersistedHitOverGet == ~(Done /\ executed /\ Safe /\ seen.carries = "id" /\ seen.outcome = "data")
+ProbePersistedMutationRefused == ~(Done /\ status = 405 /\ seen.carries = "id" /\ in.entry = "service")
+ProbeExtractorRefuses == ~(Done /\ status = 405 /\ seen.carries = "id" /\ in.entry = "extractor")
+ProbeEmptyQuery == ~(Done /\ executed /\ seen.carries = "empty")
+ProbePersistedMutationOverPost == ~(Done /\ executed /\ seen.carries = "id" /\ seen.operation = "mutation")
+ProbeApqRetryStreams == ~(Done /\ ApqRetry /\ ctype = "sse")
+ProbeApqRetryUnderMultipart == ~(Done /\ ApqRetry /\ fmt = "multipart" /\ status = 200)
+ProbeCustomResolver == ~(Done /\ executed /\ Safe /\ in.persisted = "custom" /\ seen.carries = "id")
 =============================================================================

@@ -16,12 +16,12 @@ use http::{HeaderValue, Method};
 use http_body_util::{BodyExt, LengthLimitError, Limited};
 
 use crate::extract::{
-    body_event, decode_get, early_rejection, federated_trace_request, finish_decoding, query_event,
+    GetParams, body_event, decode_get, early_rejection, federated_trace_request, finish_decoding,
+    query_event,
 };
-use crate::lifecycle::{Delivery, Event, Failure, MethodKind, Reply, Stage, negotiate};
+use crate::lifecycle::{Delivery, Event, Failure, MethodKind, Outcome, Reply, Stage, negotiate};
 use crate::params;
 use crate::rejection::GraphQLRejection;
-use crate::response::GraphQLResponse;
 
 /// The default request body limit: 2 MiB (axum's default as well).
 pub const DEFAULT_BODY_LIMIT: usize = 2 * 1024 * 1024;
@@ -91,7 +91,7 @@ enum ContextHook {
 /// 3. runs the [context hook](GraphQL::context), if any, which can attach
 ///    request data from the HTTP request parts or reject the request;
 /// 4. executes on the server and encodes the response
-///    ([`GraphQLResponse`]): `200` in the negotiated media type with
+///    ([`GraphQLResponse`](crate::GraphQLResponse)): `200` in the negotiated media type with
 ///    `data`, `400` in `application/graphql-response+json` without (a
 ///    request error).
 ///
@@ -419,7 +419,10 @@ impl GraphQL {
         let (stage, decoded) = match stage {
             Stage::DecodingQuery(_) => {
                 let decoded = decode_get(parts.uri.query(), Some(&self.server));
-                (stage.on(query_event(&decoded)), decoded)
+                let Some(event) = query_event(&decoded) else {
+                    unreachable!("the check is never pending with a server")
+                };
+                (stage.on(event), decoded)
             }
             Stage::CheckingContentType(_) => {
                 let checked = params::check_content_type(&parts.headers);
@@ -431,7 +434,10 @@ impl GraphQL {
                         Ok(body) => params::from_json_body(&body),
                         Err(rejection) => Err(rejection),
                     };
-                    (stage.on(body_event(&decoded)), decoded)
+                    (
+                        stage.on(body_event(&decoded)),
+                        decoded.map(GetParams::Checked),
+                    )
                 }
             }
             #[cfg(feature = "graphiql")]
@@ -459,24 +465,21 @@ impl GraphQL {
     }
 
     async fn execute_stage(&self, stage: Stage, request: Request) -> Response {
-        // A request carrying only `extensions.persistedQuery` or `documentId`
-        // (empty `query`) when the server has neither built-in persisted
-        // operations nor a custom `REQUEST`-phase instrumentation gets
+        // A persisted request (no `query`; `extensions.persistedQuery` or
+        // `documentId`) to a server that resolves none is answered with
         // `PersistedQueryNotSupported` so Apollo Client / Apollo Router can
         // fall back cleanly to full queries.
-        let unsupported_persisted =
-            request.query.is_empty() && !self.server.handles_persisted_requests();
+        let unsupported = params::unsupported_persisted(&request, &self.server);
         match stage {
             Stage::Executing(Delivery::Single(_)) => {
-                let response = if unsupported_persisted {
+                let response = if unsupported {
                     persisted_query_not_supported_response()
                 } else {
                     self.server.execute(request).await
                 };
-                let has_data = response.data.is_some();
-                match stage.on(Event::Executed { has_data }) {
-                    Stage::Done(Reply::Executed { format, .. }) => {
-                        GraphQLResponse::new(response, format).into_response()
+                match stage.on(Event::Executed(Outcome::of(&response))) {
+                    Stage::Done(reply @ Reply::Executed { .. }) => {
+                        crate::response::reply_response(reply, &response)
                     }
                     stage => unreachable!("after execution: {stage:?}"),
                 }
@@ -485,7 +488,7 @@ impl GraphQL {
             Stage::Executing(Delivery::EventStream) => {
                 // Any operation streams; a request error is the stream's
                 // only response (GraphQL over SSE, distinct connections).
-                let stream = if unsupported_persisted {
+                let stream = if unsupported {
                     artemis_server::ResponseStream::once(persisted_query_not_supported_response())
                 } else {
                     match self.server.subscribe(request).await {
@@ -501,7 +504,7 @@ impl GraphQL {
                 }
             }
             Stage::Executing(Delivery::Multipart) => {
-                let result = if unsupported_persisted {
+                let result = if unsupported {
                     Err(persisted_query_not_supported_response())
                 } else {
                     self.server.execute_incremental(request).await
@@ -516,12 +519,18 @@ impl GraphQL {
                         stage => unreachable!("after executing: {stage:?}"),
                     },
                     // A request error has no payloads: one GraphQL response.
-                    Err(response) => match stage.on(Event::Executed { has_data: false }) {
-                        Stage::Done(Reply::Executed { format, .. }) => {
-                            GraphQLResponse::new(response, format).into_response()
+                    Err(response) => {
+                        let outcome = match Outcome::of(&response) {
+                            Outcome::Data => Outcome::RequestError,
+                            outcome => outcome,
+                        };
+                        match stage.on(Event::Executed(outcome)) {
+                            Stage::Done(reply @ Reply::Executed { .. }) => {
+                                crate::response::reply_response(reply, &response)
+                            }
+                            stage => unreachable!("after executing: {stage:?}"),
                         }
-                        stage => unreachable!("after executing: {stage:?}"),
-                    },
+                    }
                 }
             }
             stage => unreachable!("after the context hook: {stage:?}"),

@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use artemis_core::{GraphQLError, OrderedMap, RequestData, Value};
 use artemis_server::{
-    Response as GraphQLResponse, ResponseStream, persisted_query_not_supported_response,
+    Request, Response as GraphQLResponse, ResponseStream, persisted_query_not_supported_response,
 };
 use axum::extract::ws::{CloseFrame, Message, Utf8Bytes};
 use bytes::BytesMut;
@@ -1242,16 +1242,10 @@ where
     fn start(&mut self, id: Arc<str>, params: Params) {
         let mut request = params.into_request();
         request.data = self.data.clone();
-        let state = if request.query.is_empty() && !self.config.server.handles_persisted_requests()
-        {
-            OpState::ImmediateError(persisted_query_not_supported_response().errors)
-        } else if let Some(hook) = &self.config.context {
+        let state = if let Some(hook) = &self.config.context {
             let parts = self.parts.as_ref().expect("parts kept for context hook");
             match std::panic::catch_unwind(AssertUnwindSafe(|| hook(parts, request))) {
-                Ok(Ok(hooked)) => {
-                    let server = self.config.server.clone();
-                    OpState::Subscribing(Box::pin(async move { server.subscribe(hooked).await }))
-                }
+                Ok(Ok(hooked)) => self.subscribe(hooked),
                 Ok(Err(mut errors)) => {
                     if errors.is_empty() {
                         errors.push(GraphQLError::new("The operation was refused"));
@@ -1261,10 +1255,21 @@ where
                 Err(_) => OpState::ImmediateError(vec![GraphQLError::new("Internal server error")]),
             }
         } else {
-            let server = self.config.server.clone();
-            OpState::Subscribing(Box::pin(async move { server.subscribe(request).await }))
+            self.subscribe(request)
         };
         self.ops.insert(id, state, &self.wake);
+    }
+
+    /// Subscribe `request` (after the context hook): a persisted request
+    /// the server cannot resolve is answered with
+    /// `PERSISTED_QUERY_NOT_SUPPORTED`, as over HTTP
+    /// (`params::unsupported_persisted`).
+    fn subscribe(&self, request: Request) -> OpState {
+        if crate::params::unsupported_persisted(&request, &self.config.server) {
+            return OpState::ImmediateError(persisted_query_not_supported_response().errors);
+        }
+        let server = self.config.server.clone();
+        OpState::Subscribing(Box::pin(async move { server.subscribe(request).await }))
     }
 }
 
