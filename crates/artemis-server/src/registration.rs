@@ -14,7 +14,7 @@ use crate::builder::ServerBuilder;
 /// - closures and functions `FnOnce(ServerBuilder) -> ServerBuilder`;
 /// - `Option<R>` (registers `R` when `Some`);
 /// - tuples of up to twelve registrations (applied in order);
-/// - the types `artemis-macros`' `#[resolvers]` attribute is put on.
+/// - the types `artemis-schema-first`'s `#[resolvers]` attribute is put on.
 ///
 /// ```
 /// use artemis_server::{Registration, Server, ServerBuilder};

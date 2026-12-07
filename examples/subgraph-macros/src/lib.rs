@@ -1,5 +1,5 @@
 //! The example inventory subgraph of `artemis-example-subgraph`, with its
-//! registrations written with `artemis-macros` instead of by hand.
+//! registrations written with `artemis-schema-first` instead of by hand.
 //!
 //! Everything except the registrations — the store, the dataloaders, the
 //! domain error, the `DateTime` coercion and the SDL — is shared with the
@@ -34,8 +34,9 @@ use std::sync::Arc;
 use artemis_axum::ws::Shutdown;
 use artemis_dataloader::DataLoader;
 use artemis_example_subgraph::datetime;
+use artemis_schema_first::{Scalar, resolvers};
 use artemis_server::stream::{Iter, Stream, iter};
-use artemis_server::{Error, Scalar, Server, Value, codes, resolvers};
+use artemis_server::{Error, Server, Value, codes};
 use axum::Router;
 
 pub use artemis_example_subgraph::{

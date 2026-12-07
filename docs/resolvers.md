@@ -7,7 +7,7 @@ are three ways to write the Rust side. Each generates the same
 | Way | Checked | Example |
 |---|---|---|
 | The runtime API (`ServerBuilder` calls) | at startup (`build`) | `examples/subgraph` |
-| `artemis-macros` (`#[resolvers]`, derives) | at compile time, when the schema path is configured, and at startup | `examples/subgraph-macros` |
+| `artemis-schema-first` (`#[resolvers]`, derives) | at compile time, when the schema path is configured, and at startup | `examples/subgraph-macros` |
 | `artemis-codegenerator` (`build.rs`) | at compile time (generated traits) and at startup | `examples/subgraph-codegen` |
 
 The three examples serve the same schema. Their tests check that all
@@ -66,12 +66,14 @@ Tester::new(server)
 
 ## Macros
 
-Enable `artemis-server`'s `macros` feature. `#[resolvers]` on an `impl`
-block registers its marked functions with typed arguments. Arguments are
-taken by name, with `#[data]`, `#[parent]` and loader parameters:
+Depend on `artemis-schema-first` alongside `artemis-server`. `#[resolvers]`
+on an `impl` block registers its marked functions with typed arguments.
+Arguments are taken by name, with `#[data]`, `#[parent]` and loader
+parameters:
 
 ```rust
-use artemis_server::{Server, resolvers};
+use artemis_schema_first::resolvers;
+use artemis_server::Server;
 use artemis_test::Tester;
 
 struct Books;
@@ -101,7 +103,7 @@ Tester::new(server)
 
 With `[package.metadata.artemis] schema = "path/to/schema.graphql"` in
 `Cargo.toml`, the macros also check names and argument types against the
-SDL at compile time (see the `artemis-macros` crate docs and
+SDL at compile time (see the `artemis-schema-first` crate docs and
 `examples/subgraph-macros`). The derives `InputObject`, `Enum` and
 `Scalar` implement the value conversions.
 

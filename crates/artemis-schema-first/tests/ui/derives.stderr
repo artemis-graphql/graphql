@@ -1,0 +1,71 @@
+error: `InputObject` can only be derived for structs with named fields
+ --> tests/ui/derives.rs:8:1
+  |
+8 | enum NotAStruct {
+  | ^^^^
+
+error: `InputObject` needs named fields: each one is an input field of the same name (camelCased)
+  --> tests/ui/derives.rs:13:13
+   |
+13 | struct Tuple(i32);
+   |             ^^^^^
+
+error: GraphQL enum values carry no data: `Enum` variants cannot have fields
+  --> tests/ui/derives.rs:17:6
+   |
+17 |     A(i32),
+   |      ^^^^^
+
+error: `Scalar` wraps exactly one value: `struct Sku(String);` converts through `String`
+  --> tests/ui/derives.rs:21:8
+   |
+21 | struct Unit;
+   |        ^^^^
+
+error: unknown rename rule; expected one of: "camelCase", "PascalCase", "snake_case", "SCREAMING_SNAKE_CASE", "lowercase", "UPPERCASE", "verbatim"
+  --> tests/ui/derives.rs:24:24
+   |
+24 | #[graphql(rename_all = "kebab-case")]
+   |                        ^^^^^^^^^^^^
+
+error: input field `BookInput.published`: it is nullable (`DateTime`), so the Rust type must be an `Option` (or the SDL type non-null, or given a default value)
+  --> tests/ui/derives.rs:34:16
+   |
+34 |     published: i64,
+   |                ^^^
+
+error: input type `BookInput` has no field `isbn`
+  --> tests/ui/derives.rs:35:5
+   |
+35 |     isbn: String,
+   |     ^^^^
+
+error: input type `BookInput` has a required field `pages: Int!` and the struct has no field for it
+  --> tests/ui/derives.rs:31:8
+   |
+31 | struct BookInput {
+   |        ^^^^^^^^^
+
+error: enum `Genre` has no value `ROMANCE`
+  --> tests/ui/derives.rs:43:5
+   |
+43 |     Romance,
+   |     ^^^^^^^
+
+error: enum `Genre` has values with no variant: HISTORY; add them (clients can send any value of the schema)
+  --> tests/ui/derives.rs:40:6
+   |
+40 | enum Genre {
+   |      ^^^^^
+
+error: `Genre` is an enum in the schema, not an input object type (`InputObject`)
+  --> tests/ui/derives.rs:47:101
+   |
+47 | #[graphql(schema = "../../../../crates/artemis-schema-first/tests/fixtures/library.graphql", name = "Genre")]
+   |                                                                                                     ^^^^^^^
+
+error: `serialize` needs `parse` too (both or neither)
+  --> tests/ui/derives.rs:53:94
+   |
+53 | #[graphql(schema = "../../../../crates/artemis-schema-first/tests/fixtures/library.graphql", serialize = ser)]
+   |                                                                                              ^^^^^^^^^

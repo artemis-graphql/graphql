@@ -21,9 +21,9 @@ graphql-java, java-dataloader, federation-jvm and DGS play on the JVM.
 | [`artemis-core`](crates/artemis-core) | Type system, schema building from SDL, validation, introspection, execution, subscriptions, `@defer`/`@stream` |
 | [`artemis-dataloader`](crates/artemis-dataloader) | Runtime-agnostic batching and caching with explicit dispatch (std only) |
 | [`artemis-federation`](crates/artemis-federation) | Apollo Federation 2 subgraph support: `@link`, the federation directives, `_service` and `_entities` |
-| [`artemis-server`](crates/artemis-server) | The framework: SDL plus resolver registration with startup checks, context, per-request dataloaders, entities, scalars, directives and error mapping |
-| [`artemis-macros`](crates/artemis-macros) | `#[resolvers]`, `#[entity]` and derives, checked against the SDL at compile time (re-exported by `artemis-server`'s `macros` feature) |
-| [`artemis-macros-impl`](crates/artemis-macros-impl) | The macros' expansion logic (an implementation detail of `artemis-macros`) |
+| [`artemis-server`](crates/artemis-server) | The shared server runtime: schema loading, resolver registration with startup checks, context, per-request dataloaders, entities, scalars, directives and error mapping |
+| [`artemis-schema-first`](crates/artemis-schema-first) | Schema-first proc macros (`#[resolvers]`, `#[entity]` and derives), checked against the SDL at compile time |
+| [`artemis-macros-impl`](crates/artemis-macros-impl) | Shared proc-macro expansion logic (a lockstep implementation detail of `artemis-schema-first`) |
 | [`artemis-codegenerator`](crates/artemis-codegenerator) | `build.rs` code generation: Rust types and resolver traits from SDL |
 | [`artemis-axum`](crates/artemis-axum) | Transports on axum: GraphQL over HTTP, SSE, WebSocket (`graphql-transport-ws`), multipart incremental delivery |
 | [`artemis-opentelemetry`](crates/artemis-opentelemetry) | Optional OpenTelemetry tracing instrumentation (API crate only): request/phase/subscription/field spans and W3C `traceparent` propagation |
@@ -114,7 +114,6 @@ See [schema-first resolvers](docs/resolvers.md).
 
 | Crate | Feature | Default | Adds |
 |---|---|---|---|
-| `artemis-server` | `macros` | off | re-exports `artemis-macros` |
 | `artemis-axum` | `sse` | **on** | GraphQL over SSE on the `GraphQL` service (adds tokio's timer) |
 | `artemis-axum` | `ws` | off | `artemis_axum::ws`: `graphql-transport-ws` (adds axum's WebSocket stack) |
 | `artemis-axum` | `graphiql` | off | a GraphiQL page for browsers (loaded from a CDN) |
@@ -138,7 +137,7 @@ target and feature compiles with it
 allowed: 1.88 reports two dead-code warnings later compilers do not), and
 runs the lints and tests on the latest stable (1.100 when this was
 written). The
-compile-fail UI snapshots of `artemis-macros` and `artemis-codegenerator`
+compile-fail UI snapshots of `artemis-schema-first` and `artemis-codegenerator`
 are recorded with the latest stable and run only there.
 
 ## Documentation
