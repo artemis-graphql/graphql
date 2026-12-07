@@ -14,6 +14,7 @@ use crate::error::{ErrorSink, FieldError, PathSegment};
 use crate::incremental::list_stream::{
     AsyncListStreamer, CollectListStream, ItemStream, ListStreamResolver, SyncListStreamer,
 };
+use crate::local_context::{LocalContext, ResolvedValue};
 use crate::map::OrderedMap;
 use crate::subscription::{AsyncSubscriber, EventStream, SubscriptionResolver, SyncSubscriber};
 use crate::types::{FieldDef, ObjectType, Schema};
@@ -28,50 +29,89 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// while async resolvers return [`ResolveFuture::Pending`].
 pub enum ResolveFuture<'a> {
     /// Immediately resolved value or error (no boxing or polling overhead).
-    Ready(Result<Value, FieldError>),
+    Ready(Result<ResolvedValue, FieldError>),
     /// Asynchronous future producing a value or error.
-    Pending(BoxFuture<'a, Result<Value, FieldError>>),
+    Pending(BoxFuture<'a, Result<ResolvedValue, FieldError>>),
 }
 
 impl<'a> ResolveFuture<'a> {
-    /// Wrap a synchronous result without heap allocation.
+    /// Wrap a synchronous result without heap allocation. Accepts either a
+    /// plain [`Value`] or a [`ResolvedValue`] carrying local context.
     #[inline]
-    pub const fn ready(result: Result<Value, FieldError>) -> Self {
-        Self::Ready(result)
+    pub fn ready<V: Into<ResolvedValue>>(result: Result<V, FieldError>) -> Self {
+        Self::Ready(result.map(Into::into))
     }
 
-    /// Wrap an async future.
+    /// Wrap a synchronous [`Value`] result without heap allocation.
+    #[inline]
+    pub fn ready_value(result: Result<Value, FieldError>) -> Self {
+        match result {
+            Ok(v) => Self::Ready(Ok(ResolvedValue::new(v))),
+            Err(e) => Self::Ready(Err(e)),
+        }
+    }
+
+    /// Wrap an async future producing a [`ResolvedValue`].
     #[inline]
     pub fn pending<F>(fut: F) -> Self
     where
-        F: Future<Output = Result<Value, FieldError>> + Send + 'a,
+        F: Future<Output = Result<ResolvedValue, FieldError>> + Send + 'a,
     {
         Self::Pending(Box::pin(fut))
     }
 
-    /// Transform the resolved result synchronously when already ready, or after
+    /// Wrap an async future producing a plain [`Value`].
+    #[inline]
+    pub fn pending_value<F>(fut: F) -> Self
+    where
+        F: Future<Output = Result<Value, FieldError>> + Send + 'a,
+    {
+        Self::Pending(Box::pin(async move { fut.await.map(ResolvedValue::new) }))
+    }
+
+    /// Transform the resolved output synchronously when already ready, or after
     /// the inner future completes when pending.
     #[inline]
     pub fn map<F>(self, f: F) -> Self
     where
-        F: FnOnce(Result<Value, FieldError>) -> Result<Value, FieldError> + Send + 'a,
+        F: FnOnce(Result<ResolvedValue, FieldError>) -> Result<ResolvedValue, FieldError>
+            + Send
+            + 'a,
     {
         match self {
             Self::Ready(res) => Self::Ready(f(res)),
             Self::Pending(fut) => Self::Pending(Box::pin(async move { f(fut.await) })),
         }
     }
+
+    /// Transform only the [`Value`] of the resolved output while preserving any
+    /// attached [`crate::LocalContextTree`].
+    #[inline]
+    pub fn map_value<F>(self, f: F) -> Self
+    where
+        F: FnOnce(Result<Value, FieldError>) -> Result<Value, FieldError> + Send + 'a,
+    {
+        self.map(move |res| match res {
+            Ok(ResolvedValue {
+                value,
+                local_context,
+            }) => f(Ok(value)).map(|v| ResolvedValue::with_tree(v, local_context)),
+            Err(e) => f(Err(e)).map(ResolvedValue::new),
+        })
+    }
 }
 
 impl Future for ResolveFuture<'_> {
-    type Output = Result<Value, FieldError>;
+    type Output = Result<ResolvedValue, FieldError>;
 
     #[inline]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         match this {
             Self::Ready(_) => {
-                let Self::Ready(res) = std::mem::replace(this, Self::Ready(Ok(Value::Null))) else {
+                let Self::Ready(res) =
+                    std::mem::replace(this, Self::Ready(Ok(ResolvedValue::new(Value::Null))))
+                else {
                     unreachable!()
                 };
                 Poll::Ready(res)
@@ -163,6 +203,9 @@ pub struct ResolveContext<'a> {
     pub path: &'a [PathSegment],
     /// Request-scoped dependency-injection / context data.
     pub data: &'a RequestData,
+    /// Subtree-scoped local context inherited from ancestor fields (and any
+    /// initial local context on [`crate::ExecutionRequest`]).
+    pub local_context: &'a LocalContext,
     /// The operation definition being executed.
     pub operation: &'a ast::OperationDefinition,
     /// Named fragment definitions in the document.
@@ -189,6 +232,18 @@ impl<'a> ResolveContext<'a> {
     #[inline]
     pub fn data_arc<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
         self.data.get_arc::<T>()
+    }
+
+    /// Look up a subtree-scoped local context value by type.
+    #[inline]
+    pub fn local<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
+        self.local_context.get::<T>()
+    }
+
+    /// Look up a cloned `Arc<T>` from subtree-scoped local context.
+    #[inline]
+    pub fn local_arc<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        self.local_context.get_arc::<T>()
     }
 
     /// Report an additional error located at this field, at the response path
@@ -256,13 +311,32 @@ pub trait FieldResolver: Send + Sync {
     }
 }
 
-/// Adapter wrapping a synchronous closure as a [`FieldResolver`] with zero
-/// per-call heap allocation.
+/// Adapter wrapping a synchronous closure returning [`Value`] as a
+/// [`FieldResolver`] with zero per-call heap allocation.
 pub struct SyncResolver<F>(pub F);
 
 impl<F> FieldResolver for SyncResolver<F>
 where
     F: Fn(ResolveContext<'_>) -> Result<Value, FieldError> + Send + Sync,
+{
+    #[inline]
+    fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+        ResolveFuture::ready_value((self.0)(ctx))
+    }
+
+    #[inline]
+    fn resolve_detached(&self, ctx: ResolveContext<'_>) -> Option<ResolveFuture<'static>> {
+        Some(ResolveFuture::ready_value((self.0)(ctx)))
+    }
+}
+
+/// Adapter wrapping a synchronous closure returning [`ResolvedValue`] (with
+/// optional [`crate::LocalContextTree`]) as a [`FieldResolver`].
+pub struct SyncScopedResolver<F>(pub F);
+
+impl<F> FieldResolver for SyncScopedResolver<F>
+where
+    F: Fn(ResolveContext<'_>) -> Result<ResolvedValue, FieldError> + Send + Sync,
 {
     #[inline]
     fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
@@ -275,13 +349,37 @@ where
     }
 }
 
-/// Adapter wrapping an async closure as a [`FieldResolver`].
+/// Adapter wrapping an async closure returning [`Value`] as a [`FieldResolver`].
 pub struct AsyncResolver<F>(pub F);
 
 impl<F, Fut> FieldResolver for AsyncResolver<F>
 where
     F: Fn(ResolveContext<'_>) -> Fut + Send + Sync,
     Fut: Future<Output = Result<Value, FieldError>> + Send + 'static,
+{
+    #[inline]
+    fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+        let fut = (self.0)(ctx);
+        ResolveFuture::Pending(Box::pin(async move { fut.await.map(ResolvedValue::new) }))
+    }
+
+    #[inline]
+    fn resolve_detached(&self, ctx: ResolveContext<'_>) -> Option<ResolveFuture<'static>> {
+        let fut = (self.0)(ctx);
+        Some(ResolveFuture::Pending(Box::pin(async move {
+            fut.await.map(ResolvedValue::new)
+        })))
+    }
+}
+
+/// Adapter wrapping an async closure returning [`ResolvedValue`] (with
+/// optional [`crate::LocalContextTree`]) as a [`FieldResolver`].
+pub struct AsyncScopedResolver<F>(pub F);
+
+impl<F, Fut> FieldResolver for AsyncScopedResolver<F>
+where
+    F: Fn(ResolveContext<'_>) -> Fut + Send + Sync,
+    Fut: Future<Output = Result<ResolvedValue, FieldError>> + Send + 'static,
 {
     #[inline]
     fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
@@ -428,6 +526,20 @@ impl ResolverRegistry {
         self.register_field(type_name, field_name, SyncResolver(f))
     }
 
+    /// Convenience helper to register a synchronous resolver closure returning
+    /// a [`ResolvedValue`] (with optional [`crate::LocalContextTree`]).
+    pub fn register_sync_scoped<F>(
+        &mut self,
+        type_name: impl Into<String>,
+        field_name: impl Into<String>,
+        f: F,
+    ) -> &mut Self
+    where
+        F: Fn(ResolveContext<'_>) -> Result<ResolvedValue, FieldError> + Send + Sync + 'static,
+    {
+        self.register_field(type_name, field_name, SyncScopedResolver(f))
+    }
+
     /// Convenience helper to register an async resolver closure.
     pub fn register_async<F, Fut>(
         &mut self,
@@ -440,6 +552,21 @@ impl ResolverRegistry {
         Fut: Future<Output = Result<Value, FieldError>> + Send + 'static,
     {
         self.register_field(type_name, field_name, AsyncResolver(f))
+    }
+
+    /// Convenience helper to register an async resolver closure returning a
+    /// [`ResolvedValue`] (with optional [`crate::LocalContextTree`]).
+    pub fn register_async_scoped<F, Fut>(
+        &mut self,
+        type_name: impl Into<String>,
+        field_name: impl Into<String>,
+        f: F,
+    ) -> &mut Self
+    where
+        F: Fn(ResolveContext<'_>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<ResolvedValue, FieldError>> + Send + 'static,
+    {
+        self.register_field(type_name, field_name, AsyncScopedResolver(f))
     }
 
     /// Register a [`SubscriptionResolver`] for the root subscription field

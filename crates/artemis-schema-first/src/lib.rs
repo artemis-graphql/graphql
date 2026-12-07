@@ -184,6 +184,9 @@
 //! | `name: T` | GraphQL argument `name` (camelCased), converted with `FromValue`; `#[arg("gqlName")]` renames it |
 //! | `#[data] x: &T`, `Option<&T>` | application or request data (`Ctx::try_data` / `Ctx::data`) |
 //! | `#[data] x: Arc<T>`, `Option<Arc<T>>`, `T`, `Option<T>` | the same, shared or cloned (usable in `async fn`) |
+//! | `#[local] x: &T`, `Option<&T>` | subtree local context (`Ctx::try_local` / `Ctx::local`) |
+//! | `#[local] x: Arc<T>`, `Option<Arc<T>>`, `T`, `Option<T>` | the same, shared or cloned (usable in `async fn`) |
+//! | `local: &LocalContext` / `LocalContext` | the subtree `LocalContext` map (by value in `async fn`) |
 //! | `loader: DataLoader<K, L>`, `#[loader("name")]` | this request's dataloader |
 //! | `#[parent] p: T` | the parent value (`&Value`, `Value`, or any `T: FromValue`) |
 //! | `#[parent("field")] f: T` | one field of the parent value |

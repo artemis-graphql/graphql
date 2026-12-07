@@ -109,6 +109,7 @@ mod entity;
 mod error;
 mod lifecycle;
 mod loaders;
+mod local;
 mod pipeline;
 mod registration;
 mod resolver;
@@ -123,14 +124,15 @@ pub use artemis_core::{
     CANNOT_SEND_PQ_ID_AND_BODY_CODE, CANNOT_SEND_PQ_ID_AND_BODY_MESSAGE,
     DEFAULT_DOCUMENT_CACHE_MAX_BYTES, DEFAULT_DOCUMENT_CACHE_MAX_DOCUMENT_BYTES,
     DEFAULT_DOCUMENT_CACHE_MAX_ENTRIES, DEFAULT_MAX_DEPTH, DocumentCache, DocumentCacheConfig,
-    DocumentCacheStats, DocumentKey, FieldError, ManifestError, ManifestOperation,
-    OPERATION_NOT_ALLOWED_CODE, OperationManifest, OperationStore, OperationTypes, OrderedMap,
+    DocumentCacheStats, DocumentKey, FieldError, LocalContext, LocalContextTree,
+    LocalContextUpdate, ManifestError, ManifestOperation, OPERATION_NOT_ALLOWED_CODE,
+    OperationManifest, OperationStore, OperationTypes, OrderedMap,
     PERSISTED_QUERY_HASH_MISMATCH_CODE, PERSISTED_QUERY_HASH_MISMATCH_MESSAGE,
     PERSISTED_QUERY_NOT_FOUND_CODE, PERSISTED_QUERY_NOT_FOUND_MESSAGE,
     PERSISTED_QUERY_NOT_IN_LIST_CODE, PERSISTED_QUERY_NOT_SUPPORTED_CODE,
     PERSISTED_QUERY_NOT_SUPPORTED_MESSAGE, PERSISTED_QUERY_ONLY_CODE, PERSISTED_QUERY_ONLY_MESSAGE,
-    PERSISTED_QUERY_UNSUPPORTED_VERSION_MESSAGE, PathSegment, PersistedOperations, Sha256,
-    StoredOperation, TrustedOperationsConfig, Value, encode_sha256_hex, parse_sha256_hex,
+    PERSISTED_QUERY_UNSUPPORTED_VERSION_MESSAGE, PathSegment, PersistedOperations, ResolvedValue,
+    Sha256, StoredOperation, TrustedOperationsConfig, Value, encode_sha256_hex, parse_sha256_hex,
     persisted_query_not_found_response, persisted_query_not_supported_response, sha256, sha256_hex,
 };
 pub use artemis_federation::{
@@ -145,6 +147,7 @@ pub use directive::{DirectiveLocation, DirectiveSite, DirectiveWiring};
 pub use error::{
     Error, ErrorPolicy, INTERNAL_ERROR_MESSAGE, InternalErrorHook, Result, ToFieldError, codes,
 };
+pub use local::{IntoResolveOutput, WithLocal};
 pub use registration::Registration;
 pub use resolver::{MapResult, PropertyResolver};
 pub use server::{Request, Response, Server};

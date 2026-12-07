@@ -95,6 +95,7 @@ use crate::instrumentation::{
     RequestHooks, RequestStates, SubscribeContext, close_request_hooks, run_subscribe_chain,
     slot_has_phase, start_request_mut,
 };
+use crate::local_context::{LocalContext, LocalContextTree, ResolvedValue};
 use crate::map::OrderedMap;
 use crate::resolver::{BoxFuture, RequestData, ResolveContext, ResolverRegistry};
 use crate::sub_plan::{CompiledSubPlan, SourceLocator};
@@ -106,14 +107,49 @@ use crate::value::Value;
 // ---------------------------------------------------------------------------
 
 /// A root subscription field's source event stream: boxed, `Send` and
-/// `'static` (it outlives the subscribe call). Each item is one event, or an
-/// error that ends the subscription.
-pub type EventStream = Pin<Box<dyn Stream<Item = Result<Value, FieldError>> + Send + 'static>>;
+/// `'static` (it outlives the subscribe call). Each item is one event
+/// ([`ResolvedValue`], carrying the event [`Value`] and optional per-event
+/// local context), or an error that ends the subscription.
+pub type EventStream =
+    Pin<Box<dyn Stream<Item = Result<ResolvedValue, FieldError>> + Send + 'static>>;
 
-/// Box any suitable stream as an [`EventStream`].
+/// Adapter converting a stream of `Result<V, FieldError>` (`V: Into<ResolvedValue>`)
+/// into an [`EventStream`].
+struct MapResolvedStream<S>(Pin<Box<S>>);
+
+impl<S, V> Stream for MapResolvedStream<S>
+where
+    S: Stream<Item = Result<V, FieldError>>,
+    V: Into<ResolvedValue>,
+{
+    type Item = Result<ResolvedValue, FieldError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match self.0.as_mut().poll_next(cx) {
+            Poll::Ready(Some(res)) => Poll::Ready(Some(res.map(Into::into))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+/// Box any suitable stream of [`Value`] items as an [`EventStream`].
 pub fn event_stream<S>(stream: S) -> EventStream
 where
     S: Stream<Item = Result<Value, FieldError>> + Send + 'static,
+{
+    Box::pin(MapResolvedStream(Box::pin(stream)))
+}
+
+/// Box any suitable stream of [`ResolvedValue`] items (carrying optional
+/// per-event local context) as an [`EventStream`].
+pub fn scoped_event_stream<S>(stream: S) -> EventStream
+where
+    S: Stream<Item = Result<ResolvedValue, FieldError>> + Send + 'static,
 {
     Box::pin(stream)
 }
@@ -504,7 +540,10 @@ impl NextEvent {
 
     /// Poll for the next item; once it is ready the source is held
     /// directly again ([`NextEvent::into_source`]).
-    fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Value, FieldError>>> {
+    fn poll_event(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<ResolvedValue, FieldError>>> {
         match self {
             Self::Direct(source) => source.as_mut().poll_next(cx),
             Self::Driven(driver) => {
@@ -530,7 +569,7 @@ struct PullEvent {
 }
 
 impl Future for PullEvent {
-    type Output = (EventStream, Option<Result<Value, FieldError>>);
+    type Output = (EventStream, Option<Result<ResolvedValue, FieldError>>);
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let source = self
@@ -582,6 +621,7 @@ struct Subscription<S> {
     query: String,
     operation_name: Option<String>,
     data: RequestData,
+    local_context: LocalContext,
     extensions: OrderedMap<String, Value>,
     resolvers: Option<Arc<ResolverRegistry>>,
     dispatcher: Option<Arc<dyn BatchDispatcher>>,
@@ -649,16 +689,44 @@ impl<S: Deref<Target = Schema>> Subscription<S> {
         );
     }
 
+    /// Compute the per-event root [`LocalContext`] and optional per-item root
+    /// field [`LocalContextTree`] for one source event.
+    fn event_local(
+        &self,
+        event_tree: Option<Box<LocalContextTree>>,
+    ) -> (Option<LocalContext>, Option<LocalContextTree>) {
+        let Some(tree) = event_tree else {
+            return (None, None);
+        };
+        if self.event_is_value {
+            match *tree {
+                LocalContextTree::Scoped {
+                    update,
+                    items: None,
+                } => (Some(self.local_context.apply(update)), None),
+                other => (None, Some(other)),
+            }
+        } else {
+            let (next_local, items) = tree.split_for_value(&self.local_context);
+            (Some(next_local), items.map(LocalContextTree::List))
+        }
+    }
+
     /// `MapSourceToResponseEvent` for one event when no `EXECUTE`-phase hooks
     /// are installed: calls `execute_operation_body` directly so the per-event
     /// boxed future stays small (~528 B instead of embedding `run_execute_chain`).
-    async fn execute_event_direct(&self, event: Value) -> ExecutionResponse {
+    async fn execute_event_direct(&self, event: ResolvedValue) -> ExecutionResponse {
+        let ResolvedValue {
+            value: event_value,
+            local_context: event_tree,
+        } = event;
+        let (event_local, root_field_local) = self.event_local(event_tree);
         let root_value = if self.event_is_value {
             let mut root = OrderedMap::with_capacity(1);
-            root.push_unique(self.root_field.clone(), event);
+            root.push_unique(self.root_field.clone(), event_value);
             Value::Object(root)
         } else {
-            event
+            event_value
         };
         let scoped = self
             .event_scope
@@ -678,6 +746,8 @@ impl<S: Deref<Target = Schema>> Subscription<S> {
             };
         let env = OperationEnv {
             data: scoped.as_ref().map_or(&self.data, |c| &c.data),
+            local_context: event_local.as_ref().unwrap_or(&self.local_context),
+            root_field_local: root_field_local.as_ref(),
             extensions: &self.extensions,
             resolvers: self.resolvers.as_deref(),
             dispatcher: match &scoped {
@@ -726,17 +796,22 @@ impl<S: Deref<Target = Schema>> Subscription<S> {
 
     /// `MapSourceToResponseEvent` for one event when `EXECUTE`-phase hooks are
     /// installed.
-    async fn execute_event_with_hooks(&self, event: Value) -> ExecutionResponse {
+    async fn execute_event_with_hooks(&self, event: ResolvedValue) -> ExecutionResponse {
         let sub_inst = self
             .instrumentation
             .as_deref()
             .expect("execute_event_with_hooks requires SubInstrumentation");
+        let ResolvedValue {
+            value: event_value,
+            local_context: event_tree,
+        } = event;
+        let (event_local, root_field_local) = self.event_local(event_tree);
         let root_value = if self.event_is_value {
             let mut root = OrderedMap::with_capacity(1);
-            root.push_unique(self.root_field.clone(), event);
+            root.push_unique(self.root_field.clone(), event_value);
             Value::Object(root)
         } else {
-            event
+            event_value
         };
         let scoped = self
             .event_scope
@@ -744,6 +819,8 @@ impl<S: Deref<Target = Schema>> Subscription<S> {
             .map(|scope| scope.event_context(&self.data));
         let env = OperationEnv {
             data: scoped.as_ref().map_or(&self.data, |c| &c.data),
+            local_context: event_local.as_ref().unwrap_or(&self.local_context),
+            root_field_local: root_field_local.as_ref(),
             extensions: &self.extensions,
             resolvers: self.resolvers.as_deref(),
             dispatcher: match &scoped {
@@ -922,7 +999,8 @@ where
                                 ),
                                 Some(SubscriptionPhase::Executing),
                             );
-                            let response = plan.execute(schema, event, event_scope.as_deref());
+                            let response =
+                                plan.execute(schema, event.value, event_scope.as_deref());
                             debug_assert_eq!(
                                 subscription_transition(
                                     SubscriptionPhase::Executing,
@@ -1148,6 +1226,7 @@ where
         query,
         operation_name,
         data,
+        local_context,
         extensions,
         resolvers,
         dispatcher,
@@ -1172,6 +1251,7 @@ where
             query,
             operation_name,
             data,
+            local_context,
             extensions,
             resolvers,
             dispatcher,
@@ -1337,6 +1417,8 @@ where
                             } else {
                                 let env = OperationEnv {
                                     data: &request.data,
+                                    local_context: &request.local_context,
+                                    root_field_local: None,
                                     extensions: &request.extensions,
                                     resolvers: request.resolvers.as_deref(),
                                     dispatcher: request.dispatcher.as_ref(),
@@ -1449,6 +1531,7 @@ where
                 query,
                 operation_name,
                 data,
+                local_context,
                 extensions,
                 resolvers,
                 dispatcher,
@@ -1505,6 +1588,7 @@ where
                     query,
                     operation_name,
                     data,
+                    local_context,
                     extensions,
                     resolvers,
                     dispatcher,
@@ -1762,6 +1846,7 @@ async fn create_source_event_stream<'d>(
             variables,
             path: &path,
             data: &request.data,
+            local_context: &request.local_context,
             operation,
             fragments,
             errors: &errors,

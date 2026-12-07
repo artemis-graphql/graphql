@@ -240,7 +240,7 @@ fn products_subgraph(batches: &Arc<AtomicUsize>) -> Subgraph {
             "Product",
             move |_ctx: EntityContext<'_>, reps: Vec<Representation>| {
                 product_batches.fetch_add(1, Ordering::SeqCst);
-                async move { Ok(reps.iter().map(|r| Ok(find_product(r))).collect()) }
+                async move { Ok(reps.iter().map(|r| Ok(find_product(r).into())).collect()) }
             },
         )
         .entity_resolver_fn("DeprecatedProduct", |_ctx, rep| {

@@ -19,7 +19,7 @@ use crate::diag::Errors;
 use crate::emit::{Callee, CratePath, lazy};
 use crate::func::{self, Func, Gen, Output, Role, Site};
 use crate::names::{RenameRule, strip_raw};
-use crate::types::{last_path_segment, unwrap_named};
+use crate::types::{last_path_segment, unwrap_first_arg, unwrap_named};
 
 use super::{
     CfCrate, Directives, default_expr_to_ast, extract_doc_comment, opt_desc_call, parse_crate_type,
@@ -669,15 +669,15 @@ fn field_output_type_tokens(
 
     match f.site {
         Site::Resolver => (
-            quote!(#cf::register_output::<#ret_ty>(__registry);),
-            quote!(#cf::output_type_ref::<#ret_ty>()),
+            quote!(#cf::register_resolver_output::<#ret_ty>(__registry);),
+            quote!(#cf::resolver_output_type_ref::<#ret_ty>()),
         ),
         Site::Subscription => {
             if let Some(item_ty) = func::stream_item(ret_ty) {
-                let inner = unwrap_named(item_ty, "Result").unwrap_or(item_ty);
+                let inner = unwrap_first_arg(item_ty, "Result").unwrap_or(item_ty);
                 (
-                    quote!(#cf::register_output::<#inner>(__registry);),
-                    quote!(#cf::output_type_ref::<#inner>()),
+                    quote!(#cf::register_resolver_output::<#inner>(__registry);),
+                    quote!(#cf::resolver_output_type_ref::<#inner>()),
                 )
             } else {
                 (
@@ -688,10 +688,10 @@ fn field_output_type_tokens(
         }
         Site::ListStream => {
             let (reg_item, item_ref) = if let Some(item_ty) = func::stream_item(ret_ty) {
-                let inner = unwrap_named(item_ty, "Result").unwrap_or(item_ty);
+                let inner = unwrap_first_arg(item_ty, "Result").unwrap_or(item_ty);
                 (
-                    quote!(#cf::register_output::<#inner>(__registry);),
-                    quote!(#cf::output_type_ref::<#inner>()),
+                    quote!(#cf::register_resolver_output::<#inner>(__registry);),
+                    quote!(#cf::resolver_output_type_ref::<#inner>()),
                 )
             } else {
                 (

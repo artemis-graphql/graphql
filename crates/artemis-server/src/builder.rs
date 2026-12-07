@@ -38,6 +38,7 @@ use crate::lifecycle::{
     decide_federation, transition,
 };
 use crate::loaders::{LoaderFactory, LoaderKey, LoaderLookup, LoaderType};
+use crate::local::IntoResolveOutput;
 use crate::pipeline::{
     PersistedDecision, PersistedHooks, TrustedSetting, UserHooks, assemble, decide_persisted,
 };
@@ -49,7 +50,6 @@ use crate::server::{FederationInfo, INST_STRIPES, Server, ServerInner};
 use crate::subscription::{
     IntoEvent, ListStreamAsyncFn, ListStreamFn, SubscribeAsyncFn, SubscribeFn,
 };
-use crate::value::IntoValue;
 
 /// Whether the server builds a federation subgraph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -226,7 +226,7 @@ impl<K, L, KF> EntityFactory for LoaderEntityFactory<K, L, KF>
 where
     K: Eq + Hash + Clone + Send + Sync + 'static,
     L: BatchLoader<K> + 'static,
-    L::Value: IntoValue,
+    L::Value: IntoResolveOutput,
     L::Error: Into<Error>,
     KF: Fn(&Representation) -> Option<K> + Send + Sync + 'static,
 {
@@ -507,7 +507,8 @@ impl ServerBuilder {
     /// the client goes away or the list's place in the response disappears.
     /// Everywhere else the stream is collected into the list.
     ///
-    /// Items are values ([`IntoValue`]) or `Result<T, E>` with
+    /// Items are values ([`IntoResolveOutput`], including any
+    /// [`crate::IntoValue`] or [`crate::WithLocal`]) or `Result<T, E>` with
     /// `E: Into<Error>`; an `Err` item ends the list with a field error at
     /// the list field, mapped and masked by the error policy. The stream is
     /// `'static`: take what it needs (a dataloader, application data) from
@@ -614,7 +615,7 @@ impl ServerBuilder {
     ) -> Self
     where
         F: Fn(Ctx<'_>) -> Result<T, Error> + Send + Sync + 'static,
-        T: IntoValue + 'static,
+        T: IntoResolveOutput + 'static,
     {
         self.push_field(
             Target::Type(type_name.into()),
@@ -640,7 +641,7 @@ impl ServerBuilder {
     where
         F: Fn(Ctx<'_>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<T, Error>> + Send + 'static,
-        T: IntoValue + 'static,
+        T: IntoResolveOutput + 'static,
     {
         self.push_field(
             Target::Type(type_name.into()),
@@ -671,7 +672,7 @@ impl ServerBuilder {
     where
         F: Fn(Ctx<'_>) -> Result<Fut, Error> + Send + Sync + 'static,
         Fut: Future<Output = Result<T, E>> + Send + 'static,
-        T: IntoValue + 'static,
+        T: IntoResolveOutput + 'static,
         E: Into<Error> + 'static,
     {
         self.push_field(
@@ -708,7 +709,7 @@ impl ServerBuilder {
     pub fn query<F, T>(self, field_name: impl Into<String>, f: F) -> Self
     where
         F: Fn(Ctx<'_>) -> Result<T, Error> + Send + Sync + 'static,
-        T: IntoValue + 'static,
+        T: IntoResolveOutput + 'static,
     {
         self.root_sync(OperationType::Query, field_name, f)
     }
@@ -718,7 +719,7 @@ impl ServerBuilder {
     where
         F: Fn(Ctx<'_>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<T, Error>> + Send + 'static,
-        T: IntoValue + 'static,
+        T: IntoResolveOutput + 'static,
     {
         self.root_async(OperationType::Query, field_name, f)
     }
@@ -743,7 +744,7 @@ impl ServerBuilder {
     where
         F: Fn(Ctx<'_>) -> Result<Fut, Error> + Send + Sync + 'static,
         Fut: Future<Output = Result<T, E>> + Send + 'static,
-        T: IntoValue + 'static,
+        T: IntoResolveOutput + 'static,
         E: Into<Error> + 'static,
     {
         self.root_try_async(OperationType::Query, field_name, f)
@@ -754,7 +755,7 @@ impl ServerBuilder {
     pub fn mutation<F, T>(self, field_name: impl Into<String>, f: F) -> Self
     where
         F: Fn(Ctx<'_>) -> Result<T, Error> + Send + Sync + 'static,
-        T: IntoValue + 'static,
+        T: IntoResolveOutput + 'static,
     {
         self.root_sync(OperationType::Mutation, field_name, f)
     }
@@ -764,7 +765,7 @@ impl ServerBuilder {
     where
         F: Fn(Ctx<'_>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<T, Error>> + Send + 'static,
-        T: IntoValue + 'static,
+        T: IntoResolveOutput + 'static,
     {
         self.root_async(OperationType::Mutation, field_name, f)
     }
@@ -776,7 +777,7 @@ impl ServerBuilder {
     where
         F: Fn(Ctx<'_>) -> Result<Fut, Error> + Send + Sync + 'static,
         Fut: Future<Output = Result<T, E>> + Send + 'static,
-        T: IntoValue + 'static,
+        T: IntoResolveOutput + 'static,
         E: Into<Error> + 'static,
     {
         self.root_try_async(OperationType::Mutation, field_name, f)
@@ -785,7 +786,7 @@ impl ServerBuilder {
     fn root_sync<F, T>(self, op: OperationType, field_name: impl Into<String>, f: F) -> Self
     where
         F: Fn(Ctx<'_>) -> Result<T, Error> + Send + Sync + 'static,
-        T: IntoValue + 'static,
+        T: IntoResolveOutput + 'static,
     {
         self.push_field(
             Target::Root(op),
@@ -803,7 +804,7 @@ impl ServerBuilder {
     where
         F: Fn(Ctx<'_>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<T, Error>> + Send + 'static,
-        T: IntoValue + 'static,
+        T: IntoResolveOutput + 'static,
     {
         self.push_field(
             Target::Root(op),
@@ -826,7 +827,7 @@ impl ServerBuilder {
     where
         F: Fn(Ctx<'_>) -> Result<Fut, Error> + Send + Sync + 'static,
         Fut: Future<Output = Result<T, E>> + Send + 'static,
-        T: IntoValue + 'static,
+        T: IntoResolveOutput + 'static,
         E: Into<Error> + 'static,
     {
         self.push_field(
@@ -867,7 +868,8 @@ impl ServerBuilder {
     /// selection set like a query result (register
     /// [`subscription_event`](Self::subscription_event) to map it first).
     ///
-    /// The stream is any `Stream` whose items are values ([`IntoValue`]) or
+    /// The stream is any `Stream` whose items are values ([`IntoResolveOutput`],
+    /// including any [`crate::IntoValue`] or [`crate::WithLocal`]) or
     /// `Result<T, E>` with `E: Into<Error>`: an `Err` item ends the
     /// subscription with one response carrying the (mapped) error. An `Err`
     /// from the closure is a request error: the subscription does not start.
@@ -1010,7 +1012,7 @@ impl ServerBuilder {
     pub fn subscription_event<F, T>(self, field_name: impl Into<String>, f: F) -> Self
     where
         F: Fn(Ctx<'_>) -> Result<T, Error> + Send + Sync + 'static,
-        T: IntoValue + 'static,
+        T: IntoResolveOutput + 'static,
     {
         self.push_field_kind(
             Target::Root(OperationType::Subscription),
@@ -1031,7 +1033,7 @@ impl ServerBuilder {
     where
         F: Fn(Ctx<'_>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<T, Error>> + Send + 'static,
-        T: IntoValue + 'static,
+        T: IntoResolveOutput + 'static,
     {
         self.push_field_kind(
             Target::Root(OperationType::Subscription),
@@ -1175,7 +1177,7 @@ impl ServerBuilder {
     pub fn entity_fn<F, T>(self, type_name: impl Into<String>, f: F) -> Self
     where
         F: Fn(EntityCtx<'_>, Representation) -> Result<T, Error> + Send + Sync + 'static,
-        T: IntoValue + 'static,
+        T: IntoResolveOutput + 'static,
     {
         self.push_plain_entity(type_name, move |shared| {
             Arc::new(EntityFn {
@@ -1212,7 +1214,7 @@ impl ServerBuilder {
     where
         F: Fn(EntityCtx<'_>, Representation) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<T, Error>> + Send + 'static,
-        T: IntoValue + Send + 'static,
+        T: IntoResolveOutput + Send + 'static,
     {
         self.push_plain_entity(type_name, move |shared| {
             Arc::new(EntityAsyncFn {
@@ -1231,7 +1233,7 @@ impl ServerBuilder {
     where
         F: Fn(EntityCtx<'_>, Representation) -> Result<Fut, Error> + Send + Sync + 'static,
         Fut: Future<Output = Result<T, E>> + Send + 'static,
-        T: IntoValue + Send + 'static,
+        T: IntoResolveOutput + Send + 'static,
         E: Into<Error> + 'static,
     {
         self.push_plain_entity(type_name, move |shared| {
@@ -1249,7 +1251,7 @@ impl ServerBuilder {
     where
         F: Fn(EntityCtx<'_>, Vec<Representation>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Vec<Result<T, Error>>, Error>> + Send + 'static,
-        T: IntoValue + 'static,
+        T: IntoResolveOutput + 'static,
     {
         self.push_plain_entity(type_name, move |shared| {
             Arc::new(EntityBatchFn {
@@ -1279,7 +1281,7 @@ impl ServerBuilder {
     where
         K: Eq + Hash + Clone + Send + Sync + 'static,
         L: BatchLoader<K> + 'static,
-        L::Value: IntoValue,
+        L::Value: IntoResolveOutput,
         L::Error: Into<Error>,
     {
         self.push_entity(
@@ -1303,7 +1305,7 @@ impl ServerBuilder {
     where
         K: Eq + Hash + Clone + Send + Sync + 'static,
         L: BatchLoader<K> + 'static,
-        L::Value: IntoValue,
+        L::Value: IntoResolveOutput,
         L::Error: Into<Error>,
     {
         self.push_entity(
@@ -2298,7 +2300,7 @@ struct EventValue;
 
 impl FieldResolver for EventValue {
     fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
-        ResolveFuture::Ready(Ok(ctx.parent.clone()))
+        ResolveFuture::ready_value(Ok(ctx.parent.clone()))
     }
 }
 

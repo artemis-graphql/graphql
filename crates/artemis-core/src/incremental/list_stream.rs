@@ -47,18 +47,52 @@ use std::task::{Context, Poll, Waker};
 use futures_core::Stream;
 
 use crate::error::FieldError;
+use crate::local_context::{LocalContextTree, ResolvedValue};
 use crate::resolver::{BoxFuture, FieldResolver, ResolveContext, ResolveFuture};
 use crate::value::Value;
 
 /// The items of an async list: boxed, `Send` and `'static` (it can outlive
 /// the resolver call and the payload that started it). Each item is one list
-/// item, or an error that ends the list.
-pub type ItemStream = Pin<Box<dyn Stream<Item = Result<Value, FieldError>> + Send + 'static>>;
+/// item ([`ResolvedValue`], carrying the [`Value`] and optional per-item local
+/// context), or an error that ends the list.
+pub type ItemStream =
+    Pin<Box<dyn Stream<Item = Result<ResolvedValue, FieldError>> + Send + 'static>>;
 
-/// Box any suitable stream as an [`ItemStream`].
+struct MapResolvedItemStream<S>(Pin<Box<S>>);
+
+impl<S, V> Stream for MapResolvedItemStream<S>
+where
+    S: Stream<Item = Result<V, FieldError>>,
+    V: Into<ResolvedValue>,
+{
+    type Item = Result<ResolvedValue, FieldError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match self.0.as_mut().poll_next(cx) {
+            Poll::Ready(Some(res)) => Poll::Ready(Some(res.map(Into::into))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+/// Box any suitable stream of [`Value`] items as an [`ItemStream`].
 pub fn item_stream<S>(stream: S) -> ItemStream
 where
     S: Stream<Item = Result<Value, FieldError>> + Send + 'static,
+{
+    Box::pin(MapResolvedItemStream(Box::pin(stream)))
+}
+
+/// Box any suitable stream of [`ResolvedValue`] items (carrying optional
+/// per-item local context) as an [`ItemStream`].
+pub fn scoped_item_stream<S>(stream: S) -> ItemStream
+where
+    S: Stream<Item = Result<ResolvedValue, FieldError>> + Send + 'static,
 {
     Box::pin(stream)
 }
@@ -122,16 +156,29 @@ where
 /// `@stream`).
 pub(crate) struct CollectListStream(pub(crate) Arc<dyn ListStreamResolver>);
 
-/// Drain whatever `stream` has ready now into `items`: `Some(Ok(()))` when
-/// it ended, `Some(Err)` on an error item, `None` when it is pending.
+/// Drain whatever `stream` has ready now into `items` (and lazily `locals`
+/// only when at least one item attaches a local-context update): `Some(Ok(()))`
+/// when it ended, `Some(Err)` on an error item, `None` when it is pending.
 fn drain_ready(
     stream: &mut ItemStream,
     items: &mut Vec<Value>,
+    locals: &mut Option<Vec<Option<LocalContextTree>>>,
     cx: &mut Context<'_>,
 ) -> Option<Result<(), FieldError>> {
     loop {
         match stream.as_mut().poll_next(cx) {
-            Poll::Ready(Some(Ok(item))) => items.push(item),
+            Poll::Ready(Some(Ok(ResolvedValue {
+                value,
+                local_context,
+            }))) => {
+                if let Some(tree) = local_context {
+                    let vec = locals.get_or_insert_with(|| vec![None; items.len()]);
+                    vec.push(Some(*tree));
+                } else if let Some(vec) = locals.as_mut() {
+                    vec.push(None);
+                }
+                items.push(value);
+            }
             Poll::Ready(Some(Err(err))) => return Some(Err(err)),
             Poll::Ready(None) => return Some(Ok(())),
             Poll::Pending => return None,
@@ -139,17 +186,29 @@ fn drain_ready(
     }
 }
 
+fn finish_collected(
+    items: Vec<Value>,
+    locals: Option<Vec<Option<LocalContextTree>>>,
+) -> ResolvedValue {
+    let local_context = locals.and_then(LocalContextTree::list).map(Box::new);
+    ResolvedValue::with_tree(Value::List(items), local_context)
+}
+
 /// Collect `stream`: synchronously when every item is ready now (no future
 /// is boxed), otherwise as a future.
 fn collect(mut stream: ItemStream) -> ResolveFuture<'static> {
     let mut items = Vec::with_capacity(stream.size_hint().0);
+    let mut locals: Option<Vec<Option<LocalContextTree>>> = None;
     let mut cx = Context::from_waker(Waker::noop());
-    match drain_ready(&mut stream, &mut items, &mut cx) {
-        Some(Ok(())) => ResolveFuture::Ready(Ok(Value::List(items))),
+    match drain_ready(&mut stream, &mut items, &mut locals, &mut cx) {
+        Some(Ok(())) => ResolveFuture::Ready(Ok(finish_collected(items, locals))),
         Some(Err(err)) => ResolveFuture::Ready(Err(err)),
         None => ResolveFuture::Pending(Box::pin(std::future::poll_fn(
-            move |cx| match drain_ready(&mut stream, &mut items, cx) {
-                Some(Ok(())) => Poll::Ready(Ok(Value::List(std::mem::take(&mut items)))),
+            move |cx| match drain_ready(&mut stream, &mut items, &mut locals, cx) {
+                Some(Ok(())) => Poll::Ready(Ok(finish_collected(
+                    std::mem::take(&mut items),
+                    locals.take(),
+                ))),
                 Some(Err(err)) => Poll::Ready(Err(err)),
                 None => Poll::Pending,
             },

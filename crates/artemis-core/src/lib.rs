@@ -47,6 +47,7 @@ pub mod incremental;
 pub mod instrumentation;
 pub mod introspection;
 pub mod json;
+pub mod local_context;
 pub mod map;
 pub mod persisted;
 pub mod resolver;
@@ -80,6 +81,7 @@ pub use instrumentation::{
     ValidationCacheability,
 };
 pub use json::JsonError;
+pub use local_context::{LocalContext, LocalContextTree, LocalContextUpdate, ResolvedValue};
 pub use map::OrderedMap;
 pub use persisted::{
     APOLLO_MANIFEST_FORMAT, APOLLO_MANIFEST_VERSION, APQ_VERSION, ApqConfig,
@@ -94,9 +96,9 @@ pub use persisted::{
     persisted_query_not_supported_response,
 };
 pub use resolver::{
-    AsyncResolver, BoxFuture, FieldResolver, FnTypeResolver, RequestData, ResolveContext,
-    ResolveFuture, ResolverRegistry, SyncResolver, TypeResolver, default_field_resolver,
-    default_type_resolver,
+    AsyncResolver, AsyncScopedResolver, BoxFuture, FieldResolver, FnTypeResolver, RequestData,
+    ResolveContext, ResolveFuture, ResolverRegistry, SyncResolver, SyncScopedResolver,
+    TypeResolver, default_field_resolver, default_type_resolver,
 };
 pub use schema_builder::{SchemaBuilder, build_schema_from_ast, build_schema_from_sdl};
 pub use sha256::{Sha256, encode_sha256_hex, sha256, sha256_hex};

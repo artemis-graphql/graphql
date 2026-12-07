@@ -26,14 +26,14 @@ use std::task::{Context, Poll};
 
 use artemis_core::incremental::{ListStreamFuture, ListStreamResolver};
 use artemis_core::{
-    EventContext, EventScope, FieldError, RequestData, ResolveContext, Schema, Stream,
-    SubscribeFuture, SubscriptionResolver, Value,
+    EventContext, EventScope, FieldError, RequestData, ResolveContext, ResolvedValue, Schema,
+    Stream, SubscribeFuture, SubscriptionResolver,
 };
 
 use crate::context::{Ctx, RequestScope, Shared};
 use crate::error::Error;
+use crate::local::IntoResolveOutput;
 use crate::server::ServerInner;
-use crate::value::IntoValue;
 
 /// A boxed source stream of `T` events, the return type for subscribe
 /// functions that name their stream type (for example generated resolver
@@ -47,27 +47,29 @@ pub type EventStream<T> = Pin<Box<dyn Stream<Item = Result<T, Error>> + Send + '
 /// needs (`'static`, `Send`), so a transport can move it to its own task.
 pub type ResponseStream = artemis_core::ResponseStream<'static>;
 
-/// An item of a subscription's source stream: an event value, or a
-/// `Result` whose error ends the subscription.
+/// An item of a subscription's source stream: an event value (or
+/// [`crate::WithLocal`] attaching per-event local context), or a `Result`
+/// whose error ends the subscription.
 ///
-/// Implemented for every [`IntoValue`] type (an infallible source) and for
-/// `Result<T, E>` with `T: IntoValue` and `E: Into<Error>`.
+/// Implemented for every [`IntoResolveOutput`] type (an infallible source) and
+/// for `Result<T, E>` with `T: IntoResolveOutput` and `E: Into<Error>`.
 pub trait IntoEvent {
-    /// The event's value, or the error that ends the stream.
-    fn into_event(self) -> Result<Value, Error>;
+    /// The event's resolved value, or the error that ends the stream.
+    fn into_event(self) -> Result<ResolvedValue, Error>;
 }
 
-impl<T: IntoValue> IntoEvent for T {
+impl<T: IntoResolveOutput> IntoEvent for T {
     #[inline]
-    fn into_event(self) -> Result<Value, Error> {
-        Ok(self.into_value())
+    fn into_event(self) -> Result<ResolvedValue, Error> {
+        Ok(self.into_resolve_output())
     }
 }
 
-impl<T: IntoValue, E: Into<Error>> IntoEvent for Result<T, E> {
+impl<T: IntoResolveOutput, E: Into<Error>> IntoEvent for Result<T, E> {
     #[inline]
-    fn into_event(self) -> Result<Value, Error> {
-        self.map(IntoValue::into_value).map_err(Into::into)
+    fn into_event(self) -> Result<ResolvedValue, Error> {
+        self.map(IntoResolveOutput::into_resolve_output)
+            .map_err(Into::into)
     }
 }
 
@@ -83,7 +85,7 @@ where
     S: Stream,
     S::Item: IntoEvent,
 {
-    type Item = Result<Value, FieldError>;
+    type Item = Result<ResolvedValue, FieldError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         match self.inner.as_mut().poll_next(cx) {

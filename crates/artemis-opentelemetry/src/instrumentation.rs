@@ -9,8 +9,8 @@ use artemis_core::{
     FieldError, FieldWrapContext, FieldWrapper, GraphQLError, Instrumentation,
     InstrumentationPhases, NextExecute, NextField, NextParse, NextSubscribe, NextValidate,
     ObjectType, ParseContext, ParseResult, PathSegment, RequestAction, RequestContext,
-    RequestEndContext, ResolveFuture, SubscribeContext, TypeRef, ValidateContext, ValidateResult,
-    Value,
+    RequestEndContext, ResolveFuture, ResolvedValue, SubscribeContext, TypeRef, ValidateContext,
+    ValidateResult, Value,
 };
 use artemis_parser as ast;
 use opentelemetry::global::{self, BoxedTracer};
@@ -438,7 +438,7 @@ impl TracedRequest {
 /// End a field span for `res`.
 fn finish_field<H: SpanSlot>(
     mut guard: SpanGuard<H>,
-    res: &Result<Value, FieldError>,
+    res: &Result<ResolvedValue, FieldError>,
     path: &Arc<str>,
 ) {
     match res {
