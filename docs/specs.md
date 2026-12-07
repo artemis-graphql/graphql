@@ -17,6 +17,7 @@ properties on purpose, as evidence of the bug.
 | `artemis-core` | dispatch driver, default-value coercion, field timing, subscription stream, incremental dispatch, publisher |
 | `artemis-federation` | entities, `@link` resolution, `ftv1` trace lifecycle, trace tree, trace encoder |
 | `artemis-server` | build, request scope, subscription scope, instrumentation pipeline and request routes |
+| `artemis-opentelemetry` | span lifecycle, request trace mode, operation metadata, `traceparent` scanner |
 | `artemis-axum` | HTTP request lifecycle (with persisted operations: GET mutation check, APQ status and `Cache-Control`), negotiation, SSE, multipart body, shutdown, WebSocket connection, driver and operation table |
 | `artemis-macros-impl` | attribute arguments, parameters, input fields, expansion, entity join, schema source |
 | `artemis-codegenerator` | classification, naming, options, build-script output |
