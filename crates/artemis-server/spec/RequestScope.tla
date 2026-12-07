@@ -11,10 +11,13 @@
 \*   2. RequestScope { loaders, .. } goes into the request data and, when the
 \*      registry is not empty, becomes the executor's BatchDispatcher.
 \*      Steps 1-2 are skipped for a request when the server registers no
-\*      loader factory and the request has no extensions: the registry
-\*      would be empty (one loader per factory) and no dispatcher is set, so
-\*      the request has no keys to model (Ctx::loader then fails exactly as
-\*      on an empty registry).
+\*      loader factory: the registry would be empty (one loader per factory)
+\*      and no dispatcher is set, so the request has no keys to model
+\*      (Ctx::loader then fails exactly as on an empty registry). The
+\*      request's extensions then go into the request data on their own
+\*      (`RequestExtensions`, since PR #57; before, a scope was built for
+\*      them); SubscriptionScope.tla checks that `Ctx::request_extensions`
+\*      sees them either way.
 \*   3. The executor's DispatchDriver starts a wave (dispatch_all: every key
 \*      queued on every loader of *this* registry) whenever the execution tree
 \*      is Pending with has_pending() — the registry's has_pending.

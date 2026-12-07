@@ -6,10 +6,13 @@
 \*
 \* Scopes, as the code builds them:
 \*   - per subscription: `execution_request` builds one `RequestScope` (a
-\*     registry from `new_loader_registry`) exactly as for `Server::execute`,
-\*     skipped when the server has no loader and the request no extensions
-\*     (PR #28's fast path); it is the request's `dispatcher` when the server
-\*     has loaders. It serves the subscribe resolver (driven by the
+\*     registry from `new_loader_registry`, holding the request's
+\*     extensions) exactly as for `Server::execute` when the server has
+\*     loaders, and makes it the request's `dispatcher`. Without loaders
+\*     there is no scope: the request's extensions, if any, go into the
+\*     request data as `RequestExtensions` (since PR #57; before, a scope
+\*     was built for them too). `Ctx::request_extensions` reads whichever
+\*     is there (`ext`). It serves the subscribe resolver (driven by the
 \*     `DispatchDriver` around an async subscribe resolver) and, through
 \*     loaders moved into the source stream, the source (driven by the
 \*     response stream's `NextEvent` while it waits for the source:
@@ -18,7 +21,8 @@
 \*     `ExecutionRequest::event_scope` (`EventLoaders`). Each event's
 \*     execution calls it once, inside the execution future, and gets a new
 \*     registry: the event's data (the subscription's, with the new
-\*     `RequestScope` replacing the subscription's) and dispatcher. It is
+\*     `RequestScope`, holding a copy of the subscription scope's
+\*     extensions, replacing the subscription's) and dispatcher. It is
 \*     dropped with the execution: when the event's response is produced or
 \*     the stream is dropped mid-event. Without loaders no event scope is
 \*     set and the event runs with the subscription's data (there is no
@@ -57,16 +61,21 @@ VARIABLES
     srcLoaded,    \* the source made its load for the next event
     evWaits,      \* the event awaits a load on its own data's registry
     hits,         \* an event was served from a cache
-    crossHit      \* ... from an entry another event or the subscription wrote
+    crossHit,     \* ... from an entry another event or the subscription wrote
+    ext           \* where `Ctx::request_extensions` finds the extensions, per
+                  \* subscription: [sub, ev] of "none", "scope", "light"
 
 vars == <<hasLoaders, hasExt, phase, events, subReg, evReg, alive, nextReg, queued,
-          inflight, cache, srcWaits, srcLoaded, evWaits, hits, crossHit>>
+          inflight, cache, srcWaits, srcLoaded, evWaits, hits, crossHit, ext>>
 
 Phases == {"subscribing", "streaming", "executing", "done", "dropped"}
 \* Event tags (TLC cannot compare strings with numbers).
 EvTag(n) == CASE n = 1 -> "e1" [] n = 2 -> "e2" [] OTHER -> "e3"
 By == {"sub", "src"} \cup {EvTag(n) : n \in 1..MaxEvents}
 Entry == [reg : Regs, by : By]
+\* Where the extensions are: nowhere (none sent, or lost), in a
+\* `RequestScope`, or in a `RequestExtensions` entry.
+ExtAt == {"none", "scope", "light"}
 
 TypeOK ==
     /\ hasLoaders \in BOOLEAN /\ hasExt \in BOOLEAN
@@ -76,6 +85,7 @@ TypeOK ==
     /\ queued \subseteq Entry /\ inflight \subseteq Entry /\ cache \subseteq Entry
     /\ srcWaits \in [Subs -> BOOLEAN] /\ evWaits \in [Subs -> BOOLEAN]
     /\ srcLoaded \in [Subs -> BOOLEAN]
+    /\ ext \in [Subs -> [sub : ExtAt, ev : ExtAt]]
 
 Init ==
     /\ hasLoaders \in BOOLEAN /\ hasExt \in BOOLEAN
@@ -85,12 +95,15 @@ Init ==
     /\ queued = {} /\ inflight = {} /\ cache = {} /\ hits = FALSE /\ crossHit = FALSE
     /\ srcWaits = [s \in Subs |-> FALSE] /\ evWaits = [s \in Subs |-> FALSE]
     /\ srcLoaded = [s \in Subs |-> FALSE]
+    /\ ext = [s \in Subs |-> [sub |-> "none", ev |-> "none"]]
 
 \* `Server::subscribe`: the subscription's scope, then the subscribe resolver,
 \* whose loads (if any) its DispatchDriver resolves before it returns.
 Subscribe(s) ==
     /\ phase[s] = "subscribing"
-    /\ IF hasLoaders \/ hasExt
+    /\ ext' = [ext EXCEPT ![s].sub = IF hasLoaders THEN "scope"
+                                     ELSE IF hasExt THEN "light" ELSE "none"]
+    /\ IF hasLoaders
        THEN /\ subReg' = [subReg EXCEPT ![s] = nextReg]
             /\ alive' = alive \cup {nextReg}
             /\ nextReg' = nextReg + 1
@@ -108,7 +121,7 @@ SourceLoad(s) ==
     /\ queued' = queued \cup {[reg |-> subReg[s], by |-> "src"]}
     /\ srcWaits' = [srcWaits EXCEPT ![s] = TRUE]
     /\ UNCHANGED <<hasLoaders, hasExt, phase, events, subReg, evReg, alive, nextReg,
-                   inflight, cache, evWaits, hits, crossHit>>
+                   inflight, cache, evWaits, hits, crossHit, ext>>
 
 \* A wave on registry r (a DispatchDriver: the subscribe step's, the
 \* source's `NextEvent`, or the event's), for keys queued on r only.
@@ -120,7 +133,7 @@ Wave(s, r) ==
     /\ inflight' = inflight \cup {e \in queued : e.reg = r}
     /\ queued' = {e \in queued : e.reg /= r}
     /\ UNCHANGED <<srcLoaded, hasLoaders, hasExt, phase, events, subReg, evReg, alive, nextReg, cache,
-                   srcWaits, evWaits, hits, crossHit>>
+                   srcWaits, evWaits, hits, crossHit, ext>>
 
 \* The batch resolves; the waiters are woken.
 Resolve(s, r) ==
@@ -131,7 +144,7 @@ Resolve(s, r) ==
     /\ srcWaits' = IF r = subReg[s] THEN [srcWaits EXCEPT ![s] = FALSE] ELSE srcWaits
     /\ evWaits' = IF r = evReg[s] THEN [evWaits EXCEPT ![s] = FALSE] ELSE evWaits
     /\ UNCHANGED <<srcLoaded, hasLoaders, hasExt, phase, events, subReg, evReg, alive, nextReg,
-                   queued, hits, crossHit>>
+                   queued, hits, crossHit, ext>>
 
 \* The source yields an event: its execution calls the event scope once.
 StartEvent(s) ==
@@ -144,6 +157,12 @@ StartEvent(s) ==
             /\ alive' = alive \cup {nextReg}
             /\ nextReg' = nextReg + 1
        ELSE UNCHANGED <<evReg, alive, nextReg>>
+    \* `EventLoaders::event_context` copies the subscription scope's
+    \* extensions into the event's scope; without loaders the event runs
+    \* with (a clone of) the subscription's data.
+    /\ ext' = [ext EXCEPT ![s].ev = IF hasLoaders
+                                    THEN IF ext[s].sub = "scope" THEN "scope" ELSE "none"
+                                    ELSE ext[s].sub]
     /\ UNCHANGED <<hasLoaders, hasExt, subReg, queued, inflight, cache, srcWaits, evWaits, hits, crossHit>>
 
 \* A resolver of the event loads through `Ctx::loader`: the registry in the
@@ -160,7 +179,7 @@ EventLoad(s) ==
                /\ evWaits' = [evWaits EXCEPT ![s] = TRUE]
                /\ UNCHANGED <<hits, crossHit>>
     /\ UNCHANGED <<srcLoaded, hasLoaders, hasExt, phase, events, subReg, evReg, alive, nextReg,
-                   inflight, cache, srcWaits>>
+                   inflight, cache, srcWaits, ext>>
 
 \* Dropping a registry aborts what is queued or in flight on it.
 DropRegs(rs) ==
@@ -175,6 +194,7 @@ FinishEvent(s) ==
     /\ phase' = [phase EXCEPT ![s] = IF events[s] = MaxEvents THEN "done" ELSE "streaming"]
     /\ DropRegs(IF evReg[s] = None THEN {} ELSE {evReg[s]})
     /\ evReg' = [evReg EXCEPT ![s] = None]
+    /\ ext' = [ext EXCEPT ![s].ev = "none"]
     /\ UNCHANGED <<srcLoaded, hasLoaders, hasExt, events, subReg, nextReg, srcWaits, evWaits, hits, crossHit>>
 
 \* The response stream is dropped in any phase: the source, the in-flight
@@ -186,6 +206,7 @@ DropStream(s) ==
     /\ evReg' = [evReg EXCEPT ![s] = None]
     /\ srcWaits' = [srcWaits EXCEPT ![s] = FALSE]
     /\ evWaits' = [evWaits EXCEPT ![s] = FALSE]
+    /\ ext' = [ext EXCEPT ![s].ev = "none"]
     /\ UNCHANGED <<srcLoaded, hasLoaders, hasExt, events, subReg, nextReg, hits, crossHit>>
 
 \* After the last event the stream ends and is dropped by its consumer.
@@ -226,11 +247,21 @@ SourceLoadsResolve == \A s \in Subs : srcWaits[s] ~> (~srcWaits[s] \/ phase[s] =
 \* Every subscription finishes its events unless dropped.
 SubscriptionsFinish == \A s \in Subs : <>(phase[s] \in {"done", "dropped"})
 
+\* `Ctx::request_extensions` sees the request's extensions in the subscribe
+\* resolver and in every event (the per-event scope copies them).
+ExtensionsVisible ==
+    \A s \in Subs :
+        /\ (hasExt /\ phase[s] /= "subscribing") => ext[s].sub /= "none"
+        /\ (hasExt /\ phase[s] = "executing") => ext[s].ev /= "none"
+\* No registry is created for extensions alone (since PR #57).
+NoScopeWithoutLoaders == \A s \in Subs : ~hasLoaders => subReg[s] = None
+
 ProbeCacheHitWithinEvent == ~hits
 ProbeSecondEvent == ~(\E s \in Subs : events[s] = 2 /\ phase[s] = "executing" /\ hasLoaders)
 ProbeDroppedMidWave == ~(\E s \in Subs : phase[s] = "executing" /\ \E e \in inflight : e.reg = evReg[s])
 ProbeSourceLoadResolved == ~(\E e \in cache : e.by = "src")
 ProbeFastPath == ~(~hasLoaders /\ ~hasExt /\ \A s \in Subs : phase[s] = "done")
-ProbeExtensionsOnly == ~(~hasLoaders /\ hasExt /\ \E s \in Subs : subReg[s] /= None /\ phase[s] = "done")
+ProbeExtensionsOnly == ~(~hasLoaders /\ hasExt /\ \E s \in Subs : ext[s].ev = "light" /\ events[s] = 2)
+ProbeExtensionsInEventScope == ~(hasLoaders /\ hasExt /\ \E s \in Subs : ext[s].ev = "scope" /\ events[s] = 2)
 ProbeInterleaved == ~(\A s \in Subs : phase[s] = "executing")
 =============================================================================

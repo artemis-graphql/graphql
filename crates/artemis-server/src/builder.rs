@@ -38,6 +38,7 @@ use crate::lifecycle::{
     decide_federation, transition,
 };
 use crate::loaders::{LoaderFactory, LoaderKey, LoaderLookup, LoaderType};
+use crate::pipeline::{PersistedDecision, TrustedSetting, UserHooks, assemble, decide_persisted};
 use crate::registration::Registration;
 use crate::resolver::{AsyncFn, PropertyResolver, SyncFn, TryAsyncFn};
 use crate::scalar::FnScalar;
@@ -2054,36 +2055,59 @@ impl ServerBuilder {
             apply_wirings(schema, federated, &valid_wirings, &mut diags);
         }
 
-        // 6. Persisted operations configuration check.
-        let persisted_operations: Option<Arc<PersistedOperations>> =
-            match (self.persisted_operations, self.trusted_operations, self.apq) {
-                (Some(persisted), None, None) => Some(persisted),
-                (Some(_), _, _) => {
-                    diags.push(Diagnostic::new(
-                        DiagnosticCode::InvalidPersistedOperations,
-                        "ServerBuilder::persisted_operations cannot be combined with \
+        // 6. Persisted operations configuration (`decide_persisted`,
+        //    `spec/Pipeline.tla`): independent of the schema, so it is
+        //    checked at every stage.
+        let trusted_setting = match &self.trusted_operations {
+            None => TrustedSetting::None,
+            Some(t) if t.is_allow_list() => TrustedSetting::AllowList,
+            Some(_) => TrustedSetting::Permissive,
+        };
+        let decision = decide_persisted(
+            self.persisted_operations.is_some(),
+            trusted_setting,
+            self.apq.is_some(),
+        );
+        let persisted_operations: Option<Arc<PersistedOperations>> = match (
+            decision,
+            self.persisted_operations,
+            self.trusted_operations,
+            self.apq,
+        ) {
+            (PersistedDecision::Explicit, Some(persisted), _, _) => Some(persisted),
+            (PersistedDecision::Trusted, _, Some(trusted), _) => {
+                Some(Arc::new(PersistedOperations::trusted(trusted)))
+            }
+            (PersistedDecision::Apq, _, _, Some(apq)) => {
+                Some(Arc::new(PersistedOperations::apq(apq)))
+            }
+            (PersistedDecision::TrustedAndApq, _, Some(trusted), Some(apq)) => {
+                let persisted = PersistedOperations::trusted_and_apq(trusted, apq)
+                    .expect("decide_persisted only combines a permissive store with APQ");
+                Some(Arc::new(persisted))
+            }
+            (PersistedDecision::RejectExplicitCombined, ..) => {
+                diags.push(Diagnostic::new(
+                    DiagnosticCode::InvalidPersistedOperations,
+                    "ServerBuilder::persisted_operations cannot be combined with \
                          automatic_persisted_queries or trusted_operations",
-                    ));
-                    None
-                }
-                (None, Some(trusted), Some(apq)) => {
-                    match PersistedOperations::trusted_and_apq(trusted, apq) {
-                        Ok(p) => Some(Arc::new(p)),
-                        Err(msg) => {
-                            diags.push(Diagnostic::new(
-                                DiagnosticCode::InvalidPersistedOperations,
-                                msg,
-                            ));
-                            None
-                        }
-                    }
-                }
-                (None, Some(trusted), None) => {
-                    Some(Arc::new(PersistedOperations::trusted(trusted)))
-                }
-                (None, None, Some(apq)) => Some(Arc::new(PersistedOperations::apq(apq))),
-                (None, None, None) => None,
-            };
+                ));
+                None
+            }
+            (PersistedDecision::RejectAllowListWithApq, _, Some(trusted), Some(apq)) => {
+                // `artemis-core` words the conflict.
+                let message = PersistedOperations::trusted_and_apq(trusted, apq)
+                    .err()
+                    .unwrap_or("cannot combine allow-list mode with APQ");
+                diags.push(Diagnostic::new(
+                    DiagnosticCode::InvalidPersistedOperations,
+                    message,
+                ));
+                None
+            }
+            (PersistedDecision::Off, ..) => None,
+            (decision, ..) => unreachable!("{decision:?} without its setting"),
+        };
 
         if !diags.is_empty() {
             return Err(BuildError { diagnostics: diags });
@@ -2095,9 +2119,25 @@ impl ServerBuilder {
             DocumentCacheSetting::Config(cfg) => Some(Arc::new(DocumentCache::with_config(cfg))),
             DocumentCacheSetting::Shared(cache) => Some(cache),
         };
-        let has_federated_tracing = self.federated_tracing.is_some();
-        let has_custom_instrumentations = !self.instrumentations.is_empty();
-        let extra = usize::from(has_federated_tracing)
+        let user_hooks = if self.instrumentations.is_empty() {
+            UserHooks::None
+        } else if self
+            .instrumentations
+            .iter()
+            .any(|inst| inst.phases().contains(InstrumentationPhases::REQUEST))
+        {
+            UserHooks::Request
+        } else {
+            UserHooks::Observing
+        };
+        let pipeline = assemble(
+            self.federated_tracing.is_some(),
+            persisted_operations.is_some(),
+            document_cache.is_some(),
+            user_hooks,
+        );
+        // The list `pipeline` describes, outermost first.
+        let extra = usize::from(self.federated_tracing.is_some())
             + usize::from(persisted_operations.is_some())
             + usize::from(document_cache.is_some());
         let mut insts = Vec::with_capacity(self.instrumentations.len() + extra);
@@ -2119,9 +2159,6 @@ impl ServerBuilder {
             insts.push(Arc::clone(cache) as Arc<dyn Instrumentation>);
         }
         insts.extend(self.instrumentations);
-        let has_request_hooks = insts
-            .iter()
-            .any(|inst| inst.phases().contains(InstrumentationPhases::REQUEST));
         let instrumentations = (!insts.is_empty()).then(|| Arc::from(insts));
         Ok(Server::from_inner(ServerInner {
             schema,
@@ -2130,10 +2167,8 @@ impl ServerBuilder {
             instrumentations,
             inst_stripes: [const { std::sync::OnceLock::new() }; INST_STRIPES],
             document_cache,
-            has_federated_tracing,
             persisted_operations,
-            has_request_hooks,
-            has_custom_instrumentations,
+            pipeline,
             max_depth: self.max_depth.0,
         }))
     }
