@@ -14,9 +14,10 @@
 //! # Concurrency and eviction
 //!
 //! Entries are partitioned across power-of-two shards (up to 32) behind
-//! per-shard [`RwLock`]s and per-shard atomic counters. Cache hits take only a
-//! shared read lock and update relaxed atomic access metadata (avoiding cache-line
-//! writes once hot), so concurrent hits never serialise behind one lock.
+//! cache-line-aligned per-shard [`RwLock`]s with thread-striped atomic
+//! hit/miss counters. Cache hits take only a shared read lock and check a
+//! single packed atomic metadata byte (avoiding cache-line writes once hot),
+//! so concurrent hits avoid counter and cross-shard false sharing.
 //!
 //! Memory is bounded by three limits in [`DocumentCacheConfig`]:
 //! - `max_entries`: total entry cap across all shards;
@@ -39,11 +40,11 @@
 //! digest ([`DocumentCache::get_by_sha256`], [`DocumentCache::insert_by_sha256`],
 //! [`DocumentKey::Sha256`]), sharing the same memory bounds and eviction policy.
 
-use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::fmt;
-use std::hash::{BuildHasher, Hash, Hasher};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::hash::BuildHasher;
+use std::mem;
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 use artemis_parser as ast;
@@ -67,11 +68,48 @@ pub const DEFAULT_DOCUMENT_CACHE_MAX_DOCUMENT_BYTES: usize = 64 * 1024;
 /// Maximum 4-bit saturating frequency counter value.
 const MAX_FREQ: u8 = 15;
 
+/// Bit in [`Entry`] `meta` indicating the entry was accessed since the last
+/// CLOCK sweep.
+const VISITED_BIT: u8 = 0x80;
+
+/// Packed `meta` value for a visited, frequency-saturated hot entry.
+const HOT_META: u8 = VISITED_BIT | MAX_FREQ;
+
 /// Maximum number of independent cache shards.
 const MAX_SHARDS: usize = 32;
 
 /// Minimum entries per shard before increasing the shard count.
 const MIN_ENTRIES_PER_SHARD: usize = 16;
+
+/// Number of cache-line-padded hit/miss counter stripes (power of two).
+const COUNTER_STRIPES: usize = 16;
+
+static NEXT_COUNTER_STRIPE: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static THREAD_COUNTER_STRIPE: usize =
+        NEXT_COUNTER_STRIPE.fetch_add(1, Ordering::Relaxed) & (COUNTER_STRIPES - 1);
+}
+
+#[repr(align(128))]
+struct CounterStripe {
+    hits: AtomicU64,
+    misses: AtomicU64,
+}
+
+impl CounterStripe {
+    const fn new() -> Self {
+        Self {
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+        }
+    }
+}
+
+#[inline]
+fn current_stripe_idx() -> usize {
+    THREAD_COUNTER_STRIPE.with(|&idx| idx)
+}
 
 /// Configuration bounds for [`DocumentCache`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -232,13 +270,18 @@ pub struct DocumentCacheStats {
 /// See the [module documentation](self) for eviction, concurrency, and
 /// validation-reuse guarantees.
 pub struct DocumentCache {
+    /// Thread-striped, cache-line-aligned hit and miss counters so concurrent
+    /// hits on the same shard never bounce counter cache lines or false-share
+    /// with the shard `RwLock` or `Arc` refcount.
+    counters: [CounterStripe; COUNTER_STRIPES],
     config: DocumentCacheConfig,
-    hasher: RandomState,
+    /// Precomputed `config.max_document_bytes.min(config.max_bytes)`.
+    max_cacheable_bytes: usize,
+    hasher: FastKeyedHasher,
     shard_mask: usize,
     shards: Vec<CacheShard>,
-    /// Fallback counters used only when the cache is configured with zero
+    /// Fallback counter used only when the cache is configured with zero
     /// capacity (`shards.is_empty()`).
-    disabled_misses: AtomicU64,
     disabled_rejected: AtomicU64,
 }
 
@@ -270,21 +313,23 @@ impl DocumentCache {
 
     /// Create a cache with a custom [`DocumentCacheConfig`].
     pub fn with_config(config: DocumentCacheConfig) -> Self {
-        let hasher = RandomState::new();
-        if config.max_entries == 0 || config.max_bytes == 0 || config.max_document_bytes == 0 {
+        let hasher = FastKeyedHasher::new();
+        let counters = [const { CounterStripe::new() }; COUNTER_STRIPES];
+        let max_cacheable_bytes = config.max_document_bytes.min(config.max_bytes);
+        if config.max_entries == 0 || max_cacheable_bytes == 0 {
             return Self {
+                counters,
                 config,
+                max_cacheable_bytes: 0,
                 hasher,
                 shard_mask: 0,
                 shards: Vec::new(),
-                disabled_misses: AtomicU64::new(0),
                 disabled_rejected: AtomicU64::new(0),
             };
         }
 
-        let effective_max_doc = config.max_document_bytes.min(config.max_bytes);
         let num_shards =
-            choose_shard_count(config.max_entries, config.max_bytes, effective_max_doc);
+            choose_shard_count(config.max_entries, config.max_bytes, max_cacheable_bytes);
         let base_entries = config.max_entries / num_shards;
         let rem_entries = config.max_entries % num_shards;
         let base_bytes = config.max_bytes / num_shards;
@@ -298,11 +343,12 @@ impl DocumentCache {
         }
 
         Self {
+            counters,
             config,
+            max_cacheable_bytes,
             hasher,
             shard_mask: num_shards - 1,
             shards,
-            disabled_misses: AtomicU64::new(0),
             disabled_rejected: AtomicU64::new(0),
         }
     }
@@ -318,28 +364,22 @@ impl DocumentCache {
     /// Takes only a shared read lock on one shard and performs no heap
     /// allocations.
     pub fn get(&self, source: &str) -> Option<Arc<ast::Document>> {
-        if self.shards.is_empty() {
-            self.disabled_misses.fetch_add(1, Ordering::Relaxed);
+        if self.shards.is_empty() || source.len() > self.max_cacheable_bytes {
+            self.record_miss();
             return None;
         }
-        if source.len() > self.config.max_document_bytes || source.len() > self.config.max_bytes {
-            self.shards[0].misses.fetch_add(1, Ordering::Relaxed);
-            return None;
-        }
-        let hash = hash_source(&self.hasher, source);
+        let hash = self.hasher.hash_source(source);
         let shard = self.shard_for(hash);
         let guard = shard.read();
-        if let Some(&slot_idx) = guard.by_source.get(source)
-            && let Some(slot) = &guard.entries[slot_idx]
-        {
-            slot.record_hit();
-            let doc = Arc::clone(&slot.doc);
+        if let Some(entry) = guard.find_source(hash, source) {
+            entry.record_hit();
+            let doc = Arc::clone(entry.doc());
             drop(guard);
-            shard.hits.fetch_add(1, Ordering::Relaxed);
+            self.record_hit();
             return Some(doc);
         }
         drop(guard);
-        shard.misses.fetch_add(1, Ordering::Relaxed);
+        self.record_miss();
         None
     }
 
@@ -350,23 +390,21 @@ impl DocumentCache {
     /// allocations.
     pub fn get_by_sha256(&self, hash: &[u8; 32]) -> Option<Arc<ast::Document>> {
         if self.shards.is_empty() {
-            self.disabled_misses.fetch_add(1, Ordering::Relaxed);
+            self.record_miss();
             return None;
         }
-        let key_hash = hash_sha256(&self.hasher, hash);
+        let key_hash = self.hasher.hash_sha256(hash);
         let shard = self.shard_for(key_hash);
         let guard = shard.read();
-        if let Some(&slot_idx) = guard.by_sha256.get(hash)
-            && let Some(slot) = &guard.entries[slot_idx]
-        {
-            slot.record_hit();
-            let doc = Arc::clone(&slot.doc);
+        if let Some(entry) = guard.find_sha256(key_hash, hash) {
+            entry.record_hit();
+            let doc = Arc::clone(entry.doc());
             drop(guard);
-            shard.hits.fetch_add(1, Ordering::Relaxed);
+            self.record_hit();
             return Some(doc);
         }
         drop(guard);
-        shard.misses.fetch_add(1, Ordering::Relaxed);
+        self.record_miss();
         None
     }
 
@@ -381,16 +419,12 @@ impl DocumentCache {
     /// Check whether `source` is currently cached without recording a hit/miss
     /// or updating eviction frequency metadata.
     pub fn peek(&self, source: &str) -> Option<Arc<ast::Document>> {
-        if self.shards.is_empty()
-            || source.len() > self.config.max_document_bytes
-            || source.len() > self.config.max_bytes
-        {
+        if self.shards.is_empty() || source.len() > self.max_cacheable_bytes {
             return None;
         }
-        let hash = hash_source(&self.hasher, source);
+        let hash = self.hasher.hash_source(source);
         let guard = self.shard_for(hash).read();
-        let &slot_idx = guard.by_source.get(source)?;
-        guard.entries[slot_idx].as_ref().map(|s| Arc::clone(&s.doc))
+        guard.find_source(hash, source).map(|e| Arc::clone(e.doc()))
     }
 
     /// Check whether a SHA-256 digest is currently cached without recording a
@@ -399,10 +433,11 @@ impl DocumentCache {
         if self.shards.is_empty() {
             return None;
         }
-        let key_hash = hash_sha256(&self.hasher, hash);
+        let key_hash = self.hasher.hash_sha256(hash);
         let guard = self.shard_for(key_hash).read();
-        let &slot_idx = guard.by_sha256.get(hash)?;
-        guard.entries[slot_idx].as_ref().map(|s| Arc::clone(&s.doc))
+        guard
+            .find_sha256(key_hash, hash)
+            .map(|e| Arc::clone(e.doc()))
     }
 
     /// Insert a validated document keyed by its GraphQL source text.
@@ -411,9 +446,47 @@ impl DocumentCache {
     /// it exceeded the configured size limits or was declined by the admission
     /// filter when the shard was full.
     pub fn insert(&self, source: impl Into<Arc<str>>, document: Arc<ast::Document>) -> bool {
+        if self.shards.is_empty() {
+            self.disabled_rejected.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
         let source: Arc<str> = source.into();
         let weight = source.len();
         self.insert_by_key(DocumentKey::Source(source), weight, document)
+    }
+
+    /// Insert a validated document keyed by a borrowed source string, deferring
+    /// the `Arc<str>` allocation until the entry is actually admitted.
+    fn insert_source_str(&self, source: &str, document: Arc<ast::Document>) -> bool {
+        if self.shards.is_empty() {
+            self.disabled_rejected.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let weight = source.len();
+        if weight > self.max_cacheable_bytes {
+            self.shards[0]
+                .rejected_too_large
+                .fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+
+        let key_hash = self.hasher.hash_source(source);
+        let shard = self.shard_for(key_hash);
+        let mut guard = shard.write();
+        if weight > guard.max_bytes || guard.max_entries == 0 {
+            drop(guard);
+            shard.rejected_too_large.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+
+        let outcome = guard.insert_inner(
+            InsertKey::BorrowedSource(source),
+            key_hash,
+            weight,
+            document,
+        );
+        drop(guard);
+        record_insert_outcome(shard, outcome)
     }
 
     /// Insert a validated document keyed by a caller-supplied 32-byte SHA-256
@@ -444,16 +517,16 @@ impl DocumentCache {
             self.disabled_rejected.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        if weight_bytes > self.config.max_document_bytes || weight_bytes > self.config.max_bytes {
+        if weight_bytes > self.max_cacheable_bytes {
             self.shards[0]
                 .rejected_too_large
                 .fetch_add(1, Ordering::Relaxed);
             return false;
         }
 
-        let key_hash = match &key {
-            DocumentKey::Source(s) => hash_source(&self.hasher, s),
-            DocumentKey::Sha256(h) => hash_sha256(&self.hasher, h),
+        let (key_hash, insert_key) = match key {
+            DocumentKey::Source(s) => (self.hasher.hash_source(&s), InsertKey::OwnedSource(s)),
+            DocumentKey::Sha256(h) => (self.hasher.hash_sha256(&h), InsertKey::Sha256(h)),
         };
         let shard = self.shard_for(key_hash);
         let mut guard = shard.write();
@@ -463,21 +536,9 @@ impl DocumentCache {
             return false;
         }
 
-        match guard.insert(key, key_hash, weight_bytes, document) {
-            InsertOutcome::Admitted { evicted } => {
-                drop(guard);
-                shard.insertions.fetch_add(1, Ordering::Relaxed);
-                if evicted > 0 {
-                    shard.evictions.fetch_add(evicted as u64, Ordering::Relaxed);
-                }
-                true
-            }
-            InsertOutcome::RejectedByAdmission => {
-                drop(guard);
-                shard.rejected_by_admission.fetch_add(1, Ordering::Relaxed);
-                false
-            }
-        }
+        let outcome = guard.insert_inner(insert_key, key_hash, weight_bytes, document);
+        drop(guard);
+        record_insert_outcome(shard, outcome)
     }
 
     /// Remove the entry keyed by `source`, returning its document if present.
@@ -485,11 +546,11 @@ impl DocumentCache {
         if self.shards.is_empty() {
             return None;
         }
-        let hash = hash_source(&self.hasher, source);
+        let hash = self.hasher.hash_source(source);
         let shard = self.shard_for(hash);
         let mut guard = shard.write();
-        let slot_idx = guard.by_source.remove(source)?;
-        guard.remove_slot(slot_idx)
+        let slot_idx = guard.find_source_idx(hash, source)?;
+        guard.remove_at(slot_idx)
     }
 
     /// Remove the entry keyed by a SHA-256 digest, returning its document if
@@ -498,11 +559,11 @@ impl DocumentCache {
         if self.shards.is_empty() {
             return None;
         }
-        let key_hash = hash_sha256(&self.hasher, hash);
+        let key_hash = self.hasher.hash_sha256(hash);
         let shard = self.shard_for(key_hash);
         let mut guard = shard.write();
-        let slot_idx = guard.by_sha256.remove(hash)?;
-        guard.remove_slot(slot_idx)
+        let slot_idx = guard.find_sha256_idx(key_hash, hash)?;
+        guard.remove_at(slot_idx)
     }
 
     /// Remove all cached entries across all shards (cumulative hit/miss
@@ -530,27 +591,40 @@ impl DocumentCache {
 
     /// Snapshot of current occupancy and cumulative counters across all shards.
     pub fn stats(&self) -> DocumentCacheStats {
-        if self.shards.is_empty() {
-            return DocumentCacheStats {
-                misses: self.disabled_misses.load(Ordering::Relaxed),
-                rejected_too_large: self.disabled_rejected.load(Ordering::Relaxed),
-                ..DocumentCacheStats::default()
-            };
-        }
         let mut out = DocumentCacheStats::default();
+        for stripe in &self.counters {
+            out.hits += stripe.hits.load(Ordering::Relaxed);
+            out.misses += stripe.misses.load(Ordering::Relaxed);
+        }
+        if self.shards.is_empty() {
+            out.rejected_too_large = self.disabled_rejected.load(Ordering::Relaxed);
+            return out;
+        }
         for shard in &self.shards {
             let guard = shard.read();
             out.entries += guard.len;
             out.bytes += guard.bytes;
             drop(guard);
-            out.hits += shard.hits.load(Ordering::Relaxed);
-            out.misses += shard.misses.load(Ordering::Relaxed);
             out.insertions += shard.insertions.load(Ordering::Relaxed);
             out.evictions += shard.evictions.load(Ordering::Relaxed);
             out.rejected_too_large += shard.rejected_too_large.load(Ordering::Relaxed);
             out.rejected_by_admission += shard.rejected_by_admission.load(Ordering::Relaxed);
         }
         out
+    }
+
+    #[inline]
+    fn record_hit(&self) {
+        self.counters[current_stripe_idx()]
+            .hits
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn record_miss(&self) {
+        self.counters[current_stripe_idx()]
+            .misses
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline]
@@ -595,7 +669,7 @@ impl Instrumentation for DocumentCache {
             && let (Some(source), Some(doc)) = (ctx.source, ctx.document_arc())
             && !source.is_empty()
         {
-            self.insert(source, Arc::clone(doc));
+            self.insert_source_str(source, Arc::clone(doc));
         }
         result
     }
@@ -631,38 +705,128 @@ const fn choose_shard_count(
     }
 }
 
-#[inline]
-fn hash_source(hasher: &RandomState, source: &str) -> u64 {
-    let mut state = hasher.build_hasher();
-    state.write_u8(0);
-    source.hash(&mut state);
-    state.finish()
+/// Per-cache keyed 128-bit folded-multiply hasher seeded from
+/// [`RandomState`] (OS entropy) for `HashDoS` resistance without `SipHash`'s
+/// per-block serial ARX latency.
+#[derive(Clone, Copy)]
+struct FastKeyedHasher {
+    s0: u64,
+    s1: u64,
+    s2: u64,
+    s3: u64,
+}
+
+impl FastKeyedHasher {
+    fn new() -> Self {
+        // Draw two independent `RandomState` instances (256 bits of OS-seeded
+        // entropy) and derive four odd, well-mixed 64-bit secrets.
+        let r1 = RandomState::new();
+        let r2 = RandomState::new();
+        let derive = |r: &RandomState, tag: u64| -> u64 { mix64(r.hash_one(tag)) | 1 };
+        Self {
+            s0: derive(&r1, 0x9E37_79B9_7F4A_7C15),
+            s1: derive(&r1, 0xBF58_476D_1CE4_E5B9),
+            s2: derive(&r2, 0x94D0_49BB_1331_11EB),
+            s3: derive(&r2, 0xD6E8_FEB8_6659_FD93),
+        }
+    }
+
+    #[inline]
+    fn hash_source(&self, source: &str) -> u64 {
+        let bytes = source.as_bytes();
+        let len = bytes.len();
+        if len >= 16 {
+            let mut acc1 = self.s0 ^ (len as u64);
+            let mut acc2 = self.s1;
+            let mut rem = bytes;
+            while rem.len() >= 32 {
+                let a = read_u64_le(&rem[0..8]);
+                let b = read_u64_le(&rem[8..16]);
+                let c = read_u64_le(&rem[16..24]);
+                let d = read_u64_le(&rem[24..32]);
+                acc1 = folded_multiply(acc1 ^ a, (self.s2 ^ b) | 1);
+                acc2 = folded_multiply(acc2 ^ c, (self.s3 ^ d) | 1);
+                rem = &rem[32..];
+            }
+            if rem.len() >= 16 {
+                let a = read_u64_le(&rem[0..8]);
+                let b = read_u64_le(&rem[8..16]);
+                acc1 = folded_multiply(acc1 ^ a, (self.s2 ^ b) | 1);
+                rem = &rem[16..];
+            }
+            if !rem.is_empty() {
+                let a = read_u64_le(&bytes[len - 16..len - 8]);
+                let b = read_u64_le(&bytes[len - 8..len]);
+                acc2 = folded_multiply(acc2 ^ a, (self.s3 ^ b) | 1);
+            }
+            return folded_multiply(acc1 ^ self.s1, (acc2 ^ self.s0) | 1);
+        }
+
+        let (a, b) = if len >= 8 {
+            (read_u64_le(&bytes[0..8]), read_u64_le(&bytes[len - 8..len]))
+        } else if len >= 4 {
+            (
+                u64::from(read_u32_le(&bytes[0..4])),
+                u64::from(read_u32_le(&bytes[len - 4..len])),
+            )
+        } else if len > 0 {
+            let lo = u64::from(bytes[0])
+                | (u64::from(bytes[len >> 1]) << 8)
+                | (u64::from(bytes[len - 1]) << 16);
+            (lo, len as u64)
+        } else {
+            (0, 0)
+        };
+        let h = folded_multiply(a ^ self.s0 ^ (len as u64), b ^ self.s1);
+        folded_multiply(h ^ self.s2, self.s3)
+    }
+
+    #[inline]
+    fn hash_sha256(&self, digest: &[u8; 32]) -> u64 {
+        let a = read_u64_le(&digest[0..8]);
+        let b = read_u64_le(&digest[8..16]);
+        let c = read_u64_le(&digest[16..24]);
+        let d = read_u64_le(&digest[24..32]);
+        let h1 = folded_multiply(a ^ self.s0 ^ 0x9E37_79B9_7F4A_7C15, b ^ self.s1);
+        let h2 = folded_multiply(c ^ self.s2, d ^ self.s3);
+        folded_multiply(h1 ^ self.s3, h2 ^ self.s0)
+    }
 }
 
 #[inline]
-fn hash_sha256(hasher: &RandomState, digest: &[u8; 32]) -> u64 {
-    let mut state = hasher.build_hasher();
-    state.write_u8(1);
-    digest.hash(&mut state);
-    state.finish()
+fn read_u64_le(slice: &[u8]) -> u64 {
+    let arr: [u8; 8] = slice.try_into().expect("8-byte chunk");
+    u64::from_le_bytes(arr)
 }
 
+#[inline]
+fn read_u32_le(slice: &[u8]) -> u32 {
+    let arr: [u8; 4] = slice.try_into().expect("4-byte chunk");
+    u32::from_le_bytes(arr)
+}
+
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+const fn folded_multiply(x: u64, y: u64) -> u64 {
+    let full = (x as u128).wrapping_mul(y as u128);
+    (full as u64) ^ ((full >> 64) as u64)
+}
+
+#[repr(align(128))]
 struct CacheShard {
     inner: RwLock<ShardState>,
-    hits: AtomicU64,
-    misses: AtomicU64,
     insertions: AtomicU64,
     evictions: AtomicU64,
     rejected_too_large: AtomicU64,
     rejected_by_admission: AtomicU64,
 }
 
+const _: () = assert!(mem::align_of::<CacheShard>() == 128);
+
 impl CacheShard {
     fn new(max_entries: usize, max_bytes: usize) -> Self {
         Self {
             inner: RwLock::new(ShardState::new(max_entries, max_bytes)),
-            hits: AtomicU64::new(0),
-            misses: AtomicU64::new(0),
             insertions: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
             rejected_too_large: AtomicU64::new(0),
@@ -685,22 +849,128 @@ impl CacheShard {
     }
 }
 
-struct Slot {
-    key: DocumentKey,
-    doc: Arc<ast::Document>,
-    weight: usize,
-    visited: AtomicBool,
-    freq: AtomicU8,
+#[inline]
+fn record_insert_outcome(shard: &CacheShard, outcome: InsertOutcome) -> bool {
+    match outcome {
+        InsertOutcome::Admitted { evicted } => {
+            shard.insertions.fetch_add(1, Ordering::Relaxed);
+            if evicted > 0 {
+                shard.evictions.fetch_add(evicted as u64, Ordering::Relaxed);
+            }
+            true
+        }
+        InsertOutcome::RejectedByAdmission => {
+            shard.rejected_by_admission.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+    }
 }
 
-impl Slot {
-    fn new(key: DocumentKey, doc: Arc<ast::Document>, weight: usize, initial_freq: u8) -> Self {
-        Self {
-            key,
-            doc,
-            weight,
-            visited: AtomicBool::new(true),
-            freq: AtomicU8::new(initial_freq.clamp(1, MAX_FREQ)),
+enum InsertKey<'a> {
+    BorrowedSource(&'a str),
+    OwnedSource(Arc<str>),
+    Sha256([u8; 32]),
+}
+
+/// Flat open-addressed table entry, serving simultaneously as the hash bucket
+/// and the CLOCK ring slot.
+enum Entry {
+    Empty,
+    Source {
+        hash: u64,
+        source: Arc<str>,
+        doc: Arc<ast::Document>,
+        weight: usize,
+        meta: AtomicU8,
+    },
+    Sha256 {
+        hash: u64,
+        digest: [u8; 32],
+        doc: Arc<ast::Document>,
+        weight: usize,
+        meta: AtomicU8,
+    },
+}
+
+const _: () = assert!(mem::size_of::<Entry>() <= 64);
+
+impl Entry {
+    #[inline]
+    fn from_insert_key(
+        key: InsertKey<'_>,
+        hash: u64,
+        weight: usize,
+        doc: Arc<ast::Document>,
+        initial_freq: u8,
+    ) -> Self {
+        let meta = AtomicU8::new(VISITED_BIT | initial_freq.clamp(1, MAX_FREQ));
+        match key {
+            InsertKey::BorrowedSource(s) => Self::Source {
+                hash,
+                source: Arc::from(s),
+                doc,
+                weight,
+                meta,
+            },
+            InsertKey::OwnedSource(source) => Self::Source {
+                hash,
+                source,
+                doc,
+                weight,
+                meta,
+            },
+            InsertKey::Sha256(digest) => Self::Sha256 {
+                hash,
+                digest,
+                doc,
+                weight,
+                meta,
+            },
+        }
+    }
+
+    #[inline]
+    const fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    #[inline]
+    fn hash(&self) -> u64 {
+        match self {
+            Self::Source { hash, .. } | Self::Sha256 { hash, .. } => *hash,
+            Self::Empty => 0,
+        }
+    }
+
+    #[inline]
+    fn doc(&self) -> &Arc<ast::Document> {
+        match self {
+            Self::Source { doc, .. } | Self::Sha256 { doc, .. } => doc,
+            Self::Empty => unreachable!("empty entry has no document"),
+        }
+    }
+
+    #[inline]
+    fn into_doc(self) -> Option<Arc<ast::Document>> {
+        match self {
+            Self::Source { doc, .. } | Self::Sha256 { doc, .. } => Some(doc),
+            Self::Empty => None,
+        }
+    }
+
+    #[inline]
+    fn weight(&self) -> usize {
+        match self {
+            Self::Source { weight, .. } | Self::Sha256 { weight, .. } => *weight,
+            Self::Empty => 0,
+        }
+    }
+
+    #[inline]
+    fn meta(&self) -> &AtomicU8 {
+        match self {
+            Self::Source { meta, .. } | Self::Sha256 { meta, .. } => meta,
+            Self::Empty => unreachable!("empty entry has no meta"),
         }
     }
 
@@ -708,16 +978,37 @@ impl Slot {
     /// the entry is already marked visited and saturated at [`MAX_FREQ`].
     #[inline]
     fn record_hit(&self) {
-        if !self.visited.load(Ordering::Relaxed) {
-            self.visited.store(true, Ordering::Relaxed);
+        let meta = self.meta();
+        let m = meta.load(Ordering::Relaxed);
+        if m != HOT_META {
+            let f = (m & 0x0F).saturating_add(1).min(MAX_FREQ);
+            meta.store(VISITED_BIT | f, Ordering::Relaxed);
         }
-        let f = self.freq.load(Ordering::Relaxed);
-        if f < MAX_FREQ {
-            self.freq.store(f + 1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn update_in_place(&mut self, weight: usize, new_doc: Arc<ast::Document>) {
+        match self {
+            Self::Source {
+                doc,
+                weight: cur_weight,
+                ..
+            }
+            | Self::Sha256 {
+                doc,
+                weight: cur_weight,
+                ..
+            } => {
+                *cur_weight = weight;
+                *doc = new_doc;
+            }
+            Self::Empty => unreachable!("cannot update empty entry"),
         }
+        self.record_hit();
     }
 }
 
+#[derive(Clone, Copy)]
 enum InsertOutcome {
     Admitted { evicted: usize },
     RejectedByAdmission,
@@ -728,10 +1019,9 @@ struct ShardState {
     max_bytes: usize,
     len: usize,
     bytes: usize,
-    by_source: HashMap<Arc<str>, usize>,
-    by_sha256: HashMap<[u8; 32], usize>,
-    entries: Vec<Option<Slot>>,
-    free_slots: Vec<usize>,
+    /// Open-addressed linear-probing table (length is 0 or a power of two,
+    /// kept at `<= 50%` load factor). Also serves as the CLOCK eviction ring.
+    slots: Vec<Entry>,
     clock_hand: usize,
     /// Lazily allocated on the first full-shard admission so cold servers and
     /// shards that never saturate pay zero filter memory or startup allocs.
@@ -745,20 +1035,16 @@ impl ShardState {
             max_bytes,
             len: 0,
             bytes: 0,
-            by_source: HashMap::new(),
-            by_sha256: HashMap::new(),
-            entries: Vec::new(),
-            free_slots: Vec::new(),
+            slots: Vec::new(),
             clock_hand: 0,
             admission: None,
         }
     }
 
     fn clear(&mut self) {
-        self.by_source.clear();
-        self.by_sha256.clear();
-        self.entries.clear();
-        self.free_slots.clear();
+        for slot in &mut self.slots {
+            *slot = Entry::Empty;
+        }
         self.len = 0;
         self.bytes = 0;
         self.clock_hand = 0;
@@ -767,81 +1053,205 @@ impl ShardState {
         }
     }
 
-    fn lookup_slot(&self, key: &DocumentKey) -> Option<usize> {
+    #[inline]
+    fn find_source(&self, key_hash: u64, source: &str) -> Option<&Entry> {
+        let cap = self.slots.len();
+        if cap == 0 {
+            return None;
+        }
+        let mask = cap - 1;
+        #[allow(clippy::cast_possible_truncation)]
+        let mut idx = (key_hash as usize) & mask;
+        loop {
+            match &self.slots[idx] {
+                Entry::Empty => return None,
+                entry @ Entry::Source {
+                    hash, source: s, ..
+                } if *hash == key_hash && s.as_ref() == source => {
+                    return Some(entry);
+                }
+                _ => {
+                    idx = (idx + 1) & mask;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn find_source_idx(&self, key_hash: u64, source: &str) -> Option<usize> {
+        let cap = self.slots.len();
+        if cap == 0 {
+            return None;
+        }
+        let mask = cap - 1;
+        #[allow(clippy::cast_possible_truncation)]
+        let mut idx = (key_hash as usize) & mask;
+        loop {
+            match &self.slots[idx] {
+                Entry::Empty => return None,
+                Entry::Source {
+                    hash, source: s, ..
+                } if *hash == key_hash && s.as_ref() == source => {
+                    return Some(idx);
+                }
+                _ => {
+                    idx = (idx + 1) & mask;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn find_sha256(&self, key_hash: u64, digest: &[u8; 32]) -> Option<&Entry> {
+        let cap = self.slots.len();
+        if cap == 0 {
+            return None;
+        }
+        let mask = cap - 1;
+        #[allow(clippy::cast_possible_truncation)]
+        let mut idx = (key_hash as usize) & mask;
+        loop {
+            match &self.slots[idx] {
+                Entry::Empty => return None,
+                entry @ Entry::Sha256 {
+                    hash, digest: d, ..
+                } if *hash == key_hash && d == digest => {
+                    return Some(entry);
+                }
+                _ => {
+                    idx = (idx + 1) & mask;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn find_sha256_idx(&self, key_hash: u64, digest: &[u8; 32]) -> Option<usize> {
+        let cap = self.slots.len();
+        if cap == 0 {
+            return None;
+        }
+        let mask = cap - 1;
+        #[allow(clippy::cast_possible_truncation)]
+        let mut idx = (key_hash as usize) & mask;
+        loop {
+            match &self.slots[idx] {
+                Entry::Empty => return None,
+                Entry::Sha256 {
+                    hash, digest: d, ..
+                } if *hash == key_hash && d == digest => {
+                    return Some(idx);
+                }
+                _ => {
+                    idx = (idx + 1) & mask;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn find_insert_key_idx(&self, key: &InsertKey<'_>, key_hash: u64) -> Option<usize> {
         match key {
-            DocumentKey::Source(s) => self.by_source.get(s.as_ref()).copied(),
-            DocumentKey::Sha256(h) => self.by_sha256.get(h).copied(),
+            InsertKey::BorrowedSource(s) => self.find_source_idx(key_hash, s),
+            InsertKey::OwnedSource(s) => self.find_source_idx(key_hash, s),
+            InsertKey::Sha256(h) => self.find_sha256_idx(key_hash, h),
         }
     }
 
-    fn remove_slot(&mut self, slot_idx: usize) -> Option<Arc<ast::Document>> {
-        let slot = self.entries.get_mut(slot_idx)?.take()?;
+    /// Place an entry into `self.slots` knowing its key is not already present
+    /// and that `self.slots` has at least one empty bucket.
+    #[inline]
+    fn place_entry(&mut self, entry: Entry) {
+        let mask = self.slots.len() - 1;
+        #[allow(clippy::cast_possible_truncation)]
+        let mut idx = (entry.hash() as usize) & mask;
+        while !self.slots[idx].is_empty() {
+            idx = (idx + 1) & mask;
+        }
+        self.slots[idx] = entry;
+    }
+
+    /// Repair linear-probing clusters after clearing `hole_idx` to `Entry::Empty`.
+    fn repair_after_clear(&mut self, hole_idx: usize) {
+        let mask = self.slots.len() - 1;
+        let mut j = (hole_idx + 1) & mask;
+        while !self.slots[j].is_empty() {
+            let entry = mem::replace(&mut self.slots[j], Entry::Empty);
+            self.place_entry(entry);
+            j = (j + 1) & mask;
+        }
+    }
+
+    fn remove_at(&mut self, slot_idx: usize) -> Option<Arc<ast::Document>> {
+        let old = mem::replace(&mut self.slots[slot_idx], Entry::Empty);
+        let weight = old.weight();
+        let doc = old.into_doc()?;
         self.len -= 1;
-        self.bytes -= slot.weight;
-        self.free_slots.push(slot_idx);
-        Some(slot.doc)
+        self.bytes -= weight;
+        self.repair_after_clear(slot_idx);
+        Some(doc)
     }
 
-    fn evict_slot(&mut self, slot_idx: usize) {
-        if let Some(slot) = self.entries[slot_idx].take() {
-            match &slot.key {
-                DocumentKey::Source(s) => {
-                    self.by_source.remove(s.as_ref());
-                }
-                DocumentKey::Sha256(h) => {
-                    self.by_sha256.remove(h);
-                }
-            }
-            self.len -= 1;
-            self.bytes -= slot.weight;
-            self.free_slots.push(slot_idx);
+    fn ensure_capacity_for_one_more(&mut self) {
+        let needed_len = self.len + 1;
+        if needed_len * 2 <= self.slots.len() {
+            return;
         }
-    }
-
-    fn store_new(&mut self, key: DocumentKey, doc: Arc<ast::Document>, weight: usize, freq: u8) {
-        let slot_idx = if let Some(idx) = self.free_slots.pop() {
-            idx
+        let max_cap = self
+            .max_entries
+            .saturating_mul(2)
+            .next_power_of_two()
+            .max(2);
+        let new_cap = if self.slots.is_empty() {
+            4usize.min(max_cap)
         } else {
-            let idx = self.entries.len();
-            self.entries.push(None);
-            idx
+            (self.slots.len() * 2).min(max_cap)
         };
-        match &key {
-            DocumentKey::Source(s) => {
-                self.by_source.insert(Arc::clone(s), slot_idx);
-            }
-            DocumentKey::Sha256(h) => {
-                self.by_sha256.insert(*h, slot_idx);
+        let mut new_slots = Vec::with_capacity(new_cap);
+        new_slots.resize_with(new_cap, || Entry::Empty);
+        let old_slots = mem::replace(&mut self.slots, new_slots);
+        for entry in old_slots {
+            if !entry.is_empty() {
+                self.place_entry(entry);
             }
         }
-        self.entries[slot_idx] = Some(Slot::new(key, doc, weight, freq));
+        self.clock_hand = 0;
+    }
+
+    fn store_new(
+        &mut self,
+        key: InsertKey<'_>,
+        key_hash: u64,
+        doc: Arc<ast::Document>,
+        weight: usize,
+        freq: u8,
+    ) {
+        self.ensure_capacity_for_one_more();
+        let entry = Entry::from_insert_key(key, key_hash, weight, doc, freq);
+        self.place_entry(entry);
         self.len += 1;
         self.bytes += weight;
     }
 
-    fn insert(
+    fn insert_inner(
         &mut self,
-        key: DocumentKey,
+        key: InsertKey<'_>,
         key_hash: u64,
         weight: usize,
         doc: Arc<ast::Document>,
     ) -> InsertOutcome {
         // Fast path: key already resident (for example concurrent misses on the
         // same document). Update in place if weight still fits.
-        if let Some(slot_idx) = self.lookup_slot(&key) {
-            let old_weight = self.entries[slot_idx].as_ref().map_or(0, |s| s.weight);
+        if let Some(slot_idx) = self.find_insert_key_idx(&key, key_hash) {
+            let old_weight = self.slots[slot_idx].weight();
             if self.bytes - old_weight + weight <= self.max_bytes {
-                if let Some(slot) = &mut self.entries[slot_idx] {
-                    self.bytes = self.bytes - old_weight + weight;
-                    slot.weight = weight;
-                    slot.doc = doc;
-                    slot.record_hit();
-                }
+                self.bytes = self.bytes - old_weight + weight;
+                self.slots[slot_idx].update_in_place(weight, doc);
                 return InsertOutcome::Admitted { evicted: 0 };
             }
             // Updated weight is larger and requires evicting other entries;
             // remove the old copy first and fall through to normal admission.
-            self.evict_slot(slot_idx);
+            self.remove_at(slot_idx);
         }
 
         // Cold path: free capacity available — admit immediately so the very
@@ -850,7 +1260,7 @@ impl ShardState {
             if let Some(filter) = &mut self.admission {
                 filter.note_admitted(key_hash);
             }
-            self.store_new(key, doc, weight, 1);
+            self.store_new(key, key_hash, doc, weight, 1);
             return InsertOutcome::Admitted { evicted: 0 };
         }
 
@@ -862,9 +1272,13 @@ impl ShardState {
             .get_or_insert_with(|| Box::new(TinyLfuFilter::new(max_entries)));
         let (cand_freq, aged) = filter.record_candidate(key_hash);
         if aged {
-            for slot in self.entries.iter().flatten() {
-                let f = slot.freq.load(Ordering::Relaxed);
-                slot.freq.store((f >> 1).max(1), Ordering::Relaxed);
+            for slot in &self.slots {
+                if !slot.is_empty() {
+                    let meta = slot.meta();
+                    let m = meta.load(Ordering::Relaxed);
+                    let f = ((m & 0x0F) >> 1).max(1);
+                    meta.store((m & VISITED_BIT) | f, Ordering::Relaxed);
+                }
             }
         }
 
@@ -875,55 +1289,89 @@ impl ShardState {
             return InsertOutcome::RejectedByAdmission;
         }
 
-        // Sweep the CLOCK ring (up to 2 full passes: first pass clears
-        // `visited`, second pass collects unvisited victims strictly colder
-        // than `cand_freq`) until enough slots and bytes are freed.
-        let ring_len = self.entries.len();
-        if ring_len == 0 {
+        let Some(evicted) = self.evict_for_admission(cand_freq, weight) else {
             return InsertOutcome::RejectedByAdmission;
+        };
+        self.store_new(key, key_hash, doc, weight, cand_freq);
+        InsertOutcome::Admitted { evicted }
+    }
+
+    /// Sweep the CLOCK ring (up to 2 full passes: first pass clears `visited`,
+    /// second pass collects unvisited victims strictly colder than `cand_freq`)
+    /// and evict them if enough slots and bytes can be freed.
+    fn evict_for_admission(&mut self, cand_freq: u8, weight: usize) -> Option<usize> {
+        let ring_len = self.slots.len();
+        if ring_len == 0 {
+            return None;
         }
 
-        let mut victims: Vec<usize> = Vec::new();
+        let mask = ring_len - 1;
+        let mut first_victim: Option<usize> = None;
+        let mut extra_victims: Vec<usize> = Vec::new();
+        let mut victim_count = 0usize;
         let mut freed_bytes = 0usize;
         let max_steps = ring_len * 2;
         for _ in 0..max_steps {
-            if self.len - victims.len() < self.max_entries
+            if self.len - victim_count < self.max_entries
                 && self.bytes - freed_bytes + weight <= self.max_bytes
             {
                 break;
             }
-            if self.clock_hand >= ring_len {
-                self.clock_hand = 0;
-            }
-            let idx = self.clock_hand;
-            self.clock_hand = (idx + 1) % ring_len;
+            let idx = self.clock_hand & mask;
+            self.clock_hand = (idx + 1) & mask;
 
-            let Some(slot) = &self.entries[idx] else {
-                continue;
-            };
-            if slot.visited.load(Ordering::Relaxed) {
-                slot.visited.store(false, Ordering::Relaxed);
+            let slot = &self.slots[idx];
+            if slot.is_empty() {
                 continue;
             }
-            let victim_freq = slot.freq.load(Ordering::Relaxed);
-            if cand_freq > victim_freq && !victims.contains(&idx) {
-                freed_bytes += slot.weight;
-                victims.push(idx);
+            let meta = slot.meta();
+            let m = meta.load(Ordering::Relaxed);
+            if (m & VISITED_BIT) != 0 {
+                meta.store(m & !VISITED_BIT, Ordering::Relaxed);
+                continue;
+            }
+            let victim_freq = m & 0x0F;
+            if cand_freq > victim_freq && first_victim != Some(idx) && !extra_victims.contains(&idx)
+            {
+                freed_bytes += slot.weight();
+                victim_count += 1;
+                if first_victim.is_none() {
+                    first_victim = Some(idx);
+                } else {
+                    extra_victims.push(idx);
+                }
             }
         }
 
-        if self.len - victims.len() >= self.max_entries
+        if self.len - victim_count >= self.max_entries
             || self.bytes - freed_bytes + weight > self.max_bytes
         {
-            return InsertOutcome::RejectedByAdmission;
+            return None;
         }
 
-        let evicted = victims.len();
-        for idx in victims {
-            self.evict_slot(idx);
+        if let Some(first) = first_victim {
+            if extra_victims.is_empty() {
+                self.remove_at(first);
+            } else {
+                // Multi-victim eviction: clear all victims first, then repair
+                // linear-probing clusters from each hole.
+                let w = self.slots[first].weight();
+                self.slots[first] = Entry::Empty;
+                self.len -= 1;
+                self.bytes -= w;
+                for &idx in &extra_victims {
+                    let w = self.slots[idx].weight();
+                    self.slots[idx] = Entry::Empty;
+                    self.len -= 1;
+                    self.bytes -= w;
+                }
+                self.repair_after_clear(first);
+                for idx in extra_victims {
+                    self.repair_after_clear(idx);
+                }
+            }
         }
-        self.store_new(key, doc, weight, cand_freq);
-        InsertOutcome::Admitted { evicted }
+        Some(victim_count)
     }
 }
 
@@ -1134,5 +1582,110 @@ mod tests {
             assert_eq!(cache.len(), 0);
             assert_eq!(cache.bytes(), 0);
         }
+    }
+
+    #[test]
+    fn fast_keyed_hasher_covers_all_lengths_and_separates_domains() {
+        let h = FastKeyedHasher::new();
+        for len in [
+            0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 500,
+        ] {
+            let a = "a".repeat(len);
+            let mut b = a.clone();
+            if len > 0 {
+                // Flip the last character.
+                b.pop();
+                b.push('b');
+                assert_ne!(
+                    h.hash_source(&a),
+                    h.hash_source(&b),
+                    "collision on last-byte flip at len={len}"
+                );
+                // Flip the first character.
+                let mut c = a.clone();
+                c.replace_range(0..1, "c");
+                assert_ne!(
+                    h.hash_source(&a),
+                    h.hash_source(&c),
+                    "collision on first-byte flip at len={len}"
+                );
+            }
+        }
+        // Domain separation between 32-byte source and 32-byte SHA-256 digest.
+        let s32 = "0123456789abcdef0123456789abcdef";
+        let d32: [u8; 32] = s32.as_bytes().try_into().unwrap();
+        assert_ne!(h.hash_source(s32), h.hash_sha256(&d32));
+    }
+
+    #[test]
+    fn flat_table_preserves_probe_invariants_across_removes_and_multi_victim_evictions() {
+        // Single-shard cache with tight byte cap so a larger document evicts
+        // multiple smaller entries in one pass.
+        let cfg = DocumentCacheConfig::new()
+            .max_entries(12)
+            .max_bytes(180)
+            .max_document_bytes(120);
+        let cache = DocumentCache::with_config(cfg);
+        let doc = Arc::new(ast::parse("{ a }").into_result().unwrap());
+
+        // Populate 10 small entries (15 bytes each = 150 bytes).
+        let smalls: Vec<String> = (0..10).map(|i| format!("{{ s{i:02}: hello }}")).collect();
+        for q in &smalls {
+            assert!(cache.insert_source_str(q, Arc::clone(&doc)));
+        }
+        assert_eq!(cache.len(), 10);
+
+        // Remove every other entry and verify remaining entries stay findable.
+        for i in (0..10).step_by(2) {
+            assert!(cache.remove(&smalls[i]).is_some());
+        }
+        for (i, q) in smalls.iter().enumerate() {
+            assert_eq!(cache.peek(q).is_some(), i % 2 == 1);
+        }
+
+        // Re-fill up to 10 entries, then insert a large document (100 bytes)
+        // repeatedly so it passes TinyLFU and triggers multi-victim eviction.
+        for i in (0..10).step_by(2) {
+            assert!(cache.insert_source_str(&smalls[i], Arc::clone(&doc)));
+        }
+        assert_eq!(cache.len(), 10);
+        let big = format!("{{ {}: hello }}", "z".repeat(88));
+        assert!(big.len() <= 120 && big.len() > 80);
+        let mut admitted = false;
+        for _ in 0..10 {
+            if cache.insert_source_str(&big, Arc::clone(&doc)) {
+                admitted = true;
+                break;
+            }
+        }
+        assert!(
+            admitted,
+            "large document should evict multiple small victims"
+        );
+        assert!(cache.peek(&big).is_some());
+        assert!(cache.bytes() <= cfg.max_bytes);
+        assert!(cache.len() <= cfg.max_entries);
+
+        // Verify linear-probing invariant directly on every live entry in shard 0.
+        let guard = cache.shards[0].read();
+        let cap = guard.slots.len();
+        assert!(cap.is_power_of_two() && guard.len < cap);
+        let mask = cap - 1;
+        let mut seen = 0usize;
+        for (pos, entry) in guard.slots.iter().enumerate() {
+            if !entry.is_empty() {
+                seen += 1;
+                #[allow(clippy::cast_possible_truncation)]
+                let mut cur = (entry.hash() as usize) & mask;
+                while cur != pos {
+                    assert!(
+                        !guard.slots[cur].is_empty(),
+                        "broken probe chain: empty slot {cur} before entry at {pos}"
+                    );
+                    cur = (cur + 1) & mask;
+                }
+            }
+        }
+        assert_eq!(seen, guard.len);
     }
 }

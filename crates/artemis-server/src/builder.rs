@@ -42,7 +42,7 @@ use crate::registration::Registration;
 use crate::resolver::{AsyncFn, PropertyResolver, SyncFn, TryAsyncFn};
 use crate::scalar::FnScalar;
 use crate::sdl::{Kind, SchemaIndex, SdlSource, read_path};
-use crate::server::{FederationInfo, Server, ServerInner};
+use crate::server::{FederationInfo, INST_STRIPES, Server, ServerInner};
 use crate::subscription::{
     IntoEvent, ListStreamAsyncFn, ListStreamFn, SubscribeAsyncFn, SubscribeFn,
 };
@@ -2127,6 +2127,7 @@ impl ServerBuilder {
             shared,
             federation,
             instrumentations,
+            inst_stripes: [const { std::sync::OnceLock::new() }; INST_STRIPES],
             document_cache,
             has_federated_tracing,
             persisted_operations,

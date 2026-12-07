@@ -165,6 +165,38 @@ fn print_document_cache_allocs(rt: &tokio::runtime::Runtime) {
         cache_rows.push((format!("{} (cache miss)", w.name), 1, miss));
         cache_rows.push((format!("{} (cache hit)", w.name), 1, hit));
     }
+
+    // Measure a full-shard doorkeeper-rejected miss (one-shot flood) on a
+    // small single-shard cache so deferred key-allocation savings stay tracked.
+    let small_flood_server = artemis_server::Server::builder()
+        .sdl("type Query { ok: Boolean! }")
+        .query("ok", |_| Ok(true))
+        .document_cache(Some(
+            artemis_core::DocumentCacheConfig::new()
+                .max_entries(4)
+                .max_bytes(4096),
+        ))
+        .build()
+        .unwrap();
+    for i in 0..5 {
+        let q = format!("{{ seed_{i}: ok }}");
+        rt.block_on(small_flood_server.execute(artemis_server::Request::new(q.as_str())));
+    }
+    let (_, flood_reject) = measure_allocs(|| {
+        rt.block_on(async {
+            black_box(
+                small_flood_server
+                    .execute(artemis_server::Request::new("{ flood_one_shot: ok }"))
+                    .await,
+            )
+        })
+    });
+    cache_rows.push((
+        "tiny query (full-shard flood reject)".to_owned(),
+        1,
+        flood_reject,
+    ));
+
     println!("\n=== document cache allocation report (hit vs miss vs off) ===");
     let cache_table: Vec<(&str, u64, AllocReport)> = cache_rows
         .iter()

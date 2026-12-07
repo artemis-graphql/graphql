@@ -1,5 +1,6 @@
 //! [`Server`], [`Request`] and request execution.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use artemis_core::{
@@ -106,11 +107,25 @@ pub(crate) struct FederationInfo {
     pub(crate) metadata: SubgraphMetadata,
 }
 
+pub(crate) const INST_STRIPES: usize = 16;
+
+static NEXT_INST_STRIPE: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static THREAD_INST_STRIPE: usize =
+        NEXT_INST_STRIPE.fetch_add(1, Ordering::Relaxed) & (INST_STRIPES - 1);
+}
+
+pub(crate) type SharedInstrumentations = Arc<[Arc<dyn Instrumentation>]>;
+
 pub(crate) struct ServerInner {
     pub(crate) schema: Schema,
     pub(crate) shared: Arc<Shared>,
     pub(crate) federation: Option<FederationInfo>,
-    pub(crate) instrumentations: Option<Arc<[Arc<dyn Instrumentation>]>>,
+    pub(crate) instrumentations: Option<SharedInstrumentations>,
+    /// Per-thread lazily cloned `Arc` handles to the shared instrumentation
+    /// slice so concurrent requests do not contend on one `Arc` refcount.
+    pub(crate) inst_stripes: [OnceLock<SharedInstrumentations>; INST_STRIPES],
     pub(crate) document_cache: Option<Arc<DocumentCache>>,
     pub(crate) has_federated_tracing: bool,
     pub(crate) persisted_operations: Option<Arc<PersistedOperations>>,
@@ -314,7 +329,10 @@ impl Server {
         exec.data = data;
         exec.max_depth = self.inner.max_depth;
         if let Some(insts) = &self.inner.instrumentations {
-            exec = exec.with_shared_instrumentations(Arc::clone(insts));
+            let stripe = THREAD_INST_STRIPE.with(|&i| i);
+            let shared_insts =
+                self.inner.inst_stripes[stripe].get_or_init(|| Arc::from(insts.as_ref()));
+            exec = exec.with_shared_instrumentations(Arc::clone(shared_insts));
         }
         exec
     }
