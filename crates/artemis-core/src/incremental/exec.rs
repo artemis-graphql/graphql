@@ -42,7 +42,7 @@ use crate::instrumentation::{
     ExecuteContext, ExecutionId, ExecutionInfo, FieldInstrumentationContext, FieldWrapContext,
     Instrumentation, RequestStates, field_base, run_execute_chain, run_field_layer_root,
 };
-use crate::local_context::{LocalContext, LocalContextTree, ResolvedValue};
+use crate::local_context::{LocalContext, LocalContextTree, ResolvedListBuilder, ResolvedValue};
 use crate::map::OrderedMap;
 use crate::resolver::{BoxFuture, RequestData, ResolveContext, ResolveFuture, ResolverRegistry};
 use crate::types::{FieldDef, ObjectType, Schema, TypeDef, TypeRef};
@@ -2804,23 +2804,11 @@ fn complete_list<'x, 'a: 'x>(
             }
             Resolved::Stream(mut source) => {
                 let initial_count = stream.as_ref().map_or(usize::MAX, |s| s.initial_count);
-                let mut items = Vec::new();
-                let mut locals: Option<Vec<Option<LocalContextTree>>> = None;
+                let mut builder = ResolvedListBuilder::new();
                 let mut exhausted = false;
-                while items.len() < initial_count {
+                while builder.len() < initial_count {
                     match next_item(&mut source).await {
-                        Some(Ok(ResolvedValue {
-                            value,
-                            local_context,
-                        })) => {
-                            if let Some(tree) = local_context.and_then(|t| (*t).canonicalize()) {
-                                let vec = locals.get_or_insert_with(|| vec![None; items.len()]);
-                                vec.push(Some(tree));
-                            } else if let Some(vec) = locals.as_mut() {
-                                vec.push(None);
-                            }
-                            items.push(value);
-                        }
+                        Some(Ok(item)) => builder.push(item),
                         Some(Err(err)) => {
                             let err = u.located(err, nodes[0], path);
                             u.ctx.push_error(err);
@@ -2832,10 +2820,11 @@ fn complete_list<'x, 'a: 'x>(
                         }
                     }
                 }
+                let (initial, initial_locals) = builder.into_parts();
                 SplitListResult {
                     owned_list_local: None,
-                    initial: items,
-                    initial_locals: locals,
+                    initial,
+                    initial_locals,
                     rest: (!exhausted).then_some(StreamSource::Async(source)),
                 }
             }

@@ -945,6 +945,259 @@ impl ResolvedValue {
     }
 }
 
+/// Explicit state backing [`ResolvedListBuilder`].
+#[derive(Debug, Clone)]
+enum ListBuilderState {
+    /// No element currently carries a canonical [`LocalContextTree`]
+    /// (zero heap allocation for per-item local context).
+    Plain(Vec<Value>),
+    /// At least one element carries a canonical [`LocalContextTree`].
+    ///
+    /// Invariants maintained on every transition:
+    /// - `locals.len() == values.len()`
+    /// - `active == locals.iter().filter(|slot| slot.is_some()).count()`
+    /// - `active >= 1`
+    /// - Every `Some(tree)` in `locals` is canonical.
+    Scoped {
+        values: Vec<Value>,
+        locals: Vec<Option<LocalContextTree>>,
+        active: usize,
+    },
+}
+
+/// Canonical, zero-overhead-when-unused builder for collecting a GraphQL list
+/// of [`ResolvedValue`]s (sequentially via [`push`](Self::push) or into
+/// pre-sized slots via [`with_len`](Self::with_len) + [`set`](Self::set)).
+///
+/// Every incoming [`LocalContextTree`] is canonicalized on insertion, and the
+/// builder's internal state transitions explicitly between `Plain` (no
+/// per-item local-context allocation) and `Scoped`, guaranteeing by
+/// construction that:
+/// - no allocation is made for per-item local context unless at least one item
+///   attaches a canonical (non-noop) [`LocalContextTree`];
+/// - overwriting the last scoped slot with `None` or a no-op tree transitions
+///   back to `Plain` and drops the per-item vector;
+/// - [`into_parts`](Self::into_parts) always returns `(values, locals)` where
+///   `locals.is_some()` implies `locals.len() == values.len()` and at least
+///   one entry is `Some(canonical_tree)`;
+/// - [`into_resolved`](Self::into_resolved) returns a canonical
+///   [`ResolvedValue`] in `O(1)` without re-scanning the list.
+#[derive(Debug, Clone)]
+pub struct ResolvedListBuilder {
+    state: ListBuilderState,
+}
+
+impl Default for ResolvedListBuilder {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ResolvedListBuilder {
+    /// Create an empty list builder with no allocation.
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            state: ListBuilderState::Plain(Vec::new()),
+        }
+    }
+
+    /// Create an empty list builder reserving space for `capacity` values
+    /// (without allocating per-item local-context storage).
+    #[inline]
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            state: ListBuilderState::Plain(Vec::with_capacity(capacity)),
+        }
+    }
+
+    /// Create a pre-sized list builder filled with `len` [`Value::Null`] slots
+    /// (without allocating per-item local-context storage).
+    #[inline]
+    pub fn with_len(len: usize) -> Self {
+        Self {
+            state: ListBuilderState::Plain(vec![Value::Null; len]),
+        }
+    }
+
+    /// Number of values currently in the list.
+    #[inline]
+    pub const fn len(&self) -> usize {
+        match &self.state {
+            ListBuilderState::Plain(values) | ListBuilderState::Scoped { values, .. } => {
+                values.len()
+            }
+        }
+    }
+
+    /// Return `true` if the list currently has zero elements.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Return `true` if at least one element currently carries a canonical
+    /// [`LocalContextTree`].
+    #[inline]
+    pub const fn has_locals(&self) -> bool {
+        matches!(self.state, ListBuilderState::Scoped { .. })
+    }
+
+    /// Append a [`ResolvedValue`] to the end of the list, canonicalizing its
+    /// local-context tree if present.
+    #[inline]
+    pub fn push(&mut self, item: ResolvedValue) {
+        self.push_parts(item.value, item.local_context);
+    }
+
+    /// Append a `(Value, Option<Box<LocalContextTree>>)` pair to the end of
+    /// the list, canonicalizing `local_context` if present.
+    pub fn push_parts(&mut self, value: Value, local_context: Option<Box<LocalContextTree>>) {
+        let canonical = local_context.and_then(|tree| (*tree).canonicalize());
+        match (&mut self.state, canonical) {
+            (ListBuilderState::Plain(values), None) => {
+                values.push(value);
+            }
+            (ListBuilderState::Plain(values), Some(tree)) => {
+                let mut locals = Vec::with_capacity(values.len() + 1);
+                locals.resize(values.len(), None);
+                locals.push(Some(tree));
+                let mut values = std::mem::take(values);
+                values.push(value);
+                self.state = ListBuilderState::Scoped {
+                    values,
+                    locals,
+                    active: 1,
+                };
+            }
+            (ListBuilderState::Scoped { values, locals, .. }, None) => {
+                values.push(value);
+                locals.push(None);
+            }
+            (
+                ListBuilderState::Scoped {
+                    values,
+                    locals,
+                    active,
+                },
+                Some(tree),
+            ) => {
+                values.push(value);
+                locals.push(Some(tree));
+                *active += 1;
+            }
+        }
+    }
+
+    /// Set the element at `idx` to `(value, local_context)`, canonicalizing
+    /// `local_context` if present and clearing any prior local-context entry at
+    /// `idx` when `local_context` is `None` or a no-op.
+    ///
+    /// Panics if `idx >= self.len()`.
+    pub fn set(&mut self, idx: usize, value: Value, local_context: Option<Box<LocalContextTree>>) {
+        let canonical = local_context.and_then(|tree| (*tree).canonicalize());
+        match (&mut self.state, canonical) {
+            (ListBuilderState::Plain(values), None) => {
+                values[idx] = value;
+            }
+            (ListBuilderState::Plain(values), Some(tree)) => {
+                values[idx] = value;
+                let mut locals = vec![None; values.len()];
+                locals[idx] = Some(tree);
+                let values = std::mem::take(values);
+                self.state = ListBuilderState::Scoped {
+                    values,
+                    locals,
+                    active: 1,
+                };
+            }
+            (
+                ListBuilderState::Scoped {
+                    values,
+                    locals,
+                    active,
+                },
+                Some(tree),
+            ) => {
+                values[idx] = value;
+                if locals[idx].replace(tree).is_none() {
+                    *active += 1;
+                }
+            }
+            (
+                ListBuilderState::Scoped {
+                    values,
+                    locals,
+                    active,
+                },
+                None,
+            ) => {
+                values[idx] = value;
+                if locals[idx].take().is_some() {
+                    *active -= 1;
+                    if *active == 0 {
+                        let values = std::mem::take(values);
+                        self.state = ListBuilderState::Plain(values);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Set the element at `idx` to a [`ResolvedValue`].
+    ///
+    /// Panics if `idx >= self.len()`.
+    #[inline]
+    pub fn set_resolved(&mut self, idx: usize, item: ResolvedValue) {
+        self.set(idx, item.value, item.local_context);
+    }
+
+    /// Consume the builder into its raw `(values, locals)` parts.
+    ///
+    /// Whenever `locals` is `Some(vec)`, `vec.len() == values.len()`, at least
+    /// one slot is `Some`, and every `Some` tree is canonical.
+    #[inline]
+    pub fn into_parts(self) -> (Vec<Value>, Option<Vec<Option<LocalContextTree>>>) {
+        match self.state {
+            ListBuilderState::Plain(values) => (values, None),
+            ListBuilderState::Scoped { values, locals, .. } => (values, Some(locals)),
+        }
+    }
+
+    /// Consume the builder into a canonical [`ResolvedValue`] holding
+    /// [`Value::List`].
+    #[inline]
+    pub fn into_resolved(self) -> ResolvedValue {
+        match self.state {
+            ListBuilderState::Plain(values) => ResolvedValue::new(Value::List(values)),
+            ListBuilderState::Scoped { values, locals, .. } => ResolvedValue::with_tree(
+                Value::List(values),
+                Some(Box::new(LocalContextTree::List(locals.into_boxed_slice()))),
+            ),
+        }
+    }
+}
+
+impl FromIterator<ResolvedValue> for ResolvedListBuilder {
+    fn from_iter<I: IntoIterator<Item = ResolvedValue>>(iter: I) -> Self {
+        let iter = iter.into_iter();
+        let mut builder = Self::with_capacity(iter.size_hint().0);
+        for item in iter {
+            builder.push(item);
+        }
+        builder
+    }
+}
+
+impl Extend<ResolvedValue> for ResolvedListBuilder {
+    fn extend<I: IntoIterator<Item = ResolvedValue>>(&mut self, iter: I) {
+        for item in iter {
+            self.push(item);
+        }
+    }
+}
+
 fn canonicalize_items(
     items: Box<[Option<LocalContextTree>]>,
 ) -> Option<Box<[Option<LocalContextTree>]>> {
@@ -1161,5 +1414,236 @@ mod tests {
                 "mismatch for ({state:?}, {mode:?}, {upd:?})"
             );
         }
+    }
+
+    fn assert_builder_invariants(builder: &super::ResolvedListBuilder) {
+        match &builder.state {
+            super::ListBuilderState::Plain(_) => assert!(!builder.has_locals()),
+            super::ListBuilderState::Scoped {
+                values,
+                locals,
+                active,
+            } => {
+                assert!(builder.has_locals());
+                assert_eq!(locals.len(), values.len());
+                let real_active = locals.iter().filter(|s| s.is_some()).count();
+                assert_eq!(*active, real_active);
+                assert!(*active >= 1);
+                for tree in locals.iter().flatten() {
+                    if let super::LocalContextTree::Scoped { update, .. } = tree
+                        && let super::LocalContextUpdate::ExtendMany(map) = update
+                    {
+                        assert!(map.len() >= 2, "non-canonical ExtendMany stored in builder");
+                    }
+                }
+            }
+        }
+    }
+
+    fn noop_scoped() -> super::LocalContextTree {
+        super::LocalContextTree::Scoped {
+            update: super::LocalContextUpdate::ExtendMany(crate::map::OrderedMap::new()),
+            items: None,
+        }
+    }
+
+    fn single_entry_extend_many(v: u32) -> super::LocalContextTree {
+        let mut map = crate::map::OrderedMap::new();
+        map.insert(
+            std::any::TypeId::of::<u32>(),
+            std::sync::Arc::new(v) as std::sync::Arc<dyn std::any::Any + Send + Sync>,
+        );
+        super::LocalContextTree::Scoped {
+            update: super::LocalContextUpdate::ExtendMany(map),
+            items: None,
+        }
+    }
+
+    #[test]
+    fn resolved_list_builder_push_stays_plain_for_plain_and_noop_items() {
+        let mut b = super::ResolvedListBuilder::with_capacity(4);
+        assert!(b.is_empty());
+        assert!(!b.has_locals());
+        assert_builder_invariants(&b);
+
+        b.push(super::ResolvedValue::new(crate::value::Value::Int(1)));
+        b.push(super::ResolvedValue::with_tree(
+            crate::value::Value::Int(2),
+            Some(Box::new(noop_scoped())),
+        ));
+        b.push(super::ResolvedValue::with_tree(
+            crate::value::Value::Int(3),
+            Some(Box::new(super::LocalContextTree::List(Box::new([
+                None,
+                Some(noop_scoped()),
+            ])))),
+        ));
+        assert_eq!(b.len(), 3);
+        assert!(!b.has_locals());
+        assert_builder_invariants(&b);
+
+        let (vals, locals) = b.clone().into_parts();
+        assert_eq!(vals.len(), 3);
+        assert!(locals.is_none());
+
+        let rv = b.into_resolved();
+        assert!(rv.local_context.is_none());
+        assert_eq!(
+            rv.value,
+            crate::value::Value::List(vec![
+                crate::value::Value::Int(1),
+                crate::value::Value::Int(2),
+                crate::value::Value::Int(3),
+            ])
+        );
+    }
+
+    #[test]
+    fn resolved_list_builder_push_aligns_and_canonicalizes() {
+        let mut b = super::ResolvedListBuilder::new();
+        b.push(super::ResolvedValue::new(crate::value::Value::Int(0)));
+        b.push(super::ResolvedValue::with_tree(
+            crate::value::Value::Int(1),
+            Some(Box::new(noop_scoped())),
+        ));
+        assert!(!b.has_locals());
+
+        // First real (non-canonical 1-entry ExtendMany) triggers Plain -> Scoped and canonicalizes.
+        b.push(super::ResolvedValue::with_tree(
+            crate::value::Value::Int(2),
+            Some(Box::new(single_entry_extend_many(20))),
+        ));
+        assert_builder_invariants(&b);
+        b.push(super::ResolvedValue::new(crate::value::Value::Int(3)));
+        b.push(super::ResolvedValue::new(crate::value::Value::Int(4)).with_local(40u32));
+        assert_builder_invariants(&b);
+
+        let (vals, locals) = b.clone().into_parts();
+        assert_eq!(vals.len(), 5);
+        let locals = locals.expect("must have locals");
+        assert_eq!(locals.len(), 5);
+        assert!(locals[0].is_none());
+        assert!(locals[1].is_none());
+        assert!(matches!(
+            locals[2],
+            Some(super::LocalContextTree::Scoped {
+                update: super::LocalContextUpdate::ExtendOne { .. },
+                items: None,
+            })
+        ));
+        assert!(locals[3].is_none());
+        assert!(locals[4].is_some());
+
+        let rv = b.into_resolved();
+        let Some(tree) = rv.local_context else {
+            panic!("expected List tree");
+        };
+        let (_, items) = tree.split_for_value(&super::LocalContext::new());
+        let items = items.expect("list items");
+        assert_eq!(items.len(), 5);
+        assert_eq!(
+            items[2]
+                .as_ref()
+                .unwrap()
+                .split_for_value_ref(&super::LocalContext::new())
+                .0
+                .get::<u32>(),
+            Some(&20)
+        );
+        assert_eq!(
+            items[4]
+                .as_ref()
+                .unwrap()
+                .split_for_value_ref(&super::LocalContext::new())
+                .0
+                .get::<u32>(),
+            Some(&40)
+        );
+    }
+
+    #[test]
+    fn resolved_list_builder_indexed_set_out_of_order_and_overwrite_to_plain() {
+        let mut b = super::ResolvedListBuilder::with_len(3);
+        assert_eq!(b.len(), 3);
+        assert!(!b.has_locals());
+        assert_builder_invariants(&b);
+
+        // No-op tree at slot 2 keeps Plain.
+        b.set(
+            2,
+            crate::value::Value::Int(2),
+            Some(Box::new(noop_scoped())),
+        );
+        assert!(!b.has_locals());
+        assert_builder_invariants(&b);
+
+        // Set slot 2 scoped -> Plain -> Scoped (active = 1).
+        b.set_resolved(
+            2,
+            super::ResolvedValue::new(crate::value::Value::Int(20)).with_local(200u32),
+        );
+        assert_builder_invariants(&b);
+
+        // Set slot 0 scoped out of order -> Scoped (active = 2).
+        b.set(
+            0,
+            crate::value::Value::Int(10),
+            Some(Box::new(single_entry_extend_many(100))),
+        );
+        assert_builder_invariants(&b);
+
+        // Overwrite slot 0 with another scoped value -> active stays 2.
+        b.set_resolved(
+            0,
+            super::ResolvedValue::new(crate::value::Value::Int(11)).with_local(101u32),
+        );
+        assert_builder_invariants(&b);
+
+        // Overwrite slot 0 with plain value -> clears slot 0, active = 1.
+        b.set(0, crate::value::Value::Int(12), None);
+        assert!(b.has_locals());
+        assert_builder_invariants(&b);
+
+        // Overwrite slot 2 (last active) with no-op -> clears slot 2, transitions Scoped -> Plain!
+        b.set(
+            2,
+            crate::value::Value::Int(22),
+            Some(Box::new(noop_scoped())),
+        );
+        assert!(!b.has_locals());
+        assert_builder_invariants(&b);
+
+        let (vals, locals) = b.into_parts();
+        assert_eq!(
+            vals,
+            vec![
+                crate::value::Value::Int(12),
+                crate::value::Value::Null,
+                crate::value::Value::Int(22),
+            ]
+        );
+        assert!(locals.is_none());
+    }
+
+    #[test]
+    fn resolved_list_builder_from_iterator_and_extend() {
+        let mut b: super::ResolvedListBuilder = [
+            super::ResolvedValue::new(crate::value::Value::Int(1)),
+            super::ResolvedValue::new(crate::value::Value::Int(2)).with_local(2u32),
+        ]
+        .into_iter()
+        .collect();
+        b.extend([super::ResolvedValue::with_tree(
+            crate::value::Value::Int(3),
+            Some(Box::new(noop_scoped())),
+        )]);
+        assert_builder_invariants(&b);
+        let (vals, locals) = b.into_parts();
+        assert_eq!(vals.len(), 3);
+        let locals = locals.expect("locals");
+        assert_eq!(locals.len(), 3);
+        assert!(locals[0].is_none());
+        assert!(locals[1].is_some());
+        assert!(locals[2].is_none());
     }
 }
