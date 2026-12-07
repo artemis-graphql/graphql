@@ -2,7 +2,6 @@
 
 use std::borrow::Cow;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use artemis_core::{
@@ -18,6 +17,7 @@ use opentelemetry::global::{self, BoxedTracer};
 use opentelemetry::trace::{FutureExt, Span, SpanKind, Status, TraceContextExt, Tracer};
 use opentelemetry::{Context, KeyValue, StringValue};
 
+use crate::lifecycle::{RequestFacts, RequestMode, SpanGuard, SpanHandle, SpanSlot, request_mode};
 use crate::propagation::{RequestTraceContext, resolve_parent_context};
 use crate::sanitize::sanitize_document;
 use crate::semconv;
@@ -252,25 +252,23 @@ where
         &self.options
     }
 
-    fn populate_operation_metadata(
+    /// Apply the operation's metadata to the request span: called once per
+    /// request through `operation_name`.
+    fn apply_operation_metadata(
         &self,
-        state: &OtelRequestState,
+        request_cx: &Context,
         document: &ast::Document,
         requested_op_name: Option<&str>,
         known_op_type: Option<ast::OperationType>,
     ) -> Option<StringValue> {
-        if state.op_metadata_set.swap(true, Ordering::AcqRel) {
-            return state.op_name.get().and_then(Clone::clone);
-        }
         let selected = selected_operation(document, requested_op_name);
         let op_type = known_op_type.or_else(|| selected.map(|op| op.operation_type));
         let op_name = requested_op_name
             .or_else(|| selected.and_then(|op| op.name.as_ref().map(ast::Name::as_str)));
 
         let op_name_val = op_name.map(|name| StringValue::from(Arc::<str>::from(name)));
-        let _ = state.op_name.set(op_name_val.clone());
 
-        let span = state.request_cx.span();
+        let span = request_cx.span();
         if !span.is_recording() {
             return op_name_val;
         }
@@ -309,6 +307,42 @@ where
         }
         op_name_val
     }
+
+    /// The operation name shared by the request span and its phase spans,
+    /// applying the metadata on the first call of the request.
+    fn operation_name(
+        &self,
+        request: &TracedRequest,
+        document: &ast::Document,
+        requested_op_name: Option<&str>,
+        known_op_type: Option<ast::OperationType>,
+    ) -> Option<StringValue> {
+        request
+            .operation_name
+            .get_or_init(|| {
+                self.apply_operation_metadata(
+                    &request.request_cx,
+                    document,
+                    requested_op_name,
+                    known_op_type,
+                )
+            })
+            .clone()
+    }
+
+    /// Start a phase span (child of the request span) with no context attach.
+    fn start_detached(
+        &self,
+        request: &TracedRequest,
+        name: &'static str,
+    ) -> SpanGuard<SpanHandle<T::Span>> {
+        let span = self
+            .tracer
+            .span_builder(name)
+            .with_kind(SpanKind::Internal)
+            .start_with_context(&self.tracer, &request.request_cx);
+        SpanGuard::open(SpanHandle::Detached(span))
+    }
 }
 
 struct CachedFieldMeta {
@@ -319,19 +353,30 @@ struct CachedFieldMeta {
     return_type: StringValue,
 }
 
-struct OtelRequestState {
+/// Per-request state, set in `on_request_start` for the
+/// [`RequestMode::Traced`] and [`RequestMode::PassThrough`] modes (none for
+/// [`RequestMode::Skip`], which opts out of every hook).
+enum RequestTrace {
+    Traced(TracedRequest),
+    /// The caller's context, attached while resolvers run.
+    PassThrough(Context),
+}
+
+struct TracedRequest {
+    /// `parent.with_span(request span)`.
     request_cx: Context,
-    op_metadata_set: AtomicBool,
-    op_name: OnceLock<Option<StringValue>>,
+    /// `graphql.operation.name`, set (and the request span's metadata
+    /// applied) by the first hook that knows the document; later callers
+    /// wait for it.
+    operation_name: OnceLock<Option<StringValue>>,
     field_meta: Mutex<Vec<CachedFieldMeta>>,
 }
 
-impl OtelRequestState {
+impl TracedRequest {
     fn new(request_cx: Context) -> Self {
         Self {
             request_cx,
-            op_metadata_set: AtomicBool::new(false),
-            op_name: OnceLock::new(),
+            operation_name: OnceLock::new(),
             field_meta: Mutex::new(Vec::new()),
         }
     }
@@ -375,45 +420,47 @@ impl OtelRequestState {
         }
         (parent_val, field_val, return_val)
     }
-}
 
-/// RAII guard guaranteeing a child span is ended even if its async future is
-/// dropped (cancelled) or unwinds.
-struct SpanEndGuard {
-    cx: Context,
-    ended: bool,
-}
-
-impl SpanEndGuard {
-    const fn new(cx: Context) -> Self {
-        Self { cx, ended: false }
-    }
-
-    fn finish_ok(mut self) {
-        self.ended = true;
-        self.cx.span().end();
-    }
-
-    fn finish_errors(mut self, error_type: &'static str, errors: &[GraphQLError]) {
-        self.ended = true;
-        record_errors(&self.cx, error_type, errors);
-        self.cx.span().end();
-    }
-
-    fn finish_field_error(mut self, err: &FieldError, path: &Arc<str>) {
-        self.ended = true;
-        record_field_error(&self.cx, err, path);
-        self.cx.span().end();
+    /// Parent of a field span: the span current while the field resolves
+    /// (the execute / event span, attached by `wrap_execute`), or the request
+    /// span if nothing valid is current.
+    fn field_parent<R>(&self, f: impl FnOnce(&Context) -> R) -> R {
+        Context::map_current(|cx| {
+            if cx.span().span_context().is_valid() {
+                f(cx)
+            } else {
+                f(&self.request_cx)
+            }
+        })
     }
 }
 
-impl Drop for SpanEndGuard {
-    fn drop(&mut self) {
-        if !self.ended {
-            let span = self.cx.span();
-            span.set_attribute(KeyValue::new(semconv::GRAPHQL_CANCELLED, true));
-            span.end();
+/// End a field span for `res`.
+fn finish_field<H: SpanSlot>(
+    mut guard: SpanGuard<H>,
+    res: &Result<Value, FieldError>,
+    path: &Arc<str>,
+) {
+    match res {
+        Ok(_) => guard.complete(),
+        Err(err) => {
+            record_field_error(guard.slot_mut(), err, path);
+            guard.fail();
         }
+    }
+}
+
+/// End a phase span for `errors`.
+fn finish_with_errors<H: SpanSlot>(
+    mut guard: SpanGuard<H>,
+    error_type: &'static str,
+    errors: &[GraphQLError],
+) {
+    if errors.is_empty() {
+        guard.complete();
+    } else {
+        record_errors(guard.slot_mut(), error_type, errors);
+        guard.fail();
     }
 }
 
@@ -440,7 +487,7 @@ where
         ctx: FieldWrapContext<'a>,
         next: NextField<'a>,
     ) -> ResolveFuture<'a> {
-        let Some(state) = ctx.state::<OtelRequestState>() else {
+        let Some(RequestTrace::Traced(state)) = ctx.state::<RequestTrace>() else {
             return next.resolve(ctx);
         };
 
@@ -463,91 +510,56 @@ where
                 StringValue::from(Arc::clone(&path_arc)),
             ),
         ];
+        let builder = self
+            .tracer
+            .span_builder(span_name)
+            .with_kind(SpanKind::Internal)
+            .with_attributes(attrs);
 
-        // Default property lookups and built-in introspection run no user
-        // resolver code and resolve synchronously, so skip `with_span`
-        // (BoxedSpan + Arc<Mutex> allocation) and thread-local `attach`.
+        // Route A. Default property lookups and built-in introspection run no
+        // user resolver code: keep the span detached (no `BoxedSpan` +
+        // `Arc<Mutex>` in a `Context`, no thread-local `attach`), and move it
+        // into a context only if an inner wrapper returns `Pending`.
+        // Route B. A custom resolver sees the field span as current, both
+        // while `next.resolve` runs and on every poll of its future.
+        // Either way the guard exists before any code that can unwind runs.
         if !ctx.has_custom_resolver {
-            let mut span = Context::map_current(|cx| {
-                let parent = if cx.span().span_context().is_valid() {
-                    cx
-                } else {
-                    &state.request_cx
-                };
-                self.tracer
-                    .span_builder(span_name)
-                    .with_kind(SpanKind::Internal)
-                    .with_attributes(attrs)
-                    .start_with_context(&self.tracer, parent)
-            });
+            let span =
+                state.field_parent(|parent| builder.start_with_context(&self.tracer, parent));
+            let mut guard = SpanGuard::open(SpanHandle::Detached(span));
             return match next.resolve(ctx) {
                 ResolveFuture::Ready(res) => {
-                    if let Err(ref err) = res {
-                        record_field_error_on_span(&mut span, err, &path_arc);
-                    }
-                    span.end();
+                    finish_field(guard, &res, &path_arc);
                     ResolveFuture::Ready(res)
                 }
                 ResolveFuture::Pending(inner) => {
-                    let parent_cx = Context::map_current(|cx| {
-                        if cx.span().span_context().is_valid() {
-                            cx.clone()
-                        } else {
-                            state.request_cx.clone()
-                        }
-                    });
-                    let field_cx = parent_cx.with_span(span);
+                    let field_cx = state.field_parent(|parent| guard.slot_mut().attach_to(parent));
                     ResolveFuture::Pending(Box::pin(async move {
-                        let guard = SpanEndGuard::new(field_cx.clone());
                         let res = inner.with_context(field_cx).await;
-                        match &res {
-                            Ok(_) => guard.finish_ok(),
-                            Err(err) => guard.finish_field_error(err, &path_arc),
-                        }
+                        finish_field(guard, &res, &path_arc);
                         res
                     }))
                 }
             };
         }
 
-        let parent_cx = Context::map_current(|cx| {
-            if cx.span().span_context().is_valid() {
-                cx.clone()
-            } else {
-                state.request_cx.clone()
-            }
+        let field_cx = state.field_parent(|parent| {
+            let span = builder.start_with_context(&self.tracer, parent);
+            parent.with_span(span)
         });
-        let span = self
-            .tracer
-            .span_builder(span_name)
-            .with_kind(SpanKind::Internal)
-            .with_attributes(attrs)
-            .start_with_context(&self.tracer, &parent_cx);
-        let field_cx = parent_cx.with_span(span);
-
-        // Attach while calling `next.resolve(ctx)` so synchronous resolvers
-        // (and async resolver setup before the first `.await`) observe this
-        // field span as `Context::current()`.
+        let guard = SpanGuard::open(field_cx.clone());
         let fut = {
             let _attach = field_cx.clone().attach();
             next.resolve(ctx)
         };
-
         match fut {
             ResolveFuture::Ready(res) => {
-                if let Err(ref err) = res {
-                    record_field_error(&field_cx, err, &path_arc);
-                }
-                field_cx.span().end();
+                finish_field(guard, &res, &path_arc);
                 ResolveFuture::Ready(res)
             }
             ResolveFuture::Pending(inner) => ResolveFuture::Pending(Box::pin(async move {
-                let guard = SpanEndGuard::new(field_cx.clone());
                 let res = inner.with_context(field_cx).await;
-                match &res {
-                    Ok(_) => guard.finish_ok(),
-                    Err(err) => guard.finish_field_error(err, &path_arc),
-                }
+                finish_field(guard, &res, &path_arc);
                 res
             })),
         }
@@ -596,52 +608,60 @@ where
         }
 
         let span = builder.start_with_context(&self.tracer, &parent_cx);
-        // When backed by a no-op or shut-down tracer (neither recording nor
-        // producing a valid SpanContext, and not merely suppressed), opt out
-        // of remaining hooks so `artemis-core` stays on its uninstrumented
-        // fast path.
-        if !parent_cx.is_telemetry_suppressed()
-            && !span.is_recording()
-            && !span.span_context().is_valid()
-        {
-            ctx.data_mut().insert(RequestTraceContext(parent_cx));
-            return RequestAction::Skip;
+        let facts = RequestFacts {
+            span_valid: span.span_context().is_valid(),
+            span_recording: span.is_recording(),
+            parent_valid: parent_cx.span().span_context().is_valid(),
+            parent_suppressed: parent_cx.is_telemetry_suppressed(),
+        };
+        match request_mode(facts) {
+            RequestMode::Traced => {
+                let request_cx = parent_cx.with_span(span);
+                // Expose the request span's context via `RequestData` as an
+                // explicit fallback for resolvers that cannot use task-local
+                // `Context::current()`.
+                ctx.data_mut()
+                    .insert(RequestTraceContext(request_cx.clone()));
+                ctx.set_state(RequestTrace::Traced(TracedRequest::new(request_cx)));
+                RequestAction::Continue
+            }
+            RequestMode::PassThrough => {
+                // The span carries nothing (`end()` on an invalid,
+                // non-recording span exports nothing); the caller's context
+                // does.
+                drop(span);
+                ctx.data_mut()
+                    .insert(RequestTraceContext(parent_cx.clone()));
+                ctx.set_state(RequestTrace::PassThrough(parent_cx));
+                RequestAction::Continue
+            }
+            RequestMode::Skip => {
+                // A no-op tracer and nothing to carry: opt out of the
+                // remaining hooks so `artemis-core` stays on its
+                // uninstrumented fast path.
+                ctx.data_mut().insert(RequestTraceContext(parent_cx));
+                RequestAction::Skip
+            }
         }
-
-        let request_cx = parent_cx.with_span(span);
-
-        // Expose the request span's context via `RequestData` as an explicit
-        // fallback for resolvers that cannot use task-local `Context::current()`.
-        ctx.data_mut()
-            .insert(RequestTraceContext(request_cx.clone()));
-
-        ctx.set_state(OtelRequestState::new(request_cx));
-        RequestAction::Continue
     }
 
     fn wrap_parse<'a>(&'a self, ctx: ParseContext<'a>, next: NextParse<'a>) -> ParseResult {
-        let Some(state) = ctx.state::<OtelRequestState>() else {
+        let Some(RequestTrace::Traced(state)) = ctx.state::<RequestTrace>() else {
             return next.run(ctx);
         };
-        let mut span = self
-            .tracer
-            .span_builder(semconv::SPAN_PARSE)
-            .with_kind(SpanKind::Internal)
-            .start_with_context(&self.tracer, &state.request_cx);
+        let guard = self.start_detached(state, semconv::SPAN_PARSE);
         let res = next.run(ctx);
         match &res.result {
             Ok(doc) => {
                 // If validation will be skipped (e.g. cached validated doc or
-                // `validate: false`), eagerly populate metadata now if unique.
+                // `validate: false`), apply the metadata now.
                 if res.validated {
-                    let _ = self.populate_operation_metadata(state, doc, ctx.operation_name, None);
+                    let _ = self.operation_name(state, doc, ctx.operation_name, None);
                 }
+                guard.complete();
             }
-            Err(errs) => {
-                record_errors_on_span(&mut span, "graphql.parse", errs);
-            }
+            Err(errs) => finish_with_errors(guard, "graphql.parse", errs),
         }
-        span.end();
         res
     }
 
@@ -650,20 +670,13 @@ where
         ctx: ValidateContext<'a>,
         next: NextValidate<'a>,
     ) -> ValidateResult {
-        let Some(state) = ctx.state::<OtelRequestState>() else {
+        let Some(RequestTrace::Traced(state)) = ctx.state::<RequestTrace>() else {
             return next.run(ctx);
         };
-        let _ = self.populate_operation_metadata(state, ctx.document, ctx.operation_name, None);
-        let mut span = self
-            .tracer
-            .span_builder(semconv::SPAN_VALIDATE)
-            .with_kind(SpanKind::Internal)
-            .start_with_context(&self.tracer, &state.request_cx);
+        let _ = self.operation_name(state, ctx.document, ctx.operation_name, None);
+        let guard = self.start_detached(state, semconv::SPAN_VALIDATE);
         let res = next.run(ctx);
-        if !res.errors.is_empty() {
-            record_errors_on_span(&mut span, "graphql.validate", &res.errors);
-        }
-        span.end();
+        finish_with_errors(guard, "graphql.validate", &res.errors);
         res
     }
 
@@ -672,10 +685,15 @@ where
         ctx: SubscribeContext<'a>,
         next: NextSubscribe<'a>,
     ) -> BoxFuture<'a, Result<EventStream, ExecutionResponse>> {
-        let Some(state) = ctx.state::<OtelRequestState>() else {
-            return next.run(ctx);
+        let state = match ctx.state::<RequestTrace>() {
+            Some(RequestTrace::Traced(state)) => state,
+            Some(RequestTrace::PassThrough(parent_cx)) => {
+                let parent_cx = parent_cx.clone();
+                return Box::pin(async move { next.run(ctx).with_context(parent_cx).await });
+            }
+            None => return next.run(ctx),
         };
-        let cached_op_name = self.populate_operation_metadata(
+        let cached_op_name = self.operation_name(
             state,
             ctx.document,
             ctx.operation_name,
@@ -702,13 +720,13 @@ where
             .with_attributes(attrs)
             .start_with_context(&self.tracer, &state.request_cx);
         let sub_cx = state.request_cx.with_span(span);
+        let guard = SpanGuard::open(sub_cx.clone());
 
         Box::pin(async move {
-            let guard = SpanEndGuard::new(sub_cx.clone());
             let res = next.run(ctx).with_context(sub_cx).await;
             match &res {
-                Ok(_) => guard.finish_ok(),
-                Err(resp) => guard.finish_errors("graphql.subscribe", &resp.errors),
+                Ok(_) => guard.complete(),
+                Err(resp) => finish_with_errors(guard, "graphql.subscribe", &resp.errors),
             }
             res
         })
@@ -719,10 +737,17 @@ where
         ctx: ExecuteContext<'a>,
         next: NextExecute<'a>,
     ) -> ExecuteControl<'a> {
-        let Some(state) = ctx.state::<OtelRequestState>() else {
-            return ExecuteControl::Continue(ctx, next);
+        let state = match ctx.state::<RequestTrace>() {
+            Some(RequestTrace::Traced(state)) => state,
+            Some(RequestTrace::PassThrough(parent_cx)) => {
+                let parent_cx = parent_cx.clone();
+                return ExecuteControl::future(async move {
+                    next.run(ctx).with_context(parent_cx).await
+                });
+            }
+            None => return ExecuteControl::Continue(ctx, next),
         };
-        let op_name_val = self.populate_operation_metadata(
+        let op_name_val = self.operation_name(
             state,
             ctx.info.document,
             ctx.info.operation_name,
@@ -751,15 +776,11 @@ where
             .with_attributes(attrs)
             .start_with_context(&self.tracer, &state.request_cx);
         let exec_cx = state.request_cx.with_span(span);
+        let guard = SpanGuard::open(exec_cx.clone());
 
         ExecuteControl::future(async move {
-            let guard = SpanEndGuard::new(exec_cx.clone());
             let resp = next.run(ctx).with_context(exec_cx).await;
-            if resp.errors.is_empty() {
-                guard.finish_ok();
-            } else {
-                guard.finish_errors("graphql.execution", &resp.errors);
-            }
+            finish_with_errors(guard, "graphql.execution", &resp.errors);
             resp
         })
     }
@@ -779,24 +800,23 @@ where
         ctx: &RequestEndContext<'_>,
         response: Option<&mut ExecutionResponse>,
     ) {
-        let Some(state) = ctx.state::<OtelRequestState>() else {
+        let Some(RequestTrace::Traced(state)) = ctx.state::<RequestTrace>() else {
             return;
         };
-        if let Some(resp) = response
-            && !resp.errors.is_empty()
-        {
-            record_errors(&state.request_cx, "graphql.error", &resp.errors);
-        }
-        state.request_cx.span().end();
+        // artemis-core runs exactly one of `on_request_end` and
+        // `on_request_cancelled` after `Continue`, so the request span is
+        // `Open` here (spec/RequestTrace.tla, RequestEndedOnce).
+        let guard = SpanGuard::open(state.request_cx.clone());
+        let errors = response.map_or(&[][..], |resp| &resp.errors[..]);
+        finish_with_errors(guard, "graphql.error", errors);
     }
 
     fn on_request_cancelled(&self, ctx: &RequestEndContext<'_>) {
-        let Some(state) = ctx.state::<OtelRequestState>() else {
+        let Some(RequestTrace::Traced(state)) = ctx.state::<RequestTrace>() else {
             return;
         };
-        let span = state.request_cx.span();
-        span.set_attribute(KeyValue::new(semconv::GRAPHQL_CANCELLED, true));
-        span.end();
+        // Dropping the open guard ends the span with `graphql.cancelled`.
+        drop(SpanGuard::open(state.request_cx.clone()));
     }
 }
 
@@ -970,19 +990,7 @@ fn error_event_attrs(err: &GraphQLError) -> Vec<KeyValue> {
     attrs
 }
 
-fn record_errors(cx: &Context, error_type: &'static str, errors: &[GraphQLError]) {
-    if errors.is_empty() {
-        return;
-    }
-    let span = cx.span();
-    span.set_attribute(KeyValue::new(semconv::ERROR_TYPE, error_type));
-    span.set_status(Status::error(Cow::Owned(errors[0].message.clone())));
-    for err in errors {
-        span.add_event(semconv::EVENT_GRAPHQL_ERROR, error_event_attrs(err));
-    }
-}
-
-fn record_errors_on_span<S: Span>(span: &mut S, error_type: &'static str, errors: &[GraphQLError]) {
+fn record_errors(span: &mut impl SpanSlot, error_type: &'static str, errors: &[GraphQLError]) {
     if errors.is_empty() {
         return;
     }
@@ -1011,17 +1019,7 @@ fn field_error_event_attrs(err: &FieldError, path: &Arc<str>) -> Vec<KeyValue> {
     attrs
 }
 
-fn record_field_error(cx: &Context, err: &FieldError, path: &Arc<str>) {
-    let span = cx.span();
-    span.set_attribute(KeyValue::new(semconv::ERROR_TYPE, "graphql.field"));
-    span.set_status(Status::error(Cow::Owned(err.message.clone())));
-    span.add_event(
-        semconv::EVENT_GRAPHQL_ERROR,
-        field_error_event_attrs(err, path),
-    );
-}
-
-fn record_field_error_on_span<S: Span>(span: &mut S, err: &FieldError, path: &Arc<str>) {
+fn record_field_error(span: &mut impl SpanSlot, err: &FieldError, path: &Arc<str>) {
     span.set_attribute(KeyValue::new(semconv::ERROR_TYPE, "graphql.field"));
     span.set_status(Status::error(Cow::Owned(err.message.clone())));
     span.add_event(

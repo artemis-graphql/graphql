@@ -135,6 +135,14 @@ repository rather than run as published. Read them with this page in mind.
   sent, not as a `REQUEST` hook rewrote them with
   `RequestContext::extensions_mut` (`ResolveContext` does not expose the
   rewritten map).
+- **The `artemis-opentelemetry` models** (`crates/artemis-opentelemetry/spec/`)
+  check one span site at a time and abstract the tracer to four behaviours
+  (recording, unsampled, no-op, shut down). They do not model span
+  parenting (covered by integration tests), an initialiser of the
+  per-request operation metadata that panics, or baggage in a raw
+  `Context` passed as request data when the request is skipped. The
+  concurrent-callers race in the old operation metadata is not reachable
+  through artemis-core today, so it has no regression test.
 - **The differential tests do not cover** multi-threaded runtimes, resolver
   panics on the inline paths, federation entities under `@defer` (there is
   only a targeted test), or invalid and cyclic generated documents (#43,

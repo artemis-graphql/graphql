@@ -118,6 +118,27 @@ will contain the following.
   operations now gets `PERSISTED_QUERY_NOT_SUPPORTED` from `artemis-axum`
   for a hash-only APQ or `documentId` request, as one without tracing
   does, instead of a syntax error (`spec/Pipeline.tla`, P-1).
+- `artemis-opentelemetry`: `W3cTraceContextPropagator` (and so
+  `extract_context` / `extract_http_context` when no global propagator
+  extracts one) rejects a `traceparent` whose trace-id, parent-id, version
+  or flags field has the wrong length or a sign (for example
+  `00-abc-def-01`, which it used to accept as a valid parent).
+- `artemis-opentelemetry`: a span whose work is abandoned is now always
+  ended with `graphql.cancelled = true`: a field span whose resolver (or an
+  inner field wrapper or instrumentation) panics synchronously, a field
+  future dropped before its first poll (a sibling panicked), and the
+  `graphql.parse` / `graphql.validate` span when an inner hook panics. They
+  used to be dropped without `end()`, exported by `opentelemetry_sdk` as
+  successes or leaked by other tracers.
+- `artemis-opentelemetry`: when the tracer cannot produce a valid span (a
+  shut-down provider, suppressed telemetry, a custom tracer returning
+  invalid spans) and the request carries a valid parent or suppression,
+  resolvers now see that parent context as current, so
+  `current_context`, `current_span_context` and `inject_current_context`
+  continue the caller's trace, and `RequestTraceContext` holds the same
+  context. A shut-down tracer used to leave resolvers with no span while
+  `RequestTraceContext` held the parent, and a suppressed parent's span was
+  hidden behind an empty span.
 
 ### Known limitations
 

@@ -33,6 +33,7 @@
 //! gRPC, or database spans.
 
 mod instrumentation;
+mod lifecycle;
 mod propagation;
 mod sanitize;
 pub mod semconv;

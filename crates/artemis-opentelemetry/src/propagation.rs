@@ -96,34 +96,24 @@ impl W3cTraceContextPropagator {
     }
 
     fn extract_span_context(extractor: &dyn Extractor) -> Option<SpanContext> {
-        let header_value = extractor.get(TRACEPARENT_HEADER)?.trim();
-        let mut parts = header_value.split('-');
-        let p0 = parts.next()?;
-        let p1 = parts.next()?;
-        let p2 = parts.next()?;
-        let p3 = parts.next()?;
-        let has_extra = parts.next().is_some();
-
-        // Version is 2 lowercase hex digits; version 00 requires exactly 4 parts.
-        if p0.len() != 2 || p0.bytes().any(|b| b.is_ascii_uppercase()) {
+        let header = extractor.get(TRACEPARENT_HEADER)?.trim().as_bytes();
+        let extended = match scan_traceparent(header) {
+            TraceparentPhase::Flags(2) => false,
+            TraceparentPhase::Extension => true,
+            _ => return None,
+        };
+        // The scan fixed every field's position and made it lowercase hex.
+        let version = hex_value(&header[0..2]);
+        if version > u128::from(MAX_VERSION)
+            || (version == u128::from(SUPPORTED_VERSION) && extended)
+        {
             return None;
         }
-        let version = u8::from_str_radix(p0, 16).ok()?;
-        if version > MAX_VERSION || (version == 0 && has_extra) {
-            return None;
-        }
-        if p1.bytes().any(|b| b.is_ascii_uppercase()) {
-            return None;
-        }
-        let trace_id = TraceId::from_hex(p1).ok()?;
-        if p2.bytes().any(|b| b.is_ascii_uppercase()) {
-            return None;
-        }
-        let span_id = SpanId::from_hex(p2).ok()?;
-        if p3.len() != 2 || p3.bytes().any(|b| b.is_ascii_uppercase()) {
-            return None;
-        }
-        let flags = u8::from_str_radix(p3, 16).ok()?;
+        let trace_id = TraceId::from(hex_value(&header[3..35]));
+        #[allow(clippy::cast_possible_truncation)] // 16 hex digits
+        let span_id = SpanId::from(hex_value(&header[36..52]) as u64);
+        #[allow(clippy::cast_possible_truncation)] // 2 hex digits
+        let flags = hex_value(&header[53..55]) as u8;
         let trace_flags = TraceFlags::new(flags) & TraceFlags::SAMPLED;
 
         let trace_state = extractor
@@ -131,9 +121,93 @@ impl W3cTraceContextPropagator {
             .and_then(|s| TraceState::from_str(s).ok())
             .unwrap_or_default();
 
+        // `is_valid` rejects an all-zero trace-id or parent-id.
         let span_context = SpanContext::new(trace_id, span_id, trace_flags, true, trace_state);
         span_context.is_valid().then_some(span_context)
     }
+}
+
+/// Where the `traceparent` scanner is: the field being read and how many of
+/// its lowercase hex digits it has read (W3C Trace Context, `version "-"
+/// trace-id "-" parent-id "-" trace-flags`, then for future versions
+/// `"-" anything`). `Flags(2)` at the end of input is a complete header;
+/// `Extension` is one with a trailing extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TraceparentPhase {
+    Version(u8),
+    TraceId(u8),
+    ParentId(u8),
+    Flags(u8),
+    Extension,
+    Reject,
+}
+
+/// Class of one `traceparent` byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TraceparentByte {
+    /// `0-9` or `a-f` (uppercase hex is not allowed).
+    Hex,
+    Dash,
+    Other,
+}
+
+const VERSION_DIGITS: u8 = 2;
+const TRACE_ID_DIGITS: u8 = 32;
+const PARENT_ID_DIGITS: u8 = 16;
+const FLAGS_DIGITS: u8 = 2;
+
+/// Transition function of the `traceparent` scanner, the exact table of
+/// `spec/Traceparent.tla` (pinned by
+/// `tests::traceparent_step_agrees_with_spec_on_every_pair`).
+pub(crate) const fn traceparent_step(
+    phase: TraceparentPhase,
+    byte: TraceparentByte,
+) -> TraceparentPhase {
+    use TraceparentByte as B;
+    use TraceparentPhase as P;
+    match (phase, byte) {
+        (P::Version(n), B::Hex) if n < VERSION_DIGITS => P::Version(n + 1),
+        (P::Version(VERSION_DIGITS), B::Dash) => P::TraceId(0),
+        (P::TraceId(n), B::Hex) if n < TRACE_ID_DIGITS => P::TraceId(n + 1),
+        (P::TraceId(TRACE_ID_DIGITS), B::Dash) => P::ParentId(0),
+        (P::ParentId(n), B::Hex) if n < PARENT_ID_DIGITS => P::ParentId(n + 1),
+        (P::ParentId(PARENT_ID_DIGITS), B::Dash) => P::Flags(0),
+        (P::Flags(n), B::Hex) if n < FLAGS_DIGITS => P::Flags(n + 1),
+        (P::Flags(FLAGS_DIGITS), B::Dash) | (P::Extension, _) => P::Extension,
+        _ => P::Reject,
+    }
+}
+
+const fn classify(byte: u8) -> TraceparentByte {
+    match byte {
+        b'0'..=b'9' | b'a'..=b'f' => TraceparentByte::Hex,
+        b'-' => TraceparentByte::Dash,
+        _ => TraceparentByte::Other,
+    }
+}
+
+/// Run the scanner over a whole header value.
+pub(crate) fn scan_traceparent(header: &[u8]) -> TraceparentPhase {
+    let mut phase = TraceparentPhase::Version(0);
+    for &byte in header {
+        phase = traceparent_step(phase, classify(byte));
+        if phase == TraceparentPhase::Reject || phase == TraceparentPhase::Extension {
+            break;
+        }
+    }
+    phase
+}
+
+/// Value of a run of lowercase hex digits (at most 32) checked by the scanner.
+fn hex_value(digits: &[u8]) -> u128 {
+    digits.iter().fold(0, |acc, &b| {
+        let nibble = if b.is_ascii_digit() {
+            b - b'0'
+        } else {
+            b - b'a' + 10
+        };
+        (acc << 4) | u128::from(nibble)
+    })
 }
 
 impl TextMapPropagator for W3cTraceContextPropagator {
@@ -368,6 +442,71 @@ mod tests {
             "00-0AF7651916CD43DD8448EB211C80319C-b7ad6b7169203331-01".to_owned(),
         );
         assert!(extract_context_with(&bad, &prop).is_none());
+    }
+
+    /// Every phase of the scanner: each field with every digit count, then
+    /// the two terminal phases.
+    fn all_phases() -> Vec<TraceparentPhase> {
+        let mut phases = Vec::new();
+        phases.extend((0..=VERSION_DIGITS).map(TraceparentPhase::Version));
+        phases.extend((0..=TRACE_ID_DIGITS).map(TraceparentPhase::TraceId));
+        phases.extend((0..=PARENT_ID_DIGITS).map(TraceparentPhase::ParentId));
+        phases.extend((0..=FLAGS_DIGITS).map(TraceparentPhase::Flags));
+        phases.push(TraceparentPhase::Extension);
+        phases.push(TraceparentPhase::Reject);
+        phases
+    }
+
+    /// `Transition(p, c)` of `spec/Traceparent.tla`, transcribed case by case.
+    fn spec_transition(phase: TraceparentPhase, byte: TraceparentByte) -> TraceparentPhase {
+        use TraceparentByte as B;
+        use TraceparentPhase as P;
+        match (phase, byte) {
+            (P::Version(n), B::Hex) if n < 2 => P::Version(n + 1),
+            (P::Version(2), B::Dash) => P::TraceId(0),
+            (P::TraceId(n), B::Hex) if n < 32 => P::TraceId(n + 1),
+            (P::TraceId(32), B::Dash) => P::ParentId(0),
+            (P::ParentId(n), B::Hex) if n < 16 => P::ParentId(n + 1),
+            (P::ParentId(16), B::Dash) => P::Flags(0),
+            (P::Flags(n), B::Hex) if n < 2 => P::Flags(n + 1),
+            (P::Flags(2), B::Dash) | (P::Extension, _) => P::Extension,
+            _ => P::Reject,
+        }
+    }
+
+    #[test]
+    fn traceparent_step_agrees_with_spec_on_every_pair() {
+        let mut pairs = 0;
+        for phase in all_phases() {
+            for byte in [
+                TraceparentByte::Hex,
+                TraceparentByte::Dash,
+                TraceparentByte::Other,
+            ] {
+                assert_eq!(
+                    traceparent_step(phase, byte),
+                    spec_transition(phase, byte),
+                    "mismatch for ({phase:?}, {byte:?})"
+                );
+                pairs += 1;
+            }
+        }
+        // 3 + 33 + 17 + 3 + 2 phases, 3 byte classes.
+        assert_eq!(pairs, 174);
+    }
+
+    #[test]
+    fn classify_matches_the_spec_byte_classes() {
+        for byte in 0..=u8::MAX {
+            let expected = if byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte) {
+                TraceparentByte::Hex
+            } else if byte == b'-' {
+                TraceparentByte::Dash
+            } else {
+                TraceparentByte::Other
+            };
+            assert_eq!(classify(byte), expected, "byte {byte:#04x}");
+        }
     }
 
     #[cfg(feature = "http")]
