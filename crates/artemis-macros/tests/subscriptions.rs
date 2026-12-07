@@ -4,7 +4,11 @@
 //! (`tests/fixtures/subscriptions.graphql`) and executed through
 //! `Server::subscribe`.
 
-#![allow(clippy::unused_async, clippy::unnecessary_wraps)]
+#![allow(
+    clippy::unused_async,
+    clippy::unused_async_trait_impl,
+    clippy::unnecessary_wraps
+)]
 
 use std::fmt;
 use std::sync::Arc;
