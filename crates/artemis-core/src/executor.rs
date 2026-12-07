@@ -1517,6 +1517,44 @@ impl ParsedDoc {
     }
 }
 
+/// Per-item [`LocalContextTree`] routed from a subscription event to its
+/// primary default-resolved root field (`field_depth == 1` and
+/// `field_name == self.field_name`).
+///
+/// Only constructed when `RootEventMode::EventIsValue` is active and the
+/// canonicalized event tree carries non-empty per-list-item updates
+/// (`spec/SubscriptionEventLocal.tla`).
+#[derive(Clone, Copy)]
+pub(crate) struct RootFieldLocal<'a> {
+    field_name: &'a str,
+    tree: &'a LocalContextTree,
+}
+
+impl<'a> RootFieldLocal<'a> {
+    #[inline]
+    pub(crate) const fn new(field_name: &'a str, tree: &'a LocalContextTree) -> Self {
+        Self { field_name, tree }
+    }
+
+    /// Resolve the optional root-field [`LocalContextTree`] for a
+    /// default-resolved field with schema name `field_name`. Short-circuits on
+    /// `None` without computing `field_depth`, and enforces both `depth == 1`
+    /// and root-field identity so sibling depth-1 fields never inherit it.
+    #[inline]
+    pub(crate) fn for_default_field(
+        opt: Option<Self>,
+        field_name: &str,
+        field_depth: impl FnOnce() -> usize,
+    ) -> Option<Box<LocalContextTree>> {
+        let root = opt?;
+        if root.field_name == field_name && field_depth() == 1 {
+            Some(Box::new(root.tree.clone()))
+        } else {
+            None
+        }
+    }
+}
+
 /// Shared immutable execution state for a single operation execution.
 pub(crate) struct ExecCtx<'a> {
     pub(crate) schema: &'a Schema,
@@ -1525,7 +1563,7 @@ pub(crate) struct ExecCtx<'a> {
     pub(crate) fragments: &'a HashMap<String, &'a ast::FragmentDefinition>,
     pub(crate) variables: &'a OrderedMap<String, Value>,
     pub(crate) data: &'a RequestData,
-    pub(crate) root_field_local: Option<&'a LocalContextTree>,
+    pub(crate) root_field_local: Option<RootFieldLocal<'a>>,
     pub(crate) extensions: &'a OrderedMap<String, Value>,
     pub(crate) request_resolvers: Option<&'a ResolverRegistry>,
     pub(crate) instrumentations: &'a [Arc<dyn Instrumentation>],
@@ -2510,7 +2548,7 @@ pub(crate) fn index_fragments(
 pub(crate) struct OperationEnv<'a> {
     pub(crate) data: &'a RequestData,
     pub(crate) local_context: &'a LocalContext,
-    pub(crate) root_field_local: Option<&'a LocalContextTree>,
+    pub(crate) root_field_local: Option<RootFieldLocal<'a>>,
     pub(crate) extensions: &'a OrderedMap<String, Value>,
     pub(crate) resolvers: Option<&'a ResolverRegistry>,
     pub(crate) dispatcher: Option<&'a Arc<dyn BatchDispatcher>>,
@@ -4483,11 +4521,10 @@ fn execute_compiled_fields_owned<'a, const HAS_TYPENAME: bool>(
             } else {
                 InstStates::None
             };
-            let local_tree = if field_path.field_depth() == 1 {
-                ctx.root_field_local.cloned().map(Box::new)
-            } else {
-                None
-            };
+            let local_tree =
+                RootFieldLocal::for_default_field(ctx.root_field_local, cf.field_name, || {
+                    field_path.field_depth()
+                });
             finish_resolved_value_step(
                 ctx,
                 object_type,
@@ -4831,11 +4868,11 @@ fn execute_compiled_fields_hybrid_owned<'a>(
                     .expect("HybridCustomAndDefault guarantees field_def");
                 let raw_val = std::mem::replace(&mut raw[idx].1, Value::Null);
                 let step = path.with_field(cf.response_name, |field_path| {
-                    let local_tree = if field_path.field_depth() == 1 {
-                        ctx.root_field_local.cloned().map(Box::new)
-                    } else {
-                        None
-                    };
+                    let local_tree = RootFieldLocal::for_default_field(
+                        ctx.root_field_local,
+                        cf.field_name,
+                        || field_path.field_depth(),
+                    );
                     finish_resolved_value_step(
                         ctx,
                         object_type,
@@ -5332,11 +5369,8 @@ fn execute_field_step<'a>(
         Value::Object(map) => map.get(field_name).unwrap_or(&NULL_VALUE),
         _ => &NULL_VALUE,
     };
-    let local_tree = if path.field_depth() == 1 {
-        ctx.root_field_local.cloned().map(Box::new)
-    } else {
-        None
-    };
+    let local_tree =
+        RootFieldLocal::for_default_field(ctx.root_field_local, field_name, || path.field_depth());
     match finish_resolved_value_step(
         ctx,
         parent_type,
@@ -5356,7 +5390,7 @@ struct WrappedFieldBase<'a> {
     field_name: &'a str,
     is_introspection: bool,
     resolver: Option<&'a Arc<dyn FieldResolver>>,
-    root_field_local: Option<&'a LocalContextTree>,
+    root_field_local: Option<RootFieldLocal<'a>>,
 }
 
 impl<'b, 'a: 'b> DynFieldBase<'b> for WrappedFieldBase<'a> {
@@ -5375,11 +5409,12 @@ impl<'b, 'a: 'b> DynFieldBase<'b> for WrappedFieldBase<'a> {
         if let Some(resolver) = self.resolver {
             return resolver.resolve(wctx.resolve);
         }
-        let local_tree = if wctx.resolve.path.len() == 1 {
-            self.root_field_local.cloned().map(Box::new)
-        } else {
-            None
-        };
+        // A field path starts at a root object field (never an index), so
+        // `path.len() == 1` iff `field_depth == 1`.
+        let local_tree =
+            RootFieldLocal::for_default_field(self.root_field_local, self.field_name, || {
+                wctx.resolve.path.len()
+            });
         ResolveFuture::Ready(
             crate::resolver::default_field_resolver(wctx.resolve.parent, self.field_name)
                 .map(|v| ResolvedValue::with_tree(v, local_tree)),

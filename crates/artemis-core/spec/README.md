@@ -399,6 +399,65 @@ This directory holds TLA+ specifications for the explicit state machines in
     Fixed: `canonicalize_single_item_local` canonicalizes async item trees on
     extraction and `SyncScoped` stores pre-canonicalized `locals`.
 
+- [`SubscriptionEventLocal.tla`](SubscriptionEventLocal.tla) models the
+  explicit per-event `LocalContext` routing state machine for subscriptions
+  (`RootEventMode`, `EventTreeShape`, `EventLocalPlan`, `event_local_plan`,
+  and `RoutedEventLocal::route` in `src/subscription.rs`, plus
+  `RootFieldLocal::for_default_field` across all four depth-1 default-resolver
+  sites in `src/executor.rs`: `AllDefault` / `AllDefaultWithTypename`,
+  `HybridCustomAndDefault`, `execute_field_step`, and `WrappedFieldBase`).
+  `RoutePlan(mode, shape)` is the exact 8-row transition table of
+  `event_local_plan`, pinned on all 8 `(RootEventMode, EventTreeShape)` pairs
+  by `subscription::tests::event_local_plan_agrees_with_spec_on_every_pair`.
+  It checks root-field instrumentation and `FieldWrapper` node-local
+  consistency across `ScopedOnly` vs `ScopedList` (`RootHookSeesEventNodeLocal`,
+  `RootWrapperOuterScopeConsistent`, `WrapperApplyOnTopAndClearExact`),
+  absence of dead/unroutable `root_field_local` when a custom root field
+  resolver is registered (`CustomResolverNoRootFieldLocal`), absence of
+  cross-field or depth-2 leaks (`NoForeignRootFieldLeak`), canonical
+  `root_field_local` representation (`RootFieldLocalCanonical`), exact child
+  and list-item local contexts (`ChildAndItemsExact`), multi-event isolation
+  (`NoCrossEventLeakage`), and zero extra `LocalContext` allocation on
+  identity/list-only events (`NoUnusedAllocOnIdentity`). 1,034 distinct states
+  with `MaxEvents = 2` (1,504 at `MaxEvents = 3`), all 11 probes reached.
+  [`asis/SubscriptionEventLocalAsIs.tla`](asis/SubscriptionEventLocalAsIs.tla)
+  models the code before this pass (stacked on commit `fdc7eec`, 1,034
+  distinct states). It violates:
+  - `RootHookSeesEventNodeLocal` (SEL-1) and `RootWrapperOuterScopeConsistent`
+    (SEL-2): under `event_is_value == true`, `Subscription::event_local`
+    applied node updates into `env.local_context` only for `Scoped { items:
+    None }`, leaving `Scoped { update, items: Some(_) }` (including
+    non-canonical all-`None` items) inside `root_field_local` with
+    `env.local_context` left at `Subscription::local_context`. Root-field
+    `on_field_start`, `on_field_end`, and `FieldWrapper::wrap_field` therefore
+    missed the event's node-level update/clear, and `rv.wrap_update(W)`
+    (`OuterScope`) reversed shadowing order between `ScopedOnly` and
+    `ScopedList`. Reproduced by
+    `tests/local_context_subscription.rs::root_field_hooks_and_wrapper_see_event_node_local_for_scoped_list`
+    and `root_field_wrapper_outer_scope_is_consistent_between_scoped_only_and_scoped_list`.
+    Fixed: `RoutedEventLocal::route` canonicalizes `event_tree` first and
+    always applies node-level updates to `env.local_context`, forwarding only
+    canonical `LocalContextTree::List` items in `root_field_local`.
+  - `CustomResolverNoRootFieldLocal` (SEL-3) and `NoForeignRootFieldLeak`
+    (SEL-4): when `event_is_value == false`, `event_local` populated
+    `root_field_local` with `List(items)` even though custom root field
+    resolvers never read it; and all four `executor.rs` default-resolver
+    checks tested only `field_depth() == 1` (or `path.len() == 1`) without
+    checking root-field identity, leaking `root_field_local` to sibling
+    default-resolved root fields (e.g., under `validate(false)` in
+    `HybridCustomAndDefault`, `execute_field_step`, and `WrappedFieldBase`).
+    Reproduced by
+    `tests/local_context_subscription.rs::custom_root_resolver_does_not_leak_event_item_locals_to_sibling_default_field`
+    and `direct_root_field_does_not_leak_item_locals_to_wrapped_sibling_default_field`.
+    Fixed: `event_local_plan` never populates `root_field_local` under
+    `RootEventMode::CustomRootResolver`, and `RootFieldLocal::for_default_field`
+    enforces both `field_name == root_field` and `field_depth == 1`.
+  - `RootFieldLocalCanonical` (SEL-5): non-canonical `LocalContextTree` values
+    constructed via `ResolvedValue::with_tree` (empty `ExtendMany`, all-`None`
+    `List`, or `Scoped` with all-`None` `items`) were not canonicalized before
+    routing. Fixed: `RoutedEventLocal::route` canonicalizes via
+    `LocalContextTree::canonicalize` before dispatching on `event_local_plan`.
+
 ## Run them
 
 Needs Node only; the checker (`tla`, a TLC reimplementation) is fetched by `npx`.
@@ -492,6 +551,22 @@ Expected: `StreamLocal.tla` passes with all 14 probes reached;
 `CanonicalSyncSource`, and `CanonicalBatchItemLocals` with all 12 probes
 reached.
 
+The `SubscriptionEventLocal` models run the same way:
+
+```bash
+node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-core/spec/SubscriptionEventLocal.tla"
+
+node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-core/spec/asis/SubscriptionEventLocalAsIs.tla"
+```
+
+Expected: `SubscriptionEventLocal.tla` passes with all 11 probes reached;
+`asis/SubscriptionEventLocalAsIs.tla` violates `CustomResolverNoRootFieldLocal`,
+`RootHookSeesEventNodeLocal`, `RootFieldLocalCanonical`,
+`NoForeignRootFieldLeak`, and `RootWrapperOuterScopeConsistent` (masking
+`ProbeDirectScopedList` and `ProbeCustomScopedList`).
+
 Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that situation (all 5 probes in
 `DispatchDriver.cfg`, all 4 probes in `DefaultCoercion.cfg`, all 4 probes
@@ -551,6 +626,14 @@ Any other name in the list is a bug in the code or in the model; drop the
   `incremental::exec::tests::stream_split_plan_agrees_with_spec_on_every_triple`,
   `incremental::exec::tests::stream_batch_transition_agrees_with_spec_on_every_pair`,
   and `tests/local_context_stream.rs`).
+- `RootEventMode`, `EventTreeShape`, `EventLocalPlan`, `event_local_plan`,
+  `RoutedEventLocal`, `Subscription::execute_event_direct`,
+  `Subscription::execute_event_with_hooks`, or `SubscriptionRunner` in
+  `src/subscription.rs` change, or `RootFieldLocal::for_default_field` / any
+  depth-1 default-resolver site in `src/executor.rs` changes (rerun
+  `SubscriptionEventLocal.tla`,
+  `subscription::tests::event_local_plan_agrees_with_spec_on_every_pair`, and
+  `tests/local_context_subscription.rs`).
 
 ## What they do not cover
 
@@ -610,3 +693,10 @@ Any other name in the list is a bug in the code or in the model; drop the
   abstract `Interface` items, `@defer` inside `@stream`, `@stream` inside
   `@defer`, and exact payload equivalence across `execute`, fast paths, and
   `force_general` are covered by `tests/local_context_stream.rs`.
+- `SubscriptionEventLocal.tla` bounds the type universe to 2 concrete
+  `TypeId`s (`"A"`, `"B"`), 2 list items at 1 level of list nesting, one
+  wrapper layer, and `MaxEvents = 2` sequential events (also checked at
+  `MaxEvents = 3`, 1,504 states); 2D nested lists (`[[Alpha!]!]!`), abstract
+  interface lists (`[Node!]!`), aliased root fields, and `Compiled` vs
+  `Dynamic` execution equivalence are covered by
+  `tests/local_context_subscription.rs`.
