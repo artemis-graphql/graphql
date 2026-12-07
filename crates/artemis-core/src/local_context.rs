@@ -1007,6 +1007,11 @@ fn apply_extend_to_child(
                         Some(LocalContextUpdate::ExtendOne { type_id, value })
                     }
                 }
+                LocalContextUpdate::ExtendMany(entries)
+                    if !entries.keys().any(|k| ext.contains_type_id(*k)) =>
+                {
+                    Some(LocalContextUpdate::ExtendMany(entries))
+                }
                 LocalContextUpdate::ExtendMany(entries) => {
                     let mut remaining = OrderedMap::with_capacity(entries.len());
                     for (k, v) in entries {
