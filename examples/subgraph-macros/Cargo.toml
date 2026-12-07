@@ -24,7 +24,6 @@ axum = { workspace = true, features = ["http1", "tokio"] }
 tokio = { workspace = true, features = ["net", "signal"] }
 
 [dev-dependencies]
-artemis-core = { workspace = true }
 artemis-test = { workspace = true, features = ["ws"] }
 bytes = { workspace = true }
 http-body-util = { workspace = true }

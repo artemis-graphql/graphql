@@ -9,7 +9,6 @@
 pub mod fixtures;
 
 use std::net::SocketAddr;
-use std::time::Duration;
 
 use artemis_axum::GraphQL;
 use artemis_axum::ws::GraphQLWs;
@@ -240,5 +239,3 @@ pub async fn direct_all(server: &Server, query: &str, encode: bool) -> usize {
     }
     n
 }
-
-pub const PAUSE: Duration = Duration::from_millis(1);

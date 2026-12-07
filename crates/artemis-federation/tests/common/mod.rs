@@ -2,7 +2,7 @@
 
 #![allow(dead_code, unreachable_pub)]
 
-use artemis_core::{ExecutionRequest, ExecutionResponse, OrderedMap, Schema, Value, execute};
+use artemis_core::{ExecutionRequest, ExecutionResponse, Schema, Value, execute};
 
 /// Build a runtime [`Value`] from a GraphQL constant literal
 /// (`{ a: 1, b: ["x"] }`); JSON objects without quoted keys.
@@ -45,9 +45,4 @@ pub fn reps(list: &str) -> String {
 /// Field of an object value.
 pub fn field<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
     value.as_object().and_then(|o| o.get(name))
-}
-
-/// Empty variables map.
-pub fn no_vars() -> OrderedMap<String, Value> {
-    OrderedMap::new()
 }

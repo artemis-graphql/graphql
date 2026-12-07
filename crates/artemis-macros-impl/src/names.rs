@@ -6,7 +6,7 @@
 //! | Rust | GraphQL | Function |
 //! |---|---|---|
 //! | `fn updated_since` / `updated_since: i64` | `updatedSince` (field, argument, input field) | [`to_camel_case`] |
-//! | `enum Status { InStock }` | `IN_STOCK` (enum value) | [`to_screaming_snake_case`] |
+//! | `enum Status { InStock }` | `IN_STOCK` (enum value) | [`RenameRule::ScreamingSnakeCase`] |
 //!
 //! Every name can be overridden with an attribute, and derives accept a
 //! `rename_all` rule ([`RenameRule`]).
@@ -59,6 +59,9 @@ impl RenameRule {
     /// use artemis_macros_impl::names::RenameRule;
     /// assert_eq!(RenameRule::PascalCase.apply("updated_at"), "UpdatedAt");
     /// assert_eq!(RenameRule::SnakeCase.apply("InStock"), "in_stock");
+    /// assert_eq!(RenameRule::ScreamingSnakeCase.apply("InStock"), "IN_STOCK");
+    /// assert_eq!(RenameRule::ScreamingSnakeCase.apply("HTTPError"), "HTTP_ERROR");
+    /// assert_eq!(RenameRule::ScreamingSnakeCase.apply("V2"), "V2");
     /// ```
     pub fn apply(self, ident: &str) -> String {
         let ident = strip_raw(ident);
@@ -276,19 +279,6 @@ fn words(ident: &str) -> Vec<&str> {
 /// ```
 pub fn to_camel_case(ident: &str) -> String {
     RenameRule::CamelCase.apply(ident)
-}
-
-/// The default GraphQL name of a Rust enum variant: `PascalCase` →
-/// `SCREAMING_SNAKE_CASE`.
-///
-/// ```
-/// use artemis_macros_impl::names::to_screaming_snake_case;
-/// assert_eq!(to_screaming_snake_case("InStock"), "IN_STOCK");
-/// assert_eq!(to_screaming_snake_case("HTTPError"), "HTTP_ERROR");
-/// assert_eq!(to_screaming_snake_case("V2"), "V2");
-/// ```
-pub fn to_screaming_snake_case(ident: &str) -> String {
-    RenameRule::ScreamingSnakeCase.apply(ident)
 }
 
 /// The candidate closest to `name` (edit distance, case-insensitive), if
