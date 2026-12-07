@@ -679,7 +679,6 @@ impl<'a> Graph<'a> {
             return;
         }
         let StreamDone {
-            record,
             items,
             errors,
             extensions,
@@ -699,8 +698,8 @@ impl<'a> Graph<'a> {
             self.add_records(records, Owner::Delivered);
         }
         match end {
-            BatchEnd::More => {
-                self.streams[s].record = Some(record);
+            BatchEnd::More(record) => {
+                self.streams[s].record = Some(*record);
                 self.resume.push(s);
             }
             BatchEnd::Exhausted => {
