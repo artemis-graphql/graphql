@@ -918,6 +918,15 @@ pub(crate) struct RequestRefOverrides {
 }
 
 impl RequestRefOverrides {
+    /// No `on_request_start` edits: every accessor returns `req`'s field.
+    #[inline]
+    pub(crate) const fn unchanged(req: &ExecutionRequest) -> Self {
+        Self {
+            owned: None,
+            validate: req.validate,
+        }
+    }
+
     #[inline]
     pub(crate) fn operation_name<'a>(&'a self, req: &'a ExecutionRequest) -> Option<&'a str> {
         match self.owned.as_deref() {
@@ -985,20 +994,6 @@ pub struct RequestEndContext<'a> {
 }
 
 impl<'a> RequestEndContext<'a> {
-    pub(crate) const fn new(
-        schema: &'a Schema,
-        data: &'a RequestData,
-        extensions: &'a OrderedMap<String, Value>,
-        state: Option<&'a (dyn Any + Send + Sync)>,
-    ) -> Self {
-        Self {
-            schema,
-            data,
-            extensions,
-            state,
-        }
-    }
-
     /// The schema this request ran against.
     #[inline]
     pub const fn schema(&self) -> &'a Schema {
@@ -1723,6 +1718,149 @@ pub trait FieldWrapper: Send + Sync {
 // Internal lifecycle guards and phase runners
 // ---------------------------------------------------------------------------
 
+/// Phase of one hook guard closing the hooks it opened (`on_request_start` /
+/// `on_execute_start` ran): every one of them gets exactly one of the end
+/// and cancelled hooks, whichever hook panics.
+///
+/// Model-checked in `spec/HookClose.tla`; [`close_transition`] is pinned to
+/// that spec's transition table by a unit test. [`close_hooks`] is the only
+/// code that runs a close loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClosePhase {
+    /// Hooks are open; nothing closed yet.
+    Open,
+    /// Calling the end hook of each remaining hook, innermost first.
+    Ending,
+    /// Calling the cancelled hook of each remaining hook, innermost first.
+    Cancelling,
+    /// Every hook was closed.
+    Closed,
+}
+
+/// Event driving a [`ClosePhase`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CloseEvent {
+    /// The request or execution completed with a response.
+    Finish,
+    /// The guard was dropped (future or stream dropped, unwind through it).
+    Cancel,
+    /// The close hook just called panicked (the panic was caught).
+    HookPanicked,
+    /// No open hook remains.
+    Drained,
+}
+
+/// What a [`close_transition`] asks the guard to do next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CloseAction {
+    /// Call the end hook of every hook still open.
+    EndRest,
+    /// Call the cancelled hook of every hook still open.
+    CancelRest,
+    /// Nothing.
+    Nothing,
+}
+
+/// Pure transition function of a hook guard's close (`spec/HookClose.tla`).
+///
+/// A close hook that panics is closed (it was called once); the hooks outer
+/// to it are cancelled rather than ended, as for any other unwind.
+#[allow(clippy::match_same_arms)] // one row per row of the spec's table
+pub(crate) const fn close_transition(
+    phase: ClosePhase,
+    event: CloseEvent,
+) -> (ClosePhase, CloseAction) {
+    use CloseAction as A;
+    use CloseEvent as E;
+    use ClosePhase as P;
+    match (phase, event) {
+        (P::Open, E::Finish) => (P::Ending, A::EndRest),
+        (P::Open, E::Cancel) => (P::Cancelling, A::CancelRest),
+        (P::Open, E::HookPanicked) => (P::Open, A::Nothing),
+        (P::Ending | P::Cancelling, E::HookPanicked) => (P::Cancelling, A::CancelRest),
+        (P::Open | P::Ending | P::Cancelling, E::Drained) => (P::Closed, A::Nothing),
+        (P::Ending, E::Finish | E::Cancel) => (P::Ending, A::Nothing),
+        (P::Cancelling, E::Finish | E::Cancel) => (P::Cancelling, A::Nothing),
+        (P::Closed, _) => (P::Closed, A::Nothing),
+    }
+}
+
+/// How [`close_hooks`] closes one hook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HookClose {
+    /// Call `on_request_end` / `on_execute_end`.
+    End,
+    /// Call `on_request_cancelled` / `on_execute_cancelled`.
+    Cancelled,
+}
+
+/// Close each slot of `slots` (already filtered and in close order) once,
+/// driven by [`close_transition`] from `Open` with `event` (`Finish` or
+/// `Cancel`).
+///
+/// Each hook is called under `catch_unwind`: a panicking close hook does not
+/// leave the outer hooks unclosed or close a hook twice. The first panic is
+/// resumed once every hook is closed. The caller disarms its own guard before
+/// calling this, so the guard's `Drop` never closes these slots again.
+pub(crate) fn close_hooks(
+    event: CloseEvent,
+    slots: impl Iterator<Item = usize>,
+    mut close: impl FnMut(usize, HookClose),
+) {
+    let mut phase = close_transition(ClosePhase::Open, event).0;
+    let mut payload = None;
+    for i in slots {
+        let how = if matches!(phase, ClosePhase::Ending) {
+            HookClose::End
+        } else {
+            HookClose::Cancelled
+        };
+        if let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| close(i, how))) {
+            phase = close_transition(phase, CloseEvent::HookPanicked).0;
+            payload.get_or_insert(p);
+        }
+    }
+    debug_assert_eq!(
+        close_transition(phase, CloseEvent::Drained).0,
+        ClosePhase::Closed
+    );
+    if let Some(p) = payload {
+        std::panic::resume_unwind(p);
+    }
+}
+
+/// Close the request hooks of slots `0..started` that `is_open` accepts, in
+/// reverse (onion) order, through [`close_hooks`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn close_request_hooks(
+    schema: &Schema,
+    data: &RequestData,
+    extensions: &OrderedMap<String, Value>,
+    instrumentations: &[Arc<dyn Instrumentation>],
+    states: &RequestStates,
+    started: usize,
+    is_open: impl Fn(usize) -> bool,
+    event: CloseEvent,
+    mut response: Option<&mut ExecutionResponse>,
+) {
+    close_hooks(
+        event,
+        (0..started).rev().filter(|&i| is_open(i)),
+        |i, how| {
+            let ctx = RequestEndContext {
+                schema,
+                data,
+                extensions,
+                state: states.get(i),
+            };
+            match how {
+                HookClose::End => instrumentations[i].on_request_end(&ctx, response.as_deref_mut()),
+                HookClose::Cancelled => instrumentations[i].on_request_cancelled(&ctx),
+            }
+        },
+    );
+}
+
 /// Runs `on_request_start` for every instrumentation in registration order and
 /// tracks how many entered so `on_request_end` / `on_request_cancelled` close
 /// them in reverse (onion) order.
@@ -1757,26 +1895,33 @@ impl<'a> RequestHooks<'a> {
         }
     }
 
-    pub(crate) fn finish(self, mut response: Option<&mut ExecutionResponse>) {
-        for i in (0..self.started).rev() {
-            if !slot_has_phase(
-                self.instrumentations,
-                self.states,
-                self.request_mask,
-                i,
-                InstrumentationPhases::REQUEST,
-            ) {
-                continue;
-            }
-            let ctx = RequestEndContext {
-                schema: self.schema,
-                data: self.data,
-                extensions: self.extensions,
-                state: self.states.get(i),
-            };
-            self.instrumentations[i].on_request_end(&ctx, response.as_deref_mut());
-        }
-        std::mem::forget(self);
+    pub(crate) fn finish(self, response: Option<&mut ExecutionResponse>) {
+        // Disarm first: `close_hooks` closes each hook exactly once even if
+        // one of them panics.
+        let this = std::mem::ManuallyDrop::new(self);
+        this.close(CloseEvent::Finish, response);
+    }
+
+    fn close(&self, event: CloseEvent, response: Option<&mut ExecutionResponse>) {
+        close_request_hooks(
+            self.schema,
+            self.data,
+            self.extensions,
+            self.instrumentations,
+            self.states,
+            self.started,
+            |i| {
+                slot_has_phase(
+                    self.instrumentations,
+                    self.states,
+                    self.request_mask,
+                    i,
+                    InstrumentationPhases::REQUEST,
+                )
+            },
+            event,
+            response,
+        );
     }
 
     pub(crate) fn disarm(self) {
@@ -1786,24 +1931,7 @@ impl<'a> RequestHooks<'a> {
 
 impl Drop for RequestHooks<'_> {
     fn drop(&mut self) {
-        for i in (0..self.started).rev() {
-            if !slot_has_phase(
-                self.instrumentations,
-                self.states,
-                self.request_mask,
-                i,
-                InstrumentationPhases::REQUEST,
-            ) {
-                continue;
-            }
-            let ctx = RequestEndContext {
-                schema: self.schema,
-                data: self.data,
-                extensions: self.extensions,
-                state: self.states.get(i),
-            };
-            self.instrumentations[i].on_request_cancelled(&ctx);
-        }
+        self.close(CloseEvent::Cancel, None);
     }
 }
 
@@ -1868,56 +1996,39 @@ impl<S: Deref<Target = Schema>> OwnedRequestHooks<S> {
         &self.states
     }
 
-    pub(crate) fn finish(&mut self, mut response: Option<&mut ExecutionResponse>) {
-        if self.closed {
-            return;
-        }
-        self.closed = true;
-        let insts = self.instrumentations.as_slice();
-        for i in (0..self.started).rev() {
-            if !slot_has_phase(
-                insts,
-                &self.states,
-                self.request_mask,
-                i,
-                InstrumentationPhases::REQUEST,
-            ) {
-                continue;
-            }
-            let ctx = RequestEndContext {
-                schema: &self.schema,
-                data: &self.data,
-                extensions: &self.extensions,
-                state: self.states.get(i),
-            };
-            insts[i].on_request_end(&ctx, response.as_deref_mut());
-        }
+    pub(crate) fn finish(&mut self, response: Option<&mut ExecutionResponse>) {
+        self.close(CloseEvent::Finish, response);
     }
 
     pub(crate) fn cancel(&mut self) {
+        self.close(CloseEvent::Cancel, None);
+    }
+
+    fn close(&mut self, event: CloseEvent, response: Option<&mut ExecutionResponse>) {
         if self.closed {
             return;
         }
         self.closed = true;
         let insts = self.instrumentations.as_slice();
-        for i in (0..self.started).rev() {
-            if !slot_has_phase(
-                insts,
-                &self.states,
-                self.request_mask,
-                i,
-                InstrumentationPhases::REQUEST,
-            ) {
-                continue;
-            }
-            let ctx = RequestEndContext {
-                schema: &self.schema,
-                data: &self.data,
-                extensions: &self.extensions,
-                state: self.states.get(i),
-            };
-            insts[i].on_request_cancelled(&ctx);
-        }
+        close_request_hooks(
+            &self.schema,
+            &self.data,
+            &self.extensions,
+            insts,
+            &self.states,
+            self.started,
+            |i| {
+                slot_has_phase(
+                    insts,
+                    &self.states,
+                    self.request_mask,
+                    i,
+                    InstrumentationPhases::REQUEST,
+                )
+            },
+            event,
+            response,
+        );
     }
 }
 
@@ -1940,28 +2051,49 @@ struct RequestStartGuard<'a> {
 impl Drop for RequestStartGuard<'_> {
     fn drop(&mut self) {
         if let Some(ctx) = &self.ctx {
-            for i in (0..self.started).rev() {
-                if !(ctx.states.is_active(i)
-                    && slot_has_phase(
-                        self.instrumentations,
-                        &RequestStates::EMPTY,
-                        self.request_mask,
-                        i,
-                        InstrumentationPhases::REQUEST,
-                    ))
-                {
-                    continue;
-                }
-                let end_ctx = RequestEndContext {
-                    schema: ctx.schema,
-                    data: ctx.data.get(),
-                    extensions: ctx.extensions.get(),
-                    state: ctx.states.get(i),
-                };
-                self.instrumentations[i].on_request_cancelled(&end_ctx);
-            }
+            close_started(
+                ctx,
+                self.instrumentations,
+                self.request_mask,
+                self.started,
+                CloseEvent::Cancel,
+                None,
+            );
         }
     }
+}
+
+/// Close the hooks of `0..started` that returned `Continue` from
+/// `on_request_start` (during the start loop: a panic there, or a
+/// `RequestAction::Respond`).
+fn close_started(
+    ctx: &RequestContext<'_>,
+    instrumentations: &[Arc<dyn Instrumentation>],
+    request_mask: u64,
+    started: usize,
+    event: CloseEvent,
+    response: Option<&mut ExecutionResponse>,
+) {
+    close_request_hooks(
+        ctx.schema,
+        ctx.data.get(),
+        ctx.extensions.get(),
+        instrumentations,
+        &ctx.states,
+        started,
+        |i| {
+            ctx.states.is_active(i)
+                && slot_has_phase(
+                    instrumentations,
+                    &RequestStates::EMPTY,
+                    request_mask,
+                    i,
+                    InstrumentationPhases::REQUEST,
+                )
+        },
+        event,
+        response,
+    );
 }
 
 /// Run `on_request_start` across `request`'s effective instrumentations for an
@@ -2022,26 +2154,14 @@ pub(crate) fn start_request_mut(
                     // doesn't double-close with `on_request_cancelled`.
                     guard.started = 0;
                     let ctx = guard.ctx.as_ref().expect("ctx present");
-                    for j in (0..entered).rev() {
-                        if !(ctx.states.is_active(j)
-                            && slot_has_phase(
-                                instrumentations,
-                                &RequestStates::EMPTY,
-                                request_mask,
-                                j,
-                                InstrumentationPhases::REQUEST,
-                            ))
-                        {
-                            continue;
-                        }
-                        let end_ctx = RequestEndContext {
-                            schema: ctx.schema,
-                            data: ctx.data.get(),
-                            extensions: ctx.extensions.get(),
-                            state: ctx.states.get(j),
-                        };
-                        instrumentations[j].on_request_end(&end_ctx, Some(&mut resp));
-                    }
+                    close_started(
+                        ctx,
+                        instrumentations,
+                        request_mask,
+                        entered,
+                        CloseEvent::Finish,
+                        Some(&mut resp),
+                    );
                     short_circuit = Some(resp);
                     break;
                 }
@@ -2107,26 +2227,14 @@ pub(crate) fn start_request_ref<'a>(
                 let entered = guard.started;
                 guard.started = 0;
                 let ctx = guard.ctx.as_ref().expect("ctx present");
-                for j in (0..entered).rev() {
-                    if !(ctx.states.is_active(j)
-                        && slot_has_phase(
-                            instrumentations,
-                            &RequestStates::EMPTY,
-                            request_mask,
-                            j,
-                            InstrumentationPhases::REQUEST,
-                        ))
-                    {
-                        continue;
-                    }
-                    let end_ctx = RequestEndContext {
-                        schema: ctx.schema,
-                        data: ctx.data.get(),
-                        extensions: ctx.extensions.get(),
-                        state: ctx.states.get(j),
-                    };
-                    instrumentations[j].on_request_end(&end_ctx, Some(&mut resp));
-                }
+                close_started(
+                    ctx,
+                    instrumentations,
+                    request_mask,
+                    entered,
+                    CloseEvent::Finish,
+                    Some(&mut resp),
+                );
                 return Err(resp);
             }
         }
@@ -2270,42 +2378,41 @@ impl<'a> ExecuteHooksRange<'a> {
         self.end_index = index + 1;
     }
 
-    pub(crate) fn finish(mut self, response: &mut ExecutionResponse) {
-        let start = self.start_index;
-        let end = self.end_index;
+    pub(crate) fn finish(self, response: &mut ExecutionResponse) {
+        // Disarm first: `close_hooks` closes each hook exactly once even if
+        // one of them panics.
+        let mut this = std::mem::ManuallyDrop::new(self);
+        this.close(CloseEvent::Finish, Some(response));
+    }
+
+    fn close(&mut self, event: CloseEvent, mut response: Option<&mut ExecutionResponse>) {
+        let (start, end) = (self.start_index, self.end_index);
         self.end_index = start;
-        for i in (start..end).rev() {
-            if !slot_has_phase(
-                self.instrumentations,
-                self.states,
-                self.execute_mask,
-                i,
-                InstrumentationPhases::EXECUTE,
-            ) {
-                continue;
-            }
-            self.info.request_state = self.states.get(i);
-            self.instrumentations[i].on_execute_end(&self.info, response);
-        }
-        std::mem::forget(self);
+        let (insts, states, mask) = (self.instrumentations, self.states, self.execute_mask);
+        let info = &mut self.info;
+        close_hooks(
+            event,
+            (start..end).rev().filter(|&i| {
+                slot_has_phase(insts, states, mask, i, InstrumentationPhases::EXECUTE)
+            }),
+            |i, how| {
+                info.request_state = states.get(i);
+                match how {
+                    HookClose::End => {
+                        if let Some(resp) = response.as_deref_mut() {
+                            insts[i].on_execute_end(info, resp);
+                        }
+                    }
+                    HookClose::Cancelled => insts[i].on_execute_cancelled(info),
+                }
+            },
+        );
     }
 }
 
 impl Drop for ExecuteHooksRange<'_> {
     fn drop(&mut self) {
-        for i in (self.start_index..self.end_index).rev() {
-            if !slot_has_phase(
-                self.instrumentations,
-                self.states,
-                self.execute_mask,
-                i,
-                InstrumentationPhases::EXECUTE,
-            ) {
-                continue;
-            }
-            self.info.request_state = self.states.get(i);
-            self.instrumentations[i].on_execute_cancelled(&self.info);
-        }
+        self.close(CloseEvent::Cancel, None);
     }
 }
 
@@ -2709,6 +2816,22 @@ pub trait Instrumentation: Send + Sync {
     /// cache hit.
     fn validation_cacheability(&self) -> ValidationCacheability {
         ValidationCacheability::PerRequest
+    }
+
+    /// Whether this instrumentation can supply the document of a request that
+    /// arrives without `query` text (only a persisted-query hash in
+    /// `extensions.persistedQuery` or a `documentId`), by substituting the
+    /// query in [`Self::on_request_start`] or answering the request itself.
+    ///
+    /// Transports use it to decide whether such a request may proceed to
+    /// execution or should be answered `PERSISTED_QUERY_NOT_SUPPORTED`, which
+    /// clients such as Apollo Router need before they fall back to sending
+    /// full queries. Defaults to `false`: most instrumentations, including
+    /// ones with request hooks, only observe.
+    /// [`crate::PersistedOperations`] returns `true` when it resolves hashes
+    /// or ids (APQ or a trusted operation store).
+    fn supplies_documents(&self) -> bool {
+        false
     }
 
     /// Called at the start of a request, before parsing, validation,
@@ -3896,6 +4019,62 @@ fn solve_fragment_costs(nodes: &[(usize, Vec<(usize, usize)>)]) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pins [`close_transition`] to `Transition(p, ev)` in `spec/HookClose.tla`.
+    #[test]
+    #[allow(clippy::match_same_arms)]
+    fn close_transition_agrees_with_spec_on_every_pair() {
+        use CloseAction as A;
+        use CloseEvent as E;
+        use ClosePhase as P;
+
+        for phase in [P::Open, P::Ending, P::Cancelling, P::Closed] {
+            for event in [E::Finish, E::Cancel, E::HookPanicked, E::Drained] {
+                let expected = match (phase, event) {
+                    (P::Open, E::Finish) => (P::Ending, A::EndRest),
+                    (P::Open, E::Cancel) => (P::Cancelling, A::CancelRest),
+                    (P::Open, E::HookPanicked) => (P::Open, A::Nothing),
+                    (P::Ending | P::Cancelling, E::HookPanicked) => (P::Cancelling, A::CancelRest),
+                    (P::Open | P::Ending | P::Cancelling, E::Drained) => (P::Closed, A::Nothing),
+                    (P::Ending, E::Finish | E::Cancel) => (P::Ending, A::Nothing),
+                    (P::Cancelling, E::Finish | E::Cancel) => (P::Cancelling, A::Nothing),
+                    (P::Closed, _) => (P::Closed, A::Nothing),
+                };
+                assert_eq!(
+                    close_transition(phase, event),
+                    expected,
+                    "mismatch for ({phase:?}, {event:?})"
+                );
+            }
+        }
+    }
+
+    /// [`close_hooks`] closes every slot once, ends until a hook panics and
+    /// cancels the rest, then resumes the first panic.
+    #[test]
+    fn close_hooks_closes_each_slot_once_and_resumes_the_first_panic() {
+        let mut calls = Vec::new();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            close_hooks(CloseEvent::Finish, [3, 2, 1, 0].into_iter(), |i, how| {
+                calls.push((i, how));
+                assert!(i != 2 && i != 1, "hook {i} panics");
+            });
+        }));
+        let payload = res.expect_err("the first panic is resumed");
+        assert_eq!(
+            payload.downcast_ref::<String>().map(String::as_str),
+            Some("hook 2 panics")
+        );
+        assert_eq!(
+            calls,
+            [
+                (3, HookClose::End),
+                (2, HookClose::End),
+                (1, HookClose::Cancelled),
+                (0, HookClose::Cancelled),
+            ]
+        );
+    }
 
     /// Pins [`timing_transition`] to `Transition(p, ev)` in `spec/FieldTiming.tla`.
     #[test]

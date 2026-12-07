@@ -1688,4 +1688,67 @@ mod tests {
         }
         assert_eq!(seen, guard.len);
     }
+
+    /// Every resident entry is reachable from its home slot, and `len` and
+    /// `bytes` match the table. The table-level properties of
+    /// `spec/DocumentCacheTable.tla` (`Findable`, `NoDuplicates`,
+    /// `LenAccurate`, `BytesAccurate`, `WithinBounds`).
+    fn assert_table_consistent(state: &ShardState) {
+        let mut len = 0;
+        let mut bytes = 0;
+        for (idx, slot) in state.slots.iter().enumerate() {
+            let Entry::Sha256 { hash, digest, .. } = slot else {
+                assert!(slot.is_empty(), "the test only inserts digests");
+                continue;
+            };
+            len += 1;
+            bytes += slot.weight();
+            assert_eq!(
+                state.find_sha256_idx(*hash, digest),
+                Some(idx),
+                "entry in slot {idx} is not reachable from its home slot"
+            );
+        }
+        assert_eq!(state.len, len);
+        assert_eq!(state.bytes, bytes);
+        assert!(state.len <= state.max_entries);
+        assert!(state.bytes <= state.max_bytes);
+    }
+
+    /// Multi-victim CLOCK eviction clears several slots before repairing the
+    /// probe clusters behind each hole. Drive it with keys whose hashes
+    /// collide on the low bits (three home slots for twelve keys) and mixed
+    /// weights, so evictions open several holes inside one cluster.
+    #[test]
+    fn multi_victim_eviction_keeps_every_resident_findable() {
+        let doc = Arc::new(ast::parse("{ a }").into_result().unwrap());
+        let mut state = ShardState::new(4, 6);
+        let mut rng = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut multi_victim = 0;
+        for _ in 0..20_000 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            // Skew towards low ids so some keys turn hot and win admission.
+            let k = u8::try_from((rng % 12).min((rng >> 8) % 12)).unwrap();
+            let key_hash = u64::from(k % 3) | (u64::from(k) << 40);
+            let weight = usize::from(k % 3) + 1;
+            let outcome = state.insert_inner(
+                InsertKey::Sha256([k; 32]),
+                key_hash,
+                weight,
+                Arc::clone(&doc),
+            );
+            if let InsertOutcome::Admitted { evicted } = outcome
+                && evicted >= 2
+            {
+                multi_victim += 1;
+            }
+            assert_table_consistent(&state);
+        }
+        assert!(
+            multi_victim > 0,
+            "the workload must exercise multi-victim eviction"
+        );
+    }
 }

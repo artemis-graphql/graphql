@@ -14,7 +14,7 @@ properties on purpose, as evidence of the bug.
 |---|---|
 | `artemis-parser` | token stream, nesting, string scanning, diagnostics |
 | `artemis-dataloader` | key cache, batch waiters |
-| `artemis-core` | dispatch driver, default-value coercion, field timing, subscription stream, incremental dispatch, publisher |
+| `artemis-core` | dispatch driver, default-value coercion, field timing, subscription stream, incremental dispatch, publisher, hook close, request entry, persisted queries (APQ), document cache table |
 | `artemis-federation` | entities, `@link` resolution, `ftv1` trace lifecycle, trace tree, trace encoder |
 | `artemis-server` | build, request scope, subscription scope, instrumentation pipeline and request routes |
 | `artemis-opentelemetry` | span lifecycle, request trace mode, operation metadata, `traceparent` scanner |

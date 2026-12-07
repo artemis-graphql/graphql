@@ -85,15 +85,29 @@ impl<F: Future + ?Sized> Future for JoinAll<F> {
     type Output = Vec<F::Output>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        match &mut this.state {
+        self.get_mut().poll_with(cx, |_, _| {})
+    }
+}
+
+impl<F: Future + ?Sized> JoinAll<F> {
+    /// [`Future::poll`], also calling `on_ready(index, &output)` for each
+    /// child in the poll that completes it (so per-child work, such as a
+    /// field's `on_field_end`, happens when that child finishes, not when the
+    /// last one does).
+    pub(crate) fn poll_with(
+        &mut self,
+        cx: &mut Context<'_>,
+        mut on_ready: impl FnMut(usize, &F::Output),
+    ) -> Poll<Vec<F::Output>> {
+        match &mut self.state {
             JoinAllState::Done => panic!("JoinAll polled after completion"),
             JoinAllState::Polling { slots, remaining } => {
                 if *remaining > 0 {
-                    for slot in slots.iter_mut() {
+                    for (i, slot) in slots.iter_mut().enumerate() {
                         if let JoinSlot::Pending(fut) = slot
                             && let Poll::Ready(val) = fut.as_mut().poll(cx)
                         {
+                            on_ready(i, &val);
                             *slot = JoinSlot::Ready(val);
                             *remaining -= 1;
                         }
@@ -107,7 +121,7 @@ impl<F: Future + ?Sized> Future for JoinAll<F> {
         }
 
         // All slots are Ready: transition to Done and consume the slots vec by value.
-        match std::mem::replace(&mut this.state, JoinAllState::Done) {
+        match std::mem::replace(&mut self.state, JoinAllState::Done) {
             JoinAllState::Polling { slots, remaining } => {
                 debug_assert_eq!(remaining, 0);
                 let out = slots

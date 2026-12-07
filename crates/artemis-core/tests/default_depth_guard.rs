@@ -8,8 +8,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use artemis_core::{
-    DEFAULT_MAX_DEPTH, ExecutionRequest, FieldTimingInstrumentation, Instrumentation,
-    MaxComplexityInstrumentation, MaxDepthInstrumentation, Schema, SchemaBuilder, Value, execute,
+    DEFAULT_MAX_DEPTH, ExecutionRequest, FieldTimingInstrumentation, FieldWrapContext,
+    FieldWrapper, Instrumentation, InstrumentationPhases, MaxComplexityInstrumentation,
+    MaxDepthInstrumentation, NextField, ResolveFuture, Schema, SchemaBuilder, Value, execute,
     execute_incremental, subscribe, subscription, validate,
 };
 
@@ -419,6 +420,81 @@ fn default_max_depth_boundary_is_safe_on_2mib_stack() {
                 DEFAULT_MAX_DEPTH + 1
             )
         );
+    });
+}
+
+/// A pass-through field wrapper: with it installed, a selection of two or more
+/// fields takes the object-level wrapped route (`execute_compiled_fields_wrapped`,
+/// PR #59), which did not exist when the default limit was chosen.
+struct PassThrough;
+
+impl FieldWrapper for PassThrough {
+    fn wrap_field<'a>(
+        &'a self,
+        ctx: FieldWrapContext<'a>,
+        next: NextField<'a>,
+    ) -> ResolveFuture<'a> {
+        next.resolve(ctx)
+    }
+}
+
+impl Instrumentation for PassThrough {
+    fn phases(&self) -> InstrumentationPhases {
+        InstrumentationPhases::FIELD
+    }
+
+    fn has_field_callbacks(&self) -> bool {
+        false
+    }
+
+    fn field_wrapper(&self) -> Option<&dyn artemis_core::FieldWrapper> {
+        Some(self)
+    }
+}
+
+/// `{ a kid { a kid { ... a } } }`: two fields per level (the wrapped route
+/// needs siblings), `depth` levels of `field`.
+fn nested_with_sibling(field: &str, depth: usize) -> String {
+    let mut s = String::from("{ ");
+    for _ in 0..depth {
+        let _ = write!(s, "a {field} {{ ");
+    }
+    s.push('a');
+    for _ in 0..depth {
+        s.push_str(" }");
+    }
+    s.push_str(" }");
+    s
+}
+
+/// The default limit keeps its headroom on the instrumented and
+/// field-wrapped routes after PR #59. Measured on a 2 MiB debug thread with
+/// `max_depth(None)`: nested lists with field callbacks and no wrapper (the
+/// worst route) overflow past 87 levels, plain uninstrumented lists past 96,
+/// and the wrapped route only past 240 (its object futures are boxed).
+#[test]
+fn default_max_depth_boundary_is_safe_on_the_field_wrapped_route() {
+    on_2mib_stack(|| {
+        let schema = build_schema(None);
+        for field in ["kid", "list"] {
+            for (wrap, time) in [(true, false), (true, true), (false, true)] {
+                let query = nested_with_sibling(field, DEFAULT_MAX_DEPTH - 1);
+                let mut req = ExecutionRequest::new(query);
+                if wrap {
+                    req = req.with_instrumentation(Arc::new(PassThrough));
+                }
+                if time {
+                    req =
+                        req.with_instrumentation(Arc::new(FieldTimingInstrumentation::new(false)));
+                }
+                let resp = block_on(execute(&schema, req));
+                assert!(
+                    resp.errors.is_empty(),
+                    "{field} wrap={wrap} time={time}: {:?}",
+                    resp.errors
+                );
+            }
+        }
     });
 }
 

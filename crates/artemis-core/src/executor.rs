@@ -1527,6 +1527,37 @@ impl<'a> ExecCtx<'a> {
     }
 }
 
+/// Which route a request takes once its `on_request_start` hooks ran
+/// (`spec/RequestEntry.tla`). Every entry path (`execute`,
+/// `execute_document`) branches through [`entry_branch`]; on every branch the
+/// request's edits made by `on_request_start` apply, including edits made by
+/// a hook that then returned `Skip`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EntryBranch {
+    /// No hook stays active: the uninstrumented fast path.
+    Uninstrumented,
+    /// Only parse and validate hooks stay active: the unboxed path.
+    ParseValidateOnly,
+    /// A request, execute or field hook stays active: the boxed path with a
+    /// request and execute guard.
+    Instrumented,
+}
+
+/// Pure branch decision on the phases still active after `on_request_start`.
+pub(crate) const fn entry_branch(effective: InstrumentationPhases) -> EntryBranch {
+    if effective.is_empty() {
+        EntryBranch::Uninstrumented
+    } else if !effective.intersects(
+        InstrumentationPhases::REQUEST
+            .union(InstrumentationPhases::EXECUTE)
+            .union(InstrumentationPhases::FIELD),
+    ) {
+        EntryBranch::ParseValidateOnly
+    } else {
+        EntryBranch::Instrumented
+    }
+}
+
 enum StartExecute<'a> {
     Uninstrumented(ExecutionRequest),
     ParseValidateOnly(ExecutionRequest, RequestStates, PhaseMasks),
@@ -1556,15 +1587,12 @@ fn start_execute_instrumented(
     } else {
         masks
     };
-    if effective_masks.active.is_empty() {
-        return StartExecute::Uninstrumented(request);
-    }
-    if !effective_masks.active.intersects(
-        InstrumentationPhases::REQUEST
-            .union(InstrumentationPhases::EXECUTE)
-            .union(InstrumentationPhases::FIELD),
-    ) {
-        return StartExecute::ParseValidateOnly(request, states, effective_masks);
+    match entry_branch(effective_masks.active) {
+        EntryBranch::Uninstrumented => return StartExecute::Uninstrumented(request),
+        EntryBranch::ParseValidateOnly => {
+            return StartExecute::ParseValidateOnly(request, states, effective_masks);
+        }
+        EntryBranch::Instrumented => {}
     }
     let has_active_request = has_request
         && effective_masks
@@ -1756,8 +1784,14 @@ pub(crate) fn parse_request(
 }
 
 enum StartExecuteDocument<'a> {
-    Uninstrumented,
-    ParseValidateOnly(RequestStates, PhaseMasks),
+    /// No hook stays active; `on_request_start` edits (made before `Skip`)
+    /// still apply.
+    Uninstrumented(crate::instrumentation::RequestRefOverrides),
+    ParseValidateOnly(
+        RequestStates,
+        PhaseMasks,
+        crate::instrumentation::RequestRefOverrides,
+    ),
     ShortCircuit(ExecutionResponse),
     Instrumented(BoxFuture<'a, ExecutionResponse>),
 }
@@ -1796,15 +1830,12 @@ fn start_execute_document_instrumented<'a>(
         Err(response) => return StartExecuteDocument::ShortCircuit(response),
     };
     let effective_masks = masks.filter_by_states(request.effective_instrumentations(), &states);
-    if effective_masks.active.is_empty() {
-        return StartExecuteDocument::Uninstrumented;
-    }
-    if !effective_masks.active.intersects(
-        InstrumentationPhases::REQUEST
-            .union(InstrumentationPhases::EXECUTE)
-            .union(InstrumentationPhases::FIELD),
-    ) {
-        return StartExecuteDocument::ParseValidateOnly(states, effective_masks);
+    match entry_branch(effective_masks.active) {
+        EntryBranch::Uninstrumented => return StartExecuteDocument::Uninstrumented(overrides),
+        EntryBranch::ParseValidateOnly => {
+            return StartExecuteDocument::ParseValidateOnly(states, effective_masks, overrides);
+        }
+        EntryBranch::Instrumented => {}
     }
     StartExecuteDocument::Instrumented(Box::pin(execute_document_instrumented(
         schema,
@@ -1826,7 +1857,7 @@ pub async fn execute_document(
     document: &ast::Document,
     request: &ExecutionRequest,
 ) -> ExecutionResponse {
-    let (states, masks) = if request.has_instrumentations() {
+    let (states, masks, overrides) = if request.has_instrumentations() {
         let masks = PhaseMasks::from_slice(request.effective_instrumentations());
         if masks.active.intersects(
             InstrumentationPhases::REQUEST
@@ -1834,17 +1865,21 @@ pub async fn execute_document(
                 .union(InstrumentationPhases::FIELD),
         ) {
             match start_execute_document_instrumented(schema, document, request, masks) {
-                StartExecuteDocument::Uninstrumented => (None, PhaseMasks::EMPTY),
-                StartExecuteDocument::ParseValidateOnly(states, masks) => (Some(states), masks),
+                StartExecuteDocument::Uninstrumented(ov) => (None, PhaseMasks::EMPTY, Some(ov)),
+                StartExecuteDocument::ParseValidateOnly(states, masks, ov) => {
+                    (Some(states), masks, Some(ov))
+                }
                 StartExecuteDocument::ShortCircuit(response) => return response,
                 StartExecuteDocument::Instrumented(fut) => return fut.await,
             }
         } else {
-            (None, masks)
+            (None, masks, None)
         }
     } else {
-        (None, PhaseMasks::EMPTY)
+        (None, PhaseMasks::EMPTY, None)
     };
+    let overrides = overrides
+        .unwrap_or_else(|| crate::instrumentation::RequestRefOverrides::unchanged(request));
 
     let has_validate = masks.active.contains(InstrumentationPhases::VALIDATE);
     let insts = if has_validate {
@@ -1853,17 +1888,20 @@ pub async fn execute_document(
         &[]
     };
     let states_ref = states.as_ref().unwrap_or(&EMPTY_REQUEST_STATES);
+    let operation_name = overrides.operation_name(request);
+    let extensions = overrides.extensions(request);
+    let data = overrides.data(request);
     let prepared = match prepare_operation_parts(
         schema,
         document,
         None,
         None,
-        request.operation_name.as_deref(),
-        &request.variables,
-        &request.extensions,
-        &request.data,
+        operation_name,
+        overrides.variables(request),
+        extensions,
+        data,
         insts,
-        request.validate,
+        overrides.validate,
         request.max_depth,
         None,
         states_ref,
@@ -1880,7 +1918,12 @@ pub async fn execute_document(
     let root_type = schema
         .root_type(prepared.operation.operation_type)
         .expect("prepare_operation checked the root type");
-    let env = OperationEnv::uninstrumented(request);
+    let env = OperationEnv {
+        data,
+        extensions,
+        operation_name,
+        ..OperationEnv::uninstrumented(request)
+    };
     execute_operation_body(
         schema,
         None,
@@ -5088,6 +5131,17 @@ impl<'b, 'a: 'b> DynFieldBase<'b> for WrappedFieldBase<'a> {
     }
 }
 
+/// A wrapped field's deferred `on_field_end` hooks with what they report,
+/// copied out of its [`WrappedFieldEntry`] (whose `base` the pending resolver
+/// borrows) so they can run as soon as the field's resolver completes.
+struct PendingFieldEnd<'a> {
+    ends: DeferredFieldEnds,
+    location: Option<ErrorLocation>,
+    field_def: &'a FieldDef,
+    response_name: &'a str,
+    has_custom_resolver: bool,
+}
+
 struct WrappedFieldEntry<'a> {
     response_name: &'a str,
     field_name: &'a str,
@@ -5203,7 +5257,7 @@ fn execute_compiled_fields_wrapped<'a>(
         let mut result_map = OrderedMap::with_capacity(n);
         let mut pending_comp_slots: Vec<usize> = Vec::new();
         let mut pending_comps: Vec<BoxFuture<'a, FieldOutcome>> = Vec::new();
-        let mut pending_resolve_meta: Vec<(usize, usize, Option<DeferredFieldEnds>)> = Vec::new();
+        let mut pending_resolve_meta: Vec<(usize, usize, Option<PendingFieldEnd<'a>>)> = Vec::new();
 
         let resolved_vals = {
             let mut pending_resolves: Vec<BoxFuture<'_, Result<Value, crate::error::FieldError>>> =
@@ -5241,10 +5295,11 @@ fn execute_compiled_fields_wrapped<'a>(
                     fragments: ctx.fragments,
                     errors: &ctx.errors,
                 };
+                let has_custom_resolver = entry.base.resolver.is_some();
                 let wrap_ctx = FieldWrapContext {
                     execution_id: ctx.execution_id,
                     response_name: entry.response_name,
-                    has_custom_resolver: entry.base.resolver.is_some(),
+                    has_custom_resolver,
                     resolve: rctx,
                     extensions: ctx.extensions,
                     request_state: None,
@@ -5315,16 +5370,49 @@ fn execute_compiled_fields_wrapped<'a>(
                             result_map.push_unique(entry.response_name.to_owned(), Value::Null);
                             s
                         };
-                        pending_resolve_meta.push((slot_idx, idx, deferred));
+                        let end = deferred.map(|ends| PendingFieldEnd {
+                            ends,
+                            location: entry.location,
+                            field_def,
+                            response_name: entry.response_name,
+                            has_custom_resolver,
+                        });
+                        pending_resolve_meta.push((slot_idx, idx, end));
                         pending_resolves.push(fut);
                     }
                 }
             }
 
+            // Each field's deferred `on_field_end` runs in the poll that
+            // completes that field's resolver: a field's end is observed when
+            // it completes, not when its slowest sibling does
+            // (tests/field_end_states.rs).
+            let mut end_field = |i: usize, res: &Result<Value, crate::error::FieldError>| {
+                let (_, idx, end) = &mut pending_resolve_meta[i];
+                if let Some(end) = end.take() {
+                    let field_path_slice = &flat_paths[*idx * stride..(*idx + 1) * stride];
+                    end.ends.finish(
+                        ctx.instrumentations,
+                        ctx.request_states,
+                        ctx.field_cb_mask,
+                        end.location,
+                        ctx.execution_id,
+                        object_type,
+                        end.field_def,
+                        end.response_name,
+                        end.has_custom_resolver,
+                        field_path_slice,
+                        ctx.data,
+                        ctx.extensions,
+                        res,
+                    );
+                }
+            };
             if pending_resolves.is_empty() {
                 Vec::new()
             } else if pending_comps.is_empty() {
-                JoinAll::new(pending_resolves).await
+                let mut res_join = JoinAll::new(pending_resolves);
+                std::future::poll_fn(|cx| res_join.poll_with(cx, &mut end_field)).await
             } else {
                 // Poll pending sibling resolves and already-started child
                 // completions concurrently so DataLoader waves batch across both.
@@ -5334,8 +5422,7 @@ fn execute_compiled_fields_wrapped<'a>(
                 let mut comp_out = None;
                 std::future::poll_fn(|cx| {
                     if res_out.is_none()
-                        && let std::task::Poll::Ready(v) =
-                            std::pin::Pin::new(&mut res_join).poll(cx)
+                        && let std::task::Poll::Ready(v) = res_join.poll_with(cx, &mut end_field)
                     {
                         res_out = Some(v);
                     }
@@ -5368,28 +5455,13 @@ fn execute_compiled_fields_wrapped<'a>(
             }
         };
 
-        for ((slot_idx, idx, deferred), res) in pending_resolve_meta.into_iter().zip(resolved_vals)
-        {
+        for ((slot_idx, idx, end), res) in pending_resolve_meta.into_iter().zip(resolved_vals) {
+            debug_assert!(
+                end.is_none(),
+                "every field end ran when its field completed"
+            );
             let entry = &entries[idx];
             let field_def = entry.field_def.expect("checked above");
-            if let Some(deferred) = deferred {
-                let field_path_slice = &flat_paths[idx * stride..(idx + 1) * stride];
-                deferred.finish(
-                    ctx.instrumentations,
-                    ctx.request_states,
-                    ctx.field_cb_mask,
-                    entry.location,
-                    ctx.execution_id,
-                    object_type,
-                    field_def,
-                    entry.response_name,
-                    entry.base.resolver.is_some(),
-                    field_path_slice,
-                    ctx.data,
-                    ctx.extensions,
-                    &res,
-                );
-            }
             match res {
                 Ok(raw_val)
                     if !matches!(entry.leaf_kind, LeafKind::NotLeaf)
@@ -8379,5 +8451,39 @@ mod tests {
         };
 
         assert_eq!(resp.to_json_string(), resp.to_value().to_json_string());
+    }
+
+    /// Pins [`entry_branch`] to `Branch(effective)` in `spec/RequestEntry.tla`
+    /// on all 64 sets of active phases.
+    #[test]
+    fn entry_branch_agrees_with_spec_on_every_phase_set() {
+        use crate::instrumentation::InstrumentationPhases as Ph;
+        let all = [
+            Ph::REQUEST,
+            Ph::PARSE,
+            Ph::VALIDATE,
+            Ph::SUBSCRIBE,
+            Ph::EXECUTE,
+            Ph::FIELD,
+        ];
+        for bits in 0u8..64 {
+            let mut effective = Ph::NONE;
+            for (i, p) in all.iter().enumerate() {
+                if bits & (1 << i) != 0 {
+                    effective = effective.union(*p);
+                }
+            }
+            let wraps_execution = [Ph::REQUEST, Ph::EXECUTE, Ph::FIELD]
+                .iter()
+                .any(|p| effective.contains(*p));
+            let expected = if bits == 0 {
+                EntryBranch::Uninstrumented
+            } else if !wraps_execution {
+                EntryBranch::ParseValidateOnly
+            } else {
+                EntryBranch::Instrumented
+            };
+            assert_eq!(entry_branch(effective), expected, "phases {bits:#08b}");
+        }
     }
 }

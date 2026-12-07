@@ -91,9 +91,9 @@ use crate::executor::{
     prepare_operation,
 };
 use crate::instrumentation::{
-    ExecutionId, InstrumentationPhases, OwnedInstrumentations, PhaseMasks, RequestEndContext,
-    RequestHooks, RequestStates, SubscribeContext, run_subscribe_chain, slot_has_phase,
-    start_request_mut,
+    CloseEvent, ExecutionId, InstrumentationPhases, OwnedInstrumentations, PhaseMasks,
+    RequestHooks, RequestStates, SubscribeContext, close_request_hooks, run_subscribe_chain,
+    slot_has_phase, start_request_mut,
 };
 use crate::map::OrderedMap;
 use crate::resolver::{BoxFuture, RequestData, ResolveContext, ResolverRegistry};
@@ -612,35 +612,15 @@ impl<S: Deref<Target = Schema>> Subscription<S> {
         &self.query
     }
 
-    fn finish_request(&self, mut response: Option<&mut ExecutionResponse>) {
-        let Some(sub_inst) = self.instrumentation.as_deref() else {
-            return;
-        };
-        if sub_inst.request_started == 0 || sub_inst.request_closed.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let insts = sub_inst.instrumentations.as_slice();
-        for i in (0..sub_inst.request_started).rev() {
-            if !slot_has_phase(
-                insts,
-                &sub_inst.request_states,
-                sub_inst.request_mask,
-                i,
-                InstrumentationPhases::REQUEST,
-            ) {
-                continue;
-            }
-            let ctx = RequestEndContext::new(
-                &self.schema,
-                &self.data,
-                &self.extensions,
-                sub_inst.request_states.get(i),
-            );
-            insts[i].on_request_end(&ctx, response.as_deref_mut());
-        }
+    fn finish_request(&self, response: Option<&mut ExecutionResponse>) {
+        self.close_request(CloseEvent::Finish, response);
     }
 
     fn cancel_request(&self) {
+        self.close_request(CloseEvent::Cancel, None);
+    }
+
+    fn close_request(&self, event: CloseEvent, response: Option<&mut ExecutionResponse>) {
         let Some(sub_inst) = self.instrumentation.as_deref() else {
             return;
         };
@@ -648,24 +628,25 @@ impl<S: Deref<Target = Schema>> Subscription<S> {
             return;
         }
         let insts = sub_inst.instrumentations.as_slice();
-        for i in (0..sub_inst.request_started).rev() {
-            if !slot_has_phase(
-                insts,
-                &sub_inst.request_states,
-                sub_inst.request_mask,
-                i,
-                InstrumentationPhases::REQUEST,
-            ) {
-                continue;
-            }
-            let ctx = RequestEndContext::new(
-                &self.schema,
-                &self.data,
-                &self.extensions,
-                sub_inst.request_states.get(i),
-            );
-            insts[i].on_request_cancelled(&ctx);
-        }
+        close_request_hooks(
+            &self.schema,
+            &self.data,
+            &self.extensions,
+            insts,
+            &sub_inst.request_states,
+            sub_inst.request_started,
+            |i| {
+                slot_has_phase(
+                    insts,
+                    &sub_inst.request_states,
+                    sub_inst.request_mask,
+                    i,
+                    InstrumentationPhases::REQUEST,
+                )
+            },
+            event,
+            response,
+        );
     }
 
     /// `MapSourceToResponseEvent` for one event when no `EXECUTE`-phase hooks

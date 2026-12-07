@@ -1088,19 +1088,9 @@ impl PersistedOperations {
         document_id: Option<&str>,
         extensions: &OrderedMap<String, Value>,
     ) -> ServerPersistedResolution {
-        // Avoid double-hashing on APQ registration (`query` + `persistedQuery`):
-        // let the full instrumentation pipeline verify, parse, validate, and admit.
-        if self.allow_arbitrary
-            && !self.explicit_not_supported
-            && !query.is_empty()
-            && document_id.is_none_or(str::is_empty)
-            && matches!(
-                parse_persisted_query_ext(extensions),
-                PersistedExt::V1 { .. }
-            )
-        {
-            return ServerPersistedResolution::NeedsFullPipeline;
-        }
+        // Decide once: a request that needs the full pipeline carries this
+        // decision to `on_request_start`, which reuses it instead of hashing
+        // the query or calling the `OperationStore` again.
         match self.decide_parts(query, document_id, extensions) {
             StartAction::Continue => ServerPersistedResolution::PlainQuery,
             StartAction::Respond(resp) => ServerPersistedResolution::Respond(resp),
@@ -1110,9 +1100,38 @@ impl PersistedOperations {
             StartAction::ValidatedDocHit(doc) => {
                 ServerPersistedResolution::ValidatedHit(Arc::new(PreValidatedDoc(doc)))
             }
-            StartAction::SetState(_) | StartAction::SetQueryAndState { .. } => {
-                ServerPersistedResolution::NeedsFullPipeline
+            action @ (StartAction::SetState(_) | StartAction::SetQueryAndState { .. }) => {
+                ServerPersistedResolution::NeedsFullPipeline(PersistedDecision {
+                    owner: self.id(),
+                    action,
+                })
             }
+        }
+    }
+
+    /// Identity of this instance while it is alive (a carried decision is
+    /// only reused by the instance that made it).
+    #[inline]
+    fn id(&self) -> usize {
+        std::ptr::from_ref(self).addr()
+    }
+
+    /// The decision for this request: the one `__resolve_for_server` made
+    /// and carried in the request's data, or a fresh one.
+    fn decide_request(&self, ctx: &RequestContext<'_>) -> StartAction {
+        let carried = ctx
+            .data()
+            .get::<CarriedDecision>()
+            .filter(|c| c.owner == self.id())
+            .and_then(|c| {
+                c.action
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+            });
+        match carried {
+            Some(action) => action,
+            None => self.decide_parts(ctx.query(), ctx.document_id(), ctx.extensions()),
         }
     }
 
@@ -1291,8 +1310,36 @@ pub enum ServerPersistedResolution {
     /// unboxed fast-path execution.
     ValidatedHit(Arc<dyn Instrumentation>),
     /// Cold manifest entry or APQ registration that needs the full
-    /// `REQUEST`/`PARSE`/`VALIDATE` instrumentation pipeline.
-    NeedsFullPipeline,
+    /// `REQUEST`/`PARSE`/`VALIDATE` instrumentation pipeline. Attach the
+    /// carried decision to the request ([`PersistedDecision::attach`]) so
+    /// `on_request_start` does not decide (hash, look up the store) again.
+    NeedsFullPipeline(PersistedDecision),
+}
+
+/// A decision [`PersistedOperations::__resolve_for_server`] already made for a
+/// request that needs the full pipeline.
+#[doc(hidden)]
+pub struct PersistedDecision {
+    owner: usize,
+    action: StartAction,
+}
+
+impl PersistedDecision {
+    /// Carry this decision in `request`'s data to the same
+    /// `PersistedOperations`' `on_request_start`.
+    pub fn attach(self, request: &mut crate::ExecutionRequest) {
+        request.data.insert(CarriedDecision {
+            owner: self.owner,
+            action: std::sync::Mutex::new(Some(self.action)),
+        });
+    }
+}
+
+/// [`PersistedDecision`] in a request's [`crate::RequestData`], taken by the
+/// first `on_request_start` of its owner.
+struct CarriedDecision {
+    owner: usize,
+    action: std::sync::Mutex<Option<StartAction>>,
 }
 
 enum StartAction {
@@ -1317,12 +1364,22 @@ impl Instrumentation for PersistedOperations {
             .union(InstrumentationPhases::VALIDATE)
     }
 
+    /// `PerRequest`: the validate hook never rejects, but it admits this
+    /// request's pending APQ registration or manifest slot
+    /// (`PersistedState`), so it must run even when an outer parse cache
+    /// served the document (`spec/PersistedApq.tla`, `RegistrationSticks`).
     fn validation_cacheability(&self) -> ValidationCacheability {
-        ValidationCacheability::DocumentOnly
+        ValidationCacheability::PerRequest
+    }
+
+    /// `true` when this instance resolves hashes or ids (APQ or a trusted
+    /// store); `false` for [`Self::apq_not_supported`].
+    fn supplies_documents(&self) -> bool {
+        self.apq.is_some() || self.trusted.is_some()
     }
 
     fn on_request_start(&self, ctx: &mut RequestContext<'_>) -> RequestAction {
-        match self.decide_parts(ctx.query(), ctx.document_id(), ctx.extensions()) {
+        match self.decide_request(ctx) {
             StartAction::Continue => RequestAction::Continue,
             StartAction::Respond(resp) => RequestAction::Respond(resp),
             StartAction::ValidatedManifestHit { doc, .. } | StartAction::ValidatedDocHit(doc) => {
