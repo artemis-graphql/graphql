@@ -49,6 +49,7 @@ use crate::value::Value;
 
 /// Everything the incremental execution of one operation shares: borrowed by
 /// every unit for the life of the response.
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct OpCtx<'a> {
     pub(crate) schema: &'a Schema,
     pub(crate) source: Option<&'a str>,
@@ -62,6 +63,7 @@ pub(crate) struct OpCtx<'a> {
     pub(crate) instrumentations: &'a [Arc<dyn Instrumentation>],
     pub(crate) request_states: &'a RequestStates,
     pub(crate) has_field_hooks: bool,
+    pub(crate) has_field_callbacks: bool,
     pub(crate) has_field_wrappers: bool,
     pub(crate) operation_name: Option<&'a str>,
     pub(crate) analysis: &'a Analysis,
@@ -199,6 +201,7 @@ impl<'a> Unit<'a> {
                 instrumentations: op.instrumentations,
                 request_states: op.request_states,
                 has_field_hooks: op.has_field_hooks,
+                has_field_callbacks: op.has_field_callbacks,
                 has_field_wrappers: op.has_field_wrappers,
                 execution_id: ExecutionId::next(),
                 errors: ErrorSink::new(op.source),
@@ -413,6 +416,7 @@ pub(crate) fn start_group_step<'a>(
             instrumentations: op.instrumentations,
             request_states: op.request_states,
             has_field_hooks: false,
+            has_field_callbacks: false,
             has_field_wrappers: false,
             execution_id: ExecutionId::next(),
             errors: ErrorSink::new(op.source),
@@ -951,6 +955,7 @@ pub(crate) fn start_stream_batch<'a>(
             instrumentations: op.instrumentations,
             request_states: op.request_states,
             has_field_hooks: false,
+            has_field_callbacks: false,
             has_field_wrappers: false,
             execution_id: ExecutionId::next(),
             errors: ErrorSink::new(op.source),
@@ -1731,7 +1736,7 @@ async fn spine_field<'x, 'a: 'x>(
             crate::instrumentation::field_depth_of_path(&path),
         );
 
-    let inst_states = if !ctx.has_field_hooks || use_wrappers {
+    let inst_states = if !ctx.has_field_callbacks || use_wrappers {
         InstStates::None
     } else {
         let mut inst_ctx = FieldInstrumentationContext {

@@ -41,10 +41,13 @@ use std::time::{Instant, SystemTime};
 use artemis_core::{
     BoxFuture, EventStream, ExecutionResponse, FieldInstrumentationContext, GraphQLError,
     Instrumentation, InstrumentationPhases, NextSubscribe, OrderedMap, PathSegment, RequestAction,
-    RequestContext, RequestEndContext, SubscribeContext, ValidationCacheability, Value,
+    RequestContext, RequestEndContext, SubscribeContext, TypeRef, ValidationCacheability, Value,
 };
 
-use self::proto::{NodeId, Timestamp, TraceError, TraceLocation, TraceNode, encode_trace};
+use self::proto::{
+    NONE, NodeId, StrSpan, StringTable, Timestamp, TraceError, TraceErrorEntry, TraceLocation,
+    TraceNode, encode_trace,
+};
 
 /// HTTP header name sent by Apollo Router / Gateway to request an inline trace.
 pub const FEDERATED_TRACING_HEADER_NAME: &str = "apollo-federation-include-trace";
@@ -270,120 +273,342 @@ impl FederatedTracingInstrumentation {
     }
 }
 
+/// Cached interned schema metadata for a `(parent_type, field_def)` pair.
+#[derive(Clone, Copy, Default)]
+struct CachedFieldMeta {
+    parent_ptr: usize,
+    field_ptr: usize,
+    parent_type: StrSpan,
+    field_name: StrSpan,
+    return_type: StrSpan,
+}
+
+const FIELD_CACHE_SIZE: usize = 32;
+
 /// Arena-backed `Trace.Node` tree accumulated during a single traced request.
 struct TraceTree {
     nodes: Vec<TraceNode>,
+    strings: StringTable,
+    errors: Vec<TraceErrorEntry>,
+    /// Lazily populated only when a wide parent (>= 16 children) sees a lookup
+    /// that misses both `last_child` and sequential-index fast paths.
+    child_index: Option<HashMap<(u32, NodeId), u32>>,
+    /// Direct-mapped cache avoiding repeated `StringTable::intern` and
+    /// `TypeRef` formatting for the same schema field across list/entity items.
+    field_cache: [CachedFieldMeta; FIELD_CACHE_SIZE],
+    /// Most recently started field node, used as an O(depth) hint in
+    /// `end_field` so synchronous fields avoid re-walking from root.
+    last_started: u32,
 }
 
 impl TraceTree {
     fn new() -> Self {
-        let mut nodes = Vec::with_capacity(16);
-        nodes.push(TraceNode::new(NodeId::Root));
-        Self { nodes }
+        let mut nodes = Vec::with_capacity(32);
+        nodes.push(TraceNode::new(NodeId::Root, NONE));
+        Self {
+            nodes,
+            strings: StringTable::new(),
+            errors: Vec::new(),
+            child_index: None,
+            field_cache: [CachedFieldMeta::default(); FIELD_CACHE_SIZE],
+            last_started: NONE,
+        }
+    }
+
+    #[inline]
+    fn resolve_field_meta(
+        &mut self,
+        parent_ptr: usize,
+        field_ptr: usize,
+        parent_type: &str,
+        field_name: &str,
+        return_type: &TypeRef,
+    ) -> CachedFieldMeta {
+        // Mix field and parent pointers into a 6-bit direct-mapped slot.
+        let slot_idx = ((field_ptr >> 5) ^ (parent_ptr >> 5)) & (FIELD_CACHE_SIZE - 1);
+        let entry = self.field_cache[slot_idx];
+        if entry.field_ptr == field_ptr
+            && entry.parent_ptr == parent_ptr
+            && !entry.field_name.is_empty()
+            && self.strings.get(entry.parent_type) == parent_type
+            && self.strings.get(entry.field_name) == field_name
+        {
+            return entry;
+        }
+        let meta = CachedFieldMeta {
+            parent_ptr,
+            field_ptr,
+            parent_type: self.strings.intern(parent_type),
+            field_name: self.strings.intern(field_name),
+            return_type: self.strings.intern_type_ref(return_type),
+        };
+        self.field_cache[slot_idx] = meta;
+        meta
     }
 
     /// Find or create the node at `path` (creating any intermediate field or
     /// list-index nodes as needed) and return its arena index.
-    fn ensure_node(&mut self, path: &[PathSegment]) -> usize {
-        let mut cur = 0usize;
+    fn ensure_node(&mut self, path: &[PathSegment]) -> u32 {
+        let mut cur = 0u32;
         for seg in path {
             cur = self.ensure_child(cur, seg);
         }
         cur
     }
 
-    fn ensure_child(&mut self, parent_idx: usize, seg: &PathSegment) -> usize {
-        const INDEX_THRESHOLD: usize = 16;
+    /// Find or create a child node for an already-interned field response name.
+    #[inline]
+    fn ensure_field_child_span(&mut self, parent_idx: u32, span: StrSpan) -> u32 {
+        const INDEX_THRESHOLD: u32 = 16;
 
-        // Fast path for sequential list indices (the common case on wide lists
-        // and `_entities` batches): check `children[idx]` directly in O(1).
-        if let PathSegment::Index(idx) = *seg {
-            let idx_u32 = u32::try_from(idx).unwrap_or(u32::MAX);
-            if let Some(&candidate) = self.nodes[parent_idx].children.get(idx)
-                && self.nodes[candidate].id == NodeId::Index(idx_u32)
-            {
-                return candidate;
-            }
+        let id = NodeId::ResponseName(span);
+        let parent = &self.nodes[parent_idx as usize];
+        let last_child = parent.last_child;
+        if last_child != NONE && self.nodes[last_child as usize].id == id {
+            return last_child;
         }
-
-        if let Some(map) = &self.nodes[parent_idx].child_index {
-            let found = match seg {
-                PathSegment::Field(name) => map.get(&NodeId::ResponseName(name.clone())).copied(),
-                PathSegment::Index(idx) => {
-                    let idx_u32 = u32::try_from(*idx).unwrap_or(u32::MAX);
-                    map.get(&NodeId::Index(idx_u32)).copied()
-                }
-            };
-            if let Some(child_idx) = found {
+        if parent.indexed || parent.child_count >= INDEX_THRESHOLD {
+            if !parent.indexed {
+                self.index_children(parent_idx);
+            }
+            if let Some(&child_idx) = self
+                .child_index
+                .as_ref()
+                .and_then(|m| m.get(&(parent_idx, id)))
+            {
                 return child_idx;
             }
-        } else {
-            // Small linear scan avoids HashMap allocation for typical objects.
-            let children = &self.nodes[parent_idx].children;
-            for &child_idx in children {
-                let matches = match (seg, &self.nodes[child_idx].id) {
-                    (PathSegment::Field(name), NodeId::ResponseName(existing)) => existing == name,
-                    (PathSegment::Index(idx), NodeId::Index(existing)) => {
-                        u32::try_from(*idx).unwrap_or(u32::MAX) == *existing
-                    }
-                    _ => false,
-                };
-                if matches {
-                    return child_idx;
+            return self.push_child(parent_idx, id);
+        }
+        let mut cur = parent.first_child;
+        while cur != NONE {
+            let node = &self.nodes[cur as usize];
+            if node.id == id {
+                return cur;
+            }
+            cur = node.next_sibling;
+        }
+        self.push_child(parent_idx, id)
+    }
+
+    fn ensure_child(&mut self, parent_idx: u32, seg: &PathSegment) -> u32 {
+        const INDEX_THRESHOLD: u32 = 16;
+
+        let parent = &self.nodes[parent_idx as usize];
+        let last_child = parent.last_child;
+
+        match seg {
+            PathSegment::Index(idx) => {
+                let idx_u32 = u32::try_from(*idx).unwrap_or(u32::MAX);
+                // Fast path A: repeated fields on the active list item hit `last_child`.
+                if last_child != NONE
+                    && self.nodes[last_child as usize].id == NodeId::Index(idx_u32)
+                {
+                    return last_child;
                 }
+                // Fast path B: advancing sequentially through list items `0, 1, 2, ...`
+                // cannot collide with any existing child.
+                if parent.sequential_indices && idx_u32 == parent.child_count {
+                    return self.push_child(parent_idx, NodeId::Index(idx_u32));
+                }
+                if parent.indexed || parent.child_count >= INDEX_THRESHOLD {
+                    if !parent.indexed {
+                        self.index_children(parent_idx);
+                    }
+                    if let Some(&child_idx) = self
+                        .child_index
+                        .as_ref()
+                        .and_then(|m| m.get(&(parent_idx, NodeId::Index(idx_u32))))
+                    {
+                        return child_idx;
+                    }
+                    return self.push_child(parent_idx, NodeId::Index(idx_u32));
+                }
+                let mut cur = parent.first_child;
+                while cur != NONE {
+                    let node = &self.nodes[cur as usize];
+                    if node.id == NodeId::Index(idx_u32) {
+                        return cur;
+                    }
+                    cur = node.next_sibling;
+                }
+                self.push_child(parent_idx, NodeId::Index(idx_u32))
+            }
+            PathSegment::Field(name) => {
+                // Fast path A: descending into the most recently created/visited field child.
+                if last_child != NONE
+                    && let NodeId::ResponseName(span) = self.nodes[last_child as usize].id
+                    && self.strings.get(span) == name.as_str()
+                {
+                    return last_child;
+                }
+                if parent.indexed || parent.child_count >= INDEX_THRESHOLD {
+                    if !parent.indexed {
+                        self.index_children(parent_idx);
+                    }
+                    let span = self.strings.intern(name);
+                    let id = NodeId::ResponseName(span);
+                    if let Some(&child_idx) = self
+                        .child_index
+                        .as_ref()
+                        .and_then(|m| m.get(&(parent_idx, id)))
+                    {
+                        return child_idx;
+                    }
+                    return self.push_child(parent_idx, id);
+                }
+                let mut cur = parent.first_child;
+                while cur != NONE {
+                    let node = &self.nodes[cur as usize];
+                    if let NodeId::ResponseName(span) = node.id
+                        && self.strings.get(span) == name.as_str()
+                    {
+                        return cur;
+                    }
+                    cur = node.next_sibling;
+                }
+                let span = self.strings.intern(name);
+                self.push_child(parent_idx, NodeId::ResponseName(span))
             }
         }
+    }
 
-        let id = match seg {
-            PathSegment::Field(name) => NodeId::ResponseName(name.clone()),
-            PathSegment::Index(idx) => NodeId::Index(u32::try_from(*idx).unwrap_or(u32::MAX)),
-        };
-        let new_idx = self.nodes.len();
-        self.nodes.push(TraceNode::new(id.clone()));
+    #[inline]
+    fn push_child(&mut self, parent_idx: u32, id: NodeId) -> u32 {
+        let new_idx = u32::try_from(self.nodes.len()).expect("ftv1 node arena overflow");
+        self.nodes.push(TraceNode::new(id, parent_idx));
 
-        let parent = &mut self.nodes[parent_idx];
-        parent.children.push(new_idx);
-        if let Some(map) = &mut parent.child_index {
-            map.insert(id, new_idx);
-        } else if parent.children.len() >= INDEX_THRESHOLD {
-            let child_ids: Vec<usize> = parent.children.clone();
-            let mut map = HashMap::with_capacity(child_ids.len() * 2);
-            for cid in child_ids {
-                map.insert(self.nodes[cid].id.clone(), cid);
-            }
-            self.nodes[parent_idx].child_index = Some(map);
+        let was_last = self.nodes[parent_idx as usize].last_child;
+        if was_last == NONE {
+            self.nodes[parent_idx as usize].first_child = new_idx;
+        } else {
+            self.nodes[was_last as usize].next_sibling = new_idx;
+        }
+        let parent = &mut self.nodes[parent_idx as usize];
+        parent.last_child = new_idx;
+        if parent.sequential_indices && id != NodeId::Index(parent.child_count) {
+            parent.sequential_indices = false;
+        }
+        parent.child_count += 1;
+        let is_indexed = parent.indexed;
+        if is_indexed && let Some(map) = &mut self.child_index {
+            map.insert((parent_idx, id), new_idx);
         }
         new_idx
     }
 
+    #[cold]
+    fn index_children(&mut self, parent_idx: u32) {
+        let parent = &mut self.nodes[parent_idx as usize];
+        if parent.indexed {
+            return;
+        }
+        parent.indexed = true;
+        let first = parent.first_child;
+        let count = parent.child_count as usize;
+        let map = self
+            .child_index
+            .get_or_insert_with(|| HashMap::with_capacity(count * 2));
+        let mut cur = first;
+        while cur != NONE {
+            let node = &self.nodes[cur as usize];
+            map.insert((parent_idx, node.id), cur);
+            cur = node.next_sibling;
+        }
+    }
+
+    #[inline]
+    fn node_matches_path(&self, mut idx: u32, path: &[PathSegment]) -> bool {
+        for seg in path.iter().rev() {
+            if idx == 0 || idx == NONE {
+                return false;
+            }
+            let node = &self.nodes[idx as usize];
+            let ok = match (seg, node.id) {
+                (PathSegment::Field(name), NodeId::ResponseName(span)) => {
+                    self.strings.get(span) == name.as_str()
+                }
+                (PathSegment::Index(i), NodeId::Index(existing)) => {
+                    u32::try_from(*i).unwrap_or(u32::MAX) == existing
+                }
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+            idx = node.parent;
+        }
+        idx == 0
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn record_field(
+    fn start_field(
         &mut self,
         path: &[PathSegment],
         response_name: &str,
         original_field_name: &str,
         parent_type: &str,
-        return_type: &str,
+        return_type: &TypeRef,
+        parent_ptr: usize,
+        field_ptr: usize,
         start_time: u64,
-        end_time: u64,
     ) {
-        let idx = self.ensure_node(path);
-        let node = &mut self.nodes[idx];
-        node.parent_type.clear();
-        node.parent_type.push_str(parent_type);
-        node.return_type.clear();
-        node.return_type.push_str(return_type);
-        if original_field_name != response_name {
-            node.original_field_name.clear();
-            node.original_field_name.push_str(original_field_name);
+        let meta = self.resolve_field_meta(
+            parent_ptr,
+            field_ptr,
+            parent_type,
+            original_field_name,
+            return_type,
+        );
+        let (response_span, orig_span) = if original_field_name == response_name {
+            (meta.field_name, StrSpan::EMPTY)
+        } else {
+            (self.strings.intern(response_name), meta.field_name)
+        };
+        let idx = if let Some((PathSegment::Field(_), parent_path)) = path.split_last() {
+            let parent_idx = self.ensure_node(parent_path);
+            self.ensure_field_child_span(parent_idx, response_span)
+        } else {
+            self.ensure_node(path)
+        };
+        let node = &mut self.nodes[idx as usize];
+        node.parent_type = meta.parent_type;
+        node.return_type = meta.return_type;
+        if !orig_span.is_empty() {
+            node.original_field_name = orig_span;
         }
         node.start_time = start_time;
-        node.end_time = end_time;
+        node.end_time = start_time;
+        self.last_started = idx;
+    }
+
+    fn end_field(&mut self, path: &[PathSegment], end_time: u64) {
+        let idx = if self.last_started != NONE && self.node_matches_path(self.last_started, path) {
+            self.last_started
+        } else {
+            self.ensure_node(path)
+        };
+        let node = &mut self.nodes[idx as usize];
+        node.end_time = end_time.max(node.start_time);
+        self.last_started = node.parent;
     }
 
     fn record_error(&mut self, path: &[PathSegment], error: TraceError) {
-        let idx = self.ensure_node(path);
-        self.nodes[idx].errors.push(error);
+        let idx = self.ensure_node(path) as usize;
+        let err_idx = u32::try_from(self.errors.len()).expect("ftv1 error arena overflow");
+        self.errors.push(TraceErrorEntry {
+            error,
+            next_error: NONE,
+        });
+        let mut cur = self.nodes[idx].first_error;
+        if cur == NONE {
+            self.nodes[idx].first_error = err_idx;
+        } else {
+            while self.errors[cur as usize].next_error != NONE {
+                cur = self.errors[cur as usize].next_error;
+            }
+            self.errors[cur as usize].next_error = err_idx;
+        }
     }
 }
 
@@ -428,8 +653,6 @@ impl TraceState {
     }
 }
 
-struct FieldStartNanos(u64);
-
 impl Instrumentation for FederatedTracingInstrumentation {
     fn phases(&self) -> InstrumentationPhases {
         InstrumentationPhases::REQUEST
@@ -473,13 +696,24 @@ impl Instrumentation for FederatedTracingInstrumentation {
         if state.is_disabled() {
             return None;
         }
-        Some(Box::new(FieldStartNanos(state.elapsed_ns())))
+        let start_ns = state.elapsed_ns();
+        state.lock_tree().start_field(
+            ctx.path,
+            ctx.response_name,
+            &ctx.field_def.name,
+            &ctx.parent_type.name,
+            &ctx.field_def.ty,
+            std::ptr::from_ref(ctx.parent_type) as usize,
+            std::ptr::from_ref(ctx.field_def) as usize,
+            start_ns,
+        );
+        None
     }
 
     fn on_field_end(
         &self,
         ctx: &FieldInstrumentationContext<'_>,
-        field_state: Option<Box<dyn Any + Send>>,
+        _field_state: Option<Box<dyn Any + Send>>,
         _result: Result<&Value, &GraphQLError>,
     ) {
         let Some(state) = ctx.state::<TraceState>() else {
@@ -489,20 +723,7 @@ impl Instrumentation for FederatedTracingInstrumentation {
             return;
         }
         let end_ns = state.elapsed_ns();
-        let start_ns = field_state
-            .and_then(|s| s.downcast::<FieldStartNanos>().ok())
-            .map_or(end_ns, |s| s.0);
-        let end_ns = end_ns.max(start_ns);
-        let return_type = ctx.field_def.ty.to_string();
-        state.lock_tree().record_field(
-            ctx.path,
-            ctx.response_name,
-            &ctx.field_def.name,
-            &ctx.parent_type.name,
-            &return_type,
-            start_ns,
-            end_ns,
-        );
+        state.lock_tree().end_field(ctx.path, end_ns);
     }
 
     fn on_request_end(
@@ -526,8 +747,21 @@ impl Instrumentation for FederatedTracingInstrumentation {
                     tree.record_error(&err.path, proto_err);
                 }
             }
-            let bytes = encode_trace(state.start_wall, end_wall, duration_ns, &tree.nodes);
-            base64::encode(&bytes)
+            let TraceTree {
+                nodes,
+                strings,
+                errors,
+                ..
+            } = &mut *tree;
+            let (bytes, proto_len) = encode_trace(
+                state.start_wall,
+                end_wall,
+                duration_ns,
+                nodes,
+                strings,
+                errors,
+            );
+            base64::encode_in_place(bytes, proto_len)
         };
 
         resp.extensions.insert(

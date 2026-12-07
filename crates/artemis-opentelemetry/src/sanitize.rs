@@ -13,7 +13,7 @@ use artemis_parser as ast;
 /// Print an executable GraphQL [`ast::Document`] in compact form with literal
 /// values (`String`, `Int`, `Float`) replaced by `?`.
 pub fn sanitize_document(document: &ast::Document) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(64);
     let mut first = true;
     for def in &document.definitions {
         match def {

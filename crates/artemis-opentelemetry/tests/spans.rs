@@ -606,3 +606,121 @@ async fn field_spans_filter_non_trivial_and_max_depth_and_record_document() {
         .collect();
     assert_eq!(field_names2, vec!["Query.user"]);
 }
+
+#[tokio::test]
+async fn non_trivial_fast_path_preserves_nested_custom_resolvers_and_ftv1() {
+    use artemis_server::{FEDERATED_TRACING_EXTENSION_KEY, FederatedTraceRequest};
+
+    const NESTED_SDL: &str = r"
+        type Query {
+            groups: [Group!]!
+        }
+        type Group {
+            id: ID!
+            nested: Nested!
+        }
+        type Nested {
+            label: String!
+            computed: String!
+        }
+    ";
+
+    let (provider, exporter) = test_tracer();
+    let server = Server::builder()
+        .sdl(NESTED_SDL)
+        .query("groups", |_| {
+            Ok(Value::List(vec![
+                Value::object([
+                    ("id", Value::from("g1")),
+                    ("nested", Value::object([("label", Value::from("a"))])),
+                ]),
+                Value::object([
+                    ("id", Value::from("g2")),
+                    ("nested", Value::object([("label", Value::from("b"))])),
+                ]),
+            ]))
+        })
+        .resolver("Nested", "computed", |ctx| {
+            let label = ctx
+                .parent()
+                .as_object()
+                .and_then(|o| o.get("label"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            Ok(format!("computed:{label}"))
+        })
+        .federated_tracing(true)
+        .instrumentation(
+            OpenTelemetryInstrumentation::new(provider.tracer("test"))
+                .field_spans(FieldSpans::NonTrivial),
+        )
+        .build()
+        .unwrap();
+
+    let resp = server
+        .execute(
+            Request::new("{ groups { id nested { label computed } } }")
+                .data(FederatedTraceRequest::Ftv1),
+        )
+        .await;
+    assert!(resp.is_ok());
+    assert!(
+        resp.extensions
+            .get(FEDERATED_TRACING_EXTENSION_KEY)
+            .and_then(Value::as_str)
+            .is_some(),
+        "ftv1 extension must still be emitted when composed with OTel NonTrivial"
+    );
+
+    let spans = exporter.get_finished_spans().unwrap();
+    let field_names: Vec<&str> = spans
+        .iter()
+        .filter(|s| s.name.contains('.') && !s.name.starts_with("graphql."))
+        .map(|s| s.name.as_ref())
+        .collect();
+    assert_eq!(
+        field_names.iter().filter(|&&n| n == "Query.groups").count(),
+        1
+    );
+    assert_eq!(
+        field_names
+            .iter()
+            .filter(|&&n| n == "Nested.computed")
+            .count(),
+        2
+    );
+    assert!(!field_names.contains(&"Group.id"));
+    assert!(!field_names.contains(&"Group.nested"));
+    assert!(!field_names.contains(&"Nested.label"));
+}
+
+#[tokio::test]
+async fn noop_tracer_skips_field_work_and_exposes_request_trace_context() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use opentelemetry::trace::noop::NoopTracerProvider;
+
+    let noop_provider = NoopTracerProvider::new();
+    let saw_req_ctx = Arc::new(AtomicBool::new(false));
+    let saw_flag = Arc::clone(&saw_req_ctx);
+    let noop_server = Server::builder()
+        .sdl("type Query { ping: String! }")
+        .query("ping", move |ctx| {
+            if ctx
+                .data::<artemis_opentelemetry::RequestTraceContext>()
+                .is_some()
+            {
+                saw_flag.store(true, Ordering::SeqCst);
+            }
+            Ok("pong")
+        })
+        .instrumentation(
+            OpenTelemetryInstrumentation::new(noop_provider.tracer("noop"))
+                .field_spans(FieldSpans::All),
+        )
+        .build()
+        .unwrap();
+    let noop_resp = noop_server.execute(Request::new("{ ping }")).await;
+    assert!(noop_resp.is_ok());
+    assert!(saw_req_ctx.load(Ordering::SeqCst));
+}

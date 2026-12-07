@@ -364,6 +364,8 @@ where
                 &[]
             };
             let has_field_hooks = active.contains(InstrumentationPhases::FIELD);
+            let has_field_callbacks = has_field_hooks
+                && crate::executor::has_any_field_callbacks(instrumentations, owned_hooks.states());
             let has_field_wrappers = has_any_field_wrapper(instrumentations, owned_hooks.states());
             let op = OpCtx {
                 schema: owned_hooks.schema(),
@@ -378,6 +380,7 @@ where
                 instrumentations,
                 request_states: owned_hooks.states(),
                 has_field_hooks,
+                has_field_callbacks,
                 has_field_wrappers,
                 operation_name: operation_name.as_deref(),
                 analysis: &analysis,
