@@ -77,13 +77,10 @@ fn server_with(db: Arc<Db>) -> Server {
         .resolver("Viewer", "shout", |ctx| {
             Ok(ctx.parent_as::<String>("name")?.to_uppercase())
         })
-        .query_async("slow", |ctx| {
-            let db = ctx.data_arc::<Db>();
-            let n = ctx.arg::<i64>("n");
-            async move {
-                let db = db?;
-                Ok(n? * i64::try_from(db.greeting.len())?)
-            }
+        .query("slow", |ctx| {
+            let db = ctx.data_arc::<Db>()?;
+            let n = ctx.arg::<i64>("n")?;
+            Ok(async move { Ok(n * i64::try_from(db.greeting.len())?) })
         })
         .build()
         .expect("builds")

@@ -51,11 +51,11 @@ fn server() -> Server {
         .incremental_delivery(true)
         .query("hello", |_| Ok("world"))
         .query("slow", |_| Ok("later"))
-        .list_stream("Query", "numbers", |ctx| {
+        .query("numbers", |ctx| {
             let n: i64 = ctx.arg("n")?;
             Ok(server_stream::iter(0..n))
         })
-        .list_stream("Query", "items", |ctx| {
+        .query("items", |ctx| {
             let n: i64 = ctx.arg("n")?;
             Ok(server_stream::iter((0..n).map(|i| {
                 Value::object([

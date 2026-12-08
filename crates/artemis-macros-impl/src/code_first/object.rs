@@ -1302,55 +1302,15 @@ fn emit_field_registration_chain(
     emit::punct(out, '.', Spacing::Alone, cs);
     match g.site {
         Site::Subscription => {
-            emit::ident(
-                out,
-                if f.is_async {
-                    "try_subscription_async"
-                } else {
-                    "subscription"
-                },
-                cs,
-            );
+            emit::ident(out, "subscription", cs);
             emit::group(out, Delimiter::Parenthesis, cs, |args| {
                 emit::str_lit(args, field_name, cs);
                 emit::punct(args, ',', Spacing::Alone, cs);
                 emit_closure_arg(f.receiver, args, |a| func::emit_resolver_closure(g, f, a));
             });
         }
-        Site::ListStream => {
-            emit::ident(
-                out,
-                if f.is_async {
-                    "list_stream_async"
-                } else {
-                    "list_stream"
-                },
-                cs,
-            );
-            emit::group(out, Delimiter::Parenthesis, cs, |args| {
-                emit::str_lit(args, type_name, cs);
-                emit::punct(args, ',', Spacing::Alone, cs);
-                emit::str_lit(args, field_name, cs);
-                emit::punct(args, ',', Spacing::Alone, cs);
-                emit_closure_arg(f.receiver, args, |a| {
-                    if f.is_async {
-                        func::emit_list_stream_async_closure(g, f, a);
-                    } else {
-                        func::emit_resolver_closure(g, f, a);
-                    }
-                });
-            });
-        }
-        Site::Resolver => {
-            emit::ident(
-                out,
-                if f.is_async {
-                    "try_resolver_async"
-                } else {
-                    "resolver"
-                },
-                cs,
-            );
+        Site::ListStream | Site::Resolver => {
+            emit::ident(out, "resolver", cs);
             emit::group(out, Delimiter::Parenthesis, cs, |args| {
                 emit::str_lit(args, type_name, cs);
                 emit::punct(args, ',', Spacing::Alone, cs);
@@ -1419,15 +1379,7 @@ fn emit_entity_registration_chain(
     emit::punct(out, '.', Spacing::Alone, cs);
     match mode {
         EntityMode::Single => {
-            emit::ident(
-                out,
-                if f.is_async {
-                    "try_entity_fn_async"
-                } else {
-                    "entity_fn"
-                },
-                cs,
-            );
+            emit::ident(out, "entity", cs);
             emit::group(out, Delimiter::Parenthesis, cs, |args| {
                 emit::str_lit(args, type_name, cs);
                 emit::punct(args, ',', Spacing::Alone, cs);

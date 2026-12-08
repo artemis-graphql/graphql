@@ -39,8 +39,8 @@ fn server() -> (Server, Arc<Probe>, Feeds) {
         .incremental_delivery(true)
         .query("hello", |_| Ok("world"))
         .query("slow", |_| Ok("later"))
-        .list_stream("Query", "numbers", |_| Ok(stream::iter([1_i64, 2, 3])))
-        .list_stream("Query", "feed", {
+        .query("numbers", |_| Ok(stream::iter([1_i64, 2, 3])))
+        .query("feed", {
             let probe = Arc::clone(&probe);
             let feeds = Arc::clone(&feeds);
             move |_| {

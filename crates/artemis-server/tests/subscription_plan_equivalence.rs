@@ -221,10 +221,10 @@ fn masked_scalar_errors_are_identical() {
 fn field_resolvers_and_instrumentation_use_the_executor() {
     // A nested field resolver.
     let server = server(true, |b| {
-        b.resolver_async("Post", "title", |ctx| {
-            let loader = ctx.loader::<Names>();
-            let id = ctx.parent_as::<i64>("id");
-            async move { Ok(loader?.load(id?).await?.unwrap_or(Value::Null)) }
+        b.resolver("Post", "title", |ctx| {
+            let loader = ctx.loader::<Names>()?;
+            let id = ctx.parent_as::<i64>("id")?;
+            Ok(async move { Ok(loader.load(id).await?.unwrap_or(Value::Null)) })
         })
     });
     assert!(!differential(&server, || Request::new(
@@ -269,7 +269,7 @@ fn federation_subgraph_selections_compile() {
             "#,
         )
         .query("post", |_| Ok(Value::Null))
-        .entity_fn("Post", |_ctx, _representation| Ok(None::<Value>))
+        .entity("Post", |_ctx, _representation| Ok(None::<Value>))
         .subscription("postAdded", |_| {
             Ok(stream::iter(vec![
                 Value::object([("id", Value::Int(1)), ("title", Value::from("t"))]),

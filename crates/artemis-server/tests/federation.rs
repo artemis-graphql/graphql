@@ -140,10 +140,10 @@ fn products_server(loader: &ProductLoader) -> Server {
     Server::builder()
         .sdl_named("products.graphql", PRODUCTS_SDL)
         .batch_loader(loader.clone())
-        .query_async("product", |ctx| {
-            let loader = ctx.loader::<ProductLoader>();
-            let id = ctx.arg::<String>("id");
-            async move { Ok(loader?.load(ProductKey::Id(id?)).await?) }
+        .query("product", |ctx| {
+            let loader = ctx.loader::<ProductLoader>()?;
+            let id = ctx.arg::<String>("id")?;
+            Ok(async move { Ok(loader.load(ProductKey::Id(id)).await?) })
         })
         .query("deprecatedProduct", |ctx| {
             let dp = deprecated_product();
@@ -169,7 +169,7 @@ fn products_server(loader: &ProductLoader) -> Server {
             })
         })
         .entity_loader::<ProductLoader>("Product", ProductKey::of)
-        .entity_fn("DeprecatedProduct", |_ctx, rep| {
+        .entity("DeprecatedProduct", |_ctx, rep| {
             let dp = deprecated_product();
             Ok(
                 (rep.get("sku") == field(&dp, "sku")
@@ -177,7 +177,7 @@ fn products_server(loader: &ProductLoader) -> Server {
                 .then_some(dp),
             )
         })
-        .entity_fn("ProductResearch", |_ctx, rep| {
+        .entity("ProductResearch", |_ctx, rep| {
             let case = rep
                 .get("study")
                 .and_then(|s| str_field(s, "caseNumber"))
@@ -211,7 +211,7 @@ fn products_server(loader: &ProductLoader) -> Server {
                     .collect())
             }
         })
-        .entity_fn("Inventory", |_ctx, rep| {
+        .entity("Inventory", |_ctx, rep| {
             Ok(
                 (rep.get("id").and_then(Value::as_str) == Some("apollo-oss")).then(|| {
                     Value::object([

@@ -98,8 +98,7 @@ where
 }
 
 /// A fallible-setup async resolver closure: `Fn(Ctx) -> Result<Fut, Error>`
-/// where `Fut: Future<Output = Result<T, E>> + Send + 'static` and
-/// `E: Into<Error>`.
+/// where `Fut: Future<Output = Result<T, Error>> + Send + 'static`.
 ///
 /// Setup errors short-circuit synchronously as [`ResolveFuture::Ready`]
 /// without boxing a future, and `Fut` does not need an outer `async move`
@@ -109,12 +108,11 @@ pub(crate) struct TryAsyncFn<F> {
     pub(crate) shared: Arc<Shared>,
 }
 
-impl<F, Fut, T, E> FieldResolver for TryAsyncFn<F>
+impl<F, Fut, T> FieldResolver for TryAsyncFn<F>
 where
     F: Fn(Ctx<'_>) -> Result<Fut, Error> + Send + Sync,
-    Fut: Future<Output = Result<T, E>> + Send + 'static,
+    Fut: Future<Output = Result<T, Error>> + Send + 'static,
     T: IntoResolveOutput,
-    E: Into<Error>,
 {
     fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
         let fut = match (self.f)(Ctx::new(ctx, &self.shared)) {
@@ -124,7 +122,7 @@ where
         let policy = &self.shared.policy;
         ResolveFuture::pending(fut.map(move |res| match res {
             Ok(v) => Ok(v.into_resolve_output()),
-            Err(e) => Err(policy.map(e.into())),
+            Err(e) => Err(policy.map(e)),
         }))
     }
 
@@ -136,7 +134,7 @@ where
         let shared = Arc::clone(&self.shared);
         Some(ResolveFuture::pending(fut.map(move |res| match res {
             Ok(v) => Ok(v.into_resolve_output()),
-            Err(e) => Err(shared.policy.map(e.into())),
+            Err(e) => Err(shared.policy.map(e)),
         })))
     }
 
@@ -151,15 +149,41 @@ where
         let policy = &self.shared.policy;
         Some(ResolveFuture::pending(fut.map(move |res| match res {
             Ok(v) => Ok(v.into_resolve_output()),
-            Err(e) => Err(policy.map(e.into())),
+            Err(e) => Err(policy.map(e)),
         })))
     }
 }
 
+/// Adapt a `Future<Output = Result<T, E>>` to `Future<Output = Result<T, Error>>`
+/// without an extra `async` state machine (used by `artemis-macros-impl`).
+#[doc(hidden)]
+#[inline]
+pub fn map_future_err<Fut, T, E>(fut: Fut) -> impl Future<Output = Result<T, Error>> + Send
+where
+    Fut: Future<Output = Result<T, E>> + Send,
+    E: Into<Error>,
+{
+    fn convert<T, E: Into<Error>>(res: Result<T, E>) -> Result<T, Error> {
+        res.map_err(Into::into)
+    }
+    fut.map(convert)
+}
+
+/// Adapt an infallible `Future<Output = T>` to `Future<Output = Result<T, Error>>`
+/// without an extra `async` state machine (used by `artemis-macros-impl`).
+#[doc(hidden)]
+#[inline]
+pub fn map_future_ok<Fut, T>(fut: Fut) -> impl Future<Output = Result<T, Error>> + Send
+where
+    Fut: Future<Output = T> + Send,
+{
+    fut.map(Result::Ok)
+}
+
 /// An async field resolver whose future may borrow `&self` and [`Ctx`].
 ///
-/// Register with [`crate::ServerBuilder::async_resolver`] or
-/// [`crate::ServerBuilder::async_subscription_event`]. Because the returned
+/// Register with [`crate::ServerBuilder::field_resolver`] or
+/// [`crate::ServerBuilder::subscription_event_resolver`]. Because the returned
 /// future can borrow `&Ctx` across `.await`, implementations can be written as
 /// `async fn` without boxing or hoisting context lookups.
 ///
@@ -196,7 +220,7 @@ impl<R: AsyncResolver> FieldResolver for BorrowingAsyncFn<R> {
 /// A detached async field resolver whose synchronous setup reads what it needs
 /// from [`Ctx`] and whose returned future may borrow `&self` (but not `ctx`).
 ///
-/// Register with [`crate::ServerBuilder::detached_async_resolver`]. Setup
+/// Register with [`crate::ServerBuilder::field_resolver`]. Setup
 /// errors short-circuit synchronously as [`ResolveFuture::Ready`] without
 /// boxing, and the future stays on the executor's zero-clone detached fast
 /// path (`FieldResolver::resolve_detached_borrowed`) while still avoiding a

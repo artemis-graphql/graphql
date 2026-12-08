@@ -97,7 +97,7 @@ fn federated_server() -> Server {
             "#,
         )
         .query("ping", |_| Ok("pong"))
-        .entity_fn("Product", |_ctx, rep| {
+        .entity("Product", |_ctx, rep| {
             let upc = rep.get("upc").and_then(Value::as_str).unwrap_or("");
             Ok(Value::object([
                 ("upc", Value::from(upc)),

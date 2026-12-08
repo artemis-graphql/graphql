@@ -47,10 +47,10 @@ let server = Server::builder()
             .map(|i| Value::object([("title", Value::from(format!("Book {i}"))), ("authorId", Value::Int(i % 2))]))
             .collect::<Vec<_>>())
     })
-    .resolver_async("Book", "author", |ctx| {
-        let loader = ctx.loader::<AuthorLoader>();
-        let id = ctx.parent_as::<i64>("authorId");
-        async move { Ok(loader?.load(id?).await?.unwrap_or_default()) }
+    .resolver("Book", "author", |ctx| {
+        let loader = ctx.loader::<AuthorLoader>()?;
+        let id = ctx.parent_as::<i64>("authorId")?;
+        Ok(async move { Ok(loader.load(id).await?.unwrap_or_default()) })
     })
     .build()
     .unwrap();

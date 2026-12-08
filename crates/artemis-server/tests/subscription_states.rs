@@ -199,9 +199,9 @@ fn dropping_mid_wave_cancels_the_events_batch() {
                 _guard: flag,
             })
         })
-        .resolver_async("Item", "name", |ctx| {
-            let loader = ctx.loader::<Stalls>();
-            async move { Ok(loader?.load(1).await?.unwrap_or(Value::Null)) }
+        .resolver("Item", "name", |ctx| {
+            let loader = ctx.loader::<Stalls>()?;
+            Ok(async move { Ok(loader.load(1).await?.unwrap_or(Value::Null)) })
         })
         .build()
         .unwrap();

@@ -168,23 +168,17 @@ fn base(store: &Arc<Store>) -> ServerBuilder {
 }
 
 /// The registrations written by hand, with resolver bodies inlined into
-/// the closures (the style of `examples/subgraph`). Two known, measured
-/// differences from the macro side, both in the macros' favour:
-///
-/// - async resolvers: the macros target `try_*_async`, extracting arguments
-///   and loaders synchronously with `?` and returning the `async fn`'s
-///   future directly (no `Result<_, Error>` locals stored in an outer
-///   `async move` block: 16 bytes smaller per call than the `resolver_async`
-///   closures below);
-/// - `products(filter:)`: the macro side decodes the argument into the
-///   `ProductFilter` input object, which avoids the `Option<Value>` clone
-///   made here (2 fewer allocations).
+/// the closures (the style of `examples/subgraph`). Both sides use the
+/// unified closure API (`query`, `resolver`, returning `Ok(async move { … })`
+/// so lookups fail synchronously with `?`); the macro side still saves two
+/// allocations on `products(filter:)` because it decodes the argument into
+/// the `ProductFilter` input object instead of cloning `Option<Value>`.
 pub fn hand_written(store: &Arc<Store>) -> Server {
     base(store)
-        .query_async("product", |ctx| {
-            let loader = ctx.loader::<ProductLoader>();
-            let id = ctx.arg::<String>("id");
-            async move { Ok(loader?.load(id?).await?) }
+        .query("product", |ctx| {
+            let loader = ctx.loader::<ProductLoader>()?;
+            let id = ctx.arg::<String>("id")?;
+            Ok(async move { Ok(loader.load(id).await?) })
         })
         .query("products", |ctx| {
             let first = ctx.arg::<Option<usize>>("first")?.unwrap_or(10);
@@ -207,30 +201,26 @@ pub fn hand_written(store: &Arc<Store>) -> Server {
             let price = ctx.parent_as::<i64>("price")?;
             Ok(label(&name, price))
         })
-        .resolver_async("Product", "author", |ctx| {
-            let loader = ctx.loader::<AuthorLoader>();
-            let id = ctx.parent_as::<String>("authorId");
-            async move {
-                let id = id?;
-                loader?
+        .resolver("Product", "author", |ctx| {
+            let loader = ctx.loader::<AuthorLoader>()?;
+            let id = ctx.parent_as::<String>("authorId")?;
+            Ok(async move {
+                loader
                     .load(id.clone())
                     .await?
                     .ok_or_else(|| Error::internal_message(format!("no author {id}")))
-            }
+            })
         })
-        .list_stream("Query", "productStream", |ctx| {
+        .query("productStream", |ctx| {
             let first = ctx.arg::<Option<usize>>("first")?.unwrap_or(10);
             let store = ctx.try_data::<Store>()?;
             Ok(iter(store.list(first, None, None)))
         })
-        .list_stream_async("Product", "related", |ctx| {
-            let first = ctx.arg::<Option<usize>>("first");
-            let price = ctx.parent_as::<i64>("price");
-            let store = ctx.data_arc::<Store>();
-            async move {
-                let first = first?.unwrap_or(3);
-                Ok(iter(store?.list(first, Some(price?), None)))
-            }
+        .resolver("Product", "related", |ctx| {
+            let first = ctx.arg::<Option<usize>>("first")?.unwrap_or(3);
+            let price = ctx.parent_as::<i64>("price")?;
+            let store = ctx.data_arc::<Store>()?;
+            Ok(async move { Ok(iter(store.list(first, Some(price), None))) })
         })
         .entity_loader::<ProductLoader>("Product", |rep| {
             rep.get("id").and_then(Value::as_str).map(str::to_owned)

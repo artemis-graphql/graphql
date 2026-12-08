@@ -1020,7 +1020,7 @@ where
             let resolvers = Arc::clone(&resolvers);
             move |ctx| resolvers.friend(&ctx, PersonRef::from_value_ref(ctx.parent())?)
         })
-        .async_list_stream("Person", "posts", {
+        .list_stream_resolver("Person", "posts", {
             struct __Handler<__R>(Arc<__R>);
             impl<__R: PersonResolvers + Send + Sync + 'static> AsyncStreamResolver for __Handler<__R> {
                 type Stream = EventStream<Option<String>>;
@@ -1044,7 +1044,7 @@ where
             let resolvers = Arc::clone(&resolvers);
             move |ctx| resolvers.search(&ctx, QuerySearchArgs::from_ctx(&ctx)?)
         })
-        .async_resolver("Query", "nodes", {
+        .field_resolver("Query", "nodes", {
             struct __Handler<__R>(Arc<__R>);
             impl<__R: QueryResolvers + Send + Sync + 'static> AsyncResolver for __Handler<__R> {
                 type Output = Vec<Node>;
@@ -1086,11 +1086,11 @@ where
             let resolvers = Arc::clone(&resolvers);
             move |ctx| resolvers.kind(&ctx, QueryKindArgs::from_ctx(&ctx)?)
         })
-        .list_stream("Query", "numbers", {
+        .resolver("Query", "numbers", {
             let resolvers = Arc::clone(&resolvers);
             move |ctx| resolvers.numbers(&ctx, QueryNumbersArgs::from_ctx(&ctx)?)
         })
-        .async_list_stream("Query", "people", {
+        .list_stream_resolver("Query", "people", {
             struct __Handler<__R>(Arc<__R>);
             impl<__R: QueryResolvers + Send + Sync + 'static> AsyncStreamResolver for __Handler<__R> {
                 type Stream = EventStream<Person>;
@@ -1128,7 +1128,7 @@ where
             let resolvers = Arc::clone(&resolvers);
             move |ctx| resolvers.names(&ctx)
         })
-        .async_subscription_event("names", {
+        .subscription_event_resolver("names", {
             struct __Handler<__R>(Arc<__R>);
             impl<__R: SubscriptionResolvers + Send + Sync + 'static> AsyncResolver for __Handler<__R> {
                 type Output = String;

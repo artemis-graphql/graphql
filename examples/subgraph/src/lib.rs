@@ -8,7 +8,7 @@
 //! - an SDL file as the source of truth (`schema/inventory.graphql`), a
 //!   Federation 2 subgraph with a `Product` entity keyed by `sku`;
 //! - query and mutation resolvers registered by type and field name, and
-//!   an async list (`products`, registered with `list_stream`) whose items
+//!   an async list (`products`, returning a `Stream` from `query`) whose items
 //!   `@stream` sends one by one;
 //! - a dataloader-backed entity reference resolver (`_entities`) and a
 //!   dataloader-backed field (`Product.warehouse`), each batched once per
@@ -72,14 +72,14 @@ pub fn server(inventory: &Arc<Inventory>) -> Result<Server, artemis_server::Buil
         .batch_loader(WarehouseLoader(Arc::clone(inventory)))
         .scalar_fn("DateTime", datetime::serialize, datetime::parse_value)
         .map_error::<InventoryError>()
-        .query_async("product", |ctx| {
-            let loader = ctx.loader::<ProductLoader>();
-            let sku = ctx.arg::<String>("sku");
-            async move { Ok(loader?.load(sku?).await?.unwrap_or(Value::Null)) }
+        .query("product", |ctx| {
+            let loader = ctx.loader::<ProductLoader>()?;
+            let sku = ctx.arg::<String>("sku")?;
+            Ok(async move { Ok(loader.load(sku).await?.unwrap_or(Value::Null)) })
         })
         // An async list: with `@stream` each product is sent as the stream
         // yields it, otherwise the stream is collected into the list.
-        .list_stream("Query", "products", |ctx| {
+        .query("products", |ctx| {
             let first = ctx.arg::<Option<usize>>("first")?.unwrap_or(10);
             let since = ctx.arg::<Option<i64>>("updatedSince")?;
             let inventory = ctx.try_data::<Inventory>()?;
@@ -111,16 +111,15 @@ pub fn server(inventory: &Arc<Inventory>) -> Result<Server, artemis_server::Buil
                 .try_data::<Inventory>()?
                 .stock_changes(sku, Product::to_value))
         })
-        .resolver_async("Product", "warehouse", |ctx| {
-            let loader = ctx.loader::<WarehouseLoader>();
-            let code = ctx.parent_as::<String>("warehouseCode");
-            async move {
-                let code = code?;
-                loader?
+        .resolver("Product", "warehouse", |ctx| {
+            let loader = ctx.loader::<WarehouseLoader>()?;
+            let code = ctx.parent_as::<String>("warehouseCode")?;
+            Ok(async move {
+                loader
                     .load(code.clone())
                     .await?
                     .ok_or_else(|| Error::internal_message(format!("warehouse {code} is missing")))
-            }
+            })
         })
         .entity_loader::<ProductLoader>("Product", |rep| {
             rep.get("sku").and_then(Value::as_str).map(str::to_owned)

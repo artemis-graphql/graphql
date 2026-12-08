@@ -28,14 +28,14 @@ pub(crate) struct FieldFacts {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FieldRole {
     /// A method of the type's resolver trait, registered with `resolver`
-    /// (or `resolver_async`).
+    /// (or `field_resolver` when async).
     Method {
         /// Configured with `Config::resolve_async` (or
         /// `Config::list_stream_async`).
         is_async: bool,
         /// An async-list resolver (`Config::list_stream`): the method
         /// returns a stream of the list's items, registered with
-        /// `list_stream` (or `list_stream_async`).
+        /// `resolver` (or `list_stream_resolver` when async).
         stream: bool,
     },
     /// A field of the type's struct, served by the default property

@@ -61,33 +61,32 @@ fn builder(calls: &Arc<AtomicUsize>) -> ServerBuilder {
             let id: i64 = ctx.arg("id")?;
             Ok(user(id))
         })
-        .list_stream("Query", "numbers", |ctx| {
+        .query("numbers", |ctx| {
             let to: i64 = ctx.arg("to")?;
             Ok(stream::iter(1..=to))
         })
         .query("secret", |_| -> Result<Value, Error> {
             Err(Error::internal_message("database password is hunter2"))
         })
-        .list_stream("Query", "broken", |_| {
+        .query("broken", |_| {
             Ok(stream::iter(vec![
                 Ok(Value::Int(1)),
                 Err(Error::internal_message("stream backend exploded")),
             ]))
         })
-        .resolver_async("User", "bio", |ctx| {
+        .resolver("User", "bio", |ctx| {
             let id = ctx
                 .parent()
                 .as_object()
                 .and_then(|o| o.get("id"))
                 .and_then(Value::as_i64);
-            let loader = ctx.loader::<BioLoader>();
-            async move {
-                let loader = loader?;
+            let loader = ctx.loader::<BioLoader>()?;
+            Ok(async move {
                 loader
                     .load(id.unwrap_or_default())
                     .await
                     .map_err(Error::internal_message)
-            }
+            })
         })
         .resolver("User", "friends", |ctx| {
             let id = ctx
@@ -243,11 +242,11 @@ fn list_stream_registrations_are_verified() {
         Server::builder()
             .sdl("type Query { n: Int items: [Int] } type Subscription { s: [Int] }")
             .query("n", |_| Ok(1))
-            .list_stream("Query", "n", |_| Ok(stream::iter([1])))
-            .list_stream("Query", "items", |_| Ok(stream::iter([1])))
+            .query("n", |_| Ok(stream::iter([1])))
+            .query("items", |_| Ok(stream::iter([1])))
             .query("items", |_| Ok(vec![1]))
-            .list_stream("Query", "missing", |_| Ok(stream::iter([1])))
-            .list_stream("Subscription", "s", |_| Ok(stream::iter([1]))),
+            .query("missing", |_| Ok(stream::iter([1])))
+            .resolver("Subscription", "s", |_| Ok(stream::iter([1]))),
     );
     let mut found = problems(&err);
     found.sort_by_key(|(code, coord)| (code.as_str(), coord.clone()));
@@ -277,11 +276,11 @@ fn list_stream_registrations_are_verified() {
         ],
         "{err}"
     );
-    let err = build_err(Server::builder().sdl("type Query { n: Int! }").list_stream(
-        "Query",
-        "n",
-        |_| Ok(stream::iter([1])),
-    ));
+    let err = build_err(
+        Server::builder()
+            .sdl("type Query { n: Int! }")
+            .query("n", |_| Ok(stream::iter([1]))),
+    );
     assert!(message(&err, DiagnosticCode::NotAListField).contains("not a list"));
 }
 
@@ -298,7 +297,7 @@ fn dropping_the_stream_cancels_pending_work() {
     let server = Server::builder()
         .sdl("type Query { ticks: [Int!]! }")
         .incremental_delivery(true)
-        .list_stream("Query", "ticks", move |_| {
+        .query("ticks", move |_| {
             let flag = Flag(Arc::clone(&d));
             Ok(stream::iter((0..).inspect(move |_| {
                 let _keep = &flag;
@@ -345,7 +344,7 @@ fn federation_subgraphs_support_incremental_delivery() {
         .sdl(SUBGRAPH_SDL)
         .incremental_delivery(true)
         .query("topProducts", |_| Ok(vec![product("1"), product("2")]))
-        .list_stream("Product", "reviews", |ctx| {
+        .resolver("Product", "reviews", |ctx| {
             let id = ctx
                 .parent()
                 .as_object()
@@ -357,7 +356,7 @@ fn federation_subgraphs_support_incremental_delivery() {
                 (1..=2).map(move |i| format!("review {i} of {id}")),
             ))
         })
-        .entity_fn("Product", |_ctx, rep| {
+        .entity("Product", |_ctx, rep| {
             Ok(rep.get("id").and_then(Value::as_str).map(product))
         })
         .build()

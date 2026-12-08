@@ -31,7 +31,7 @@ fn server() -> Server {
         .sdl("type Query { hello: String! words(n: Int!): [String!]! }")
         .incremental_delivery(true)
         .query("hello", |_| Ok("world"))
-        .list_stream("Query", "words", |ctx| {
+        .query("words", |ctx| {
             let n: i64 = ctx.arg("n")?;
             let n = usize::try_from(n).unwrap_or(0);
             Ok(stream::iter((0..n).map(word)))

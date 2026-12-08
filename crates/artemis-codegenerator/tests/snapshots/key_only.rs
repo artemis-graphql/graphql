@@ -114,7 +114,7 @@ pub fn register_t_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> Server
 where
     R: TEntity + Send + Sync + 'static,
 {
-    builder.entity_fn("T", move |ctx, representation| {
+    builder.entity("T", move |ctx, representation| {
         resolvers.resolve_reference(&ctx, TKey::from_representation(&representation)?)
     })
 }

@@ -132,7 +132,7 @@ fn panicking_server(
         .query("boom", |_| -> Result<i64, artemis_server::Error> {
             panic!("resolver panicked")
         })
-        .query_async("slow", |_| async move {
+        .query("slow", |_| async move {
             tokio::task::yield_now().await;
             Ok(1_i64)
         })
@@ -401,7 +401,7 @@ async fn field_spans_of_both_routes_are_children_of_the_execute_span() {
                 artemis_server::Value::object([("id", artemis_server::Value::Int(2))]),
             ])
         })
-        .resolver_async("Item", "label", move |ctx| {
+        .resolver("Item", "label", move |ctx| {
             let id: i64 = ctx.parent_as("id").unwrap();
             let seen = Arc::clone(&seen_item);
             let before = current_context().span().span_context().span_id();

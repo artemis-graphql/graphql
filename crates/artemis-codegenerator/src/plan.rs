@@ -178,7 +178,7 @@ pub(crate) struct Method<'a> {
     pub(crate) event: Option<EventMethod<'a>>,
     /// An async-list resolver (`Config::list_stream`): the method returns
     /// `EventStream<ret>`, `ret` being the list's item type, and is
-    /// registered with `list_stream` (or `list_stream_async`).
+    /// registered with `resolver` (or `list_stream_resolver` when async).
     pub(crate) stream: bool,
 }
 

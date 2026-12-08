@@ -129,20 +129,19 @@ where
 }
 
 /// A fallible-setup async subscribe closure: `Fn(Ctx) -> Result<Fut, Error>`
-/// where `Fut: Future<Output = Result<S, E>> + Send + 'static`.
+/// where `Fut: Future<Output = Result<S, Error>> + Send + 'static`.
 pub(crate) struct TrySubscribeAsyncFn<F, S> {
     pub(crate) f: F,
     pub(crate) shared: Arc<Shared>,
     pub(crate) _stream: PhantomData<fn() -> S>,
 }
 
-impl<F, Fut, S, E> SubscriptionResolver for TrySubscribeAsyncFn<F, S>
+impl<F, Fut, S> SubscriptionResolver for TrySubscribeAsyncFn<F, S>
 where
     F: Fn(Ctx<'_>) -> Result<Fut, Error> + Send + Sync,
-    Fut: Future<Output = Result<S, E>> + Send + 'static,
+    Fut: Future<Output = Result<S, Error>> + Send + 'static,
     S: Stream + Send + 'static,
     S::Item: IntoEvent,
-    E: Into<Error>,
 {
     fn subscribe<'a>(&'a self, ctx: ResolveContext<'a>) -> SubscribeFuture<'a> {
         let fut = match (self.f)(Ctx::new(ctx, &self.shared)) {
@@ -152,7 +151,7 @@ where
         let shared = &self.shared;
         SubscribeFuture::pending(fut.map(move |res| match res {
             Ok(stream) => Ok(map_events(stream, shared)),
-            Err(e) => Err(shared.policy.map(e.into())),
+            Err(e) => Err(shared.policy.map(e)),
         }))
     }
 }
@@ -160,8 +159,8 @@ where
 /// An async stream-producing resolver (for subscriptions or async lists) whose
 /// setup future may borrow `&self` and [`Ctx`].
 ///
-/// Register with [`crate::ServerBuilder::async_subscription`] or
-/// [`crate::ServerBuilder::async_list_stream`]. Because the setup future can
+/// Register with [`crate::ServerBuilder::subscription_resolver`] or
+/// [`crate::ServerBuilder::list_stream_resolver`]. Because the setup future can
 /// borrow `&Ctx` across `.await`, implementations can be written as `async fn`
 /// without boxing the future or hoisting context lookups.
 pub trait AsyncStreamResolver: Send + Sync + 'static {
@@ -255,7 +254,7 @@ impl Deref for ServerSchema {
 }
 
 // ---------------------------------------------------------------------------
-// Async-list resolvers (`ServerBuilder::list_stream`)
+// Async-list resolvers (streams returned from `query` / `mutation` / `resolver`)
 // ---------------------------------------------------------------------------
 
 /// A synchronous async-list closure: `Fn(Ctx) -> Result<S, Error>`, its
@@ -297,6 +296,34 @@ where
 {
     fn resolve_stream<'a>(&'a self, ctx: ResolveContext<'a>) -> ListStreamFuture<'a> {
         let fut = (self.f)(Ctx::new(ctx, &self.shared));
+        let shared = &self.shared;
+        ListStreamFuture::pending(fut.map(move |res| match res {
+            Ok(stream) => Ok(map_events(stream, shared)),
+            Err(e) => Err(shared.policy.map(e)),
+        }))
+    }
+}
+
+/// A fallible-setup async list-stream closure: `Fn(Ctx) -> Result<Fut, Error>`
+/// where `Fut: Future<Output = Result<S, Error>> + Send + 'static`.
+pub(crate) struct TryListStreamAsyncFn<F, S> {
+    pub(crate) f: F,
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) _stream: PhantomData<fn() -> S>,
+}
+
+impl<F, Fut, S> ListStreamResolver for TryListStreamAsyncFn<F, S>
+where
+    F: Fn(Ctx<'_>) -> Result<Fut, Error> + Send + Sync,
+    Fut: Future<Output = Result<S, Error>> + Send + 'static,
+    S: Stream + Send + 'static,
+    S::Item: IntoEvent,
+{
+    fn resolve_stream<'a>(&'a self, ctx: ResolveContext<'a>) -> ListStreamFuture<'a> {
+        let fut = match (self.f)(Ctx::new(ctx, &self.shared)) {
+            Ok(fut) => fut,
+            Err(e) => return ListStreamFuture::Ready(Err(self.shared.policy.map(e))),
+        };
         let shared = &self.shared;
         ListStreamFuture::pending(fut.map(move |res| match res {
             Ok(stream) => Ok(map_events(stream, shared)),

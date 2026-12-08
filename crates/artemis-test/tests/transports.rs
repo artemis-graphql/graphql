@@ -25,9 +25,7 @@ fn server() -> Server {
         .query("me", |ctx| Ok(ctx.data::<Viewer>().map(|v| v.0.clone())))
         .query("fast", |_| Ok("now"))
         .query("slow", |_| Ok("later"))
-        .list_stream("Query", "items", |ctx| {
-            Ok(stream::iter(1..=ctx.arg::<i64>("n")?))
-        })
+        .query("items", |ctx| Ok(stream::iter(1..=ctx.arg::<i64>("n")?)))
         .mutation("bump", |_| Ok(1))
         .subscription("count", |ctx| {
             let to: i64 = ctx.arg("to")?;

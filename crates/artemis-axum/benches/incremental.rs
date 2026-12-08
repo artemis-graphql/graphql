@@ -31,7 +31,7 @@ fn service() -> GraphQL {
         .incremental_delivery(true)
         .query("hello", |_| Ok("world"))
         .query("slow", |_| Ok("later"))
-        .list_stream("Query", "numbers", |ctx| {
+        .query("numbers", |ctx| {
             let n: i64 = ctx.arg("n")?;
             Ok(stream::iter(0..n))
         })

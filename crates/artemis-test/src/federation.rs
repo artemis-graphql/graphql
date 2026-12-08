@@ -73,7 +73,7 @@ impl Tester {
     ///         type Product @key(fields: "sku") { sku: ID! name: String }
     ///     "#)
     ///     .query("ok", |_| Ok(true))
-    ///     .entity_fn("Product", |_ctx, rep| {
+    ///     .entity("Product", |_ctx, rep| {
     ///         let sku = rep.get("sku").cloned().unwrap_or(Value::Null);
     ///         Ok(Value::object([("sku", sku), ("name", Value::from("Lunar Module"))]))
     ///     })

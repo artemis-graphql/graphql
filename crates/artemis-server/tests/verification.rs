@@ -383,10 +383,10 @@ fn subgraph() -> ServerBuilder {
 fn entity_resolvers() {
     let err = build_err(
         subgraph()
-            .entity_fn("User", |_, rep| Ok(rep.into_value()))
-            .entity_fn("User", |_, rep| Ok(rep.into_value()))
-            .entity_fn("Review", |_, rep| Ok(rep.into_value()))
-            .entity_fn("Query", |_, rep| Ok(rep.into_value()))
+            .entity("User", |_, rep| Ok(rep.into_value()))
+            .entity("User", |_, rep| Ok(rep.into_value()))
+            .entity("Review", |_, rep| Ok(rep.into_value()))
+            .entity("Query", |_, rep| Ok(rep.into_value()))
             .entity_loader::<UserLoader>("Usr", |rep| {
                 rep.get("id").and_then(Value::as_str).map(str::to_owned)
             }),

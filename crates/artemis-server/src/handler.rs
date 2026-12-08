@@ -1,0 +1,751 @@
+//! Unified registration traits for [`crate::ServerBuilder`].
+//!
+//! Each closure registration method (`query`, `mutation`, `resolver`,
+//! `subscription`, `subscription_event`, `entity`) keeps a direct `Fn(...)`
+//! bound so rustc always infers unannotated closure parameters (`|ctx| ...`),
+//! while a marker-generic output trait dispatches synchronously,
+//! asynchronously, with fallible synchronous setup (`Result<Fut, Error>`), or
+//! (for field resolvers) as an async-list stream — with zero extra allocations
+//! or boxing on the synchronous and detached-async fast paths.
+//!
+//! The low-level trait entry points (`field_resolver`, `list_stream_resolver`,
+//! `subscription_resolver`, `subscription_event_resolver`, `entity_resolver`)
+//! accept both `artemis-core` / `artemis-federation` trait implementations and
+//! `artemis-server`'s borrowing / detached async resolver traits.
+
+use std::future::Future;
+use std::marker::PhantomData;
+use std::sync::Arc;
+
+use artemis_core::incremental::ListStreamResolver;
+use artemis_core::{FieldResolver, Stream, SubscriptionResolver};
+use artemis_federation::{EntityResolver, Representation};
+
+use crate::builder::{EntityMake, FieldKind, Make, PlainEntity, SubscriberMake};
+use crate::context::{Ctx, EntityCtx};
+use crate::entity::{
+    AsyncEntityResolver, BorrowingEntityAsyncFn, EntityAsyncFn, EntityFn, EntityTryAsyncFn,
+};
+use crate::error::Error;
+use crate::local::IntoResolveOutput;
+use crate::resolver::{
+    AsyncFn, AsyncResolver, BorrowingAsyncFn, DetachedAsyncFn, DetachedAsyncResolver, SyncFn,
+    TryAsyncFn,
+};
+use crate::subscription::{
+    AsyncStreamResolver, BorrowingListStreamAsyncFn, BorrowingSubscribeAsyncFn, IntoEvent,
+    ListStreamAsyncFn, ListStreamFn, SubscribeAsyncFn, SubscribeFn, TryListStreamAsyncFn,
+    TrySubscribeAsyncFn,
+};
+
+/// Internal marker types and opaque builder tokens used by the unified
+/// [`crate::ServerBuilder`] registration traits.
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub mod marker {
+    use std::marker::PhantomData;
+
+    use crate::builder::{EntityMake, FieldKind, Make, SubscriberMake};
+
+    /// Sealed marker supertrait preventing external implementations of the
+    /// registration traits.
+    pub trait Sealed {}
+
+    /// Crate-private capability token for internal trait methods.
+    pub struct Token(pub(crate) ());
+
+    /// Opaque field registration payload.
+    pub struct BuiltField {
+        pub(crate) kind: FieldKind,
+        pub(crate) make: Make,
+    }
+
+    /// Opaque subscribe resolver payload.
+    pub struct BuiltSubscriber {
+        pub(crate) make: SubscriberMake,
+    }
+
+    /// Opaque entity resolver payload.
+    pub struct BuiltEntity {
+        pub(crate) make: EntityMake,
+    }
+
+    /// Single-value output item ([`crate::IntoResolveOutput`]).
+    pub struct Value;
+    /// Stream-of-items output for list fields ([`artemis_core::Stream`]).
+    pub struct Stream;
+
+    /// Synchronous closure (`Fn(...) -> Result<T, Error>`).
+    pub struct Sync<Item = Value>(PhantomData<fn() -> Item>);
+    /// Async closure (`Fn(...) -> impl Future<Output = Result<T, Error>>`).
+    pub struct Async<Item = Value>(PhantomData<fn() -> Item>);
+    /// Fallible-setup async closure (`Fn(...) -> Result<impl Future<...>, Error>`).
+    pub struct TryAsync<Item = Value>(PhantomData<fn() -> Item>);
+
+    /// Low-level `artemis-core` / `artemis-federation` trait implementation.
+    pub struct Core;
+    /// Borrowing async resolver trait (`AsyncResolver`, `AsyncStreamResolver`, `AsyncEntityResolver`).
+    pub struct Borrowing;
+    /// Detached async field resolver trait (`DetachedAsyncResolver`).
+    pub struct Detached;
+
+    impl Sealed for Value {}
+    impl Sealed for Stream {}
+    impl<Item: Sealed> Sealed for Sync<Item> {}
+    impl<Item: Sealed> Sealed for Async<Item> {}
+    impl<Item: Sealed> Sealed for TryAsync<Item> {}
+    impl Sealed for Core {}
+    impl Sealed for Borrowing {}
+    impl Sealed for Detached {}
+}
+
+// ---------------------------------------------------------------------------
+// Field closure outputs (`query`, `mutation`, `resolver`)
+// ---------------------------------------------------------------------------
+
+/// A value or list-item stream produced by a field resolver closure.
+///
+/// Implemented for:
+/// - any [`IntoResolveOutput`] type (every [`crate::IntoValue`] type,
+///   [`crate::Value`], [`crate::WithLocal`], etc.);
+/// - any [`Stream`] whose items implement [`IntoEvent`] (registers the field
+///   as an async-list resolver for `@stream` and list collection).
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be returned from a field resolver",
+    label = "expected a GraphQL value (`IntoResolveOutput` / `IntoValue`) or a `Stream` of list items (`Stream<Item: IntoEvent> + Send + 'static`)"
+)]
+pub trait FieldItem<M: marker::Sealed>: Sized {
+    #[doc(hidden)]
+    fn build_sync<F>(f: F, _: marker::Token) -> marker::BuiltField
+    where
+        F: Fn(Ctx<'_>) -> Result<Self, Error> + Send + Sync + 'static;
+
+    #[doc(hidden)]
+    fn build_async<F, Fut>(f: F, _: marker::Token) -> marker::BuiltField
+    where
+        F: Fn(Ctx<'_>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Self, Error>> + Send + 'static;
+
+    #[doc(hidden)]
+    fn build_try_async<F, Fut>(f: F, _: marker::Token) -> marker::BuiltField
+    where
+        F: Fn(Ctx<'_>) -> Result<Fut, Error> + Send + Sync + 'static,
+        Fut: Future<Output = Result<Self, Error>> + Send + 'static;
+}
+
+impl<T: IntoResolveOutput + 'static> FieldItem<marker::Value> for T {
+    fn build_sync<F>(f: F, _: marker::Token) -> marker::BuiltField
+    where
+        F: Fn(Ctx<'_>) -> Result<Self, Error> + Send + Sync + 'static,
+    {
+        marker::BuiltField {
+            kind: FieldKind::Resolver,
+            make: Make::Field(Box::new(move |shared| {
+                Arc::new(SyncFn {
+                    f,
+                    shared: Arc::clone(shared),
+                })
+            })),
+        }
+    }
+
+    fn build_async<F, Fut>(f: F, _: marker::Token) -> marker::BuiltField
+    where
+        F: Fn(Ctx<'_>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Self, Error>> + Send + 'static,
+    {
+        marker::BuiltField {
+            kind: FieldKind::Resolver,
+            make: Make::Field(Box::new(move |shared| {
+                Arc::new(AsyncFn {
+                    f,
+                    shared: Arc::clone(shared),
+                })
+            })),
+        }
+    }
+
+    fn build_try_async<F, Fut>(f: F, _: marker::Token) -> marker::BuiltField
+    where
+        F: Fn(Ctx<'_>) -> Result<Fut, Error> + Send + Sync + 'static,
+        Fut: Future<Output = Result<Self, Error>> + Send + 'static,
+    {
+        marker::BuiltField {
+            kind: FieldKind::Resolver,
+            make: Make::Field(Box::new(move |shared| {
+                Arc::new(TryAsyncFn {
+                    f,
+                    shared: Arc::clone(shared),
+                })
+            })),
+        }
+    }
+}
+
+impl<S> FieldItem<marker::Stream> for S
+where
+    S: Stream + Send + 'static,
+    S::Item: IntoEvent,
+{
+    fn build_sync<F>(f: F, _: marker::Token) -> marker::BuiltField
+    where
+        F: Fn(Ctx<'_>) -> Result<Self, Error> + Send + Sync + 'static,
+    {
+        marker::BuiltField {
+            kind: FieldKind::ListStream,
+            make: Make::ListStream(Box::new(move |shared| {
+                Arc::new(ListStreamFn {
+                    f,
+                    shared: Arc::clone(shared),
+                    _stream: PhantomData,
+                })
+            })),
+        }
+    }
+
+    fn build_async<F, Fut>(f: F, _: marker::Token) -> marker::BuiltField
+    where
+        F: Fn(Ctx<'_>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Self, Error>> + Send + 'static,
+    {
+        marker::BuiltField {
+            kind: FieldKind::ListStream,
+            make: Make::ListStream(Box::new(move |shared| {
+                Arc::new(ListStreamAsyncFn {
+                    f,
+                    shared: Arc::clone(shared),
+                    _stream: PhantomData,
+                })
+            })),
+        }
+    }
+
+    fn build_try_async<F, Fut>(f: F, _: marker::Token) -> marker::BuiltField
+    where
+        F: Fn(Ctx<'_>) -> Result<Fut, Error> + Send + Sync + 'static,
+        Fut: Future<Output = Result<Self, Error>> + Send + 'static,
+    {
+        marker::BuiltField {
+            kind: FieldKind::ListStream,
+            make: Make::ListStream(Box::new(move |shared| {
+                Arc::new(TryListStreamAsyncFn {
+                    f,
+                    shared: Arc::clone(shared),
+                    _stream: PhantomData,
+                })
+            })),
+        }
+    }
+}
+
+/// Return type accepted by [`crate::ServerBuilder::query`],
+/// [`crate::ServerBuilder::mutation`], and [`crate::ServerBuilder::resolver`].
+///
+/// Implemented for:
+/// - `Result<T, Error>` (synchronous, zero boxing);
+/// - `Fut` where `Fut: Future<Output = Result<T, Error>> + Send + 'static`
+///   (async on the zero-clone detached fast path);
+/// - `Result<Fut, Error>` where `Fut: Future<Output = Result<T, Error>> + Send + 'static`
+///   (fallible synchronous setup where `?` works at the lookup and setup errors
+///   short-circuit without boxing);
+///
+/// where `T` is either a single GraphQL value ([`IntoResolveOutput`]) or a
+/// [`Stream`] of list items ([`IntoEvent`]) for a list field.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a valid field resolver return type",
+    label = "expected `Result<T, Error>`, an `async` future resolving to `Result<T, Error>`, or `Result<Fut, Error>` (where `T` is a GraphQL value or a `Stream` for a list field)"
+)]
+pub trait FieldOutput<M: marker::Sealed>: Sized {
+    #[doc(hidden)]
+    fn into_built<F>(f: F, token: marker::Token) -> marker::BuiltField
+    where
+        F: Fn(Ctx<'_>) -> Self + Send + Sync + 'static;
+}
+
+impl<T, M> FieldOutput<marker::Sync<M>> for Result<T, Error>
+where
+    M: marker::Sealed,
+    T: FieldItem<M>,
+{
+    fn into_built<F>(f: F, token: marker::Token) -> marker::BuiltField
+    where
+        F: Fn(Ctx<'_>) -> Self + Send + Sync + 'static,
+    {
+        T::build_sync(f, token)
+    }
+}
+
+impl<Fut, T, M> FieldOutput<marker::Async<M>> for Fut
+where
+    M: marker::Sealed,
+    Fut: Future<Output = Result<T, Error>> + Send + 'static,
+    T: FieldItem<M>,
+{
+    fn into_built<F>(f: F, token: marker::Token) -> marker::BuiltField
+    where
+        F: Fn(Ctx<'_>) -> Self + Send + Sync + 'static,
+    {
+        T::build_async(f, token)
+    }
+}
+
+impl<Fut, T, M> FieldOutput<marker::TryAsync<M>> for Result<Fut, Error>
+where
+    M: marker::Sealed,
+    Fut: Future<Output = Result<T, Error>> + Send + 'static,
+    T: FieldItem<M>,
+{
+    fn into_built<F>(f: F, token: marker::Token) -> marker::BuiltField
+    where
+        F: Fn(Ctx<'_>) -> Self + Send + Sync + 'static,
+    {
+        T::build_try_async(f, token)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Single-value closure outputs (`subscription_event`)
+// ---------------------------------------------------------------------------
+
+/// Return type accepted by [`crate::ServerBuilder::subscription_event`]:
+/// `Result<T, Error>`, an `async` future resolving to `Result<T, Error>`, or
+/// `Result<Fut, Error>` with fallible synchronous setup, where `T` implements
+/// [`IntoResolveOutput`].
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a valid subscription event resolver return type",
+    label = "expected `Result<T, Error>`, an `async` future resolving to `Result<T, Error>`, or `Result<Fut, Error>`"
+)]
+pub trait ResolveOutput<M: marker::Sealed>: Sized {
+    #[doc(hidden)]
+    fn into_built<F>(f: F, _: marker::Token) -> marker::BuiltField
+    where
+        F: Fn(Ctx<'_>) -> Self + Send + Sync + 'static;
+}
+
+impl<T> ResolveOutput<marker::Sync> for Result<T, Error>
+where
+    T: IntoResolveOutput + 'static,
+{
+    fn into_built<F>(f: F, _: marker::Token) -> marker::BuiltField
+    where
+        F: Fn(Ctx<'_>) -> Self + Send + Sync + 'static,
+    {
+        marker::BuiltField {
+            kind: FieldKind::SubscriptionEvent,
+            make: Make::Field(Box::new(move |shared| {
+                Arc::new(SyncFn {
+                    f,
+                    shared: Arc::clone(shared),
+                })
+            })),
+        }
+    }
+}
+
+impl<Fut, T> ResolveOutput<marker::Async> for Fut
+where
+    Fut: Future<Output = Result<T, Error>> + Send + 'static,
+    T: IntoResolveOutput + 'static,
+{
+    fn into_built<F>(f: F, _: marker::Token) -> marker::BuiltField
+    where
+        F: Fn(Ctx<'_>) -> Self + Send + Sync + 'static,
+    {
+        marker::BuiltField {
+            kind: FieldKind::SubscriptionEvent,
+            make: Make::Field(Box::new(move |shared| {
+                Arc::new(AsyncFn {
+                    f,
+                    shared: Arc::clone(shared),
+                })
+            })),
+        }
+    }
+}
+
+impl<Fut, T> ResolveOutput<marker::TryAsync> for Result<Fut, Error>
+where
+    Fut: Future<Output = Result<T, Error>> + Send + 'static,
+    T: IntoResolveOutput + 'static,
+{
+    fn into_built<F>(f: F, _: marker::Token) -> marker::BuiltField
+    where
+        F: Fn(Ctx<'_>) -> Self + Send + Sync + 'static,
+    {
+        marker::BuiltField {
+            kind: FieldKind::SubscriptionEvent,
+            make: Make::Field(Box::new(move |shared| {
+                Arc::new(TryAsyncFn {
+                    f,
+                    shared: Arc::clone(shared),
+                })
+            })),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Subscribe closure outputs (`subscription`)
+// ---------------------------------------------------------------------------
+
+/// Return type accepted by [`crate::ServerBuilder::subscription`]:
+/// `Result<S, Error>`, an `async` future resolving to `Result<S, Error>`, or
+/// `Result<Fut, Error>` with fallible synchronous setup, where `S` is a
+/// [`Stream`] whose items implement [`IntoEvent`].
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a valid subscription resolver return type",
+    label = "expected `Result<S, Error>`, an `async` future resolving to `Result<S, Error>`, or `Result<Fut, Error>` where `S: Stream<Item: IntoEvent> + Send + 'static`"
+)]
+pub trait StreamOutput<M: marker::Sealed>: Sized {
+    #[doc(hidden)]
+    fn into_built<F>(f: F, _: marker::Token) -> marker::BuiltSubscriber
+    where
+        F: Fn(Ctx<'_>) -> Self + Send + Sync + 'static;
+}
+
+impl<S> StreamOutput<marker::Sync> for Result<S, Error>
+where
+    S: Stream + Send + 'static,
+    S::Item: IntoEvent,
+{
+    fn into_built<F>(f: F, _: marker::Token) -> marker::BuiltSubscriber
+    where
+        F: Fn(Ctx<'_>) -> Self + Send + Sync + 'static,
+    {
+        marker::BuiltSubscriber {
+            make: SubscriberMake::Factory(Box::new(move |shared| {
+                Arc::new(SubscribeFn {
+                    f,
+                    shared: Arc::clone(shared),
+                    _stream: PhantomData,
+                })
+            })),
+        }
+    }
+}
+
+impl<Fut, S> StreamOutput<marker::Async> for Fut
+where
+    Fut: Future<Output = Result<S, Error>> + Send + 'static,
+    S: Stream + Send + 'static,
+    S::Item: IntoEvent,
+{
+    fn into_built<F>(f: F, _: marker::Token) -> marker::BuiltSubscriber
+    where
+        F: Fn(Ctx<'_>) -> Self + Send + Sync + 'static,
+    {
+        marker::BuiltSubscriber {
+            make: SubscriberMake::Factory(Box::new(move |shared| {
+                Arc::new(SubscribeAsyncFn {
+                    f,
+                    shared: Arc::clone(shared),
+                    _stream: PhantomData,
+                })
+            })),
+        }
+    }
+}
+
+impl<Fut, S> StreamOutput<marker::TryAsync> for Result<Fut, Error>
+where
+    Fut: Future<Output = Result<S, Error>> + Send + 'static,
+    S: Stream + Send + 'static,
+    S::Item: IntoEvent,
+{
+    fn into_built<F>(f: F, _: marker::Token) -> marker::BuiltSubscriber
+    where
+        F: Fn(Ctx<'_>) -> Self + Send + Sync + 'static,
+    {
+        marker::BuiltSubscriber {
+            make: SubscriberMake::Factory(Box::new(move |shared| {
+                Arc::new(TrySubscribeAsyncFn {
+                    f,
+                    shared: Arc::clone(shared),
+                    _stream: PhantomData,
+                })
+            })),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-representation entity closure outputs (`entity`)
+// ---------------------------------------------------------------------------
+
+/// Return type accepted by [`crate::ServerBuilder::entity`]:
+/// `Result<T, Error>`, an `async` future resolving to `Result<T, Error>`, or
+/// `Result<Fut, Error>` with fallible synchronous setup, where `T` implements
+/// [`IntoResolveOutput`].
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a valid entity resolver return type",
+    label = "expected `Result<T, Error>`, an `async` future resolving to `Result<T, Error>`, or `Result<Fut, Error>`"
+)]
+pub trait EntityOutput<M: marker::Sealed>: Sized {
+    #[doc(hidden)]
+    fn into_built<F>(f: F, _: marker::Token) -> marker::BuiltEntity
+    where
+        F: Fn(EntityCtx<'_>, Representation) -> Self + Send + Sync + 'static;
+}
+
+impl<T> EntityOutput<marker::Sync> for Result<T, Error>
+where
+    T: IntoResolveOutput + 'static,
+{
+    fn into_built<F>(f: F, _: marker::Token) -> marker::BuiltEntity
+    where
+        F: Fn(EntityCtx<'_>, Representation) -> Self + Send + Sync + 'static,
+    {
+        marker::BuiltEntity {
+            make: EntityMake::Factory(Box::new(PlainEntity(move |shared: &Arc<_>| {
+                Arc::new(EntityFn {
+                    f,
+                    shared: Arc::clone(shared),
+                }) as Arc<dyn EntityResolver>
+            }))),
+        }
+    }
+}
+
+impl<Fut, T> EntityOutput<marker::Async> for Fut
+where
+    Fut: Future<Output = Result<T, Error>> + Send + 'static,
+    T: IntoResolveOutput + Send + 'static,
+{
+    fn into_built<F>(f: F, _: marker::Token) -> marker::BuiltEntity
+    where
+        F: Fn(EntityCtx<'_>, Representation) -> Self + Send + Sync + 'static,
+    {
+        marker::BuiltEntity {
+            make: EntityMake::Factory(Box::new(PlainEntity(move |shared: &Arc<_>| {
+                Arc::new(EntityAsyncFn {
+                    f,
+                    shared: Arc::clone(shared),
+                }) as Arc<dyn EntityResolver>
+            }))),
+        }
+    }
+}
+
+impl<Fut, T> EntityOutput<marker::TryAsync> for Result<Fut, Error>
+where
+    Fut: Future<Output = Result<T, Error>> + Send + 'static,
+    T: IntoResolveOutput + Send + 'static,
+{
+    fn into_built<F>(f: F, _: marker::Token) -> marker::BuiltEntity
+    where
+        F: Fn(EntityCtx<'_>, Representation) -> Self + Send + Sync + 'static,
+    {
+        marker::BuiltEntity {
+            make: EntityMake::Factory(Box::new(PlainEntity(move |shared: &Arc<_>| {
+                Arc::new(EntityTryAsyncFn {
+                    f,
+                    shared: Arc::clone(shared),
+                }) as Arc<dyn EntityResolver>
+            }))),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Low-level trait entry points (`*_resolver`)
+// ---------------------------------------------------------------------------
+
+/// A trait-based field resolver accepted by
+/// [`crate::ServerBuilder::field_resolver`] and
+/// [`crate::ServerBuilder::subscription_event_resolver`].
+///
+/// Implemented for `artemis-core`'s [`FieldResolver`], [`AsyncResolver`], and
+/// [`DetachedAsyncResolver`].
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a field resolver",
+    label = "expected a type implementing `FieldResolver`, `AsyncResolver`, or `DetachedAsyncResolver`"
+)]
+pub trait IntoFieldResolver<M: marker::Sealed>: Sized {
+    #[doc(hidden)]
+    fn into_built(self, is_event: bool, _: marker::Token) -> marker::BuiltField;
+}
+
+impl<R> IntoFieldResolver<marker::Core> for R
+where
+    R: FieldResolver + 'static,
+{
+    fn into_built(self, is_event: bool, _: marker::Token) -> marker::BuiltField {
+        marker::BuiltField {
+            kind: if is_event {
+                FieldKind::SubscriptionEvent
+            } else {
+                FieldKind::Resolver
+            },
+            make: Make::FieldReady(Arc::new(self)),
+        }
+    }
+}
+
+impl<R> IntoFieldResolver<marker::Borrowing> for R
+where
+    R: AsyncResolver,
+{
+    fn into_built(self, is_event: bool, _: marker::Token) -> marker::BuiltField {
+        marker::BuiltField {
+            kind: if is_event {
+                FieldKind::SubscriptionEvent
+            } else {
+                FieldKind::Resolver
+            },
+            make: Make::Field(Box::new(move |shared| {
+                Arc::new(BorrowingAsyncFn {
+                    resolver: self,
+                    shared: Arc::clone(shared),
+                })
+            })),
+        }
+    }
+}
+
+impl<R> IntoFieldResolver<marker::Detached> for R
+where
+    R: DetachedAsyncResolver,
+{
+    fn into_built(self, is_event: bool, _: marker::Token) -> marker::BuiltField {
+        marker::BuiltField {
+            kind: if is_event {
+                FieldKind::SubscriptionEvent
+            } else {
+                FieldKind::Resolver
+            },
+            make: Make::Field(Box::new(move |shared| {
+                Arc::new(DetachedAsyncFn {
+                    resolver: self,
+                    shared: Arc::clone(shared),
+                })
+            })),
+        }
+    }
+}
+
+/// A trait-based async-list resolver accepted by
+/// [`crate::ServerBuilder::list_stream_resolver`].
+///
+/// Implemented for `artemis-core`'s [`ListStreamResolver`] and
+/// [`AsyncStreamResolver`].
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a list-stream resolver",
+    label = "expected a type implementing `ListStreamResolver` or `AsyncStreamResolver`"
+)]
+pub trait IntoListStreamResolver<M: marker::Sealed>: Sized {
+    #[doc(hidden)]
+    fn into_built(self, _: marker::Token) -> marker::BuiltField;
+}
+
+impl<R> IntoListStreamResolver<marker::Core> for R
+where
+    R: ListStreamResolver + 'static,
+{
+    fn into_built(self, _: marker::Token) -> marker::BuiltField {
+        marker::BuiltField {
+            kind: FieldKind::ListStream,
+            make: Make::ListStreamReady(Arc::new(self)),
+        }
+    }
+}
+
+impl<R> IntoListStreamResolver<marker::Borrowing> for R
+where
+    R: AsyncStreamResolver,
+    <R::Stream as Stream>::Item: IntoEvent,
+{
+    fn into_built(self, _: marker::Token) -> marker::BuiltField {
+        marker::BuiltField {
+            kind: FieldKind::ListStream,
+            make: Make::ListStream(Box::new(move |shared| {
+                Arc::new(BorrowingListStreamAsyncFn {
+                    resolver: self,
+                    shared: Arc::clone(shared),
+                })
+            })),
+        }
+    }
+}
+
+/// A trait-based subscription resolver accepted by
+/// [`crate::ServerBuilder::subscription_resolver`].
+///
+/// Implemented for `artemis-core`'s [`SubscriptionResolver`] and
+/// [`AsyncStreamResolver`].
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a subscription resolver",
+    label = "expected a type implementing `SubscriptionResolver` or `AsyncStreamResolver`"
+)]
+pub trait IntoSubscriptionResolver<M: marker::Sealed>: Sized {
+    #[doc(hidden)]
+    fn into_built(self, _: marker::Token) -> marker::BuiltSubscriber;
+}
+
+impl<R> IntoSubscriptionResolver<marker::Core> for R
+where
+    R: SubscriptionResolver + 'static,
+{
+    fn into_built(self, _: marker::Token) -> marker::BuiltSubscriber {
+        marker::BuiltSubscriber {
+            make: SubscriberMake::Ready(Arc::new(self)),
+        }
+    }
+}
+
+impl<R> IntoSubscriptionResolver<marker::Borrowing> for R
+where
+    R: AsyncStreamResolver,
+    <R::Stream as Stream>::Item: IntoEvent,
+{
+    fn into_built(self, _: marker::Token) -> marker::BuiltSubscriber {
+        marker::BuiltSubscriber {
+            make: SubscriberMake::Factory(Box::new(move |shared| {
+                Arc::new(BorrowingSubscribeAsyncFn {
+                    resolver: self,
+                    shared: Arc::clone(shared),
+                })
+            })),
+        }
+    }
+}
+
+/// A trait-based entity resolver accepted by
+/// [`crate::ServerBuilder::entity_resolver`].
+///
+/// Implemented for `artemis-federation`'s [`EntityResolver`] and
+/// [`AsyncEntityResolver`].
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not an entity resolver",
+    label = "expected a type implementing `EntityResolver` or `AsyncEntityResolver`"
+)]
+pub trait IntoEntityResolver<M: marker::Sealed>: Sized {
+    #[doc(hidden)]
+    fn into_built(self, _: marker::Token) -> marker::BuiltEntity;
+}
+
+impl<R> IntoEntityResolver<marker::Core> for R
+where
+    R: EntityResolver + 'static,
+{
+    fn into_built(self, _: marker::Token) -> marker::BuiltEntity {
+        marker::BuiltEntity {
+            make: EntityMake::Ready(Arc::new(self)),
+        }
+    }
+}
+
+impl<R> IntoEntityResolver<marker::Borrowing> for R
+where
+    R: AsyncEntityResolver,
+{
+    fn into_built(self, _: marker::Token) -> marker::BuiltEntity {
+        marker::BuiltEntity {
+            make: EntityMake::Factory(Box::new(PlainEntity(move |shared: &Arc<_>| {
+                Arc::new(BorrowingEntityAsyncFn {
+                    resolver: self,
+                    shared: Arc::clone(shared),
+                }) as Arc<dyn EntityResolver>
+            }))),
+        }
+    }
+}

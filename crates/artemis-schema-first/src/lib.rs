@@ -4,7 +4,7 @@
 //!
 //! The macros only generate calls a user could write by hand: every
 //! expansion is plain calls into `artemis-server`'s public API
-//! (`ServerBuilder::query`, `resolver_async`, `entity_loader`, `Ctx::arg`,
+//! (`ServerBuilder::query`, `resolver`, `entity_loader`, `Ctx::arg`,
 //! `input_field`, …), so the framework is fully usable without them, and
 //! the server's startup verification still checks everything they
 //! register.
@@ -34,12 +34,12 @@
 //!
 //! | Attribute | Registers | Builder call |
 //! |---|---|---|
-//! | `#[query]`, `#[query("name")]` | a field of the query root type | `query` / `try_query_async` |
-//! | `#[mutation]`, `#[mutation("name")]` | a field of the mutation root type | `mutation` / `try_mutation_async` |
-//! | `#[subscription]`, `#[subscription("name")]` | the subscribe resolver of a field of the subscription root type | `subscription` / `try_subscription_async` |
-//! | `#[resolver(Type)]`, `#[resolver(Type.field)]`, `#[resolver(Type, name = "field")]` | `Type.field` | `resolver` / `try_resolver_async` |
-//! | `stream` last on any of `#[query]`, `#[mutation]`, `#[resolver]`: `#[query(stream)]`, `#[resolver(Type.field, stream)]` | the async-list resolver of a list field | `list_stream` / `list_stream_async` |
-//! | `#[entity(Type)]` | a per-representation reference resolver | `entity_fn` / `try_entity_fn_async` |
+//! | `#[query]`, `#[query("name")]` | a field of the query root type | `query` |
+//! | `#[mutation]`, `#[mutation("name")]` | a field of the mutation root type | `mutation` |
+//! | `#[subscription]`, `#[subscription("name")]` | the subscribe resolver of a field of the subscription root type | `subscription` |
+//! | `#[resolver(Type)]`, `#[resolver(Type.field)]`, `#[resolver(Type, name = "field")]` | `Type.field` | `resolver` |
+//! | `stream` last on any of `#[query]`, `#[mutation]`, `#[resolver]`: `#[query(stream)]`, `#[resolver(Type.field, stream)]` | the async-list resolver of a list field | `query` / `mutation` / `resolver` |
+//! | `#[entity(Type)]` | a per-representation reference resolver | `entity` |
 //! | `#[entity(Type, batch)]` | a batch reference resolver | `entity_batch` |
 //! | `#[entity(Type, key = "field", loader = L)]` (or `key = ["a", "b"]`) on `#[resolvers]` impl or unit struct | a dataloader-backed reference resolver reading key field(s) directly (no function needed) | `entity_loader` / `entity_loader_named` (`loader_name = "..."`) |
 //! | `#[entity_key(Type, loader = L)]` on a function | a dataloader-backed reference resolver with custom key projection (`K` or `Option<K>`) | `entity_loader` / `entity_loader_named` (`loader_name = "..."`) |
@@ -85,8 +85,8 @@
 //! call: a sync function borrowing data returns `impl Stream<Item = T> +
 //! Send + use<>`.
 //!
-//! The expansion is `ServerBuilder::list_stream` (sync) or
-//! `list_stream_async`. `#[query(stream)]` and `#[mutation(stream)]` name
+//! The expansion is `ServerBuilder::query`, `mutation` or `resolver`
+//! (returning a stream). `#[query(stream)]` and `#[mutation(stream)]` name
 //! the root type: the schema's when a schema path is given, else `Query` /
 //! `Mutation`. With a schema path, the field must be a list and the items
 //! (the `Item` of `impl Stream<Item = T>`, `Box<dyn Stream<Item = T>>`,
@@ -558,7 +558,7 @@ pub fn resolver(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// Register a federation reference resolver for an entity type.
 ///
 /// Forms on a function (returning the resolved entity or entities):
-/// - `#[entity(Type)]` — one representation per call, sync or async (`entity_fn` / `try_entity_fn_async`)
+/// - `#[entity(Type)]` — one representation per call, sync or async (`entity`)
 /// - `#[entity(Type, batch)]` — every representation of a request at once (`entity_batch`)
 ///
 /// Declarative forms on a `#[resolvers]` impl block (below `#[resolvers]`) or
