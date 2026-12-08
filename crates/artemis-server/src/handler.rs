@@ -652,7 +652,6 @@ where
 impl<R> IntoListStreamResolver<marker::Borrowing> for R
 where
     R: AsyncStreamResolver,
-    <R::Stream as Stream>::Item: IntoEvent,
 {
     fn into_built(self, _: marker::Token) -> marker::BuiltField {
         marker::BuiltField {
@@ -695,7 +694,6 @@ where
 impl<R> IntoSubscriptionResolver<marker::Borrowing> for R
 where
     R: AsyncStreamResolver,
-    <R::Stream as Stream>::Item: IntoEvent,
 {
     fn into_built(self, _: marker::Token) -> marker::BuiltSubscriber {
         marker::BuiltSubscriber {

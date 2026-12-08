@@ -98,9 +98,9 @@ pub use persisted::{
     persisted_query_not_supported_response,
 };
 pub use resolver::{
-    AsyncResolver, AsyncScopedResolver, BoxFuture, FieldResolver, FnTypeResolver, RequestData,
-    ResolveContext, ResolveFuture, ResolverRegistry, SyncResolver, SyncScopedResolver,
-    TypeResolver, default_field_resolver, default_type_resolver,
+    AsyncResolver, AsyncScopedResolver, BoxFuture, FieldResolver, FnTypeResolver,
+    OwnedResolveContext, RequestData, ResolveContext, ResolveFuture, ResolverRegistry,
+    SyncResolver, SyncScopedResolver, TypeResolver, default_field_resolver, default_type_resolver,
 };
 pub use schema_builder::{SchemaBuilder, build_schema_from_ast, build_schema_from_sdl};
 pub use sha256::{Sha256, encode_sha256_hex, sha256, sha256_hex};

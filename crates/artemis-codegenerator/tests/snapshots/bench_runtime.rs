@@ -18,13 +18,14 @@
     unreachable_pub,
 )]
 
+use std::any::Any;
 use std::future::Future;
 use std::sync::Arc;
 use artemis_server::{
-    AsyncEntityResolver, AsyncResolver, AsyncStreamResolver, Ctx, DetachedAsyncResolver, EntityCtx,
-    Error, EventStream, FromValue, FromValueRef, IntoValue, OrderedMap, Registration,
-    Representation, ServerBuilder, Value, codes, enum_value, input_field, input_field_or_else,
-    input_field_ref, input_object, unknown_enum_value,
+    AsFieldValue, AsyncEntityResolver, AsyncResolver, AsyncStreamResolver, Ctx, EntityCtx, Error,
+    FromValue, IntoEvent, IntoValue, ObjectField, OrderedMap, Registration, Representation,
+    ServerBuilder, StreamItem, TakeFieldValue, TypedObject, Value, codes, enum_value, input_field,
+    input_field_or_else, input_object, stream::Stream, unknown_enum_value,
 };
 
 // ----------------------------------------------------------------------
@@ -67,6 +68,18 @@ impl FromValue for ListingStatus {
 impl IntoValue for ListingStatus {
     fn into_value(self) -> Value {
         Value::Enum(self.graphql_name().to_owned())
+    }
+}
+
+impl AsFieldValue for ListingStatus {
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Enum(self.graphql_name())
+    }
+}
+
+impl TakeFieldValue for ListingStatus {
+    fn take_field_value(&mut self) -> Value {
+        (*self).into_value()
     }
 }
 
@@ -157,14 +170,64 @@ pub struct Author {
     pub name: String,
 }
 
+impl TypedObject for Author {
+    fn type_name(&self) -> &'static str {
+        "Author"
+    }
+
+    fn field(&self, name: &str) -> Option<ObjectField<'_>> {
+        match name {
+            "id" => Some(AsFieldValue::as_field_value(&self.id)),
+            "name" => Some(AsFieldValue::as_field_value(&self.name)),
+            _ => None,
+        }
+    }
+
+    fn take_field(&mut self, name: &str) -> Option<Value> {
+        match name {
+            "id" => Some(TakeFieldValue::take_field_value(&mut self.id)),
+            "name" => Some(TakeFieldValue::take_field_value(&mut self.name)),
+            _ => None,
+        }
+    }
+
+    fn to_value_object(&self) -> OrderedMap<String, Value> {
+        let mut map = OrderedMap::with_capacity(2);
+        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
+        map.insert(String::from("name"), AsFieldValue::as_field_value(&self.name).into_value());
+        map
+    }
+
+    fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
+        Some(Arc::new(self.clone()))
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
 impl IntoValue for Author {
     fn into_value(self) -> Value {
-        Value::object_unique([("id", self.id.into_value()), ("name", self.name.into_value())])
+        Value::Typed(Arc::new(self))
+    }
+}
+
+impl AsFieldValue for Author {
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Owned(Value::Typed(Arc::new(self.clone())))
     }
 }
 
 impl FromValue for Author {
     fn from_value(value: &Value) -> Result<Self, Error> {
+        if let Some(v) = value.downcast_ref::<Self>() {
+            return Ok(v.clone());
+        }
         let object = input_object(value, "Author")?;
         Ok(Self {
             id: input_field(object, "Author", "id")?,
@@ -192,102 +255,87 @@ pub struct Listing {
     pub status: ListingStatus,
     /// The field `price`.
     pub price: i32,
-    /// Not in the schema: carried in the object value as `authorId` for resolvers to read (`Config::extra_field`).
+    /// Not in the schema: carried on this struct for resolvers to read (`Config::extra_field` key `authorId`).
     pub author_id: String,
+}
+
+impl TypedObject for Listing {
+    fn type_name(&self) -> &'static str {
+        "Listing"
+    }
+
+    fn field(&self, name: &str) -> Option<ObjectField<'_>> {
+        match name {
+            "id" => Some(AsFieldValue::as_field_value(&self.id)),
+            "sku" => Some(AsFieldValue::as_field_value(&self.sku)),
+            "title" => Some(AsFieldValue::as_field_value(&self.title)),
+            "description" => Some(AsFieldValue::as_field_value(&self.description)),
+            "category" => Some(AsFieldValue::as_field_value(&self.category)),
+            "currency" => Some(AsFieldValue::as_field_value(&self.currency)),
+            "status" => Some(AsFieldValue::as_field_value(&self.status)),
+            "price" => Some(AsFieldValue::as_field_value(&self.price)),
+            _ => None,
+        }
+    }
+
+    fn take_field(&mut self, name: &str) -> Option<Value> {
+        match name {
+            "id" => Some(TakeFieldValue::take_field_value(&mut self.id)),
+            "sku" => Some(TakeFieldValue::take_field_value(&mut self.sku)),
+            "title" => Some(TakeFieldValue::take_field_value(&mut self.title)),
+            "description" => Some(TakeFieldValue::take_field_value(&mut self.description)),
+            "category" => Some(TakeFieldValue::take_field_value(&mut self.category)),
+            "currency" => Some(TakeFieldValue::take_field_value(&mut self.currency)),
+            "status" => Some(TakeFieldValue::take_field_value(&mut self.status)),
+            "price" => Some(TakeFieldValue::take_field_value(&mut self.price)),
+            _ => None,
+        }
+    }
+
+    fn to_value_object(&self) -> OrderedMap<String, Value> {
+        let mut map = OrderedMap::with_capacity(8);
+        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
+        map.insert(String::from("sku"), AsFieldValue::as_field_value(&self.sku).into_value());
+        map.insert(String::from("title"), AsFieldValue::as_field_value(&self.title).into_value());
+        map.insert(String::from("description"), AsFieldValue::as_field_value(&self.description).into_value());
+        map.insert(String::from("category"), AsFieldValue::as_field_value(&self.category).into_value());
+        map.insert(String::from("currency"), AsFieldValue::as_field_value(&self.currency).into_value());
+        map.insert(String::from("status"), AsFieldValue::as_field_value(&self.status).into_value());
+        map.insert(String::from("price"), AsFieldValue::as_field_value(&self.price).into_value());
+        map
+    }
+
+    fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
+        Some(Arc::new(self.clone()))
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
 }
 
 impl IntoValue for Listing {
     fn into_value(self) -> Value {
-        Value::object_unique([
-            ("id", self.id.into_value()),
-            ("sku", self.sku.into_value()),
-            ("title", self.title.into_value()),
-            ("description", self.description.into_value()),
-            ("category", self.category.into_value()),
-            ("currency", self.currency.into_value()),
-            ("status", self.status.into_value()),
-            ("price", self.price.into_value()),
-            ("authorId", self.author_id.into_value()),
-        ])
+        Value::Typed(Arc::new(self))
+    }
+}
+
+impl AsFieldValue for Listing {
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Owned(Value::Typed(Arc::new(self.clone())))
     }
 }
 
 impl FromValue for Listing {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        Self::try_from(ListingRef::from_value_ref(value)?)
-    }
-}
-
-/// A borrowed view of a [`Listing`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
-#[derive(Debug, Clone, Copy)]
-pub struct ListingRef<'a> {
-    object: &'a OrderedMap<String, Value>,
-}
-
-impl<'a> ListingRef<'a> {
-    /// Read the field `id`.
-    pub fn id(self) -> Result<&'a str, Error> {
-        input_field_ref(self.object, "Listing", "id")
-    }
-
-    /// Read the field `sku`.
-    pub fn sku(self) -> Result<&'a str, Error> {
-        input_field_ref(self.object, "Listing", "sku")
-    }
-
-    /// Read the field `title`.
-    pub fn title(self) -> Result<&'a str, Error> {
-        input_field_ref(self.object, "Listing", "title")
-    }
-
-    /// Read the field `description`.
-    pub fn description(self) -> Result<&'a str, Error> {
-        input_field_ref(self.object, "Listing", "description")
-    }
-
-    /// Read the field `category`.
-    pub fn category(self) -> Result<&'a str, Error> {
-        input_field_ref(self.object, "Listing", "category")
-    }
-
-    /// Read the field `currency`.
-    pub fn currency(self) -> Result<&'a str, Error> {
-        input_field_ref(self.object, "Listing", "currency")
-    }
-
-    /// Read the field `status`.
-    pub fn status(self) -> Result<ListingStatus, Error> {
-        input_field(self.object, "Listing", "status")
-    }
-
-    /// Read the field `price`.
-    pub fn price(self) -> Result<i32, Error> {
-        input_field(self.object, "Listing", "price")
-    }
-
-    /// Not in the schema: carried in the object value as `authorId` for resolvers to read (`Config::extra_field`).
-    pub fn author_id(self) -> Result<&'a str, Error> {
-        input_field_ref(self.object, "Listing", "authorId")
-    }
-}
-
-impl<'a> FromValueRef<'a> for ListingRef<'a> {
-    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
-        Ok(Self { object: input_object(value, "Listing")? })
-    }
-}
-
-impl<'a> From<ListingRef<'a>> for &'a OrderedMap<String, Value> {
-    fn from(value: ListingRef<'a>) -> Self {
-        value.object
-    }
-}
-
-impl TryFrom<ListingRef<'_>> for Listing {
-    type Error = Error;
-
-    fn try_from(value: ListingRef<'_>) -> Result<Self, Error> {
-        let object = value.object;
+        if let Some(v) = value.downcast_ref::<Self>() {
+            return Ok(v.clone());
+        }
+        let object = input_object(value, "Listing")?;
         Ok(Self {
             id: input_field(object, "Listing", "id")?,
             sku: input_field(object, "Listing", "sku")?,
@@ -311,72 +359,72 @@ pub struct Product {
     pub name: String,
     /// The field `price`.
     pub price: i32,
-    /// Not in the schema: carried in the object value as `authorId` for resolvers to read (`Config::extra_field`).
+    /// Not in the schema: carried on this struct for resolvers to read (`Config::extra_field` key `authorId`).
     pub author_id: String,
+}
+
+impl TypedObject for Product {
+    fn type_name(&self) -> &'static str {
+        "Product"
+    }
+
+    fn field(&self, name: &str) -> Option<ObjectField<'_>> {
+        match name {
+            "id" => Some(AsFieldValue::as_field_value(&self.id)),
+            "name" => Some(AsFieldValue::as_field_value(&self.name)),
+            "price" => Some(AsFieldValue::as_field_value(&self.price)),
+            _ => None,
+        }
+    }
+
+    fn take_field(&mut self, name: &str) -> Option<Value> {
+        match name {
+            "id" => Some(TakeFieldValue::take_field_value(&mut self.id)),
+            "name" => Some(TakeFieldValue::take_field_value(&mut self.name)),
+            "price" => Some(TakeFieldValue::take_field_value(&mut self.price)),
+            _ => None,
+        }
+    }
+
+    fn to_value_object(&self) -> OrderedMap<String, Value> {
+        let mut map = OrderedMap::with_capacity(3);
+        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
+        map.insert(String::from("name"), AsFieldValue::as_field_value(&self.name).into_value());
+        map.insert(String::from("price"), AsFieldValue::as_field_value(&self.price).into_value());
+        map
+    }
+
+    fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
+        Some(Arc::new(self.clone()))
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
 }
 
 impl IntoValue for Product {
     fn into_value(self) -> Value {
-        Value::object_unique([
-            ("id", self.id.into_value()),
-            ("name", self.name.into_value()),
-            ("price", self.price.into_value()),
-            ("authorId", self.author_id.into_value()),
-        ])
+        Value::Typed(Arc::new(self))
+    }
+}
+
+impl AsFieldValue for Product {
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Owned(Value::Typed(Arc::new(self.clone())))
     }
 }
 
 impl FromValue for Product {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        Self::try_from(ProductRef::from_value_ref(value)?)
-    }
-}
-
-/// A borrowed view of a [`Product`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
-#[derive(Debug, Clone, Copy)]
-pub struct ProductRef<'a> {
-    object: &'a OrderedMap<String, Value>,
-}
-
-impl<'a> ProductRef<'a> {
-    /// Read the field `id`.
-    pub fn id(self) -> Result<&'a str, Error> {
-        input_field_ref(self.object, "Product", "id")
-    }
-
-    /// Read the field `name`.
-    pub fn name(self) -> Result<&'a str, Error> {
-        input_field_ref(self.object, "Product", "name")
-    }
-
-    /// Read the field `price`.
-    pub fn price(self) -> Result<i32, Error> {
-        input_field(self.object, "Product", "price")
-    }
-
-    /// Not in the schema: carried in the object value as `authorId` for resolvers to read (`Config::extra_field`).
-    pub fn author_id(self) -> Result<&'a str, Error> {
-        input_field_ref(self.object, "Product", "authorId")
-    }
-}
-
-impl<'a> FromValueRef<'a> for ProductRef<'a> {
-    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
-        Ok(Self { object: input_object(value, "Product")? })
-    }
-}
-
-impl<'a> From<ProductRef<'a>> for &'a OrderedMap<String, Value> {
-    fn from(value: ProductRef<'a>) -> Self {
-        value.object
-    }
-}
-
-impl TryFrom<ProductRef<'_>> for Product {
-    type Error = Error;
-
-    fn try_from(value: ProductRef<'_>) -> Result<Self, Error> {
-        let object = value.object;
+        if let Some(v) = value.downcast_ref::<Self>() {
+            return Ok(v.clone());
+        }
+        let object = input_object(value, "Product")?;
         Ok(Self {
             id: input_field(object, "Product", "id")?,
             name: input_field(object, "Product", "name")?,
@@ -508,38 +556,38 @@ impl QueryProductStreamArgs {
 /// Resolvers of `Listing`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait ListingResolvers {
     /// Resolves `Listing.summary: String!`.
-    fn summary(&self, ctx: &Ctx<'_>, parent: ListingRef<'_>) -> Result<String, Error>;
+    fn summary(&self, ctx: &Ctx<'_>, parent: &Listing) -> Result<String, Error>;
 
     /// Resolves `Listing.badge: String!`.
-    fn badge(&self, ctx: &Ctx<'_>, parent: ListingRef<'_>) -> Result<String, Error>;
+    fn badge(&self, ctx: &Ctx<'_>, parent: &Listing) -> Result<String, Error>;
 
     /// Resolves `Listing.author: Author!`.
-    fn author<'a>(
-        &'a self,
+    fn author(
+        &self,
         ctx: &Ctx<'_>,
-        parent: ListingRef<'_>,
-    ) -> impl Future<Output = Result<Author, Error>> + Send + use<'a, Self>;
+        parent: &Listing,
+    ) -> impl Future<Output = Result<Author, Error>> + Send;
 }
 
 /// Resolvers of `Product`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait ProductResolvers {
     /// Resolves `Product.label: String!`.
-    fn label(&self, ctx: &Ctx<'_>, parent: ProductRef<'_>) -> Result<String, Error>;
+    fn label(&self, ctx: &Ctx<'_>, parent: &Product) -> Result<String, Error>;
 
     /// Resolves `Product.author: Author!`.
-    fn author<'a>(
-        &'a self,
+    fn author(
+        &self,
         ctx: &Ctx<'_>,
-        parent: ProductRef<'_>,
-    ) -> impl Future<Output = Result<Author, Error>> + Send + use<'a, Self>;
+        parent: &Product,
+    ) -> impl Future<Output = Result<Author, Error>> + Send;
 
     /// Resolves `Product.related: [Product!]!` as an async list: returns the stream of its items (`Product!`). With `@stream` the first `initialCount` items go in the initial result and each later one in its own payload as the stream produces it; otherwise the stream is collected into the list. An `Err` item ends the list with that field error.
     fn related(
         &self,
         ctx: &Ctx<'_>,
-        parent: ProductRef<'_>,
+        parent: &Product,
         args: ProductRelatedArgs,
-    ) -> impl Future<Output = Result<EventStream<Product>, Error>> + Send;
+    ) -> impl Future<Output = Result<impl Stream<Item: StreamItem<Product>> + Send + use<Self>, Error>> + Send;
 }
 
 /// The reference resolver of entity `Product`: resolves `_entities` representations of it by key. Return `None` for an entity that does not exist.
@@ -575,7 +623,7 @@ pub trait QueryResolvers {
         &self,
         ctx: &Ctx<'_>,
         args: QueryProductStreamArgs,
-    ) -> Result<EventStream<Product>, Error>;
+    ) -> Result<impl Stream<Item: StreamItem<Product>> + Send + use<Self>, Error>;
 }
 
 /// Every resolver trait of the schema: [`register`] takes one value implementing all of them. A missing trait implementation is a compile error at the `register` call naming the trait.
@@ -670,22 +718,19 @@ where
     builder
         .resolver("Listing", "summary", {
             let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.summary(&ctx, ListingRef::from_value_ref(ctx.parent_value())?)
+            move |ctx| resolvers.summary(&ctx, ctx.parent::<Listing>()?)
         })
         .resolver("Listing", "badge", {
             let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.badge(&ctx, ListingRef::from_value_ref(ctx.parent_value())?)
+            move |ctx| resolvers.badge(&ctx, ctx.parent::<Listing>()?)
         })
         .resolver_impl("Listing", "author", {
             struct __Handler<__R>(Arc<__R>);
-            impl<__R: ListingResolvers + Send + Sync + 'static> DetachedAsyncResolver for __Handler<__R> {
+            impl<__R: ListingResolvers + Send + Sync + 'static> AsyncResolver for __Handler<__R> {
                 type Output = Author;
-                fn resolve<'a>(
-                    &'a self,
-                    ctx: &Ctx<'_>,
-                ) -> Result<impl Future<Output = Result<Author, Error>> + Send + use<'a, __R>, Error> {
-                    let parent = ListingRef::from_value_ref(ctx.parent_value())?;
-                    Ok(self.0.author(ctx, parent))
+                async fn resolve(&self, ctx: &Ctx<'_>) -> Result<Author, Error> {
+                    let parent = ctx.parent::<Listing>()?;
+                    self.0.author(ctx, parent).await
                 }
             }
             __Handler(resolvers)
@@ -700,18 +745,15 @@ where
     builder
         .resolver("Product", "label", {
             let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.label(&ctx, ProductRef::from_value_ref(ctx.parent_value())?)
+            move |ctx| resolvers.label(&ctx, ctx.parent::<Product>()?)
         })
         .resolver_impl("Product", "author", {
             struct __Handler<__R>(Arc<__R>);
-            impl<__R: ProductResolvers + Send + Sync + 'static> DetachedAsyncResolver for __Handler<__R> {
+            impl<__R: ProductResolvers + Send + Sync + 'static> AsyncResolver for __Handler<__R> {
                 type Output = Author;
-                fn resolve<'a>(
-                    &'a self,
-                    ctx: &Ctx<'_>,
-                ) -> Result<impl Future<Output = Result<Author, Error>> + Send + use<'a, __R>, Error> {
-                    let parent = ProductRef::from_value_ref(ctx.parent_value())?;
-                    Ok(self.0.author(ctx, parent))
+                async fn resolve(&self, ctx: &Ctx<'_>) -> Result<Author, Error> {
+                    let parent = ctx.parent::<Product>()?;
+                    self.0.author(ctx, parent).await
                 }
             }
             __Handler(Arc::clone(&resolvers))
@@ -719,9 +761,11 @@ where
         .list_stream_impl("Product", "related", {
             struct __Handler<__R>(Arc<__R>);
             impl<__R: ProductResolvers + Send + Sync + 'static> AsyncStreamResolver for __Handler<__R> {
-                type Stream = EventStream<Product>;
-                async fn resolve(&self, ctx: &Ctx<'_>) -> Result<EventStream<Product>, Error> {
-                    let parent = ProductRef::from_value_ref(ctx.parent_value())?;
+                async fn resolve(
+                    &self,
+                    ctx: &Ctx<'_>,
+                ) -> Result<impl Stream<Item: IntoEvent> + Send + use<__R>, Error> {
+                    let parent = ctx.parent::<Product>()?;
                     let args = ProductRelatedArgs::from_ctx(ctx)?;
                     self.0.related(ctx, parent, args).await
                 }

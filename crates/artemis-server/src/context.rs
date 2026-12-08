@@ -27,7 +27,7 @@ use std::task::{Context, Poll};
 
 use artemis_core::{
     BatchDispatcher, BoxFuture, FieldDef, LocalContext, ObjectField, ObjectType, OrderedMap,
-    PathSegment, RequestData, ResolveContext, Schema, Value,
+    OwnedResolveContext, PathSegment, RequestData, ResolveContext, Schema, Value,
 };
 use artemis_dataloader::{BatchLoader, DataLoader};
 use artemis_federation::EntityContext;
@@ -384,6 +384,93 @@ where
         .ok_or_else(|| missing_named_loader::<L>(name))
 }
 
+enum CtxInner<'a> {
+    Borrowed(ResolveContext<'a>),
+    Owned(&'a OwnedResolveContext<'a>),
+}
+
+impl<'a> CtxInner<'a> {
+    #[inline]
+    const fn parent(&self) -> &'a Value {
+        match self {
+            Self::Borrowed(c) => c.parent,
+            Self::Owned(c) => c.parent(),
+        }
+    }
+
+    #[inline]
+    const fn parent_type(&self) -> &'a ObjectType {
+        match self {
+            Self::Borrowed(c) => c.parent_type,
+            Self::Owned(c) => c.parent_type(),
+        }
+    }
+
+    #[inline]
+    const fn field_def(&self) -> &'a FieldDef {
+        match self {
+            Self::Borrowed(c) => c.field_def,
+            Self::Owned(c) => c.field_def(),
+        }
+    }
+
+    #[inline]
+    const fn schema(&self) -> &'a Schema {
+        match self {
+            Self::Borrowed(c) => c.schema,
+            Self::Owned(c) => c.schema(),
+        }
+    }
+
+    #[inline]
+    const fn arguments(&self) -> &'a OrderedMap<String, Value> {
+        match self {
+            Self::Borrowed(c) => c.arguments,
+            Self::Owned(c) => c.arguments(),
+        }
+    }
+
+    #[inline]
+    fn arg(&self, name: &str) -> Option<&'a Value> {
+        match self {
+            Self::Borrowed(c) => c.arg(name),
+            Self::Owned(c) => c.arg(name),
+        }
+    }
+
+    #[inline]
+    const fn data(&self) -> &'a RequestData {
+        match self {
+            Self::Borrowed(c) => c.data,
+            Self::Owned(c) => c.data(),
+        }
+    }
+
+    #[inline]
+    const fn local_context(&self) -> &'a LocalContext {
+        match self {
+            Self::Borrowed(c) => c.local_context,
+            Self::Owned(c) => c.local_context(),
+        }
+    }
+
+    #[inline]
+    fn path(&self) -> &'a [PathSegment] {
+        match self {
+            Self::Borrowed(c) => c.path,
+            Self::Owned(c) => c.path(),
+        }
+    }
+
+    #[inline]
+    fn add_error_at(&self, relative_path: &[PathSegment], error: artemis_core::FieldError) {
+        match self {
+            Self::Borrowed(c) => c.add_error_at(relative_path, error),
+            Self::Owned(c) => c.add_error_at(relative_path, error),
+        }
+    }
+}
+
 /// The context a resolver registered on [`crate::ServerBuilder`] receives.
 ///
 /// It wraps `artemis-core`'s [`ResolveContext`] (reachable with
@@ -408,38 +495,48 @@ where
 /// - **`_named`** (`loader_named`): looks up a loader registered under a string
 ///   name.
 pub struct Ctx<'a> {
-    inner: ResolveContext<'a>,
+    inner: CtxInner<'a>,
     shared: &'a Shared,
 }
 
 impl<'a> Ctx<'a> {
     pub(crate) const fn new(inner: ResolveContext<'a>, shared: &'a Shared) -> Self {
-        Self { inner, shared }
+        Self {
+            inner: CtxInner::Borrowed(inner),
+            shared,
+        }
+    }
+
+    pub(crate) const fn from_owned(inner: &'a OwnedResolveContext<'a>, shared: &'a Shared) -> Self {
+        Self {
+            inner: CtxInner::Owned(inner),
+            shared,
+        }
     }
 
     /// The parent object's raw [`Value`] (`Value::Null` for root fields).
     #[inline]
-    pub fn parent_value(&self) -> &'a Value {
-        self.inner.parent
+    pub const fn parent_value(&self) -> &'a Value {
+        self.inner.parent()
     }
 
     /// A field of the parent object value as a raw [`Value`].
     #[inline]
     pub fn parent_field_value(&self, name: &str) -> Option<&'a Value> {
-        self.inner.parent.as_object().and_then(|o| o.get(name))
+        self.inner.parent().as_object().and_then(|o| o.get(name))
     }
 
     /// A field of the parent object value converted to `T`. Works on both raw
     /// `Value::Object` parents and typed [`artemis_core::TypedObject`] parents.
     #[inline]
     pub fn parent_field<T: FromValue>(&self, name: &str) -> Result<T, Error> {
-        match self.inner.parent {
+        match self.inner.parent() {
             Value::Object(o) => match o.get(name) {
                 Some(v) => T::from_value(v),
                 None => T::absent().ok_or_else(|| {
                     missing_parent_field(
-                        &self.inner.parent_type.name,
-                        &self.inner.field_def.name,
+                        &self.inner.parent_type().name,
+                        &self.inner.field_def().name,
                         name,
                     )
                 }),
@@ -449,16 +546,16 @@ impl<'a> Ctx<'a> {
                 Some(other) => T::from_value(&other.into_value()),
                 None => T::absent().ok_or_else(|| {
                     missing_parent_field(
-                        &self.inner.parent_type.name,
-                        &self.inner.field_def.name,
+                        &self.inner.parent_type().name,
+                        &self.inner.field_def().name,
                         name,
                     )
                 }),
             },
             _ => T::absent().ok_or_else(|| {
                 missing_parent_field(
-                    &self.inner.parent_type.name,
-                    &self.inner.field_def.name,
+                    &self.inner.parent_type().name,
+                    &self.inner.field_def().name,
                     name,
                 )
             }),
@@ -470,13 +567,13 @@ impl<'a> Ctx<'a> {
     /// [`artemis_core::TypedObject`] parents.
     #[inline]
     pub fn parent_field_ref<T: FromValueRef<'a>>(&self, name: &str) -> Result<T, Error> {
-        match self.inner.parent {
+        match self.inner.parent() {
             Value::Object(o) => match o.get(name) {
                 Some(v) => T::from_value_ref(v),
                 None => T::absent().ok_or_else(|| {
                     missing_parent_field(
-                        &self.inner.parent_type.name,
-                        &self.inner.field_def.name,
+                        &self.inner.parent_type().name,
+                        &self.inner.field_def().name,
                         name,
                     )
                 }),
@@ -485,16 +582,16 @@ impl<'a> Ctx<'a> {
                 Some(field) => T::from_object_field(field),
                 None => T::absent().ok_or_else(|| {
                     missing_parent_field(
-                        &self.inner.parent_type.name,
-                        &self.inner.field_def.name,
+                        &self.inner.parent_type().name,
+                        &self.inner.field_def().name,
                         name,
                     )
                 }),
             },
             _ => T::absent().ok_or_else(|| {
                 missing_parent_field(
-                    &self.inner.parent_type.name,
-                    &self.inner.field_def.name,
+                    &self.inner.parent_type().name,
+                    &self.inner.field_def().name,
                     name,
                 )
             }),
@@ -509,11 +606,11 @@ impl<'a> Ctx<'a> {
     /// `#[derive(SimpleObject)]`), and returns an internal error otherwise.
     #[inline]
     pub fn parent<T: Send + Sync + 'static>(&self) -> Result<&'a T, Error> {
-        self.inner.parent.downcast_ref::<T>().ok_or_else(|| {
+        self.inner.parent().downcast_ref::<T>().ok_or_else(|| {
             wrong_parent_type::<T>(
-                &self.inner.parent_type.name,
-                &self.inner.field_def.name,
-                self.inner.parent,
+                &self.inner.parent_type().name,
+                &self.inner.field_def().name,
+                self.inner.parent(),
             )
         })
     }
@@ -522,11 +619,11 @@ impl<'a> Ctx<'a> {
     /// without cloning `T` (for moving into an `async move` block).
     #[inline]
     pub fn parent_arc<T: Send + Sync + 'static>(&self) -> Result<Arc<T>, Error> {
-        self.inner.parent.downcast_arc::<T>().ok_or_else(|| {
+        self.inner.parent().downcast_arc::<T>().ok_or_else(|| {
             wrong_parent_type::<T>(
-                &self.inner.parent_type.name,
-                &self.inner.field_def.name,
-                self.inner.parent,
+                &self.inner.parent_type().name,
+                &self.inner.field_def().name,
+                self.inner.parent(),
             )
         })
     }
@@ -558,8 +655,8 @@ impl<'a> Ctx<'a> {
 
     /// All coerced arguments.
     #[inline]
-    pub fn args(&self) -> &'a OrderedMap<String, Value> {
-        self.inner.arguments
+    pub const fn args(&self) -> &'a OrderedMap<String, Value> {
+        self.inner.arguments()
     }
 
     /// An injected value of type `T`: request data first, then application
@@ -572,14 +669,14 @@ impl<'a> Ctx<'a> {
     /// Like [`Ctx::data`], returning `None` when absent.
     #[inline]
     pub fn data_opt<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
-        lookup::<T>(self.inner.data, &self.shared.app)
+        lookup::<T>(self.inner.data(), &self.shared.app)
     }
 
     /// An injected value as a shared `Arc<T>` (for moving into an async
     /// block).
     #[inline]
     pub fn data_arc<T: Send + Sync + 'static>(&self) -> Result<Arc<T>, Error> {
-        lookup_arc::<T>(self.inner.data, &self.shared.app).ok_or_else(missing_data::<T>)
+        lookup_arc::<T>(self.inner.data(), &self.shared.app).ok_or_else(missing_data::<T>)
     }
 
     /// A subtree-scoped local context value of type `T`, inherited from an
@@ -593,20 +690,23 @@ impl<'a> Ctx<'a> {
     /// Like [`Ctx::local`], returning `None` when absent.
     #[inline]
     pub fn local_opt<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
-        self.inner.local::<T>()
+        self.inner.local_context().get::<T>()
     }
 
     /// A subtree-scoped local context value as a shared `Arc<T>` (for moving
     /// into an async block).
     #[inline]
     pub fn local_arc<T: Send + Sync + 'static>(&self) -> Result<Arc<T>, Error> {
-        self.inner.local_arc::<T>().ok_or_else(missing_local::<T>)
+        self.inner
+            .local_context()
+            .get_arc::<T>()
+            .ok_or_else(missing_local::<T>)
     }
 
     /// The full subtree-scoped [`LocalContext`] inherited by this field.
     #[inline]
     pub const fn local_context(&self) -> &'a LocalContext {
-        self.inner.local_context
+        self.inner.local_context()
     }
 
     /// This request's dataloader for `L` (a cheap handle that can move into
@@ -623,7 +723,7 @@ impl<'a> Ctx<'a> {
     where
         L: BatchLoader + 'static,
     {
-        loader_of(self.inner.data, self.shared)
+        loader_of(self.inner.data(), self.shared)
     }
 
     /// This request's dataloader registered under `name`.
@@ -632,17 +732,18 @@ impl<'a> Ctx<'a> {
     where
         L: BatchLoader + 'static,
     {
-        named_loader_of(self.inner.data, self.shared, name)
+        named_loader_of(self.inner.data(), self.shared, name)
     }
 
     /// The request's `extensions` map (from the GraphQL-over-HTTP body).
     #[inline]
     pub fn request_extensions(&self) -> Option<&'a OrderedMap<String, Value>> {
-        if let Some(ext) = self.inner.data.get::<RequestExtensions>() {
+        let data = self.inner.data();
+        if let Some(ext) = data.get::<RequestExtensions>() {
             return Some(&ext.0);
         }
         Some(
-            scope(self.inner.data)
+            scope(data)
                 .and_then(|s| s.extensions.as_deref())
                 .unwrap_or(&EMPTY_EXTENSIONS),
         )
@@ -650,26 +751,26 @@ impl<'a> Ctx<'a> {
 
     /// The field being resolved.
     #[inline]
-    pub fn field(&self) -> &'a FieldDef {
-        self.inner.field_def
+    pub const fn field(&self) -> &'a FieldDef {
+        self.inner.field_def()
     }
 
     /// The object type the field belongs to.
     #[inline]
-    pub fn parent_type(&self) -> &'a ObjectType {
-        self.inner.parent_type
+    pub const fn parent_type(&self) -> &'a ObjectType {
+        self.inner.parent_type()
     }
 
     /// The executable schema.
     #[inline]
-    pub fn schema(&self) -> &'a Schema {
-        self.inner.schema
+    pub const fn schema(&self) -> &'a Schema {
+        self.inner.schema()
     }
 
     /// The response path of this field.
     #[inline]
     pub fn path(&self) -> &'a [PathSegment] {
-        self.inner.path
+        self.inner.path()
     }
 
     /// Report an additional error below this field (e.g. for one item of a
@@ -681,8 +782,26 @@ impl<'a> Ctx<'a> {
 
     /// The underlying `artemis-core` context.
     #[inline]
-    pub const fn resolve_context(&self) -> &ResolveContext<'a> {
-        &self.inner
+    pub fn resolve_context(&self) -> ResolveContext<'_> {
+        match &self.inner {
+            CtxInner::Borrowed(c) => ResolveContext {
+                schema: c.schema,
+                parent: c.parent,
+                parent_type: c.parent_type,
+                field_def: c.field_def,
+                field_node: c.field_node,
+                field_nodes: c.field_nodes,
+                arguments: c.arguments,
+                variables: c.variables,
+                path: c.path,
+                data: c.data,
+                local_context: c.local_context,
+                operation: c.operation,
+                fragments: c.fragments,
+                errors: c.errors,
+            },
+            CtxInner::Owned(c) => c.as_resolve_context(),
+        }
     }
 }
 

@@ -8,16 +8,14 @@
 //!   an alias per custom scalar or mapped type — with `Option` for
 //!   nullable types, `Vec` for lists, descriptions as doc comments,
 //!   `@deprecated` as `#[deprecated]`, input defaults applied, `Box` where
-//!   types are recursive, and conversions to and from `artemis_server`'s
-//!   `Value` (`FromValue`/`IntoValue`);
-//! - a borrowed `{Type}Ref<'_>` view per object type, which resolver
-//!   methods receive as their parent: it reads fields from the parent value
-//!   on demand (`TryFrom` gives the owned struct);
+//!   types are recursive, and `artemis_server` conversions (`TypedObject` +
+//!   `IntoValue` for objects, `FromValue` / `IntoValue` for inputs and enums);
 //! - an argument struct per field with arguments, and a key type per
 //!   federation entity (an enum when it has several `@key`s);
 //! - a `{Type}Resolvers` trait per type whose fields need code, with a
-//!   typed method per such field (a list field configured with
-//!   [`Config::list_stream`] returns a stream of items), and a
+//!   typed method per such field receiving `parent: &{Type}` directly via
+//!   `Ctx::parent::<{Type}>()` (and a list field configured with
+//!   [`Config::list_stream`] returning an unboxed stream of items), and a
 //!   `{Type}Entity` trait per entity
 //!   with a typed reference resolver — **a missing method, or one with the
 //!   wrong argument, parent or return type, does not compile**;
@@ -112,7 +110,7 @@
 //! }
 //!
 //! pub trait BookResolvers {
-//!     fn title(&self, ctx: &Ctx<'_>, parent: BookRef<'_>, args: BookTitleArgs) -> Result<String, Error>;
+//!     fn title(&self, ctx: &Ctx<'_>, parent: &Book, args: BookTitleArgs) -> Result<String, Error>;
 //! }
 //!
 //! pub trait QueryResolvers {
@@ -124,7 +122,7 @@
 //! pub fn register<R: Resolvers>(resolvers: R) -> impl Registration { .. }
 //! ```
 //!
-//! `Book.id` is a struct field, served from the parent value by the
+//! `Book.id` is a struct field, served from the parent `TypedObject` by the
 //! executor's default property resolver; `Book.title` takes arguments, so
 //! it is a trait method. You implement the traits on one type and
 //! register it:
@@ -140,8 +138,8 @@
 //! }
 //!
 //! impl schema::BookResolvers for Library {
-//!     fn title(&self, ctx: &Ctx<'_>, parent: schema::BookRef<'_>, args: schema::BookTitleArgs) -> Result<String, Error> {
-//!         let title = ctx.data::<Shelf>()?.title(parent.id()?);
+//!     fn title(&self, ctx: &Ctx<'_>, parent: &schema::Book, args: schema::BookTitleArgs) -> Result<String, Error> {
+//!         let title = ctx.data::<Shelf>()?.title(&parent.id);
 //!         Ok(if args.upper == Some(true) { title.to_uppercase() } else { title })
 //!     }
 //! }
@@ -175,14 +173,14 @@
 //! ## Subscription fields
 //!
 //! A field of the subscription root is a method too, but it subscribes
-//! rather than resolves: it returns the field's source stream,
-//! `Result<EventStream<T>, Error>` (or `impl Future<Output =
-//! Result<EventStream<T>, Error>> + Send`, implemented as `async fn`,
-//! when async), where `T` is the field's type and
-//! `artemis_server::EventStream<T>` is a boxed `Stream` of `Result<T,
-//! Error>` events. It is registered with `ServerBuilder::subscription`
-//! (or `subscription_impl`), and each event is executed against the
-//! subscription's selection set as the field's value.
+//! rather than resolves: it returns the field's source stream as an unboxed
+//! RPITIT stream, `Result<impl Stream<Item: StreamItem<T>> + Send + use<Self>, Error>`
+//! (or `impl Future<Output = Result<impl Stream<Item: StreamItem<T>> + Send + use<Self>, Error>> + Send`,
+//! implemented as `async fn`, when async), where `T` is the field's type and
+//! items can be either `T` directly (infallible) or `Result<T, E>` (fallible,
+//! where an `Err` item ends the subscription). It is registered with
+//! `ServerBuilder::subscription` (or `subscription_impl`), and each event is
+//! executed against the subscription's selection set as the field's value.
 //!
 //! [`Config::subscription_event`] adds the optional per-event step: the
 //! stream then carries source events of a Rust type you name (a generated
@@ -198,7 +196,7 @@
 //! // Config::new().subscription_event("Subscription.stockChanged", "crate::StockEvent")
 //! pub trait SubscriptionResolvers {
 //!     fn stock_changed(&self, ctx: &Ctx<'_>, args: SubscriptionStockChangedArgs)
-//!         -> Result<EventStream<crate::StockEvent>, Error>;
+//!         -> Result<impl Stream<Item: StreamItem<crate::StockEvent>> + Send + use<Self>, Error>;
 //!     fn stock_changed_event(&self, ctx: &Ctx<'_>, event: crate::StockEvent,
 //!         args: SubscriptionStockChangedArgs) -> Result<Product, Error>;
 //! }
@@ -207,13 +205,14 @@
 //! ## Async lists
 //!
 //! [`Config::list_stream`] (or [`Config::list_stream_async`]) makes a list
-//! field's method return a stream of the list's items rather than the
-//! list: `Result<EventStream<Item>, Error>` (or `impl Future<Output =
-//! Result<EventStream<Item>, Error>> + Send`, implemented as `async fn`),
-//! where `Item` is the item type (`[Product!]!` streams `Product`,
-//! `[String]` streams `Option<String>`). It is registered with
-//! `ServerBuilder::resolver` (or `list_stream_impl` when async): with `@stream` the
-//! server sends each item as the stream produces it, and otherwise
+//! field's method return an unboxed stream of the list's items rather than the
+//! list: `Result<impl Stream<Item: StreamItem<Item>> + Send + use<Self>, Error>`
+//! (or `impl Future<Output = Result<impl Stream<Item: StreamItem<Item>> + Send + use<Self>, Error>> + Send`,
+//! implemented as `async fn`), where `Item` is the item type (`[Product!]!`
+//! streams `Product`, `[String]` streams `Option<String>`), accepting either
+//! infallible `Item` values or `Result<Item, E>` items. It is registered with
+//! `ServerBuilder::resolver` (or `list_stream_impl` when async): with `@stream`
+//! the server sends each item as the stream produces it, and otherwise
 //! collects the stream into the list. An `Err` item ends the list with
 //! that field error. The option on a field that is not a list, or on a
 //! subscription root field, is a generator error located in the SDL.
@@ -222,31 +221,24 @@
 //! // Config::new().list_stream("Query.products")
 //! pub trait QueryResolvers {
 //!     fn products(&self, ctx: &Ctx<'_>, args: QueryProductsArgs)
-//!         -> Result<EventStream<Product>, Error>;
+//!         -> Result<impl Stream<Item: StreamItem<Product>> + Send + use<Self>, Error>;
 //! }
 //! ```
 //!
 //! ## Async methods
 //!
-//! Async trait methods use return-position `impl Future<Output = Result<T,
-//! Error>> + Send` — no `Box::pin` and no boxed future alias in user code:
-//!
-//! - **Root fields** (`Query`, `Mutation`, `Subscription` subscribe and
-//!   event methods), **federation entities** ([`Config::entity_async`]),
-//!   and **async list streams** ([`Config::list_stream_async`]) return
-//!   `impl Future<Output = Result<T, Error>> + Send`. Implement them as
-//!   plain `async fn`: the future can borrow `&self`, `&Ctx<'_>` (or
-//!   `&EntityCtx<'_>`), and `parent` across `.await` without hoisting.
-//! - **Non-root object field resolvers** ([`Config::resolve_async`] on a
-//!   non-root type) return `impl Future<Output = Result<T, Error>> + Send +
-//!   use<'a, Self>` with `&'a self`. The executor compacts each parent
-//!   object in place on its zero-clone detached fast path
-//!   (`FieldResolver::resolve_detached_borrowed`), so the future cannot
-//!   borrow `ctx` or the borrowed `{Type}Ref<'_>` parent across `.await`
-//!   without cloning the parent object on every list element. Extract what
-//!   the future needs from `ctx` and `parent` before `async move { .. }`;
-//!   `&self` can still be borrowed across `.await`, and there is no
-//!   hand-written `Box::pin`.
+//! Every async trait method — root fields (`Query`, `Mutation`,
+//! `Subscription` subscribe and event methods), non-root object fields
+//! receiving `parent: &T`, federation entities ([`Config::entity_async`]),
+//! and async list streams ([`Config::list_stream_async`]) — uses
+//! return-position `impl Future<Output = Result<T, Error>> + Send`.
+//! Implement them as plain `async fn`: the future can borrow `&self`,
+//! `&Ctx<'_>` (or `&EntityCtx<'_>`), and `parent: &T` across `.await`
+//! without `Box::pin`, `use<'a>`, or hoisting lookups out before an
+//! `async move`. Both generated object structs and `Config::map_type`
+//! structs are carried behind `Value::Typed(Arc<dyn TypedObject>)`, so the
+//! executor clones only the `Arc` (zero heap allocations) and stays on its
+//! single-box detached list-join path via `FieldResolver::resolve_owned`.
 //!
 //! ## Names
 //!
@@ -299,8 +291,8 @@
 //!     )
 //!     .render()?;
 //! assert!(code.contains("pub struct Book {"));
-//! assert!(code.contains("pub struct BookRef<'a> {"));
-//! assert!(code.contains("parent: BookRef<'_>,"));
+//! assert!(code.contains("impl TypedObject for Book {"));
+//! assert!(code.contains("parent: &Book,"));
 //! assert!(code.contains("pub fn register<R: Resolvers>(resolvers: R) -> impl Registration {"));
 //! # Ok::<(), artemis_codegenerator::CodegenError>(())
 //! ```

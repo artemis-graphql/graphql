@@ -18,11 +18,12 @@
     unreachable_pub,
 )]
 
+use std::any::Any;
 use std::future::Future;
 use std::sync::Arc;
 use artemis_server::{
-    Ctx, DetachedAsyncResolver, FromValue, FromValueRef, IntoValue, OrderedMap, Registration,
-    ServerBuilder, codes, enum_value, input_field, input_field_or_else, input_field_ref,
+    AsFieldValue, AsyncResolver, Ctx, FromValue, IntoValue, ObjectField, OrderedMap, Registration,
+    ServerBuilder, TakeFieldValue, TypedObject, codes, enum_value, input_field, input_field_or_else,
     input_object, unknown_enum_value,
 };
 
@@ -74,6 +75,18 @@ impl FromValue for Kind {
 impl IntoValue for Kind {
     fn into_value(self) -> ::artemis_server::Value {
         ::artemis_server::Value::Enum(self.graphql_name().to_owned())
+    }
+}
+
+impl AsFieldValue for Kind {
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Enum(self.graphql_name())
+    }
+}
+
+impl TakeFieldValue for Kind {
+    fn take_field_value(&mut self) -> ::artemis_server::Value {
+        (*self).into_value()
     }
 }
 
@@ -314,14 +327,61 @@ pub struct Error {
     pub message: String,
 }
 
+impl TypedObject for Error {
+    fn type_name(&self) -> &'static str {
+        "Error"
+    }
+
+    fn field(&self, name: &str) -> ::core::option::Option<ObjectField<'_>> {
+        match name {
+            "message" => Some(AsFieldValue::as_field_value(&self.message)),
+            _ => None,
+        }
+    }
+
+    fn take_field(&mut self, name: &str) -> ::core::option::Option<::artemis_server::Value> {
+        match name {
+            "message" => Some(TakeFieldValue::take_field_value(&mut self.message)),
+            _ => None,
+        }
+    }
+
+    fn to_value_object(&self) -> OrderedMap<String, ::artemis_server::Value> {
+        let mut map = OrderedMap::with_capacity(1);
+        map.insert(String::from("message"), AsFieldValue::as_field_value(&self.message).into_value());
+        map
+    }
+
+    fn clone_arc(&self) -> ::core::option::Option<Arc<dyn TypedObject>> {
+        Some(Arc::new(self.clone()))
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
 impl IntoValue for Error {
     fn into_value(self) -> ::artemis_server::Value {
-        ::artemis_server::Value::object_unique([("message", self.message.into_value())])
+        ::artemis_server::Value::Typed(Arc::new(self))
+    }
+}
+
+impl AsFieldValue for Error {
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Owned(::artemis_server::Value::Typed(Arc::new(self.clone())))
     }
 }
 
 impl FromValue for Error {
     fn from_value(value: &::artemis_server::Value) -> Result<Self, ::artemis_server::Error> {
+        if let Some(v) = value.downcast_ref::<Self>() {
+            return Ok(v.clone());
+        }
         let object = input_object(value, "Error")?;
         Ok(Self {
             message: input_field(object, "Error", "message")?,
@@ -359,26 +419,91 @@ pub struct Keywords {
     pub foo_bar_2: ::core::option::Option<i32>,
 }
 
+impl TypedObject for Keywords {
+    fn type_name(&self) -> &'static str {
+        "Keywords"
+    }
+
+    fn field(&self, name: &str) -> ::core::option::Option<ObjectField<'_>> {
+        match name {
+            "type" => Some(AsFieldValue::as_field_value(&self.r#type)),
+            "fn" => Some(AsFieldValue::as_field_value(&self.r#fn)),
+            "crate" => Some(AsFieldValue::as_field_value(&self.crate_)),
+            "self" => Some(AsFieldValue::as_field_value(&self.self_)),
+            "Self" => Some(AsFieldValue::as_field_value(&self.self_2)),
+            "super" => Some(AsFieldValue::as_field_value(&self.super_)),
+            "gen" => Some(AsFieldValue::as_field_value(&self.r#gen)),
+            "async" => Some(AsFieldValue::as_field_value(&self.r#async)),
+            "_private" => Some(AsFieldValue::as_field_value(&self.private)),
+            "fooBar" => Some(AsFieldValue::as_field_value(&self.foo_bar)),
+            "foo_bar" => Some(AsFieldValue::as_field_value(&self.foo_bar_2)),
+            _ => None,
+        }
+    }
+
+    fn take_field(&mut self, name: &str) -> ::core::option::Option<::artemis_server::Value> {
+        match name {
+            "type" => Some(TakeFieldValue::take_field_value(&mut self.r#type)),
+            "fn" => Some(TakeFieldValue::take_field_value(&mut self.r#fn)),
+            "crate" => Some(TakeFieldValue::take_field_value(&mut self.crate_)),
+            "self" => Some(TakeFieldValue::take_field_value(&mut self.self_)),
+            "Self" => Some(TakeFieldValue::take_field_value(&mut self.self_2)),
+            "super" => Some(TakeFieldValue::take_field_value(&mut self.super_)),
+            "gen" => Some(TakeFieldValue::take_field_value(&mut self.r#gen)),
+            "async" => Some(TakeFieldValue::take_field_value(&mut self.r#async)),
+            "_private" => Some(TakeFieldValue::take_field_value(&mut self.private)),
+            "fooBar" => Some(TakeFieldValue::take_field_value(&mut self.foo_bar)),
+            "foo_bar" => Some(TakeFieldValue::take_field_value(&mut self.foo_bar_2)),
+            _ => None,
+        }
+    }
+
+    fn to_value_object(&self) -> OrderedMap<String, ::artemis_server::Value> {
+        let mut map = OrderedMap::with_capacity(11);
+        map.insert(String::from("type"), AsFieldValue::as_field_value(&self.r#type).into_value());
+        map.insert(String::from("fn"), AsFieldValue::as_field_value(&self.r#fn).into_value());
+        map.insert(String::from("crate"), AsFieldValue::as_field_value(&self.crate_).into_value());
+        map.insert(String::from("self"), AsFieldValue::as_field_value(&self.self_).into_value());
+        map.insert(String::from("Self"), AsFieldValue::as_field_value(&self.self_2).into_value());
+        map.insert(String::from("super"), AsFieldValue::as_field_value(&self.super_).into_value());
+        map.insert(String::from("gen"), AsFieldValue::as_field_value(&self.r#gen).into_value());
+        map.insert(String::from("async"), AsFieldValue::as_field_value(&self.r#async).into_value());
+        map.insert(String::from("_private"), AsFieldValue::as_field_value(&self.private).into_value());
+        map.insert(String::from("fooBar"), AsFieldValue::as_field_value(&self.foo_bar).into_value());
+        map.insert(String::from("foo_bar"), AsFieldValue::as_field_value(&self.foo_bar_2).into_value());
+        map
+    }
+
+    fn clone_arc(&self) -> ::core::option::Option<Arc<dyn TypedObject>> {
+        Some(Arc::new(self.clone()))
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
 impl IntoValue for Keywords {
     fn into_value(self) -> ::artemis_server::Value {
-        ::artemis_server::Value::object_unique([
-            ("type", self.r#type.into_value()),
-            ("fn", self.r#fn.into_value()),
-            ("crate", self.crate_.into_value()),
-            ("self", self.self_.into_value()),
-            ("Self", self.self_2.into_value()),
-            ("super", self.super_.into_value()),
-            ("gen", self.r#gen.into_value()),
-            ("async", self.r#async.into_value()),
-            ("_private", self.private.into_value()),
-            ("fooBar", self.foo_bar.into_value()),
-            ("foo_bar", self.foo_bar_2.into_value()),
-        ])
+        ::artemis_server::Value::Typed(Arc::new(self))
+    }
+}
+
+impl AsFieldValue for Keywords {
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Owned(::artemis_server::Value::Typed(Arc::new(self.clone())))
     }
 }
 
 impl FromValue for Keywords {
     fn from_value(value: &::artemis_server::Value) -> Result<Self, ::artemis_server::Error> {
+        if let Some(v) = value.downcast_ref::<Self>() {
+            return Ok(v.clone());
+        }
         let object = input_object(value, "Keywords")?;
         Ok(Self {
             r#type: input_field(object, "Keywords", "type")?,
@@ -405,14 +530,61 @@ pub struct Option {
     pub some: ::core::option::Option<String>,
 }
 
+impl TypedObject for Option {
+    fn type_name(&self) -> &'static str {
+        "Option"
+    }
+
+    fn field(&self, name: &str) -> ::core::option::Option<ObjectField<'_>> {
+        match name {
+            "some" => Some(AsFieldValue::as_field_value(&self.some)),
+            _ => None,
+        }
+    }
+
+    fn take_field(&mut self, name: &str) -> ::core::option::Option<::artemis_server::Value> {
+        match name {
+            "some" => Some(TakeFieldValue::take_field_value(&mut self.some)),
+            _ => None,
+        }
+    }
+
+    fn to_value_object(&self) -> OrderedMap<String, ::artemis_server::Value> {
+        let mut map = OrderedMap::with_capacity(1);
+        map.insert(String::from("some"), AsFieldValue::as_field_value(&self.some).into_value());
+        map
+    }
+
+    fn clone_arc(&self) -> ::core::option::Option<Arc<dyn TypedObject>> {
+        Some(Arc::new(self.clone()))
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
 impl IntoValue for Option {
     fn into_value(self) -> ::artemis_server::Value {
-        ::artemis_server::Value::object_unique([("some", self.some.into_value())])
+        ::artemis_server::Value::Typed(Arc::new(self))
+    }
+}
+
+impl AsFieldValue for Option {
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Owned(::artemis_server::Value::Typed(Arc::new(self.clone())))
     }
 }
 
 impl FromValue for Option {
     fn from_value(value: &::artemis_server::Value) -> Result<Self, ::artemis_server::Error> {
+        if let Some(v) = value.downcast_ref::<Self>() {
+            return Ok(v.clone());
+        }
         let object = input_object(value, "Option")?;
         Ok(Self {
             some: input_field(object, "Option", "some")?,
@@ -438,21 +610,82 @@ pub struct Person {
 }
 
 #[allow(deprecated)]
-impl IntoValue for Person {
-    fn into_value(self) -> ::artemis_server::Value {
-        ::artemis_server::Value::object_unique([
-            ("id", self.id.into_value()),
-            ("name", self.name.into_value()),
-            ("bestFriend", self.best_friend.into_value()),
-            ("partner", self.partner.into_value()),
-            ("oldName", self.old_name.into_value()),
-        ])
+impl TypedObject for Person {
+    fn type_name(&self) -> &'static str {
+        "Person"
+    }
+
+    fn field(&self, name: &str) -> ::core::option::Option<ObjectField<'_>> {
+        match name {
+            "id" => Some(AsFieldValue::as_field_value(&self.id)),
+            "name" => Some(AsFieldValue::as_field_value(&self.name)),
+            "bestFriend" => Some(AsFieldValue::as_field_value(&self.best_friend)),
+            "partner" => Some(AsFieldValue::as_field_value(&self.partner)),
+            "oldName" => Some(AsFieldValue::as_field_value(&self.old_name)),
+            _ => None,
+        }
+    }
+
+    fn take_field(&mut self, name: &str) -> ::core::option::Option<::artemis_server::Value> {
+        match name {
+            "id" => Some(TakeFieldValue::take_field_value(&mut self.id)),
+            "name" => Some(TakeFieldValue::take_field_value(&mut self.name)),
+            "bestFriend" => Some(TakeFieldValue::take_field_value(&mut self.best_friend)),
+            "partner" => Some(TakeFieldValue::take_field_value(&mut self.partner)),
+            "oldName" => Some(TakeFieldValue::take_field_value(&mut self.old_name)),
+            _ => None,
+        }
+    }
+
+    fn to_value_object(&self) -> OrderedMap<String, ::artemis_server::Value> {
+        let mut map = OrderedMap::with_capacity(5);
+        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
+        map.insert(String::from("name"), AsFieldValue::as_field_value(&self.name).into_value());
+        map.insert(String::from("bestFriend"), AsFieldValue::as_field_value(&self.best_friend).into_value());
+        map.insert(String::from("partner"), AsFieldValue::as_field_value(&self.partner).into_value());
+        map.insert(String::from("oldName"), AsFieldValue::as_field_value(&self.old_name).into_value());
+        map
+    }
+
+    fn clone_arc(&self) -> ::core::option::Option<Arc<dyn TypedObject>> {
+        Some(Arc::new(self.clone()))
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
     }
 }
 
+impl IntoValue for Person {
+    fn into_value(self) -> ::artemis_server::Value {
+        ::artemis_server::Value::Typed(Arc::new(self))
+    }
+}
+
+impl AsFieldValue for Person {
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Owned(::artemis_server::Value::Typed(Arc::new(self.clone())))
+    }
+}
+
+#[allow(deprecated)]
 impl FromValue for Person {
     fn from_value(value: &::artemis_server::Value) -> Result<Self, ::artemis_server::Error> {
-        Self::try_from(PersonRef::from_value_ref(value)?)
+        if let Some(v) = value.downcast_ref::<Self>() {
+            return Ok(v.clone());
+        }
+        let object = input_object(value, "Person")?;
+        Ok(Self {
+            id: input_field(object, "Person", "id")?,
+            name: input_field(object, "Person", "name")?,
+            best_friend: input_field(object, "Person", "bestFriend")?,
+            partner: input_field(object, "Person", "partner")?,
+            old_name: input_field(object, "Person", "oldName")?,
+        })
     }
 }
 
@@ -468,69 +701,6 @@ impl FromValue for Box<Person> {
     }
 }
 
-/// A borrowed view of a [`Person`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
-#[derive(Debug, Clone, Copy)]
-pub struct PersonRef<'a> {
-    object: &'a OrderedMap<String, ::artemis_server::Value>,
-}
-
-#[allow(deprecated)]
-impl<'a> PersonRef<'a> {
-    /// Read the field `id`.
-    pub fn id(self) -> Result<&'a str, ::artemis_server::Error> {
-        input_field_ref(self.object, "Person", "id")
-    }
-
-    /// Read the field `name`.
-    pub fn name(self) -> Result<&'a str, ::artemis_server::Error> {
-        input_field_ref(self.object, "Person", "name")
-    }
-
-    /// Read the field `bestFriend`.
-    pub fn best_friend(self) -> Result<::core::option::Option<Box<Person>>, ::artemis_server::Error> {
-        input_field(self.object, "Person", "bestFriend")
-    }
-
-    /// Read the field `partner`.
-    pub fn partner(self) -> Result<::core::option::Option<Box<Named>>, ::artemis_server::Error> {
-        input_field(self.object, "Person", "partner")
-    }
-
-    /// Read the field `oldName`.
-    #[deprecated(note = "Use `name`.")]
-    pub fn old_name(self) -> Result<::core::option::Option<&'a str>, ::artemis_server::Error> {
-        input_field_ref(self.object, "Person", "oldName")
-    }
-}
-
-impl<'a> FromValueRef<'a> for PersonRef<'a> {
-    fn from_value_ref(value: &'a ::artemis_server::Value) -> Result<Self, ::artemis_server::Error> {
-        Ok(Self { object: input_object(value, "Person")? })
-    }
-}
-
-impl<'a> From<PersonRef<'a>> for &'a OrderedMap<String, ::artemis_server::Value> {
-    fn from(value: PersonRef<'a>) -> Self {
-        value.object
-    }
-}
-
-#[allow(deprecated)]
-impl TryFrom<PersonRef<'_>> for Person {
-    type Error = ::artemis_server::Error;
-
-    fn try_from(value: PersonRef<'_>) -> Result<Self, ::artemis_server::Error> {
-        let object = value.object;
-        Ok(Self {
-            id: input_field(object, "Person", "id")?,
-            name: input_field(object, "Person", "name")?,
-            best_friend: input_field(object, "Person", "bestFriend")?,
-            partner: input_field(object, "Person", "partner")?,
-            old_name: input_field(object, "Person", "oldName")?,
-        })
-    }
-}
-
 /// The GraphQL object type `Robot`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Robot {
@@ -540,17 +710,64 @@ pub struct Robot {
     pub model: ::core::option::Option<String>,
 }
 
+impl TypedObject for Robot {
+    fn type_name(&self) -> &'static str {
+        "Robot"
+    }
+
+    fn field(&self, name: &str) -> ::core::option::Option<ObjectField<'_>> {
+        match name {
+            "id" => Some(AsFieldValue::as_field_value(&self.id)),
+            "model" => Some(AsFieldValue::as_field_value(&self.model)),
+            _ => None,
+        }
+    }
+
+    fn take_field(&mut self, name: &str) -> ::core::option::Option<::artemis_server::Value> {
+        match name {
+            "id" => Some(TakeFieldValue::take_field_value(&mut self.id)),
+            "model" => Some(TakeFieldValue::take_field_value(&mut self.model)),
+            _ => None,
+        }
+    }
+
+    fn to_value_object(&self) -> OrderedMap<String, ::artemis_server::Value> {
+        let mut map = OrderedMap::with_capacity(2);
+        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
+        map.insert(String::from("model"), AsFieldValue::as_field_value(&self.model).into_value());
+        map
+    }
+
+    fn clone_arc(&self) -> ::core::option::Option<Arc<dyn TypedObject>> {
+        Some(Arc::new(self.clone()))
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
 impl IntoValue for Robot {
     fn into_value(self) -> ::artemis_server::Value {
-        ::artemis_server::Value::object_unique([
-            ("id", self.id.into_value()),
-            ("model", self.model.into_value()),
-        ])
+        ::artemis_server::Value::Typed(Arc::new(self))
+    }
+}
+
+impl AsFieldValue for Robot {
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Owned(::artemis_server::Value::Typed(Arc::new(self.clone())))
     }
 }
 
 impl FromValue for Robot {
     fn from_value(value: &::artemis_server::Value) -> Result<Self, ::artemis_server::Error> {
+        if let Some(v) = value.downcast_ref::<Self>() {
+            return Ok(v.clone());
+        }
         let object = input_object(value, "Robot")?;
         Ok(Self {
             id: input_field(object, "Robot", "id")?,
@@ -566,14 +783,61 @@ pub struct Self_ {
     pub s: ::core::option::Option<i32>,
 }
 
+impl TypedObject for Self_ {
+    fn type_name(&self) -> &'static str {
+        "Self"
+    }
+
+    fn field(&self, name: &str) -> ::core::option::Option<ObjectField<'_>> {
+        match name {
+            "s" => Some(AsFieldValue::as_field_value(&self.s)),
+            _ => None,
+        }
+    }
+
+    fn take_field(&mut self, name: &str) -> ::core::option::Option<::artemis_server::Value> {
+        match name {
+            "s" => Some(TakeFieldValue::take_field_value(&mut self.s)),
+            _ => None,
+        }
+    }
+
+    fn to_value_object(&self) -> OrderedMap<String, ::artemis_server::Value> {
+        let mut map = OrderedMap::with_capacity(1);
+        map.insert(String::from("s"), AsFieldValue::as_field_value(&self.s).into_value());
+        map
+    }
+
+    fn clone_arc(&self) -> ::core::option::Option<Arc<dyn TypedObject>> {
+        Some(Arc::new(self.clone()))
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
 impl IntoValue for Self_ {
     fn into_value(self) -> ::artemis_server::Value {
-        ::artemis_server::Value::object_unique([("s", self.s.into_value())])
+        ::artemis_server::Value::Typed(Arc::new(self))
+    }
+}
+
+impl AsFieldValue for Self_ {
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Owned(::artemis_server::Value::Typed(Arc::new(self.clone())))
     }
 }
 
 impl FromValue for Self_ {
     fn from_value(value: &::artemis_server::Value) -> Result<Self, ::artemis_server::Error> {
+        if let Some(v) = value.downcast_ref::<Self>() {
+            return Ok(v.clone());
+        }
         let object = input_object(value, "Self")?;
         Ok(Self {
             s: input_field(object, "Self", "s")?,
@@ -592,18 +856,69 @@ pub struct Tree {
     pub parent: ::core::option::Option<Box<Tree>>,
 }
 
+impl TypedObject for Tree {
+    fn type_name(&self) -> &'static str {
+        "Tree"
+    }
+
+    fn field(&self, name: &str) -> ::core::option::Option<ObjectField<'_>> {
+        match name {
+            "value" => Some(AsFieldValue::as_field_value(&self.value)),
+            "parent" => Some(AsFieldValue::as_field_value(&self.parent)),
+            _ => None,
+        }
+    }
+
+    fn take_field(&mut self, name: &str) -> ::core::option::Option<::artemis_server::Value> {
+        match name {
+            "value" => Some(TakeFieldValue::take_field_value(&mut self.value)),
+            "parent" => Some(TakeFieldValue::take_field_value(&mut self.parent)),
+            _ => None,
+        }
+    }
+
+    fn to_value_object(&self) -> OrderedMap<String, ::artemis_server::Value> {
+        let mut map = OrderedMap::with_capacity(2);
+        map.insert(String::from("value"), AsFieldValue::as_field_value(&self.value).into_value());
+        map.insert(String::from("parent"), AsFieldValue::as_field_value(&self.parent).into_value());
+        map
+    }
+
+    fn clone_arc(&self) -> ::core::option::Option<Arc<dyn TypedObject>> {
+        Some(Arc::new(self.clone()))
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
 impl IntoValue for Tree {
     fn into_value(self) -> ::artemis_server::Value {
-        ::artemis_server::Value::object_unique([
-            ("value", self.value.into_value()),
-            ("parent", self.parent.into_value()),
-        ])
+        ::artemis_server::Value::Typed(Arc::new(self))
+    }
+}
+
+impl AsFieldValue for Tree {
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Owned(::artemis_server::Value::Typed(Arc::new(self.clone())))
     }
 }
 
 impl FromValue for Tree {
     fn from_value(value: &::artemis_server::Value) -> Result<Self, ::artemis_server::Error> {
-        Self::try_from(TreeRef::from_value_ref(value)?)
+        if let Some(v) = value.downcast_ref::<Self>() {
+            return Ok(v.clone());
+        }
+        let object = input_object(value, "Tree")?;
+        Ok(Self {
+            value: input_field(object, "Tree", "value")?,
+            parent: input_field(object, "Tree", "parent")?,
+        })
     }
 }
 
@@ -619,48 +934,6 @@ impl FromValue for Box<Tree> {
     }
 }
 
-/// A borrowed view of a [`Tree`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
-#[derive(Debug, Clone, Copy)]
-pub struct TreeRef<'a> {
-    object: &'a OrderedMap<String, ::artemis_server::Value>,
-}
-
-impl TreeRef<'_> {
-    /// Read the field `value`.
-    pub fn value(self) -> Result<::core::option::Option<i32>, ::artemis_server::Error> {
-        input_field(self.object, "Tree", "value")
-    }
-
-    /// Read the field `parent`.
-    pub fn parent(self) -> Result<::core::option::Option<Box<Tree>>, ::artemis_server::Error> {
-        input_field(self.object, "Tree", "parent")
-    }
-}
-
-impl<'a> FromValueRef<'a> for TreeRef<'a> {
-    fn from_value_ref(value: &'a ::artemis_server::Value) -> Result<Self, ::artemis_server::Error> {
-        Ok(Self { object: input_object(value, "Tree")? })
-    }
-}
-
-impl<'a> From<TreeRef<'a>> for &'a OrderedMap<String, ::artemis_server::Value> {
-    fn from(value: TreeRef<'a>) -> Self {
-        value.object
-    }
-}
-
-impl TryFrom<TreeRef<'_>> for Tree {
-    type Error = ::artemis_server::Error;
-
-    fn try_from(value: TreeRef<'_>) -> Result<Self, ::artemis_server::Error> {
-        let object = value.object;
-        Ok(Self {
-            value: input_field(object, "Tree", "value")?,
-            parent: input_field(object, "Tree", "parent")?,
-        })
-    }
-}
-
 /// Collides with `user_profile` once in PascalCase.
 ///
 /// The GraphQL object type `UserProfile`.
@@ -670,14 +943,61 @@ pub struct UserProfile {
     pub id: String,
 }
 
+impl TypedObject for UserProfile {
+    fn type_name(&self) -> &'static str {
+        "UserProfile"
+    }
+
+    fn field(&self, name: &str) -> ::core::option::Option<ObjectField<'_>> {
+        match name {
+            "id" => Some(AsFieldValue::as_field_value(&self.id)),
+            _ => None,
+        }
+    }
+
+    fn take_field(&mut self, name: &str) -> ::core::option::Option<::artemis_server::Value> {
+        match name {
+            "id" => Some(TakeFieldValue::take_field_value(&mut self.id)),
+            _ => None,
+        }
+    }
+
+    fn to_value_object(&self) -> OrderedMap<String, ::artemis_server::Value> {
+        let mut map = OrderedMap::with_capacity(1);
+        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
+        map
+    }
+
+    fn clone_arc(&self) -> ::core::option::Option<Arc<dyn TypedObject>> {
+        Some(Arc::new(self.clone()))
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
 impl IntoValue for UserProfile {
     fn into_value(self) -> ::artemis_server::Value {
-        ::artemis_server::Value::object_unique([("id", self.id.into_value())])
+        ::artemis_server::Value::Typed(Arc::new(self))
+    }
+}
+
+impl AsFieldValue for UserProfile {
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Owned(::artemis_server::Value::Typed(Arc::new(self.clone())))
     }
 }
 
 impl FromValue for UserProfile {
     fn from_value(value: &::artemis_server::Value) -> Result<Self, ::artemis_server::Error> {
+        if let Some(v) = value.downcast_ref::<Self>() {
+            return Ok(v.clone());
+        }
         let object = input_object(value, "UserProfile")?;
         Ok(Self {
             id: input_field(object, "UserProfile", "id")?,
@@ -694,14 +1014,61 @@ pub struct Value {
     pub value: ::core::option::Option<i32>,
 }
 
+impl TypedObject for Value {
+    fn type_name(&self) -> &'static str {
+        "Value"
+    }
+
+    fn field(&self, name: &str) -> ::core::option::Option<ObjectField<'_>> {
+        match name {
+            "value" => Some(AsFieldValue::as_field_value(&self.value)),
+            _ => None,
+        }
+    }
+
+    fn take_field(&mut self, name: &str) -> ::core::option::Option<::artemis_server::Value> {
+        match name {
+            "value" => Some(TakeFieldValue::take_field_value(&mut self.value)),
+            _ => None,
+        }
+    }
+
+    fn to_value_object(&self) -> OrderedMap<String, ::artemis_server::Value> {
+        let mut map = OrderedMap::with_capacity(1);
+        map.insert(String::from("value"), AsFieldValue::as_field_value(&self.value).into_value());
+        map
+    }
+
+    fn clone_arc(&self) -> ::core::option::Option<Arc<dyn TypedObject>> {
+        Some(Arc::new(self.clone()))
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
 impl IntoValue for Value {
     fn into_value(self) -> ::artemis_server::Value {
-        ::artemis_server::Value::object_unique([("value", self.value.into_value())])
+        ::artemis_server::Value::Typed(Arc::new(self))
+    }
+}
+
+impl AsFieldValue for Value {
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Owned(::artemis_server::Value::Typed(Arc::new(self.clone())))
     }
 }
 
 impl FromValue for Value {
     fn from_value(value: &::artemis_server::Value) -> Result<Self, ::artemis_server::Error> {
+        if let Some(v) = value.downcast_ref::<Self>() {
+            return Ok(v.clone());
+        }
         let object = input_object(value, "Value")?;
         Ok(Self {
             value: input_field(object, "Value", "value")?,
@@ -716,14 +1083,61 @@ pub struct UserProfile2 {
     pub id: String,
 }
 
+impl TypedObject for UserProfile2 {
+    fn type_name(&self) -> &'static str {
+        "user_profile"
+    }
+
+    fn field(&self, name: &str) -> ::core::option::Option<ObjectField<'_>> {
+        match name {
+            "id" => Some(AsFieldValue::as_field_value(&self.id)),
+            _ => None,
+        }
+    }
+
+    fn take_field(&mut self, name: &str) -> ::core::option::Option<::artemis_server::Value> {
+        match name {
+            "id" => Some(TakeFieldValue::take_field_value(&mut self.id)),
+            _ => None,
+        }
+    }
+
+    fn to_value_object(&self) -> OrderedMap<String, ::artemis_server::Value> {
+        let mut map = OrderedMap::with_capacity(1);
+        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
+        map
+    }
+
+    fn clone_arc(&self) -> ::core::option::Option<Arc<dyn TypedObject>> {
+        Some(Arc::new(self.clone()))
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
 impl IntoValue for UserProfile2 {
     fn into_value(self) -> ::artemis_server::Value {
-        ::artemis_server::Value::object_unique([("id", self.id.into_value())])
+        ::artemis_server::Value::Typed(Arc::new(self))
+    }
+}
+
+impl AsFieldValue for UserProfile2 {
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Owned(::artemis_server::Value::Typed(Arc::new(self.clone())))
     }
 }
 
 impl FromValue for UserProfile2 {
     fn from_value(value: &::artemis_server::Value) -> Result<Self, ::artemis_server::Error> {
+        if let Some(v) = value.downcast_ref::<Self>() {
+            return Ok(v.clone());
+        }
         let object = input_object(value, "user_profile")?;
         Ok(Self {
             id: input_field(object, "user_profile", "id")?,
@@ -769,10 +1183,20 @@ impl IntoValue for Named {
     }
 }
 
+impl AsFieldValue for Named {
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Owned(self.clone().into_value())
+    }
+}
+
 impl FromValue for Named {
     fn from_value(value: &::artemis_server::Value) -> Result<Self, ::artemis_server::Error> {
-        let object = input_object(value, "Named")?;
-        match object.get("__typename").and_then(::artemis_server::Value::as_str) {
+        let typename = if let Some(obj) = value.as_typed() {
+            Some(obj.type_name())
+        } else {
+            input_object(value, "Named")?.get("__typename").and_then(::artemis_server::Value::as_str)
+        };
+        match typename {
             Some("Person") => Person::from_value(value).map(Self::Person),
             other => Err(unknown_abstract_type("Named", other)),
         }
@@ -833,10 +1257,20 @@ impl IntoValue for Node {
     }
 }
 
+impl AsFieldValue for Node {
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Owned(self.clone().into_value())
+    }
+}
+
 impl FromValue for Node {
     fn from_value(value: &::artemis_server::Value) -> Result<Self, ::artemis_server::Error> {
-        let object = input_object(value, "Node")?;
-        match object.get("__typename").and_then(::artemis_server::Value::as_str) {
+        let typename = if let Some(obj) = value.as_typed() {
+            Some(obj.type_name())
+        } else {
+            input_object(value, "Node")?.get("__typename").and_then(::artemis_server::Value::as_str)
+        };
+        match typename {
             Some("Person") => Person::from_value(value).map(Self::Person),
             Some("Robot") => Robot::from_value(value).map(Self::Robot),
             other => Err(unknown_abstract_type("Node", other)),
@@ -896,10 +1330,20 @@ impl IntoValue for SearchResult {
     }
 }
 
+impl AsFieldValue for SearchResult {
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Owned(self.clone().into_value())
+    }
+}
+
 impl FromValue for SearchResult {
     fn from_value(value: &::artemis_server::Value) -> Result<Self, ::artemis_server::Error> {
-        let object = input_object(value, "SearchResult")?;
-        match object.get("__typename").and_then(::artemis_server::Value::as_str) {
+        let typename = if let Some(obj) = value.as_typed() {
+            Some(obj.type_name())
+        } else {
+            input_object(value, "SearchResult")?.get("__typename").and_then(::artemis_server::Value::as_str)
+        };
+        match typename {
             Some("Person") => Person::from_value(value).map(Self::Person),
             Some("Robot") => Robot::from_value(value).map(Self::Robot),
             Some("Keywords") => Keywords::from_value(value).map(Self::Keywords),
@@ -1074,7 +1518,7 @@ pub trait PersonResolvers {
     fn friends(
         &self,
         ctx: &Ctx<'_>,
-        parent: PersonRef<'_>,
+        parent: &Person,
     ) -> Result<Vec<Person>, ::artemis_server::Error>;
 }
 
@@ -1184,11 +1628,11 @@ pub trait QueryResolvers {
 /// Resolvers of `Tree`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait TreeResolvers {
     /// Resolves `Tree.children: [Tree!]!`.
-    fn children<'a>(
-        &'a self,
+    fn children(
+        &self,
         ctx: &Ctx<'_>,
-        parent: TreeRef<'_>,
-    ) -> impl Future<Output = Result<Vec<Tree>, ::artemis_server::Error>> + Send + use<'a, Self>;
+        parent: &Tree,
+    ) -> impl Future<Output = Result<Vec<Tree>, ::artemis_server::Error>> + Send;
 }
 
 /// Every resolver trait of the schema: [`register`] takes one value implementing all of them. A missing trait implementation is a compile error at the `register` call naming the trait.
@@ -1389,7 +1833,7 @@ where
     R: PersonResolvers + Send + Sync + 'static,
 {
     builder.resolver("Person", "friends", move |ctx| {
-        resolvers.friends(&ctx, PersonRef::from_value_ref(ctx.parent_value())?)
+        resolvers.friends(&ctx, ctx.parent::<Person>()?)
     })
 }
 
@@ -1478,14 +1922,11 @@ where
 {
     builder.resolver_impl("Tree", "children", {
         struct __Handler<__R>(Arc<__R>);
-        impl<__R: TreeResolvers + Send + Sync + 'static> DetachedAsyncResolver for __Handler<__R> {
+        impl<__R: TreeResolvers + Send + Sync + 'static> AsyncResolver for __Handler<__R> {
             type Output = Vec<Tree>;
-            fn resolve<'a>(
-                &'a self,
-                ctx: &Ctx<'_>,
-            ) -> Result<impl Future<Output = Result<Vec<Tree>, ::artemis_server::Error>> + Send + use<'a, __R>, ::artemis_server::Error> {
-                let parent = TreeRef::from_value_ref(ctx.parent_value())?;
-                Ok(self.0.children(ctx, parent))
+            async fn resolve(&self, ctx: &Ctx<'_>) -> Result<Vec<Tree>, ::artemis_server::Error> {
+                let parent = ctx.parent::<Tree>()?;
+                self.0.children(ctx, parent).await
             }
         }
         __Handler(resolvers)

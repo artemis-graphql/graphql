@@ -32,14 +32,14 @@ use futures_util::{FutureExt, StreamExt};
 
 use crate::context::{Ctx, RequestScope, Shared};
 use crate::error::Error;
-use crate::local::IntoResolveOutput;
+use crate::local::{IntoResolveOutput, WithLocal};
 use crate::server::ServerInner;
 
-/// A boxed source stream of `T` events, the return type for subscribe
-/// functions that name their stream type (for example generated resolver
-/// traits): `Send`, `'static`, each item an event or an [`Error`] that ends
-/// the subscription. Any `Stream` of [`IntoEvent`] items works with
-/// [`crate::ServerBuilder::subscription`]; this alias is one of them.
+/// A boxed source stream of `T` events: `Send`, `'static`, each item an event
+/// or an [`Error`] that ends the subscription. Useful when a resolver branches
+/// between distinct concrete stream types; any `Stream` whose items implement
+/// [`IntoEvent`] (or [`StreamItem<T>`] for generated traits) works directly
+/// without boxing.
 pub type EventStream<T> = Pin<Box<dyn Stream<Item = Result<T, Error>> + Send + 'static>>;
 
 /// The response stream of a subscription (see [`crate::Server::subscribe`]):
@@ -72,6 +72,25 @@ impl<T: IntoResolveOutput, E: Into<Error>> IntoEvent for Result<T, E> {
             .map_err(Into::into)
     }
 }
+
+/// An item of a typed subscription or async-list stream for schema item type
+/// `T`: either `T` directly (infallible), [`WithLocal<T>`], or
+/// `Result<Item, E>` where `E: Into<Error>` (a fallible item whose error ends
+/// the stream).
+///
+/// Used as the item bound on generated stream resolver traits
+/// (`impl Stream<Item: StreamItem<T>> + Send`), so implementations can yield
+/// `T` directly or `Result<T, E>` without boxing the stream or wrapping
+/// infallible items in `Ok(...)`.
+pub trait StreamItem<T>: IntoEvent {}
+
+impl<T: IntoResolveOutput> StreamItem<T> for T {}
+
+impl<T: IntoResolveOutput, E: Into<Error>> StreamItem<T> for Result<T, E> {}
+
+impl<T: IntoResolveOutput> StreamItem<T> for WithLocal<T> {}
+
+impl<T: IntoResolveOutput, E: Into<Error>> StreamItem<T> for Result<WithLocal<T>, E> {}
 
 fn map_events<S>(stream: S, shared: &Arc<Shared>) -> artemis_core::EventStream
 where
@@ -157,18 +176,19 @@ where
 }
 
 /// An async stream-producing resolver (for subscriptions or async lists) whose
-/// setup future may borrow `&self` and [`Ctx`].
+/// setup future may borrow `&self` and [`Ctx`], returning an unboxed stream.
 ///
 /// Register with [`crate::ServerBuilder::subscription_impl`] or
 /// [`crate::ServerBuilder::list_stream_impl`]. Because the setup future can
-/// borrow `&Ctx` across `.await`, implementations can be written as `async fn`
-/// without boxing the future or hoisting context lookups.
+/// borrow `&Ctx` across `.await` and the stream is returned via RPITIT,
+/// implementations can be written as `async fn` without boxing either the
+/// future or the stream.
 pub trait AsyncStreamResolver: Send + Sync + 'static {
-    /// The stream produced when setup succeeds.
-    type Stream: Stream + Send + 'static;
-
     /// Produce the stream asynchronously.
-    fn resolve(&self, ctx: &Ctx<'_>) -> impl Future<Output = Result<Self::Stream, Error>> + Send;
+    fn resolve(
+        &self,
+        ctx: &Ctx<'_>,
+    ) -> impl Future<Output = Result<impl Stream<Item: IntoEvent> + Send + use<Self>, Error>> + Send;
 }
 
 /// Adapter for [`AsyncStreamResolver`] as a [`SubscriptionResolver`].
@@ -180,7 +200,6 @@ pub(crate) struct BorrowingSubscribeAsyncFn<R> {
 impl<R> SubscriptionResolver for BorrowingSubscribeAsyncFn<R>
 where
     R: AsyncStreamResolver,
-    <R::Stream as Stream>::Item: IntoEvent,
 {
     fn subscribe<'a>(&'a self, ctx: ResolveContext<'a>) -> SubscribeFuture<'a> {
         let shared = &self.shared;
@@ -203,7 +222,6 @@ pub(crate) struct BorrowingListStreamAsyncFn<R> {
 impl<R> ListStreamResolver for BorrowingListStreamAsyncFn<R>
 where
     R: AsyncStreamResolver,
-    <R::Stream as Stream>::Item: IntoEvent,
 {
     fn resolve_stream<'a>(&'a self, ctx: ResolveContext<'a>) -> ListStreamFuture<'a> {
         let shared = &self.shared;

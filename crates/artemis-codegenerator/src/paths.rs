@@ -19,6 +19,7 @@ pub(crate) enum Rt {
     Result,
     Send,
     Sync,
+    Any,
     Future,
     Arc,
     Value,
@@ -26,12 +27,17 @@ pub(crate) enum Rt {
     Ctx,
     EntityCtx,
     AsyncResolver,
-    DetachedAsyncResolver,
     AsyncStreamResolver,
     AsyncEntityResolver,
+    TypedObject,
+    ObjectField,
+    AsFieldValue,
+    TakeFieldValue,
     FromValue,
-    FromValueRef,
     IntoValue,
+    IntoEvent,
+    Stream,
+    StreamItem,
     Registration,
     Representation,
     ServerBuilder,
@@ -39,15 +45,14 @@ pub(crate) enum Rt {
     Codes,
     InputField,
     InputFieldOrElse,
-    InputFieldRef,
     InputObject,
+    ObjectFieldHelper,
     EnumValue,
     UnknownEnumValue,
-    EventStream,
 }
 
 impl Rt {
-    const ALL: [Self; 32] = [
+    const ALL: [Self; 37] = [
         Self::Option,
         Self::Vec,
         Self::String,
@@ -55,6 +60,7 @@ impl Rt {
         Self::Result,
         Self::Send,
         Self::Sync,
+        Self::Any,
         Self::Future,
         Self::Arc,
         Self::Value,
@@ -62,12 +68,17 @@ impl Rt {
         Self::Ctx,
         Self::EntityCtx,
         Self::AsyncResolver,
-        Self::DetachedAsyncResolver,
         Self::AsyncStreamResolver,
         Self::AsyncEntityResolver,
+        Self::TypedObject,
+        Self::ObjectField,
+        Self::AsFieldValue,
+        Self::TakeFieldValue,
         Self::FromValue,
-        Self::FromValueRef,
         Self::IntoValue,
+        Self::IntoEvent,
+        Self::Stream,
+        Self::StreamItem,
         Self::Registration,
         Self::Representation,
         Self::ServerBuilder,
@@ -75,11 +86,10 @@ impl Rt {
         Self::Codes,
         Self::InputField,
         Self::InputFieldOrElse,
-        Self::InputFieldRef,
         Self::InputObject,
+        Self::ObjectFieldHelper,
         Self::EnumValue,
         Self::UnknownEnumValue,
-        Self::EventStream,
     ];
 
     /// The short name, the full path, and whether the short name needs a
@@ -93,6 +103,7 @@ impl Rt {
             Self::Result => ("Result", "::core::result::Result", false),
             Self::Send => ("Send", "::core::marker::Send", false),
             Self::Sync => ("Sync", "::core::marker::Sync", false),
+            Self::Any => ("Any", "::std::any::Any", true),
             Self::Future => ("Future", "::std::future::Future", true),
             Self::Arc => ("Arc", "::std::sync::Arc", true),
             Self::Value => ("Value", "::artemis_server::Value", true),
@@ -100,11 +111,6 @@ impl Rt {
             Self::Ctx => ("Ctx", "::artemis_server::Ctx", true),
             Self::EntityCtx => ("EntityCtx", "::artemis_server::EntityCtx", true),
             Self::AsyncResolver => ("AsyncResolver", "::artemis_server::AsyncResolver", true),
-            Self::DetachedAsyncResolver => (
-                "DetachedAsyncResolver",
-                "::artemis_server::DetachedAsyncResolver",
-                true,
-            ),
             Self::AsyncStreamResolver => (
                 "AsyncStreamResolver",
                 "::artemis_server::AsyncStreamResolver",
@@ -115,9 +121,15 @@ impl Rt {
                 "::artemis_server::AsyncEntityResolver",
                 true,
             ),
+            Self::TypedObject => ("TypedObject", "::artemis_server::TypedObject", true),
+            Self::ObjectField => ("ObjectField", "::artemis_server::ObjectField", true),
+            Self::AsFieldValue => ("AsFieldValue", "::artemis_server::AsFieldValue", true),
+            Self::TakeFieldValue => ("TakeFieldValue", "::artemis_server::TakeFieldValue", true),
             Self::FromValue => ("FromValue", "::artemis_server::FromValue", true),
-            Self::FromValueRef => ("FromValueRef", "::artemis_server::FromValueRef", true),
             Self::IntoValue => ("IntoValue", "::artemis_server::IntoValue", true),
+            Self::IntoEvent => ("IntoEvent", "::artemis_server::IntoEvent", true),
+            Self::Stream => ("Stream", "::artemis_server::stream::Stream", true),
+            Self::StreamItem => ("StreamItem", "::artemis_server::StreamItem", true),
             Self::Registration => ("Registration", "::artemis_server::Registration", true),
             Self::Representation => ("Representation", "::artemis_server::Representation", true),
             Self::ServerBuilder => ("ServerBuilder", "::artemis_server::ServerBuilder", true),
@@ -129,15 +141,14 @@ impl Rt {
                 "::artemis_server::input_field_or_else",
                 true,
             ),
-            Self::InputFieldRef => ("input_field_ref", "::artemis_server::input_field_ref", true),
             Self::InputObject => ("input_object", "::artemis_server::input_object", true),
+            Self::ObjectFieldHelper => ("object_field", "::artemis_server::object_field", true),
             Self::EnumValue => ("enum_value", "::artemis_server::enum_value", true),
             Self::UnknownEnumValue => (
                 "unknown_enum_value",
                 "::artemis_server::unknown_enum_value",
                 true,
             ),
-            Self::EventStream => ("EventStream", "::artemis_server::EventStream", true),
         }
     }
 }
@@ -203,7 +214,7 @@ impl Paths {
             if self.qualified & bit != 0 {
                 // Conversion traits are used with method syntax, so they
                 // must be in scope even when their name is taken.
-                if matches!(rt, Rt::FromValue | Rt::FromValueRef | Rt::IntoValue) {
+                if matches!(rt, Rt::FromValue | Rt::IntoValue) {
                     std.push(format!("use artemis_server::{short} as _;"));
                 }
                 continue;

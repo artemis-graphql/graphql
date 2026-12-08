@@ -5,8 +5,8 @@ use std::future::Future;
 use std::sync::Arc;
 
 use artemis_core::{
-    FieldError, FieldResolver, ResolveContext, ResolveFuture, ResolvedValue, Value,
-    default_field_resolver,
+    FieldError, FieldResolver, OwnedResolveContext, ResolveContext, ResolveFuture, ResolvedValue,
+    Value, default_field_resolver,
 };
 use futures_util::FutureExt;
 
@@ -184,13 +184,15 @@ where
 ///
 /// Register with [`crate::ServerBuilder::resolver_impl`] or
 /// [`crate::ServerBuilder::subscription_event_impl`]. Because the returned
-/// future can borrow `&Ctx` across `.await`, implementations can be written as
+/// future can borrow `&Ctx` (and any typed parent borrowed from it via
+/// [`Ctx::parent`]) across `.await`, implementations can be written as
 /// `async fn` without boxing or hoisting context lookups.
 ///
-/// Note that borrowing [`Ctx`] uses [`FieldResolver::resolve`] rather than the
-/// zero-clone detached fast path (`resolve_detached_borrowed`). For hot
-/// non-root object fields whose parent objects would otherwise be cloned, use
-/// [`DetachedAsyncResolver`] instead.
+/// The adapter implements [`FieldResolver::resolve_owned`] so the executor
+/// moves [`OwnedResolveContext`] (cloning only an `Arc` for
+/// [`artemis_core::Value::Typed`] parents) directly into a single boxed future
+/// on its detached list-join path. For raw [`Value::Object`] parents that
+/// cannot be cheaply cloned, use [`DetachedAsyncResolver`] instead.
 pub trait AsyncResolver: Send + Sync + 'static {
     /// The resolved GraphQL value type.
     type Output: IntoResolveOutput;
@@ -214,6 +216,20 @@ impl<R: AsyncResolver> FieldResolver for BorrowingAsyncFn<R> {
                 Err(e) => Err(self.shared.policy.map(e)),
             }
         })
+    }
+
+    fn resolve_owned<'a>(
+        &'a self,
+        owned: &mut Option<OwnedResolveContext<'a>>,
+    ) -> Option<ResolveFuture<'a>> {
+        let owned = owned.take()?;
+        Some(ResolveFuture::pending(async move {
+            let ctx = Ctx::from_owned(&owned, &self.shared);
+            match self.resolver.resolve(&ctx).await {
+                Ok(v) => Ok(v.into_resolve_output()),
+                Err(e) => Err(self.shared.policy.map(e)),
+            }
+        }))
     }
 }
 
@@ -337,6 +353,15 @@ where
     ) -> Option<ResolveFuture<'a>> {
         self.inner
             .resolve_detached_borrowed(ctx)
+            .map(|fut| fut.map_value(|r| (self.f)(r)))
+    }
+
+    fn resolve_owned<'a>(
+        &'a self,
+        ctx: &mut Option<OwnedResolveContext<'a>>,
+    ) -> Option<ResolveFuture<'a>> {
+        self.inner
+            .resolve_owned(ctx)
             .map(|fut| fut.map_value(|r| (self.f)(r)))
     }
 }

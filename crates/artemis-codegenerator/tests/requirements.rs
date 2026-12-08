@@ -282,9 +282,12 @@ fn check(row: &Row) -> Option<String> {
     // A subscription root field's method returns its event stream, an
     // async list's the stream of its items.
     let ty = &if row.root == Root::Subscription {
-        format!("EventStream<{ty}>")
+        format!("impl Stream<Item: StreamItem<{ty}>> + Send + use<Self>")
     } else if streamed {
-        format!("EventStream<{}>", item.expect("a list"))
+        format!(
+            "impl Stream<Item: StreamItem<{}>> + Send + use<Self>",
+            item.expect("a list")
+        )
     } else {
         ty.to_owned()
     };
@@ -301,19 +304,12 @@ fn check(row: &Row) -> Option<String> {
             "async list registration mismatch (streamed={streamed}, is_async={is_async})"
         ));
     }
-    let detached = is_async && row.root == Root::None && !streamed;
-    let returns = if detached {
-        format!("-> impl Future<Output = Result<{ty}, Error>> + Send + use<'a, Self>;")
-    } else if is_async {
+    let returns = if is_async {
         format!("-> impl Future<Output = Result<{ty}, Error>> + Send;")
     } else {
         format!("-> Result<{ty}, Error>;")
     };
-    let pat = if detached {
-        "    fn f<'a>("
-    } else {
-        "    fn f("
-    };
+    let pat = "    fn f(";
     // The trait method's signature (wrapped or not), up to its `;`.
     let has_method = code.match_indices(pat).any(|(i, _)| {
         let signature = &code[i..i + code[i..].find(';').map_or(0, |e| e + 1)];

@@ -408,7 +408,7 @@ impl Config {
     ///     .schema_str("s.graphql", "type Query { me: User } type User { id: ID! name: String! }")
     ///     .config(Config::new().resolve("User.name"))
     ///     .render()?;
-    /// assert!(code.contains("fn name(&self, ctx: &Ctx<'_>, parent: UserRef<'_>) -> Result<String, Error>;"));
+    /// assert!(code.contains("fn name(&self, ctx: &Ctx<'_>, parent: &User) -> Result<String, Error>;"));
     /// # Ok::<(), artemis_codegenerator::CodegenError>(())
     /// ```
     pub fn resolve(mut self, coordinate: impl Into<String>) -> Self {
@@ -417,12 +417,11 @@ impl Config {
     }
 
     /// Like [`resolve`](Config::resolve), with an async resolver method
-    /// (see the crate docs). Root fields become `async fn`-compatible
-    /// (`-> impl Future<Output = Result<T, Error>> + Send`), borrowing `&self`
-    /// and `&Ctx<'_>` across `.await`; non-root object fields return
-    /// `impl Future<Output = Result<T, Error>> + Send + use<'a, Self>` so they
-    /// stay on the executor's zero-clone detached fast path while borrowing
-    /// `&self`. Also makes a field that has a method anyway (a root field, a
+    /// (see the crate docs). Every async field resolver — both root fields
+    /// and non-root object fields receiving `parent: &T` — returns
+    /// `impl Future<Output = Result<T, Error>> + Send` and is implemented as
+    /// plain `async fn`, borrowing `&self`, `&Ctx<'_>`, and `&Parent` across
+    /// `.await`. Also makes a field that has a method anyway (a root field, a
     /// field with arguments) async.
     ///
     /// ```
@@ -464,16 +463,17 @@ impl Config {
     }
 
     /// Make list field `coordinate` (`"Type.field"`) an async-list field:
-    /// its trait method returns a stream of the list's items
-    /// (`EventStream<Item>`, `artemis_server`'s boxed `Stream` of
-    /// `Result<Item, Error>`) instead of the whole list, registered with
-    /// `ServerBuilder::resolver`. With `@stream` (incremental delivery)
-    /// the first `initialCount` items go in the initial result and every
-    /// later item in its own payload as the stream produces it; everywhere
-    /// else the stream is collected into the list. An `Err` item ends the
-    /// list with that field error. The field must be a list of an object
-    /// type other than the subscription root (a generator error otherwise,
-    /// at the field's position in the SDL); `"Type.*"` is not accepted.
+    /// its trait method returns an unboxed stream of the list's items
+    /// (`impl Stream<Item: StreamItem<Item>> + Send + use<Self>`, accepting
+    /// either infallible `Item` values or `Result<Item, E>` items) instead of
+    /// the whole list, registered with `ServerBuilder::resolver`. With
+    /// `@stream` (incremental delivery) the first `initialCount` items go in
+    /// the initial result and every later item in its own payload as the
+    /// stream produces it; everywhere else the stream is collected into the
+    /// list. An `Err` item ends the list with that field error. The field must
+    /// be a list of an object type other than the subscription root (a
+    /// generator error otherwise, at the field's position in the SDL);
+    /// `"Type.*"` is not accepted.
     ///
     /// ```
     /// use artemis_codegenerator::{Config, Generator};
@@ -482,7 +482,9 @@ impl Config {
     ///     .schema_str("s.graphql", "type Query { numbers(to: Int!): [Int!]! }")
     ///     .config(Config::new().list_stream("Query.numbers"))
     ///     .render()?;
-    /// assert!(code.contains("args: QueryNumbersArgs) -> Result<EventStream<i32>, Error>;"));
+    /// assert!(code.contains(
+    ///     "-> Result<impl Stream<Item: StreamItem<i32>> + Send + use<Self>, Error>;"
+    /// ));
     /// assert!(code.contains(r#".resolver("Query", "numbers", "#));
     /// # Ok::<(), artemis_codegenerator::CodegenError>(())
     /// ```
@@ -493,7 +495,7 @@ impl Config {
 
     /// Like [`list_stream`](Config::list_stream), with an async trait
     /// method setting the stream up (returning
-    /// `impl Future<Output = Result<EventStream<Item>, Error>> + Send`,
+    /// `impl Future<Output = Result<impl Stream<Item: StreamItem<Item>> + Send + use<Self>, Error>> + Send`,
     /// implemented as `async fn`), registered with
     /// `ServerBuilder::list_stream_impl`.
     ///
@@ -505,7 +507,7 @@ impl Config {
     ///     .config(Config::new().list_stream_async("User.posts"))
     ///     .render()?;
     /// assert!(code.contains(
-    ///     "-> impl Future<Output = Result<EventStream<Option<String>>, Error>> + Send;"
+    ///     "-> impl Future<Output = Result<impl Stream<Item: StreamItem<Option<String>>> + Send + use<Self>, Error>> + Send;"
     /// ));
     /// assert!(code.contains(r#".list_stream_impl("User", "posts", "#));
     /// # Ok::<(), artemis_codegenerator::CodegenError>(())
@@ -535,7 +537,9 @@ impl Config {
     ///     )
     ///     .config(Config::new().subscription_event("Subscription.greeting", "crate::Name"))
     ///     .render()?;
-    /// assert!(code.contains("-> Result<EventStream<crate::Name>, Error>;"));
+    /// assert!(code.contains(
+    ///     "-> Result<impl Stream<Item: StreamItem<crate::Name>> + Send + use<Self>, Error>;"
+    /// ));
     /// assert!(code.contains("fn greeting_event("));
     /// assert!(code.contains(".subscription_event(\"greeting\", "));
     /// # Ok::<(), artemis_codegenerator::CodegenError>(())
@@ -594,13 +598,14 @@ impl Config {
     }
 
     /// Add a Rust-only field to the struct of object type `type_name`: it
-    /// is carried in the object's value under `key` (so a resolver method
-    /// receiving the object as its parent can read it) but is not part of
-    /// the schema, and clients cannot select it. The Rust field is `key`
-    /// in `snake_case`. Use it for data that resolver methods need but the
-    /// schema does not expose — a foreign key behind a resolved field, for
-    /// example. Adding the same `key` to a type again replaces its Rust
-    /// type, as every other option replaces an earlier setting.
+    /// is carried on the generated `TypedObject` struct (so resolver methods
+    /// receiving `parent: &Type` can read it directly) without being part of
+    /// the schema or visible in `TypedObject::field` / GraphQL responses. The
+    /// Rust field is `key` in `snake_case`. Use it for data that resolver
+    /// methods need but the schema does not expose — a foreign key behind a
+    /// resolved field, for example. Adding the same `key` to a type again
+    /// replaces its Rust type, as every other option replaces an earlier
+    /// setting.
     ///
     /// ```
     /// use artemis_codegenerator::{Config, Generator};
@@ -610,7 +615,7 @@ impl Config {
     ///     .config(Config::new().resolve("Book.author").extra_field("Book", "authorId", "String"))
     ///     .render()?;
     /// assert!(code.contains("pub author_id: String,"));
-    /// assert!(code.contains(r#"("authorId", self.author_id.into_value())"#));
+    /// assert!(code.contains("fn author(&self, ctx: &Ctx<'_>, parent: &Book) -> Result<Author, Error>;"));
     /// # Ok::<(), artemis_codegenerator::CodegenError>(())
     /// ```
     pub fn extra_field(

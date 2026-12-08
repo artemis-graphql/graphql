@@ -343,6 +343,23 @@ pub fn input_field<T: FromValue>(
     }
 }
 
+/// Field `field` of an object value (either [`Value::Object`] or
+/// [`Value::Typed`]) converted to `T`. An absent field uses
+/// [`FromValue::absent`] (`None` for `Option`), and is an error otherwise;
+/// conversion errors name `type_name.field`.
+#[inline]
+pub fn object_field<T: FromValue>(value: &Value, type_name: &str, field: &str) -> Result<T, Error> {
+    match value.get_field(field) {
+        Some(ObjectField::Value(v)) => {
+            T::from_value(v).map_err(|e| field_error(type_name, field, &e))
+        }
+        Some(other) => {
+            T::from_value(&other.into_value()).map_err(|e| field_error(type_name, field, &e))
+        }
+        None => T::absent().ok_or_else(|| missing_field(type_name, field)),
+    }
+}
+
 /// Like [`input_field`], borrowing `T` directly from `object` without
 /// allocating (see [`FromValueRef`]).
 ///

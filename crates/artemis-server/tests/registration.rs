@@ -343,7 +343,7 @@ fn sdl_ast_builds_standalone_and_merges_with_sdl_strings() {
 fn async_trait_handlers_borrow_self_and_context_across_await() {
     use artemis_server::{
         AsyncEntityResolver, AsyncResolver, AsyncStreamResolver, Ctx, DetachedAsyncResolver,
-        EntityCtx, EventStream, Representation, stream,
+        EntityCtx, IntoEvent, Representation, stream,
     };
 
     struct Prefix(String);
@@ -419,17 +419,16 @@ fn async_trait_handlers_borrow_self_and_context_across_await() {
     }
 
     impl AsyncStreamResolver for NumberStream {
-        type Stream = EventStream<i64>;
-
-        async fn resolve(&self, ctx: &Ctx<'_>) -> Result<EventStream<i64>, Error> {
+        async fn resolve(
+            &self,
+            ctx: &Ctx<'_>,
+        ) -> Result<impl stream::Stream<Item: IntoEvent> + Send + use<>, Error> {
             let count: i64 = ctx.arg("count")?;
             tokio::task::yield_now().await;
             let prefix = ctx.data::<Prefix>()?;
             let extra = i64::try_from(prefix.0.len()).unwrap_or(0);
             let offset = self.offset + extra;
-            Ok(Box::pin(stream::iter(
-                (0..count).map(move |i| Ok(i + offset)),
-            )))
+            Ok(stream::iter((0..count).map(move |i| i + offset)))
         }
     }
 

@@ -33,14 +33,21 @@ pub(crate) enum DefaultExpr<'a> {
     Value(&'a Value),
 }
 
-/// Borrowed return shape for a `{Type}Ref<'a>` accessor when the field can be
-/// read zero-copy via `input_field_ref`.
+/// How a generated object struct field converts in `TypedObject::field` and
+/// `TypedObject::take_field`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RefKind {
-    Str,
-    OptStr,
-    Value,
-    OptValue,
+pub(crate) enum FieldValueKind {
+    /// Known to implement both `AsFieldValue` and `TakeFieldValue`.
+    AsAndTake,
+    /// Known to implement `AsFieldValue` only (e.g. a direct generated struct
+    /// or abstract enum).
+    AsOnly,
+    /// Custom scalar or mapped type wrapped in `Option` or `Vec`
+    /// (`TakeFieldValue` moves it without cloning; `field` clones).
+    CloneAsTake,
+    /// Custom scalar or mapped type without a guaranteed `AsFieldValue` /
+    /// `TakeFieldValue` implementation.
+    CloneOnly,
 }
 
 /// A struct field (or a `oneOf` variant): its GraphQL name, Rust name and
@@ -50,9 +57,8 @@ pub(crate) struct FieldItem<'a> {
     pub(crate) key: &'a str,
     pub(crate) rust: Sym,
     pub(crate) ty: Sym,
-    /// Borrowed return kind for `{Type}Ref<'a>` accessors when the field can
-    /// be read via `input_field_ref` without allocating.
-    pub(crate) ref_ty: Option<RefKind>,
+    /// How this field converts in `TypedObject::field` / `take_field`.
+    pub(crate) value_kind: FieldValueKind,
     pub(crate) description: Option<&'a str>,
     pub(crate) default_text: Option<&'a str>,
     /// `true` for fields added via `Config::extra_field`.
@@ -101,9 +107,6 @@ pub(crate) struct StructItem<'a> {
     /// `Box<Self>` appears in a recursive type: implement the conversions
     /// for it.
     pub(crate) boxed: bool,
-    /// Name of the borrowed parent view `{Type}Ref<'a>` generated alongside
-    /// this struct when it has a `{Type}Resolvers` trait.
-    pub(crate) parent_ref: Option<Sym>,
     /// For objects with a resolver trait: `(trait_name, range into Plan::resolved_fields)`.
     pub(crate) resolved_by: Option<(Sym, IdxRange)>,
 }
@@ -170,15 +173,15 @@ pub(crate) struct Method<'a> {
     pub(crate) ret: Sym,
     pub(crate) is_async: bool,
     /// A field of the subscription root: the method returns the field's
-    /// event stream (`EventStream<ret>`) and is registered as a subscribe
-    /// resolver.
+    /// event stream (`impl Stream<Item: StreamItem<ret>>`) and is registered
+    /// as a subscribe resolver.
     pub(crate) subscription: bool,
     /// A subscription field's per-event step (`Config::subscription_event`):
     /// the stream carries these events, mapped by a second method.
     pub(crate) event: Option<EventMethod<'a>>,
     /// An async-list resolver (`Config::list_stream`): the method returns
-    /// `EventStream<ret>`, `ret` being the list's item type, and is
-    /// registered with `resolver` (or `list_stream_impl` when async).
+    /// `impl Stream<Item: StreamItem<ret>>`, `ret` being the list's item type,
+    /// and is registered with `resolver` (or `list_stream_impl` when async).
     pub(crate) stream: bool,
 }
 
@@ -192,21 +195,13 @@ pub(crate) struct EventMethod<'a> {
     pub(crate) is_async: bool,
 }
 
-/// How a field-resolver trait receives its parent value.
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum ParentParam {
-    /// Generated borrowed view `{Type}Ref<'_>` over the parent `Value`.
-    Borrowed(Sym),
-    /// Typed parent reference `&T` (for `Config::map_type`) read via `Ctx::parent::<T>()`.
-    Typed(Sym),
-}
-
 #[derive(Debug)]
 pub(crate) enum TraitKind {
-    /// Field resolvers; `parent` is `None` for roots.
+    /// Field resolvers; `parent` is `None` for roots and `Some(rust_type)`
+    /// (`parent: &T`, read via `Ctx::parent::<T>()`) for non-root objects.
     Fields {
         is_root: bool,
-        parent: Option<ParentParam>,
+        parent: Option<Sym>,
         methods: IdxRange,
     },
     /// The reference resolver of an entity.
@@ -458,7 +453,6 @@ pub(crate) fn plan<'a>(
 struct Aux {
     args: IdxRange,
     fields_trait: Option<(Sym, Sym)>,
-    parent_ref: Option<Sym>,
     entity_trait: Option<(Sym, Sym)>,
     key: Option<Sym>,
 }
@@ -1177,13 +1171,6 @@ impl<'a> Planner<'a> {
                     let func = self.fns.claim_sym(&self.scratch, &mut self.arena);
 
                     entry.fields_trait = Some((name, func));
-                    if t.root_op.is_none() && !self.mapped(tname) {
-                        self.scratch.clear();
-                        self.scratch.push_str(self.arena.get(rust_sym));
-                        self.scratch.push_str("Ref");
-                        entry.parent_ref =
-                            Some(self.types.claim_sym(&self.scratch, &mut self.arena));
-                    }
                 }
             }
             if matches!(t.kind, Kind::Object | Kind::Interface) && t.is_resolvable_entity() {
@@ -1340,65 +1327,41 @@ impl<'a> Planner<'a> {
         self.ty_with_override(ty, false, false, Some(base))
     }
 
-    /// Borrowed return kind for a `{Type}Ref<'a>` accessor when the GraphQL
-    /// field can be read zero-copy via `input_field_ref`.
-    fn ref_ty_for_graphql(&self, ty: &TypeRef, override_base: Option<&str>) -> Option<RefKind> {
-        let (non_null, name) = match ty {
-            TypeRef::NonNullNamed(name) => (true, self.model.str(*name)),
-            TypeRef::Named(name) => (false, self.model.str(*name)),
-            _ => return None,
-        };
-        let is_value = if let Some(rust_type) = override_base {
-            match rust_type.trim() {
-                "String" | "::std::string::String" => false,
-                "Value" | "artemis_server::Value" | "::artemis_server::Value" => {
-                    let _ = self.paths().get(Rt::Value);
-                    true
-                }
-                _ => return None,
-            }
-        } else if matches!(name, "String" | "ID") && !self.config.scalars.contains_key(name) {
-            false
+    /// Classify how an object struct field converts in `TypedObject::field`
+    /// and `TypedObject::take_field`.
+    fn field_value_kind(&self, ty: &TypeRef, override_base: Option<&str>) -> FieldValueKind {
+        let base_name = ty.base(&self.model.arena);
+        let (inner_as, inner_take) = if let Some(rust_type) = override_base {
+            let builtin = is_builtin_field_value_rust_type(rust_type);
+            (builtin, builtin)
+        } else if let Some(mapped) = self.config.type_map.get(base_name) {
+            let builtin = is_builtin_field_value_rust_type(mapped);
+            (builtin, builtin)
+        } else if let Some(scalar) = self.config.scalars.get(base_name) {
+            let builtin = is_builtin_field_value_rust_type(&scalar.rust_type);
+            (builtin, builtin)
+        } else if matches!(base_name, "Int" | "Float" | "String" | "Boolean" | "ID") {
+            (true, true)
         } else {
-            let scalar = self.config.scalars.get(name)?;
-            match scalar.rust_type.trim() {
-                "String" | "::std::string::String" => false,
-                "Value" | "artemis_server::Value" | "::artemis_server::Value" => {
-                    let _ = self.paths().get(Rt::Value);
-                    true
-                }
-                _ => return None,
+            match self.model.get(base_name).map(|t| t.kind) {
+                Some(Kind::Enum) => (true, true),
+                Some(Kind::Object | Kind::Interface | Kind::Union) => (true, false),
+                _ => (false, false),
             }
         };
-        if !non_null {
-            let _ = self.paths().get(Rt::Option);
-        }
-        Some(match (non_null, is_value) {
-            (true, false) => RefKind::Str,
-            (false, false) => RefKind::OptStr,
-            (true, true) => RefKind::Value,
-            (false, true) => RefKind::OptValue,
-        })
-    }
-
-    /// Borrowed return kind for a `Config::extra_field` on `{Type}Ref<'a>`.
-    fn ref_ty_for_extra(&self, rust_type: &str) -> Option<RefKind> {
-        match rust_type.trim() {
-            "String" | "::std::string::String" => Some(RefKind::Str),
-            "Option<String>" | "Option<::std::string::String>" => {
-                let _ = self.paths().get(Rt::Option);
-                Some(RefKind::OptStr)
+        let outer_is_option_or_vec = !matches!(ty, TypeRef::NonNullNamed(_));
+        if outer_is_option_or_vec {
+            if inner_as {
+                FieldValueKind::AsAndTake
+            } else {
+                FieldValueKind::CloneAsTake
             }
-            "Value" | "artemis_server::Value" | "::artemis_server::Value" => {
-                let _ = self.paths().get(Rt::Value);
-                Some(RefKind::Value)
+        } else {
+            match (inner_as, inner_take) {
+                (true, true) => FieldValueKind::AsAndTake,
+                (true, false) => FieldValueKind::AsOnly,
+                (false, _) => FieldValueKind::CloneOnly,
             }
-            "Option<Value>" | "Option<artemis_server::Value>" => {
-                let _ = self.paths().get(Rt::Option);
-                let _ = self.paths().get(Rt::Value);
-                Some(RefKind::OptValue)
-            }
-            _ => None,
         }
     }
 
@@ -1629,7 +1592,7 @@ impl<'a> Planner<'a> {
                 key: vname,
                 rust,
                 ty,
-                ref_ty: None,
+                value_kind: FieldValueKind::CloneOnly,
                 description: self.ms_opt(v.description),
                 default_text: v.default.as_ref().map(|&(_, text)| self.ms(text)),
                 extra_doc: false,
@@ -1721,14 +1684,12 @@ impl<'a> Planner<'a> {
                             fields,
                             one_of: t.one_of,
                             boxed: self.boxed_types.contains(tname),
-                            parent_ref: None,
                             resolved_by: None,
                         });
                     }
                     Kind::Object => {
                         let root_op = t.root_op;
                         let is_root = root_op.is_some();
-                        let has_ref = entry.parent_ref.is_some();
                         let mut namer = LocalNamer::snake();
                         let fields_start = plan.all_fields.len();
                         let resolved_start = plan.all_resolved.len();
@@ -1749,14 +1710,12 @@ impl<'a> Planner<'a> {
                                     namer.claim_field(fname, &mut self.scratch, &mut self.arena);
                                 let field_ov = self.field_type_override(tname, fname);
                                 let ty = self.ty_with_override(&f.ty, boxed, false, field_ov);
-                                let ref_ty = has_ref
-                                    .then(|| self.ref_ty_for_graphql(&f.ty, field_ov))
-                                    .flatten();
+                                let value_kind = self.field_value_kind(&f.ty, field_ov);
                                 plan.all_fields.push(FieldItem {
                                     key: fname,
                                     rust: rust_f,
                                     ty,
-                                    ref_ty,
+                                    value_kind,
                                     description: self.ms_opt(f.description),
                                     default_text: None,
                                     extra_doc: false,
@@ -1780,9 +1739,7 @@ impl<'a> Planner<'a> {
                                         key: extra.key.as_str(),
                                         rust: rust_f,
                                         ty,
-                                        ref_ty: has_ref
-                                            .then(|| self.ref_ty_for_extra(&extra.rust_type))
-                                            .flatten(),
+                                        value_kind: FieldValueKind::CloneOnly,
                                         description: None,
                                         default_text: None,
                                         extra_doc: true,
@@ -1812,7 +1769,6 @@ impl<'a> Planner<'a> {
                                 fields: fields_range,
                                 one_of: false,
                                 boxed: self.boxed_types.contains(tname),
-                                parent_ref: entry.parent_ref,
                                 resolved_by,
                             });
                         }
@@ -1956,13 +1912,7 @@ impl<'a> Planner<'a> {
             register_fn,
             kind: TraitKind::Fields {
                 is_root,
-                parent: if is_root {
-                    None
-                } else if let Some(ref_name) = aux.parent_ref {
-                    Some(ParentParam::Borrowed(ref_name))
-                } else {
-                    Some(ParentParam::Typed(rust))
-                },
+                parent: (!is_root).then_some(rust),
                 methods: IdxRange::new(methods_start, plan.all_methods.len()),
             },
         });
@@ -2163,7 +2113,7 @@ impl<'a> Planner<'a> {
                 key: fname,
                 rust,
                 ty,
-                ref_ty: None,
+                value_kind: FieldValueKind::CloneOnly,
                 description: None,
                 default_text: None,
                 extra_doc: false,
@@ -2172,6 +2122,27 @@ impl<'a> Planner<'a> {
             });
         }
     }
+}
+
+fn is_builtin_field_value_rust_type(rust: &str) -> bool {
+    matches!(
+        rust.trim(),
+        "bool"
+            | "i32"
+            | "i64"
+            | "u32"
+            | "u64"
+            | "usize"
+            | "f64"
+            | "String"
+            | "::std::string::String"
+            | "Id"
+            | "artemis_server::Id"
+            | "::artemis_server::Id"
+            | "Value"
+            | "artemis_server::Value"
+            | "::artemis_server::Value"
+    )
 }
 
 fn is_hashable_rust_scalar(rust: &str) -> bool {

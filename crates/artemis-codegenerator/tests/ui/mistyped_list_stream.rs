@@ -11,7 +11,7 @@ use artemis_server::{Ctx, Error};
 struct Missing;
 
 impl schema::PersonResolvers for Missing {
-    fn friend(&self, _: &Ctx<'_>, _: schema::PersonRef<'_>) -> Result<Option<schema::Person>, Error> {
+    fn friend(&self, _: &Ctx<'_>, _: &schema::Person) -> Result<Option<schema::Person>, Error> {
         Ok(None)
     }
 }
@@ -19,14 +19,14 @@ impl schema::PersonResolvers for Missing {
 struct Whole;
 
 impl schema::PersonResolvers for Whole {
-    fn friend(&self, _: &Ctx<'_>, _: schema::PersonRef<'_>) -> Result<Option<schema::Person>, Error> {
+    fn friend(&self, _: &Ctx<'_>, _: &schema::Person) -> Result<Option<schema::Person>, Error> {
         Ok(None)
     }
 
     async fn posts(
         &self,
         _: &Ctx<'_>,
-        _: schema::PersonRef<'_>,
+        _: &schema::Person,
         _: schema::PersonPostsArgs,
     ) -> Result<Vec<Option<String>>, Error> {
         Ok(Vec::new())

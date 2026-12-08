@@ -250,22 +250,26 @@ Async resolvers are configured with `Config::resolve_async`,
 `Config::entity_async`, `Config::list_stream_async`, and
 `Config::subscription_event_async`:
 
-- Root fields (`Query`, `Mutation`, `Subscription`), federation entities, and
-  async list streams return `impl Future<Output = Result<T, Error>> + Send` and
-  are implemented as plain `async fn` borrowing `&self` and `&Ctx<'_>` (or
-  `&EntityCtx<'_>`) directly across `.await`.
-- Non-root object field resolvers return
-  `impl Future<Output = Result<T, Error>> + Send + use<'a, Self>` so they stay
-  on the executor's zero-clone detached fast path without cloning each parent
-  object; extract fields from `ctx` and `{Type}Ref<'_>` (or `&T` when the
-  object is bound with `Config::map_type`) before `async move`
-  (`&self` can still be borrowed across `.await`, and no `Box::pin` is needed).
+- Every async resolver method — root fields (`Query`, `Mutation`,
+  `Subscription`), non-root object fields receiving `parent: &T`, federation
+  entities, and async list streams — returns
+  `impl Future<Output = Result<T, Error>> + Send` and is implemented as plain
+  `async fn`, borrowing `&self`, `&Ctx<'_>` (or `&EntityCtx<'_>`), and
+  `parent: &T` across `.await` with no `Box::pin` and no `use<'a>`.
+- Stream resolvers (`Config::list_stream`, `Config::list_stream_async`, and
+  `Subscription` fields) return an unboxed RPITIT stream
+  `Result<impl Stream<Item: StreamItem<T>> + Send + use<Self>, Error>` (or
+  the async `Future` equivalent), accepting both infallible `T` items and
+  fallible `Result<T, E>` items with no `Box::pin` and no `EventStream`.
+- Both generated object structs and `Config::map_type` domain structs
+  implement `TypedObject` and are carried behind `Value::Typed(Arc<dyn TypedObject>)`,
+  passing `parent: &T` via `Ctx::parent::<T>()` with zero-copy `Arc` sharing
+  across `.await`.
 
 Use `Config::map_type` to bind GraphQL object types to existing
-`#[derive(SimpleObject)]` domain structs (passing `parent: &T` via
-`Ctx::parent::<T>()`), and `Config::scalar`, `Config::field_type`, or
-`Config::arg_type` to pick `artemis_server::Id` or any of the five `Int`
-types (`i32`, `i64`, `u32`, `u64`, `usize`; see
+`#[derive(SimpleObject)]` domain structs, and `Config::scalar`,
+`Config::field_type`, or `Config::arg_type` to pick `artemis_server::Id` or
+any of the five `Int` types (`i32`, `i64`, `u32`, `u64`, `usize`; see
 [built-in scalar mapping](scalars-and-directives.md#built-in-scalar-mapping)).
 
 In a real crate, `build.rs` calls `generate()`, and the crate includes

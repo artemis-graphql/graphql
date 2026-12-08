@@ -5,7 +5,7 @@ use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
 use artemis_parser as ast;
@@ -261,6 +261,198 @@ impl<'a> ResolveContext<'a> {
     }
 }
 
+/// Owned AST field-node list for [`OwnedResolveContext`], staying
+/// allocation-free for the common single-node case.
+#[derive(Clone)]
+pub(crate) enum OwnedFieldNodes<'a> {
+    One(&'a ast::Field),
+    Many(Vec<&'a ast::Field>),
+}
+
+impl<'a> OwnedFieldNodes<'a> {
+    #[inline]
+    pub(crate) fn first(&self) -> &'a ast::Field {
+        match self {
+            Self::One(f) => f,
+            Self::Many(v) => v[0],
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[&'a ast::Field] {
+        match self {
+            Self::One(f) => std::slice::from_ref(f),
+            Self::Many(v) => v.as_slice(),
+        }
+    }
+}
+
+/// Single borrowed response-path segment referencing an AST response name or list index.
+#[derive(Clone, Copy)]
+pub(crate) enum BorrowedPathSeg<'a> {
+    Field(&'a str),
+    Index(usize),
+}
+
+/// Zero-allocation snapshot of a response path for depths `<= 3`, spilling to
+/// the heap only for deeper async continuations.
+pub(crate) enum SavedPath<'a> {
+    Inline {
+        len: u8,
+        segs: [BorrowedPathSeg<'a>; 3],
+    },
+    Heap(Vec<BorrowedPathSeg<'a>>),
+}
+
+impl<'a> SavedPath<'a> {
+    #[inline]
+    pub(crate) fn from_borrowed_slice(slice: &[BorrowedPathSeg<'a>]) -> Self {
+        if slice.len() <= 3 {
+            let mut segs = [BorrowedPathSeg::Index(0); 3];
+            segs[..slice.len()].copy_from_slice(slice);
+            #[allow(clippy::cast_possible_truncation)]
+            Self::Inline {
+                len: slice.len() as u8,
+                segs,
+            }
+        } else {
+            Self::Heap(slice.to_vec())
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[BorrowedPathSeg<'a>] {
+        match self {
+            Self::Inline { len, segs } => &segs[..usize::from(*len)],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    pub(crate) fn to_vec(&self) -> Vec<PathSegment> {
+        let slice = self.as_slice();
+        let mut out = Vec::with_capacity(slice.len());
+        for seg in slice {
+            match *seg {
+                BorrowedPathSeg::Field(name) => out.push(PathSegment::Field(name.to_owned())),
+                BorrowedPathSeg::Index(idx) => out.push(PathSegment::Index(idx)),
+            }
+        }
+        out
+    }
+}
+
+/// Execution context that owns the per-field values (`parent`, `arguments`,
+/// `local_context`) and an inline response-path snapshot so an async
+/// [`FieldResolver`] whose future borrows [`ResolveContext`] can move it into
+/// one `async move` future via [`FieldResolver::resolve_owned`], staying on
+/// the executor's single-box detached list-join path without allocating a
+/// `Vec<PathSegment>` unless [`OwnedResolveContext::path`] is read.
+pub struct OwnedResolveContext<'a> {
+    pub(crate) schema: &'a Schema,
+    pub(crate) parent: Value,
+    pub(crate) parent_type: &'a ObjectType,
+    pub(crate) field_def: &'a FieldDef,
+    pub(crate) field_nodes: OwnedFieldNodes<'a>,
+    pub(crate) arguments: OrderedMap<String, Value>,
+    pub(crate) variables: &'a OrderedMap<String, Value>,
+    pub(crate) saved_path: SavedPath<'a>,
+    pub(crate) path_cache: OnceLock<Box<[PathSegment]>>,
+    pub(crate) data: &'a RequestData,
+    pub(crate) local_context: LocalContext,
+    pub(crate) operation: &'a ast::OperationDefinition,
+    pub(crate) fragments: &'a HashMap<String, &'a ast::FragmentDefinition>,
+    pub(crate) errors: &'a ErrorSink<'a>,
+}
+
+impl<'a> OwnedResolveContext<'a> {
+    /// The GraphQL schema being executed against.
+    #[inline]
+    pub const fn schema(&self) -> &'a Schema {
+        self.schema
+    }
+
+    /// The resolved parent value.
+    #[inline]
+    pub const fn parent(&self) -> &Value {
+        &self.parent
+    }
+
+    /// The concrete parent object type definition.
+    #[inline]
+    pub const fn parent_type(&self) -> &'a ObjectType {
+        self.parent_type
+    }
+
+    /// The schema field definition being resolved.
+    #[inline]
+    pub const fn field_def(&self) -> &'a FieldDef {
+        self.field_def
+    }
+
+    /// All coerced field arguments.
+    #[inline]
+    pub const fn arguments(&self) -> &OrderedMap<String, Value> {
+        &self.arguments
+    }
+
+    /// Look up a coerced field argument by name.
+    #[inline]
+    pub fn arg(&self, name: &str) -> Option<&Value> {
+        self.arguments.get(name)
+    }
+
+    /// Request-scoped dependency-injection / context data.
+    #[inline]
+    pub const fn data(&self) -> &'a RequestData {
+        self.data
+    }
+
+    /// Subtree-scoped local context inherited from ancestor fields.
+    #[inline]
+    pub const fn local_context(&self) -> &LocalContext {
+        &self.local_context
+    }
+
+    /// Current response path to this field (materialized lazily on first call).
+    #[inline]
+    pub fn path(&self) -> &[PathSegment] {
+        self.path_cache
+            .get_or_init(|| self.saved_path.to_vec().into_boxed_slice())
+    }
+
+    /// Report an additional error located at this field extended by
+    /// `relative_path` (see [`ResolveContext::add_error_at`]).
+    pub fn add_error_at(&self, relative_path: &[PathSegment], error: FieldError) {
+        let base = self.path();
+        let mut path = Vec::with_capacity(base.len() + relative_path.len());
+        path.extend_from_slice(base);
+        path.extend_from_slice(relative_path);
+        self.errors
+            .push_field_error(error, self.field_nodes.first().span, path);
+    }
+
+    /// Borrow a [`ResolveContext`] referencing the fields owned by `self`.
+    #[inline]
+    pub fn as_resolve_context(&self) -> ResolveContext<'_> {
+        ResolveContext {
+            schema: self.schema,
+            parent: &self.parent,
+            parent_type: self.parent_type,
+            field_def: self.field_def,
+            field_node: self.field_nodes.first(),
+            field_nodes: self.field_nodes.as_slice(),
+            arguments: &self.arguments,
+            variables: self.variables,
+            path: self.path(),
+            data: self.data,
+            local_context: &self.local_context,
+            operation: self.operation,
+            fragments: self.fragments,
+            errors: self.errors,
+        }
+    }
+}
+
 /// Dynamic field resolver interface (the `graphql-java` `DataFetcher` analog).
 ///
 /// Both `artemis-server` and `artemis-schema-first` target this trait.
@@ -291,6 +483,22 @@ pub trait FieldResolver: Send + Sync {
         ctx: ResolveContext<'_>,
     ) -> Option<ResolveFuture<'a>> {
         self.resolve_detached(ctx)
+    }
+
+    /// Optional fast-path hook for async resolvers whose future borrows from
+    /// [`ResolveContext`] (for example `artemis-server`'s `AsyncResolver`):
+    /// takes ownership of the per-field values from `ctx` so the resolver can
+    /// move them into a single boxed future and stay on the executor's
+    /// detached list-join path without an extra wrapper box.
+    ///
+    /// Returning `None` leaves `ctx` intact to fall through to
+    /// [`FieldResolver::resolve_taking_args`] / [`FieldResolver::resolve`].
+    #[inline]
+    fn resolve_owned<'a>(
+        &'a self,
+        _ctx: &mut Option<OwnedResolveContext<'a>>,
+    ) -> Option<ResolveFuture<'a>> {
+        None
     }
 
     /// Optional fast-path hook for resolvers that consume coerced field

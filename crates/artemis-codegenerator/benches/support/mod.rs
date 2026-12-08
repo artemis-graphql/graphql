@@ -23,9 +23,9 @@ use std::future::Future;
 use std::sync::Arc;
 
 use artemis_dataloader::BatchLoader;
-use artemis_server::stream::iter;
+use artemis_server::stream::{Stream, iter};
 use artemis_server::{
-    Ctx, EntityCtx, Error, EventStream, Request, Response, Server, ServerBuilder, Value,
+    Ctx, EntityCtx, Error, Request, Response, Server, ServerBuilder, StreamItem, Value,
 };
 
 #[allow(clippy::all, clippy::pedantic)]
@@ -34,9 +34,8 @@ use artemis_server::{
 pub mod generated;
 
 use generated::{
-    Author, Listing, ListingRef, ListingStatus, Product, ProductKey, ProductRef,
-    ProductRelatedArgs, QueryListingsArgs, QueryProductArgs, QueryProductStreamArgs,
-    QueryProductsArgs,
+    Author, Listing, ListingStatus, Product, ProductKey, ProductRelatedArgs, QueryListingsArgs,
+    QueryProductArgs, QueryProductStreamArgs, QueryProductsArgs,
 };
 
 pub const SDL: &str = include_str!("../../tests/fixtures/bench_runtime.graphql");
@@ -460,87 +459,69 @@ impl generated::QueryResolvers for Generated {
         &self,
         ctx: &Ctx<'_>,
         args: QueryProductStreamArgs,
-    ) -> Result<EventStream<Product>, Error> {
+    ) -> Result<impl Stream<Item: StreamItem<Product>> + Send + use<>, Error> {
         let first = usize::try_from(args.first.unwrap_or(10)).unwrap_or(0);
         let store = ctx.data::<Store>()?;
-        let items: Vec<Result<Product, Error>> = store
+        let items: Vec<Product> = store
             .list(first, None, None)
             .into_iter()
-            .map(|r| Ok(product(r)))
+            .map(product)
             .collect();
-        Ok(Box::pin(iter(items)))
+        Ok(iter(items))
     }
 }
 
 impl generated::ProductResolvers for Generated {
-    fn label(&self, _: &Ctx<'_>, parent: ProductRef<'_>) -> Result<String, Error> {
-        Ok(label(parent.name()?, i64::from(parent.price()?)))
+    fn label(&self, _: &Ctx<'_>, parent: &Product) -> Result<String, Error> {
+        Ok(label(&parent.name, i64::from(parent.price)))
     }
 
-    fn author<'a>(
-        &'a self,
-        ctx: &Ctx<'_>,
-        parent: ProductRef<'_>,
-    ) -> impl Future<Output = Result<Author, Error>> + Send + use<'a> {
-        let loader = ctx.loader::<AuthorLoader>();
-        let id = parent.author_id().map(str::to_owned);
-        async move {
-            let id = id?;
-            let author = loader?.load(id.clone()).await?;
-            author
-                .map(|a| Author {
-                    id: a.id,
-                    name: a.name,
-                })
-                .ok_or_else(|| Error::internal_message(format!("no author {id}")))
-        }
+    async fn author(&self, ctx: &Ctx<'_>, parent: &Product) -> Result<Author, Error> {
+        let id = &parent.author_id;
+        let author = ctx.loader::<AuthorLoader>()?.load(id.clone()).await?;
+        author
+            .map(|a| Author {
+                id: a.id,
+                name: a.name,
+            })
+            .ok_or_else(|| Error::internal_message(format!("no author {id}")))
     }
 
     async fn related(
         &self,
         ctx: &Ctx<'_>,
-        parent: ProductRef<'_>,
+        parent: &Product,
         args: ProductRelatedArgs,
-    ) -> Result<EventStream<Product>, Error> {
+    ) -> Result<impl Stream<Item: StreamItem<Product>> + Send + use<>, Error> {
         let first = usize::try_from(args.first.unwrap_or(3)).unwrap_or(0);
-        let price = parent.price()?;
         let store = ctx.data::<Store>()?;
-        let items: Vec<Result<Product, Error>> = store
-            .list(first, Some(i64::from(price)), None)
+        let items: Vec<Product> = store
+            .list(first, Some(i64::from(parent.price)), None)
             .into_iter()
-            .map(|r| Ok(product(r)))
+            .map(product)
             .collect();
-        let stream: EventStream<Product> = Box::pin(iter(items));
-        Ok(stream)
+        Ok(iter(items))
     }
 }
 
 impl generated::ListingResolvers for Generated {
-    fn summary(&self, _: &Ctx<'_>, parent: ListingRef<'_>) -> Result<String, Error> {
-        Ok(summary(parent.title()?, parent.category()?))
+    fn summary(&self, _: &Ctx<'_>, parent: &Listing) -> Result<String, Error> {
+        Ok(summary(&parent.title, &parent.category))
     }
 
-    fn badge(&self, _: &Ctx<'_>, parent: ListingRef<'_>) -> Result<String, Error> {
-        Ok(badge(parent.currency()?, i64::from(parent.price()?)))
+    fn badge(&self, _: &Ctx<'_>, parent: &Listing) -> Result<String, Error> {
+        Ok(badge(&parent.currency, i64::from(parent.price)))
     }
 
-    fn author<'a>(
-        &'a self,
-        ctx: &Ctx<'_>,
-        parent: ListingRef<'_>,
-    ) -> impl Future<Output = Result<Author, Error>> + Send + use<'a> {
-        let loader = ctx.loader::<AuthorLoader>();
-        let id = parent.author_id().map(str::to_owned);
-        async move {
-            let id = id?;
-            let author = loader?.load(id.clone()).await?;
-            author
-                .map(|a| Author {
-                    id: a.id,
-                    name: a.name,
-                })
-                .ok_or_else(|| Error::internal_message(format!("no author {id}")))
-        }
+    async fn author(&self, ctx: &Ctx<'_>, parent: &Listing) -> Result<Author, Error> {
+        let id = &parent.author_id;
+        let author = ctx.loader::<AuthorLoader>()?.load(id.clone()).await?;
+        author
+            .map(|a| Author {
+                id: a.id,
+                name: a.name,
+            })
+            .ok_or_else(|| Error::internal_message(format!("no author {id}")))
     }
 }
 

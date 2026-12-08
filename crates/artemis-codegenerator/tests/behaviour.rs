@@ -9,8 +9,9 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use artemis_server::stream::{Stream, iter};
 use artemis_server::{
-    Ctx, EntityCtx, Error, EventStream, FromValue, Representation, Request, Server, Value,
+    Ctx, EntityCtx, Error, FromValue, Representation, Request, Server, StreamItem, Value,
 };
 
 #[allow(clippy::all, clippy::pedantic, dead_code)]
@@ -24,9 +25,9 @@ mod federation;
 
 use behaviour::{
     Choice, EchoInput, EchoOutput, Kind, MutationRenameArgs, Named, Node, Person, PersonPostsArgs,
-    PersonRef, QueryEchoArgs, QueryKindArgs, QueryMatrixArgs, QueryNumbersArgs, QueryPickArgs,
-    QueryRawArgs, QuerySearchArgs, QueryTreeArgs, QueryTypeArgs, Robot, SearchResult,
-    SubscriptionGreetingsArgs, SubscriptionPersonArgs, Tree,
+    QueryEchoArgs, QueryKindArgs, QueryMatrixArgs, QueryNumbersArgs, QueryPickArgs, QueryRawArgs,
+    QuerySearchArgs, QueryTreeArgs, QueryTypeArgs, Robot, SearchResult, SubscriptionGreetingsArgs,
+    SubscriptionPersonArgs, Tree,
 };
 
 fn run(server: &Server, request: Request) -> String {
@@ -101,26 +102,29 @@ fn tree(depth: i32, parent: Option<Tree>) -> Tree {
 
 impl behaviour::QueryResolvers for App {
     /// An async list: a stream of `1..=to`; past 5, an `Err` item ends it.
-    fn numbers(&self, _: &Ctx<'_>, args: QueryNumbersArgs) -> Result<EventStream<i32>, Error> {
+    fn numbers(
+        &self,
+        _: &Ctx<'_>,
+        args: QueryNumbersArgs,
+    ) -> Result<impl Stream<Item: StreamItem<i32>> + Send + use<>, Error> {
         if args.to < 0 {
             return Err(Error::new("negative"));
         }
-        Ok(Box::pin(artemis_server::stream::iter((1..=args.to).map(
-            |n| {
-                if n > 5 {
-                    Err(Error::new("too many"))
-                } else {
-                    Ok(n)
-                }
-            },
-        ))))
+        Ok(iter((1..=args.to).map(|n| {
+            if n > 5 {
+                Err(Error::new("too many"))
+            } else {
+                Ok(n)
+            }
+        })))
     }
 
     /// An async list set up asynchronously.
-    async fn people(&self, _: &Ctx<'_>) -> Result<EventStream<Person>, Error> {
-        let people: EventStream<Person> =
-            Box::pin(artemis_server::stream::iter([Ok(ada()), Ok(ada())]));
-        Ok(people)
+    async fn people(
+        &self,
+        _: &Ctx<'_>,
+    ) -> Result<impl Stream<Item: StreamItem<Person>> + Send + use<>, Error> {
+        Ok(iter([ada(), ada()]))
     }
 
     fn search(&self, _: &Ctx<'_>, args: QuerySearchArgs) -> Result<Vec<SearchResult>, Error> {
@@ -193,16 +197,13 @@ impl behaviour::SubscriptionResolvers for App {
         &self,
         _: &Ctx<'_>,
         args: SubscriptionPersonArgs,
-    ) -> Result<EventStream<Option<Person>>, Error> {
+    ) -> Result<impl Stream<Item: StreamItem<Option<Person>>> + Send + use<>, Error> {
         let found = (args.id == "p1").then(ada);
         let renamed = found.clone().map(|p| Person {
             name: "Ada L.".into(),
             ..p
         });
-        Ok(Box::pin(artemis_server::stream::iter([
-            Ok(found),
-            Ok(renamed),
-        ])))
+        Ok(iter([found, renamed]))
     }
 
     /// Source events are people; each is mapped by `greetings_event`.
@@ -210,16 +211,13 @@ impl behaviour::SubscriptionResolvers for App {
         &self,
         _: &Ctx<'_>,
         _: SubscriptionGreetingsArgs,
-    ) -> Result<EventStream<Person>, Error> {
+    ) -> Result<impl Stream<Item: StreamItem<Person>> + Send + use<>, Error> {
         let grace = Person {
             id: "p3".into(),
             name: "Grace".into(),
             ..ada()
         };
-        Ok(Box::pin(artemis_server::stream::iter([
-            Ok(ada()),
-            Ok(grace),
-        ])))
+        Ok(iter([ada(), grace]))
     }
 
     fn greetings_event(
@@ -239,8 +237,11 @@ impl behaviour::SubscriptionResolvers for App {
         Ok(format!("{hello}, {}", event.name))
     }
 
-    fn names(&self, _: &Ctx<'_>) -> Result<EventStream<Person>, Error> {
-        Ok(Box::pin(artemis_server::stream::iter([Ok(ada())])))
+    fn names(
+        &self,
+        _: &Ctx<'_>,
+    ) -> Result<impl Stream<Item: StreamItem<Person>> + Send + use<>, Error> {
+        Ok(iter([ada()]))
     }
 
     async fn names_event(&self, _: &Ctx<'_>, event: Person) -> Result<String, Error> {
@@ -253,26 +254,24 @@ impl behaviour::PersonResolvers for App {
     async fn posts(
         &self,
         _: &Ctx<'_>,
-        parent: PersonRef<'_>,
+        parent: &Person,
         args: PersonPostsArgs,
-    ) -> Result<EventStream<Option<String>>, Error> {
-        let name = parent.name()?;
+    ) -> Result<impl Stream<Item: StreamItem<Option<String>>> + Send + use<>, Error> {
         let first = usize::try_from(args.first.unwrap_or(3)).unwrap_or(0);
-        let posts: Vec<Result<Option<String>, Error>> = (1..=3)
-            .map(|i| Ok((i != 2).then(|| format!("{name} #{i}"))))
+        let posts: Vec<Option<String>> = (1..=3)
+            .map(|i| (i != 2).then(|| format!("{} #{i}", parent.name)))
             .take(first)
             .collect();
-        let posts: EventStream<Option<String>> = Box::pin(artemis_server::stream::iter(posts));
-        Ok(posts)
+        Ok(iter(posts))
     }
 
-    /// The typed borrowed parent view: reads fields on demand from the parent value.
-    fn friend(&self, _: &Ctx<'_>, parent: PersonRef<'_>) -> Result<Option<Person>, Error> {
+    /// The typed parent: reads fields directly from `&Person`.
+    fn friend(&self, _: &Ctx<'_>, parent: &Person) -> Result<Option<Person>, Error> {
         self.friend_calls.fetch_add(1, Ordering::SeqCst);
-        if parent.id()? == "p1" {
+        if parent.id == "p1" {
             Ok(Some(Person {
                 id: "p2".into(),
-                name: format!("friend of {}", parent.name()?),
+                name: format!("friend of {}", parent.name),
                 greeting: "Hi".into(),
             }))
         } else {
@@ -326,10 +325,17 @@ impl behaviour::QueryResolvers for Shared {
     fn kind(&self, ctx: &Ctx<'_>, args: QueryKindArgs) -> Result<Kind, Error> {
         self.0.kind(ctx, args)
     }
-    fn numbers(&self, ctx: &Ctx<'_>, args: QueryNumbersArgs) -> Result<EventStream<i32>, Error> {
+    fn numbers(
+        &self,
+        ctx: &Ctx<'_>,
+        args: QueryNumbersArgs,
+    ) -> Result<impl Stream<Item: StreamItem<i32>> + Send + use<>, Error> {
         self.0.numbers(ctx, args)
     }
-    async fn people(&self, ctx: &Ctx<'_>) -> Result<EventStream<Person>, Error> {
+    async fn people(
+        &self,
+        ctx: &Ctx<'_>,
+    ) -> Result<impl Stream<Item: StreamItem<Person>> + Send + use<>, Error> {
         self.0.people(ctx).await
     }
 }
@@ -345,7 +351,7 @@ impl behaviour::SubscriptionResolvers for Shared {
         &self,
         ctx: &Ctx<'_>,
         args: SubscriptionPersonArgs,
-    ) -> Result<EventStream<Option<Person>>, Error> {
+    ) -> Result<impl Stream<Item: StreamItem<Option<Person>>> + Send + use<>, Error> {
         self.0.person(ctx, args)
     }
 
@@ -353,7 +359,7 @@ impl behaviour::SubscriptionResolvers for Shared {
         &self,
         ctx: &Ctx<'_>,
         args: SubscriptionGreetingsArgs,
-    ) -> Result<EventStream<Person>, Error> {
+    ) -> Result<impl Stream<Item: StreamItem<Person>> + Send + use<>, Error> {
         self.0.greetings(ctx, args)
     }
 
@@ -366,7 +372,10 @@ impl behaviour::SubscriptionResolvers for Shared {
         self.0.greetings_event(ctx, event, args)
     }
 
-    fn names(&self, ctx: &Ctx<'_>) -> Result<EventStream<Person>, Error> {
+    fn names(
+        &self,
+        ctx: &Ctx<'_>,
+    ) -> Result<impl Stream<Item: StreamItem<Person>> + Send + use<>, Error> {
         self.0.names(ctx)
     }
 
@@ -376,15 +385,15 @@ impl behaviour::SubscriptionResolvers for Shared {
 }
 
 impl behaviour::PersonResolvers for Shared {
-    fn friend(&self, ctx: &Ctx<'_>, parent: PersonRef<'_>) -> Result<Option<Person>, Error> {
+    fn friend(&self, ctx: &Ctx<'_>, parent: &Person) -> Result<Option<Person>, Error> {
         self.0.friend(ctx, parent)
     }
     async fn posts(
         &self,
         ctx: &Ctx<'_>,
-        parent: PersonRef<'_>,
+        parent: &Person,
         args: PersonPostsArgs,
-    ) -> Result<EventStream<Option<String>>, Error> {
+    ) -> Result<impl Stream<Item: StreamItem<Option<String>>> + Send + use<>, Error> {
         self.0.posts(ctx, parent, args).await
     }
 }
@@ -451,12 +460,10 @@ fn parents_are_typed_and_property_fields_need_no_resolver() {
         query(&server, r#"subscription { person(id: "p1") { name } }"#)
             .contains("subscription entry point")
     );
-    // `TryFrom<PersonRef<'_>> for Person` decodes the full owned struct on demand.
+    // Generated objects round-trip through `Value::Typed` and `FromValue`.
     let val = artemis_server::IntoValue::into_value(ada());
-    let view = <PersonRef<'_> as artemis_server::FromValueRef<'_>>::from_value_ref(&val).unwrap();
-    assert_eq!(view.id().unwrap(), "p1");
-    assert_eq!(view.name().unwrap(), "Ada");
-    assert_eq!(Person::try_from(view).unwrap(), ada());
+    assert_eq!(val.downcast_ref::<Person>(), Some(&ada()));
+    assert_eq!(Person::from_value(&val).unwrap(), ada());
 }
 
 /// Every response of `subscription`, as JSON.
@@ -715,13 +722,11 @@ impl federation::AccountResolvers for Subgraph {
     fn score(
         &self,
         _: &Ctx<'_>,
-        parent: federation::AccountRef<'_>,
+        parent: &federation::Account,
         args: federation::AccountScoreArgs,
     ) -> Result<Option<i32>, Error> {
         #[allow(clippy::cast_possible_truncation)]
-        Ok(parent
-            .balance()?
-            .map(|b| b as i32 * args.scale.unwrap_or(1)))
+        Ok(parent.balance.map(|b| b as i32 * args.scale.unwrap_or(1)))
     }
 }
 
