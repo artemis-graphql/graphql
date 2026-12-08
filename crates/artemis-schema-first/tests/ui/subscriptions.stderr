@@ -10,7 +10,7 @@ error: `Subscription` has no field `tick` (did you mean `ticks`?)
 27 |     fn tick() -> impl Stream<Item = i32> + Send + 'static {
    |        ^^^^
 
-error: the events of `Subscription.countdown` are `Int!`: `Int` is a built-in scalar and the Rust type is a string; use an integer type such as `i32` or `i64`
+error: the events of `Subscription.countdown` are `Int!`: `Int` is a built-in scalar and the Rust type is a string; use `i32`, `i64`, `u32`, `u64`, or `usize`
   --> tests/ui/subscriptions.rs:33:58
    |
 33 |     fn countdown(from: i32) -> impl Stream<Item = Result<String, std::fmt::Error>> + Send + 'static {

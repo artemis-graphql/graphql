@@ -4,7 +4,7 @@ error: `Query.count` is `Int!`, not a list: `stream` makes an async-list resolve
 15 |     #[query(stream)]
    |             ^^^^^^
 
-error: the items of `Query.numbers: [Int!]!` are `Int!`: `Int` is a built-in scalar and the Rust type is a string; use an integer type such as `i32` or `i64`
+error: the items of `Query.numbers: [Int!]!` are `Int!`: `Int` is a built-in scalar and the Rust type is a string; use `i32`, `i64`, `u32`, `u64`, or `usize`
   --> tests/ui/list_streams.rs:22:54
    |
 22 |     fn numbers(to: i32) -> impl Stream<Item = Result<String, std::fmt::Error>> + Send + 'static {

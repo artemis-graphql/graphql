@@ -260,10 +260,14 @@
 //! # Configuration
 //!
 //! [`Config`]: scalar mappings with their wire coercion
-//! ([`ScalarType`]), mapping GraphQL types to existing Rust types
-//! ([`Config::map_type`]), renames, resolver and async choices, Rust-only
+//! ([`ScalarType`]), per-field and per-argument Rust type overrides
+//! ([`Config::field_type`], [`Config::arg_type`]), mapping GraphQL types to
+//! existing Rust types ([`Config::map_type`], passing `parent: &T` via
+//! `Ctx::parent::<T>()`), renames, resolver and async choices, Rust-only
 //! struct fields ([`Config::extra_field`]), derives and attributes, the
-//! module layout ([`Layout`]), and whether the SDL is embedded.
+//! module layout ([`Layout`]), and whether the SDL is embedded. See
+//! [`artemis-server`'s built-in scalar mapping](https://docs.rs/artemis-server/latest/artemis_server/#built-in-scalar-mapping)
+//! for `artemis_server::Id` and the five accepted `Int` integer types.
 //!
 //! # Generated code and lints
 //!

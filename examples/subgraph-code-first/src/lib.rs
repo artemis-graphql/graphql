@@ -22,8 +22,9 @@ use artemis_server::{Error, Server, Value, codes};
 use axum::Router;
 
 pub use artemis_example_subgraph::{
-    Inventory, InventoryError, Product as StoreProduct, ProductLoader, USER_HEADER,
-    Viewer as RequestViewer, Warehouse as StoreWarehouse, WarehouseLoader, routes, serve_with,
+    DateTime as StoreDateTime, Inventory, InventoryError, Product as StoreProduct, ProductLoader,
+    USER_HEADER, Viewer as RequestViewer, Warehouse as StoreWarehouse, WarehouseLoader, routes,
+    serve_with,
 };
 
 /// An instant in UTC, as an RFC 3339 string: `2024-01-31T12:00:00Z`.
@@ -51,10 +52,10 @@ pub struct Product {
 impl From<&StoreProduct> for Product {
     fn from(p: &StoreProduct) -> Self {
         Self {
-            sku: Id::from(p.sku.as_str()),
+            sku: p.sku.clone(),
             name: p.name.clone(),
             stock: p.stock,
-            updated_at: DateTime(p.updated_at),
+            updated_at: DateTime(p.updated_at.0),
             warehouse_code: p.warehouse.clone(),
         }
     }
@@ -63,10 +64,10 @@ impl From<&StoreProduct> for Product {
 impl From<StoreProduct> for Product {
     fn from(p: StoreProduct) -> Self {
         Self {
-            sku: Id::from(p.sku),
+            sku: p.sku,
             name: p.name,
             stock: p.stock,
-            updated_at: DateTime(p.updated_at),
+            updated_at: DateTime(p.updated_at.0),
             warehouse_code: p.warehouse,
         }
     }
@@ -118,7 +119,7 @@ pub struct Warehouse {
 impl From<StoreWarehouse> for Warehouse {
     fn from(w: StoreWarehouse) -> Self {
         Self {
-            code: Id::from(w.code),
+            code: w.code,
             city: w.city,
         }
     }
@@ -151,15 +152,16 @@ impl Query {
         updated_since: Option<DateTime>,
         #[data] inventory: &Inventory,
     ) -> Iter<std::vec::IntoIter<Product>> {
-        let products = inventory.list(first.unwrap_or(10), updated_since.map(|d| d.0));
+        let products = inventory.list(
+            first.unwrap_or(10),
+            updated_since.map(|d| StoreDateTime(d.0)),
+        );
         iter(products.into_iter().map(Product::from).collect::<Vec<_>>())
     }
 
     /// The caller identified by the `x-user-id` header.
     fn me(#[data] viewer: Option<&RequestViewer>) -> Option<Viewer> {
-        viewer.map(|v| Viewer {
-            id: Id::from(v.id.as_str()),
-        })
+        viewer.map(|v| Viewer { id: v.id.clone() })
     }
 }
 

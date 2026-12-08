@@ -90,7 +90,7 @@ async fn stock_changes_in_process() {
             .variable("sku", sku)
             .variable("q", quantity)
             .data(Viewer {
-                id: "ada".to_owned(),
+                id: artemis_server::Id::from("ada"),
             })
     };
 

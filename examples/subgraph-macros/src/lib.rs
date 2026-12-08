@@ -34,21 +34,15 @@ use std::sync::Arc;
 
 use artemis_axum::Shutdown;
 use artemis_dataloader::DataLoader;
-use artemis_example_subgraph::datetime;
-use artemis_schema_first::{Scalar, resolvers};
+use artemis_schema_first::resolvers;
 use artemis_server::stream::{Iter, Stream, iter};
-use artemis_server::{Error, Server, codes};
+use artemis_server::{Error, Id, Server, codes};
 use axum::Router;
 
 pub use artemis_example_subgraph::{
-    Inventory, InventoryError, Product, ProductLoader, SCHEMA, USER_HEADER, Viewer, Warehouse,
-    WarehouseLoader, routes, serve_with,
+    DateTime, Inventory, InventoryError, Product, ProductLoader, SCHEMA, USER_HEADER, Viewer,
+    Warehouse, WarehouseLoader, routes, serve_with,
 };
-
-/// An instant, in seconds since the Unix epoch; RFC 3339 on the wire.
-#[derive(Scalar, Debug, Clone, Copy, PartialEq, Eq)]
-#[graphql(serialize = datetime::serialize, parse = datetime::parse_value)]
-pub struct DateTime(pub i64);
 
 /// The subgraph's resolvers.
 pub struct InventoryResolvers;
@@ -60,10 +54,10 @@ impl InventoryResolvers {
     /// `_entities` and `product` share one batch and cache).
     #[query]
     async fn product(
-        sku: String,
+        sku: Id,
         products: DataLoader<ProductLoader>,
     ) -> Result<Option<Product>, Error> {
-        Ok(products.load(sku).await?)
+        Ok(products.load(sku.into_inner()).await?)
     }
 
     /// Products in SKU order, as an async list: with `@stream` each is
@@ -74,7 +68,7 @@ impl InventoryResolvers {
         updated_since: Option<DateTime>,
         #[data] inventory: &Inventory,
     ) -> Iter<std::vec::IntoIter<Product>> {
-        iter(inventory.list(first.unwrap_or(10), updated_since.map(|d| d.0)))
+        iter(inventory.list(first.unwrap_or(10), updated_since))
     }
 
     /// The caller, if the request names one.
@@ -86,7 +80,7 @@ impl InventoryResolvers {
     /// Add stock; requires a caller.
     #[mutation]
     fn restock(
-        sku: String,
+        sku: Id,
         quantity: i64,
         #[data] viewer: Option<&Viewer>,
         #[data] inventory: &Inventory,
@@ -103,10 +97,10 @@ impl InventoryResolvers {
     /// Each product as `restock` changes it (only `sku`'s when given).
     #[subscription]
     fn stock_changed(
-        sku: Option<String>,
+        sku: Option<Id>,
         #[data] inventory: &Inventory,
     ) -> impl Stream<Item = Product> + Send + use<> {
-        inventory.stock_changes(sku, Product::clone)
+        inventory.stock_changes(sku.map(Id::into_inner), Product::clone)
     }
 
     /// A product's warehouse, batched per level by the warehouse loader.

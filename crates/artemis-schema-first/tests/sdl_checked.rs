@@ -13,7 +13,7 @@
 use std::sync::Arc;
 
 use artemis_schema_first::{Enum, InputObject, Scalar, SimpleObject, entity, resolvers};
-use artemis_server::{Error, Request, Server, Value};
+use artemis_server::{Error, Id, Request, Server, Value};
 
 const SCHEMA: &str = include_str!("fixtures/library.graphql");
 
@@ -313,4 +313,155 @@ fn checked_code_serves_the_schema() {
         ),
         r#"{"data":{"_entities":[{"title":"Odes"},{"name":"Ursula"}]}}"#
     );
+}
+
+#[derive(SimpleObject, Clone)]
+#[graphql(name = "Author", schema = "tests/fixtures/library.graphql")]
+struct IdAuthor {
+    id: Id,
+    name: String,
+}
+
+#[derive(InputObject)]
+#[graphql(name = "BookFilter", schema = "tests/fixtures/library.graphql")]
+struct U32BookFilter {
+    title_contains: Option<String>,
+    limit: u32,
+}
+
+#[derive(InputObject)]
+struct IdAuthorKey {
+    id: Id,
+}
+
+#[derive(Clone)]
+struct IdAuthorLoader;
+
+impl artemis_dataloader::BatchLoader for IdAuthorLoader {
+    type Key = Id;
+    type Value = IdAuthor;
+    type Error = std::convert::Infallible;
+
+    async fn load(
+        &self,
+        keys: &[Id],
+    ) -> Result<std::collections::HashMap<Id, IdAuthor>, Self::Error> {
+        Ok(keys
+            .iter()
+            .map(|id| {
+                (
+                    id.clone(),
+                    IdAuthor {
+                        id: id.clone(),
+                        name: format!("Author {id}"),
+                    },
+                )
+            })
+            .collect())
+    }
+}
+
+struct IdAndIntResolvers;
+
+#[resolvers(schema = "tests/fixtures/library.graphql")]
+#[entity(Author, key = "id", loader = IdAuthorLoader)]
+impl IdAndIntResolvers {
+    #[query]
+    fn book(id: Id) -> Option<Value> {
+        Some(Value::object([
+            ("id", Value::from(id)),
+            ("title", Value::from("IdBook")),
+            ("genre", Value::Enum("HISTORY".into())),
+        ]))
+    }
+
+    #[query]
+    fn books(first: usize, filter: Option<U32BookFilter>) -> Vec<Value> {
+        let count = filter.map_or(first, |f| {
+            let _ = f.title_contains;
+            usize::try_from(f.limit).unwrap_or(0).min(first)
+        });
+        let _ = count;
+        Vec::new()
+    }
+
+    #[query]
+    fn count() -> u32 {
+        42
+    }
+
+    #[query]
+    fn titles() -> Vec<String> {
+        Vec::new()
+    }
+
+    #[query]
+    fn rating(id: Id) -> Option<f64> {
+        (id == "b1").then_some(4.5)
+    }
+
+    #[mutation]
+    fn add_book(input: BookInput) -> Value {
+        let _ = input;
+        Value::empty_object()
+    }
+
+    #[resolver(Book)]
+    fn author(#[parent("id")] id: Id) -> IdAuthor {
+        IdAuthor {
+            id,
+            name: "FromId".into(),
+        }
+    }
+
+    #[entity(Book)]
+    fn book_entity(id: Id) -> Value {
+        Value::object([
+            ("id", Value::from(id)),
+            ("title", Value::from("EntityId")),
+            ("genre", Value::Enum("POETRY".into())),
+        ])
+    }
+}
+
+#[test]
+fn id_and_u32_work_across_all_checked_macro_positions() {
+    let server = Server::builder()
+        .sdl(SCHEMA)
+        .loader(IdAuthorLoader)
+        .register(IdAndIntResolvers)
+        .build()
+        .unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let run = |q: &str| {
+        rt.block_on(server.execute(Request::new(q)))
+            .to_json_string()
+    };
+    assert_eq!(
+        run(r#"{ book(id: "b1") { id author { id name } } count rating(id: "b1") }"#),
+        r#"{"data":{"book":{"id":"b1","author":{"id":"b1","name":"FromId"}},"count":42,"rating":4.5}}"#
+    );
+    assert_eq!(
+        run("{ books(first: 2, filter: { limit: 5 }) { id } }"),
+        r#"{"data":{"books":[]}}"#
+    );
+    assert!(
+        run("{ books(first: 2, filter: { limit: -1 }) { id } }")
+            .contains("expected non-negative Int, found Int")
+    );
+    assert_eq!(
+        run(
+            r#"{ _entities(representations: [{ __typename: "Author", id: "a7" }, { __typename: "Book", id: "b9" }]) { ... on Author { id name } ... on Book { id title } } }"#
+        ),
+        r#"{"data":{"_entities":[{"id":"a7","name":"Author a7"},{"id":"b9","title":"EntityId"}]}}"#
+    );
+    // InputObject with Id field works too.
+    let key = <IdAuthorKey as artemis_server::FromValue>::from_value(&Value::object([(
+        "id",
+        Value::Int(42),
+    )]))
+    .unwrap();
+    assert_eq!(key.id, "42");
 }

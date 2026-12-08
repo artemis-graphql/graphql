@@ -13,7 +13,8 @@ these guides is compiled and run as a doc test of the unpublished
 - [Federation](federation.md): entities, `_service`, and what was and was
   not verified.
 - [Errors](errors.md): public and internal errors, mapping and masking.
-- [Custom scalars and directives](scalars-and-directives.md).
+- [Scalars and directives](scalars-and-directives.md): built-in scalar mapping,
+  custom scalars, and directive wirings.
 - [Subscriptions](subscriptions.md): streams, WebSocket and SSE.
 - [`@defer` and `@stream`](incremental-delivery.md): incremental delivery
   in process and over multipart HTTP.

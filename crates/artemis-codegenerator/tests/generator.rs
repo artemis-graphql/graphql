@@ -314,3 +314,155 @@ fn configuration_errors_name_the_option_and_suggest() {
         "{err}"
     );
 }
+
+#[test]
+fn id_scalar_and_field_arg_type_overrides() {
+    let sdl = r#"
+        extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+        type Query {
+            product(sku: ID!): Product
+            products(first: Int = 10, filter: Filter): [Product!]!
+            numbers: [Int!]!
+        }
+        input Filter {
+            id: ID
+            limit: Int = 5
+        }
+        type Product @key(fields: "sku") {
+            sku: ID!
+            stock: Int!
+            label: String!
+            warehouse: String!
+        }
+    "#;
+    let code = Generator::new()
+        .schema_str("s.graphql", sdl)
+        .config(
+            Config::new()
+                .scalar("ID", ScalarType::new("artemis_server::Id"))
+                .field_type("Product.stock", "i64")
+                .field_type("Filter.limit", "usize")
+                .field_type("Query.numbers", "u64")
+                .arg_type("Query.products", "first", "usize")
+                .list_stream("Query.numbers")
+                .resolve("Product.label")
+                .resolve_async("Product.warehouse"),
+        )
+        .render()
+        .unwrap();
+    // `ID` mapped to `artemis_server::Id` in args, output struct, input struct, and hashable entity key.
+    assert!(code.contains("pub sku: artemis_server::Id,"), "{code}");
+    assert!(
+        code.contains("pub id: Option<artemis_server::Id>,"),
+        "{code}"
+    );
+    assert!(
+        code.contains("#[derive(Debug, Clone, PartialEq, Eq, Hash)]\n    pub struct ProductKey {"),
+        "{code}"
+    );
+    // Per-field and per-arg integer overrides preserve SDL nullability/lists.
+    assert!(code.contains("pub stock: i64,"), "{code}");
+    assert!(code.contains("pub limit: Option<usize>,"), "{code}");
+    assert!(code.contains("pub first: Option<usize>,"), "{code}");
+    assert!(
+        code.contains("fn numbers(&self, ctx: &Ctx<'_>) -> Result<EventStream<u64>, Error>;"),
+        "{code}"
+    );
+    // Input default on overridden field falls back to `input_field_or_default`.
+    assert!(
+        code.contains(r#"input_field_or_default(object, "Filter", "limit", || Value::Int(5))"#),
+        "{code}"
+    );
+}
+
+#[test]
+fn map_type_uses_typed_parent_fast_path() {
+    let sdl = "
+        type Query { product: Product }
+        type Product {
+            sku: ID!
+            label: String!
+            warehouse: String!
+            tags: [String!]!
+        }
+    ";
+    let code = Generator::new()
+        .schema_str("s.graphql", sdl)
+        .config(
+            Config::new()
+                .map_type("Product", "crate::Product")
+                .resolve("Product.label")
+                .resolve_async("Product.warehouse")
+                .list_stream_async("Product.tags"),
+        )
+        .render()
+        .unwrap();
+    assert!(
+        code.contains("pub type Product = crate::Product;"),
+        "{code}"
+    );
+    assert!(!code.contains("pub struct ProductRef"), "{code}");
+    assert!(
+        code.contains("fn label(&self, ctx: &Ctx<'_>, parent: &Product) -> Result<String, Error>;"),
+        "{code}"
+    );
+    assert!(code.contains("ctx.parent::<Product>()?"), "{code}");
+    assert!(!code.contains("Product::from_value"), "{code}");
+}
+
+#[test]
+fn field_type_and_arg_type_errors_are_reported() {
+    let sdl = "
+        type Query {
+            products(first: Int): [Product!]!
+        }
+        input Filter { limit: Int }
+        type Product {
+            sku: ID!
+            avatar(size: Int): String
+        }
+    ";
+    let err = Generator::new()
+        .schema_str("s.graphql", sdl)
+        .config(
+            Config::new()
+                .map_type("Filter", "crate::Filter")
+                .property("Product.avatar")
+                .field_type("Filter.limit", "usize")
+                .field_type("Query.*", "usize")
+                .field_type("Query.prodcuts", "usize")
+                .arg_type("Query.products", "frist", "usize")
+                .arg_type("Product.avatar", "size", "usize"),
+        )
+        .render()
+        .unwrap_err();
+    let found = messages(&err);
+    for expected in [
+        "codegen config: field_type(\"Query.*\"): expected a field coordinate `Type.field`\n  help: name each field individually, or use `Config::scalar` to remap a scalar schema-wide",
+        "codegen config: field_type(\"Query.prodcuts\"): type `Query` has no field `prodcuts`\n  help: did you mean `products`?",
+        "codegen config: field_type(\"Filter.limit\"): `Filter` is mapped to `crate::Filter` so it has no generated fields",
+        "codegen config: arg_type(\"Query.products\", \"frist\"): field `Query.products` has no argument `frist`\n  help: did you mean `first`?",
+        "codegen config: arg_type(\"Product.avatar\", \"size\"): `Product.avatar` is served by the default property resolver and has no argument struct",
+    ] {
+        assert!(
+            found.contains(&expected.to_owned()),
+            "missing {expected:?} in {found:#?}"
+        );
+    }
+    // `field_type` on a mapped object's non-resolver, non-key field is rejected post-build.
+    let err = Generator::new()
+        .schema_str("s.graphql", sdl)
+        .config(
+            Config::new()
+                .map_type("Product", "crate::Product")
+                .field_type("Product.sku", "artemis_server::Id"),
+        )
+        .render()
+        .unwrap_err();
+    assert_eq!(
+        messages(&err),
+        [
+            "codegen config: field_type(\"Product.sku\"): `Product` is mapped to `crate::Product` and `Product.sku` is neither a resolver method nor an entity key field"
+        ]
+    );
+}

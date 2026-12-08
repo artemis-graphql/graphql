@@ -300,10 +300,12 @@ macro_rules! impl_builtin_scalar {
 impl_builtin_scalar!(bool => "Boolean");
 impl_builtin_scalar!(i32 => "Int");
 impl_builtin_scalar!(i64 => "Int");
+impl_builtin_scalar!(u32 => "Int");
 impl_builtin_scalar!(u64 => "Int");
 impl_builtin_scalar!(usize => "Int");
 impl_builtin_scalar!(f64 => "Float");
 impl_builtin_scalar!(String => "String");
+impl_builtin_scalar!(artemis_server::Id => "ID");
 
 impl GraphQLType for &str {
     fn type_name() -> Cow<'static, str> {

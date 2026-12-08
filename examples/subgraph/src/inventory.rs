@@ -13,8 +13,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use artemis_dataloader::BatchLoader;
 use artemis_schema_first::SimpleObject;
 use artemis_server::stream::Stream;
-use artemis_server::{FieldError, ToFieldError, Value, codes};
+use artemis_server::{FieldError, Id, ToFieldError, Value, codes};
 use tokio::sync::broadcast;
+
+use crate::datetime::DateTime;
 
 /// How many stock changes a subscriber may fall behind before it misses
 /// some (see [`StockChanges`]).
@@ -25,13 +27,13 @@ pub const CHANGES_CAPACITY: usize = 64;
 #[graphql(resolvers = "warehouse")]
 pub struct Product {
     /// Stock keeping unit (the entity key).
-    pub sku: String,
+    pub sku: Id,
     /// Display name.
     pub name: String,
     /// Units in stock.
     pub stock: i64,
     /// Last change, in seconds since the Unix epoch (`DateTime` scalar).
-    pub updated_at: i64,
+    pub updated_at: DateTime,
     /// Code of the warehouse holding the stock (resolved to a [`Warehouse`]
     /// by `Product.warehouse`; never serialized directly).
     #[graphql(internal)]
@@ -42,7 +44,7 @@ pub struct Product {
 #[derive(SimpleObject, Debug, Clone, PartialEq, Eq)]
 pub struct Warehouse {
     /// Short warehouse code.
-    pub code: String,
+    pub code: Id,
     /// City where the warehouse is located.
     pub city: String,
 }
@@ -102,10 +104,12 @@ impl Default for Inventory {
     }
 }
 
-fn now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+fn now() -> DateTime {
+    DateTime(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX)),
+    )
 }
 
 impl Inventory {
@@ -122,11 +126,11 @@ impl Inventory {
             store.insert(
                 sku.to_owned(),
                 Product {
-                    sku: sku.to_owned(),
+                    sku: Id::from(sku),
                     name: name.to_owned(),
                     stock,
                     // 2024-01-01T00:00:00Z plus i days.
-                    updated_at: 1_704_067_200 + 86_400 * i64::try_from(i).unwrap_or(0),
+                    updated_at: DateTime(1_704_067_200 + 86_400 * i64::try_from(i).unwrap_or(0)),
                     warehouse: warehouse.to_owned(),
                 },
             );
@@ -142,7 +146,7 @@ impl Inventory {
     }
 
     /// Products in SKU order updated at or after `since`, at most `first`.
-    pub fn list(&self, first: usize, since: Option<i64>) -> Vec<Product> {
+    pub fn list(&self, first: usize, since: Option<DateTime>) -> Vec<Product> {
         let products = self.products.read().expect("lock");
         products
             .values()
@@ -228,7 +232,7 @@ impl<T, F: Fn(&Product) -> T + Unpin> Stream for StockChanges<F> {
             };
             self.next = Box::pin(receive(rx));
             match result {
-                Ok(product) if self.sku.as_ref().is_none_or(|sku| *sku == product.sku) => {
+                Ok(product) if self.sku.as_ref().is_none_or(|sku| product.sku == *sku) => {
                     return Poll::Ready(Some((self.map)(&product)));
                 }
                 Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
@@ -282,7 +286,7 @@ impl BatchLoader for WarehouseLoader {
                     (
                         code.clone(),
                         Warehouse {
-                            code: code.clone(),
+                            code: Id::from(code),
                             city: city.clone(),
                         },
                     )

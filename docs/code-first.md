@@ -95,6 +95,11 @@ Tester::new(server)
 - **`InputObject`**, **`Enum`**, **`Union`**, **`Interface`** and **`Scalar`**
   derive the corresponding GraphQL types; `#[derive(Scalar)]` registers its
   coercer automatically when any field or argument uses it.
+- **Built-in scalars**: `artemis_code_first::Id` re-exports
+  `artemis_server::Id` (emitting GraphQL `ID`, while `String` emits `String`),
+  and `i32`, `i64`, `u32`, `u64`, and `usize` all map to GraphQL `Int`. See
+  [built-in scalar mapping](scalars-and-directives.md#built-in-scalar-mapping)
+  for the full cross-tier table and range error rules.
 - **Rust doc comments (`///`)** become GraphQL descriptions, and
   **`#[deprecated]`** becomes `@deprecated`.
 - **Federation 2**: add `#[graphql(key = "sku")]`, `shareable`, `external`,

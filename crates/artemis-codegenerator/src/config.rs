@@ -199,6 +199,8 @@ pub(crate) struct EventStep {
 pub struct Config {
     pub(crate) scalars: BTreeMap<String, ScalarType>,
     pub(crate) type_map: BTreeMap<String, String>,
+    pub(crate) field_types: BTreeMap<String, String>,
+    pub(crate) arg_types: BTreeMap<String, BTreeMap<String, String>>,
     pub(crate) renames: BTreeMap<String, String>,
     pub(crate) fields: BTreeMap<String, FieldMode>,
     pub(crate) async_entities: BTreeSet<String>,
@@ -216,6 +218,8 @@ impl Default for Config {
         Self {
             scalars: BTreeMap::new(),
             type_map: BTreeMap::new(),
+            field_types: BTreeMap::new(),
+            arg_types: BTreeMap::new(),
             renames: BTreeMap::new(),
             fields: BTreeMap::new(),
             async_entities: BTreeSet::new(),
@@ -254,7 +258,8 @@ impl Config {
 
     /// Map scalar `name` to a Rust type. Every custom scalar the schema
     /// uses needs one; built-in scalars can be remapped too (for example
-    /// `Int` to `i64`), but without a coercion.
+    /// `ID` to `artemis_server::Id`, or `Int` to `i64`), but without a
+    /// coercion.
     ///
     /// ```
     /// use artemis_codegenerator::{Config, Generator, ScalarType};
@@ -273,21 +278,25 @@ impl Config {
 
     /// Use an existing Rust type for GraphQL type `graphql_type` (an
     /// object, interface, union, enum or input object) instead of
-    /// generating one — DGS codegen's `typeMapping`. The type must
-    /// implement `artemis_server::IntoValue` where it is returned and
-    /// `artemis_server::FromValue` where it is read (arguments, and parents
-    /// of resolver methods); for an object returned through an interface
-    /// or union, the generated enum adds `__typename`.
+    /// generating one — DGS codegen's `typeMapping`.
+    ///
+    /// Mapped object types implement `artemis_server::TypedObject` and
+    /// `artemis_server::IntoValue` (for example with `#[derive(SimpleObject)]`),
+    /// and field resolver methods on them receive `parent: &T` via the
+    /// zero-copy typed-parent fast path (`Ctx::parent::<T>()`). Mapped
+    /// input objects implement `artemis_server::FromValue`, and mapped enums
+    /// implement `FromValue` and `IntoValue`.
     ///
     /// ```
     /// use artemis_codegenerator::{Config, Generator};
     ///
     /// let code = Generator::new()
-    ///     .schema_str("s.graphql", "type Query { me: User } type User { id: ID! }")
-    ///     .config(Config::new().map_type("User", "crate::accounts::User"))
+    ///     .schema_str("s.graphql", "type Query { me: User } type User { id: ID! name: String! }")
+    ///     .config(Config::new().map_type("User", "crate::accounts::User").resolve("User.name"))
     ///     .render()?;
     /// assert!(code.contains("pub type User = crate::accounts::User;"));
     /// assert!(!code.contains("pub struct User"));
+    /// assert!(code.contains("fn name(&self, ctx: &Ctx<'_>, parent: &User) -> Result<String, Error>;"));
     /// # Ok::<(), artemis_codegenerator::CodegenError>(())
     /// ```
     pub fn map_type(
@@ -296,6 +305,71 @@ impl Config {
         rust_type: impl Into<String>,
     ) -> Self {
         self.type_map.insert(graphql_type.into(), rust_type.into());
+        self
+    }
+
+    /// Override the base Rust type of one field `coordinate` (`"Type.field"`),
+    /// preserving the SDL's nullability (`Option`) and list (`Vec`) wrappers.
+    ///
+    /// Applies to object struct fields, resolver return types (or item types
+    /// for [`list_stream`](Config::list_stream)), entity `@key` fields, and
+    /// input-object fields. Use it to pick a specific integer type (one of
+    /// `i32`, `i64`, `u32`, `u64`, `usize`) for an `Int` field, or
+    /// `artemis_server::Id` for an `ID` field, without changing the scalar
+    /// mapping schema-wide.
+    ///
+    /// ```
+    /// use artemis_codegenerator::{Config, Generator};
+    ///
+    /// let code = Generator::new()
+    ///     .schema_str("s.graphql", "type Query { count: Int! } input Filter { limit: Int }")
+    ///     .config(
+    ///         Config::new()
+    ///             .field_type("Query.count", "usize")
+    ///             .field_type("Filter.limit", "usize"),
+    ///     )
+    ///     .render()?;
+    /// assert!(code.contains("fn count(&self, ctx: &Ctx<'_>) -> Result<usize, Error>;"));
+    /// assert!(code.contains("pub limit: Option<usize>,"));
+    /// # Ok::<(), artemis_codegenerator::CodegenError>(())
+    /// ```
+    pub fn field_type(
+        mut self,
+        coordinate: impl Into<String>,
+        rust_type: impl Into<String>,
+    ) -> Self {
+        self.field_types.insert(coordinate.into(), rust_type.into());
+        self
+    }
+
+    /// Override the base Rust type of argument `arg` on field `coordinate`
+    /// (`"Type.field"`), preserving the SDL's nullability (`Option`) and list
+    /// (`Vec`) wrappers.
+    ///
+    /// Use it to pick a specific integer type (for example `usize` for a
+    /// pagination limit or `i64` for a quantity) or `artemis_server::Id` for
+    /// an `ID` argument.
+    ///
+    /// ```
+    /// use artemis_codegenerator::{Config, Generator};
+    ///
+    /// let code = Generator::new()
+    ///     .schema_str("s.graphql", "type Query { products(first: Int = 10): [String!]! }")
+    ///     .config(Config::new().arg_type("Query.products", "first", "usize"))
+    ///     .render()?;
+    /// assert!(code.contains("pub first: Option<usize>,"));
+    /// # Ok::<(), artemis_codegenerator::CodegenError>(())
+    /// ```
+    pub fn arg_type(
+        mut self,
+        coordinate: impl Into<String>,
+        arg: impl Into<String>,
+        rust_type: impl Into<String>,
+    ) -> Self {
+        self.arg_types
+            .entry(coordinate.into())
+            .or_default()
+            .insert(arg.into(), rust_type.into());
         self
     }
 

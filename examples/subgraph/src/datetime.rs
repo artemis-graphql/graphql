@@ -1,7 +1,14 @@
 //! The `DateTime` custom scalar's coercion: seconds since the Unix epoch internally,
 //! RFC 3339 UTC strings (`2024-01-31T12:00:00Z`) on the wire.
 
+use artemis_schema_first::Scalar;
 use artemis_server::{Error, Value, codes};
+
+/// An instant in UTC, stored as seconds since the Unix epoch and serialized on
+/// the wire as an RFC 3339 string (`2024-01-31T12:00:00Z`).
+#[derive(Scalar, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[graphql(serialize = serialize, parse = parse_value)]
+pub struct DateTime(pub i64);
 
 /// Serialize a resolver's value (an `Int` of epoch seconds) to the wire
 /// string.
