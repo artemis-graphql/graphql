@@ -19,6 +19,32 @@ const NEWLINE_SPACES: &str = "\n                                                
 const MAX_FAST_INDENT: usize = (NEWLINE_SPACES.len() - 1) / 2;
 const STAGE_CAP: usize = 1536;
 
+/// Return a bitmask with bit 7 set in each byte lane that is `< 0x20` or `'"'`.
+/// Non-ASCII UTF-8 bytes (`>= 0x80`) have bit 7 clear (always safe in block strings).
+#[inline]
+const fn block_print_special_mask(w: u64) -> u64 {
+    const LO7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let m = w & LO7;
+    let is_ctrl = !(m + 0x6060_6060_6060_6060);
+    let is_quote = !((m ^ 0x2222_2222_2222_2222) + LO7);
+    (is_ctrl | is_quote) & !w & HI
+}
+
+/// Return a bitmask with bit 7 set in each byte lane that is NOT a plain
+/// printable ASCII byte safe inside `"..."` (`0x20..=0x7E` excluding `"` and `\`).
+#[inline]
+const fn quoted_unsafe_ascii_mask(w: u64) -> u64 {
+    const LO7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let m = w & LO7;
+    let is_ctrl = !(m + 0x6060_6060_6060_6060);
+    let is_del = m + 0x0101_0101_0101_0101;
+    let is_quote = !((m ^ 0x2222_2222_2222_2222) + LO7);
+    let is_bs = !((m ^ 0x5C5C_5C5C_5C5C_5C5C) + LO7);
+    (is_ctrl | is_del | is_quote | is_bs | w) & HI
+}
+
 /// Byte classification for single-line block-string fast checks:
 /// 0 = plain printable non-space, 1 = space/tab, 2 = `"`, 3 = `\n`, 4 = invalid control.
 const BLOCK_PRINT_CLASS: [u8; 256] = {
@@ -101,31 +127,36 @@ pub fn print_document_with_options(doc: &Document, options: PrintOptions) -> Str
         }
     };
 
-    let mut sink = BufferedSink::new(estimated_cap);
+    let sink = BufferedSink::new(estimated_cap);
     if options.compact {
-        let mut printer = Printer::<_, true>::new(&mut sink, options.indent);
+        let mut printer = Printer::<_, true, false>::new(sink, options.indent);
         printer.print_document(doc);
+        printer.into_sink().into_string()
+    } else if options.indent == "  " {
+        let mut printer = Printer::<_, false, true>::new(sink, "  ");
+        printer.print_document(doc);
+        printer.into_sink().into_string()
     } else {
-        let mut printer = Printer::<_, false>::new(&mut sink, options.indent);
+        let mut printer = Printer::<_, false, false>::new(sink, options.indent);
         printer.print_document(doc);
+        printer.into_sink().into_string()
     }
-    sink.into_string()
 }
 
 /// Format a single [`Value`] into GraphQL syntax.
 pub fn print_value(value: &Value) -> String {
-    let mut buf = Vec::with_capacity(32);
-    let mut printer = Printer::<_, false>::new(&mut buf, "  ");
+    let buf = Vec::with_capacity(32);
+    let mut printer = Printer::<_, false, true>::new(buf, "  ");
     printer.print_value(value);
-    String::from_utf8(buf).unwrap_or_default()
+    String::from_utf8(printer.into_sink()).unwrap_or_default()
 }
 
 /// Format a single [`Type`] into GraphQL syntax.
 pub fn print_type(ty: &Type) -> String {
-    let mut buf = Vec::with_capacity(32);
-    let mut printer = Printer::<_, false>::new(&mut buf, "  ");
+    let buf = Vec::with_capacity(32);
+    let mut printer = Printer::<_, false, true>::new(buf, "  ");
     printer.print_type(ty);
-    String::from_utf8(buf).unwrap_or_default()
+    String::from_utf8(printer.into_sink()).unwrap_or_default()
 }
 
 /// Format a [`SchemaCoordinate`] into GraphQL syntax.
@@ -137,10 +168,10 @@ pub fn print_schema_coordinate(coord: &SchemaCoordinate) -> String {
 /// escaping quotes, backslashes, and ASCII/C1 control characters (`U+0000..=U+001F`,
 /// `U+007F..=U+009F`).
 pub fn print_string(s: &str) -> String {
-    let mut buf = Vec::with_capacity(s.len() + 2);
-    let mut printer = Printer::<_, false>::new(&mut buf, "  ");
+    let buf = Vec::with_capacity(s.len() + 2);
+    let mut printer = Printer::<_, false, true>::new(buf, "  ");
     printer.write_quoted_bytes(s.as_bytes());
-    String::from_utf8(buf).unwrap_or_default()
+    String::from_utf8(printer.into_sink()).unwrap_or_default()
 }
 
 /// Return `true` if `s` can be faithfully printed as a GraphQL block string
@@ -223,9 +254,35 @@ fn contains_triple_quote(bytes: &[u8]) -> bool {
 trait Sink {
     fn write_str(&mut self, s: &str);
     fn write_compact(&mut self, s: &CompactStr);
+    fn write_compact_and_byte(&mut self, s: &CompactStr, suffix: u8);
     fn write_utf8_bytes(&mut self, bytes: &[u8]);
     fn write_ascii(&mut self, b: u8);
     fn write_unicode_escape(&mut self, code: u32);
+
+    #[inline]
+    fn write_prefixed_compact(&mut self, prefix: &[u8], s: &CompactStr) {
+        self.write_utf8_bytes(prefix);
+        self.write_compact(s);
+    }
+
+    #[inline]
+    fn write_simple_typed_field(
+        &mut self,
+        prefix: &str,
+        name: &CompactStr,
+        sep: &str,
+        ty_name: &CompactStr,
+        non_null: bool,
+    ) {
+        self.write_str(prefix);
+        self.write_compact(name);
+        self.write_str(sep);
+        if non_null {
+            self.write_compact_and_byte(ty_name, b'!');
+        } else {
+            self.write_compact(ty_name);
+        }
+    }
 }
 
 const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
@@ -258,22 +315,23 @@ impl BufferedSink {
     #[cold]
     #[inline(never)]
     fn flush(&mut self) {
+        let pos = self.pos.min(STAGE_CAP);
         if self.out.is_empty() {
-            self.out.reserve(self.estimated_cap.max(self.pos));
+            self.out.reserve(self.estimated_cap.max(pos));
         }
-        self.out.extend_from_slice(&self.stage[..self.pos]);
+        self.out.extend_from_slice(&self.stage[..pos]);
         self.pos = 0;
     }
 
     #[cold]
     #[inline(never)]
     fn write_bytes_slow(&mut self, bytes: &[u8]) {
+        let pos = self.pos.min(STAGE_CAP);
         if self.out.is_empty() {
-            self.out
-                .reserve(self.estimated_cap.max(self.pos + bytes.len()));
+            self.out.reserve(self.estimated_cap.max(pos + bytes.len()));
         }
-        if self.pos > 0 {
-            self.out.extend_from_slice(&self.stage[..self.pos]);
+        if pos > 0 {
+            self.out.extend_from_slice(&self.stage[..pos]);
             self.pos = 0;
         }
         if bytes.len() <= STAGE_CAP / 2 {
@@ -284,15 +342,29 @@ impl BufferedSink {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn write_compact_heap(&mut self, s: &CompactStr) {
+        self.write_utf8_bytes(s.as_bytes());
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_compact_heap_and_byte(&mut self, s: &CompactStr, suffix: u8) {
+        self.write_utf8_bytes(s.as_bytes());
+        self.write_ascii(suffix);
+    }
+
     #[inline]
     fn into_string(mut self) -> String {
+        let pos = self.pos.min(STAGE_CAP);
         if self.out.is_empty() {
-            std::str::from_utf8(&self.stage[..self.pos])
+            std::str::from_utf8(&self.stage[..pos])
                 .map(str::to_owned)
                 .unwrap_or_default()
         } else {
-            if self.pos > 0 {
-                self.out.extend_from_slice(&self.stage[..self.pos]);
+            if pos > 0 {
+                self.out.extend_from_slice(&self.stage[..pos]);
             }
             // Invariant: every slice written to `out` is valid UTF-8.
             String::from_utf8(self.out).unwrap_or_default()
@@ -305,9 +377,10 @@ impl Sink for BufferedSink {
     fn write_str(&mut self, s: &str) {
         let bytes = s.as_bytes();
         let len = bytes.len();
-        if len <= STAGE_CAP - self.pos {
-            self.stage[self.pos..self.pos + len].copy_from_slice(bytes);
-            self.pos += len;
+        let pos = self.pos;
+        if pos <= STAGE_CAP && len <= STAGE_CAP - pos {
+            self.stage[pos..pos + len].copy_from_slice(bytes);
+            self.pos = pos + len;
         } else {
             self.write_bytes_slow(bytes);
         }
@@ -316,22 +389,109 @@ impl Sink for BufferedSink {
     #[inline]
     fn write_compact(&mut self, s: &CompactStr) {
         if let Some((len, inline_buf)) = s.as_inline() {
-            if self.pos + INLINE_CAP > STAGE_CAP {
+            let mut pos = self.pos;
+            if pos > STAGE_CAP - INLINE_CAP {
                 self.flush();
+                pos = 0;
             }
-            self.stage[self.pos..self.pos + INLINE_CAP].copy_from_slice(inline_buf);
-            self.pos += len;
+            self.stage[pos..pos + INLINE_CAP].copy_from_slice(inline_buf);
+            self.pos = pos + len;
         } else {
-            self.write_utf8_bytes(s.as_bytes());
+            self.write_compact_heap(s);
+        }
+    }
+
+    #[inline]
+    fn write_compact_and_byte(&mut self, s: &CompactStr, suffix: u8) {
+        if let Some((len, inline_buf)) = s.as_inline() {
+            let mut pos = self.pos;
+            if pos > STAGE_CAP - (INLINE_CAP + 1) {
+                self.flush();
+                pos = 0;
+            }
+            self.stage[pos..pos + INLINE_CAP].copy_from_slice(inline_buf);
+            let end = pos + len.min(INLINE_CAP);
+            self.stage[end] = suffix;
+            self.pos = end + 1;
+        } else {
+            self.write_compact_heap_and_byte(s, suffix);
+        }
+    }
+
+    #[inline]
+    fn write_prefixed_compact(&mut self, prefix: &[u8], s: &CompactStr) {
+        let plen = prefix.len();
+        let max_needed = plen + INLINE_CAP;
+        if let Some((slen, sbuf)) = s.as_inline()
+            && max_needed <= STAGE_CAP
+        {
+            let mut pos = self.pos;
+            if pos > STAGE_CAP - max_needed {
+                self.flush();
+                pos = 0;
+            }
+            self.stage[pos..pos + plen].copy_from_slice(prefix);
+            pos += plen;
+            self.stage[pos..pos + INLINE_CAP].copy_from_slice(sbuf);
+            self.pos = pos + slen.min(INLINE_CAP);
+            return;
+        }
+        self.write_utf8_bytes(prefix);
+        self.write_compact(s);
+    }
+
+    #[inline]
+    fn write_simple_typed_field(
+        &mut self,
+        prefix: &str,
+        name: &CompactStr,
+        sep: &str,
+        ty_name: &CompactStr,
+        non_null: bool,
+    ) {
+        let pbytes = prefix.as_bytes();
+        let sbytes = sep.as_bytes();
+        let max_needed = pbytes.len() + INLINE_CAP + sbytes.len() + INLINE_CAP + 1;
+        if let (Some((nlen, nbuf)), Some((tlen, tbuf))) = (name.as_inline(), ty_name.as_inline())
+            && max_needed <= STAGE_CAP
+        {
+            let mut pos = self.pos;
+            if pos > STAGE_CAP - max_needed {
+                self.flush();
+                pos = 0;
+            }
+            self.stage[pos..pos + pbytes.len()].copy_from_slice(pbytes);
+            pos += pbytes.len();
+            self.stage[pos..pos + INLINE_CAP].copy_from_slice(nbuf);
+            pos += nlen.min(INLINE_CAP);
+            self.stage[pos..pos + sbytes.len()].copy_from_slice(sbytes);
+            pos += sbytes.len();
+            self.stage[pos..pos + INLINE_CAP].copy_from_slice(tbuf);
+            pos += tlen.min(INLINE_CAP);
+            if non_null {
+                self.stage[pos] = b'!';
+                pos += 1;
+            }
+            self.pos = pos;
+            return;
+        }
+        self.write_str(prefix);
+        self.write_compact(name);
+        self.write_str(sep);
+        if non_null {
+            self.write_compact_and_byte(ty_name, b'!');
+        } else {
+            self.write_compact(ty_name);
         }
     }
 
     #[inline]
     fn write_utf8_bytes(&mut self, bytes: &[u8]) {
         let len = bytes.len();
-        if len <= STAGE_CAP - self.pos {
-            self.stage[self.pos..self.pos + len].copy_from_slice(bytes);
-            self.pos += len;
+        let pos = self.pos;
+        if pos <= STAGE_CAP && len <= STAGE_CAP - pos {
+            self.stage[pos..pos + len].copy_from_slice(bytes);
+            self.pos = pos + len;
         } else {
             self.write_bytes_slow(bytes);
         }
@@ -339,11 +499,13 @@ impl Sink for BufferedSink {
 
     #[inline]
     fn write_ascii(&mut self, b: u8) {
-        if self.pos == STAGE_CAP {
+        let mut pos = self.pos;
+        if pos >= STAGE_CAP {
             self.flush();
+            pos = 0;
         }
-        self.stage[self.pos] = b;
-        self.pos += 1;
+        self.stage[pos] = b;
+        self.pos = pos + 1;
     }
 
     #[cold]
@@ -357,11 +519,13 @@ impl Sink for BufferedSink {
             HEX_UPPER[((code >> 4) & 0xF) as usize],
             HEX_UPPER[(code & 0xF) as usize],
         ];
-        if self.pos + esc.len() > STAGE_CAP {
+        let mut pos = self.pos;
+        if pos > STAGE_CAP - esc.len() {
             self.flush();
+            pos = 0;
         }
-        self.stage[self.pos..self.pos + esc.len()].copy_from_slice(&esc);
-        self.pos += esc.len();
+        self.stage[pos..pos + esc.len()].copy_from_slice(&esc);
+        self.pos = pos + esc.len();
     }
 }
 
@@ -374,6 +538,12 @@ impl Sink for Vec<u8> {
     #[inline]
     fn write_compact(&mut self, s: &CompactStr) {
         self.extend_from_slice(s.as_bytes());
+    }
+
+    #[inline]
+    fn write_compact_and_byte(&mut self, s: &CompactStr, suffix: u8) {
+        self.extend_from_slice(s.as_bytes());
+        self.push(suffix);
     }
 
     #[inline]
@@ -401,52 +571,61 @@ impl Sink for Vec<u8> {
     }
 }
 
-impl Sink for fmt::Formatter<'_> {
+impl Sink for &mut fmt::Formatter<'_> {
     #[inline]
     fn write_str(&mut self, s: &str) {
-        let _ = fmt::Write::write_str(self, s);
+        let _ = fmt::Write::write_str(*self, s);
     }
 
     #[inline]
     fn write_compact(&mut self, s: &CompactStr) {
-        let _ = fmt::Write::write_str(self, s.as_str());
+        let _ = fmt::Write::write_str(*self, s.as_str());
+    }
+
+    #[inline]
+    fn write_compact_and_byte(&mut self, s: &CompactStr, suffix: u8) {
+        let _ = fmt::Write::write_str(*self, s.as_str());
+        let _ = fmt::Write::write_char(*self, char::from(suffix));
     }
 
     #[inline]
     fn write_utf8_bytes(&mut self, bytes: &[u8]) {
         if let Ok(s) = std::str::from_utf8(bytes) {
-            let _ = fmt::Write::write_str(self, s);
+            let _ = fmt::Write::write_str(*self, s);
         }
     }
 
     #[inline]
     fn write_ascii(&mut self, b: u8) {
-        let _ = fmt::Write::write_char(self, char::from(b));
+        let _ = fmt::Write::write_char(*self, char::from(b));
     }
 
     #[cold]
     #[inline(never)]
     fn write_unicode_escape(&mut self, code: u32) {
-        let _ = write!(self, "\\u{code:04X}");
+        let _ = write!(*self, "\\u{code:04X}");
     }
 }
 
-struct Printer<'a, S: Sink, const COMPACT: bool> {
-    out: &'a mut S,
+struct Printer<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> {
+    out: S,
     indent: &'static str,
-    default_indent: bool,
     indent_level: usize,
 }
 
-impl<'a, S: Sink, const COMPACT: bool> Printer<'a, S, COMPACT> {
+impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPACT, DEFAULT_INDENT> {
     #[inline]
-    fn new(out: &'a mut S, indent: &'static str) -> Self {
+    fn new(out: S, indent: &'static str) -> Self {
         Self {
             out,
             indent,
-            default_indent: indent == "  ",
             indent_level: 0,
         }
+    }
+
+    #[inline]
+    fn into_sink(self) -> S {
+        self.out
     }
 
     #[inline]
@@ -460,6 +639,11 @@ impl<'a, S: Sink, const COMPACT: bool> Printer<'a, S, COMPACT> {
     }
 
     #[inline]
+    fn write_compact_and_byte(&mut self, s: &CompactStr, suffix: u8) {
+        self.out.write_compact_and_byte(s, suffix);
+    }
+
+    #[inline]
     fn write_ascii(&mut self, b: u8) {
         self.out.write_ascii(b);
     }
@@ -467,7 +651,7 @@ impl<'a, S: Sink, const COMPACT: bool> Printer<'a, S, COMPACT> {
     #[inline]
     fn write_indent(&mut self) {
         if !COMPACT {
-            if self.default_indent {
+            if DEFAULT_INDENT {
                 match self.indent_level {
                     0 => {}
                     1 => self.write_str("  "),
@@ -494,7 +678,7 @@ impl<'a, S: Sink, const COMPACT: bool> Printer<'a, S, COMPACT> {
     fn write_newline_indent(&mut self) {
         if COMPACT {
             self.write_ascii(b' ');
-        } else if self.default_indent {
+        } else if DEFAULT_INDENT {
             match self.indent_level {
                 1 => self.write_str("\n  "),
                 0 => self.write_ascii(b'\n'),
@@ -508,7 +692,7 @@ impl<'a, S: Sink, const COMPACT: bool> Printer<'a, S, COMPACT> {
 
     #[inline(never)]
     fn write_newline_indent_slow(&mut self) {
-        if self.default_indent {
+        if DEFAULT_INDENT {
             match self.indent_level {
                 2 => self.write_str("\n    "),
                 3 => self.write_str("\n      "),
@@ -630,6 +814,37 @@ impl<'a, S: Sink, const COMPACT: bool> Printer<'a, S, COMPACT> {
         }
         self.indent_level += 1;
         for (i, sel) in set.selections.iter().enumerate() {
+            if let Selection::Field(f) = sel
+                && f.alias.is_none()
+                && f.arguments.is_empty()
+                && f.directives.is_empty()
+                && f.selection_set.is_none()
+            {
+                if COMPACT {
+                    if i > 0 {
+                        self.out.write_prefixed_compact(b" ", &f.name.value);
+                    } else {
+                        self.write_compact(&f.name.value);
+                    }
+                    continue;
+                } else if DEFAULT_INDENT {
+                    match self.indent_level {
+                        1 => {
+                            self.out.write_prefixed_compact(b"\n  ", &f.name.value);
+                            continue;
+                        }
+                        2 => {
+                            self.out.write_prefixed_compact(b"\n    ", &f.name.value);
+                            continue;
+                        }
+                        3 => {
+                            self.out.write_prefixed_compact(b"\n      ", &f.name.value);
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+            }
             if COMPACT {
                 if i > 0 {
                     self.write_ascii(b' ');
@@ -776,8 +991,7 @@ impl<'a, S: Sink, const COMPACT: bool> Printer<'a, S, COMPACT> {
             Type::Named(name) => self.write_compact(&name.value),
             Type::NonNull { inner, .. } => match inner.as_ref() {
                 Type::Named(name) => {
-                    self.write_compact(&name.value);
-                    self.write_ascii(b'!');
+                    self.write_compact_and_byte(&name.value, b'!');
                 }
                 other => {
                     self.print_type_recursive(other);
@@ -792,6 +1006,7 @@ impl<'a, S: Sink, const COMPACT: bool> Printer<'a, S, COMPACT> {
         }
     }
 
+    #[inline(never)]
     fn print_type_recursive(&mut self, ty: &Type) {
         match ty {
             Type::Named(name) => self.write_compact(&name.value),
@@ -834,9 +1049,57 @@ impl<'a, S: Sink, const COMPACT: bool> Printer<'a, S, COMPACT> {
                 self.write_str("\"\"\"\"\"\"");
                 return;
             }
-            // Fast single-pass scan for common single-line block strings using
-            // a byte classification table (0 = plain non-ws, 1 = space/tab,
-            // 2 = quote, 3 = newline, 4 = invalid control).
+            // Fast 8-byte SWAR scan for plain single-line block strings starting with
+            // a non-whitespace byte (the vast majority of GraphQL descriptions).
+            if bytes[0] != b' ' && bytes[0] != b'\t' {
+                let len = bytes.len();
+                let mut i = 0usize;
+                let mut special = false;
+                while let Some(chunk_slice) = bytes.get(i..i + 8) {
+                    let chunk = u64::from_le_bytes([
+                        chunk_slice[0],
+                        chunk_slice[1],
+                        chunk_slice[2],
+                        chunk_slice[3],
+                        chunk_slice[4],
+                        chunk_slice[5],
+                        chunk_slice[6],
+                        chunk_slice[7],
+                    ]);
+                    if block_print_special_mask(chunk) != 0 {
+                        special = true;
+                        break;
+                    }
+                    i += 8;
+                }
+                if !special {
+                    while i < len {
+                        let b = bytes[i];
+                        if b < 0x20 || b == b'"' {
+                            special = true;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                if !special {
+                    if DEFAULT_INDENT && self.indent_level == 0 {
+                        self.write_str("\"\"\"\n");
+                        self.out.write_utf8_bytes(bytes);
+                        self.write_str("\n\"\"\"");
+                    } else {
+                        self.write_str("\"\"\"");
+                        self.write_newline_indent();
+                        self.out.write_utf8_bytes(bytes);
+                        self.write_newline_indent();
+                        self.write_str("\"\"\"");
+                    }
+                    return;
+                }
+            }
+
+            // Fallback single-pass scan for strings with quotes, leading spaces,
+            // newlines, or control characters.
             let mut has_non_ws = false;
             let mut has_quote = false;
             let mut special = 0u8;
@@ -893,6 +1156,24 @@ impl<'a, S: Sink, const COMPACT: bool> Printer<'a, S, COMPACT> {
         self.write_ascii(b'"');
         let len = bytes.len();
         let mut i = 0usize;
+        while let Some(chunk_slice) = bytes.get(i..i + 8) {
+            let chunk = u64::from_le_bytes([
+                chunk_slice[0],
+                chunk_slice[1],
+                chunk_slice[2],
+                chunk_slice[3],
+                chunk_slice[4],
+                chunk_slice[5],
+                chunk_slice[6],
+                chunk_slice[7],
+            ]);
+            let bad = quoted_unsafe_ascii_mask(chunk);
+            if bad != 0 {
+                i += (bad.trailing_zeros() as usize) >> 3;
+                break;
+            }
+            i += 8;
+        }
         while i < len && QUOTED_SAFE[bytes[i] as usize] {
             i += 1;
         }
@@ -1092,6 +1373,39 @@ impl<'a, S: Sink, const COMPACT: bool> Printer<'a, S, COMPACT> {
         self.write_str(" {");
         self.indent_level += 1;
         for (i, field) in fields.iter().enumerate() {
+            if !COMPACT
+                && DEFAULT_INDENT
+                && self.indent_level == 1
+                && field.description.is_none()
+                && field.arguments.is_empty()
+                && field.directives.is_empty()
+            {
+                match &field.ty {
+                    Type::Named(ty_name) => {
+                        self.out.write_simple_typed_field(
+                            "\n  ",
+                            &field.name.value,
+                            ": ",
+                            &ty_name.value,
+                            false,
+                        );
+                        continue;
+                    }
+                    Type::NonNull { inner, .. } => {
+                        if let Type::Named(ty_name) = inner.as_ref() {
+                            self.out.write_simple_typed_field(
+                                "\n  ",
+                                &field.name.value,
+                                ": ",
+                                &ty_name.value,
+                                true,
+                            );
+                            continue;
+                        }
+                    }
+                    Type::List { .. } => {}
+                }
+            }
             if COMPACT {
                 if i > 0 {
                     self.write_ascii(b' ');
@@ -1198,6 +1512,15 @@ impl<'a, S: Sink, const COMPACT: bool> Printer<'a, S, COMPACT> {
         self.write_str(" {");
         self.indent_level += 1;
         for (i, val) in values.iter().enumerate() {
+            if !COMPACT
+                && DEFAULT_INDENT
+                && self.indent_level == 1
+                && val.description.is_none()
+                && val.directives.is_empty()
+            {
+                self.out.write_prefixed_compact(b"\n  ", &val.name.value);
+                continue;
+            }
             if COMPACT {
                 if i > 0 {
                     self.write_ascii(b' ');
@@ -1237,6 +1560,39 @@ impl<'a, S: Sink, const COMPACT: bool> Printer<'a, S, COMPACT> {
         self.write_str(" {");
         self.indent_level += 1;
         for (i, field) in fields.iter().enumerate() {
+            if !COMPACT
+                && DEFAULT_INDENT
+                && self.indent_level == 1
+                && field.description.is_none()
+                && field.default_value.is_none()
+                && field.directives.is_empty()
+            {
+                match &field.ty {
+                    Type::Named(ty_name) => {
+                        self.out.write_simple_typed_field(
+                            "\n  ",
+                            &field.name.value,
+                            ": ",
+                            &ty_name.value,
+                            false,
+                        );
+                        continue;
+                    }
+                    Type::NonNull { inner, .. } => {
+                        if let Type::Named(ty_name) = inner.as_ref() {
+                            self.out.write_simple_typed_field(
+                                "\n  ",
+                                &field.name.value,
+                                ": ",
+                                &ty_name.value,
+                                true,
+                            );
+                            continue;
+                        }
+                    }
+                    Type::List { .. } => {}
+                }
+            }
             if COMPACT {
                 if i > 0 {
                     self.write_ascii(b' ');
@@ -1386,7 +1742,7 @@ impl fmt::Display for SchemaCoordinate {
 
 impl fmt::Display for Document {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut printer = Printer::<_, false>::new(f, "  ");
+        let mut printer = Printer::<_, false, true>::new(f, "  ");
         printer.print_document(self);
         Ok(())
     }
@@ -1394,7 +1750,7 @@ impl fmt::Display for Document {
 
 impl fmt::Display for Definition {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut printer = Printer::<_, false>::new(f, "  ");
+        let mut printer = Printer::<_, false, true>::new(f, "  ");
         printer.print_definition(self);
         Ok(())
     }
@@ -1402,7 +1758,7 @@ impl fmt::Display for Definition {
 
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut printer = Printer::<_, false>::new(f, "  ");
+        let mut printer = Printer::<_, false, true>::new(f, "  ");
         printer.print_type(self);
         Ok(())
     }
@@ -1410,7 +1766,7 @@ impl fmt::Display for Type {
 
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut printer = Printer::<_, false>::new(f, "  ");
+        let mut printer = Printer::<_, false, true>::new(f, "  ");
         printer.print_value(self);
         Ok(())
     }
@@ -1418,10 +1774,44 @@ impl fmt::Display for Value {
 
 impl fmt::Display for Directive {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut printer = Printer::<_, false>::new(f, "  ");
+        let mut printer = Printer::<_, false, true>::new(f, "  ");
         printer.write_ascii(b'@');
         printer.write_compact(&self.name.value);
         printer.print_arguments(&self.arguments);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn printer_swar_masks_match_scalar_classification_for_all_bytes_and_lanes() {
+        for fill in [0x00u8, 0x20, 0x22, 0x7E, 0x7F, 0x80, 0xFF] {
+            for lane in 0..8 {
+                for b in 0u8..=255 {
+                    let mut arr = [fill; 8];
+                    arr[lane] = b;
+                    let w = u64::from_le_bytes(arr);
+                    let bit = 1u64 << (lane * 8 + 7);
+
+                    let expected_block_special = b < 0x20 || b == b'"';
+                    assert_eq!(
+                        (block_print_special_mask(w) & bit) != 0,
+                        expected_block_special,
+                        "block_print_special_mask mismatch for b=0x{b:02X}, lane={lane}, fill=0x{fill:02X}"
+                    );
+
+                    let expected_quoted_unsafe =
+                        !((0x20..0x7F).contains(&b) && b != b'"' && b != b'\\');
+                    assert_eq!(
+                        (quoted_unsafe_ascii_mask(w) & bit) != 0,
+                        expected_quoted_unsafe,
+                        "quoted_unsafe_ascii_mask mismatch for b=0x{b:02X}, lane={lane}, fill=0x{fill:02X}"
+                    );
+                }
+            }
+        }
     }
 }

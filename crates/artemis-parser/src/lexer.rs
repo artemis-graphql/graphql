@@ -306,6 +306,53 @@ const DISPATCH: [u8; 256] = {
     table
 };
 
+/// Return a bitmask with bit 7 set in each byte lane that is NOT a plain
+/// printable ASCII string byte (`0x20..=0x7F` excluding `"` and `\`).
+#[inline]
+const fn unsafe_ascii_string_mask(w: u64) -> u64 {
+    const LO7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let m = w & LO7;
+    let is_ctrl = !(m + 0x6060_6060_6060_6060);
+    let is_quote = !((m ^ 0x2222_2222_2222_2222) + LO7);
+    let is_bs = !((m ^ 0x5C5C_5C5C_5C5C_5C5C) + LO7);
+    (is_ctrl | is_quote | is_bs | w) & HI
+}
+
+/// Return a bitmask with bit 7 set in each byte lane that is `'\n'`, `'\r'`, or `'\\'`.
+#[inline]
+const fn block_special_mask(w: u64) -> u64 {
+    const LO7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let m = w & LO7;
+    let is_lf = !((m ^ 0x0A0A_0A0A_0A0A_0A0A) + LO7);
+    let is_cr = !((m ^ 0x0D0D_0D0D_0D0D_0D0D) + LO7);
+    let is_bs = !((m ^ 0x5C5C_5C5C_5C5C_5C5C) + LO7);
+    (is_lf | is_cr | is_bs) & !w & HI
+}
+
+#[inline]
+fn scan_ascii_string_safe(bytes: &[u8], mut pos: usize) -> usize {
+    while let Some(chunk_slice) = bytes.get(pos..pos + 8) {
+        let chunk = u64::from_le_bytes([
+            chunk_slice[0],
+            chunk_slice[1],
+            chunk_slice[2],
+            chunk_slice[3],
+            chunk_slice[4],
+            chunk_slice[5],
+            chunk_slice[6],
+            chunk_slice[7],
+        ]);
+        let bad = unsafe_ascii_string_mask(chunk);
+        if bad != 0 {
+            return pos + ((bad.trailing_zeros() as usize) >> 3);
+        }
+        pos += 8;
+    }
+    pos
+}
+
 /// Bytes that can be scanned unconditionally inside a single-line string literal.
 const STRING_SAFE: [bool; 256] = {
     let mut table = [false; 256];
@@ -604,6 +651,7 @@ impl<'src> Lexer<'src> {
         self.next_parser_token_slow(diag, token_count, token_limit, pos, tag)
     }
 
+    #[cold]
     #[inline(never)]
     #[allow(clippy::cast_possible_truncation)]
     fn next_parser_token_slow(
@@ -961,7 +1009,7 @@ impl<'src> Lexer<'src> {
     fn lex_string(&mut self, start: usize) -> Result<(TokenKind, Span), LexError> {
         let bytes = self.bytes;
         let len = bytes.len();
-        let mut pos = start + 1; // opening '"'
+        let mut pos = scan_ascii_string_safe(bytes, start + 1); // opening '"'
 
         while pos < len && STRING_SAFE[bytes[pos] as usize] {
             pos += 1;
@@ -1221,6 +1269,7 @@ impl<'src> Lexer<'src> {
         let mut pos = start + 3; // opening `"""`
 
         while pos < len {
+            pos = scan_ascii_string_safe(bytes, pos);
             while pos < len && BLOCK_STRING_SAFE[bytes[pos] as usize] {
                 pos += 1;
             }
@@ -1521,6 +1570,49 @@ pub(crate) fn decode_block_string_cow(raw: &str) -> Cow<'_, str> {
         .unwrap_or(raw);
 
     let bytes = inner.as_bytes();
+    let len = bytes.len();
+    if len == 0 {
+        return Cow::Borrowed("");
+    }
+
+    // Fast path for single-line block strings starting with a non-whitespace byte
+    // (vast majority of GraphQL descriptions): SWAR-scan 8 bytes at a time for
+    // `\n`, `\r`, or `\`.
+    if bytes[0] != b' ' && bytes[0] != b'\t' {
+        let mut i = 0usize;
+        let mut found_special = false;
+        while let Some(chunk_slice) = bytes.get(i..i + 8) {
+            let chunk = u64::from_le_bytes([
+                chunk_slice[0],
+                chunk_slice[1],
+                chunk_slice[2],
+                chunk_slice[3],
+                chunk_slice[4],
+                chunk_slice[5],
+                chunk_slice[6],
+                chunk_slice[7],
+            ]);
+            if block_special_mask(chunk) != 0 {
+                found_special = true;
+                break;
+            }
+            i += 8;
+        }
+        if !found_special {
+            while i < len {
+                let b = bytes[i];
+                if b == b'\n' || b == b'\r' || b == b'\\' {
+                    found_special = true;
+                    break;
+                }
+                i += 1;
+            }
+        }
+        if !found_special {
+            return Cow::Borrowed(inner);
+        }
+    }
+
     let mut has_newline = false;
     let mut has_backslash = false;
     let mut has_non_ws = false;
@@ -1818,5 +1910,39 @@ fn format_char_for_error(ch: char) -> String {
         format!("U+{:04X}", ch as u32)
     } else {
         format!("'{ch}'")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swar_masks_match_scalar_classification_for_all_bytes_and_lanes() {
+        for fill in [0x00u8, 0x20, 0x5F, 0x7F, 0x80, 0xFF] {
+            for lane in 0..8 {
+                for b in 0u8..=255 {
+                    let mut arr = [fill; 8];
+                    arr[lane] = b;
+                    let w = u64::from_le_bytes(arr);
+                    let bit = 1u64 << (lane * 8 + 7);
+
+                    let expected_unsafe_ascii =
+                        !((0x20..0x80).contains(&b) && b != b'"' && b != b'\\');
+                    assert_eq!(
+                        (unsafe_ascii_string_mask(w) & bit) != 0,
+                        expected_unsafe_ascii,
+                        "unsafe_ascii_string_mask mismatch for b=0x{b:02X}, lane={lane}, fill=0x{fill:02X}"
+                    );
+
+                    let expected_block_special = b == b'\n' || b == b'\r' || b == b'\\';
+                    assert_eq!(
+                        (block_special_mask(w) & bit) != 0,
+                        expected_block_special,
+                        "block_special_mask mismatch for b=0x{b:02X}, lane={lane}, fill=0x{fill:02X}"
+                    );
+                }
+            }
+        }
     }
 }

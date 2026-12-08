@@ -492,9 +492,8 @@ impl<'src> Parser<'src> {
     fn advance(&mut self) -> RawToken {
         let prev = self.current;
         if prev.kind != TokenKind::Eof {
-            self.current = if let Some(tok) = self.peeked {
-                self.peeked = None;
-                tok
+            self.current = if self.peeked.is_some() {
+                self.take_peeked()
             } else {
                 self.lexer.next_parser_token(
                     &mut self.diag,
@@ -504,6 +503,12 @@ impl<'src> Parser<'src> {
             };
         }
         prev
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn take_peeked(&mut self) -> RawToken {
+        self.peeked.take().unwrap_or(self.current)
     }
 
     #[inline]
@@ -764,6 +769,8 @@ impl<'src> Parser<'src> {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn parse_described_definition(&mut self, description: StringValue) -> Option<Definition> {
         if self.at(TokenKind::Name) {
             if self.current_bytes() == b"extend" {
@@ -978,7 +985,6 @@ impl<'src> Parser<'src> {
             return Vec::new();
         };
 
-        let mut vars = Vec::new();
         if self.at(TokenKind::ParenR) {
             let close = self.advance();
             self.push_error(
@@ -986,19 +992,15 @@ impl<'src> Parser<'src> {
                 "variable definitions cannot be empty",
                 open.span().merge(close.span()),
             );
-            return vars;
+            return Vec::new();
         }
 
-        while !self.at(TokenKind::ParenR) && !self.at(TokenKind::Eof) {
-            let before = self.token_index();
-            if let Some(var_def) = self.parse_variable_definition() {
-                vars.push(var_def);
-            } else {
-                self.recover_until(before, TokenKind::ParenR, |p| {
-                    p.at(TokenKind::Dollar) || p.at_string()
-                });
-            }
-        }
+        let vars = self.parse_delimited_items(
+            TokenKind::ParenR,
+            6,
+            Self::parse_variable_definition,
+            |p| p.at(TokenKind::Dollar) || p.at_string(),
+        );
 
         self.expect(TokenKind::ParenR);
         vars
@@ -1062,36 +1064,7 @@ impl<'src> Parser<'src> {
             });
         }
 
-        let mut first: Option<Selection> = None;
-        let mut selections = Vec::new();
-        while !self.at(TokenKind::BraceR) && !self.at(TokenKind::Eof) {
-            let before = self.token_index();
-            if let Some(sel) = self.parse_selection() {
-                if !selections.is_empty() {
-                    selections.push(sel);
-                } else if let Some(f) = first.take() {
-                    if self.at(TokenKind::BraceR) {
-                        selections = vec![f, sel];
-                        break;
-                    }
-                    selections = Vec::with_capacity(8);
-                    selections.push(f);
-                    selections.push(sel);
-                } else if self.at(TokenKind::BraceR) {
-                    selections = vec![sel];
-                    break;
-                } else {
-                    first = Some(sel);
-                }
-            } else {
-                self.recover_until(before, TokenKind::BraceR, |p| {
-                    p.at(TokenKind::Spread) || p.at(TokenKind::Name)
-                });
-            }
-        }
-        if let Some(f) = first {
-            selections = vec![f];
-        }
+        let selections = self.parse_selection_set_items();
 
         let close_span = self
             .expect(TokenKind::BraceR)
@@ -1105,32 +1078,128 @@ impl<'src> Parser<'src> {
     }
 
     #[inline]
-    fn parse_selection(&mut self) -> Option<Selection> {
-        if self.at(TokenKind::Spread) {
-            return self.parse_fragment_spread_or_inline();
+    fn next_selection_item(&mut self) -> Option<Selection> {
+        loop {
+            if self.current.kind == TokenKind::Name {
+                let tok = self.advance();
+                if !matches!(
+                    self.current.kind,
+                    TokenKind::Colon | TokenKind::ParenL | TokenKind::At | TokenKind::BraceL
+                ) {
+                    let name = self.name_from_tok(tok);
+                    let span = name.span;
+                    return Some(Selection::Field(Field {
+                        alias: None,
+                        name,
+                        arguments: Vec::new(),
+                        directives: Vec::new(),
+                        selection_set: None,
+                        span,
+                    }));
+                }
+                let before = self.token_index().saturating_sub(1);
+                if let Some(field) = self.parse_field_after_name(tok) {
+                    return Some(Selection::Field(field));
+                }
+                self.recover_until(before, TokenKind::BraceR, |p| {
+                    p.at(TokenKind::Spread) || p.at(TokenKind::Name)
+                });
+                continue;
+            }
+            if matches!(self.current.kind, TokenKind::BraceR | TokenKind::Eof) {
+                return None;
+            }
+            let before = self.token_index();
+            if self.current.kind == TokenKind::Spread {
+                if let Some(sel) = self.parse_fragment_spread_or_inline() {
+                    return Some(sel);
+                }
+            } else {
+                let tok = self.current;
+                self.error_unexpected(tok, TokenKind::Name.description());
+            }
+            self.recover_until(before, TokenKind::BraceR, |p| {
+                p.at(TokenKind::Spread) || p.at(TokenKind::Name)
+            });
         }
-        self.parse_field().map(Selection::Field)
     }
 
     #[inline]
-    fn parse_field(&mut self) -> Option<Field> {
-        let first = self.parse_name()?;
-        // Fast path for plain leaf fields without alias, arguments, directives, or selection set.
-        if !matches!(
-            self.current.kind,
-            TokenKind::Colon | TokenKind::ParenL | TokenKind::At | TokenKind::BraceL
-        ) {
-            let span = first.span;
-            return Some(Field {
-                alias: None,
-                name: first,
-                arguments: Vec::new(),
-                directives: Vec::new(),
-                selection_set: None,
-                span,
+    fn parse_selection_set_items(&mut self) -> Vec<Selection> {
+        let Some(first) = self.next_selection_item() else {
+            return Vec::new();
+        };
+        if self.at(TokenKind::BraceR) {
+            return vec![first];
+        }
+        let Some(second) = self.next_selection_item() else {
+            return vec![first];
+        };
+        if self.at(TokenKind::BraceR) {
+            return vec![first, second];
+        }
+        let Some(third) = self.next_selection_item() else {
+            return vec![first, second];
+        };
+        if self.at(TokenKind::BraceR) {
+            return vec![first, second, third];
+        }
+        let mut selections = Vec::with_capacity(8);
+        selections.push(first);
+        selections.push(second);
+        selections.push(third);
+        loop {
+            if self.current.kind == TokenKind::Name {
+                let tok = self.advance();
+                if !matches!(
+                    self.current.kind,
+                    TokenKind::Colon | TokenKind::ParenL | TokenKind::At | TokenKind::BraceL
+                ) {
+                    let name = self.name_from_tok(tok);
+                    let span = name.span;
+                    selections.push(Selection::Field(Field {
+                        alias: None,
+                        name,
+                        arguments: Vec::new(),
+                        directives: Vec::new(),
+                        selection_set: None,
+                        span,
+                    }));
+                    continue;
+                }
+                let before = self.token_index().saturating_sub(1);
+                if let Some(field) = self.parse_field_after_name(tok) {
+                    selections.push(Selection::Field(field));
+                } else {
+                    self.recover_until(before, TokenKind::BraceR, |p| {
+                        p.at(TokenKind::Spread) || p.at(TokenKind::Name)
+                    });
+                }
+                continue;
+            }
+            if matches!(self.current.kind, TokenKind::BraceR | TokenKind::Eof) {
+                break;
+            }
+            let before = self.token_index();
+            if self.current.kind == TokenKind::Spread {
+                if let Some(sel) = self.parse_fragment_spread_or_inline() {
+                    selections.push(sel);
+                    continue;
+                }
+            } else {
+                let tok = self.current;
+                self.error_unexpected(tok, TokenKind::Name.description());
+            }
+            self.recover_until(before, TokenKind::BraceR, |p| {
+                p.at(TokenKind::Spread) || p.at(TokenKind::Name)
             });
         }
+        selections
+    }
 
+    #[inline(never)]
+    fn parse_field_after_name(&mut self, first_tok: RawToken) -> Option<Field> {
+        let first = self.name_from_tok(first_tok);
         let (alias, name) = if self.eat(TokenKind::Colon).is_some() {
             let field_name = self.parse_name()?;
             (Some(first), field_name)
@@ -1189,21 +1258,12 @@ impl<'src> Parser<'src> {
             return (Vec::new(), Some(close.span()));
         }
 
-        let mut args = Vec::new();
-        while !self.at(TokenKind::ParenR) && !self.at(TokenKind::Eof) {
-            let before = self.token_index();
-            if let Some(arg) = self.parse_argument(const_only) {
-                if args.is_empty() && self.at(TokenKind::ParenR) {
-                    args = vec![arg];
-                    break;
-                }
-                args.push(arg);
-            } else {
-                self.recover_until(before, TokenKind::ParenR, |p| {
-                    p.at(TokenKind::Name) && p.peek().kind == TokenKind::Colon
-                });
-            }
-        }
+        let args = self.parse_delimited_items(
+            TokenKind::ParenR,
+            4,
+            |p| p.parse_argument(const_only),
+            |p| p.at(TokenKind::Name) && p.peek().kind == TokenKind::Colon,
+        );
 
         let close_span = self.expect(TokenKind::ParenR).map(RawToken::span);
         (args, close_span)
@@ -1218,6 +1278,7 @@ impl<'src> Parser<'src> {
         Some(Argument { name, value, span })
     }
 
+    #[inline(never)]
     fn parse_fragment_spread_or_inline(&mut self) -> Option<Selection> {
         let spread = self.advance();
 
@@ -1365,19 +1426,12 @@ impl<'src> Parser<'src> {
             return None;
         }
 
-        let mut items = Vec::new();
-        while !self.at(TokenKind::BracketR) && !self.at(TokenKind::Eof) {
-            let before = self.token_index();
-            if let Some(val) = self.parse_value(const_only) {
-                if items.is_empty() && self.at(TokenKind::BracketR) {
-                    items = vec![val];
-                    break;
-                }
-                items.push(val);
-            } else {
-                self.recover_until(before, TokenKind::BracketR, is_value_start);
-            }
-        }
+        let items = self.parse_delimited_items(
+            TokenKind::BracketR,
+            4,
+            |p| p.parse_value(const_only),
+            is_value_start,
+        );
 
         let close_span = self
             .expect(TokenKind::BracketR)
@@ -1396,17 +1450,12 @@ impl<'src> Parser<'src> {
             return None;
         }
 
-        let mut fields = Vec::new();
-        while !self.at(TokenKind::BraceR) && !self.at(TokenKind::Eof) {
-            let before = self.token_index();
-            if let Some(field) = self.parse_object_field(const_only) {
-                fields.push(field);
-            } else {
-                self.recover_until(before, TokenKind::BraceR, |p| {
-                    p.at(TokenKind::Name) && p.peek().kind == TokenKind::Colon
-                });
-            }
-        }
+        let fields = self.parse_delimited_items(
+            TokenKind::BraceR,
+            4,
+            |p| p.parse_object_field(const_only),
+            |p| p.at(TokenKind::Name) && p.peek().kind == TokenKind::Colon,
+        );
 
         let close_span = self
             .expect(TokenKind::BraceR)
@@ -1455,6 +1504,7 @@ impl<'src> Parser<'src> {
         }
     }
 
+    #[inline(never)]
     fn parse_list_type(&mut self) -> Option<Type> {
         let open = self.advance();
         if !self.enter_nested(open, TokenKind::BracketR) {
@@ -1490,34 +1540,41 @@ impl<'src> Parser<'src> {
         self.parse_directives_nonempty(const_only)
     }
 
+    #[inline(never)]
     fn parse_directives_nonempty(&mut self, const_only: bool) -> Vec<Directive> {
-        let mut first: Option<Directive> = None;
-        let mut directives = Vec::new();
+        let Some(first) = self.next_directive(const_only) else {
+            return Vec::new();
+        };
+        if !self.at(TokenKind::At) {
+            return vec![first];
+        }
+        let Some(second) = self.next_directive(const_only) else {
+            return vec![first];
+        };
+        if !self.at(TokenKind::At) {
+            return vec![first, second];
+        }
+        let mut directives = Vec::with_capacity(4);
+        directives.push(first);
+        directives.push(second);
+        while let Some(dir) = self.next_directive(const_only) {
+            directives.push(dir);
+        }
+        directives
+    }
+
+    #[inline]
+    fn next_directive(&mut self, const_only: bool) -> Option<Directive> {
         while self.at(TokenKind::At) {
             let before = self.token_index();
             if let Some(dir) = self.parse_directive(const_only) {
-                if !directives.is_empty() {
-                    directives.push(dir);
-                } else if let Some(f) = first.take() {
-                    if !self.at(TokenKind::At) {
-                        return vec![f, dir];
-                    }
-                    directives = Vec::with_capacity(4);
-                    directives.push(f);
-                    directives.push(dir);
-                } else if !self.at(TokenKind::At) {
-                    return vec![dir];
-                } else {
-                    first = Some(dir);
-                }
-            } else if self.token_index() == before {
+                return Some(dir);
+            }
+            if self.token_index() == before {
                 self.advance();
             }
         }
-        if let Some(f) = first {
-            return vec![f];
-        }
-        directives
+        None
     }
 
     fn parse_directive(&mut self, const_only: bool) -> Option<Directive> {
@@ -1549,12 +1606,24 @@ impl<'src> Parser<'src> {
             return None;
         }
         let tok = self.advance();
-        let raw = self.text(tok);
         let span = tok.span();
         if tok.kind == TokenKind::BlockString {
+            let raw = self.text(tok);
             let decoded = decode_block_string_cow(raw);
             Some(StringValue::new(decoded, true, span))
         } else {
+            let start = tok.start_usize();
+            let end = tok.end_usize();
+            let inner_start = start + 1;
+            let inner_end = end - 1;
+            if !self.source.as_bytes()[inner_start..inner_end].contains(&b'\\') {
+                return Some(StringValue {
+                    value: CompactStr::from_ascii_source(self.source, inner_start, inner_end),
+                    block: false,
+                    span,
+                });
+            }
+            let raw = self.text(tok);
             match decode_single_line_string(raw, span, self.source) {
                 Ok(decoded) => Some(StringValue::new(decoded, false, span)),
                 Err(err) => {
@@ -1569,6 +1638,7 @@ impl<'src> Parser<'src> {
     // Type System Definitions (SDL)
     // -------------------------------------------------------------------------
 
+    #[inline(never)]
     fn parse_schema_definition(
         &mut self,
         description: Option<StringValue>,
@@ -1630,6 +1700,7 @@ impl<'src> Parser<'src> {
         })
     }
 
+    #[inline(never)]
     fn parse_scalar_type_definition(
         &mut self,
         description: Option<StringValue>,
@@ -1690,6 +1761,7 @@ impl<'src> Parser<'src> {
         })
     }
 
+    #[inline(never)]
     fn parse_interface_type_definition(
         &mut self,
         description: Option<StringValue>,
@@ -1775,7 +1847,7 @@ impl<'src> Parser<'src> {
         }
 
         let fields =
-            self.parse_delimited_items(TokenKind::BraceR, 8, Self::parse_field_definition, |p| {
+            self.parse_delimited_items(TokenKind::BraceR, 12, Self::parse_field_definition, |p| {
                 p.at_string()
                     || (p.at(TokenKind::Name)
                         && matches!(p.peek().kind, TokenKind::ParenL | TokenKind::Colon))
@@ -1787,6 +1859,41 @@ impl<'src> Parser<'src> {
 
     #[inline]
     fn parse_field_definition(&mut self) -> Option<FieldDefinition> {
+        // Fast path for plain SDL fields (`name: Type`) without description or arguments.
+        if self.current.kind == TokenKind::Name {
+            let name_tok = self.advance();
+            let name = self.name_from_tok(name_tok);
+            let arguments = if self.at(TokenKind::ParenL) {
+                self.parse_arguments_definition().0
+            } else {
+                Vec::new()
+            };
+            self.expect(TokenKind::Colon)?;
+            let ty = self.parse_type()?;
+            if !self.at(TokenKind::At) {
+                let span = Span::new(name.span.start, ty.span().end);
+                return Some(FieldDefinition {
+                    description: None,
+                    name,
+                    arguments,
+                    ty,
+                    directives: Vec::new(),
+                    span,
+                });
+            }
+            let directives = self.parse_directives_nonempty(true);
+            let end_span = directives.last().map_or_else(|| ty.span(), |d| d.span);
+            let start = name.span.start;
+            return Some(FieldDefinition {
+                description: None,
+                name,
+                arguments,
+                ty,
+                directives,
+                span: Span::new(start, end_span.end),
+            });
+        }
+
         let description = if self.at_string() {
             Some(self.parse_string_value()?)
         } else {
@@ -1845,6 +1952,45 @@ impl<'src> Parser<'src> {
 
     #[inline]
     fn parse_input_value_definition(&mut self) -> Option<InputValueDefinition> {
+        if self.current.kind == TokenKind::Name {
+            let name_tok = self.advance();
+            let name = self.name_from_tok(name_tok);
+            self.expect(TokenKind::Colon)?;
+            let ty = self.parse_type()?;
+            if !matches!(self.current.kind, TokenKind::Equals | TokenKind::At) {
+                let span = Span::new(name.span.start, ty.span().end);
+                return Some(InputValueDefinition {
+                    description: None,
+                    name,
+                    ty,
+                    default_value: None,
+                    directives: Vec::new(),
+                    span,
+                });
+            }
+            let mut end_span = ty.span();
+            let default_value = if self.eat(TokenKind::Equals).is_some() {
+                let val = self.parse_value(true)?;
+                end_span = val.span;
+                Some(val)
+            } else {
+                None
+            };
+            let directives = self.parse_directives(true);
+            if let Some(last) = directives.last() {
+                end_span = last.span;
+            }
+            let start = name.span.start;
+            return Some(InputValueDefinition {
+                description: None,
+                name,
+                ty,
+                default_value,
+                directives,
+                span: Span::new(start, end_span.end),
+            });
+        }
+
         let description = if self.at_string() {
             Some(self.parse_string_value()?)
         } else {
@@ -1879,6 +2025,7 @@ impl<'src> Parser<'src> {
         })
     }
 
+    #[inline(never)]
     fn parse_union_type_definition(
         &mut self,
         description: Option<StringValue>,
@@ -1966,7 +2113,6 @@ impl<'src> Parser<'src> {
             return (Vec::new(), None);
         };
 
-        let mut values = Vec::new();
         if self.at(TokenKind::BraceR) {
             let close = self.advance();
             self.push_error(
@@ -1974,21 +2120,19 @@ impl<'src> Parser<'src> {
                 "enum values definition block cannot be empty",
                 open.span().merge(close.span()),
             );
-            return (values, Some(close.span()));
+            return (Vec::new(), Some(close.span()));
         }
 
-        while !self.at(TokenKind::BraceR) && !self.at(TokenKind::Eof) {
-            let before = self.token_index();
-            if let Some(val) = self.parse_enum_value_definition() {
-                values.push(val);
-            } else {
-                self.recover_until(before, TokenKind::BraceR, |p| {
-                    p.at_string()
-                        || (p.at(TokenKind::Name)
-                            && !matches!(p.current_bytes(), b"true" | b"false" | b"null"))
-                });
-            }
-        }
+        let values = self.parse_delimited_items(
+            TokenKind::BraceR,
+            6,
+            Self::parse_enum_value_definition,
+            |p| {
+                p.at_string()
+                    || (p.at(TokenKind::Name)
+                        && !matches!(p.current_bytes(), b"true" | b"false" | b"null"))
+            },
+        );
 
         let close_span = self.expect(TokenKind::BraceR).map(RawToken::span);
         (values, close_span)
@@ -1996,6 +2140,28 @@ impl<'src> Parser<'src> {
 
     #[inline]
     fn parse_enum_value_definition(&mut self) -> Option<EnumValueDefinition> {
+        if self.current.kind == TokenKind::Name {
+            let name = self.parse_enum_value_name()?;
+            if !self.at(TokenKind::At) {
+                let span = name.span;
+                return Some(EnumValueDefinition {
+                    description: None,
+                    name,
+                    directives: Vec::new(),
+                    span,
+                });
+            }
+            let directives = self.parse_directives_nonempty(true);
+            let end_span = directives.last().map_or(name.span, |d| d.span);
+            let start = name.span.start;
+            return Some(EnumValueDefinition {
+                description: None,
+                name,
+                directives,
+                span: Span::new(start, end_span.end),
+            });
+        }
+
         let description = if self.at_string() {
             Some(self.parse_string_value()?)
         } else {
@@ -2081,6 +2247,7 @@ impl<'src> Parser<'src> {
         (fields, close_span)
     }
 
+    #[inline(never)]
     fn parse_directive_definition(
         &mut self,
         description: Option<StringValue>,
@@ -2150,6 +2317,7 @@ impl<'src> Parser<'src> {
     // Type System Extensions
     // -------------------------------------------------------------------------
 
+    #[inline(never)]
     fn parse_extension(&mut self, extend_span: Span) -> Option<Definition> {
         if !self.at(TokenKind::Name) {
             let tok = self.current;
@@ -2487,8 +2655,8 @@ impl<'src> Parser<'src> {
     // Recovery Helpers
     // -------------------------------------------------------------------------
 
-    /// Parse a delimited list of items until `closing` or `Eof`, sizing 1- and
-    /// 2-element lists exactly and pre-sizing 3+ element lists to `multi_cap`
+    /// Parse a delimited list of items until `closing` or `Eof`, sizing 1-, 2-,
+    /// and 3-element lists exactly and pre-sizing 4+ element lists to `multi_cap`
     /// without storing an `Option` wrapper in the steady-state loop.
     #[inline]
     fn parse_delimited_items<T, P, R>(
@@ -2516,9 +2684,17 @@ impl<'src> Parser<'src> {
         if self.at(closing) {
             return vec![first, second];
         }
+        let Some(third) = self.next_delimited_item(closing, &mut parse_one, &mut is_item_start)
+        else {
+            return vec![first, second];
+        };
+        if self.at(closing) {
+            return vec![first, second, third];
+        }
         let mut items = Vec::with_capacity(multi_cap);
         items.push(first);
         items.push(second);
+        items.push(third);
         while let Some(item) = self.next_delimited_item(closing, &mut parse_one, &mut is_item_start)
         {
             items.push(item);
