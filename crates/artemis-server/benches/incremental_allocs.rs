@@ -26,7 +26,8 @@ type Query {
 
 struct LabelLoader;
 
-impl BatchLoader<i64> for LabelLoader {
+impl BatchLoader for LabelLoader {
+    type Key = i64;
     type Value = String;
     type Error = String;
 
@@ -65,7 +66,7 @@ fn server(incremental: bool) -> Server {
                 .and_then(|o| o.get("id"))
                 .and_then(Value::as_i64)
                 .unwrap_or(0);
-            let loader = ctx.loader::<i64, LabelLoader>();
+            let loader = ctx.loader::<LabelLoader>();
             async move {
                 let v = loader?
                     .load(id)

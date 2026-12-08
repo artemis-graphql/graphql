@@ -2,7 +2,6 @@
 //! [`EntityResolver`] batches, including a dataloader-backed resolver.
 
 use std::future::Future;
-use std::hash::Hash;
 use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -225,7 +224,7 @@ where
     }
 }
 
-/// Resolves a batch through this request's `DataLoader<K, L>`: each
+/// Resolves a batch through this request's `DataLoader<L>`: each
 /// representation is projected to a key with `key`, the keys go through
 /// one `load_many_ordered`, and the values come back in representation
 /// order. A key the loader does not return resolves to `null` (not found).
@@ -233,20 +232,19 @@ where
 /// The batch is dispatched by the executor together with any other loads of
 /// the same level, and the loader's per-request cache is shared with field
 /// resolvers using the same loader.
-pub(crate) struct LoaderEntity<K, L, KF> {
+pub(crate) struct LoaderEntity<L, KF> {
     pub(crate) key: KF,
     pub(crate) name: Option<String>,
     pub(crate) shared: Arc<Shared>,
-    pub(crate) _types: PhantomData<fn() -> (K, L)>,
+    pub(crate) _types: PhantomData<fn() -> L>,
 }
 
-impl<K, L, KF> EntityResolver for LoaderEntity<K, L, KF>
+impl<L, KF> EntityResolver for LoaderEntity<L, KF>
 where
-    K: Eq + Hash + Clone + Send + Sync + 'static,
-    L: BatchLoader<K> + 'static,
+    L: BatchLoader + 'static,
     L::Value: IntoResolveOutput,
     L::Error: Into<Error>,
-    KF: Fn(&Representation) -> Option<K> + Send + Sync,
+    KF: Fn(&Representation) -> Option<L::Key> + Send + Sync,
 {
     fn resolve_entities<'a>(
         &'a self,
@@ -255,8 +253,8 @@ where
     ) -> BoxFuture<'a, EntityBatchResult> {
         let ctx = EntityCtx::new(ctx, &self.shared);
         let loader = match &self.name {
-            None => ctx.loader::<K, L>(),
-            Some(name) => ctx.loader_named::<K, L>(name),
+            None => ctx.loader::<L>(),
+            Some(name) => ctx.loader_named::<L>(name),
         };
         let loader = match loader {
             Ok(loader) => loader,

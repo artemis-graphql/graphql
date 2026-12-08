@@ -411,7 +411,8 @@ const ENTITY_SDL: &str = r#"
 #[derive(Clone)]
 struct PriceLoader(Arc<AtomicUsize>);
 
-impl BatchLoader<String> for PriceLoader {
+impl BatchLoader for PriceLoader {
+    type Key = String;
     type Value = Value;
     type Error = std::convert::Infallible;
 
@@ -469,7 +470,7 @@ impl Entities {
     #[entity(Team)]
     async fn team(
         #[key("id")] team_id: String,
-        prices: DataLoader<String, PriceLoader>,
+        prices: DataLoader<PriceLoader>,
     ) -> Result<Value, Error> {
         let loaded = prices.load(team_id.clone()).await?;
         let size = loaded.map_or(0, |_| 5);

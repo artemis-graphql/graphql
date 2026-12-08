@@ -2,7 +2,6 @@
 
 use std::any::{Any, TypeId};
 use std::future::Future;
-use std::hash::Hash;
 use std::pin::Pin;
 
 use crate::hash::FastHashMap;
@@ -17,10 +16,9 @@ trait RegisteredLoader: Dispatchable + Any + Send + Sync {
     fn as_any(&self) -> &dyn Any;
 }
 
-impl<K, L> RegisteredLoader for DataLoader<K, L>
+impl<L> RegisteredLoader for DataLoader<L>
 where
-    K: Eq + Hash + Clone + Send + Sync + 'static,
-    L: BatchLoader<K> + 'static,
+    L: BatchLoader + 'static,
 {
     fn as_any(&self) -> &dyn Any {
         self
@@ -43,7 +41,7 @@ struct RegistryEntry {
 /// A request-scoped registry of heterogeneous [`DataLoader`] instances.
 ///
 /// Loaders are registered once when constructing the request context (either by
-/// their concrete `(K, L)` type or by a string name) and then looked up lock-free
+/// their concrete loader type `L` or by a string name) and then looked up lock-free
 /// via `&self` during execution. Calling [`LoaderRegistry::dispatch_all`] dispatches
 /// every loader with pending keys concurrently.
 #[derive(Default)]
@@ -88,18 +86,17 @@ impl LoaderRegistry {
         }
     }
 
-    /// Register a [`DataLoader`] keyed by its concrete `(K, L)` type.
+    /// Register a [`DataLoader`] keyed by its concrete loader type `L`.
     ///
-    /// If a loader with the same `(K, L)` was previously registered by type, it is
+    /// If a loader of the same type `L` was previously registered by type, it is
     /// replaced.
     /// If the replaced loader was its last handle, keys still queued on it are
     /// aborted (see [`DataLoader`]).
-    pub fn register<K, L>(&mut self, loader: DataLoader<K, L>) -> &mut Self
+    pub fn register<L>(&mut self, loader: DataLoader<L>) -> &mut Self
     where
-        K: Eq + Hash + Clone + Send + Sync + 'static,
-        L: BatchLoader<K> + 'static,
+        L: BatchLoader + 'static,
     {
-        let type_id = TypeId::of::<DataLoader<K, L>>();
+        let type_id = TypeId::of::<DataLoader<L>>();
         let existing = if self.indexed {
             self.by_type.get(&type_id).copied()
         } else {
@@ -131,29 +128,23 @@ impl LoaderRegistry {
     }
 
     /// Builder-style variant of [`LoaderRegistry::register`].
-    pub fn with<K, L>(mut self, loader: DataLoader<K, L>) -> Self
+    pub fn with<L>(mut self, loader: DataLoader<L>) -> Self
     where
-        K: Eq + Hash + Clone + Send + Sync + 'static,
-        L: BatchLoader<K> + 'static,
+        L: BatchLoader + 'static,
     {
         self.register(loader);
         self
     }
 
     /// Register a [`DataLoader`] under a string name (useful when registering
-    /// multiple loaders sharing the same `(K, L)` types).
+    /// multiple loaders sharing the same loader type `L`).
     ///
     /// If a loader with the same name was previously registered, it is replaced.
     /// If the replaced loader was its last handle, keys still queued on it are
     /// aborted (see [`DataLoader`]).
-    pub fn register_named<K, L>(
-        &mut self,
-        name: impl Into<String>,
-        loader: DataLoader<K, L>,
-    ) -> &mut Self
+    pub fn register_named<L>(&mut self, name: impl Into<String>, loader: DataLoader<L>) -> &mut Self
     where
-        K: Eq + Hash + Clone + Send + Sync + 'static,
-        L: BatchLoader<K> + 'static,
+        L: BatchLoader + 'static,
     {
         let name = name.into();
         let existing = if self.indexed {
@@ -187,23 +178,21 @@ impl LoaderRegistry {
     }
 
     /// Builder-style variant of [`LoaderRegistry::register_named`].
-    pub fn with_named<K, L>(mut self, name: impl Into<String>, loader: DataLoader<K, L>) -> Self
+    pub fn with_named<L>(mut self, name: impl Into<String>, loader: DataLoader<L>) -> Self
     where
-        K: Eq + Hash + Clone + Send + Sync + 'static,
-        L: BatchLoader<K> + 'static,
+        L: BatchLoader + 'static,
     {
         self.register_named(name, loader);
         self
     }
 
-    /// Look up a loader registered by type `(K, L)`.
+    /// Look up a loader registered by type `L`.
     #[inline]
-    pub fn get<K, L>(&self) -> Option<&DataLoader<K, L>>
+    pub fn get<L>(&self) -> Option<&DataLoader<L>>
     where
-        K: Eq + Hash + Clone + Send + Sync + 'static,
-        L: BatchLoader<K> + 'static,
+        L: BatchLoader + 'static,
     {
-        let type_id = TypeId::of::<DataLoader<K, L>>();
+        let type_id = TypeId::of::<DataLoader<L>>();
         let loader = if self.indexed {
             let &idx = self.by_type.get(&type_id)?;
             &self.loaders[idx].loader
@@ -214,17 +203,16 @@ impl LoaderRegistry {
                 .find(|entry| matches!(entry.key, RegistryKey::Type(id) if id == type_id))?
                 .loader
         };
-        loader.as_any().downcast_ref::<DataLoader<K, L>>()
+        loader.as_any().downcast_ref::<DataLoader<L>>()
     }
 
-    /// Look up a loader registered by name, downcasting to `DataLoader<K, L>`.
+    /// Look up a loader registered by name, downcasting to `DataLoader<L>`.
     ///
-    /// Returns `None` if no loader is registered under `name` or if the types do not match.
+    /// Returns `None` if no loader is registered under `name` or if the loader type does not match.
     #[inline]
-    pub fn get_named<K, L>(&self, name: &str) -> Option<&DataLoader<K, L>>
+    pub fn get_named<L>(&self, name: &str) -> Option<&DataLoader<L>>
     where
-        K: Eq + Hash + Clone + Send + Sync + 'static,
-        L: BatchLoader<K> + 'static,
+        L: BatchLoader + 'static,
     {
         let loader = if self.indexed {
             let &idx = self.by_name.get(name)?;
@@ -236,7 +224,7 @@ impl LoaderRegistry {
                 .find(|entry| matches!(&entry.key, RegistryKey::Named(n) if n == name))?
                 .loader
         };
-        loader.as_any().downcast_ref::<DataLoader<K, L>>()
+        loader.as_any().downcast_ref::<DataLoader<L>>()
     }
 
     /// Number of registered loaders.

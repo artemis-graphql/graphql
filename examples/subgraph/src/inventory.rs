@@ -244,7 +244,8 @@ impl<T, F: Fn(&Product) -> T + Unpin> Stream for StockChanges<F> {
 #[derive(Clone)]
 pub struct ProductLoader(pub Arc<Inventory>);
 
-impl BatchLoader<String> for ProductLoader {
+impl BatchLoader for ProductLoader {
+    type Key = String;
     type Value = Value;
     type Error = Infallible;
 
@@ -266,7 +267,8 @@ impl BatchLoader<String> for ProductLoader {
 #[derive(Clone)]
 pub struct WarehouseLoader(pub Arc<Inventory>);
 
-impl BatchLoader<String> for WarehouseLoader {
+impl BatchLoader for WarehouseLoader {
+    type Key = String;
     type Value = Value;
     type Error = Infallible;
 

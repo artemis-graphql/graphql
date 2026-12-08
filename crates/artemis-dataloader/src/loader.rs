@@ -22,7 +22,9 @@ use crate::slot::{
 ///
 /// The returned `HashMap` maps each found key to its value. Keys omitted from the
 /// returned map resolve to `Ok(None)` in [`DataLoader::load`].
-pub trait BatchLoader<K>: Send + Sync {
+pub trait BatchLoader: Send + Sync {
+    /// Key type used to identify items in a batch.
+    type Key: Eq + Hash + Clone + Send + Sync + 'static;
     /// Value type returned for each key.
     type Value: Clone + Send + Sync + 'static;
     /// Error type returned if the batch load fails.
@@ -31,8 +33,8 @@ pub trait BatchLoader<K>: Send + Sync {
     /// Load values for `keys` in a single batch call.
     fn load(
         &self,
-        keys: &[K],
-    ) -> impl Future<Output = Result<HashMap<K, Self::Value>, Self::Error>> + Send;
+        keys: &[Self::Key],
+    ) -> impl Future<Output = Result<HashMap<Self::Key, Self::Value>, Self::Error>> + Send;
 }
 
 /// Configuration options for a [`DataLoader`].
@@ -355,14 +357,14 @@ fn ensure_uncached_batch<'a, V, E>(
         .batch
 }
 
-struct LoaderInner<K, L: BatchLoader<K>> {
+struct LoaderInner<L: BatchLoader> {
     loader: L,
     config: LoaderConfig,
     has_pending: AtomicBool,
-    state: Mutex<LoaderState<K, L::Value, L::Error>>,
+    state: Mutex<LoaderState<L::Key, L::Value, L::Error>>,
 }
 
-impl<K, L: BatchLoader<K>> Drop for LoaderInner<K, L> {
+impl<L: BatchLoader> Drop for LoaderInner<L> {
     /// The last handle is gone, so a still-queued batch can never be
     /// dispatched: abort it so its waiters panic (as for a cancelled
     /// dispatch) instead of staying pending forever.
@@ -388,11 +390,11 @@ impl<K, L: BatchLoader<K>> Drop for LoaderInner<K, L> {
 /// Dropping the last handle while keys are still queued aborts them: nothing
 /// can dispatch them any more, so their futures are woken and panic when
 /// polled, exactly as if their `dispatch()` had been cancelled.
-pub struct DataLoader<K, L: BatchLoader<K>> {
-    inner: Arc<LoaderInner<K, L>>,
+pub struct DataLoader<L: BatchLoader> {
+    inner: Arc<LoaderInner<L>>,
 }
 
-impl<K, L: BatchLoader<K>> Clone for DataLoader<K, L> {
+impl<L: BatchLoader> Clone for DataLoader<L> {
     fn clone(&self) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
@@ -400,9 +402,9 @@ impl<K, L: BatchLoader<K>> Clone for DataLoader<K, L> {
     }
 }
 
-impl<K, L> std::fmt::Debug for DataLoader<K, L>
+impl<L> std::fmt::Debug for DataLoader<L>
 where
-    L: BatchLoader<K>,
+    L: BatchLoader,
 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let state = self
@@ -418,10 +420,9 @@ where
     }
 }
 
-impl<K, L> DataLoader<K, L>
+impl<L> DataLoader<L>
 where
-    K: Eq + Hash + Clone + Send + Sync + 'static,
-    L: BatchLoader<K>,
+    L: BatchLoader,
 {
     /// Create a new `DataLoader` with the default [`LoaderConfig`].
     pub fn new(loader: L) -> Self {
@@ -456,7 +457,7 @@ where
     /// so callers may either collect futures and call [`DataLoader::dispatch`]
     /// directly or await them under an executor that drives dispatch between waves.
     #[inline]
-    pub fn load(&self, key: K) -> LoadFuture<L::Value, L::Error> {
+    pub fn load(&self, key: L::Key) -> LoadFuture<L::Value, L::Error> {
         let mut state = self
             .inner
             .state
@@ -466,10 +467,10 @@ where
     }
 
     /// Enqueue multiple keys under a single lock acquisition, returning a future
-    /// that resolves to a `HashMap<K, Value>` of found entries.
-    pub fn load_many<I>(&self, keys: I) -> LoadManyFuture<K, L::Value, L::Error>
+    /// that resolves to a `HashMap<L::Key, L::Value>` of found entries.
+    pub fn load_many<I>(&self, keys: I) -> LoadManyFuture<L::Key, L::Value, L::Error>
     where
-        I: IntoIterator<Item = K>,
+        I: IntoIterator<Item = L::Key>,
     {
         let iter = keys.into_iter();
         let (lower, _) = iter.size_hint();
@@ -516,7 +517,7 @@ where
     /// that resolves to a `Vec<Option<Value>>` in the exact order of the input keys.
     pub fn load_many_ordered<I>(&self, keys: I) -> LoadManyOrderedFuture<L::Value, L::Error>
     where
-        I: IntoIterator<Item = K>,
+        I: IntoIterator<Item = L::Key>,
     {
         let iter = keys.into_iter();
         let (lower, _) = iter.size_hint();
@@ -553,8 +554,8 @@ where
     #[inline]
     fn enqueue_locked(
         &self,
-        state: &mut LoaderState<K, L::Value, L::Error>,
-        key: K,
+        state: &mut LoaderState<L::Key, L::Value, L::Error>,
+        key: L::Key,
     ) -> LoadFuture<L::Value, L::Error> {
         if self.inner.config.caching {
             if !state.primed.is_empty()
@@ -607,8 +608,8 @@ where
     #[inline]
     fn enqueue_uncached_locked(
         &self,
-        state: &mut LoaderState<K, L::Value, L::Error>,
-        key: K,
+        state: &mut LoaderState<L::Key, L::Value, L::Error>,
+        key: L::Key,
     ) -> LoadFuture<L::Value, L::Error> {
         if self.inner.config.deduplicate {
             if state.pending_index.capacity() == 0 {
@@ -651,7 +652,7 @@ where
     ///
     /// Returns `true` if the entry was inserted, or `false` if caching is disabled
     /// or `key` already exists in the cache.
-    pub fn prime(&self, key: K, value: L::Value) -> bool {
+    pub fn prime(&self, key: L::Key, value: L::Value) -> bool {
         if !self.inner.config.caching {
             return false;
         }
@@ -676,7 +677,7 @@ where
     /// present in the cache.
     ///
     /// Returns `true` if the entry was inserted.
-    pub fn prime_none(&self, key: K) -> bool {
+    pub fn prime_none(&self, key: L::Key) -> bool {
         if !self.inner.config.caching {
             return false;
         }
@@ -699,7 +700,7 @@ where
 
     /// Prime the cache with `Ok(Some(value))` for `key`, overwriting any existing
     /// cached entry. No-op when caching is disabled.
-    pub fn prime_overwrite(&self, key: K, value: L::Value) {
+    pub fn prime_overwrite(&self, key: L::Key, value: L::Value) {
         if !self.inner.config.caching {
             return;
         }
@@ -721,7 +722,7 @@ where
     /// inserting only keys that are not already present in the cache.
     pub fn prime_many<I>(&self, entries: I)
     where
-        I: IntoIterator<Item = (K, L::Value)>,
+        I: IntoIterator<Item = (L::Key, L::Value)>,
     {
         if !self.inner.config.caching {
             return;
@@ -746,7 +747,7 @@ where
     }
 
     /// Remove a single key from the cache.
-    pub fn clear(&self, key: &K) {
+    pub fn clear(&self, key: &L::Key) {
         let mut state = self
             .inner
             .state
@@ -1566,19 +1567,18 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn extract_batch_values<K, L>(
-    inner: &LoaderInner<K, L>,
-    keys: &[K],
+fn extract_batch_values<L>(
+    inner: &LoaderInner<L>,
+    keys: &[L::Key],
     batch_id: u32,
     batch_epoch: u64,
     start_idx: usize,
-    pending_index: Option<&FastHashMap<K, u32>>,
-    mut map: HashMap<K, L::Value>,
+    pending_index: Option<&FastHashMap<L::Key, u32>>,
+    mut map: HashMap<L::Key, L::Value>,
     may_have_dups: bool,
 ) -> Vec<Option<L::Value>>
 where
-    K: Eq + Hash + Clone + Send + Sync + 'static,
-    L: BatchLoader<K>,
+    L: BatchLoader,
 {
     if map.is_empty() {
         return vec![None; keys.len()];
@@ -1667,18 +1667,17 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn resolve_single_batch<K, L>(
-    inner: &LoaderInner<K, L>,
-    keys: &[K],
+fn resolve_single_batch<L>(
+    inner: &LoaderInner<L>,
+    keys: &[L::Key],
     batch_id: u32,
     batch_epoch: u64,
     batch: &Arc<Batch<L::Value, L::Error>>,
-    pending_index: Option<&FastHashMap<K, u32>>,
-    result: Result<HashMap<K, L::Value>, L::Error>,
+    pending_index: Option<&FastHashMap<L::Key, u32>>,
+    result: Result<HashMap<L::Key, L::Value>, L::Error>,
     may_have_dups: bool,
 ) where
-    K: Eq + Hash + Clone + Send + Sync + 'static,
-    L: BatchLoader<K>,
+    L: BatchLoader,
 {
     match result {
         Ok(map) => {
@@ -1717,13 +1716,13 @@ enum GroupOutcome<K, V> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn poll_group_slots<K, L, F>(
-    inner: &LoaderInner<K, L>,
-    keys: &[K],
+fn poll_group_slots<L, F>(
+    inner: &LoaderInner<L>,
+    keys: &[L::Key],
     batch_id: u32,
     batch_epoch: u64,
     batch: &Arc<Batch<L::Value, L::Error>>,
-    pending_index: Option<&FastHashMap<K, u32>>,
+    pending_index: Option<&FastHashMap<L::Key, u32>>,
     group_start_chunk: usize,
     chunk_size: usize,
     num_chunks: usize,
@@ -1731,14 +1730,13 @@ fn poll_group_slots<K, L, F>(
     direct_to_chunks: &mut bool,
     slots: &mut [Option<Pin<&mut F>>],
     cx: &mut std::task::Context<'_>,
-) -> Poll<GroupOutcome<K, L::Value>>
+) -> Poll<GroupOutcome<L::Key, L::Value>>
 where
-    K: Eq + Hash + Clone + Send + Sync + 'static,
-    L: BatchLoader<K>,
-    F: Future<Output = Result<HashMap<K, L::Value>, L::Error>>,
+    L: BatchLoader,
+    F: Future<Output = Result<HashMap<L::Key, L::Value>, L::Error>>,
 {
     let count = slots.len();
-    let mut maps: [Option<HashMap<K, L::Value>>; CHUNK_GROUP_SIZE] =
+    let mut maps: [Option<HashMap<L::Key, L::Value>>; CHUNK_GROUP_SIZE] =
         [const { None }; CHUNK_GROUP_SIZE];
     let mut remaining = 0usize;
 
@@ -1819,20 +1817,19 @@ where
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn flush_group_maps<K, L>(
-    inner: &LoaderInner<K, L>,
-    keys: &[K],
+fn flush_group_maps<L>(
+    inner: &LoaderInner<L>,
+    keys: &[L::Key],
     batch_id: u32,
     batch_epoch: u64,
     batch: &Arc<Batch<L::Value, L::Error>>,
-    pending_index: Option<&FastHashMap<K, u32>>,
+    pending_index: Option<&FastHashMap<L::Key, u32>>,
     group_start_chunk: usize,
     chunk_size: usize,
     may_have_dups: bool,
-    maps: &mut [Option<HashMap<K, L::Value>>],
+    maps: &mut [Option<HashMap<L::Key, L::Value>>],
 ) where
-    K: Eq + Hash + Clone + Send + Sync + 'static,
-    L: BatchLoader<K>,
+    L: BatchLoader,
 {
     for (offset, map_slot) in maps.iter_mut().enumerate() {
         if let Some(map) = map_slot.take() {
@@ -1856,25 +1853,24 @@ fn flush_group_maps<K, L>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_chunk_group<K, L>(
-    inner: &LoaderInner<K, L>,
-    keys: &[K],
+async fn run_chunk_group<L>(
+    inner: &LoaderInner<L>,
+    keys: &[L::Key],
     batch_id: u32,
     batch_epoch: u64,
     batch: &Arc<Batch<L::Value, L::Error>>,
-    pending_index: Option<&FastHashMap<K, u32>>,
+    pending_index: Option<&FastHashMap<L::Key, u32>>,
     group_start_chunk: usize,
     count: usize,
     chunk_size: usize,
     num_chunks: usize,
     may_have_dups: bool,
     mut direct_to_chunks: bool,
-) -> GroupOutcome<K, L::Value>
+) -> GroupOutcome<L::Key, L::Value>
 where
-    K: Eq + Hash + Clone + Send + Sync + 'static,
-    L: BatchLoader<K>,
+    L: BatchLoader,
 {
-    let chunk_slice = |offset: usize| -> &[K] {
+    let chunk_slice = |offset: usize| -> &[L::Key] {
         let start = (group_start_chunk + offset) * chunk_size;
         let end = (start + chunk_size).min(keys.len());
         &keys[start..end]
@@ -1915,18 +1911,17 @@ where
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-async fn dispatch_chunked<K, L>(
-    inner: &LoaderInner<K, L>,
-    keys: &[K],
+async fn dispatch_chunked<L>(
+    inner: &LoaderInner<L>,
+    keys: &[L::Key],
     batch_id: u32,
     batch_epoch: u64,
     batch: &Arc<Batch<L::Value, L::Error>>,
-    pending_index: Option<&FastHashMap<K, u32>>,
+    pending_index: Option<&FastHashMap<L::Key, u32>>,
     chunk_size: usize,
     may_have_dups: bool,
 ) where
-    K: Eq + Hash + Clone + Send + Sync + 'static,
-    L: BatchLoader<K>,
+    L: BatchLoader,
 {
     let num_chunks = keys.len().div_ceil(chunk_size);
 
@@ -2098,24 +2093,23 @@ fn flush_unified_prefix<V, E>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn scatter_chunk_group_into<K, L>(
-    inner: &LoaderInner<K, L>,
-    keys: &[K],
+fn scatter_chunk_group_into<L>(
+    inner: &LoaderInner<L>,
+    keys: &[L::Key],
     batch_id: u32,
     batch_epoch: u64,
     group_start_chunk: usize,
     chunk_size: usize,
-    pending_index: Option<&FastHashMap<K, u32>>,
-    maps: &mut [Option<HashMap<K, L::Value>>],
+    pending_index: Option<&FastHashMap<L::Key, u32>>,
+    maps: &mut [Option<HashMap<L::Key, L::Value>>],
     may_have_dups: bool,
     resolved: &mut [Option<L::Value>],
 ) where
-    K: Eq + Hash + Clone + Send + Sync + 'static,
-    L: BatchLoader<K>,
+    L: BatchLoader,
 {
     if !may_have_dups {
         if inner.config.caching {
-            let mut consumed: [Option<std::collections::hash_map::IntoIter<K, L::Value>>;
+            let mut consumed: [Option<std::collections::hash_map::IntoIter<L::Key, L::Value>>;
                 CHUNK_GROUP_SIZE] = [const { None }; CHUNK_GROUP_SIZE];
             let epoch_matches = {
                 let state = inner
@@ -2206,20 +2200,19 @@ fn scatter_chunk_group_into<K, L>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn resolve_chunk<K, L>(
-    inner: &LoaderInner<K, L>,
-    chunk_keys: &[K],
+fn resolve_chunk<L>(
+    inner: &LoaderInner<L>,
+    chunk_keys: &[L::Key],
     batch_id: u32,
     batch_epoch: u64,
     batch: &Arc<Batch<L::Value, L::Error>>,
-    pending_index: Option<&FastHashMap<K, u32>>,
+    pending_index: Option<&FastHashMap<L::Key, u32>>,
     chunk_idx: usize,
     start: usize,
-    result: Result<HashMap<K, L::Value>, L::Error>,
+    result: Result<HashMap<L::Key, L::Value>, L::Error>,
     may_have_dups: bool,
 ) where
-    K: Eq + Hash + Clone + Send + Sync + 'static,
-    L: BatchLoader<K>,
+    L: BatchLoader,
 {
     match result {
         Ok(map) => {
@@ -2244,14 +2237,13 @@ fn resolve_chunk<K, L>(
     }
 }
 
-fn remove_pending_cache_entries<K, L>(
-    inner: &LoaderInner<K, L>,
-    keys: &[K],
+fn remove_pending_cache_entries<L>(
+    inner: &LoaderInner<L>,
+    keys: &[L::Key],
     batch_id: u32,
     start_idx: usize,
 ) where
-    K: Eq + Hash + Clone + Send + Sync + 'static,
-    L: BatchLoader<K>,
+    L: BatchLoader,
 {
     let mut state = inner
         .state
@@ -2272,23 +2264,21 @@ fn remove_pending_cache_entries<K, L>(
 /// Ensures that if `dispatch()` is cancelled (dropped mid-flight) or its
 /// [`BatchLoader::load`] panics, any unresolved slots are aborted and stale
 /// `Pending` cache entries are cleaned up rather than hanging waiters forever.
-struct DispatchGuard<'a, K, L>
+struct DispatchGuard<'a, L>
 where
-    K: Eq + Hash + Clone + Send + Sync + 'static,
-    L: BatchLoader<K>,
+    L: BatchLoader,
 {
-    inner: &'a LoaderInner<K, L>,
-    keys: &'a [K],
+    inner: &'a LoaderInner<L>,
+    keys: &'a [L::Key],
     batch_id: u32,
     batch: &'a Arc<Batch<L::Value, L::Error>>,
     /// `InFlight` until `dispatch()` returns; see [`batch_transition`].
     phase: BatchPhase,
 }
 
-impl<K, L> Drop for DispatchGuard<'_, K, L>
+impl<L> Drop for DispatchGuard<'_, L>
 where
-    K: Eq + Hash + Clone + Send + Sync + 'static,
-    L: BatchLoader<K>,
+    L: BatchLoader,
 {
     fn drop(&mut self) {
         let (_, effect) = batch_transition(self.phase, BatchEvent::Cancel);
@@ -2320,10 +2310,9 @@ pub trait Dispatchable: Send + Sync {
     fn clear_all(&self);
 }
 
-impl<K, L> Dispatchable for DataLoader<K, L>
+impl<L> Dispatchable for DataLoader<L>
 where
-    K: Eq + Hash + Clone + Send + Sync + 'static,
-    L: BatchLoader<K> + 'static,
+    L: BatchLoader + 'static,
 {
     fn has_pending(&self) -> bool {
         DataLoader::has_pending(self)

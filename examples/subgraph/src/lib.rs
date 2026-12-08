@@ -73,7 +73,7 @@ pub fn server(inventory: &Arc<Inventory>) -> Result<Server, artemis_server::Buil
         .scalar_fn("DateTime", datetime::serialize, datetime::parse_value)
         .map_error::<InventoryError>()
         .query_async("product", |ctx| {
-            let loader = ctx.loader::<String, ProductLoader>();
+            let loader = ctx.loader::<ProductLoader>();
             let sku = ctx.arg::<String>("sku");
             async move { Ok(loader?.load(sku?).await?.unwrap_or(Value::Null)) }
         })
@@ -112,7 +112,7 @@ pub fn server(inventory: &Arc<Inventory>) -> Result<Server, artemis_server::Buil
                 .stock_changes(sku, Product::to_value))
         })
         .resolver_async("Product", "warehouse", |ctx| {
-            let loader = ctx.loader::<String, WarehouseLoader>();
+            let loader = ctx.loader::<WarehouseLoader>();
             let code = ctx.parent_as::<String>("warehouseCode");
             async move {
                 let code = code?;
@@ -122,7 +122,7 @@ pub fn server(inventory: &Arc<Inventory>) -> Result<Server, artemis_server::Buil
                     .ok_or_else(|| Error::internal_message(format!("warehouse {code} is missing")))
             }
         })
-        .entity_loader::<String, ProductLoader>("Product", |rep| {
+        .entity_loader::<ProductLoader>("Product", |rep| {
             rep.get("sku").and_then(Value::as_str).map(str::to_owned)
         })
         .build()

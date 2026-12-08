@@ -26,7 +26,8 @@ struct BioLoader {
     calls: Arc<AtomicUsize>,
 }
 
-impl BatchLoader<i64> for BioLoader {
+impl BatchLoader for BioLoader {
+    type Key = i64;
     type Value = String;
     type Error = String;
 
@@ -79,7 +80,7 @@ fn builder(calls: &Arc<AtomicUsize>) -> ServerBuilder {
                 .as_object()
                 .and_then(|o| o.get("id"))
                 .and_then(Value::as_i64);
-            let loader = ctx.loader::<i64, BioLoader>();
+            let loader = ctx.loader::<BioLoader>();
             async move {
                 let loader = loader?;
                 loader

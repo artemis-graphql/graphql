@@ -64,7 +64,8 @@ impl BatchDispatcher for RegistryDispatcher {
 
 struct FastBatchLoader;
 
-impl BatchLoader<i64> for FastBatchLoader {
+impl BatchLoader for FastBatchLoader {
+    type Key = i64;
     type Value = String;
     type Error = String;
 
@@ -129,7 +130,7 @@ fn schema(incremental: bool) -> Schema {
                 .unwrap_or(0);
             let reg = ctx.data_arc::<LoaderRegistry>().unwrap();
             async move {
-                let loader = reg.get::<i64, FastBatchLoader>().unwrap();
+                let loader = reg.get::<FastBatchLoader>().unwrap();
                 let v = loader
                     .load(id)
                     .await

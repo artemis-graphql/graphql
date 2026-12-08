@@ -61,13 +61,14 @@
 //! use std::collections::HashMap;
 //! use std::future::Future;
 //!
-//! use artemis_dataloader::{BatchLoader, DataLoader};
+//! use artemis_dataloader::BatchLoader;
 //! use artemis_server::{Request, Server, Value};
 //!
 //! #[derive(Clone)]
 //! struct AuthorLoader;
 //!
-//! impl BatchLoader<i64> for AuthorLoader {
+//! impl BatchLoader for AuthorLoader {
+//!     type Key = i64;
 //!     type Value = Value;
 //!     type Error = std::convert::Infallible;
 //!     fn load(&self, ids: &[i64]) -> impl Future<Output = Result<HashMap<i64, Value>, Self::Error>> + Send {
@@ -89,7 +90,7 @@
 //!             .collect::<Vec<_>>())
 //!     })
 //!     .resolver_async("Book", "author", |ctx| {
-//!         let loader = ctx.loader::<i64, AuthorLoader>();
+//!         let loader = ctx.loader::<AuthorLoader>();
 //!         let id = ctx.parent_as::<i64>("authorId");
 //!         async move { Ok(loader?.load(id?).await?.unwrap_or(Value::Null)) }
 //!     })

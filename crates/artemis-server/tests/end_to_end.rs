@@ -161,7 +161,8 @@ impl ToFieldError for ReviewError {
 #[derive(Clone)]
 struct UserLoader(Arc<Db>);
 
-impl BatchLoader<i64> for UserLoader {
+impl BatchLoader for UserLoader {
+    type Key = i64;
     type Value = Value;
     type Error = std::convert::Infallible;
     fn load(
@@ -243,7 +244,7 @@ fn subgraph(db: &Arc<Db>) -> Server {
         })
         .query_async("me", |ctx| {
             let viewer = ctx.data::<Viewer>().map(|v| v.0);
-            let users = ctx.loader::<i64, UserLoader>();
+            let users = ctx.loader::<UserLoader>();
             async move {
                 match viewer {
                     Some(id) => Ok(users?.load(id).await?),
@@ -286,7 +287,7 @@ fn subgraph(db: &Arc<Db>) -> Server {
         })
         // Fields
         .resolver_async("Review", "author", |ctx| {
-            let users = ctx.loader::<i64, UserLoader>();
+            let users = ctx.loader::<UserLoader>();
             let author = ctx.parent_as::<i64>("authorId");
             async move { Ok(users?.load(author?).await?) }
         })
@@ -317,7 +318,7 @@ fn subgraph(db: &Arc<Db>) -> Server {
             let db = ctx.try_data::<Db>()?;
             Ok(reviews_where(db, |r| r.id.to_string() == id).pop())
         })
-        .entity_loader::<i64, UserLoader>("User", |rep| {
+        .entity_loader::<UserLoader>("User", |rep| {
             rep.get("id").and_then(Value::as_str)?.parse().ok()
         })
         .entity_from_representation("Product")
