@@ -173,9 +173,8 @@ enum ContextHook {
 ///   merged result in one response: a client that cannot read a stream
 ///   still gets everything, without the directives' effect on timing.
 ///
-/// Cloning is cheap (reference-counted).
 #[derive(Clone)]
-pub struct GraphQL {
+struct GraphQLConfig {
     server: Server,
     body_limit: usize,
     context: Option<ContextHook>,
@@ -190,19 +189,26 @@ pub struct GraphQL {
     shutdown: Option<crate::Shutdown>,
 }
 
+/// Cloning is cheap (reference-counted).
+#[derive(Clone)]
+pub struct GraphQL {
+    config: Arc<GraphQLConfig>,
+}
+
 impl fmt::Debug for GraphQL {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let c = &self.config;
         let mut s = f.debug_struct("GraphQL");
-        s.field("server", &self.server)
-            .field("body_limit", &self.body_limit)
-            .field("context", &self.context.is_some())
-            .field("multipart", &self.multipart);
+        s.field("server", &c.server)
+            .field("body_limit", &c.body_limit)
+            .field("context", &c.context.is_some())
+            .field("multipart", &c.multipart);
         #[cfg(feature = "graphiql")]
-        s.field("graphiql", &self.graphiql);
+        s.field("graphiql", &c.graphiql);
         #[cfg(feature = "sse")]
-        s.field("sse", &self.sse)
-            .field("sse_keep_alive", &self.sse_keep_alive)
-            .field("shutdown", &self.shutdown.is_some());
+        s.field("sse", &c.sse)
+            .field("sse_keep_alive", &c.sse_keep_alive)
+            .field("shutdown", &c.shutdown.is_some());
         s.finish()
     }
 }
@@ -212,32 +218,38 @@ impl GraphQL {
     /// hook.
     pub fn new(server: Server) -> Self {
         Self {
-            server,
-            body_limit: DEFAULT_BODY_LIMIT,
-            context: None,
-            #[cfg(feature = "graphiql")]
-            graphiql: true,
-            multipart: true,
-            #[cfg(feature = "sse")]
-            sse: true,
-            #[cfg(feature = "sse")]
-            sse_keep_alive: Some(DEFAULT_SSE_KEEP_ALIVE),
-            #[cfg(feature = "sse")]
-            shutdown: None,
+            config: Arc::new(GraphQLConfig {
+                server,
+                body_limit: DEFAULT_BODY_LIMIT,
+                context: None,
+                #[cfg(feature = "graphiql")]
+                graphiql: true,
+                multipart: true,
+                #[cfg(feature = "sse")]
+                sse: true,
+                #[cfg(feature = "sse")]
+                sse_keep_alive: Some(DEFAULT_SSE_KEEP_ALIVE),
+                #[cfg(feature = "sse")]
+                shutdown: None,
+            }),
         }
     }
 
+    fn with(mut self, f: impl FnOnce(&mut GraphQLConfig)) -> Self {
+        f(Arc::make_mut(&mut self.config));
+        self
+    }
+
     /// The server requests are executed on.
-    pub const fn server(&self) -> &Server {
-        &self.server
+    pub fn server(&self) -> &Server {
+        &self.config.server
     }
 
     /// Set the maximum POST body size in bytes (default
     /// [`DEFAULT_BODY_LIMIT`]); larger bodies get `413 Payload Too Large`.
     #[must_use]
-    pub const fn body_limit(mut self, limit: usize) -> Self {
-        self.body_limit = limit;
-        self
+    pub fn body_limit(self, limit: usize) -> Self {
+        self.with(|c| c.body_limit = limit)
     }
 
     /// Set a synchronous context hook. It receives the HTTP request parts
@@ -249,12 +261,11 @@ impl GraphQL {
     ///
     /// Replaces a previously set hook.
     #[must_use]
-    pub fn context<F>(mut self, hook: F) -> Self
+    pub fn context<F>(self, hook: F) -> Self
     where
         F: Fn(&Parts, Request) -> Result<Request, Response> + Send + Sync + 'static,
     {
-        self.context = Some(ContextHook::Sync(Arc::new(hook)));
-        self
+        self.with(|c| c.context = Some(ContextHook::Sync(Arc::new(hook))))
     }
 
     /// Set an asynchronous context hook (for lookups that await, like
@@ -286,15 +297,14 @@ impl GraphQL {
     /// });
     /// ```
     #[must_use]
-    pub fn context_async<F, Fut>(mut self, hook: F) -> Self
+    pub fn context_async<F, Fut>(self, hook: F) -> Self
     where
         F: Fn(Parts, Request) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Request, Response>> + Send + 'static,
     {
-        self.context = Some(ContextHook::Async(Arc::new(move |parts, request| {
-            Box::pin(hook(parts, request))
-        })));
-        self
+        let hook: Arc<AsyncContextFn> =
+            Arc::new(move |parts, request| Box::pin(hook(parts, request)));
+        self.with(|c| c.context = Some(ContextHook::Async(hook)))
     }
 
     /// Serve the `GraphiQL` IDE to browsers: a `GET` (or `HEAD`) with no
@@ -303,9 +313,8 @@ impl GraphQL {
     /// feature is enabled.
     #[cfg(feature = "graphiql")]
     #[must_use]
-    pub const fn graphiql(mut self, enabled: bool) -> Self {
-        self.graphiql = enabled;
-        self
+    pub fn graphiql(self, enabled: bool) -> Self {
+        self.with(|c| c.graphiql = enabled)
     }
 
     /// Answer queries and mutations whose `Accept` lists `multipart/mixed`
@@ -314,9 +323,8 @@ impl GraphQL {
     /// Off, such a request is negotiated as if `multipart/mixed` were not
     /// listed: it gets the complete, merged result in a GraphQL JSON type.
     #[must_use]
-    pub const fn multipart(mut self, enabled: bool) -> Self {
-        self.multipart = enabled;
-        self
+    pub fn multipart(self, enabled: bool) -> Self {
+        self.with(|c| c.multipart = enabled)
     }
 
     /// Answer requests that accept `text/event-stream` with an event stream
@@ -325,9 +333,8 @@ impl GraphQL {
     /// listed (`406` if nothing else is acceptable).
     #[cfg(feature = "sse")]
     #[must_use]
-    pub const fn sse(mut self, enabled: bool) -> Self {
-        self.sse = enabled;
-        self
+    pub fn sse(self, enabled: bool) -> Self {
+        self.with(|c| c.sse = enabled)
     }
 
     /// Send a keep-alive comment (`:`) on an idle event stream every
@@ -335,9 +342,8 @@ impl GraphQL {
     /// proxies do not time it out.
     #[cfg(feature = "sse")]
     #[must_use]
-    pub fn sse_keep_alive(mut self, interval: Option<std::time::Duration>) -> Self {
-        self.sse_keep_alive = interval.filter(|d| !d.is_zero());
-        self
+    pub fn sse_keep_alive(self, interval: Option<std::time::Duration>) -> Self {
+        self.with(|c| c.sse_keep_alive = interval.filter(|d| !d.is_zero()))
     }
 
     /// End every event stream with a `complete` event, and every
@@ -347,17 +353,16 @@ impl GraphQL {
     /// responses, finishes; see [`crate::Shutdown`].
     #[cfg(feature = "sse")]
     #[must_use]
-    pub fn shutdown(mut self, shutdown: crate::Shutdown) -> Self {
-        self.shutdown = Some(shutdown);
-        self
+    pub fn shutdown(self, shutdown: crate::Shutdown) -> Self {
+        self.with(|c| c.shutdown = Some(shutdown))
     }
 
     /// Whether event streams may be negotiated.
     #[allow(clippy::unused_self)]
-    const fn event_streams(&self) -> bool {
+    fn event_streams(&self) -> bool {
         #[cfg(feature = "sse")]
         {
-            self.sse
+            self.config.sse
         }
         #[cfg(not(feature = "sse"))]
         {
@@ -377,11 +382,13 @@ impl GraphQL {
         B::Error: Into<BoxError>,
     {
         let (parts, body) = request.into_parts();
-        if parts.method == Method::HEAD {
+        let is_head = parts.method == Method::HEAD;
+        let response = self.respond(parts, body).await;
+        if is_head {
             // RFC 9110 §9.3.2: the response GET would get, without content.
-            without_body(self.respond(parts, body).await)
+            without_body(response)
         } else {
-            self.respond(parts, body).await
+            response
         }
     }
 
@@ -392,7 +399,7 @@ impl GraphQL {
     fn page_candidate(&self, method: MethodKind, query_string: Option<&str>) -> bool {
         #[cfg(feature = "graphiql")]
         {
-            self.graphiql
+            self.config.graphiql
                 && method == MethodKind::Safe
                 && !query_string.is_some_and(params::has_query_key)
         }
@@ -413,12 +420,12 @@ impl GraphQL {
             &parts.headers,
             self.page_candidate(method, parts.uri.query()),
             self.event_streams(),
-            self.multipart,
+            self.config.multipart,
         );
         let stage = Stage::Received(method).on(Event::Negotiated(negotiation));
         let (stage, decoded) = match stage {
             Stage::DecodingQuery(_) => {
-                let decoded = decode_get(parts.uri.query(), Some(&self.server));
+                let decoded = decode_get(parts.uri.query(), Some(&self.config.server));
                 let Some(event) = query_event(&decoded) else {
                     unreachable!("the check is never pending with a server")
                 };
@@ -455,9 +462,19 @@ impl GraphQL {
         // resolves after the check above could see it (a persisted
         // operation registered since, a custom resolver).
         method.restrict(&mut request);
-        let hooked = match &self.context {
-            None => Ok(request),
-            Some(ContextHook::Sync(hook)) => hook(&parts, request),
+        // Drop `parts` before execution so the incoming `HeaderMap` / `Uri`
+        // do not stay live across `execute_stage().await` (nor bloat the
+        // future's state machine across execution).
+        let hooked = match &self.config.context {
+            None => {
+                drop(parts);
+                Ok(request)
+            }
+            Some(ContextHook::Sync(hook)) => {
+                let res = hook(&parts, request);
+                drop(parts);
+                res
+            }
             Some(ContextHook::Async(hook)) => hook(parts, request).await,
         };
         let stage = stage.on(Event::Context(hooked.is_ok()));
@@ -475,13 +492,13 @@ impl GraphQL {
         // `documentId`) to a server that resolves none is answered with
         // `PersistedQueryNotSupported` so Apollo Client / Apollo Router can
         // fall back cleanly to full queries.
-        let unsupported = params::unsupported_persisted(&request, &self.server);
+        let unsupported = params::unsupported_persisted(&request, &self.config.server);
         match stage {
             Stage::Executing(Delivery::Single(_)) => {
                 let response = if unsupported {
                     persisted_query_not_supported_response()
                 } else {
-                    self.server.execute(request).await
+                    self.config.server.execute(request).await
                 };
                 finish_executed(stage.on(Event::of_response(&response)), &response)
             }
@@ -492,7 +509,7 @@ impl GraphQL {
                 let stream = if unsupported {
                     artemis_server::ResponseStream::once(persisted_query_not_supported_response())
                 } else {
-                    match self.server.subscribe(request).await {
+                    match self.config.server.subscribe(request).await {
                         Ok(stream) => stream,
                         // A GET's mutation, refused by the server: `405`, as
                         // the decode-time check answers it, not an event.
@@ -503,9 +520,11 @@ impl GraphQL {
                     }
                 };
                 match stage.on(Event::Streamed) {
-                    Stage::Done(Reply::EventStream) => {
-                        crate::sse::response(stream, self.sse_keep_alive, self.shutdown.as_ref())
-                    }
+                    Stage::Done(Reply::EventStream) => crate::sse::response(
+                        stream,
+                        self.config.sse_keep_alive,
+                        self.config.shutdown.as_ref(),
+                    ),
                     stage => unreachable!("after subscribing: {stage:?}"),
                 }
             }
@@ -513,14 +532,14 @@ impl GraphQL {
                 let result = if unsupported {
                     Err(persisted_query_not_supported_response())
                 } else {
-                    self.server.execute_incremental(request).await
+                    self.config.server.execute_incremental(request).await
                 };
                 match result {
                     Ok(stream) => match stage.on(Event::Streamed) {
                         Stage::Done(Reply::Multipart) => crate::multipart::response(
                             stream,
                             #[cfg(feature = "sse")]
-                            self.shutdown.as_ref(),
+                            self.config.shutdown.as_ref(),
                         ),
                         stage => unreachable!("after executing: {stage:?}"),
                     },
@@ -541,7 +560,7 @@ impl GraphQL {
     }
 
     fn attach_federated_trace(&self, headers: &http::HeaderMap, request: Request) -> Request {
-        if self.server.has_federated_tracing()
+        if self.config.server.has_federated_tracing()
             && let Some(trace) = federated_trace_request(headers)
         {
             return request.data(trace);
@@ -554,17 +573,18 @@ impl GraphQL {
         B: http_body::Body<Data = Bytes> + Send + 'static,
         B::Error: Into<BoxError>,
     {
+        let limit = self.config.body_limit;
         let declared = parts
             .headers
             .get(CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<u64>().ok());
-        if declared.is_some_and(|len| len > self.body_limit as u64) {
-            return Err(GraphQLRejection::payload_too_large(self.body_limit));
+        if declared.is_some_and(|len| len > limit as u64) {
+            return Err(GraphQLRejection::payload_too_large(limit));
         }
         let limit_error = |e: BoxError| {
             if e.is::<LengthLimitError>() {
-                GraphQLRejection::payload_too_large(self.body_limit)
+                GraphQLRejection::payload_too_large(limit)
             } else {
                 GraphQLRejection::new(
                     Failure::BadRequest,
@@ -576,7 +596,7 @@ impl GraphQL {
         // common case in process and for small bodies) is returned as is,
         // without a copy; several are concatenated once into a buffer sized
         // from `Content-Length`.
-        let mut body = std::pin::pin!(Limited::new(body, self.body_limit));
+        let mut body = std::pin::pin!(Limited::new(body, limit));
         let mut first = Bytes::new();
         let mut joined: Option<Vec<u8>> = None;
         while let Some(frame) = body.frame().await {
@@ -590,13 +610,13 @@ impl GraphQL {
                 buf.extend_from_slice(&data);
             } else if first.is_empty() {
                 first = data;
+                if http_body::Body::is_end_stream(&*body) {
+                    break;
+                }
             } else {
                 let hint = declared.and_then(|len| usize::try_from(len).ok());
-                let mut buf = Vec::with_capacity(
-                    hint.unwrap_or(0)
-                        .max(first.len() + data.len())
-                        .min(self.body_limit),
-                );
+                let mut buf =
+                    Vec::with_capacity(hint.unwrap_or(0).max(first.len() + data.len()).min(limit));
                 buf.extend_from_slice(&first);
                 buf.extend_from_slice(&data);
                 joined = Some(buf);

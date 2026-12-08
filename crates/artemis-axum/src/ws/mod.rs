@@ -540,13 +540,17 @@ impl GraphQLWs {
     ///     .route("/graphql/ws", get(handler))
     ///     .with_state(GraphQLWs::new(server));
     /// ```
-    pub async fn serve<S, E>(&self, parts: Parts, socket: S)
+    pub fn serve<S, E>(
+        &self,
+        parts: Parts,
+        socket: S,
+    ) -> impl Future<Output = ()> + Send + use<S, E>
     where
         S: Stream<Item = Result<Message, E>> + Sink<Message> + Unpin + Send + 'static,
     {
         let parts =
             (self.config.init.is_some() || self.config.context.is_some()).then(|| Arc::new(parts));
-        connection::run(Arc::clone(&self.config), parts, socket, true).await;
+        connection::run(Arc::clone(&self.config), parts, socket, true)
     }
 
     /// Handle one HTTP request: upgrade it and serve the connection.

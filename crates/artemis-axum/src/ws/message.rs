@@ -7,7 +7,6 @@
 //! (`src/common.ts`).
 
 use std::borrow::Cow;
-use std::sync::Arc;
 
 use artemis_core::json::{self, TopLevel};
 use artemis_core::{GraphQLError, OrderedMap, Value};
@@ -28,7 +27,7 @@ pub(crate) enum ClientMessage<'a> {
     /// `pong` (a reply or a unidirectional heartbeat; ignored).
     Pong,
     /// `subscribe`: a GraphQL request under a client-chosen id.
-    Subscribe { id: Arc<str>, params: Params },
+    Subscribe { id: Cow<'a, str>, params: Params },
     /// `complete`: the client stopped listening to `id`.
     Complete { id: Cow<'a, str> },
 }
@@ -107,7 +106,7 @@ fn decode_fast(frame: &[u8]) -> Option<Result<ClientMessage<'_>, Invalid>> {
     }
     let params = decode_subscribe_payload_members(payload_slice)?;
     Some(params.map(|params| ClientMessage::Subscribe {
-        id: Arc::from(id),
+        id: Cow::Borrowed(id),
         params,
     }))
 }
@@ -230,7 +229,7 @@ fn decode_general(frame: &[u8]) -> Result<ClientMessage<'_>, Invalid> {
         "ping" => Ok(ClientMessage::Ping(optional_object(payload)?)),
         "pong" => optional_object(payload).map(|_| ClientMessage::Pong),
         "subscribe" => {
-            let id = Arc::from(operation_id(id)?);
+            let id = Cow::Owned(operation_id(id)?);
             let params = subscribe_payload(payload)?;
             Ok(ClientMessage::Subscribe { id, params })
         }
@@ -339,6 +338,9 @@ fn record_or_null(value: Value, name: &str) -> Result<OrderedMap<String, Value>,
 /// buffer, amortizing allocation across pipelined small frames.
 const FRAME_SLAB_MIN: usize = 4096;
 
+/// Upper bound when amortizing pipelined large frames into one slab.
+const LARGE_FRAME_SLAB_MAX: usize = 64 * 1024;
+
 const NEXT_SUFFIX: &str = r#"next","payload":"#;
 
 fn with_payload(kind: &str, payload: &OrderedMap<String, Value>) -> Utf8Bytes {
@@ -399,28 +401,73 @@ fn write_str(out: &mut String, s: &str) {
 /// The frames of one operation, sharing the encoded id: built once when
 /// the operation starts, and written into a connection-owned reusable
 /// `BytesMut` slab so streamed frames allocate zero buffers.
+///
+/// Also owns the operation's id without a second heap allocation: for
+/// unescaped ids (the common case), `id()` slices straight out of
+/// `{"id":"<id>","type":"next","payload":`; for ids that needed JSON
+/// escaping, the raw id is appended right after `next_head` in the same
+/// allocation.
 #[derive(Debug, Clone)]
 pub(crate) struct OperationFrames {
-    /// `{"id":"<escaped_id>","type":"next","payload":`.
-    /// The common prefix `{"id":"<escaped_id>","type":"` is the slice up to
-    /// `next_head.len() - NEXT_SUFFIX.len()`.
-    next_head: Box<str>,
+    buf: Box<str>,
+    /// Byte length of the `next_head` prefix inside `buf`. Equal to
+    /// `buf.len()` when the id required no JSON escaping.
+    next_head_len: u32,
 }
 
 impl OperationFrames {
     pub(crate) fn new(id: &str) -> Self {
-        let mut head = String::with_capacity(id.len() + 18 + NEXT_SUFFIX.len());
-        head.push_str(r#"{"id":"#);
-        write_str(&mut head, id);
-        head.push_str(r#","type":""#);
-        head.push_str(NEXT_SUFFIX);
-        Self {
-            next_head: head.into_boxed_str(),
+        const PREFIX: &str = r#"{"id":""#; // 7 bytes
+        const MID: &str = r#"","type":""#; // 10 bytes
+        let needs_escape = id.bytes().any(|b| b == b'"' || b == b'\\' || b < 0x20);
+        if needs_escape {
+            let mut head = String::with_capacity(id.len() * 2 + 18 + NEXT_SUFFIX.len() + id.len());
+            head.push_str(r#"{"id":"#);
+            Value::String(id.to_owned()).write_json(&mut head);
+            head.push_str(r#","type":""#);
+            head.push_str(NEXT_SUFFIX);
+            let next_head_len = u32::try_from(head.len()).expect("operation id fits in u32");
+            head.push_str(id);
+            Self {
+                buf: head.into_boxed_str(),
+                next_head_len,
+            }
+        } else {
+            let total = PREFIX.len() + id.len() + MID.len() + NEXT_SUFFIX.len();
+            let mut head = String::with_capacity(total);
+            head.push_str(PREFIX);
+            head.push_str(id);
+            head.push_str(MID);
+            head.push_str(NEXT_SUFFIX);
+            debug_assert_eq!(head.len(), head.capacity());
+            let next_head_len = u32::try_from(head.len()).expect("operation id fits in u32");
+            Self {
+                buf: head.into_boxed_str(),
+                next_head_len,
+            }
         }
     }
 
+    /// The operation's unescaped id.
+    #[inline]
+    pub(crate) fn id(&self) -> &str {
+        let head_len = self.next_head_len as usize;
+        if head_len == self.buf.len() {
+            // `{"id":"<id>","type":"next","payload":`
+            &self.buf[7..head_len - 10 - NEXT_SUFFIX.len()]
+        } else {
+            &self.buf[head_len..]
+        }
+    }
+
+    #[inline]
+    fn next_head(&self) -> &[u8] {
+        &self.buf.as_bytes()[..self.next_head_len as usize]
+    }
+
+    #[inline]
     fn type_head(&self) -> &[u8] {
-        &self.next_head.as_bytes()[..self.next_head.len() - NEXT_SUFFIX.len()]
+        &self.buf.as_bytes()[..self.next_head_len as usize - NEXT_SUFFIX.len()]
     }
 
     /// `{"id":…,"type":"next","payload":<response>}` written into `buf`.
@@ -431,16 +478,16 @@ impl OperationFrames {
         response: &Response,
         buf: &mut BytesMut,
         frame_hint: &mut u32,
+        slab_cap: &mut u32,
     ) -> Utf8Bytes {
+        let head = self.next_head();
         let needed = if *frame_hint == 0 {
-            self.next_head.len() + 1 + response.json_size_hint()
+            head.len() + 1 + response.json_size_hint()
         } else {
             *frame_hint as usize
         };
-        if buf.capacity() < needed {
-            buf.reserve(needed.max(FRAME_SLAB_MIN));
-        }
-        buf.extend_from_slice(self.next_head.as_bytes());
+        reserve_slab(buf, needed, slab_cap);
+        buf.extend_from_slice(head);
         response.write_json_bytes(|chunk| buf.extend_from_slice(chunk));
         buf.extend_from_slice(b"}");
         let bytes = buf.split().freeze();
@@ -467,14 +514,91 @@ impl OperationFrames {
     }
 
     /// `{"id":…,"type":"complete"}` written into `buf`.
-    pub(crate) fn complete_into(&self, buf: &mut BytesMut) -> Utf8Bytes {
+    pub(crate) fn complete_into(&self, buf: &mut BytesMut, slab_cap: &mut u32) -> Utf8Bytes {
         let head = self.type_head();
         let needed = head.len() + 10;
-        if buf.capacity() < needed {
-            buf.reserve(needed.max(FRAME_SLAB_MIN));
-        }
+        reserve_slab(buf, needed, slab_cap);
         buf.extend_from_slice(head);
         buf.extend_from_slice(br#"complete"}"#);
         Utf8Bytes::try_from(buf.split().freeze()).expect("JSON frame is valid UTF-8")
+    }
+}
+
+/// Ensure `buf` has space for `needed` bytes, reclaiming the existing slab
+/// first if all prior frames from it have been dropped, and amortizing new
+/// slabs across multiple frames when previous frames are still in flight.
+fn reserve_slab(buf: &mut BytesMut, needed: usize, slab_cap: &mut u32) {
+    if buf.capacity() >= needed {
+        return;
+    }
+    let current_slab = *slab_cap as usize;
+    if current_slab >= needed && buf.try_reclaim(current_slab) {
+        return;
+    }
+    if buf.try_reclaim(needed) {
+        return;
+    }
+    let target = if current_slab > 0 {
+        // Prior frames from the current slab are still in flight: grow the
+        // slab (capped at `LARGE_FRAME_SLAB_MAX`) so sustained bursts fit in
+        // one slab and then rewind cleanly via `try_reclaim`.
+        current_slab
+            .saturating_mul(2)
+            .min(LARGE_FRAME_SLAB_MAX)
+            .max(needed)
+    } else if needed > FRAME_SLAB_MIN {
+        needed
+            .saturating_mul(4)
+            .min(LARGE_FRAME_SLAB_MAX)
+            .max(needed)
+    } else {
+        FRAME_SLAB_MIN
+    };
+    buf.reserve(target);
+    *slab_cap = u32::try_from(buf.capacity()).unwrap_or(u32::MAX);
+}
+
+#[cfg(test)]
+mod tests {
+    use artemis_core::{GraphQLError, Value};
+    use artemis_server::Response;
+    use bytes::BytesMut;
+
+    use super::OperationFrames;
+
+    #[test]
+    fn operation_frames_roundtrips_plain_and_escaped_ids() {
+        for id in ["1", "op-42", r#"a"b\c"#, "line\nbreak", "\x00ctrl", "café"] {
+            let frames = OperationFrames::new(id);
+            assert_eq!(frames.id(), id, "id mismatch for {id:?}");
+            let mut buf = BytesMut::new();
+            let mut hint = 0u32;
+            let mut slab_cap = 0u32;
+
+            let resp = Response::new(
+                Some(Value::object([("ok", Value::Boolean(true))])),
+                Vec::new(),
+            );
+            let next = frames.next_into(&resp, &mut buf, &mut hint, &mut slab_cap);
+            let encoded_id = Value::String(id.to_owned()).to_json_string();
+            assert_eq!(
+                next.as_str(),
+                format!(
+                    r#"{{"id":{encoded_id},"type":"next","payload":{{"data":{{"ok":true}}}}}}"#
+                )
+            );
+
+            let complete = frames.complete_into(&mut buf, &mut slab_cap);
+            assert_eq!(
+                complete.as_str(),
+                format!(r#"{{"id":{encoded_id},"type":"complete"}}"#)
+            );
+
+            let err = frames.error(&[GraphQLError::new("boom")]);
+            assert_eq!(
+                err.as_str(),
+                format!(r#"{{"id":{encoded_id},"type":"error","payload":[{{"message":"boom"}}]}}"#)
+            );
+        }
     }
 }

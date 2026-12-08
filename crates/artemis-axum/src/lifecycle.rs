@@ -191,29 +191,6 @@ pub(crate) enum Outcome {
 }
 
 impl Outcome {
-    /// Classify `response` in one pass over its errors: `data` wins; an
-    /// APQ retry code anywhere wins over a not-in-list code anywhere.
-    pub(crate) fn of(response: &artemis_server::Response) -> Self {
-        use artemis_core::{
-            PERSISTED_QUERY_NOT_FOUND_CODE, PERSISTED_QUERY_NOT_IN_LIST_CODE,
-            PERSISTED_QUERY_NOT_SUPPORTED_CODE, Value,
-        };
-        if response.data.is_some() {
-            return Self::Data;
-        }
-        let mut outcome = Self::RequestError;
-        for error in &response.errors {
-            match error.extensions.get("code").and_then(Value::as_str) {
-                Some(PERSISTED_QUERY_NOT_FOUND_CODE | PERSISTED_QUERY_NOT_SUPPORTED_CODE) => {
-                    return Self::PersistedRetry;
-                }
-                Some(PERSISTED_QUERY_NOT_IN_LIST_CODE) => outcome = Self::PersistedNotInList,
-                _ => {}
-            }
-        }
-        outcome
-    }
-
     /// The outcome of a result with or without `data` and no persisted
     /// operation error.
     pub(crate) const fn from_has_data(has_data: bool) -> Self {
@@ -372,16 +349,27 @@ impl Event {
     /// ([`artemis_server::OPERATION_NOT_ALLOWED_CODE`] on a response without
     /// `data`), else [`Event::Executed`] with [`Outcome::of`].
     pub(crate) fn of_response(response: &artemis_server::Response) -> Self {
-        use artemis_core::{OPERATION_NOT_ALLOWED_CODE, Value};
-        if response.data.is_none()
-            && response.errors.iter().any(|e| {
-                e.extensions.get("code").and_then(Value::as_str) == Some(OPERATION_NOT_ALLOWED_CODE)
-            })
-        {
-            Self::Refused
-        } else {
-            Self::Executed(Outcome::of(response))
+        use artemis_core::{
+            OPERATION_NOT_ALLOWED_CODE, PERSISTED_QUERY_NOT_FOUND_CODE,
+            PERSISTED_QUERY_NOT_IN_LIST_CODE, PERSISTED_QUERY_NOT_SUPPORTED_CODE, Value,
+        };
+        if response.data.is_some() {
+            return Self::Executed(Outcome::Data);
         }
+        let mut outcome = Outcome::RequestError;
+        for error in &response.errors {
+            match error.extensions.get("code").and_then(Value::as_str) {
+                Some(OPERATION_NOT_ALLOWED_CODE) => return Self::Refused,
+                Some(PERSISTED_QUERY_NOT_FOUND_CODE | PERSISTED_QUERY_NOT_SUPPORTED_CODE) => {
+                    outcome = Outcome::PersistedRetry;
+                }
+                Some(PERSISTED_QUERY_NOT_IN_LIST_CODE) if outcome != Outcome::PersistedRetry => {
+                    outcome = Outcome::PersistedNotInList;
+                }
+                _ => {}
+            }
+        }
+        Self::Executed(outcome)
     }
 }
 
@@ -535,13 +523,12 @@ const fn at(q: u16, specificity: u8) -> Match {
 
 /// `Accept` values clients commonly send verbatim (GraphQL clients, the
 /// GraphQL-over-HTTP draft's recommendation, `fetch` and HTTP library
-/// defaults, `EventSource`), with the matches [`scan_ranges`] finds in them (pinned by
-/// the `common_accept_values_scan_as_listed` test): one comparison
-/// replaces splitting and parsing them on every request.
-const COMMON_ACCEPT: [(&str, AcceptMatches); 8] = [
-    (
-        "application/graphql-response+json",
-        AcceptMatches {
+/// defaults, `EventSource`, incremental delivery), with the matches
+/// [`scan_ranges`] finds in them: one length-switched match replaces
+/// splitting and parsing them on every request.
+fn common_accept(bytes: &[u8]) -> Option<AcceptMatches> {
+    Some(match bytes {
+        b"application/graphql-response+json" => AcceptMatches {
             seen_any: true,
             gql: at(1000, EXACT),
             json: Match::NONE,
@@ -549,10 +536,7 @@ const COMMON_ACCEPT: [(&str, AcceptMatches); 8] = [
             sse: Match::NONE,
             mixed: Match::NONE,
         },
-    ),
-    (
-        "application/json",
-        AcceptMatches {
+        b"application/json" => AcceptMatches {
             seen_any: true,
             gql: Match::NONE,
             json: at(1000, EXACT),
@@ -560,10 +544,7 @@ const COMMON_ACCEPT: [(&str, AcceptMatches); 8] = [
             sse: Match::NONE,
             mixed: Match::NONE,
         },
-    ),
-    (
-        "application/graphql-response+json, application/json",
-        AcceptMatches {
+        b"application/graphql-response+json, application/json" => AcceptMatches {
             seen_any: true,
             gql: at(1000, EXACT),
             json: at(1000, EXACT),
@@ -571,10 +552,7 @@ const COMMON_ACCEPT: [(&str, AcceptMatches); 8] = [
             sse: Match::NONE,
             mixed: Match::NONE,
         },
-    ),
-    (
-        "application/graphql-response+json, application/json;q=0.9",
-        AcceptMatches {
+        b"application/graphql-response+json, application/json;q=0.9" => AcceptMatches {
             seen_any: true,
             gql: at(1000, EXACT),
             json: at(900, EXACT),
@@ -582,10 +560,7 @@ const COMMON_ACCEPT: [(&str, AcceptMatches); 8] = [
             sse: Match::NONE,
             mixed: Match::NONE,
         },
-    ),
-    (
-        "*/*",
-        AcceptMatches {
+        b"*/*" => AcceptMatches {
             seen_any: true,
             gql: at(1000, 1),
             json: at(1000, 1),
@@ -593,10 +568,7 @@ const COMMON_ACCEPT: [(&str, AcceptMatches); 8] = [
             sse: at(1000, 1),
             mixed: at(1000, 1),
         },
-    ),
-    (
-        "application/json, text/plain, */*",
-        AcceptMatches {
+        b"application/json, text/plain, */*" => AcceptMatches {
             seen_any: true,
             gql: at(1000, 1),
             json: at(1000, EXACT),
@@ -604,10 +576,7 @@ const COMMON_ACCEPT: [(&str, AcceptMatches); 8] = [
             sse: at(1000, 1),
             mixed: at(1000, 1),
         },
-    ),
-    (
-        "text/event-stream",
-        AcceptMatches {
+        b"text/event-stream" => AcceptMatches {
             seen_any: true,
             gql: Match::NONE,
             json: Match::NONE,
@@ -615,10 +584,16 @@ const COMMON_ACCEPT: [(&str, AcceptMatches); 8] = [
             sse: at(1000, EXACT),
             mixed: Match::NONE,
         },
-    ),
-    (
-        "multipart/mixed;deferSpec=20220824,application/json",
-        AcceptMatches {
+        b"multipart/mixed" => AcceptMatches {
+            seen_any: true,
+            gql: Match::NONE,
+            json: Match::NONE,
+            html: Match::NONE,
+            sse: Match::NONE,
+            mixed: at(1000, EXACT),
+        },
+        b"multipart/mixed;deferSpec=20220824,application/json"
+        | b"multipart/mixed; deferSpec=20220824, application/json" => AcceptMatches {
             seen_any: true,
             gql: Match::NONE,
             json: at(1000, EXACT),
@@ -626,47 +601,63 @@ const COMMON_ACCEPT: [(&str, AcceptMatches); 8] = [
             sse: Match::NONE,
             mixed: at(1000, EXACT),
         },
-    ),
-];
+        _ => return None,
+    })
+}
 
 /// Scan every `Accept` header once.
 pub(crate) fn scan_accept(headers: &HeaderMap) -> AcceptMatches {
     let mut values = headers.get_all(ACCEPT).into_iter();
-    if let (Some(only), None) = (values.next(), values.next())
-        && let Some((_, m)) = COMMON_ACCEPT
-            .iter()
-            .find(|(common, _)| only.as_bytes() == common.as_bytes())
-    {
-        return *m;
+    let Some(first) = values.next() else {
+        return AcceptMatches::NONE;
+    };
+    let Some(second) = values.next() else {
+        if let Some(m) = common_accept(first.as_bytes()) {
+            return m;
+        }
+        let mut m = AcceptMatches::NONE;
+        scan_value(&mut m, first);
+        return m;
+    };
+    let mut m = AcceptMatches::NONE;
+    scan_value(&mut m, first);
+    scan_value(&mut m, second);
+    for value in values {
+        scan_value(&mut m, value);
     }
-    scan_ranges(headers)
+    m
 }
 
-/// [`scan_accept`] without the [`COMMON_ACCEPT`] shortcut: parse every
+/// [`scan_accept`] without the [`common_accept`] shortcut: parse every
 /// range of every `Accept` header.
+#[cfg(test)]
 pub(crate) fn scan_ranges(headers: &HeaderMap) -> AcceptMatches {
     let mut m = AcceptMatches::NONE;
     for value in headers.get_all(ACCEPT) {
-        let Ok(text) = value.to_str() else { continue };
-        for range in text.split(',') {
-            let range = range.trim();
-            if range.is_empty() {
-                continue;
-            }
-            m.seen_any = true;
-            let Some(parsed) = MediaRange::parse(range) else {
-                continue;
-            };
-            m.gql = m
-                .gql
-                .more_specific(parsed.matches("application", "graphql-response+json"));
-            m.json = m.json.more_specific(parsed.matches("application", "json"));
-            m.html = m.html.more_specific(parsed.matches("text", "html"));
-            m.sse = m.sse.more_specific(parsed.matches("text", "event-stream"));
-            m.mixed = m.mixed.more_specific(parsed.matches("multipart", "mixed"));
-        }
+        scan_value(&mut m, value);
     }
     m
+}
+
+fn scan_value(m: &mut AcceptMatches, value: &http::HeaderValue) {
+    let Ok(text) = value.to_str() else { return };
+    for range in text.split(',') {
+        let range = range.trim();
+        if range.is_empty() {
+            continue;
+        }
+        m.seen_any = true;
+        let Some(parsed) = MediaRange::parse(range) else {
+            continue;
+        };
+        m.gql = m
+            .gql
+            .more_specific(parsed.matches("application", "graphql-response+json"));
+        m.json = m.json.more_specific(parsed.matches("application", "json"));
+        m.html = m.html.more_specific(parsed.matches("text", "html"));
+        m.sse = m.sse.more_specific(parsed.matches("text", "event-stream"));
+        m.mixed = m.mixed.more_specific(parsed.matches("multipart", "mixed"));
+    }
 }
 
 /// The GraphQL media type for `m`, `None` when neither is acceptable.
@@ -832,5 +823,78 @@ pub(crate) fn parse_q(value: &str) -> Option<u16> {
         "0" => Some(thousandths),
         "1" if thousandths == 0 => Some(1000),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use artemis_core::{
+        GraphQLError, OPERATION_NOT_ALLOWED_CODE, PERSISTED_QUERY_NOT_FOUND_CODE,
+        PERSISTED_QUERY_NOT_IN_LIST_CODE, PERSISTED_QUERY_NOT_SUPPORTED_CODE, Value,
+    };
+    use http::{HeaderMap, HeaderValue, header::ACCEPT};
+
+    use super::{Event, Outcome, common_accept, scan_accept, scan_ranges};
+
+    #[test]
+    fn common_accept_matches_scan_ranges() {
+        for raw in [
+            "application/graphql-response+json",
+            "application/json",
+            "application/graphql-response+json, application/json",
+            "application/graphql-response+json, application/json;q=0.9",
+            "*/*",
+            "application/json, text/plain, */*",
+            "text/event-stream",
+            "multipart/mixed",
+            "multipart/mixed;deferSpec=20220824,application/json",
+            "multipart/mixed; deferSpec=20220824, application/json",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(ACCEPT, HeaderValue::from_static(raw));
+            assert_eq!(
+                common_accept(raw.as_bytes()),
+                Some(scan_ranges(&headers)),
+                "{raw}"
+            );
+            assert_eq!(scan_accept(&headers), scan_ranges(&headers), "{raw}");
+        }
+    }
+
+    #[test]
+    fn event_of_response_precedence() {
+        let err_with_code =
+            |code: &str| GraphQLError::new("err").with_extension("code", Value::from(code));
+        // Refused beats PersistedRetry even when listed after it.
+        let resp = artemis_server::Response::from_errors(vec![
+            err_with_code(PERSISTED_QUERY_NOT_FOUND_CODE),
+            err_with_code(OPERATION_NOT_ALLOWED_CODE),
+        ]);
+        assert_eq!(Event::of_response(&resp), Event::Refused);
+
+        // PersistedRetry beats PersistedNotInList regardless of order.
+        let resp = artemis_server::Response::from_errors(vec![
+            err_with_code(PERSISTED_QUERY_NOT_IN_LIST_CODE),
+            err_with_code(PERSISTED_QUERY_NOT_SUPPORTED_CODE),
+        ]);
+        assert_eq!(
+            Event::of_response(&resp),
+            Event::Executed(Outcome::PersistedRetry)
+        );
+
+        let resp = artemis_server::Response::from_errors(vec![
+            err_with_code(PERSISTED_QUERY_NOT_SUPPORTED_CODE),
+            err_with_code(PERSISTED_QUERY_NOT_IN_LIST_CODE),
+        ]);
+        assert_eq!(
+            Event::of_response(&resp),
+            Event::Executed(Outcome::PersistedRetry)
+        );
+
+        // Data wins over any error code.
+        let mut resp =
+            artemis_server::Response::from_errors(vec![err_with_code(OPERATION_NOT_ALLOWED_CODE)]);
+        resp.data = Some(Value::Null);
+        assert_eq!(Event::of_response(&resp), Event::Executed(Outcome::Data));
     }
 }

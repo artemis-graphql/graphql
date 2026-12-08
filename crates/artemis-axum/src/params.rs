@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use artemis_core::json::{self, TopLevel};
-use artemis_core::{OrderedMap, StoredOperation, Value};
+use artemis_core::{LocalContext, OperationTypes, OrderedMap, RequestData, StoredOperation, Value};
 use artemis_parser::{Definition, Document, Lexer, OperationType, TokenKind};
 use artemis_server::{DocumentCache, Request, Server};
 use http::HeaderMap;
@@ -28,12 +28,16 @@ pub(crate) struct Params {
 
 impl Params {
     pub(crate) fn into_request(self) -> Request {
-        let mut request = Request::new(self.query)
-            .variables(self.variables)
-            .extensions(self.extensions);
-        request.document_id = self.document_id;
-        request.operation_name = self.operation_name;
-        request
+        Request {
+            query: self.query,
+            document_id: self.document_id,
+            operation_name: self.operation_name,
+            variables: self.variables,
+            extensions: self.extensions,
+            data: RequestData::new(),
+            local_context: LocalContext::new(),
+            allowed_operations: OperationTypes::ALL,
+        }
     }
 }
 
@@ -48,7 +52,7 @@ pub(crate) fn has_persisted_identifier(
     document_id.is_some_and(|id| !id.is_empty()) || extensions.contains_key("persistedQuery")
 }
 
-fn bad_request(message: impl Into<String>) -> GraphQLRejection {
+fn bad_request(message: impl Into<Cow<'static, str>>) -> GraphQLRejection {
     GraphQLRejection::new(Failure::BadRequest, message)
 }
 
@@ -56,41 +60,38 @@ fn bad_request(message: impl Into<String>) -> GraphQLRejection {
 /// `charset=utf-8`).
 pub(crate) fn check_content_type(headers: &HeaderMap) -> Result<(), GraphQLRejection> {
     let unsupported =
-        |msg: &str| GraphQLRejection::new(Failure::UnsupportedMediaType, msg.to_owned());
+        |msg: Cow<'static, str>| GraphQLRejection::new(Failure::UnsupportedMediaType, msg);
     let Some(value) = headers.get(CONTENT_TYPE) else {
-        return Err(unsupported(
+        return Err(unsupported(Cow::Borrowed(
             "missing Content-Type header; send the request as application/json",
-        ));
+        )));
     };
+    let bytes = value.as_bytes();
+    if bytes == b"application/json" || bytes == b"application/json; charset=utf-8" {
+        return Ok(());
+    }
     let text = value
         .to_str()
-        .map_err(|_| unsupported("invalid Content-Type header"))?;
+        .map_err(|_| unsupported(Cow::Borrowed("invalid Content-Type header")))?;
     let mut parts = text.split(';');
     let media_type = parts.next().unwrap_or_default().trim();
     if !media_type.eq_ignore_ascii_case(crate::format::APPLICATION_JSON) {
-        return Err(unsupported(&format!(
+        return Err(unsupported(Cow::Owned(format!(
             "unsupported Content-Type \"{media_type}\"; send the request as application/json"
-        )));
+        ))));
     }
     for param in parts {
         if let Some((name, value)) = param.split_once('=')
             && name.trim().eq_ignore_ascii_case("charset")
             && !value.trim().trim_matches('"').eq_ignore_ascii_case("utf-8")
         {
-            return Err(unsupported("unsupported charset; only utf-8 is accepted"));
+            return Err(unsupported(Cow::Borrowed(
+                "unsupported charset; only utf-8 is accepted",
+            )));
         }
     }
     Ok(())
 }
-
-/// The parameters a POST body may carry, in [`from_json_body`]'s slots.
-const PARAMS: [&str; 5] = [
-    "query",
-    "operationName",
-    "variables",
-    "extensions",
-    "documentId",
-];
 
 /// Decode a POST body.
 ///
@@ -105,8 +106,13 @@ pub(crate) fn from_json_body(body: &[u8]) -> Result<Params, GraphQLRejection> {
     let mut order = [0usize; 5];
     let mut seen = 0;
     let top = json::parse_object_members(body, |key, value| {
-        let Some(i) = PARAMS.iter().position(|p| *p == key) else {
-            return;
+        let i = match key {
+            "query" => 0,
+            "operationName" => 1,
+            "variables" => 2,
+            "extensions" => 3,
+            "documentId" => 4,
+            _ => return,
         };
         if slots[i].is_none() {
             order[seen] = i;
@@ -188,6 +194,10 @@ const HEX_LUT: [u8; 256] = {
     lut
 };
 
+/// Stack buffer size for percent-decoding GET `variables` / `extensions`
+/// JSON without a heap scratch allocation.
+const STACK_DECODE_CAP: usize = 1024;
+
 /// Decode GET query-string parameters.
 pub(crate) fn from_query_string(query_string: &str) -> Result<Params, GraphQLRejection> {
     let mut query = None;
@@ -197,8 +207,17 @@ pub(crate) fn from_query_string(query_string: &str) -> Result<Params, GraphQLRej
     let mut raw_extensions: Option<&str> = None;
     for pair in query_string.split('&').filter(|p| !p.is_empty()) {
         let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
-        let key = percent_decode(raw_key)?;
-        match &*key {
+        // Known keys contain no `%` or `+`; match them directly to skip the
+        // percent-decode scan on the common path.
+        let decoded_key;
+        let key: &str = match raw_key {
+            "query" | "documentId" | "operationName" | "variables" | "extensions" => raw_key,
+            _ => {
+                decoded_key = percent_decode(raw_key)?;
+                &decoded_key
+            }
+        };
+        match key {
             "query" => {
                 if query.is_some() {
                     return Err(bad_request(
@@ -242,16 +261,28 @@ pub(crate) fn from_query_string(query_string: &str) -> Result<Params, GraphQLRej
             _ => {}
         }
     }
-    // Reuse one scratch buffer when decoding both `variables` and `extensions`
-    // (common on GET APQ requests).
+    // Reuse a stack buffer for short percent-encoded JSON parameters (the
+    // common case for GET variables and APQ extensions), falling back to one
+    // heap scratch buffer only for larger payloads.
+    let mut stack = [0u8; STACK_DECODE_CAP];
     let mut scratch = Vec::new();
     let max_json_len = raw_variables
         .map_or(0, str::len)
         .max(raw_extensions.map_or(0, str::len));
-    let variables =
-        decode_percent_json_map(raw_variables, "variables", &mut scratch, max_json_len)?;
-    let extensions =
-        decode_percent_json_map(raw_extensions, "extensions", &mut scratch, max_json_len)?;
+    let variables = decode_percent_json_map(
+        raw_variables,
+        "variables",
+        &mut stack,
+        &mut scratch,
+        max_json_len,
+    )?;
+    let extensions = decode_percent_json_map(
+        raw_extensions,
+        "extensions",
+        &mut stack,
+        &mut scratch,
+        max_json_len,
+    )?;
     let document_id = document_id.filter(|id| !id.is_empty()).map(Cow::into_owned);
     let query = match query {
         Some(q) => q.into_owned(),
@@ -287,6 +318,7 @@ pub(crate) fn has_query_key(query_string: &str) -> bool {
 fn decode_percent_json_map(
     raw: Option<&str>,
     name: &str,
+    stack: &mut [u8; STACK_DECODE_CAP],
     scratch: &mut Vec<u8>,
     reserve_hint: usize,
 ) -> Result<OrderedMap<String, Value>, GraphQLRejection> {
@@ -295,6 +327,11 @@ fn decode_percent_json_map(
     };
     let text = match raw.bytes().position(|b| b == b'%' || b == b'+') {
         None => raw,
+        Some(first) if raw.len() <= STACK_DECODE_CAP => {
+            let len = percent_decode_into_slice(raw.as_bytes(), first, stack)?;
+            std::str::from_utf8(&stack[..len])
+                .map_err(|_| bad_request("query string is not valid UTF-8"))?
+        }
         Some(first) => {
             scratch.clear();
             let cap = reserve_hint.max(raw.len());
@@ -319,11 +356,58 @@ fn percent_decode(input: &str) -> Result<Cow<'_, str>, GraphQLRejection> {
         return Ok(Cow::Borrowed(input));
     };
     let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+    // Each valid `%XX` shrinks the output by 2 bytes; counting `%` lets us
+    // allocate the exact final size instead of up to 3x for encoded queries.
+    #[allow(clippy::naive_bytecount)]
+    let pct_count = bytes[first..].iter().filter(|&&b| b == b'%').count();
+    let mut out = Vec::with_capacity(bytes.len().saturating_sub(pct_count.saturating_mul(2)));
     percent_decode_from(bytes, first, &mut out)?;
     String::from_utf8(out)
         .map(Cow::Owned)
         .map_err(|_| bad_request("query string is not valid UTF-8"))
+}
+
+fn percent_decode_into_slice(
+    bytes: &[u8],
+    first: usize,
+    out: &mut [u8],
+) -> Result<usize, GraphQLRejection> {
+    out[..first].copy_from_slice(&bytes[..first]);
+    let mut pos = first;
+    let mut i = first;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out[pos] = b' ';
+                pos += 1;
+                i += 1;
+            }
+            b'%' => {
+                if i + 2 >= bytes.len() {
+                    return Err(bad_request("malformed percent-encoding in query string"));
+                }
+                let hi = HEX_LUT[usize::from(bytes[i + 1])];
+                let lo = HEX_LUT[usize::from(bytes[i + 2])];
+                if (hi | lo) & 0x80 != 0 {
+                    return Err(bad_request("malformed percent-encoding in query string"));
+                }
+                out[pos] = (hi << 4) | lo;
+                pos += 1;
+                i += 3;
+            }
+            _ => {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'%' && bytes[i] != b'+' {
+                    i += 1;
+                }
+                let run = i - start;
+                out[pos..pos + run].copy_from_slice(&bytes[start..i]);
+                pos += run;
+            }
+        }
+    }
+    Ok(pos)
 }
 
 fn percent_decode_from(

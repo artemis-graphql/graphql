@@ -3,9 +3,9 @@
 use artemis_core::GraphQLError;
 use axum::body::Body;
 use axum::response::{IntoResponse, Response};
-use bytes::{Bytes, BytesMut};
-use http::HeaderValue;
+use bytes::Bytes;
 use http::header::{ALLOW, CACHE_CONTROL, CONTENT_TYPE};
+use http::{HeaderMap, HeaderValue};
 use http_body_util::Full;
 
 use crate::format::ResponseFormat;
@@ -109,14 +109,22 @@ pub(crate) fn reply_response(reply: Reply, response: &artemis_server::Response) 
     let (Some(status), Some(format)) = (reply.status(), reply.format()) else {
         unreachable!("not a GraphQL body: {reply:?}")
     };
-    let mut buf = BytesMut::with_capacity(response.json_size_hint());
+    let mut buf = Vec::with_capacity(response.json_size_hint());
     response.write_json_bytes(|chunk| buf.extend_from_slice(chunk));
-    let mut resp = json_response_bytes(status, format, buf.freeze());
-    if let Some(allow) = reply.allow() {
+    let allow = reply.allow();
+    let cache = reply.cache_control();
+    let header_cap = 1 + usize::from(allow.is_some()) + usize::from(cache.is_some());
+    let mut resp = json_response_bytes(
+        status,
+        format,
+        Bytes::from(buf.into_boxed_slice()),
+        header_cap,
+    );
+    if let Some(allow) = allow {
         resp.headers_mut()
             .insert(ALLOW, HeaderValue::from_static(allow));
     }
-    if let Some(cache) = reply.cache_control() {
+    if let Some(cache) = cache {
         resp.headers_mut()
             .insert(CACHE_CONTROL, HeaderValue::from_static(cache));
     }
@@ -127,22 +135,16 @@ pub(crate) fn reply_response(reply: Reply, response: &artemis_server::Response) 
 /// JSON is handed to the body without a copy, and the only header set is
 /// `Content-Type` (HTTP servers derive `Content-Length` from the body's
 /// exact size).
-pub(crate) fn json_response(
+pub(crate) fn json_response_bytes(
     status: http::StatusCode,
     format: ResponseFormat,
-    body: String,
+    body: Bytes,
+    header_cap: usize,
 ) -> Response {
-    // An exactly sized buffer becomes a `Bytes` without allocating the
-    // shared-ownership header a partly filled one needs.
-    let body = Bytes::from(body.into_boxed_str().into_boxed_bytes());
-    json_response_bytes(status, format, body)
-}
-
-fn json_response_bytes(status: http::StatusCode, format: ResponseFormat, body: Bytes) -> Response {
     let mut response = Response::new(Body::new(Full::new(body)));
     *response.status_mut() = status;
-    response
-        .headers_mut()
-        .insert(CONTENT_TYPE, format.header_value());
+    let mut headers = HeaderMap::with_capacity(header_cap);
+    headers.insert(CONTENT_TYPE, format.header_value());
+    *response.headers_mut() = headers;
     response
 }
