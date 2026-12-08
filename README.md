@@ -158,9 +158,8 @@ target and feature compiles with it
 (`cargo +1.88 check --workspace --all-targets --all-features`, warnings
 allowed: 1.88 reports two dead-code warnings later compilers do not), and
 runs the lints and tests on the latest stable (1.100 when this was
-written). The
-compile-fail UI snapshots of `artemis-schema-first` and `artemis-codegenerator`
-are recorded with the latest stable and run only there.
+written). The compile-fail UI snapshots are recorded with the latest
+stable and run only there.
 
 ## Documentation
 

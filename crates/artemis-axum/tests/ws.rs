@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use artemis_axum::Shutdown;
-use artemis_axum::ws::{ConnectionData, ConnectionRejected, GraphQLWs, close_code};
+use artemis_axum::ws::{ConnectionData, ConnectionInit, ConnectionRejected, GraphQLWs, close_code};
 use artemis_core::{GraphQLError, OrderedMap, Value};
 use axum::extract::ws::Message;
 use streaming_support::{ClientSocket, Probe, Received, User, server, socket_pair};
@@ -162,6 +162,63 @@ mod connection_init {
         conn.expect(&complete("s")).await;
     }
 
+    #[allow(clippy::needless_pass_by_value)]
+    fn sync_init_item(init: ConnectionInit) -> Result<ConnectionData, ConnectionRejected> {
+        let header = init.parts().headers["x-user"].to_str().unwrap().to_owned();
+        let Some(Value::String(token)) = init.payload_field("token") else {
+            return Err(ConnectionRejected::default());
+        };
+        Ok(ConnectionData::new().data(User(format!("{header}:{token}"))))
+    }
+
+    async fn async_init_item(init: ConnectionInit) -> Result<ConnectionData, ConnectionRejected> {
+        tokio::task::yield_now().await;
+        sync_init_item(init)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn plain_sync_and_async_fn_items_and_init_used_after_await() {
+        let (srv, _) = server();
+
+        // Plain sync function item.
+        let sync_ws = GraphQLWs::new(srv.clone()).on_connection_init(sync_init_item);
+        let conn = connect(&sync_ws);
+        conn.send(r#"{"type":"connection_init","payload":{"token":"sync"}}"#);
+        conn.expect(r#"{"type":"connection_ack"}"#).await;
+        conn.subscribe("1", "{ me }");
+        conn.expect(&next("1", r#"{"data":{"me":"header-user:sync"}}"#))
+            .await;
+        conn.expect(&complete("1")).await;
+
+        // Plain `async fn` item using `init.parts()` and `init.payload_field()` after `.await`.
+        let async_item_ws = GraphQLWs::new(srv.clone()).on_connection_init(async_init_item);
+        let conn = connect(&async_item_ws);
+        conn.send(r#"{"type":"connection_init","payload":{"token":"item"}}"#);
+        conn.expect(r#"{"type":"connection_ack"}"#).await;
+        conn.subscribe("1", "{ me }");
+        conn.expect(&next("1", r#"{"data":{"me":"header-user:item"}}"#))
+            .await;
+        conn.expect(&complete("1")).await;
+
+        // Unannotated async closure using `init` after `.await`.
+        let async_closure_ws = GraphQLWs::new(srv).on_connection_init(|init| async move {
+            tokio::task::yield_now().await;
+            let header = init.parts().headers["x-user"].to_str().unwrap();
+            let token = match init.payload_field("token") {
+                Some(Value::String(t)) => t.as_str(),
+                _ => return Err(ConnectionRejected::new("missing token")),
+            };
+            Ok(ConnectionData::new().data(User(format!("{header}:{token}"))))
+        });
+        let conn = connect(&async_closure_ws);
+        conn.send(r#"{"type":"connection_init","payload":{"token":"closure"}}"#);
+        conn.expect(r#"{"type":"connection_ack"}"#).await;
+        conn.subscribe("1", "{ me }");
+        conn.expect(&next("1", r#"{"data":{"me":"header-user:closure"}}"#))
+            .await;
+        conn.expect(&complete("1")).await;
+    }
+
     #[tokio::test(start_paused = true)]
     async fn rejection_closes_with_4403_and_the_reason() {
         let (server, _) = server();
@@ -175,7 +232,7 @@ mod connection_init {
     #[tokio::test(start_paused = true)]
     async fn async_hook_answers_pings_meanwhile_and_refuses_subscribe() {
         let (server, _) = server();
-        let ws = GraphQLWs::new(server).on_connection_init_async(|_| async {
+        let ws = GraphQLWs::new(server).on_connection_init(|_| async {
             tokio::time::sleep(Duration::from_secs(10)).await;
             Ok(ConnectionData::new().data(User("late".into())))
         });
@@ -198,18 +255,19 @@ mod connection_init {
     async fn async_rejection_and_panics() {
         let (server, _) = server();
         let rejecting = GraphQLWs::new(server.clone())
-            .on_connection_init_async(|_| async { Err(ConnectionRejected::default()) });
+            .on_connection_init(|_| async { Err(ConnectionRejected::default()) });
         let conn = connect(&rejecting);
         conn.send(r#"{"type":"connection_init"}"#);
         conn.expect_close(close_code::FORBIDDEN, "Forbidden").await;
 
-        let panicking = GraphQLWs::new(server.clone()).on_connection_init(|_| panic!("hook"));
+        let panicking = GraphQLWs::new(server.clone())
+            .on_connection_init(|_| -> Result<_, _> { panic!("hook") });
         let conn = connect(&panicking);
         conn.send(r#"{"type":"connection_init"}"#);
         conn.expect_close(close_code::INTERNAL_SERVER_ERROR, "Internal server error")
             .await;
 
-        let panicking_async = GraphQLWs::new(server).on_connection_init_async(|_| async {
+        let panicking_async = GraphQLWs::new(server).on_connection_init(|_| async {
             panic!("async hook");
             #[allow(unreachable_code)]
             Ok(ConnectionData::new())
@@ -244,7 +302,7 @@ mod connection_init {
         // Once received, it no longer applies (even while the hook runs).
         let slow = GraphQLWs::new(server().0)
             .connection_init_timeout(Duration::from_millis(500))
-            .on_connection_init_async(|_| async {
+            .on_connection_init(|_| async {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 Ok(ConnectionData::new())
             });
@@ -266,7 +324,7 @@ mod connection_init {
         .await;
         // Also while the first is being handled.
         let (server, _) = server();
-        let slow = GraphQLWs::new(server).on_connection_init_async(|_| async {
+        let slow = GraphQLWs::new(server).on_connection_init(|_| async {
             tokio::time::sleep(Duration::from_secs(1)).await;
             Ok(ConnectionData::new())
         });

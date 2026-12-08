@@ -263,7 +263,7 @@ async fn a_mutation_registered_between_the_check_and_execution_is_not_run_over_g
     let register_body = format!(r#"{{"query":"{BUMP}","extensions":{ext}}}"#);
     // The hook registers the mutation (as a concurrent POST would) after
     // the GET passed its check.
-    let service = GraphQL::new(server).context_async(move |parts, request| {
+    let service = GraphQL::new(server).context(move |parts, request| {
         let register = register.clone();
         let body = register_body.clone();
         async move {

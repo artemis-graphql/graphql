@@ -181,7 +181,7 @@ pub mod close_code {
 
 type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 type SyncInitFn =
-    dyn Fn(&ConnectionInit) -> Result<ConnectionData, ConnectionRejected> + Send + Sync;
+    dyn Fn(ConnectionInit) -> Result<ConnectionData, ConnectionRejected> + Send + Sync;
 type AsyncInitFn =
     dyn Fn(ConnectionInit) -> BoxFuture<Result<ConnectionData, ConnectionRejected>> + Send + Sync;
 pub(crate) type ContextFn =
@@ -191,6 +191,50 @@ pub(crate) type ContextFn =
 pub(crate) enum InitHook {
     Sync(Arc<SyncInitFn>),
     Async(Arc<AsyncInitFn>),
+}
+
+/// Return type accepted by [`GraphQLWs::on_connection_init`].
+///
+/// Implemented for:
+/// - `Result<ConnectionData, ConnectionRejected>` (synchronous, zero future
+///   boxing);
+/// - any `Future<Output = Result<ConnectionData, ConnectionRejected>> + Send + 'static`
+///   (asynchronous).
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a valid connection init hook return type",
+    label = "expected `Result<ConnectionData, ConnectionRejected>` or a `Send + 'static` future resolving to `Result<ConnectionData, ConnectionRejected>`"
+)]
+pub trait ConnectionInitOutput<M: crate::marker::Sealed>: Sized {
+    #[doc(hidden)]
+    fn into_hook<F>(f: F, token: crate::marker::Token) -> crate::marker::BuiltInitHook
+    where
+        F: Fn(ConnectionInit) -> Self + Send + Sync + 'static;
+}
+
+impl ConnectionInitOutput<crate::marker::Sync> for Result<ConnectionData, ConnectionRejected> {
+    fn into_hook<F>(f: F, _: crate::marker::Token) -> crate::marker::BuiltInitHook
+    where
+        F: Fn(ConnectionInit) -> Self + Send + Sync + 'static,
+    {
+        crate::marker::BuiltInitHook {
+            hook: InitHook::Sync(Arc::new(f)),
+        }
+    }
+}
+
+impl<Fut> ConnectionInitOutput<crate::marker::Async> for Fut
+where
+    Fut: Future<Output = Result<ConnectionData, ConnectionRejected>> + Send + 'static,
+{
+    fn into_hook<F>(f: F, _: crate::marker::Token) -> crate::marker::BuiltInitHook
+    where
+        F: Fn(ConnectionInit) -> Self + Send + Sync + 'static,
+    {
+        let hook: Arc<AsyncInitFn> = Arc::new(move |init| Box::pin(f(init)));
+        crate::marker::BuiltInitHook {
+            hook: InitHook::Async(hook),
+        }
+    }
 }
 
 /// What the connection init hook sees: the `connection_init` payload and
@@ -380,30 +424,28 @@ impl GraphQLWs {
         &self.config.server
     }
 
-    /// Set the connection init hook: it runs once per connection on
-    /// `connection_init`, with the message's payload and the upgrade
-    /// request's parts, and returns the [`ConnectionData`] attached to every
-    /// operation of the connection — or rejects the connection (closed with
-    /// `4403` and the rejection's reason). Without one, every connection is
+    /// Set the connection init hook, synchronous or asynchronous: it runs
+    /// once per connection on `connection_init`, receiving [`ConnectionInit`]
+    /// (the message's payload and the upgrade request's parts) by value, and
+    /// returns either:
+    ///
+    /// - `Result<ConnectionData, ConnectionRejected>` synchronously (zero
+    ///   future boxing), or
+    /// - a `Send + 'static` future resolving to
+    ///   `Result<ConnectionData, ConnectionRejected>` (for lookups that
+    ///   await, like validating a token remotely; because `init` is owned it
+    ///   may be used across `.await`).
+    ///
+    /// Returning `Ok(data)` attaches `data` to every operation of the
+    /// connection; returning `Err(rejected)` closes the connection with
+    /// `4403` and the rejection's reason. Without a hook, every connection is
     /// acknowledged. Replaces a previously set hook.
-    #[must_use]
-    pub fn on_connection_init<F>(self, hook: F) -> Self
-    where
-        F: Fn(&ConnectionInit) -> Result<ConnectionData, ConnectionRejected>
-            + Send
-            + Sync
-            + 'static,
-    {
-        self.with(|c| c.init = Some(InitHook::Sync(Arc::new(hook))))
-    }
-
-    /// Set an asynchronous connection init hook (for lookups that await,
-    /// like validating a token remotely); see
-    /// [`on_connection_init`](Self::on_connection_init). While it runs,
-    /// `ping`s are answered and a `subscribe` closes the connection with
-    /// `4401`. The [init timeout](Self::connection_init_timeout) is over
-    /// once `connection_init` arrived, so it does not bound the hook (as in
-    /// the `graphql-ws` reference server): if the hook can hang (a remote
+    ///
+    /// While an asynchronous hook runs, `ping`s are answered and a
+    /// `subscribe` closes the connection with `4401`. The
+    /// [init timeout](Self::connection_init_timeout) is over once
+    /// `connection_init` arrives, so it does not bound the hook (as in the
+    /// `graphql-ws` reference server): if the hook can hang (a remote
     /// lookup), bound it yourself, e.g. with `tokio::time::timeout`,
     /// rejecting the connection when it expires.
     ///
@@ -418,7 +460,18 @@ impl GraphQLWs {
     ///     (token == "secret").then(|| User("ada".into()))
     /// }
     ///
-    /// let ws = GraphQLWs::new(server).on_connection_init_async(|init| async move {
+    /// // Synchronous hook (no future boxed).
+    /// let sync_ws = GraphQLWs::new(server.clone()).on_connection_init(|init| {
+    ///     match init.payload_field("token") {
+    ///         Some(Value::String(token)) if token == "secret" => {
+    ///             Ok(ConnectionData::new().data(User("ada".into())))
+    ///         }
+    ///         _ => Err(ConnectionRejected::default()),
+    ///     }
+    /// });
+    ///
+    /// // Asynchronous hook: same method and parameter shape, async body.
+    /// let async_ws = GraphQLWs::new(server).on_connection_init(|init| async move {
     ///     let token = match init.payload_field("token") {
     ///         Some(Value::String(token)) => token.clone(),
     ///         _ => return Err(ConnectionRejected::new("missing token")),
@@ -428,15 +481,17 @@ impl GraphQLWs {
     ///         None => Err(ConnectionRejected::default()),
     ///     }
     /// });
+    /// # let _ = (sync_ws, async_ws);
     /// ```
     #[must_use]
-    pub fn on_connection_init_async<F, Fut>(self, hook: F) -> Self
+    pub fn on_connection_init<F, Out, M>(self, hook: F) -> Self
     where
-        F: Fn(ConnectionInit) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<ConnectionData, ConnectionRejected>> + Send + 'static,
+        F: Fn(ConnectionInit) -> Out + Send + Sync + 'static,
+        Out: ConnectionInitOutput<M>,
+        M: crate::marker::Sealed,
     {
-        let hook: Arc<AsyncInitFn> = Arc::new(move |init| Box::pin(hook(init)));
-        self.with(|c| c.init = Some(InitHook::Async(hook)))
+        let built = Out::into_hook(hook, crate::marker::Token(()));
+        self.with(|c| c.init = Some(built.hook))
     }
 
     /// Set a per-operation context hook, the counterpart of
@@ -592,5 +647,50 @@ where
     fn call(&mut self, request: http::Request<B>) -> Self::Future {
         let this = self.clone();
         Box::pin(async move { Ok(this.handle(request).await) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_server() -> Server {
+        Server::builder()
+            .sdl("type Query { ok: Boolean! }")
+            .query("ok", |_| Ok(true))
+            .build()
+            .unwrap()
+    }
+
+    #[allow(clippy::unnecessary_wraps)]
+    fn sync_init(_init: ConnectionInit) -> Result<ConnectionData, ConnectionRejected> {
+        Ok(ConnectionData::new())
+    }
+
+    #[allow(clippy::unnecessary_wraps, clippy::unused_async)]
+    async fn async_init(_init: ConnectionInit) -> Result<ConnectionData, ConnectionRejected> {
+        Ok(ConnectionData::new())
+    }
+
+    #[test]
+    fn on_connection_init_selects_sync_or_async_fast_path() {
+        let server = test_server();
+
+        let sync_closure =
+            GraphQLWs::new(server.clone()).on_connection_init(|_init| Ok(ConnectionData::new()));
+        assert!(matches!(sync_closure.config.init, Some(InitHook::Sync(_))));
+
+        let sync_item = GraphQLWs::new(server.clone()).on_connection_init(sync_init);
+        assert!(matches!(sync_item.config.init, Some(InitHook::Sync(_))));
+
+        let async_closure = GraphQLWs::new(server.clone())
+            .on_connection_init(|_init| async move { Ok(ConnectionData::new()) });
+        assert!(matches!(
+            async_closure.config.init,
+            Some(InitHook::Async(_))
+        ));
+
+        let async_item = GraphQLWs::new(server).on_connection_init(async_init);
+        assert!(matches!(async_item.config.init, Some(InitHook::Async(_))));
     }
 }

@@ -19,6 +19,7 @@ use crate::extract::{
     GetParams, body_event, decode_get, early_rejection, federated_trace_request, finish_decoding,
     query_event,
 };
+use crate::hook::{ContextOutput, marker};
 use crate::lifecycle::{Delivery, Event, Failure, MethodKind, Outcome, Reply, Stage, negotiate};
 use crate::params;
 use crate::rejection::GraphQLRejection;
@@ -35,11 +36,12 @@ pub const DEFAULT_SSE_KEEP_ALIVE: std::time::Duration = std::time::Duration::fro
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 
-type SyncContextFn = dyn Fn(&Parts, Request) -> Result<Request, Response> + Send + Sync;
-type AsyncContextFn = dyn Fn(Parts, Request) -> BoxFuture<Result<Request, Response>> + Send + Sync;
+pub(crate) type SyncContextFn = dyn Fn(Parts, Request) -> Result<Request, Response> + Send + Sync;
+pub(crate) type AsyncContextFn =
+    dyn Fn(Parts, Request) -> BoxFuture<Result<Request, Response>> + Send + Sync;
 
 #[derive(Clone)]
-enum ContextHook {
+pub(crate) enum ContextHook {
     Sync(Arc<SyncContextFn>),
     Async(Arc<AsyncContextFn>),
 }
@@ -49,9 +51,8 @@ enum ContextHook {
 ///
 /// ```
 /// use artemis_axum::GraphQL;
-/// use artemis_server::{Request, Server, persisted_query_not_supported_response};
+/// use artemis_server::Server;
 /// use axum::Router;
-/// use axum::http::request::Parts;
 ///
 /// struct UserId(String);
 ///
@@ -64,7 +65,7 @@ enum ContextHook {
 /// let graphql = GraphQL::new(server)
 ///     .body_limit(64 * 1024)
 ///     // Runs for every request after it is decoded, before execution.
-///     .context(|parts: &Parts, request: Request| {
+///     .context(|parts, request| {
 ///         Ok(match parts.headers.get("x-user-id").and_then(|v| v.to_str().ok()) {
 ///             Some(id) => request.data(UserId(id.to_owned())),
 ///             None => request,
@@ -252,25 +253,21 @@ impl GraphQL {
         self.with(|c| c.body_limit = limit)
     }
 
-    /// Set a synchronous context hook. It receives the HTTP request parts
-    /// (method, URI, headers, and extensions set by earlier middleware —
-    /// e.g. an authenticated user) and the decoded
-    /// [`artemis_server::Request`], and returns the request with any
-    /// request data attached ([`artemis_server::Request::data`]) — or an
-    /// HTTP response to send instead (e.g. `401`).
+    /// Set a context hook, synchronous or asynchronous. It receives the
+    /// HTTP request [`Parts`] (method, URI, headers, and extensions set by
+    /// earlier middleware — e.g. an authenticated user) by value and the
+    /// decoded [`artemis_server::Request`], and returns either:
     ///
+    /// - `Result<Request, Response>` synchronously (zero future boxing or
+    ///   per-request allocation), or
+    /// - a `Send + 'static` future resolving to `Result<Request, Response>`
+    ///   (for lookups that await, like validating a token remotely; because
+    ///   `parts` is owned it may be used across `.await`).
+    ///
+    /// Returning `Ok(request)` proceeds to execution with any attached
+    /// request data ([`artemis_server::Request::data`]); returning
+    /// `Err(response)` sends that HTTP response instead (e.g. `401`).
     /// Replaces a previously set hook.
-    #[must_use]
-    pub fn context<F>(self, hook: F) -> Self
-    where
-        F: Fn(&Parts, Request) -> Result<Request, Response> + Send + Sync + 'static,
-    {
-        self.with(|c| c.context = Some(ContextHook::Sync(Arc::new(hook))))
-    }
-
-    /// Set an asynchronous context hook (for lookups that await, like
-    /// validating a token against a remote service). It takes ownership of
-    /// the request parts; see [`GraphQL::context`].
     ///
     /// ```
     /// # use artemis_axum::GraphQL;
@@ -285,7 +282,16 @@ impl GraphQL {
     /// }
     ///
     /// # let server = Server::builder().sdl("type Query { a: Int }").query("a", |_| Ok(1)).build().unwrap();
-    /// let graphql = GraphQL::new(server).context_async(|parts, request| async move {
+    /// // Synchronous hook (no future boxed).
+    /// let sync_graphql = GraphQL::new(server.clone()).context(|parts, request| {
+    ///     Ok(match parts.headers.get("x-user").and_then(|v| v.to_str().ok()) {
+    ///         Some(name) => request.data(User(name.to_owned())),
+    ///         None => request,
+    ///     })
+    /// });
+    ///
+    /// // Asynchronous hook: same method and parameter shape, async body.
+    /// let async_graphql = GraphQL::new(server).context(|parts, request| async move {
     ///     let token = parts.headers.get("authorization").and_then(|v| v.to_str().ok());
     ///     match token {
     ///         None => Ok(request),
@@ -295,16 +301,17 @@ impl GraphQL {
     ///         },
     ///     }
     /// });
+    /// # let _ = (sync_graphql, async_graphql);
     /// ```
     #[must_use]
-    pub fn context_async<F, Fut>(self, hook: F) -> Self
+    pub fn context<F, Out, M>(self, hook: F) -> Self
     where
-        F: Fn(Parts, Request) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<Request, Response>> + Send + 'static,
+        F: Fn(Parts, Request) -> Out + Send + Sync + 'static,
+        Out: ContextOutput<M>,
+        M: marker::Sealed,
     {
-        let hook: Arc<AsyncContextFn> =
-            Arc::new(move |parts, request| Box::pin(hook(parts, request)));
-        self.with(|c| c.context = Some(ContextHook::Async(hook)))
+        let built = Out::into_hook(hook, marker::Token(()));
+        self.with(|c| c.context = Some(built.hook))
     }
 
     /// Serve the `GraphiQL` IDE to browsers: a `GET` (or `HEAD`) with no
@@ -470,11 +477,7 @@ impl GraphQL {
                 drop(parts);
                 Ok(request)
             }
-            Some(ContextHook::Sync(hook)) => {
-                let res = hook(&parts, request);
-                drop(parts);
-                res
-            }
+            Some(ContextHook::Sync(hook)) => hook(parts, request),
             Some(ContextHook::Async(hook)) => hook(parts, request).await,
         };
         let stage = stage.on(Event::Context(hooked.is_ok()));
@@ -668,5 +671,58 @@ where
     fn call(&mut self, request: http::Request<B>) -> Self::Future {
         let this = self.clone();
         Box::pin(async move { Ok(this.handle(request).await) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_server() -> Server {
+        Server::builder()
+            .sdl("type Query { ok: Boolean! }")
+            .query("ok", |_| Ok(true))
+            .build()
+            .unwrap()
+    }
+
+    #[allow(clippy::unnecessary_wraps)]
+    fn sync_fn(_parts: Parts, request: Request) -> Result<Request, Response> {
+        Ok(request)
+    }
+
+    #[allow(clippy::unnecessary_wraps, clippy::unused_async)]
+    async fn async_fn(_parts: Parts, request: Request) -> Result<Request, Response> {
+        Ok(request)
+    }
+
+    #[test]
+    fn context_selects_sync_or_async_fast_path() {
+        let server = test_server();
+
+        let sync_closure = GraphQL::new(server.clone()).context(|_parts, request| Ok(request));
+        assert!(matches!(
+            sync_closure.config.context,
+            Some(ContextHook::Sync(_))
+        ));
+
+        let sync_item = GraphQL::new(server.clone()).context(sync_fn);
+        assert!(matches!(
+            sync_item.config.context,
+            Some(ContextHook::Sync(_))
+        ));
+
+        let async_closure =
+            GraphQL::new(server.clone()).context(|_parts, request| async move { Ok(request) });
+        assert!(matches!(
+            async_closure.config.context,
+            Some(ContextHook::Async(_))
+        ));
+
+        let async_item = GraphQL::new(server).context(async_fn);
+        assert!(matches!(
+            async_item.config.context,
+            Some(ContextHook::Async(_))
+        ));
     }
 }

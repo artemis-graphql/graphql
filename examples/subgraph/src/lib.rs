@@ -118,8 +118,9 @@ pub fn server(inventory: &Arc<Inventory>) -> Result<Server, artemis_server::Buil
 
 /// The context hook: attach a [`Viewer`] when [`USER_HEADER`] is present;
 /// reject a request whose header is empty or not visible ASCII with `400`.
+#[allow(clippy::needless_pass_by_value)]
 pub fn viewer_from_headers(
-    parts: &Parts,
+    parts: Parts,
     request: Request,
 ) -> Result<Request, axum::response::Response> {
     let Some(header) = parts.headers.get(USER_HEADER) else {
@@ -141,7 +142,8 @@ pub fn viewer_from_headers(
 /// [`USER_HEADER`], or the `connection_init` payload's `"x-user-id"`
 /// (browsers cannot set headers on a WebSocket); an empty or non-string id
 /// is refused (`4403`).
-pub fn viewer_from_init(init: &ConnectionInit) -> Result<ConnectionData, ConnectionRejected> {
+#[allow(clippy::needless_pass_by_value)]
+pub fn viewer_from_init(init: ConnectionInit) -> Result<ConnectionData, ConnectionRejected> {
     let header = init
         .parts()
         .headers
