@@ -25,7 +25,7 @@ TLA+ specifications for the state machines in `artemis-server`.
   a directive wiring (built-in, declared, undeclared), and the registration
   of a root subscription field declared in the second source (a subscribe
   resolver; none; a field resolver instead; an event resolver alone; or a
-  subscribe resolver plus `subscription_resolver` on a query field), which
+  subscribe resolver plus `subscription_impl` on a query field), which
   decides the three subscription diagnostics (`SUBSCRIPTION_FIELD_RESOLVER`,
   `NOT_A_SUBSCRIPTION_FIELD`, `MISSING_SUBSCRIBE_RESOLVER`). It checks that an
   incomplete SDL only reports schema-independent problems

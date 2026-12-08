@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::Arc;
 
-use artemis_axum::ws::Shutdown;
+use artemis_axum::Shutdown;
 use artemis_code_first::{CodeFirstSchema, Id, Scalar, SimpleObject, object};
 use artemis_dataloader::{BatchLoader, DataLoader};
 use artemis_example_subgraph::datetime;
@@ -213,8 +213,8 @@ pub fn server(inventory: &Arc<Inventory>) -> Result<Server, artemis_server::Buil
     Server::builder()
         .incremental_delivery(true)
         .app_data_arc(Arc::clone(inventory))
-        .batch_loader(CodeFirstProductLoader(ProductLoader(Arc::clone(inventory))))
-        .batch_loader(WarehouseLoader(Arc::clone(inventory)))
+        .loader(CodeFirstProductLoader(ProductLoader(Arc::clone(inventory))))
+        .loader(WarehouseLoader(Arc::clone(inventory)))
         .map_error::<InventoryError>()
         .register(schema())
         .build()

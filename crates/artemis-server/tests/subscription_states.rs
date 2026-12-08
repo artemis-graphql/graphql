@@ -119,7 +119,7 @@ fn a_source_awaiting_the_subscriptions_loader_is_dispatched() {
     let server = Server::builder()
         .sdl("type Query { ok: Boolean } type Subscription { names: String! }")
         .query("ok", |_| Ok(true))
-        .batch_loader(names.clone())
+        .loader(names.clone())
         .subscription("names", |ctx| {
             Ok(LoadEach {
                 loader: ctx.loader::<Names>()?,
@@ -191,7 +191,7 @@ fn dropping_mid_wave_cancels_the_events_batch() {
     let server = Server::builder()
         .sdl("type Query { ok: Boolean } type Subscription { slow: Item! } type Item { id: Int! name: String }")
         .query("ok", |_| Ok(true))
-        .batch_loader(stalls.clone())
+        .loader(stalls.clone())
         .subscription("slow", move |_| {
             let flag = DropFlag(Arc::clone(&flag));
             Ok(WithGuard {

@@ -2538,7 +2538,7 @@ impl Emitter<'_> {
             }
             for &(name, ser, parse) in &self.plan.coercions {
                 c.begin_line();
-                c.push(".scalar_fn(");
+                c.push(".scalar(");
                 c.push_lit(name);
                 c.push(", ");
                 c.push(ser);
@@ -2581,7 +2581,7 @@ impl Emitter<'_> {
                 }
             }
         } else if let Some(&(name, ser, parse)) = self.plan.coercions.first() {
-            "builder.scalar_fn(".len()
+            "builder.scalar(".len()
                 + lit_len(name)
                 + ", ".len()
                 + ser.len()
@@ -2600,7 +2600,7 @@ impl Emitter<'_> {
         if let Some(sdl) = self.plan.sdl.first() {
             Self::push_sdl_call(c, sdl);
         } else if let Some(&(name, ser, parse)) = self.plan.coercions.first() {
-            c.push(".scalar_fn(");
+            c.push(".scalar(");
             c.push_lit(name);
             c.push(", ");
             c.push(ser);
@@ -2738,7 +2738,7 @@ impl Emitter<'_> {
                     let sync = self.rt(Rt::Sync);
                     let handler_trait = self.rt(Rt::AsyncEntityResolver);
                     c.begin_line();
-                    c.push("builder.entity_resolver(");
+                    c.push("builder.entity_impl(");
                     c.push_lit(t.type_name);
                     c.push(", {");
                     c.end_open();
@@ -2824,7 +2824,7 @@ impl Emitter<'_> {
         }
     }
 
-    /// `.subscription_event(field, ..)` or `.subscription_event_resolver(field, ..)` for `m`'s event step.
+    /// `.subscription_event(field, ..)` or `.subscription_event_impl(field, ..)` for `m`'s event step.
     fn register_event(
         &self,
         c: &mut Code,
@@ -2845,7 +2845,7 @@ impl Emitter<'_> {
             let sync = self.rt(Rt::Sync);
             let handler_trait = self.rt(Rt::AsyncResolver);
             c.begin_line();
-            c.push(".subscription_event_resolver(");
+            c.push(".subscription_event_impl(");
             c.push_lit(m.field);
             c.push(", {");
             c.end_open();
@@ -2859,7 +2859,7 @@ impl Emitter<'_> {
                 "async fn resolve(&self, ctx: &{ctx_rt}<'_>) -> {res_rt}<{m_ret}, {err_rt}> {{"
             ));
             c.line_fmt(format_args!(
-                "let event = <{} as {from_value}>::from_value(ctx.parent())?;",
+                "let event = <{} as {from_value}>::from_value(ctx.parent_value())?;",
                 e.ty
             ));
             if let Some(args_sym) = m.args {
@@ -2883,7 +2883,7 @@ impl Emitter<'_> {
         }
         let body = |c: &mut Code| {
             c.line_fmt(format_args!(
-                "let event = <{} as {from_value}>::from_value(ctx.parent())?;",
+                "let event = <{} as {from_value}>::from_value(ctx.parent_value())?;",
                 e.ty
             ));
             if let Some(args_sym) = m.args {
@@ -2967,11 +2967,12 @@ impl Emitter<'_> {
             match p {
                 ParentParam::Borrowed(ref_sym) => {
                     self.scratch2.push_str(self.s(ref_sym));
-                    self.scratch2.push_str("::from_value_ref(ctx.parent())?");
+                    self.scratch2
+                        .push_str("::from_value_ref(ctx.parent_value())?");
                 }
                 ParentParam::Owned(rust_sym) => {
                     self.scratch2.push_str(self.s(rust_sym));
-                    self.scratch2.push_str("::from_value(ctx.parent())?");
+                    self.scratch2.push_str("::from_value(ctx.parent_value())?");
                 }
             }
         }
@@ -2996,11 +2997,11 @@ impl Emitter<'_> {
                     match p {
                         ParentParam::Borrowed(ref_sym) => {
                             c.push(plan.str(ref_sym));
-                            c.push("::from_value_ref(ctx.parent())?;");
+                            c.push("::from_value_ref(ctx.parent_value())?;");
                         }
                         ParentParam::Owned(rust_sym) => {
                             c.push(plan.str(rust_sym));
-                            c.push("::from_value(ctx.parent())?;");
+                            c.push("::from_value(ctx.parent_value())?;");
                         }
                     }
                     c.end_line();
@@ -3091,13 +3092,13 @@ impl Emitter<'_> {
         let is_stream = m.subscription || m.stream;
         let is_detached = !is_stream && parent.is_some();
         let (call, handler_trait) = if m.subscription {
-            ("subscription_resolver", self.rt(Rt::AsyncStreamResolver))
+            ("subscription_impl", self.rt(Rt::AsyncStreamResolver))
         } else if m.stream {
-            ("list_stream_resolver", self.rt(Rt::AsyncStreamResolver))
+            ("list_stream_impl", self.rt(Rt::AsyncStreamResolver))
         } else if is_detached {
-            ("field_resolver", self.rt(Rt::DetachedAsyncResolver))
+            ("resolver_impl", self.rt(Rt::DetachedAsyncResolver))
         } else {
-            ("field_resolver", self.rt(Rt::AsyncResolver))
+            ("resolver_impl", self.rt(Rt::AsyncResolver))
         };
 
         self.scratch.clear();
@@ -3157,11 +3158,11 @@ impl Emitter<'_> {
             match p {
                 ParentParam::Borrowed(ref_sym) => {
                     c.push(self.s(ref_sym));
-                    c.push("::from_value_ref(ctx.parent())?;");
+                    c.push("::from_value_ref(ctx.parent_value())?;");
                 }
                 ParentParam::Owned(rust_sym) => {
                     c.push(self.s(rust_sym));
-                    c.push("::from_value(ctx.parent())?;");
+                    c.push("::from_value(ctx.parent_value())?;");
                 }
             }
             c.end_line();

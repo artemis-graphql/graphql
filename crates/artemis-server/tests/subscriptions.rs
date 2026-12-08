@@ -228,7 +228,7 @@ fn event_resolver_maps_each_event() {
     let feed = Feed::default();
     let server = with_streams(base(), &feed)
         .subscription_event("postAdded", |ctx| {
-            let id = ctx.parent().as_i64().unwrap_or_default();
+            let id = ctx.parent_value().as_i64().unwrap_or_default();
             let prefix: String = ctx.arg("prefix")?;
             Ok(Value::object([
                 ("id", Value::Int(id)),
@@ -236,7 +236,7 @@ fn event_resolver_maps_each_event() {
             ]))
         })
         .subscription_event("ticks", |ctx| {
-            let n = ctx.parent().as_i64().unwrap_or_default();
+            let n = ctx.parent_value().as_i64().unwrap_or_default();
             async move { Ok(n * 10) }
         })
         .build()
@@ -261,7 +261,7 @@ fn event_resolver_maps_each_event() {
 fn core_subscription_resolver_on_the_subscription_root() {
     let server = base()
         .subscription("postAdded", |_| Ok(stream::iter(Vec::<Value>::new())))
-        .subscription_resolver(
+        .subscription_impl(
             "Subscription",
             "ticks",
             artemis_core::SyncSubscriber(|_ctx: artemis_core::ResolveContext<'_>| {
@@ -334,8 +334,8 @@ fn a_subscribe_resolver_outside_the_subscription_root_fails_startup() {
     };
     let err = build_err(
         with_streams(base(), &Feed::default())
-            .subscription_resolver("Query", "hello", resolver())
-            .subscription_resolver("Post", "title", resolver()),
+            .subscription_impl("Query", "hello", resolver())
+            .subscription_impl("Post", "title", resolver()),
     );
     assert_eq!(
         problems(&err),
@@ -378,7 +378,7 @@ fn an_event_resolver_needs_a_subscribe_resolver_and_a_subscription_field() {
         base()
             .requirements(ResolverRequirements::none())
             .subscription_event("ticks", |_| Ok(1))
-            .field_resolver("Post", "title", artemis_server::PropertyResolver),
+            .resolver_impl("Post", "title", artemis_server::PropertyResolver),
     );
     assert_eq!(
         problems(&err),
@@ -456,13 +456,13 @@ fn subscribe_and_event_resolvers_see_app_and_request_data() {
     let server = base()
         .app_data(Greeting("hi"))
         .subscription("postAdded", |ctx| {
-            let user = ctx.try_data::<User>()?.0;
-            let greeting = ctx.try_data::<Greeting>()?.0;
+            let user = ctx.data::<User>()?.0;
+            let greeting = ctx.data::<Greeting>()?.0;
             Ok(stream::iter([format!("{greeting} {user}")]))
         })
         .subscription_event("postAdded", |ctx| {
-            let user = ctx.try_data::<User>()?.0;
-            let text = ctx.parent().as_str().unwrap_or_default();
+            let user = ctx.data::<User>()?.0;
+            let text = ctx.parent_value().as_str().unwrap_or_default();
             Ok(Value::object([
                 ("id", Value::Int(1)),
                 ("title", Value::from(format!("{text} / event sees {user}"))),
@@ -524,7 +524,7 @@ fn loader_server(feed: &Feed, authors: &Authors) -> Server {
     let subscribe_loads = Arc::new(AtomicUsize::new(0));
     let feed = feed.clone();
     base()
-        .batch_loader(authors.clone())
+        .loader(authors.clone())
         .subscription("postAdded", move |ctx| {
             // The subscription's own scope has the loaders too.
             ctx.loader::<Authors>()?;
@@ -534,7 +534,7 @@ fn loader_server(feed: &Feed, authors: &Authors) -> Server {
         .subscription("ticks", |_| Ok(stream::iter(0..1_i64)))
         .resolver("Post", "author", |ctx| {
             let loader = ctx.loader::<Authors>()?;
-            let id = ctx.parent_as::<i64>("id")?;
+            let id = ctx.parent_field::<i64>("id")?;
             Ok(async move { Ok(loader.load(id % 2).await?.unwrap_or(Value::Null)) })
         })
         .build()
@@ -557,7 +557,7 @@ fn every_event_gets_fresh_dataloaders() {
         .sdl("extend type Subscription { postsAdded: [Post!]! }")
         .query("hello", |_| Ok("world"))
         .mutation("bump", |_| Ok(1))
-        .batch_loader(authors.clone())
+        .loader(authors.clone())
         .subscription("postAdded", |_| Ok(stream::iter(Vec::<Value>::new())))
         .subscription("ticks", |_| Ok(stream::iter(0..1_i64)))
         .subscription("postsAdded", {
@@ -566,7 +566,7 @@ fn every_event_gets_fresh_dataloaders() {
         })
         .resolver("Post", "author", |ctx| {
             let loader = ctx.loader::<Authors>()?;
-            let id = ctx.parent_as::<i64>("id")?;
+            let id = ctx.parent_field::<i64>("id")?;
             Ok(async move { Ok(loader.load(id % 2).await?.unwrap_or(Value::Null)) })
         })
         .build()
@@ -687,7 +687,7 @@ fn per_event_errors_are_mapped_and_masked() {
             move |_| Ok(feed.subscribe())
         })
         .subscription("ticks", |_| Ok(stream::iter(0..3_i64)))
-        .subscription_event("ticks", |ctx| match ctx.parent().as_i64() {
+        .subscription_event("ticks", |ctx| match ctx.parent_value().as_i64() {
             Some(1) => Err(Error::internal(DbDown)),
             Some(2) => Err(Error::internal(NotAllowed)),
             n => Ok(n.unwrap_or_default()),

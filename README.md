@@ -113,7 +113,7 @@ check that all four answer every request identically.
 
 1. **The runtime API.** Closures registered with `ServerBuilder` (`query`,
    `resolver`, `entity_loader`, …), returning typed `SimpleObject` structs
-   (or dynamic `Value`s) and reading typed parents via `ctx.parent_typed::<T>()`.
+   (or dynamic `Value`s) and reading typed parents via `ctx.parent::<T>()`.
    Checked against the SDL at startup.
 2. **Schema-first macros (`artemis-schema-first`).** `#[resolvers]` on an
    `impl` block with typed arguments and typed parents (`#[parent] p: &T`),

@@ -176,7 +176,7 @@ pub(crate) enum FieldKind {
     /// ([`ServerBuilder::subscription_event`]).
     SubscriptionEvent,
     /// An async-list resolver (a field returning a `Stream` or registered with
-    /// [`ServerBuilder::list_stream_resolver`]): on a list field that is not a
+    /// [`ServerBuilder::list_stream_impl`]): on a list field that is not a
     /// root subscription field.
     ListStream,
 }
@@ -319,6 +319,25 @@ enum SchemaInput {
 /// Registration calls are plain, explicit method calls taking type and
 /// field names; `artemis-schema-first`, `artemis-code-first`, and
 /// `artemis-codegenerator` generate the same calls.
+///
+/// # Method naming
+///
+/// Registration methods follow one rule across families:
+///
+/// - **Bare name** (`resolver`, `query`, `mutation`, `subscription`,
+///   `subscription_event`, `entity`, `type_resolver`, `scalar`): closure form;
+///   for non-closure registrations (`loader`, `app_data`, `instrumentation`,
+///   `document_cache`, `directive`), the primary owned or config form.
+/// - **`_impl`** (`resolver_impl`, `list_stream_impl`, `subscription_impl`,
+///   `subscription_event_impl`, `entity_impl`, `type_resolver_impl`,
+///   `scalar_impl`): takes a trait implementation instead of a closure.
+/// - **`_arc`** (`app_data_arc`, `document_cache_arc`, `instrumentation_arc`):
+///   takes an already `Arc`-wrapped value.
+/// - **`_factory`** (`loader_factory`, `loader_factory_named`,
+///   `loader_factory_with_context`): takes a per-request factory closure
+///   returning [`DataLoader`] instead of a cloneable [`BatchLoader`].
+/// - **`_named`** (`sdl_named`, `loader_factory_named`,
+///   `entity_loader_named`): registers under a string name.
 #[derive(Default)]
 #[must_use]
 pub struct ServerBuilder {
@@ -554,7 +573,7 @@ impl ServerBuilder {
     /// `artemis-core` [`FieldResolver`], [`crate::AsyncResolver`] (whose
     /// future may borrow `&self` and `&Ctx<'_>` across `.await`), or
     /// [`crate::DetachedAsyncResolver`] (zero-clone detached fast path).
-    pub fn field_resolver<R, M>(
+    pub fn resolver_impl<R, M>(
         self,
         type_name: impl Into<String>,
         field_name: impl Into<String>,
@@ -574,7 +593,7 @@ impl ServerBuilder {
     /// Register a trait-based async-list resolver for the list field
     /// `type_name.field_name`: any `artemis-core` [`ListStreamResolver`] or
     /// [`crate::AsyncStreamResolver`].
-    pub fn list_stream_resolver<R, M>(
+    pub fn list_stream_impl<R, M>(
         self,
         type_name: impl Into<String>,
         field_name: impl Into<String>,
@@ -719,7 +738,7 @@ impl ServerBuilder {
     /// Register a trait-based subscribe resolver for `type_name.field_name`,
     /// which must be a root subscription field: any `artemis-core`
     /// [`SubscriptionResolver`] or [`crate::AsyncStreamResolver`].
-    pub fn subscription_resolver<R, M>(
+    pub fn subscription_impl<R, M>(
         self,
         type_name: impl Into<String>,
         field_name: impl Into<String>,
@@ -738,7 +757,7 @@ impl ServerBuilder {
 
     /// Register the optional per-event step of root subscription field
     /// `field_name` (synchronous, async, or fallible-setup async): it maps
-    /// each source event (its [`Ctx::parent`]) to the field's value, with the
+    /// each source event (its [`Ctx::parent_value`]) to the field's value, with the
     /// field's arguments and the event's dataloaders. Errors are field errors
     /// of that event's response (the subscription goes on). Requires a
     /// subscribe resolver for the field
@@ -752,7 +771,7 @@ impl ServerBuilder {
     ///     .query("ok", |_| Ok(true))
     ///     .subscription("greetings", |_| Ok(stream::iter(["Ada", "Grace"])))
     ///     .subscription_event("greetings", |ctx| {
-    ///         let name = ctx.parent().as_str().unwrap_or_default();
+    ///         let name = ctx.parent_value().as_str().unwrap_or_default();
     ///         Ok(format!("Hello, {name}!"))
     ///     })
     ///     .build()
@@ -774,11 +793,7 @@ impl ServerBuilder {
     /// Register a trait-based per-event step for root subscription field
     /// `field_name`: any `artemis-core` [`FieldResolver`],
     /// [`crate::AsyncResolver`], or [`crate::DetachedAsyncResolver`].
-    pub fn subscription_event_resolver<R, M>(
-        self,
-        field_name: impl Into<String>,
-        resolver: R,
-    ) -> Self
+    pub fn subscription_event_impl<R, M>(self, field_name: impl Into<String>, resolver: R) -> Self
     where
         M: marker::Sealed,
         R: IntoFieldResolver<M>,
@@ -802,9 +817,21 @@ impl ServerBuilder {
         self
     }
 
-    /// Register a [`TypeResolver`] for an interface or union. Without one,
-    /// the concrete type is read from the value's `__typename` field.
-    pub fn type_resolver(
+    /// Register a closure `(value, abstract_type, request_data) ->
+    /// Option<concrete type name>` as a type resolver for an interface or
+    /// union. Without one, the concrete type is read from the value's
+    /// `__typename` field.
+    pub fn type_resolver<F>(self, abstract_type: impl Into<String>, f: F) -> Self
+    where
+        F: Fn(&Value, &str, &RequestData) -> Option<String> + Send + Sync + 'static,
+    {
+        self.type_resolver_impl(abstract_type, FnTypeResolver(f))
+    }
+
+    /// Register a [`TypeResolver`] implementation for an interface or union.
+    /// Without one, the concrete type is read from the value's `__typename`
+    /// field.
+    pub fn type_resolver_impl(
         mut self,
         abstract_type: impl Into<String>,
         resolver: impl TypeResolver + 'static,
@@ -820,39 +847,15 @@ impl ServerBuilder {
         self
     }
 
-    /// Register a closure `(value, abstract_type, request_data) ->
-    /// Option<concrete type name>` as a type resolver.
-    pub fn type_resolver_fn<F>(self, abstract_type: impl Into<String>, f: F) -> Self
-    where
-        F: Fn(&Value, &str, &RequestData) -> Option<String> + Send + Sync + 'static,
-    {
-        self.type_resolver(abstract_type, FnTypeResolver(f))
-    }
-
     // ------------------------------------------------------------------
     // Scalars and directives
     // ------------------------------------------------------------------
-
-    /// Register the implementation of custom scalar `name`.
-    pub fn scalar(
-        mut self,
-        name: impl Into<String>,
-        coercer: impl ScalarCoercer + 'static,
-    ) -> Self {
-        let name = name.into();
-        let registered = name.clone();
-        self.scalars.push((
-            name,
-            Box::new(move |_, builder: SchemaBuilder| builder.scalar_coercer(registered, coercer)),
-        ));
-        self
-    }
 
     /// Register custom scalar `name` from two closures: `serialize` turns
     /// a resolver's value into the wire value; `parse` validates and
     /// converts client input. Return [`Error::new`] for invalid input — the
     /// message reaches the client.
-    pub fn scalar_fn<S, P>(mut self, name: impl Into<String>, serialize: S, parse: P) -> Self
+    pub fn scalar<S, P>(mut self, name: impl Into<String>, serialize: S, parse: P) -> Self
     where
         S: Fn(&Value) -> Result<Value, Error> + Send + Sync + 'static,
         P: Fn(&Value) -> Result<Value, Error> + Send + Sync + 'static,
@@ -871,6 +874,21 @@ impl ServerBuilder {
                     },
                 )
             }),
+        ));
+        self
+    }
+
+    /// Register a [`ScalarCoercer`] implementation for custom scalar `name`.
+    pub fn scalar_impl(
+        mut self,
+        name: impl Into<String>,
+        coercer: impl ScalarCoercer + 'static,
+    ) -> Self {
+        let name = name.into();
+        let registered = name.clone();
+        self.scalars.push((
+            name,
+            Box::new(move |_, builder: SchemaBuilder| builder.scalar_coercer(registered, coercer)),
         ));
         self
     }
@@ -954,7 +972,7 @@ impl ServerBuilder {
     /// `artemis-federation` [`EntityResolver`] (receiving every representation
     /// of the type in a request as one batch) or [`crate::AsyncEntityResolver`]
     /// (per-representation `async fn` borrowing `&self` and `&EntityCtx<'_>`).
-    pub fn entity_resolver<R, M>(self, type_name: impl Into<String>, resolver: R) -> Self
+    pub fn entity_impl<R, M>(self, type_name: impl Into<String>, resolver: R) -> Self
     where
         M: marker::Sealed,
         R: IntoEntityResolver<M>,
@@ -1051,21 +1069,40 @@ impl ServerBuilder {
     // Dataloaders
     // ------------------------------------------------------------------
 
-    /// Register a dataloader: `factory` runs once per request and its
-    /// loader is reached with [`Ctx::loader::<L>`](Ctx::loader). Batches
-    /// are dispatched by the executor whenever the current level of
-    /// resolvers has yielded, never by a timer.
-    pub fn loader<L, F>(self, factory: F) -> Self
+    /// Register a cloneable [`BatchLoader`] with the default
+    /// [`LoaderConfig`]: each request gets `DataLoader::new(loader.clone())`,
+    /// reached with [`Ctx::loader::<L>`](Ctx::loader). Batches are dispatched
+    /// by the executor whenever the current level of resolvers has yielded,
+    /// never by a timer.
+    pub fn loader<L>(self, loader: L) -> Self
+    where
+        L: BatchLoader + Clone + 'static,
+    {
+        self.loader_factory(move || DataLoader::new(loader.clone()))
+    }
+
+    /// Register a cloneable [`BatchLoader`] with `config`.
+    pub fn loader_with_config<L>(self, loader: L, config: LoaderConfig) -> Self
+    where
+        L: BatchLoader + Clone + 'static,
+    {
+        self.loader_factory(move || DataLoader::with_config(loader.clone(), config.clone()))
+    }
+
+    /// Register a dataloader from a per-request factory closure: `factory`
+    /// runs once per request and its loader is reached with
+    /// [`Ctx::loader::<L>`](Ctx::loader).
+    pub fn loader_factory<L, F>(self, factory: F) -> Self
     where
         L: BatchLoader + 'static,
         F: Fn() -> DataLoader<L> + Send + Sync + 'static,
     {
-        self.loader_with_context(move |_| factory())
+        self.loader_factory_with_context(move |_| factory())
     }
 
     /// Register a dataloader whose factory sees the request's data (for
     /// loaders scoped to the caller, e.g. per tenant or per user).
-    pub fn loader_with_context<L, F>(mut self, factory: F) -> Self
+    pub fn loader_factory_with_context<L, F>(mut self, factory: F) -> Self
     where
         L: BatchLoader + 'static,
         F: Fn(&RequestData) -> DataLoader<L> + Send + Sync + 'static,
@@ -1076,7 +1113,7 @@ impl ServerBuilder {
 
     /// Register a dataloader under `name` (for several loaders of the same
     /// type), reached with [`Ctx::loader_named`].
-    pub fn loader_named<L, F>(mut self, name: impl Into<String>, factory: F) -> Self
+    pub fn loader_factory_named<L, F>(mut self, name: impl Into<String>, factory: F) -> Self
     where
         L: BatchLoader + 'static,
         F: Fn() -> DataLoader<L> + Send + Sync + 'static,
@@ -1086,23 +1123,6 @@ impl ServerBuilder {
                 factory()
             }));
         self
-    }
-
-    /// Register a cloneable [`BatchLoader`] with the default
-    /// [`LoaderConfig`]: each request gets `DataLoader::new(loader.clone())`.
-    pub fn batch_loader<L>(self, loader: L) -> Self
-    where
-        L: BatchLoader + Clone + 'static,
-    {
-        self.loader(move || DataLoader::new(loader.clone()))
-    }
-
-    /// Register a cloneable [`BatchLoader`] with `config`.
-    pub fn batch_loader_with_config<L>(self, loader: L, config: LoaderConfig) -> Self
-    where
-        L: BatchLoader + Clone + 'static,
-    {
-        self.loader(move || DataLoader::with_config(loader.clone(), config.clone()))
     }
 
     // ------------------------------------------------------------------

@@ -15,10 +15,10 @@
 //! The resulting [`Server`] executes transport-independent [`Request`]s:
 //!
 //! - **Context, typed outputs and DI.** Resolvers receive a [`Ctx`]: typed
-//!   arguments ([`Ctx::arg`]), typed parents ([`Ctx::parent_typed`],
+//!   arguments ([`Ctx::arg`]), typed parents ([`Ctx::parent`],
 //!   [`Ctx::parent_arc`] for structs implementing [`TypedObject`], e.g. via
-//!   `artemis-schema-first`'s `#[derive(SimpleObject)]`, or [`Ctx::parent_as`]
-//!   / [`Ctx::parent_ref`] for dynamic `Value::Object`s), application data
+//!   `artemis-schema-first`'s `#[derive(SimpleObject)]`, or [`Ctx::parent_field`]
+//!   / [`Ctx::parent_field_ref`] for dynamic `Value::Object`s), application data
 //!   registered once ([`ServerBuilder::app_data`]) and request data attached by
 //!   the transport ([`Request::data`]), both looked up by type
 //!   ([`Ctx::data`]).
@@ -87,7 +87,7 @@
 //!         type Book { title: String! authorId: Int! author: Author! }
 //!         type Author { name: String! }
 //!     "#)
-//!     .batch_loader(AuthorLoader)
+//!     .loader(AuthorLoader)
 //!     .query("books", |_ctx| {
 //!         Ok((1..=3_i64)
 //!             .map(|i| Value::object([("title", Value::from(format!("Book {i}"))), ("authorId", Value::Int(i % 2))]))
@@ -95,7 +95,7 @@
 //!     })
 //!     .resolver("Book", "author", |ctx| {
 //!         let loader = ctx.loader::<AuthorLoader>()?;
-//!         let id = ctx.parent_as::<i64>("authorId")?;
+//!         let id = ctx.parent_field::<i64>("authorId")?;
 //!         Ok(async move { Ok(loader.load(id).await?.unwrap_or(Value::Null)) })
 //!     })
 //!     .build()
@@ -377,7 +377,7 @@ pub mod __private {
     impl<T: TypedObject + Clone + 'static> ParentOwnedTier1<T> for ParentOwned1<T> {
         #[inline]
         fn __artemis_parent_owned(&self, ctx: &Ctx<'_>) -> Result<T, Error> {
-            ctx.parent_typed::<T>().cloned()
+            ctx.parent::<T>().cloned()
         }
     }
 
@@ -387,7 +387,7 @@ pub mod __private {
     impl<T: FromValue> ParentOwnedTier2<T> for ParentOwned2<T> {
         #[inline]
         fn __artemis_parent_owned(&self, ctx: &Ctx<'_>) -> Result<T, Error> {
-            T::from_value(ctx.parent())
+            T::from_value(ctx.parent_value())
         }
     }
 }

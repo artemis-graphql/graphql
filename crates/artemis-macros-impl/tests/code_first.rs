@@ -24,7 +24,7 @@ fn simple_object_expands_typed_object_into_value_and_graphql_type() {
     assert!(out.contains("OutputType"), "{out}");
     assert!(out.contains("ComplexObject"), "{out}");
     assert!(out.contains("DirectiveMeta :: key"), "{out}");
-    // Internal fields stay on the Rust struct (reachable via `&self` / `parent_typed`)
+    // Internal fields stay on the Rust struct (reachable via `&self` / `ctx.parent`)
     // and are never exposed as GraphQL fields.
     assert!(!out.contains("\"authorId\""), "{out}");
 }

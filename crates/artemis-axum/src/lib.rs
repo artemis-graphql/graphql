@@ -53,7 +53,7 @@
 //! let server = Server::builder()
 //!     .sdl("type Query { greeting: String! }")
 //!     .query("greeting", |ctx| {
-//!         Ok(match ctx.data::<Locale>().map(|l| l.0.as_str()) {
+//!         Ok(match ctx.data_opt::<Locale>().map(|l| l.0.as_str()) {
 //!             Some("fr") => "Bonjour",
 //!             _ => "Hello",
 //!         })

@@ -4010,59 +4010,17 @@ fn execute_compiled_fields_step<'a>(
                     local,
                 );
             }
-        } else if let ValueInput::Owned(Value::Typed(mut parent_arc)) = parent_value {
-            match mode {
-                OwnedParentMode::AllDefault => {
-                    if all_leaves && !ctx.has_field_callbacks {
-                        return StepResult::Ready(execute_all_leaf_fields_typed(
-                            ctx,
-                            object_type,
-                            &mut parent_arc,
-                            collected,
-                            path,
-                        ));
-                    }
-                    return execute_compiled_fields_typed::<false>(
-                        ctx,
-                        object_type,
-                        parent_arc,
-                        collected,
-                        path,
-                        local,
-                    );
-                }
-                OwnedParentMode::AllDefaultWithTypename => {
-                    return execute_compiled_fields_typed::<true>(
-                        ctx,
-                        object_type,
-                        parent_arc,
-                        collected,
-                        path,
-                        local,
-                    );
-                }
-                OwnedParentMode::HybridCustomAndDefault if !ctx.has_field_hooks => {
-                    return execute_compiled_fields_hybrid_typed(
-                        ctx,
-                        object_type,
-                        parent_arc,
-                        collected,
-                        path,
-                        local,
-                    );
-                }
-                OwnedParentMode::BorrowedOnly | OwnedParentMode::HybridCustomAndDefault => {
-                    return execute_compiled_fields_borrowed(
-                        ctx,
-                        object_type,
-                        &Value::Typed(parent_arc),
-                        collected,
-                        path,
-                        local,
-                        false,
-                    );
-                }
-            }
+        } else if let ValueInput::Owned(Value::Typed(parent_arc)) = parent_value {
+            return execute_compiled_fields_typed_dispatch(
+                ctx,
+                object_type,
+                parent_arc,
+                collected,
+                mode,
+                all_leaves,
+                path,
+                local,
+            );
         } else if let ValueInput::Owned(Value::Object(parent_map)) = parent_value {
             match mode {
                 OwnedParentMode::AllDefault => {
@@ -4750,6 +4708,72 @@ fn execute_all_leaf_fields_owned<'a>(
         return Err(NullBubble);
     }
     Ok(Value::Object(OrderedMap::from_unique_entries(raw)))
+}
+
+/// Out-of-line dispatch for owned [`Value::Typed`] parents so the recursive
+/// [`execute_compiled_fields_step`] frame stays compact in debug builds.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn execute_compiled_fields_typed_dispatch<'a>(
+    ctx: &'a ExecCtx<'a>,
+    object_type: &'a ObjectType,
+    mut parent_arc: Arc<dyn TypedObject>,
+    collected: &[CollectedField<'a>],
+    mode: OwnedParentMode,
+    all_leaves: bool,
+    path: &mut ExecPath<'_, '_, 'a>,
+    local: &LocalContext,
+) -> StepResult<'a, Result<Value, NullBubble>> {
+    match mode {
+        OwnedParentMode::AllDefault => {
+            if all_leaves && !ctx.has_field_callbacks {
+                return StepResult::Ready(execute_all_leaf_fields_typed(
+                    ctx,
+                    object_type,
+                    &mut parent_arc,
+                    collected,
+                    path,
+                ));
+            }
+            execute_compiled_fields_typed::<false>(
+                ctx,
+                object_type,
+                parent_arc,
+                collected,
+                path,
+                local,
+            )
+        }
+        OwnedParentMode::AllDefaultWithTypename => execute_compiled_fields_typed::<true>(
+            ctx,
+            object_type,
+            parent_arc,
+            collected,
+            path,
+            local,
+        ),
+        OwnedParentMode::HybridCustomAndDefault if !ctx.has_field_hooks => {
+            execute_compiled_fields_hybrid_typed(
+                ctx,
+                object_type,
+                parent_arc,
+                collected,
+                path,
+                local,
+            )
+        }
+        OwnedParentMode::BorrowedOnly | OwnedParentMode::HybridCustomAndDefault => {
+            execute_compiled_fields_borrowed(
+                ctx,
+                object_type,
+                &Value::Typed(parent_arc),
+                collected,
+                path,
+                local,
+                false,
+            )
+        }
+    }
 }
 
 /// Access to a [`TypedObject`] after checking `Arc::get_mut` once: moves
@@ -6407,82 +6431,27 @@ fn execute_field_step<'a>(
 
         // Fallback for custom `FieldResolver` implementations whose `resolve()` future
         // may borrow from `ResolveContext` (e.g. `parent`, `arguments`, `path`).
-        let owned_parent = parent_value.clone();
-        let owned_local = local.clone();
-        let owned_path = p_cow.into_owned();
-        let saved_path = path.to_saved();
-        let owned_nodes = cf.nodes.clone_ref();
-        let named_return_type = cf.named_return_type;
-        let child_selection = cf.child_selection.clone();
-        return FieldStep::PendingFuture(Box::pin(async move {
-            let rctx = ResolveContext {
-                schema: ctx.schema,
-                parent: &owned_parent,
-                parent_type,
-                field_def,
-                field_node: owned_nodes.first(),
-                field_nodes: owned_nodes.as_slice(),
-                arguments: &EMPTY_ARGS,
-                variables: ctx.variables,
-                path: &owned_path,
-                data: ctx.data,
-                local_context: &owned_local,
-                operation: ctx.operation,
-                fragments: ctx.fragments,
-                errors: &ctx.errors,
-            };
-            let resolved = match resolver.resolve_taking_args(rctx, arguments) {
-                Ok(ResolveFuture::Ready(res)) => res,
-                Ok(ResolveFuture::Pending(fut)) => fut.await,
-                Err(arguments) => {
-                    let rctx = ResolveContext {
-                        schema: ctx.schema,
-                        parent: &owned_parent,
-                        parent_type,
-                        field_def,
-                        field_node: owned_nodes.first(),
-                        field_nodes: owned_nodes.as_slice(),
-                        arguments: &arguments,
-                        variables: ctx.variables,
-                        path: &owned_path,
-                        data: ctx.data,
-                        local_context: &owned_local,
-                        operation: ctx.operation,
-                        fragments: ctx.fragments,
-                        errors: &ctx.errors,
-                    };
-                    match resolver.resolve(rctx) {
-                        ResolveFuture::Ready(res) => res,
-                        ResolveFuture::Pending(fut) => fut.await,
-                    }
-                }
-            };
-            finish_resolved_saved_async(
-                ctx,
-                parent_type,
-                field_def,
-                response_name,
-                field_name,
-                owned_nodes,
-                named_return_type,
-                child_selection.as_deref(),
-                saved_path,
-                &owned_local,
-                inst_states,
-                resolved,
-            )
-            .await
-        }));
+        // Kept out-of-line so its `async move` state machine does not bloat
+        // `execute_field_step`'s stack frame on deep recursive queries in debug builds.
+        return execute_field_step_borrowed_async_fallback(
+            ctx,
+            parent_type,
+            parent_value,
+            field_def,
+            cf,
+            resolver,
+            arguments,
+            p_cow,
+            path,
+            local,
+            inst_states,
+        );
     }
 
     // 3. Default property resolver (zero-clone borrowed lookup!).
     let value_input = match parent_value {
         Value::Object(map) => ValueInput::Borrowed(map.get(field_name).unwrap_or(&NULL_VALUE)),
-        Value::Typed(obj) => match obj.field(field_name) {
-            None | Some(ObjectField::Null) => ValueInput::Borrowed(&NULL_VALUE),
-            Some(ObjectField::Value(v)) => ValueInput::Borrowed(v),
-            Some(other) => ValueInput::Owned(other.into_value()),
-        },
+        Value::Typed(obj) => typed_default_field(obj.as_ref(), field_name),
         _ => ValueInput::Borrowed(&NULL_VALUE),
     };
     let local_tree =
@@ -6499,6 +6468,100 @@ fn execute_field_step<'a>(
     ) {
         StepResult::Ready(o) => FieldStep::Ready(o),
         StepResult::Pending(f) => FieldStep::PendingFuture(f),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn execute_field_step_borrowed_async_fallback<'a>(
+    ctx: &'a ExecCtx<'a>,
+    parent_type: &'a ObjectType,
+    parent_value: &Value,
+    field_def: &'a FieldDef,
+    cf: &CollectedField<'a>,
+    resolver: &'a Arc<dyn FieldResolver>,
+    arguments: OrderedMap<String, Value>,
+    p_cow: std::borrow::Cow<'_, [PathSegment]>,
+    path: &ExecPath<'_, '_, 'a>,
+    local: &LocalContext,
+    inst_states: InstStates,
+) -> FieldStep<'a> {
+    let response_name = cf.response_name;
+    let field_name = cf.field_name;
+    let owned_parent = parent_value.clone();
+    let owned_local = local.clone();
+    let owned_path = p_cow.into_owned();
+    let saved_path = path.to_saved();
+    let owned_nodes = cf.nodes.clone_ref();
+    let named_return_type = cf.named_return_type;
+    let child_selection = cf.child_selection.clone();
+    FieldStep::PendingFuture(Box::pin(async move {
+        let rctx = ResolveContext {
+            schema: ctx.schema,
+            parent: &owned_parent,
+            parent_type,
+            field_def,
+            field_node: owned_nodes.first(),
+            field_nodes: owned_nodes.as_slice(),
+            arguments: &EMPTY_ARGS,
+            variables: ctx.variables,
+            path: &owned_path,
+            data: ctx.data,
+            local_context: &owned_local,
+            operation: ctx.operation,
+            fragments: ctx.fragments,
+            errors: &ctx.errors,
+        };
+        let outcome = match resolver.resolve_taking_args(rctx, arguments) {
+            Ok(ResolveFuture::Ready(res)) => res,
+            Ok(ResolveFuture::Pending(fut)) => fut.await,
+            Err(arguments) => {
+                let rctx = ResolveContext {
+                    schema: ctx.schema,
+                    parent: &owned_parent,
+                    parent_type,
+                    field_def,
+                    field_node: owned_nodes.first(),
+                    field_nodes: owned_nodes.as_slice(),
+                    arguments: &arguments,
+                    variables: ctx.variables,
+                    path: &owned_path,
+                    data: ctx.data,
+                    local_context: &owned_local,
+                    operation: ctx.operation,
+                    fragments: ctx.fragments,
+                    errors: &ctx.errors,
+                };
+                match resolver.resolve(rctx) {
+                    ResolveFuture::Ready(res) => res,
+                    ResolveFuture::Pending(fut) => fut.await,
+                }
+            }
+        };
+        finish_resolved_saved_async(
+            ctx,
+            parent_type,
+            field_def,
+            response_name,
+            field_name,
+            owned_nodes,
+            named_return_type,
+            child_selection.as_deref(),
+            saved_path,
+            &owned_local,
+            inst_states,
+            outcome,
+        )
+        .await
+    }))
+}
+
+#[inline(never)]
+fn typed_default_field<'p>(obj: &'p dyn TypedObject, field_name: &str) -> ValueInput<'p> {
+    match obj.field(field_name) {
+        None | Some(ObjectField::Null) => ValueInput::Borrowed(&NULL_VALUE),
+        Some(ObjectField::Value(v)) => ValueInput::Borrowed(v),
+        Some(other) => ValueInput::Owned(other.into_value()),
     }
 }
 

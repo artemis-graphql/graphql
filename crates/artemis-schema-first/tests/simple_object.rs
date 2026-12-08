@@ -7,9 +7,9 @@
 //!   that are neither `IntoValue` nor `Clone`) never reaching GraphQL
 //!   responses;
 //! - typed parent accessors (`#[parent] p: &T`, `Arc<T>`, owned `T` in sync
-//!   and async resolvers; `ctx.parent_typed::<T>()` and `ctx.parent_arc::<T>()`
-//!   in closures), alongside `#[parent("field")]`, `ctx.parent_as`, and
-//!   `ctx.parent_ref`;
+//!   and async resolvers; `ctx.parent::<T>()` and `ctx.parent_arc::<T>()`
+//!   in closures), alongside `#[parent("field")]`, `ctx.parent_field`, and
+//!   `ctx.parent_field_ref`;
 //! - precedence when a struct field also has a registered field resolver;
 //! - nested `SimpleObject`s, enums, custom scalars, interfaces/unions,
 //!   renames, and federation `_entities`.
@@ -485,8 +485,8 @@ fn macro_server() -> Server {
         .sdl(SDL)
         .incremental_delivery(true)
         .expose_internal_errors(true)
-        .batch_loader(ProductLoader)
-        .batch_loader(WarehouseLoader)
+        .loader(ProductLoader)
+        .loader(WarehouseLoader)
         .register((Timestamp::register_scalar, MacroApi))
         .build()
         .expect("macro server")
@@ -501,8 +501,8 @@ fn closure_server() -> Server {
         .sdl(SDL)
         .incremental_delivery(true)
         .expose_internal_errors(true)
-        .batch_loader(ProductLoader)
-        .batch_loader(WarehouseLoader)
+        .loader(ProductLoader)
+        .loader(WarehouseLoader)
         .register(Timestamp::register_scalar)
         .query("product", |ctx| {
             let loader = ctx.loader::<ProductLoader>()?;
@@ -579,7 +579,7 @@ fn closure_server() -> Server {
             Ok(iter(vec![sample_product("ev1"), sample_product("ev2")]))
         })
         .resolver("Product", "badge", |ctx| {
-            let p = ctx.parent_typed::<Product>()?;
+            let p = ctx.parent::<Product>()?;
             Ok(format!("{}:{}", p.sku, p.internal_rank))
         })
         .resolver("Product", "warehouse", |ctx| {
@@ -593,7 +593,7 @@ fn closure_server() -> Server {
             })
         })
         .resolver("Product", "ownedLabel", |ctx| {
-            let p = ctx.parent_typed::<Product>()?;
+            let p = ctx.parent::<Product>()?;
             Ok(format!("owned:{}", p.sku))
         })
         .resolver("Product", "arcLabel", |ctx| {
@@ -604,20 +604,20 @@ fn closure_server() -> Server {
             })
         })
         .resolver("Product", "legacyFieldRead", |ctx| {
-            // Exercise both `parent_ref` and `parent_as` on a `Value::Typed` parent.
-            let borrowed = ctx.parent_ref::<&str>("name")?;
-            let owned = ctx.parent_as::<String>("name")?;
+            // Exercise both `parent_field_ref` and `parent_field` on a `Value::Typed` parent.
+            let borrowed = ctx.parent_field_ref::<&str>("name")?;
+            let owned = ctx.parent_field::<String>("name")?;
             assert_eq!(borrowed, owned);
             Ok(format!("legacy:{borrowed}"))
         })
         .resolver("Product", "localNote", |ctx| {
-            let p = ctx.parent_typed::<Product>()?;
+            let p = ctx.parent::<Product>()?;
             let lc: LocalContext = ctx.local_context().clone();
             let note = lc.get::<LocalTag>().map_or("none", |t| t.0.as_str());
             Ok(format!("{}:{note}", p.sku))
         })
         .resolver("Tag", "computed", |ctx| {
-            let tag = ctx.parent_typed::<Tag>()?;
+            let tag = ctx.parent::<Tag>()?;
             Ok(format!("{}#{}", tag.label, tag.weight))
         })
         .resolver("NonCloneItem", "secretHits", |ctx| {
@@ -631,15 +631,15 @@ fn closure_server() -> Server {
             })
         })
         .resolver("Overridden", "name", |ctx| {
-            let item = ctx.parent_typed::<Overridden>()?;
+            let item = ctx.parent::<Overridden>()?;
             Ok(format!("{}:{}", item.prefix, item.name))
         })
         .resolver("Overridden", "rawAndDecorated", |ctx| {
-            let item = ctx.parent_typed::<Overridden>()?;
+            let item = ctx.parent::<Overridden>()?;
             Ok(format!("raw={}", item.name))
         })
         .resolver("WrongParentHost", "bad", |ctx| {
-            let wrong = ctx.parent_typed::<Product>()?;
+            let wrong = ctx.parent::<Product>()?;
             Ok(wrong.sku.clone())
         })
         .entity_loader::<ProductLoader>("Product", |rep| {

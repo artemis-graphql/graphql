@@ -41,7 +41,7 @@ let server = Server::builder()
         type Query { books: [Book!]! }
         type Book { title: String! author: String! }
     "#)
-    .batch_loader(AuthorLoader(Arc::clone(&batches)))
+    .loader(AuthorLoader(Arc::clone(&batches)))
     .query("books", |_| {
         Ok((1..=4_i64)
             .map(|i| Value::object([("title", Value::from(format!("Book {i}"))), ("authorId", Value::Int(i % 2))]))
@@ -49,7 +49,7 @@ let server = Server::builder()
     })
     .resolver("Book", "author", |ctx| {
         let loader = ctx.loader::<AuthorLoader>()?;
-        let id = ctx.parent_as::<i64>("authorId")?;
+        let id = ctx.parent_field::<i64>("authorId")?;
         Ok(async move { Ok(loader.load(id).await?.unwrap_or_default()) })
     })
     .build()
@@ -60,9 +60,9 @@ Tester::new(server).execute_blocking("{ books { author } }").assert_ok();
 assert_eq!(batches.load(Ordering::SeqCst), 1);
 ```
 
-- `batch_loader` registers a cloneable loader. `batch_loader_with_config`
-  also sets a `LoaderConfig` (maximum batch size, caching). `loader` and
-  `loader_named` take a factory. `loader_with_context` builds the loader
+- `loader` registers a cloneable loader. `loader_with_config`
+  also sets a `LoaderConfig` (maximum batch size, caching). `loader_factory` and
+  `loader_factory_named` take a factory. `loader_factory_with_context` builds the loader
   from request data, for example the caller's credentials.
 - `ctx.loader::<L>()` gets this request's loader.
 - `entity_loader` serves federation `_entities` through a loader, so

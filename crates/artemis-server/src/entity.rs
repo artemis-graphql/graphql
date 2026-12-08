@@ -194,7 +194,7 @@ where
 /// An async per-representation entity resolver whose future may borrow `&self`
 /// and [`EntityCtx`].
 ///
-/// Register with [`crate::ServerBuilder::entity_resolver`]. All representations
+/// Register with [`crate::ServerBuilder::entity_impl`]. All representations
 /// in a batch run concurrently inside one batch wave so their dataloader loads
 /// share a single dispatch, and implementations can be written as `async fn`
 /// without boxing or hoisting context lookups.

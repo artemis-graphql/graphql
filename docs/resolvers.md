@@ -18,8 +18,8 @@ three answer every request identically.
 A resolver is a closure over a `Ctx`. Return domain structs deriving
 `SimpleObject` (with `#[graphql(internal)]` for Rust-only fields that child
 resolvers need without exposing them in the schema) and read the typed parent
-with `ctx.parent_typed::<T>()` (or `ctx.parent_arc::<T>()` to carry it into an
-`async move` block). Dynamic `Value::object` and `ctx.parent_as` remain
+with `ctx.parent::<T>()` (or `ctx.parent_arc::<T>()` to carry it into an
+`async move` block). Dynamic `Value::object` and `ctx.parent_field` remain
 available as an escape hatch:
 
 ```rust
@@ -49,10 +49,10 @@ let server = Server::builder()
     })
     // A field resolver reads its typed parent (including internal fields).
     .resolver("Product", "price", |ctx| {
-        let cents = ctx.parent_typed::<Product>()?.cents;
+        let cents = ctx.parent::<Product>()?.cents;
         let with_tax: bool = ctx.arg("withTax")?;
         let cents = if with_tax { cents * 120 / 100 } else { cents };
-        let catalog = ctx.try_data::<Catalog>()?;
+        let catalog = ctx.data::<Catalog>()?;
         Ok(format!("{}.{:02} {}", cents / 100, cents % 100, catalog.currency))
     })
     .build()
@@ -68,20 +68,20 @@ Tester::new(server)
   fallible-setup async closure (`|ctx| { let x = ctx.arg("x")?; Ok(async move { ... }) }`),
   or (on a list field) a `Stream` of items for `@stream` and list collection.
   For trait-based resolvers whose futures borrow `&self` and `&Ctx<'_>` across
-  `.await`, use `field_resolver` (`AsyncResolver`, `DetachedAsyncResolver`, or
+  `.await`, use `resolver_impl` (`AsyncResolver`, `DetachedAsyncResolver`, or
   `artemis_core::FieldResolver`).
 - Output structs deriving `SimpleObject` implement `TypedObject` and
   `IntoValue`: the executor carries the struct directly as `Value::Typed`
   without allocating an intermediate `Value::Object` map, reads visible fields
   directly (moving them when unshared), and downcasts the parent in O(1) for
-  `ctx.parent_typed::<T>()` and `ctx.parent_arc::<T>()`. If a field resolver
+  `ctx.parent::<T>()` and `ctx.parent_arc::<T>()`. If a field resolver
   is registered for a field that the struct also has, the registered resolver
   takes precedence while still seeing the struct's original field via
-  `ctx.parent_typed::<T>()`.
+  `ctx.parent::<T>()`.
 - Other values convert through `IntoValue` (results) and `FromValue` /
-  `FromValueRef` (arguments and dynamic `ctx.parent_as` / `ctx.parent_ref`
-  lookups). These are implemented for the scalars, `Option`, `Vec`, `Value`
-  and `OrderedMap`, and derived by the macros.
+  `FromValueRef` (arguments and dynamic `ctx.parent_field` /
+  `ctx.parent_field_ref` lookups). These are implemented for the scalars,
+  `Option`, `Vec`, `Value` and `OrderedMap`, and derived by the macros.
 - `Registration` groups registrations. `ServerBuilder::register` applies
   them.
 - Request data is attached per request with `Request::data` (a transport's
@@ -92,7 +92,7 @@ Tester::new(server)
 When a parent field computes contextual state that only applies to its own
 subtree (such as a resolved tenant, locale, currency, or authorization scope)
 without polluting sibling fields, return `WithLocal<T>` and read it in
-descendant resolvers via `ctx.local::<T>()` / `ctx.try_local::<T>()` (or
+descendant resolvers via `ctx.local::<T>()` / `ctx.local_opt::<T>()` (or
 `#[local]` in macros):
 
 ```rust

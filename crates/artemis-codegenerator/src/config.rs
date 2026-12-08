@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// value — what resolvers return and what parsed arguments contain. The
 /// optional [`coercion`](ScalarType::coercion) converts between the
 /// internal value and the wire format; the generated registration
-/// registers it with `ServerBuilder::scalar_fn`. Without one, values pass
+/// registers it with `ServerBuilder::scalar`. Without one, values pass
 /// through unchanged (as for any custom scalar `artemis-server` has no
 /// implementation for).
 ///
@@ -61,7 +61,7 @@ impl ScalarType {
     /// Register the scalar's wire coercion: paths to two functions
     /// `fn(&Value) -> Result<Value, artemis_server::Error>`, `serialize`
     /// (internal value to wire value) and `parse` (client input to
-    /// internal value), passed to `ServerBuilder::scalar_fn`.
+    /// internal value), passed to `ServerBuilder::scalar`.
     ///
     /// ```
     /// use artemis_codegenerator::{Config, Generator, ScalarType};
@@ -73,7 +73,7 @@ impl ScalarType {
     ///     .config(Config::new().scalar("DateTime", datetime))
     ///     .render()?;
     /// assert!(code.contains(
-    ///     r#".scalar_fn("DateTime", crate::datetime::serialize, crate::datetime::parse)"#
+    ///     r#".scalar("DateTime", crate::datetime::serialize, crate::datetime::parse)"#
     /// ));
     /// # Ok::<(), artemis_codegenerator::CodegenError>(())
     /// ```
@@ -421,7 +421,7 @@ impl Config {
     /// method setting the stream up (returning
     /// `impl Future<Output = Result<EventStream<Item>, Error>> + Send`,
     /// implemented as `async fn`), registered with
-    /// `ServerBuilder::list_stream_resolver`.
+    /// `ServerBuilder::list_stream_impl`.
     ///
     /// ```
     /// use artemis_codegenerator::{Config, Generator};
@@ -433,7 +433,7 @@ impl Config {
     /// assert!(code.contains(
     ///     "-> impl Future<Output = Result<EventStream<Option<String>>, Error>> + Send;"
     /// ));
-    /// assert!(code.contains(r#".list_stream_resolver("User", "posts", "#));
+    /// assert!(code.contains(r#".list_stream_impl("User", "posts", "#));
     /// # Ok::<(), artemis_codegenerator::CodegenError>(())
     /// ```
     pub fn list_stream_async(mut self, coordinate: impl Into<String>) -> Self {
@@ -483,7 +483,7 @@ impl Config {
 
     /// Like [`subscription_event`](Config::subscription_event), with an
     /// async event method (implemented as `async fn`, registered with
-    /// `ServerBuilder::subscription_event_resolver`).
+    /// `ServerBuilder::subscription_event_impl`).
     pub fn subscription_event_async(
         mut self,
         coordinate: impl Into<String>,
@@ -500,7 +500,7 @@ impl Config {
     }
 
     /// Make the reference resolver of entity `type_name` async (implemented as
-    /// `async fn`, registered with `ServerBuilder::entity_resolver`).
+    /// `async fn`, registered with `ServerBuilder::entity_impl`).
     ///
     /// ```
     /// use artemis_codegenerator::{Config, Generator};

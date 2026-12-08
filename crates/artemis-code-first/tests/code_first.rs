@@ -453,7 +453,7 @@ async fn federation_directives_and_entities() {
     );
 
     let server = Server::builder()
-        .batch_loader(ItemLoader(Arc::new(map)))
+        .loader(ItemLoader(Arc::new(map)))
         .register(schema)
         .build()
         .expect("valid federated server");

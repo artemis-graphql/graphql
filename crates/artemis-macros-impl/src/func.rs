@@ -9,11 +9,11 @@
 //! |---|---|---|
 //! | `name: T` (no attribute), `#[arg("gqlName")]` | GraphQL argument | `ctx.arg::<T>("name")` |
 //! | `name: T` in `#[entity]`, `#[key("field")]` | representation field | `input_field::<T>(rep.fields(), ..)` |
-//! | `#[data] x: &T` / `Option<&T>` / `Arc<T>` / `Option<Arc<T>>` / `T` / `Option<T>` | app or request data | `ctx.try_data` / `data` / `data_arc` / `.cloned()` |
-//! | `#[local] x: &T` / `Option<&T>` / `Arc<T>` / `Option<Arc<T>>` / `T` / `Option<T>` | subtree local context | `ctx.try_local` / `local` / `local_arc` / `.cloned()` |
+//! | `#[data] x: &T` / `Option<&T>` / `Arc<T>` / `Option<Arc<T>>` / `T` / `Option<T>` | app or request data | `ctx.data` / `data_opt` / `data_arc` / `.cloned()` |
+//! | `#[local] x: &T` / `Option<&T>` / `Arc<T>` / `Option<Arc<T>>` / `T` / `Option<T>` | subtree local context | `ctx.local` / `local_opt` / `local_arc` / `.cloned()` |
 //! | `local: &LocalContext` / `LocalContext` (with or without `#[local]`) | the local context map | `ctx.local_context()` / `.clone()` |
 //! | `x: DataLoader<L>`, `#[loader("name")]` | this request's dataloader | `ctx.loader::<L>()` |
-//! | `#[parent] p: &T` / `Arc<T>` / `T` / `&Value` / `Value`, `#[parent("field")] f: T` | the typed parent / raw parent value / one of its fields | `ctx.parent_typed` / `parent_arc` / `parent` / `parent_as` |
+//! | `#[parent] p: &T` / `Arc<T>` / `T` / `&Value` / `Value`, `#[parent("field")] f: T` | the typed parent / raw parent value / one of its fields | `ctx.parent` / `parent_arc` / `parent_value` / `parent_field` |
 //! | `ctx: &Ctx<'_>` / `Ctx<'_>`, `ctx: EntityCtx<'_>` | the context itself | — |
 //! | `rep: Representation`, `reps: Vec<Representation>` | the raw representation(s) | — |
 
@@ -270,7 +270,7 @@ pub(crate) struct Func<'a> {
     pub(crate) is_async: bool,
     pub(crate) receiver: bool,
     /// When `true`, `&self` is borrowed (sync) or `Arc`-cloned (async) from
-    /// `ctx.parent()` via `parent_typed` / `parent_arc` (used by
+    /// `ctx.parent::<Self>()` / `ctx.parent_arc::<Self>()` (used by
     /// `artemis-code-first`'s `#[object(complex)]` on `SimpleObject`s).
     pub(crate) parent_receiver: bool,
     pub(crate) params: Vec<Param<'a>>,
@@ -1234,8 +1234,8 @@ fn emit_extraction_expr(
             }
         },
         Role::Data(d) => match *d {
-            Data::Ref(t) => emit_method_turbo1_empty(out, ctx, "try_data", t, empty, span),
-            Data::OptRef(t) => emit_method_turbo1_empty(out, ctx, "data", t, empty, span),
+            Data::Ref(t) => emit_method_turbo1_empty(out, ctx, "data", t, empty, span),
+            Data::OptRef(t) => emit_method_turbo1_empty(out, ctx, "data_opt", t, empty, span),
             Data::Arc(t) => emit_method_turbo1_empty(out, ctx, "data_arc", t, empty, span),
             Data::OptArc(t) => {
                 emit_method_turbo1_empty(out, ctx, "data_arc", t, empty, span);
@@ -1245,7 +1245,7 @@ fn emit_extraction_expr(
             }
             Data::Owned(t) => {
                 let cs = Span::call_site();
-                emit_method_turbo1_empty(out, ctx, "try_data", t, empty, span);
+                emit_method_turbo1_empty(out, ctx, "data", t, empty, span);
                 emit::punct(out, '.', Spacing::Alone, cs);
                 emit::ident(out, "map", cs);
                 emit::group(out, Delimiter::Parenthesis, cs, |a| {
@@ -1253,15 +1253,15 @@ fn emit_extraction_expr(
                 });
             }
             Data::OptOwned(t) => {
-                emit_method_turbo1_empty(out, ctx, "data", t, empty, span);
+                emit_method_turbo1_empty(out, ctx, "data_opt", t, empty, span);
                 emit::punct(out, '.', Spacing::Alone, span);
                 emit::ident(out, "cloned", span);
                 emit::empty_parens(out, empty, span);
             }
         },
         Role::Local(d) => match *d {
-            Data::Ref(t) => emit_method_turbo1_empty(out, ctx, "try_local", t, empty, span),
-            Data::OptRef(t) => emit_method_turbo1_empty(out, ctx, "local", t, empty, span),
+            Data::Ref(t) => emit_method_turbo1_empty(out, ctx, "local", t, empty, span),
+            Data::OptRef(t) => emit_method_turbo1_empty(out, ctx, "local_opt", t, empty, span),
             Data::Arc(t) => emit_method_turbo1_empty(out, ctx, "local_arc", t, empty, span),
             Data::OptArc(t) => {
                 emit::ident(out, ctx, span);
@@ -1278,7 +1278,7 @@ fn emit_extraction_expr(
             }
             Data::Owned(t) => {
                 let cs = Span::call_site();
-                emit_method_turbo1_empty(out, ctx, "try_local", t, empty, span);
+                emit_method_turbo1_empty(out, ctx, "local", t, empty, span);
                 emit::punct(out, '.', Spacing::Alone, cs);
                 emit::ident(out, "map", cs);
                 emit::group(out, Delimiter::Parenthesis, cs, |a| {
@@ -1286,7 +1286,7 @@ fn emit_extraction_expr(
                 });
             }
             Data::OptOwned(t) => {
-                emit_method_turbo1_empty(out, ctx, "local", t, empty, span);
+                emit_method_turbo1_empty(out, ctx, "local_opt", t, empty, span);
                 emit::punct(out, '.', Spacing::Alone, span);
                 emit::ident(out, "cloned", span);
                 emit::empty_parens(out, empty, span);
@@ -1333,7 +1333,7 @@ fn emit_extraction_expr(
             }
         }
         Role::Parent { field: Some(f) } => {
-            emit_method_turbo1(out, ctx, "parent_as", ty, span, |a| {
+            emit_method_turbo1(out, ctx, "parent_field", ty, span, |a| {
                 f.to_tokens(a);
             });
         }
@@ -1343,19 +1343,19 @@ fn emit_extraction_expr(
                 if is_named(inner, "Value") {
                     emit::ident(out, ctx, cs);
                     emit::punct(out, '.', Spacing::Alone, cs);
-                    emit::ident(out, "parent", cs);
+                    emit::ident(out, "parent_value", cs);
                     emit::empty_parens(out, empty, cs);
                 } else if f_is_async {
                     emit_method_turbo1_empty(out, ctx, "parent_arc", inner, empty, span);
                 } else {
-                    emit_method_turbo1_empty(out, ctx, "parent_typed", inner, empty, span);
+                    emit_method_turbo1_empty(out, ctx, "parent", inner, empty, span);
                 }
             } else if is_named(ty, "Value") {
                 emit::path(out, &["core", "clone", "Clone", "clone"], cs);
                 emit::group(out, Delimiter::Parenthesis, cs, |a| {
                     emit::ident(a, ctx, cs);
                     emit::punct(a, '.', Spacing::Alone, cs);
-                    emit::ident(a, "parent", cs);
+                    emit::ident(a, "parent_value", cs);
                     emit::empty_parens(a, empty, cs);
                 });
             } else if let Some(inner) = unwrap_named(ty, "Arc") {
@@ -1421,15 +1421,7 @@ fn emit_pre(
         emit::punct(out, '=', Spacing::Alone, cs);
         emit::ident(out, ctx, cs);
         emit::punct(out, '.', Spacing::Alone, cs);
-        emit::ident(
-            out,
-            if f.is_async {
-                "parent_arc"
-            } else {
-                "parent_typed"
-            },
-            cs,
-        );
+        emit::ident(out, if f.is_async { "parent_arc" } else { "parent" }, cs);
         emit::colon2(out, cs);
         emit::punct(out, '<', Spacing::Alone, cs);
         emit::ident(out, "Self", cs);
@@ -1623,15 +1615,7 @@ fn emit_pre_collapsed(g: &Gen<'_>, f: &Func<'_>, ctx: &str, rep: &str, out: &mut
                     if f.parent_receiver {
                         emit::ident(tup, ctx, cs);
                         emit::punct(tup, '.', Spacing::Alone, cs);
-                        emit::ident(
-                            tup,
-                            if f.is_async {
-                                "parent_arc"
-                            } else {
-                                "parent_typed"
-                            },
-                            cs,
-                        );
+                        emit::ident(tup, if f.is_async { "parent_arc" } else { "parent" }, cs);
                         emit::colon2(tup, cs);
                         emit::punct(tup, '<', Spacing::Alone, cs);
                         emit::ident(tup, "Self", cs);

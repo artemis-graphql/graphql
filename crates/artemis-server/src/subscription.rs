@@ -159,8 +159,8 @@ where
 /// An async stream-producing resolver (for subscriptions or async lists) whose
 /// setup future may borrow `&self` and [`Ctx`].
 ///
-/// Register with [`crate::ServerBuilder::subscription_resolver`] or
-/// [`crate::ServerBuilder::list_stream_resolver`]. Because the setup future can
+/// Register with [`crate::ServerBuilder::subscription_impl`] or
+/// [`crate::ServerBuilder::list_stream_impl`]. Because the setup future can
 /// borrow `&Ctx` across `.await`, implementations can be written as `async fn`
 /// without boxing the future or hoisting context lookups.
 pub trait AsyncStreamResolver: Send + Sync + 'static {

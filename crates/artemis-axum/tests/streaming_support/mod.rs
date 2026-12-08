@@ -178,7 +178,7 @@ pub fn server() -> (Server, Arc<Probe>) {
     let server = Server::builder()
         .sdl(SDL)
         .query("hello", |_| Ok("world"))
-        .query("me", |ctx| Ok(ctx.data::<User>().map(|u| u.0.clone())))
+        .query("me", |ctx| Ok(ctx.data_opt::<User>().map(|u| u.0.clone())))
         .mutation("incr", |ctx| Ok(ctx.arg::<i64>("by")? + 1))
         .subscription("count", {
             let probe = Arc::clone(&probe);
@@ -227,7 +227,7 @@ pub fn server() -> (Server, Arc<Probe>) {
             move |_| Ok(Tracked::new(Panics, &probe, false))
         })
         .subscription("me", |ctx| {
-            let user = ctx.data::<User>().map(|u| u.0.clone());
+            let user = ctx.data_opt::<User>().map(|u| u.0.clone());
             Ok(artemis_server::stream::iter([user]))
         })
         .subscription("late", |ctx| {

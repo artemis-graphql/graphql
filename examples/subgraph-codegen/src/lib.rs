@@ -35,7 +35,7 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use artemis_axum::ws::Shutdown;
+use artemis_axum::Shutdown;
 use artemis_server::{
     Ctx, EntityCtx, Error, EventStream, FromValue, IntoValue, Server, Value, codes,
 };
@@ -111,7 +111,7 @@ impl schema::QueryResolvers for InventoryResolvers {
                     .with_code(codes::BAD_USER_INPUT)
             })?,
         };
-        let inventory = ctx.try_data::<Inventory>()?;
+        let inventory = ctx.data::<Inventory>()?;
         let products = inventory.list(first, args.updated_since.map(|d| d.0));
         let items: Vec<_> = products.iter().map(|p| Ok(product(p))).collect();
         Ok(Box::pin(artemis_server::stream::iter(items)))
@@ -119,21 +119,21 @@ impl schema::QueryResolvers for InventoryResolvers {
 
     fn me(&self, ctx: &Ctx<'_>) -> Result<Option<schema::Viewer>, Error> {
         Ok(ctx
-            .data::<Viewer>()
+            .data_opt::<Viewer>()
             .map(|v| schema::Viewer { id: v.id.clone() }))
     }
 }
 
 impl schema::MutationResolvers for InventoryResolvers {
     fn restock(&self, ctx: &Ctx<'_>, args: MutationRestockArgs) -> Result<Product, Error> {
-        if ctx.data::<Viewer>().is_none() {
+        if ctx.data_opt::<Viewer>().is_none() {
             return Err(
                 Error::new(format!("restocking requires the {USER_HEADER} header"))
                     .with_code(codes::UNAUTHENTICATED),
             );
         }
         let record = ctx
-            .try_data::<Inventory>()?
+            .data::<Inventory>()?
             .restock(&args.sku, i64::from(args.quantity))?;
         Ok(product(&record))
     }
@@ -147,7 +147,7 @@ impl schema::SubscriptionResolvers for InventoryResolvers {
         args: SubscriptionStockChangedArgs,
     ) -> Result<EventStream<Product>, Error> {
         let changes = ctx
-            .try_data::<Inventory>()?
+            .data::<Inventory>()?
             .stock_changes(args.sku, |record| Ok(product(record)));
         Ok(Box::pin(changes))
     }
@@ -195,8 +195,8 @@ pub fn server(inventory: &Arc<Inventory>) -> Result<Server, artemis_server::Buil
         // `@defer` / `@stream`: multipart over HTTP, payloads over SSE and WS.
         .incremental_delivery(true)
         .app_data_arc(Arc::clone(inventory))
-        .batch_loader(ProductLoader(Arc::clone(inventory)))
-        .batch_loader(WarehouseLoader(Arc::clone(inventory)))
+        .loader(ProductLoader(Arc::clone(inventory)))
+        .loader(WarehouseLoader(Arc::clone(inventory)))
         .map_error::<InventoryError>()
         .register(schema::register(InventoryResolvers))
         .build()

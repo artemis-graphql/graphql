@@ -161,7 +161,7 @@ static NULL_VALUE: Value = Value::Null;
 ///
 /// Mirrors [`FromValue`] for borrowed types (`&'a str`, `&'a Value`,
 /// `&'a [Value]`, `&'a OrderedMap<String, Value>`, and `Option<T>` wrapping
-/// any of them), used by [`input_field_ref`], [`crate::Ctx::parent_ref`] and
+/// any of them), used by [`input_field_ref`], [`crate::Ctx::parent_field_ref`] and
 /// [`crate::Ctx::arg_ref`].
 pub trait FromValueRef<'a>: Sized {
     /// Borrow `Self` from `value` (possibly `Value::Null`).

@@ -186,9 +186,9 @@
 //! | Parameter | Receives |
 //! |---|---|
 //! | `name: T` | GraphQL argument `name` (camelCased), converted with `FromValue`; `#[arg("gqlName")]` renames it |
-//! | `#[data] x: &T`, `Option<&T>` | application or request data (`Ctx::try_data` / `Ctx::data`) |
+//! | `#[data] x: &T`, `Option<&T>` | application or request data (`Ctx::data` / `Ctx::data_opt`) |
 //! | `#[data] x: Arc<T>`, `Option<Arc<T>>`, `T`, `Option<T>` | the same, shared or cloned (usable in `async fn`) |
-//! | `#[local] x: &T`, `Option<&T>` | subtree local context (`Ctx::try_local` / `Ctx::local`) |
+//! | `#[local] x: &T`, `Option<&T>` | subtree local context (`Ctx::local` / `Ctx::local_opt`) |
 //! | `#[local] x: Arc<T>`, `Option<Arc<T>>`, `T`, `Option<T>` | the same, shared or cloned (usable in `async fn`) |
 //! | `local: &LocalContext` / `LocalContext` | the subtree `LocalContext` map (by value in `async fn`) |
 //! | `loader: DataLoader<L>`, `#[loader("name")]` | this request's dataloader |
@@ -223,7 +223,7 @@
 //! - [`SimpleObject`] (structs with named fields): `TypedObject`, `IntoValue`,
 //!   and `AsFieldValue` so the struct can be returned directly from resolvers,
 //!   streams, `WithLocal<T>`, and dataloaders, and read back in child resolvers
-//!   via `#[parent] p: &T` or `ctx.parent_typed::<T>()`. Fields are camelCased
+//!   via `#[parent] p: &T` or `ctx.parent::<T>()`. Fields are camelCased
 //!   by default; `#[graphql(internal)]` and `#[graphql(skip)]` hide Rust-only
 //!   fields from GraphQL responses while keeping them accessible on the typed
 //!   parent; `#[graphql(resolvers = "a")]` (or `resolvers = ["a", "b"]`)
@@ -239,7 +239,7 @@
 //! - [`Scalar`] (newtypes): `FromValue` and `IntoValue` through the
 //!   wrapped type, and with `#[graphql(serialize = f, parse = g)]` a
 //!   `register_scalar` function registering the coercion
-//!   (`ServerBuilder::scalar_fn`).
+//!   (`ServerBuilder::scalar`).
 //!
 //! Names are overridable with `#[graphql(name = "...")]` (type, field,
 //! variant) and `#[graphql(rename_all = "...")]` (`camelCase`,
@@ -684,7 +684,7 @@ pub fn entity(attr: TokenStream, item: TokenStream) -> TokenStream {
 ///         type Query { ping: Boolean }
 ///         type User @key(fields: "id") { id: ID! }
 ///     "#)
-///     .batch_loader(UserLoader)
+///     .loader(UserLoader)
 ///     .register((register_ping, register_user_key))
 ///     .build()
 ///     .unwrap();
@@ -729,7 +729,7 @@ pub fn entity_key(attr: TokenStream, item: TokenStream) -> TokenStream {
 ///         author_name: "Frank Herbert".into(),
 ///     }))
 ///     .resolver("Book", "byline", |ctx| {
-///         let book = ctx.parent_typed::<Book>()?;
+///         let book = ctx.parent::<Book>()?;
 ///         Ok(format!("{} by {}", book.title, book.author_name))
 ///     })
 ///     .build()

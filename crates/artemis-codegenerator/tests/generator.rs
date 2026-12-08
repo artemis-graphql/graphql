@@ -161,7 +161,7 @@ fn configuration_maps_types_scalars_and_fields() {
     // A scalar is an alias with its coercion registered.
     assert!(code.contains("pub type Url = url::Url;"), "{code}");
     assert!(
-        code.contains(r#".scalar_fn("Url", crate::url_out, crate::url_in)"#),
+        code.contains(r#".scalar("Url", crate::url_out, crate::url_in)"#),
         "{code}"
     );
     // A mapped type is not generated: the Rust type is used.

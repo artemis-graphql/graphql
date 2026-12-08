@@ -1381,13 +1381,13 @@ pub(super) fn scalar(input: TokenStream) -> TokenStream {
     let register_coercer = if let (Some(ser), Some(par)) = (&serialize, &parse) {
         quote! {
             __registry.add_registration(|__builder: #server::ServerBuilder| {
-                __builder.scalar_fn(#gql_name, #ser, #par)
+                __builder.scalar(#gql_name, #ser, #par)
             });
         }
     } else {
         quote! {
             __registry.add_registration(|__builder: #server::ServerBuilder| {
-                __builder.scalar_fn(
+                __builder.scalar(
                     #gql_name,
                     |__v: &#server::Value| ::core::result::Result::<_, #server::Error>::Ok(__v.clone()),
                     |__v: &#server::Value| ::core::result::Result::<_, #server::Error>::Ok(__v.clone()),

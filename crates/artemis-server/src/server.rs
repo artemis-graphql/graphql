@@ -248,7 +248,7 @@ pub(crate) struct ServerInner {
 ///     .sdl("type Query { hello(name: String = \"world\"): String! }")
 ///     .app_data(Greeting("Hello"))
 ///     .query("hello", |ctx| {
-///         let greeting = ctx.try_data::<Greeting>()?;
+///         let greeting = ctx.data::<Greeting>()?;
 ///         let name: String = ctx.arg("name")?;
 ///         Ok(format!("{}, {name}!", greeting.0))
 ///     })

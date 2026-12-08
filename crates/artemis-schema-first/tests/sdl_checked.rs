@@ -213,7 +213,7 @@ impl CheckedKeyProjection {
 fn checked_declarative_and_batch_entities_compile_and_run() {
     let server = Server::builder()
         .sdl(SCHEMA)
-        .batch_loader(BookLoader)
+        .loader(BookLoader)
         .query("book", |_| Ok(Value::Null))
         .query("books", |_| Ok(Vec::<Value>::new()))
         .query("count", |_| Ok(0))
@@ -244,7 +244,7 @@ fn checked_declarative_and_batch_entities_compile_and_run() {
 
     let server2 = Server::builder()
         .sdl(SCHEMA)
-        .batch_loader(BookLoader)
+        .loader(BookLoader)
         .query("book", |_| Ok(Value::Null))
         .query("books", |_| Ok(Vec::<Value>::new()))
         .query("count", |_| Ok(0))

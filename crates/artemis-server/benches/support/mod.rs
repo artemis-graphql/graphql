@@ -245,16 +245,16 @@ fn context_di() -> Workload {
         .query("items", |ctx| Ok(items(ctx.arg::<i64>("n")?)))
         .resolver("Item", "label", |ctx| {
             let prefix: String = ctx.arg("prefix")?;
-            let id: i64 = ctx.parent_as("id")?;
+            let id: i64 = ctx.parent_field("id")?;
             Ok(format!("{prefix}{id}"))
         })
         .resolver("Item", "price", |ctx| {
-            let catalog = ctx.try_data::<Catalog>()?;
-            let id: i64 = ctx.parent_as("id")?;
+            let catalog = ctx.data::<Catalog>()?;
+            let id: i64 = ctx.parent_field("id")?;
             Ok(format!("{id} {}", catalog.currency))
         })
         .resolver("Item", "viewer", |ctx| {
-            Ok(ctx.data::<Viewer>().map(|v| v.name))
+            Ok(ctx.data_opt::<Viewer>().map(|v| v.name))
         })
         .build()
         .unwrap();
@@ -351,7 +351,7 @@ fn dispatch() -> Workload {
     for i in 0..DISPATCH_FIELDS {
         let k = i64::try_from(i).unwrap();
         sb = sb.resolver("Row", format!("f{i}"), move |ctx| {
-            Ok(ctx.parent_as::<i64>("id")? * k)
+            Ok(ctx.parent_field::<i64>("id")? * k)
         });
         cb = cb.sync_resolver("Row", format!("f{i}"), move |ctx| {
             let id = ctx
@@ -494,16 +494,16 @@ fn dataloader() -> Workload {
 /// The server's loader-backed `Post.author` / `Author.org` resolvers.
 fn server_loaders(builder: ServerBuilder) -> ServerBuilder {
     builder
-        .batch_loader(AuthorLoader)
-        .batch_loader(OrgLoader)
+        .loader(AuthorLoader)
+        .loader(OrgLoader)
         .resolver("Post", "author", |ctx| {
             let loader = ctx.loader::<AuthorLoader>()?;
-            let id = ctx.parent_as::<i64>("id")?;
+            let id = ctx.parent_field::<i64>("id")?;
             Ok(async move { Ok(loader.load(id % 20).await?) })
         })
         .resolver("Author", "org", |ctx| {
             let loader = ctx.loader::<OrgLoader>()?;
-            let id = ctx.parent_as::<i64>("id")?;
+            let id = ctx.parent_field::<i64>("id")?;
             Ok(async move { Ok(loader.load(id % 5).await?) })
         })
 }
@@ -604,7 +604,7 @@ fn scalars() -> Workload {
     let prices = |n: i64| Value::List((0..n).map(|i| Value::Int(i * 101)).collect());
     let server = Server::builder()
         .sdl(SCALAR_SDL)
-        .scalar_fn(
+        .scalar(
             "Money",
             |v| v.as_i64().map(money_out).ok_or_else(|| Error::new("Money")),
             |v| {
@@ -676,7 +676,7 @@ fn errors() -> Workload {
         .map_error::<OutOfStock>()
         .query("items", |ctx| Ok(items(ctx.arg::<i64>("n")?)))
         .resolver("Item", "stock", |ctx| -> Result<i64, Error> {
-            Err(OutOfStock(ctx.parent_as("id")?))?
+            Err(OutOfStock(ctx.parent_field("id")?))?
         })
         .build()
         .unwrap();
@@ -736,8 +736,8 @@ fn products_builder() -> ServerBuilder {
         .query("product", |_| Ok(Value::Null))
         .query("deprecatedProduct", |_| Ok(Value::Null))
         .resolver("User", "averageProductsCreatedPerYear", |ctx| {
-            let total: Option<i64> = ctx.parent_as("totalProductsCreated")?;
-            let years: Option<i64> = ctx.parent_as("yearsOfEmployment")?;
+            let total: Option<i64> = ctx.parent_field("totalProductsCreated")?;
+            let years: Option<i64> = ctx.parent_field("yearsOfEmployment")?;
             Ok(match (total, years) {
                 (Some(t), Some(y)) if y != 0 => Some(t / y),
                 _ => None,
@@ -938,8 +938,8 @@ fn subscription_plain_with_unused_loaders() -> SubscriptionWorkload {
     let v = Arc::clone(&value);
     let server = Server::builder()
         .sdl(EVENT_SDL)
-        .batch_loader(AuthorLoader)
-        .batch_loader(OrgLoader)
+        .loader(AuthorLoader)
+        .loader(OrgLoader)
         .query("x", |_| Ok(1))
         .subscription("events", move |_| {
             let v = Arc::clone(&v);
@@ -1051,16 +1051,16 @@ fn cache_small() -> CacheWorkload {
             .query("items", |ctx| Ok(items(ctx.arg::<i64>("n")?)))
             .resolver("Item", "label", |ctx| {
                 let prefix: String = ctx.arg("prefix")?;
-                let id: i64 = ctx.parent_as("id")?;
+                let id: i64 = ctx.parent_field("id")?;
                 Ok(format!("{prefix}{id}"))
             })
             .resolver("Item", "price", |ctx| {
-                let catalog = ctx.try_data::<Catalog>()?;
-                let id: i64 = ctx.parent_as("id")?;
+                let catalog = ctx.data::<Catalog>()?;
+                let id: i64 = ctx.parent_field("id")?;
                 Ok(format!("{id} {}", catalog.currency))
             })
             .resolver("Item", "viewer", |ctx| {
-                Ok(ctx.data::<Viewer>().map(|v| v.name))
+                Ok(ctx.data_opt::<Viewer>().map(|v| v.name))
             })
             .document_cache(cache_cfg);
         b.build().unwrap()
@@ -1241,16 +1241,16 @@ fn persisted_small() -> PersistedWorkload {
             .query("items", |ctx| Ok(items(ctx.arg::<i64>("n")?)))
             .resolver("Item", "label", |ctx| {
                 let prefix: String = ctx.arg("prefix")?;
-                let id: i64 = ctx.parent_as("id")?;
+                let id: i64 = ctx.parent_field("id")?;
                 Ok(format!("{prefix}{id}"))
             })
             .resolver("Item", "price", |ctx| {
-                let catalog = ctx.try_data::<Catalog>()?;
-                let id: i64 = ctx.parent_as("id")?;
+                let catalog = ctx.data::<Catalog>()?;
+                let id: i64 = ctx.parent_field("id")?;
                 Ok(format!("{id} {}", catalog.currency))
             })
             .resolver("Item", "viewer", |ctx| {
-                Ok(ctx.data::<Viewer>().map(|v| v.name))
+                Ok(ctx.data_opt::<Viewer>().map(|v| v.name))
             })
     };
     let manifest = artemis_server::OperationManifest::new().with_operation(&hash, &query);

@@ -12,8 +12,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use artemis_axum::GraphQL;
-use artemis_axum::ws::{GraphQLWs, PROTOCOL, Shutdown, close_code};
+use artemis_axum::ws::{GraphQLWs, PROTOCOL, close_code};
+use artemis_axum::{GraphQL, Shutdown};
 use futures_util::{SinkExt, StreamExt};
 use streaming_support::{Probe, server};
 use tokio::net::TcpStream;

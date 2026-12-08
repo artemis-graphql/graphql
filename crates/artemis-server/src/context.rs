@@ -389,6 +389,24 @@ where
 /// It wraps `artemis-core`'s [`ResolveContext`] (reachable with
 /// [`Ctx::resolve_context`]) and adds typed argument extraction, dependency
 /// injection, and per-request dataloaders.
+///
+/// # Accessor naming
+///
+/// Every lookup on `Ctx` and [`EntityCtx`] follows one rule:
+///
+/// - **Bare name** (`arg`, `parent`, `parent_field`, `data`, `local`, `loader`):
+///   typed lookup returning `Result<_, Error>`, ready for `?`.
+/// - **`_ref`** (`arg_ref`, `parent_field_ref`): borrows via [`FromValueRef`]
+///   without allocating, returning `Result<_, Error>`.
+/// - **`_value`** (`arg_value`, `parent_field_value`, `parent_value`): raw
+///   [`Value`] without typed conversion (`Option<&Value>` for a named lookup,
+///   `&Value` for the whole parent).
+/// - **`_arc`** (`data_arc`, `local_arc`, `parent_arc`): cloned `Arc<T>` (for
+///   moving into an `async move` block), returning `Result<Arc<T>, Error>`.
+/// - **`_opt`** (`data_opt`, `local_opt`): returns `Option` instead of failing
+///   when absent.
+/// - **`_named`** (`loader_named`): looks up a loader registered under a string
+///   name.
 pub struct Ctx<'a> {
     inner: ResolveContext<'a>,
     shared: &'a Shared,
@@ -399,22 +417,22 @@ impl<'a> Ctx<'a> {
         Self { inner, shared }
     }
 
-    /// The parent object's value (`Value::Null` for root fields).
+    /// The parent object's raw [`Value`] (`Value::Null` for root fields).
     #[inline]
-    pub fn parent(&self) -> &'a Value {
+    pub fn parent_value(&self) -> &'a Value {
         self.inner.parent
     }
 
-    /// A field of the parent object value.
+    /// A field of the parent object value as a raw [`Value`].
     #[inline]
-    pub fn parent_field(&self, name: &str) -> Option<&'a Value> {
+    pub fn parent_field_value(&self, name: &str) -> Option<&'a Value> {
         self.inner.parent.as_object().and_then(|o| o.get(name))
     }
 
     /// A field of the parent object value converted to `T`. Works on both raw
     /// `Value::Object` parents and typed [`artemis_core::TypedObject`] parents.
     #[inline]
-    pub fn parent_as<T: FromValue>(&self, name: &str) -> Result<T, Error> {
+    pub fn parent_field<T: FromValue>(&self, name: &str) -> Result<T, Error> {
         match self.inner.parent {
             Value::Object(o) => match o.get(name) {
                 Some(v) => T::from_value(v),
@@ -451,7 +469,7 @@ impl<'a> Ctx<'a> {
     /// Works on both raw `Value::Object` parents and typed
     /// [`artemis_core::TypedObject`] parents.
     #[inline]
-    pub fn parent_ref<T: FromValueRef<'a>>(&self, name: &str) -> Result<T, Error> {
+    pub fn parent_field_ref<T: FromValueRef<'a>>(&self, name: &str) -> Result<T, Error> {
         match self.inner.parent {
             Value::Object(o) => match o.get(name) {
                 Some(v) => T::from_value_ref(v),
@@ -490,7 +508,7 @@ impl<'a> Ctx<'a> {
     /// implementing [`artemis_core::TypedObject`] (such as
     /// `#[derive(SimpleObject)]`), and returns an internal error otherwise.
     #[inline]
-    pub fn parent_typed<T: Send + Sync + 'static>(&self) -> Result<&'a T, Error> {
+    pub fn parent<T: Send + Sync + 'static>(&self) -> Result<&'a T, Error> {
         self.inner.parent.downcast_ref::<T>().ok_or_else(|| {
             wrong_parent_type::<T>(
                 &self.inner.parent_type.name,
@@ -545,16 +563,16 @@ impl<'a> Ctx<'a> {
     }
 
     /// An injected value of type `T`: request data first, then application
-    /// data.
+    /// data, failing with an internal error when absent.
     #[inline]
-    pub fn data<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
-        lookup::<T>(self.inner.data, &self.shared.app)
+    pub fn data<T: Send + Sync + 'static>(&self) -> Result<&'a T, Error> {
+        self.data_opt::<T>().ok_or_else(missing_data::<T>)
     }
 
-    /// Like [`Ctx::data`], failing with an internal error when absent.
+    /// Like [`Ctx::data`], returning `None` when absent.
     #[inline]
-    pub fn try_data<T: Send + Sync + 'static>(&self) -> Result<&'a T, Error> {
-        self.data::<T>().ok_or_else(missing_data::<T>)
+    pub fn data_opt<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
+        lookup::<T>(self.inner.data, &self.shared.app)
     }
 
     /// An injected value as a shared `Arc<T>` (for moving into an async
@@ -566,16 +584,16 @@ impl<'a> Ctx<'a> {
 
     /// A subtree-scoped local context value of type `T`, inherited from an
     /// ancestor field returning [`crate::WithLocal`] (or from
-    /// [`crate::Request::local`]).
+    /// [`crate::Request::local`]), failing with an internal error when absent.
     #[inline]
-    pub fn local<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
-        self.inner.local::<T>()
+    pub fn local<T: Send + Sync + 'static>(&self) -> Result<&'a T, Error> {
+        self.local_opt::<T>().ok_or_else(missing_local::<T>)
     }
 
-    /// Like [`Ctx::local`], failing with an internal error when absent.
+    /// Like [`Ctx::local`], returning `None` when absent.
     #[inline]
-    pub fn try_local<T: Send + Sync + 'static>(&self) -> Result<&'a T, Error> {
-        self.local::<T>().ok_or_else(missing_local::<T>)
+    pub fn local_opt<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
+        self.inner.local::<T>()
     }
 
     /// A subtree-scoped local context value as a shared `Arc<T>` (for moving
@@ -688,16 +706,17 @@ impl<'a> EntityCtx<'a> {
         self.inner.type_name
     }
 
-    /// An injected value of type `T` (request data, then application data).
+    /// An injected value of type `T` (request data, then application data),
+    /// failing with an internal error when absent.
     #[inline]
-    pub fn data<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
-        lookup::<T>(self.inner.data, &self.shared.app)
+    pub fn data<T: Send + Sync + 'static>(&self) -> Result<&'a T, Error> {
+        self.data_opt::<T>().ok_or_else(missing_data::<T>)
     }
 
-    /// Like [`EntityCtx::data`], failing with an internal error when absent.
+    /// Like [`EntityCtx::data`], returning `None` when absent.
     #[inline]
-    pub fn try_data<T: Send + Sync + 'static>(&self) -> Result<&'a T, Error> {
-        self.data::<T>().ok_or_else(missing_data::<T>)
+    pub fn data_opt<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
+        lookup::<T>(self.inner.data, &self.shared.app)
     }
 
     /// An injected value as a shared `Arc<T>`.
@@ -706,16 +725,17 @@ impl<'a> EntityCtx<'a> {
         lookup_arc::<T>(self.inner.data, &self.shared.app).ok_or_else(missing_data::<T>)
     }
 
-    /// A subtree-scoped local context value of type `T`.
+    /// A subtree-scoped local context value of type `T`, failing with an
+    /// internal error when absent.
     #[inline]
-    pub fn local<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
-        self.inner.local::<T>()
+    pub fn local<T: Send + Sync + 'static>(&self) -> Result<&'a T, Error> {
+        self.local_opt::<T>().ok_or_else(missing_local::<T>)
     }
 
-    /// Like [`EntityCtx::local`], failing with an internal error when absent.
+    /// Like [`EntityCtx::local`], returning `None` when absent.
     #[inline]
-    pub fn try_local<T: Send + Sync + 'static>(&self) -> Result<&'a T, Error> {
-        self.local::<T>().ok_or_else(missing_local::<T>)
+    pub fn local_opt<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
+        self.inner.local::<T>()
     }
 
     /// A subtree-scoped local context value as a shared `Arc<T>`.
