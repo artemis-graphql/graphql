@@ -1235,7 +1235,7 @@ where
                     parts: Arc::clone(self.parts.as_ref().expect("parts kept for init hook")),
                     payload,
                 };
-                let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| hook(&init)))
+                let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| hook(init)))
                     .map_or(HookOutcome::Panicked, outcome_of);
                 self.on_hook(outcome);
             }

@@ -666,7 +666,7 @@ probe. The others take seconds.
   `WsDriver.tla` therefore lets a hook stay pending forever (no fairness on
   `HookDone`): a connection whose hook never answers stays in
   `initialising`, answering pings, until the client leaves. Accepted (the
-  hook is the application's code); `on_connection_init_async` documents
+  hook is the application's code); `on_connection_init` documents
   bounding it with `tokio::time::timeout`. The timer is now dropped when
   `connection_init` arrives rather than kept unpolled.
 - **The server's own close frame is flushed, not acknowledged**: the

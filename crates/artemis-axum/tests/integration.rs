@@ -44,8 +44,9 @@ async fn nests_in_a_router() {
 mod context {
     use super::*;
 
+    #[allow(clippy::needless_pass_by_value)]
     fn user_from_header(
-        parts: &Parts,
+        parts: Parts,
         request: GqlRequest,
     ) -> Result<GqlRequest, axum::response::Response> {
         match parts.headers.get("x-user").map(|v| v.to_str()) {
@@ -99,7 +100,7 @@ mod context {
 
     #[tokio::test]
     async fn hook_does_not_run_for_rejected_requests() {
-        let svc = service().context(|_: &Parts, _| panic!("hook must not run"));
+        let svc = service().context(|_, _| -> Result<_, _> { panic!("hook must not run") });
         let r = send(svc, post("{", None)).await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST);
     }
@@ -109,7 +110,7 @@ mod context {
 
     #[tokio::test]
     async fn async_hook_reads_middleware_extensions() {
-        let svc = service().context_async(|parts: Parts, request: GqlRequest| async move {
+        let svc = service().context(|parts, request| async move {
             tokio::task::yield_now().await;
             match parts.extensions.get::<Authenticated>() {
                 Some(a) => Ok(request.data(User(a.0.clone()))),
@@ -129,6 +130,49 @@ mod context {
 
         let r = send(svc, post(r#"{"query":"{ me }"}"#, None)).await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    }
+
+    async fn async_user_from_header(
+        parts: Parts,
+        request: GqlRequest,
+    ) -> Result<GqlRequest, axum::response::Response> {
+        tokio::task::yield_now().await;
+        user_from_header(parts, request)
+    }
+
+    #[tokio::test]
+    async fn unannotated_sync_closure_and_async_fn_item_and_owned_parts_after_await() {
+        // Unannotated sync closure.
+        let sync_closure = service().context(|parts, request| {
+            Ok(
+                match parts.headers.get("x-user").and_then(|v| v.to_str().ok()) {
+                    Some(name) => request.data(User(name.to_owned())),
+                    None => request,
+                },
+            )
+        });
+        let r = send(sync_closure, with_user(Some("hypatia"))).await;
+        assert_eq!(r.body, r#"{"data":{"me":"hypatia"}}"#);
+
+        // Plain `async fn` item using `parts` after `.await`.
+        let async_item = service().context(async_user_from_header);
+        let r = send(async_item, with_user(Some("emmy"))).await;
+        assert_eq!(r.body, r#"{"data":{"me":"emmy"}}"#);
+
+        // Owned `Parts` lets a hook move an extension out across `.await`.
+        let moving = service().context(|mut parts, request| async move {
+            tokio::task::yield_now().await;
+            let auth = parts.extensions.remove::<Authenticated>();
+            Ok(match auth {
+                Some(a) => request.data(User(a.0)),
+                None => request,
+            })
+        });
+        let mut req = post(r#"{"query":"{ me }"}"#, None);
+        req.extensions_mut()
+            .insert(Authenticated("katherine".into()));
+        let r = send(moving, req).await;
+        assert_eq!(r.body, r#"{"data":{"me":"katherine"}}"#);
     }
 }
 
