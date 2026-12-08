@@ -357,7 +357,8 @@ const SUBGRAPH: &str = r#"
 #[derive(Clone)]
 struct UserLoader;
 
-impl BatchLoader<String> for UserLoader {
+impl BatchLoader for UserLoader {
+    type Key = String;
     type Value = Value;
     type Error = FieldError;
     fn load(
@@ -386,7 +387,7 @@ fn entity_resolvers() {
             .entity_fn("User", |_, rep| Ok(rep.into_value()))
             .entity_fn("Review", |_, rep| Ok(rep.into_value()))
             .entity_fn("Query", |_, rep| Ok(rep.into_value()))
-            .entity_loader::<String, UserLoader>("Usr", |rep| {
+            .entity_loader::<UserLoader>("Usr", |rep| {
                 rep.get("id").and_then(Value::as_str).map(str::to_owned)
             }),
     );
@@ -411,7 +412,7 @@ fn entity_resolvers() {
 
     let server = subgraph()
         .loader(|| DataLoader::new(UserLoader))
-        .entity_loader::<String, UserLoader>("User", |rep| {
+        .entity_loader::<UserLoader>("User", |rep| {
             rep.get("id").and_then(Value::as_str).map(str::to_owned)
         })
         .entity_from_representation("Product")

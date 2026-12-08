@@ -3,7 +3,6 @@
 
 use std::any::{Any, TypeId, type_name};
 use std::fmt;
-use std::hash::Hash;
 use std::marker::PhantomData;
 
 use artemis_core::RequestData;
@@ -14,10 +13,9 @@ pub(crate) trait ScopedLoader: Dispatchable + Any + Send + Sync {
     fn as_any(&self) -> &dyn Any;
 }
 
-impl<K, L> ScopedLoader for DataLoader<K, L>
+impl<L> ScopedLoader for DataLoader<L>
 where
-    K: Eq + Hash + Clone + Send + Sync + 'static,
-    L: BatchLoader<K> + 'static,
+    L: BatchLoader + 'static,
 {
     #[inline]
     fn as_any(&self) -> &dyn Any {
@@ -25,7 +23,7 @@ where
     }
 }
 
-/// How a loader is looked up: by its `(K, L)` type or by name.
+/// How a loader is looked up: by its loader type `L` or by name.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) enum LoaderKey {
     Type(TypeId, &'static str),
@@ -33,17 +31,16 @@ pub(crate) enum LoaderKey {
 }
 
 impl LoaderKey {
-    pub(crate) fn of<K, L>() -> Self
+    pub(crate) fn of<L>() -> Self
     where
-        K: 'static,
-        L: BatchLoader<K> + 'static,
+        L: BatchLoader + 'static,
     {
-        let t = LoaderType::of::<K, L>();
+        let t = LoaderType::of::<L>();
         Self::Type(t.id, t.name)
     }
 }
 
-/// The `DataLoader<K, L>` type a loader has (a named loader is looked up by
+/// The `DataLoader<L>` type a loader has (a named loader is looked up by
 /// name *and* type, so both must match).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LoaderType {
@@ -52,13 +49,12 @@ pub(crate) struct LoaderType {
 }
 
 impl LoaderType {
-    pub(crate) fn of<K, L>() -> Self
+    pub(crate) fn of<L>() -> Self
     where
-        K: 'static,
-        L: BatchLoader<K> + 'static,
+        L: BatchLoader + 'static,
     {
         Self {
-            id: TypeId::of::<DataLoader<K, L>>(),
+            id: TypeId::of::<DataLoader<L>>(),
             name: type_name::<L>(),
         }
     }
@@ -109,16 +105,15 @@ trait Create: Send + Sync {
     fn loader_type(&self) -> LoaderType;
 }
 
-struct LoaderCreate<K, L, F> {
+struct LoaderCreate<L, F> {
     f: F,
-    _types: PhantomData<fn() -> (K, L)>,
+    _types: PhantomData<fn() -> L>,
 }
 
-impl<K, L, F> Create for LoaderCreate<K, L, F>
+impl<L, F> Create for LoaderCreate<L, F>
 where
-    K: Eq + Hash + Clone + Send + Sync + 'static,
-    L: BatchLoader<K> + 'static,
-    F: Fn(&RequestData) -> DataLoader<K, L> + Send + Sync + 'static,
+    L: BatchLoader + 'static,
+    F: Fn(&RequestData) -> DataLoader<L> + Send + Sync + 'static,
 {
     #[inline]
     fn create(&self, data: &RequestData) -> Box<dyn ScopedLoader> {
@@ -126,7 +121,7 @@ where
     }
 
     fn loader_type(&self) -> LoaderType {
-        LoaderType::of::<K, L>()
+        LoaderType::of::<L>()
     }
 }
 
@@ -137,14 +132,13 @@ pub(crate) struct LoaderFactory {
 }
 
 impl LoaderFactory {
-    pub(crate) fn typed<K, L, F>(f: F) -> Self
+    pub(crate) fn typed<L, F>(f: F) -> Self
     where
-        K: Eq + Hash + Clone + Send + Sync + 'static,
-        L: BatchLoader<K> + 'static,
-        F: Fn(&RequestData) -> DataLoader<K, L> + Send + Sync + 'static,
+        L: BatchLoader + 'static,
+        F: Fn(&RequestData) -> DataLoader<L> + Send + Sync + 'static,
     {
         Self {
-            key: LoaderKey::of::<K, L>(),
+            key: LoaderKey::of::<L>(),
             create: Box::new(LoaderCreate {
                 f,
                 _types: PhantomData,
@@ -152,11 +146,10 @@ impl LoaderFactory {
         }
     }
 
-    pub(crate) fn named<K, L, F>(name: String, f: F) -> Self
+    pub(crate) fn named<L, F>(name: String, f: F) -> Self
     where
-        K: Eq + Hash + Clone + Send + Sync + 'static,
-        L: BatchLoader<K> + 'static,
-        F: Fn(&RequestData) -> DataLoader<K, L> + Send + Sync + 'static,
+        L: BatchLoader + 'static,
+        F: Fn(&RequestData) -> DataLoader<L> + Send + Sync + 'static,
     {
         Self {
             key: LoaderKey::Named(name),
@@ -167,7 +160,7 @@ impl LoaderFactory {
         }
     }
 
-    /// The `DataLoader<K, L>` type this factory creates.
+    /// The `DataLoader<L>` type this factory creates.
     pub(crate) fn loader_type(&self) -> LoaderType {
         self.create.loader_type()
     }

@@ -17,7 +17,8 @@ use common::{build_err, json, problems};
 #[derive(Clone)]
 struct Users;
 
-impl BatchLoader<String> for Users {
+impl BatchLoader for Users {
+    type Key = String;
     type Value = Value;
     type Error = FieldError;
     fn load(
@@ -35,7 +36,8 @@ impl BatchLoader<String> for Users {
 #[derive(Clone)]
 struct Accounts;
 
-impl BatchLoader<String> for Accounts {
+impl BatchLoader for Accounts {
+    type Key = String;
     type Value = Value;
     type Error = FieldError;
     fn load(
@@ -195,7 +197,7 @@ fn a_named_entity_loader_is_verified_with_its_types() {
             .sdl(SUBGRAPH)
             .query("a", |_| Ok(1))
             .loader_named("users", || DataLoader::new(Accounts))
-            .entity_loader_named::<String, Users>("User", "users", user_id),
+            .entity_loader_named::<Users>("User", "users", user_id),
     );
     assert_eq!(
         problems(&err),
@@ -211,7 +213,7 @@ fn a_named_entity_loader_is_verified_with_its_types() {
         .sdl(SUBGRAPH)
         .query("a", |_| Ok(1))
         .loader_named("users", || DataLoader::new(Users))
-        .entity_loader_named::<String, Users>("User", "users", user_id)
+        .entity_loader_named::<Users>("User", "users", user_id)
         .build()
         .expect("the named loader has the entity resolver's types");
     assert_eq!(

@@ -150,7 +150,8 @@ pub struct Viewer(pub String);
 #[derive(Clone)]
 pub struct AuthorLoader;
 
-impl BatchLoader<String> for AuthorLoader {
+impl BatchLoader for AuthorLoader {
+    type Key = String;
     type Value = AuthorRecord;
     type Error = Infallible;
 
@@ -175,7 +176,8 @@ impl BatchLoader<String> for AuthorLoader {
 #[derive(Clone)]
 pub struct ProductLoader(pub Arc<Store>);
 
-impl BatchLoader<String> for ProductLoader {
+impl BatchLoader for ProductLoader {
+    type Key = String;
     type Value = Record;
     type Error = Infallible;
 
@@ -249,7 +251,7 @@ pub fn dynamic(store: &Arc<Store>) -> Server {
     base(store)
         .sdl(SDL)
         .query_async("product", |ctx| {
-            let loader = ctx.loader::<String, ProductLoader>();
+            let loader = ctx.loader::<ProductLoader>();
             let id = ctx.arg::<String>("id");
             async move { Ok(loader?.load(id?).await?.as_ref().map(record_value)) }
         })
@@ -313,7 +315,7 @@ pub fn dynamic(store: &Arc<Store>) -> Server {
             Ok(label(&name, price))
         })
         .resolver_async("Product", "author", |ctx| {
-            let loader = ctx.loader::<String, AuthorLoader>();
+            let loader = ctx.loader::<AuthorLoader>();
             let id = ctx.parent_as::<String>("authorId");
             async move {
                 let id = id?;
@@ -334,7 +336,7 @@ pub fn dynamic(store: &Arc<Store>) -> Server {
             Ok(badge(&currency, price))
         })
         .resolver_async("Listing", "author", |ctx| {
-            let loader = ctx.loader::<String, AuthorLoader>();
+            let loader = ctx.loader::<AuthorLoader>();
             let id = ctx.parent_as::<String>("authorId");
             async move {
                 let id = id?;
@@ -370,7 +372,7 @@ pub fn dynamic(store: &Arc<Store>) -> Server {
             }
         })
         .entity_fn_async("Product", |ctx, representation| {
-            let loader = ctx.loader::<String, ProductLoader>();
+            let loader = ctx.loader::<ProductLoader>();
             let id = representation
                 .get("id")
                 .and_then(Value::as_str)
@@ -420,7 +422,7 @@ pub struct Generated;
 
 impl generated::QueryResolvers for Generated {
     fn product(&self, ctx: &Ctx<'_>, args: QueryProductArgs) -> ResolverFuture<Option<Product>> {
-        let loader = ctx.loader::<String, ProductLoader>();
+        let loader = ctx.loader::<ProductLoader>();
         Box::pin(async move { Ok(loader?.load(args.id).await?.as_ref().map(product)) })
     }
 
@@ -478,7 +480,7 @@ impl generated::ProductResolvers for Generated {
     }
 
     fn author(&self, ctx: &Ctx<'_>, parent: ProductRef<'_>) -> ResolverFuture<Author> {
-        let loader = ctx.loader::<String, AuthorLoader>();
+        let loader = ctx.loader::<AuthorLoader>();
         let id = parent.author_id().map(str::to_owned);
         Box::pin(async move {
             let id = id?;
@@ -523,7 +525,7 @@ impl generated::ListingResolvers for Generated {
     }
 
     fn author(&self, ctx: &Ctx<'_>, parent: ListingRef<'_>) -> ResolverFuture<Author> {
-        let loader = ctx.loader::<String, AuthorLoader>();
+        let loader = ctx.loader::<AuthorLoader>();
         let id = parent.author_id().map(str::to_owned);
         Box::pin(async move {
             let id = id?;
@@ -544,7 +546,7 @@ impl generated::ProductEntity for Generated {
         ctx: &EntityCtx<'_>,
         key: ProductKey,
     ) -> ResolverFuture<Option<Product>> {
-        let loader = ctx.loader::<String, ProductLoader>();
+        let loader = ctx.loader::<ProductLoader>();
         Box::pin(async move { Ok(loader?.load(key.id).await?.as_ref().map(product)) })
     }
 }

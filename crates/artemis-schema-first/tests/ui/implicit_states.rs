@@ -12,7 +12,8 @@ struct Db;
 #[derive(Clone)]
 struct Loader;
 
-impl BatchLoader<String> for Loader {
+impl BatchLoader for Loader {
+    type Key = String;
     type Value = Value;
     type Error = String;
 

@@ -66,7 +66,7 @@ routed by `__typename` and batched per type:
 |---|---|---|
 | `entity_fn` / `entity_fn_async` / `try_entity_fn_async` | `#[entity(Type)]` on a function | once per representation |
 | `entity_batch` | `#[entity(Type, batch)]` on a function | once per type per request, with every representation |
-| `entity_loader::<K, L>(type, key)` | `#[entity(Type, key = "sku", loader = L)]` (or `key = ["a", "b"]`) on `#[resolvers]` / unit struct, or `#[entity_key(Type, loader = L)]` on a key-projection function | through this request's `DataLoader<K, L>`: `key` projects a representation to a loader key |
+| `entity_loader::<L>(type, key)` | `#[entity(Type, key = "sku", loader = L)]` (or `key = ["a", "b"]`) on `#[resolvers]` / unit struct, or `#[entity_key(Type, loader = L)]` on a key-projection function | through this request's `DataLoader<L>`: `key` projects a representation to `L::Key` |
 | `entity_from_representation` | `#[entity(Type, from_representation)]` on `#[resolvers]` / unit struct | the representation itself is the entity (no lookup) |
 
 `entity_loader` is usually best. `_entities` and ordinary fields that load

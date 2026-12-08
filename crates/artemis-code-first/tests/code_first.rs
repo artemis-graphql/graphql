@@ -364,7 +364,8 @@ fn full_type_system_and_custom_root() {
 #[derive(Clone)]
 struct ItemLoader(Arc<HashMap<String, Item>>);
 
-impl BatchLoader<String> for ItemLoader {
+impl BatchLoader for ItemLoader {
+    type Key = String;
     type Value = Item;
     type Error = std::convert::Infallible;
 

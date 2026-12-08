@@ -29,7 +29,8 @@ fn rt() -> tokio::runtime::Runtime {
 #[derive(Clone)]
 struct Names;
 
-impl BatchLoader<i64> for Names {
+impl BatchLoader for Names {
+    type Key = i64;
     type Value = Value;
     type Error = std::convert::Infallible;
     fn load(
@@ -221,7 +222,7 @@ fn field_resolvers_and_instrumentation_use_the_executor() {
     // A nested field resolver.
     let server = server(true, |b| {
         b.resolver_async("Post", "title", |ctx| {
-            let loader = ctx.loader::<i64, Names>();
+            let loader = ctx.loader::<Names>();
             let id = ctx.parent_as::<i64>("id");
             async move { Ok(loader?.load(id?).await?.unwrap_or(Value::Null)) }
         })
@@ -291,7 +292,8 @@ struct Recorded {
     batches: Arc<Mutex<Vec<Vec<i64>>>>,
 }
 
-impl BatchLoader<i64> for Recorded {
+impl BatchLoader for Recorded {
+    type Key = i64;
     type Value = Value;
     type Error = FieldError;
     fn load(
@@ -317,7 +319,7 @@ impl BatchLoader<i64> for Recorded {
 /// A source that loads each event through a loader taken from the
 /// subscribe resolver's `Ctx`.
 struct LoadEach {
-    loader: DataLoader<i64, Recorded>,
+    loader: DataLoader<Recorded>,
     keys: VecDeque<i64>,
     pending: Option<LoadFuture<Value, FieldError>>,
 }
@@ -382,7 +384,7 @@ fn source_loads_are_dispatched_on_both_paths() {
             .batch_loader(loader.clone())
             .subscription("ticks", |ctx| {
                 Ok(LoadEach {
-                    loader: ctx.loader::<i64, Recorded>()?,
+                    loader: ctx.loader::<Recorded>()?,
                     keys: VecDeque::from([1, 2]),
                     pending: None,
                 })

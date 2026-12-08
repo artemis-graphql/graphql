@@ -190,7 +190,7 @@
 //! | `#[local] x: &T`, `Option<&T>` | subtree local context (`Ctx::try_local` / `Ctx::local`) |
 //! | `#[local] x: Arc<T>`, `Option<Arc<T>>`, `T`, `Option<T>` | the same, shared or cloned (usable in `async fn`) |
 //! | `local: &LocalContext` / `LocalContext` | the subtree `LocalContext` map (by value in `async fn`) |
-//! | `loader: DataLoader<K, L>`, `#[loader("name")]` | this request's dataloader |
+//! | `loader: DataLoader<L>`, `#[loader("name")]` | this request's dataloader |
 //! | `#[parent] p: T` | the parent value (`&Value`, `Value`, or any `T: FromValue`) |
 //! | `#[parent("field")] f: T` | one field of the parent value |
 //! | `ctx: &Ctx<'_>` / `Ctx<'_>` | the context itself (sync resolvers) |
@@ -564,13 +564,13 @@ pub fn resolver(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// Declarative forms on a `#[resolvers]` impl block (below `#[resolvers]`) or
 /// a standalone unit struct (no function needed):
 /// - `#[entity(Type, key = "sku", loader = L)]` (or `key = ["a", "b"]`, with
-///   optional `loader_name = "..."`) — backed by this request's dataloader,
-///   reading the key field(s) directly (`entity_loader` / `entity_loader_named`)
+///   optional `loader_name = "..."`) — backed by this request's `DataLoader<L>`,
+///   reading the key field(s) directly into `L::Key` (`entity_loader` / `entity_loader_named`)
 /// - `#[entity(Type, from_representation)]` — the representation itself is the
 ///   entity (`entity_from_representation`)
 ///
-/// When a dataloader key needs conversion, filtering (`Option<K>`), or a custom
-/// struct, use [`#[entity_key]`](macro@entity_key) on a function instead.
+/// When a dataloader key needs conversion, filtering (`Option<L::Key>`), or a
+/// custom struct, use [`#[entity_key]`](macro@entity_key) on a function instead.
 ///
 /// On a free function this defines `register_<name>`; on a unit struct it
 /// implements `artemis_server::Registration`.
@@ -625,7 +625,8 @@ pub fn entity(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// #[derive(Clone)]
 /// struct UserLoader;
 ///
-/// impl BatchLoader<u64> for UserLoader {
+/// impl BatchLoader for UserLoader {
+///     type Key = u64;
 ///     type Value = Value;
 ///     type Error = std::convert::Infallible;
 ///     async fn load(&self, keys: &[u64]) -> Result<HashMap<u64, Value>, Self::Error> {

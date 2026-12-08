@@ -61,7 +61,8 @@ impl Future for Gated {
     }
 }
 
-impl BatchLoader<u64> for GatedLoader {
+impl BatchLoader for GatedLoader {
+    type Key = u64;
     type Value = u64;
     type Error = String;
 
@@ -74,7 +75,7 @@ impl BatchLoader<u64> for GatedLoader {
     }
 }
 
-fn chunked_loader() -> (DataLoader<u64, GatedLoader>, GatedLoader) {
+fn chunked_loader() -> (DataLoader<GatedLoader>, GatedLoader) {
     let backend = GatedLoader::default();
     let loader =
         DataLoader::with_config(backend.clone(), LoaderConfig::new().with_max_batch_size(1));
@@ -171,7 +172,8 @@ fn load_many_ordered_finishing_early_on_an_error_releases_its_waker() {
 #[derive(Clone, Copy)]
 struct Identity;
 
-impl BatchLoader<u64> for Identity {
+impl BatchLoader for Identity {
+    type Key = u64;
     type Value = u64;
     type Error = String;
 
@@ -238,7 +240,7 @@ fn replacing_a_registered_loader_with_queued_keys_aborts_its_waiters() {
     let wake = Arc::new(CountingWake::default());
     let waker = Waker::from(Arc::clone(&wake));
 
-    let mut fut = registry.get::<u64, Identity>().unwrap().load(7);
+    let mut fut = registry.get::<Identity>().unwrap().load(7);
     assert!(poll_once(&mut fut, &waker).is_pending());
 
     registry.register(DataLoader::new(Identity));

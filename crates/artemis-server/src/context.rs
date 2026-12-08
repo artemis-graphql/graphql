@@ -21,7 +21,6 @@
 use std::any::{TypeId, type_name};
 use std::collections::HashMap;
 use std::future::Future;
-use std::hash::Hash;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
@@ -93,12 +92,11 @@ impl Shared {
     }
 
     #[inline]
-    fn typed_loader_idx<K, L>(&self) -> Option<usize>
+    fn typed_loader_idx<L>(&self) -> Option<usize>
     where
-        K: 'static,
-        L: BatchLoader<K> + 'static,
+        L: BatchLoader + 'static,
     {
-        let id = TypeId::of::<DataLoader<K, L>>();
+        let id = TypeId::of::<DataLoader<L>>();
         if let Some(map) = &self.typed_loader_map {
             return map.get(&id).copied();
         }
@@ -336,31 +334,29 @@ fn missing_arg(name: &str) -> Error {
 }
 
 #[inline]
-fn loader_of<K, L>(data: &RequestData, shared: &Shared) -> Result<DataLoader<K, L>, Error>
+fn loader_of<L>(data: &RequestData, shared: &Shared) -> Result<DataLoader<L>, Error>
 where
-    K: Eq + Hash + Clone + Send + Sync + 'static,
-    L: BatchLoader<K> + 'static,
+    L: BatchLoader + 'static,
 {
     let idx = shared
-        .typed_loader_idx::<K, L>()
+        .typed_loader_idx::<L>()
         .ok_or_else(missing_loader::<L>)?;
     let s = scope(data).ok_or_else(missing_loader::<L>)?;
     s.loaders(shared, data)[idx]
         .as_any()
-        .downcast_ref::<DataLoader<K, L>>()
+        .downcast_ref::<DataLoader<L>>()
         .cloned()
         .ok_or_else(missing_loader::<L>)
 }
 
 #[inline]
-fn named_loader_of<K, L>(
+fn named_loader_of<L>(
     data: &RequestData,
     shared: &Shared,
     name: &str,
-) -> Result<DataLoader<K, L>, Error>
+) -> Result<DataLoader<L>, Error>
 where
-    K: Eq + Hash + Clone + Send + Sync + 'static,
-    L: BatchLoader<K> + 'static,
+    L: BatchLoader + 'static,
 {
     let idx = shared
         .named_loader_idx(name)
@@ -368,7 +364,7 @@ where
     let s = scope(data).ok_or_else(|| missing_named_loader::<L>(name))?;
     s.loaders(shared, data)[idx]
         .as_any()
-        .downcast_ref::<DataLoader<K, L>>()
+        .downcast_ref::<DataLoader<L>>()
         .cloned()
         .ok_or_else(|| missing_named_loader::<L>(name))
 }
@@ -518,20 +514,18 @@ impl<'a> Ctx<'a> {
     /// after this request finished) is not, and its loads wait until
     /// something calls its `dispatch()` (see `spec/RequestScope.tla`).
     #[inline]
-    pub fn loader<K, L>(&self) -> Result<DataLoader<K, L>, Error>
+    pub fn loader<L>(&self) -> Result<DataLoader<L>, Error>
     where
-        K: Eq + Hash + Clone + Send + Sync + 'static,
-        L: BatchLoader<K> + 'static,
+        L: BatchLoader + 'static,
     {
         loader_of(self.inner.data, self.shared)
     }
 
     /// This request's dataloader registered under `name`.
     #[inline]
-    pub fn loader_named<K, L>(&self, name: &str) -> Result<DataLoader<K, L>, Error>
+    pub fn loader_named<L>(&self, name: &str) -> Result<DataLoader<L>, Error>
     where
-        K: Eq + Hash + Clone + Send + Sync + 'static,
-        L: BatchLoader<K> + 'static,
+        L: BatchLoader + 'static,
     {
         named_loader_of(self.inner.data, self.shared, name)
     }
@@ -651,20 +645,18 @@ impl<'a> EntityCtx<'a> {
 
     /// This request's dataloader for `L`.
     #[inline]
-    pub fn loader<K, L>(&self) -> Result<DataLoader<K, L>, Error>
+    pub fn loader<L>(&self) -> Result<DataLoader<L>, Error>
     where
-        K: Eq + Hash + Clone + Send + Sync + 'static,
-        L: BatchLoader<K> + 'static,
+        L: BatchLoader + 'static,
     {
         loader_of(self.inner.data, self.shared)
     }
 
     /// This request's dataloader registered under `name`.
     #[inline]
-    pub fn loader_named<K, L>(&self, name: &str) -> Result<DataLoader<K, L>, Error>
+    pub fn loader_named<L>(&self, name: &str) -> Result<DataLoader<L>, Error>
     where
-        K: Eq + Hash + Clone + Send + Sync + 'static,
-        L: BatchLoader<K> + 'static,
+        L: BatchLoader + 'static,
     {
         named_loader_of(self.inner.data, self.shared, name)
     }

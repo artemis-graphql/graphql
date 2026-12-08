@@ -137,7 +137,8 @@ fn author_ref(id: String) -> Value {
 #[derive(Clone)]
 struct BookLoader;
 
-impl artemis_dataloader::BatchLoader<String> for BookLoader {
+impl artemis_dataloader::BatchLoader for BookLoader {
+    type Key = String;
     type Value = Value;
     type Error = std::convert::Infallible;
 

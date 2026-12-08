@@ -12,7 +12,7 @@
 //! | `#[data] x: &T` / `Option<&T>` / `Arc<T>` / `Option<Arc<T>>` / `T` / `Option<T>` | app or request data | `ctx.try_data` / `data` / `data_arc` / `.cloned()` |
 //! | `#[local] x: &T` / `Option<&T>` / `Arc<T>` / `Option<Arc<T>>` / `T` / `Option<T>` | subtree local context | `ctx.try_local` / `local` / `local_arc` / `.cloned()` |
 //! | `local: &LocalContext` / `LocalContext` (with or without `#[local]`) | the local context map | `ctx.local_context()` / `.clone()` |
-//! | `x: DataLoader<K, L>`, `#[loader("name")]` | this request's dataloader | `ctx.loader::<K, L>()` |
+//! | `x: DataLoader<L>`, `#[loader("name")]` | this request's dataloader | `ctx.loader::<L>()` |
 //! | `#[parent] p: T`, `#[parent("field")] f: T` | the parent value / one of its fields | `T::from_value(ctx.parent())` / `ctx.parent_as` |
 //! | `ctx: &Ctx<'_>` / `Ctx<'_>`, `ctx: EntityCtx<'_>` | the context itself | — |
 //! | `rep: Representation`, `reps: Vec<Representation>` | the raw representation(s) | — |
@@ -26,9 +26,7 @@ use crate::args::Args;
 use crate::diag::Errors;
 use crate::emit::{self, Callee, CratePath};
 use crate::names::to_camel_case_owned;
-use crate::types::{
-    is_named, named_or_ref, unwrap_first_arg, unwrap_named, unwrap_pair, unwrap_ref,
-};
+use crate::types::{is_named, named_or_ref, unwrap_first_arg, unwrap_named, unwrap_ref};
 
 /// Where a function is registered.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -229,7 +227,6 @@ pub(crate) enum Role<'a> {
         by_ref: bool,
     },
     Loader {
-        key: &'a Type,
         loader: &'a Type,
         name: Option<LitStr>,
     },
@@ -954,7 +951,7 @@ fn context<'a>(ty: &'a Type, site: Site, is_async: bool, errors: &mut Errors) ->
         errors.spanned(
             ty,
             "async functions return a `'static` future, so they cannot take the context: \
-             take what you need as parameters (`#[data] x: Arc<T>`, `DataLoader<K, L>`, \
+             take what you need as parameters (`#[data] x: Arc<T>`, `DataLoader<L>`, \
              arguments)",
         );
         return None;
@@ -967,10 +964,10 @@ fn context<'a>(ty: &'a Type, site: Site, is_async: bool, errors: &mut Errors) ->
 }
 
 fn loader<'a>(ty: &'a Type, name: Option<LitStr>, errors: &mut Errors) -> Option<Role<'a>> {
-    if let Some((key, loader)) = unwrap_pair(ty, "DataLoader") {
-        Some(Role::Loader { key, loader, name })
+    if let Some(loader) = unwrap_named(ty, "DataLoader") {
+        Some(Role::Loader { loader, name })
     } else {
-        errors.spanned(ty, "dataloader parameters must be `DataLoader<K, L>`");
+        errors.spanned(ty, "dataloader parameters must be `DataLoader<L>`");
         None
     }
 }
@@ -1284,7 +1281,7 @@ fn emit_extraction_expr(g: &Gen<'_>, p: &Param<'_>, ctx: &str, rep: &str, out: &
                 });
             }
         }
-        Role::Loader { key, loader, name } => {
+        Role::Loader { loader, name } => {
             emit::ident(out, ctx, span);
             emit::punct(out, '.', Spacing::Alone, span);
             emit::ident(
@@ -1298,8 +1295,6 @@ fn emit_extraction_expr(g: &Gen<'_>, p: &Param<'_>, ctx: &str, rep: &str, out: &
             );
             emit::colon2(out, span);
             emit::punct(out, '<', Spacing::Alone, span);
-            key.to_tokens(out);
-            emit::punct(out, ',', Spacing::Alone, span);
             loader.to_tokens(out);
             emit::punct(out, '>', Spacing::Alone, span);
             if let Some(n) = name {
@@ -2487,7 +2482,7 @@ mod tests {
             "RepV" => quote!(Representation),
             "RepR" => quote!(&Representation),
             "VecRep" => quote!(Vec<Representation>),
-            "DL" => quote!(DataLoader<K, L>),
+            "DL" => quote!(DataLoader<L>),
             "VecK" => quote!(Vec<K>),
             "Plain" => quote!(T),
             "RefPlain" => quote!(&T),

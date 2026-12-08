@@ -1387,8 +1387,6 @@ fn emit_item_entity_registration_chain(
             );
             emit::colon2(out, cs);
             emit::punct(out, '<', Spacing::Alone, cs);
-            emit::ident(out, "_", cs);
-            emit::punct(out, ',', Spacing::Alone, cs);
             loader.to_tokens(out);
             emit::punct(out, '>', Spacing::Alone, cs);
             emit::group(out, Delimiter::Parenthesis, cs, |args| {
@@ -1468,8 +1466,6 @@ fn emit_entity_registration_chain(
             );
             emit::colon2(out, cs);
             emit::punct(out, '<', Spacing::Alone, cs);
-            emit::ident(out, "_", cs);
-            emit::punct(out, ',', Spacing::Alone, cs);
             loader.to_tokens(out);
             emit::punct(out, '>', Spacing::Alone, cs);
             emit::group(out, Delimiter::Parenthesis, cs, |args| {

@@ -60,7 +60,7 @@ impl InventoryResolvers {
     #[query]
     async fn product(
         sku: String,
-        products: DataLoader<String, ProductLoader>,
+        products: DataLoader<ProductLoader>,
     ) -> Result<Option<Value>, Error> {
         Ok(products.load(sku).await?)
     }
@@ -113,7 +113,7 @@ impl InventoryResolvers {
     #[resolver(Product)]
     async fn warehouse(
         #[parent("warehouseCode")] code: String,
-        warehouses: DataLoader<String, WarehouseLoader>,
+        warehouses: DataLoader<WarehouseLoader>,
     ) -> Result<Value, Error> {
         warehouses
             .load(code.clone())

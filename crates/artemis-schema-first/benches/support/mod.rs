@@ -111,7 +111,8 @@ pub struct Viewer(pub String);
 #[derive(Clone)]
 pub struct AuthorLoader;
 
-impl BatchLoader<String> for AuthorLoader {
+impl BatchLoader for AuthorLoader {
+    type Key = String;
     type Value = Value;
     type Error = Infallible;
 
@@ -136,7 +137,8 @@ impl BatchLoader<String> for AuthorLoader {
 #[derive(Clone)]
 pub struct ProductLoader(pub Arc<Store>);
 
-impl BatchLoader<String> for ProductLoader {
+impl BatchLoader for ProductLoader {
+    type Key = String;
     type Value = Value;
     type Error = Infallible;
 
@@ -180,7 +182,7 @@ fn base(store: &Arc<Store>) -> ServerBuilder {
 pub fn hand_written(store: &Arc<Store>) -> Server {
     base(store)
         .query_async("product", |ctx| {
-            let loader = ctx.loader::<String, ProductLoader>();
+            let loader = ctx.loader::<ProductLoader>();
             let id = ctx.arg::<String>("id");
             async move { Ok(loader?.load(id?).await?) }
         })
@@ -206,7 +208,7 @@ pub fn hand_written(store: &Arc<Store>) -> Server {
             Ok(label(&name, price))
         })
         .resolver_async("Product", "author", |ctx| {
-            let loader = ctx.loader::<String, AuthorLoader>();
+            let loader = ctx.loader::<AuthorLoader>();
             let id = ctx.parent_as::<String>("authorId");
             async move {
                 let id = id?;
@@ -230,7 +232,7 @@ pub fn hand_written(store: &Arc<Store>) -> Server {
                 Ok(iter(store?.list(first, Some(price?), None)))
             }
         })
-        .entity_loader::<String, ProductLoader>("Product", |rep| {
+        .entity_loader::<ProductLoader>("Product", |rep| {
             rep.get("id").and_then(Value::as_str).map(str::to_owned)
         })
         .build()
@@ -252,7 +254,7 @@ impl MacroResolvers {
     #[query]
     async fn product(
         id: String,
-        loader: DataLoader<String, ProductLoader>,
+        loader: DataLoader<ProductLoader>,
     ) -> Result<Option<Value>, Error> {
         Ok(loader.load(id).await?)
     }
@@ -280,7 +282,7 @@ impl MacroResolvers {
     #[resolver(Product)]
     async fn author(
         #[parent("authorId")] id: String,
-        loader: DataLoader<String, AuthorLoader>,
+        loader: DataLoader<AuthorLoader>,
     ) -> Result<Value, Error> {
         loader
             .load(id.clone())
