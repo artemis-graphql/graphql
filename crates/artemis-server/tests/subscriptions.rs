@@ -492,7 +492,8 @@ struct Authors {
     names: Arc<Mutex<HashMap<i64, String>>>,
 }
 
-impl BatchLoader<i64> for Authors {
+impl BatchLoader for Authors {
+    type Key = i64;
     type Value = Value;
     type Error = std::convert::Infallible;
     fn load(
@@ -526,13 +527,13 @@ fn loader_server(feed: &Feed, authors: &Authors) -> Server {
         .batch_loader(authors.clone())
         .subscription("postAdded", move |ctx| {
             // The subscription's own scope has the loaders too.
-            ctx.loader::<i64, Authors>()?;
+            ctx.loader::<Authors>()?;
             subscribe_loads.fetch_add(1, Ordering::SeqCst);
             Ok(feed.subscribe())
         })
         .subscription("ticks", |_| Ok(stream::iter(0..1_i64)))
         .resolver_async("Post", "author", |ctx| {
-            let loader = ctx.loader::<i64, Authors>();
+            let loader = ctx.loader::<Authors>();
             let id = ctx.parent_as::<i64>("id");
             async move { Ok(loader?.load(id? % 2).await?.unwrap_or(Value::Null)) }
         })
@@ -564,7 +565,7 @@ fn every_event_gets_fresh_dataloaders() {
             move |_| Ok(feed.subscribe())
         })
         .resolver_async("Post", "author", |ctx| {
-            let loader = ctx.loader::<i64, Authors>();
+            let loader = ctx.loader::<Authors>();
             let id = ctx.parent_as::<i64>("id");
             async move { Ok(loader?.load(id? % 2).await?.unwrap_or(Value::Null)) }
         })

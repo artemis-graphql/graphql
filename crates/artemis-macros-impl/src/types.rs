@@ -16,30 +16,25 @@ pub(crate) fn last_path_segment(ty: &Type) -> Option<&PathSegment> {
     }
 }
 
-/// Up to two generic type arguments of a path segment, without allocating.
-fn type_args_pair(seg: &PathSegment) -> (usize, Option<&Type>, Option<&Type>) {
+/// Count of generic type arguments and the first one, without allocating.
+fn first_type_arg(seg: &PathSegment) -> (usize, Option<&Type>) {
     let PathArguments::AngleBracketed(a) = &seg.arguments else {
-        return (0, None, None);
+        return (0, None);
     };
     let mut count = 0;
     let mut first = None;
-    let mut second = None;
     // Use `.pairs()` rather than `.iter()`: in syn 2, `punctuated::Iter`
     // boxes its inner iterator (a heap allocation per call, freed again,
     // unless LLVM inlines it and elides the allocation), `Pairs` does not.
-    // Both yield the same arguments in the same order
-    // (`tests::type_args_pair_reads_as_pr46_did`).
     for pair in a.args.pairs() {
         if let GenericArgument::Type(t) = *pair.value() {
-            match count {
-                0 => first = Some(t),
-                1 => second = Some(t),
-                _ => {}
+            if count == 0 {
+                first = Some(t);
             }
             count += 1;
         }
     }
-    (count, first, second)
+    (count, first)
 }
 
 /// Whether `ty` (not a reference) is named `name` (last path segment).
@@ -53,8 +48,8 @@ pub(crate) fn unwrap_named<'a>(ty: &'a Type, name: &str) -> Option<&'a Type> {
     if seg.ident != name {
         return None;
     }
-    match type_args_pair(seg) {
-        (1, Some(t), _) => Some(t),
+    match first_type_arg(seg) {
+        (1, Some(t)) => Some(t),
         _ => None,
     }
 }
@@ -65,19 +60,7 @@ pub(crate) fn unwrap_first_arg<'a>(ty: &'a Type, name: &str) -> Option<&'a Type>
     if seg.ident != name {
         return None;
     }
-    type_args_pair(seg).1
-}
-
-/// `(K, L)` of `Name<K, L>` (exactly two type arguments).
-pub(crate) fn unwrap_pair<'a>(ty: &'a Type, name: &str) -> Option<(&'a Type, &'a Type)> {
-    let seg = last_path_segment(ty)?;
-    if seg.ident != name {
-        return None;
-    }
-    match type_args_pair(seg) {
-        (2, Some(a), Some(b)) => Some((a, b)),
-        _ => None,
-    }
+    first_type_arg(seg).1
 }
 
 /// `T` of `&T` / `&mut T`.
@@ -156,8 +139,8 @@ impl Shape {
             return Self::Unknown;
         };
         let ident = &seg.ident;
-        match type_args_pair(seg) {
-            (1, Some(inner), _) => {
+        match first_type_arg(seg) {
+            (1, Some(inner)) => {
                 if ident == "Option" {
                     Self::Option(Box::new(Self::of(inner)))
                 } else if ident == "Vec" {
@@ -175,7 +158,7 @@ impl Shape {
                     Self::Unknown
                 }
             }
-            (0, _, _) => {
+            (0, _) => {
                 if ident == "String" || ident == "str" || ident == "Cow" {
                     Self::Scalar(ScalarKind::String)
                 } else if ident == "Value" || ident == "OrderedMap" {

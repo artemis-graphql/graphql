@@ -73,10 +73,7 @@ impl From<StoreProduct> for Product {
 #[object(complex)]
 impl Product {
     /// The warehouse holding this product, batched per level by the warehouse loader.
-    async fn warehouse(
-        &self,
-        warehouses: DataLoader<String, WarehouseLoader>,
-    ) -> Result<Warehouse, Error> {
+    async fn warehouse(&self, warehouses: DataLoader<WarehouseLoader>) -> Result<Warehouse, Error> {
         let code = self.warehouse_code.clone();
         let val = warehouses
             .load(code.clone())
@@ -116,7 +113,7 @@ impl Query {
     /// A product by SKU, or null if there is none.
     async fn product(
         sku: Id,
-        products: DataLoader<String, ProductLoader>,
+        products: DataLoader<ProductLoader>,
     ) -> Result<Option<Product>, Error> {
         let loaded = products.load(sku.into_inner()).await?;
         loaded.as_ref().map(Product::from_value).transpose()

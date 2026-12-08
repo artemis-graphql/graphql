@@ -338,7 +338,8 @@ async fn persisted_routes_agree_on_every_request_kind() {
 
 #[derive(Clone)]
 struct Echo;
-impl artemis_dataloader::BatchLoader<i64> for Echo {
+impl artemis_dataloader::BatchLoader for Echo {
+    type Key = i64;
     type Value = i64;
     type Error = std::convert::Infallible;
     fn load(

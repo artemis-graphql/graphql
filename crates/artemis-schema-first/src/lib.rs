@@ -187,7 +187,7 @@
 //! | `#[local] x: &T`, `Option<&T>` | subtree local context (`Ctx::try_local` / `Ctx::local`) |
 //! | `#[local] x: Arc<T>`, `Option<Arc<T>>`, `T`, `Option<T>` | the same, shared or cloned (usable in `async fn`) |
 //! | `local: &LocalContext` / `LocalContext` | the subtree `LocalContext` map (by value in `async fn`) |
-//! | `loader: DataLoader<K, L>`, `#[loader("name")]` | this request's dataloader |
+//! | `loader: DataLoader<L>`, `#[loader("name")]` | this request's dataloader |
 //! | `#[parent] p: T` | the parent value (`&Value`, `Value`, or any `T: FromValue`) |
 //! | `#[parent("field")] f: T` | one field of the parent value |
 //! | `ctx: &Ctx<'_>` / `Ctx<'_>` | the context itself (sync resolvers) |
@@ -550,7 +550,7 @@ pub fn resolver(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// `#[entity(Type)]` (one representation per call, sync or async),
 /// `#[entity(Type, batch)]` (every representation of a request at once)
 /// or `#[entity(Type, loader = L)]` (backed by this request's
-/// `DataLoader<K, L>`; the function maps key fields to the key `K`). On a
+/// `DataLoader<L>`; the function maps key fields to `L::Key`). On a
 /// free function this also defines `register_<name>`.
 ///
 /// ```

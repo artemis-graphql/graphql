@@ -5,7 +5,6 @@ use std::collections::{HashMap, HashSet};
 use std::error::Error as StdError;
 use std::fmt::Write as _;
 use std::future::Future;
-use std::hash::Hash;
 use std::marker::PhantomData;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -246,22 +245,21 @@ where
 }
 
 /// A dataloader-backed entity resolver ([`LoaderEntity`]).
-struct LoaderEntityFactory<K, L, KF> {
+struct LoaderEntityFactory<L, KF> {
     key: KF,
     name: Option<String>,
-    _types: PhantomData<fn() -> (K, L)>,
+    _types: PhantomData<fn() -> L>,
 }
 
-impl<K, L, KF> EntityFactory for LoaderEntityFactory<K, L, KF>
+impl<L, KF> EntityFactory for LoaderEntityFactory<L, KF>
 where
-    K: Eq + Hash + Clone + Send + Sync + 'static,
-    L: BatchLoader<K> + 'static,
+    L: BatchLoader + 'static,
     L::Value: IntoResolveOutput,
     L::Error: Into<Error>,
-    KF: Fn(&Representation) -> Option<K> + Send + Sync + 'static,
+    KF: Fn(&Representation) -> Option<L::Key> + Send + Sync + 'static,
 {
     fn loader(&self) -> Option<(LoaderLookup<'_>, LoaderType)> {
-        let loader_type = LoaderType::of::<K, L>();
+        let loader_type = LoaderType::of::<L>();
         let lookup = match &self.name {
             None => LoaderLookup::Type(loader_type),
             Some(name) => LoaderLookup::Named(name),
@@ -271,7 +269,7 @@ where
 
     fn make(self: Box<Self>, shared: &Arc<Shared>) -> Arc<dyn EntityResolver> {
         let Self { key, name, .. } = *self;
-        Arc::new(LoaderEntity::<K, L, _> {
+        Arc::new(LoaderEntity::<L, _> {
             key,
             name,
             shared: Arc::clone(shared),
@@ -1297,7 +1295,7 @@ impl ServerBuilder {
         })
     }
 
-    /// Back entity type `type_name` with this request's `DataLoader<K, L>`
+    /// Back entity type `type_name` with this request's `DataLoader<L>`
     /// (which must be registered with [`ServerBuilder::loader`]): `key`
     /// projects a representation to a loader key, the batch goes through
     /// one `load_many`, and keys the loader does not return resolve to
@@ -1305,24 +1303,23 @@ impl ServerBuilder {
     /// `BAD_USER_INPUT`.
     ///
     /// ```ignore
-    /// builder.entity_loader::<String, ProductLoader>("Product", |rep| {
+    /// builder.entity_loader::<ProductLoader>("Product", |rep| {
     ///     rep.get("id").and_then(Value::as_str).map(str::to_owned)
     /// })
     /// ```
-    pub fn entity_loader<K, L>(
+    pub fn entity_loader<L>(
         self,
         type_name: impl Into<String>,
-        key: impl Fn(&Representation) -> Option<K> + Send + Sync + 'static,
+        key: impl Fn(&Representation) -> Option<L::Key> + Send + Sync + 'static,
     ) -> Self
     where
-        K: Eq + Hash + Clone + Send + Sync + 'static,
-        L: BatchLoader<K> + 'static,
+        L: BatchLoader + 'static,
         L::Value: IntoResolveOutput,
         L::Error: Into<Error>,
     {
         self.push_entity(
             type_name,
-            Box::new(LoaderEntityFactory::<K, L, _> {
+            Box::new(LoaderEntityFactory::<L, _> {
                 key,
                 name: None,
                 _types: PhantomData,
@@ -1332,21 +1329,20 @@ impl ServerBuilder {
 
     /// Like [`ServerBuilder::entity_loader`], with the loader registered
     /// under `loader_name`.
-    pub fn entity_loader_named<K, L>(
+    pub fn entity_loader_named<L>(
         self,
         type_name: impl Into<String>,
         loader_name: impl Into<String>,
-        key: impl Fn(&Representation) -> Option<K> + Send + Sync + 'static,
+        key: impl Fn(&Representation) -> Option<L::Key> + Send + Sync + 'static,
     ) -> Self
     where
-        K: Eq + Hash + Clone + Send + Sync + 'static,
-        L: BatchLoader<K> + 'static,
+        L: BatchLoader + 'static,
         L::Value: IntoResolveOutput,
         L::Error: Into<Error>,
     {
         self.push_entity(
             type_name,
-            Box::new(LoaderEntityFactory::<K, L, _> {
+            Box::new(LoaderEntityFactory::<L, _> {
                 key,
                 name: Some(loader_name.into()),
                 _types: PhantomData,
@@ -1372,25 +1368,23 @@ impl ServerBuilder {
     // ------------------------------------------------------------------
 
     /// Register a dataloader: `factory` runs once per request and its
-    /// loader is reached with [`Ctx::loader::<K, L>`](Ctx::loader). Batches
+    /// loader is reached with [`Ctx::loader::<L>`](Ctx::loader). Batches
     /// are dispatched by the executor whenever the current level of
     /// resolvers has yielded, never by a timer.
-    pub fn loader<K, L, F>(self, factory: F) -> Self
+    pub fn loader<L, F>(self, factory: F) -> Self
     where
-        K: Eq + Hash + Clone + Send + Sync + 'static,
-        L: BatchLoader<K> + 'static,
-        F: Fn() -> DataLoader<K, L> + Send + Sync + 'static,
+        L: BatchLoader + 'static,
+        F: Fn() -> DataLoader<L> + Send + Sync + 'static,
     {
         self.loader_with_context(move |_| factory())
     }
 
     /// Register a dataloader whose factory sees the request's data (for
     /// loaders scoped to the caller, e.g. per tenant or per user).
-    pub fn loader_with_context<K, L, F>(mut self, factory: F) -> Self
+    pub fn loader_with_context<L, F>(mut self, factory: F) -> Self
     where
-        K: Eq + Hash + Clone + Send + Sync + 'static,
-        L: BatchLoader<K> + 'static,
-        F: Fn(&RequestData) -> DataLoader<K, L> + Send + Sync + 'static,
+        L: BatchLoader + 'static,
+        F: Fn(&RequestData) -> DataLoader<L> + Send + Sync + 'static,
     {
         self.loaders.push(LoaderFactory::typed(factory));
         self
@@ -1398,11 +1392,10 @@ impl ServerBuilder {
 
     /// Register a dataloader under `name` (for several loaders of the same
     /// type), reached with [`Ctx::loader_named`].
-    pub fn loader_named<K, L, F>(mut self, name: impl Into<String>, factory: F) -> Self
+    pub fn loader_named<L, F>(mut self, name: impl Into<String>, factory: F) -> Self
     where
-        K: Eq + Hash + Clone + Send + Sync + 'static,
-        L: BatchLoader<K> + 'static,
-        F: Fn() -> DataLoader<K, L> + Send + Sync + 'static,
+        L: BatchLoader + 'static,
+        F: Fn() -> DataLoader<L> + Send + Sync + 'static,
     {
         self.loaders
             .push(LoaderFactory::named(name.into(), move |_: &RequestData| {
@@ -1413,19 +1406,17 @@ impl ServerBuilder {
 
     /// Register a cloneable [`BatchLoader`] with the default
     /// [`LoaderConfig`]: each request gets `DataLoader::new(loader.clone())`.
-    pub fn batch_loader<K, L>(self, loader: L) -> Self
+    pub fn batch_loader<L>(self, loader: L) -> Self
     where
-        K: Eq + Hash + Clone + Send + Sync + 'static,
-        L: BatchLoader<K> + Clone + 'static,
+        L: BatchLoader + Clone + 'static,
     {
         self.loader(move || DataLoader::new(loader.clone()))
     }
 
     /// Register a cloneable [`BatchLoader`] with `config`.
-    pub fn batch_loader_with_config<K, L>(self, loader: L, config: LoaderConfig) -> Self
+    pub fn batch_loader_with_config<L>(self, loader: L, config: LoaderConfig) -> Self
     where
-        K: Eq + Hash + Clone + Send + Sync + 'static,
-        L: BatchLoader<K> + Clone + 'static,
+        L: BatchLoader + Clone + 'static,
     {
         self.loader(move || DataLoader::with_config(loader.clone(), config.clone()))
     }

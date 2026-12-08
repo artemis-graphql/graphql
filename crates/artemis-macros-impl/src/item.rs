@@ -823,20 +823,20 @@ fn check_entity(
 
 /// Extra validated metadata needed to emit a registration without
 /// re-validating or building intermediate `TokenStream`s.
-enum RegistrationPlan<'a> {
+enum RegistrationPlan {
     Standard,
     Batch(func::BatchOutput),
-    Loader { key: &'a Type, returns_option: bool },
+    Loader { returns_option: bool },
 }
 
 /// Validate registration-specific constraints for `target` and `f` before
 /// emitting tokens.
-fn plan_registration<'a>(
+fn plan_registration(
     target: &Target,
-    f: &Func<'a>,
+    f: &Func<'_>,
     errors: &mut Errors,
     ret_span: Span,
-) -> Option<RegistrationPlan<'a>> {
+) -> Option<RegistrationPlan> {
     match target {
         Target::Root {
             root: Root::Subscription,
@@ -887,11 +887,8 @@ fn plan_registration<'a>(
                 Some(RegistrationPlan::Batch(out))
             }
             EntityMode::Loader { .. } => {
-                let (key, returns_option) = match f.output {
-                    func::Output::Plain(t) => match unwrap_named(t, "Option") {
-                        Some(inner) => (inner, true),
-                        None => (t, false),
-                    },
+                let returns_option = match f.output {
+                    func::Output::Plain(t) => unwrap_named(t, "Option").is_some(),
                     func::Output::Result(_) | func::Output::Unit => {
                         errors.at(
                             ret_span,
@@ -904,10 +901,7 @@ fn plan_registration<'a>(
                     errors.at(f.ident.span(), "a dataloader-backed #[entity] function maps key fields to a loader key; it cannot be async");
                     return None;
                 }
-                Some(RegistrationPlan::Loader {
-                    key,
-                    returns_option,
-                })
+                Some(RegistrationPlan::Loader { returns_option })
             }
         },
     }
@@ -921,7 +915,7 @@ fn plan_registration<'a>(
 fn emit_registration_chain(
     target: &Target,
     f: &Func<'_>,
-    plan: &RegistrationPlan<'_>,
+    plan: &RegistrationPlan,
     cx: &Context<'_>,
     callee: Callee<'_>,
     empty: &TokenStream,
@@ -1054,13 +1048,7 @@ fn emit_registration_chain(
                     });
                 });
             }
-            (
-                EntityMode::Loader { loader, name },
-                RegistrationPlan::Loader {
-                    key,
-                    returns_option,
-                },
-            ) => {
+            (EntityMode::Loader { loader, name }, RegistrationPlan::Loader { returns_option }) => {
                 emit::ident(
                     out,
                     if name.is_some() {
@@ -1072,8 +1060,6 @@ fn emit_registration_chain(
                 );
                 emit::colon2(out, cs);
                 emit::punct(out, '<', Spacing::Alone, cs);
-                key.to_tokens(out);
-                emit::punct(out, ',', Spacing::Alone, cs);
                 loader.to_tokens(out);
                 emit::punct(out, '>', Spacing::Alone, cs);
                 emit::group(out, Delimiter::Parenthesis, cs, |args| {
@@ -1586,7 +1572,7 @@ pub(crate) fn resolvers(attr: TokenStream, item: TokenStream) -> TokenStream {
 
     // Pass 2 (shared borrow of `imp`): parse targets, analyse signatures, run
     // SDL and duplicate checks, and collect registration plans.
-    let mut registered: Vec<(usize, Func<'_>, RegistrationPlan<'_>)> =
+    let mut registered: Vec<(usize, Func<'_>, RegistrationPlan)> =
         Vec::with_capacity(prepared.len());
     let mut uses_self = false;
     let mut seen = CoordIndex::with_capacity(prepared.len());
@@ -1752,7 +1738,7 @@ pub(crate) fn function(marker: Marker, attr: TokenStream, item: TokenStream) -> 
     };
     let helpers = func::strip_helpers(&mut item_fn.sig, &mut errors);
     let ret = ret_span(&item_fn.sig);
-    let mut registered: Option<(Target, Func<'_>, RegistrationPlan<'_>)> = None;
+    let mut registered: Option<(Target, Func<'_>, RegistrationPlan)> = None;
     if let Some(target) = target {
         let f = func::parse(&item_fn.sig, &helpers, target.site(), &mut errors);
         if f.receiver {

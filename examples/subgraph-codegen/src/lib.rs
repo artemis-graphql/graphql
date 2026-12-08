@@ -95,7 +95,7 @@ impl schema::QueryResolvers for InventoryResolvers {
     /// Through this request's product loader, so `_entities` and `product`
     /// share one batch and cache.
     fn product(&self, ctx: &Ctx<'_>, args: QueryProductArgs) -> ResolverFuture<Option<Product>> {
-        let loader = ctx.loader::<String, ProductLoader>();
+        let loader = ctx.loader::<ProductLoader>();
         Box::pin(async move { loaded_product(loader?.load(args.sku).await?.as_ref()) })
     }
 
@@ -158,7 +158,7 @@ impl schema::ProductResolvers for InventoryResolvers {
     /// A product's warehouse, batched per level by the warehouse loader;
     /// the parent carries the warehouse code (`Config::extra_field`).
     fn warehouse(&self, ctx: &Ctx<'_>, parent: ProductRef<'_>) -> ResolverFuture<Warehouse> {
-        let loader = ctx.loader::<String, WarehouseLoader>();
+        let loader = ctx.loader::<WarehouseLoader>();
         let code = parent.warehouse_code().map(str::to_owned);
         Box::pin(async move {
             let code = code?;
@@ -177,7 +177,7 @@ impl schema::ProductEntity for InventoryResolvers {
         ctx: &EntityCtx<'_>,
         key: ProductKey,
     ) -> ResolverFuture<Option<Product>> {
-        let loader = ctx.loader::<String, ProductLoader>();
+        let loader = ctx.loader::<ProductLoader>();
         Box::pin(async move { loaded_product(loader?.load(key.sku).await?.as_ref()) })
     }
 }

@@ -143,7 +143,8 @@ const SUBGRAPH: &str = r#"
 #[derive(Clone)]
 struct NameLoader(Arc<AtomicUsize>);
 
-impl BatchLoader<String> for NameLoader {
+impl BatchLoader for NameLoader {
+    type Key = String;
     type Value = String;
     type Error = std::convert::Infallible;
 
@@ -169,7 +170,7 @@ fn async_entities_run_concurrently_and_share_one_batch() {
         .batch_loader(NameLoader(Arc::clone(&batches)))
         .query("ping", |_| Ok(true))
         .entity_fn_async("User", |ctx, rep| {
-            let loader = ctx.loader::<String, NameLoader>();
+            let loader = ctx.loader::<NameLoader>();
             let id = input_field::<String>(rep.fields(), "User", "id");
             async move {
                 let id = id?;
@@ -210,7 +211,7 @@ fn async_entities_run_concurrently_and_share_one_batch() {
 fn try_async_resolvers_short_circuit_setup_errors_and_map_future_errors() {
     async fn lookup(
         id: String,
-        loader: artemis_dataloader::DataLoader<String, NameLoader>,
+        loader: artemis_dataloader::DataLoader<NameLoader>,
     ) -> Result<Option<Value>, Error> {
         if id == "boom" {
             return Err(Error::new("boom"));
@@ -244,7 +245,7 @@ fn try_async_resolvers_short_circuit_setup_errors_and_map_future_errors() {
         )
         .batch_loader(NameLoader(Arc::clone(&batches)))
         .try_query_async("user", |ctx| {
-            Ok(lookup(ctx.arg("id")?, ctx.loader::<String, NameLoader>()?))
+            Ok(lookup(ctx.arg("id")?, ctx.loader::<NameLoader>()?))
         })
         .try_query_async("missingData", |ctx| {
             let _: Arc<u64> = ctx.data_arc()?;
@@ -256,7 +257,7 @@ fn try_async_resolvers_short_circuit_setup_errors_and_map_future_errors() {
         })
         .try_entity_fn_async("User", |ctx, rep| {
             let id = input_field::<String>(rep.fields(), "User", "id")?;
-            let loader = ctx.loader::<String, NameLoader>()?;
+            let loader = ctx.loader::<NameLoader>()?;
             Ok(lookup(id, loader))
         })
         .build()

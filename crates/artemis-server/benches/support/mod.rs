@@ -380,7 +380,8 @@ fn dispatch() -> Workload {
 #[derive(Clone, Copy)]
 pub struct AuthorLoader;
 
-impl BatchLoader<i64> for AuthorLoader {
+impl BatchLoader for AuthorLoader {
+    type Key = i64;
     type Value = Value;
     type Error = std::convert::Infallible;
     fn load(
@@ -405,7 +406,8 @@ impl BatchLoader<i64> for AuthorLoader {
 #[derive(Clone, Copy)]
 pub struct OrgLoader;
 
-impl BatchLoader<i64> for OrgLoader {
+impl BatchLoader for OrgLoader {
+    type Key = i64;
     type Value = Value;
     type Error = std::convert::Infallible;
     fn load(
@@ -495,12 +497,12 @@ fn server_loaders(builder: ServerBuilder) -> ServerBuilder {
         .batch_loader(AuthorLoader)
         .batch_loader(OrgLoader)
         .resolver_async("Post", "author", |ctx| {
-            let loader = ctx.loader::<i64, AuthorLoader>();
+            let loader = ctx.loader::<AuthorLoader>();
             let id = ctx.parent_as::<i64>("id");
             async move { Ok(loader?.load(id? % 20).await?) }
         })
         .resolver_async("Author", "org", |ctx| {
-            let loader = ctx.loader::<i64, OrgLoader>();
+            let loader = ctx.loader::<OrgLoader>();
             let id = ctx.parent_as::<i64>("id");
             async move { Ok(loader?.load(id? % 5).await?) }
         })
@@ -521,7 +523,7 @@ fn core_loaders(builder: SchemaBuilder) -> SchemaBuilder {
             async move {
                 let reg = reg.ok_or_else(|| FieldError::new("no registry"))?;
                 let loader = reg
-                    .get::<i64, AuthorLoader>()
+                    .get::<AuthorLoader>()
                     .ok_or_else(|| FieldError::new("no loader"))?;
                 Ok(loader
                     .load(id % 20)
@@ -541,7 +543,7 @@ fn core_loaders(builder: SchemaBuilder) -> SchemaBuilder {
             async move {
                 let reg = reg.ok_or_else(|| FieldError::new("no registry"))?;
                 let loader = reg
-                    .get::<i64, OrgLoader>()
+                    .get::<OrgLoader>()
                     .ok_or_else(|| FieldError::new("no loader"))?;
                 Ok(loader
                     .load(id % 5)

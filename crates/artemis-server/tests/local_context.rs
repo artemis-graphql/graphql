@@ -231,7 +231,8 @@ fn map_result_directive_preserves_local_context() {
 #[derive(Clone)]
 struct ItemLoader;
 
-impl BatchLoader<String> for ItemLoader {
+impl BatchLoader for ItemLoader {
+    type Key = String;
     type Value = WithLocal<Value>;
     type Error = std::convert::Infallible;
 
@@ -320,7 +321,7 @@ fn federation_entities_propagate_per_entity_local_context() {
                 Ok(items)
             }
         })
-        .entity_loader::<_, ItemLoader>("Loaded", |rep| {
+        .entity_loader::<ItemLoader>("Loaded", |rep| {
             rep.fields()
                 .get("id")
                 .and_then(Value::as_str)

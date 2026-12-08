@@ -30,7 +30,8 @@ struct ProfileBatchLoader {
     total_keys: Arc<AtomicUsize>,
 }
 
-impl BatchLoader<i64> for ProfileBatchLoader {
+impl BatchLoader for ProfileBatchLoader {
+    type Key = i64;
     type Value = String;
     type Error = String;
 
@@ -52,7 +53,8 @@ struct OrgBatchLoader {
     batch_calls: Arc<AtomicUsize>,
 }
 
-impl BatchLoader<i64> for OrgBatchLoader {
+impl BatchLoader for OrgBatchLoader {
+    type Key = i64;
     type Value = String;
     type Error = String;
 
@@ -129,7 +131,7 @@ async fn executor_batches_nested_dataloader_waves_across_list_fanout() {
                 .data_arc::<LoaderRegistry>()
                 .expect("LoaderRegistry in RequestData");
             async move {
-                let loader = reg.get::<i64, ProfileBatchLoader>().unwrap();
+                let loader = reg.get::<ProfileBatchLoader>().unwrap();
                 let bio = loader
                     .load(user_id)
                     .await
@@ -152,7 +154,7 @@ async fn executor_batches_nested_dataloader_waves_across_list_fanout() {
                 .data_arc::<LoaderRegistry>()
                 .expect("LoaderRegistry in RequestData");
             async move {
-                let loader = reg.get::<i64, OrgBatchLoader>().unwrap();
+                let loader = reg.get::<OrgBatchLoader>().unwrap();
                 let name = loader
                     .load(org_id)
                     .await
@@ -299,7 +301,7 @@ async fn incremental_delivery_dispatches_and_batches_deferred_loads() {
                 .unwrap();
             let reg = ctx.data_arc::<LoaderRegistry>().unwrap();
             async move {
-                let loader = reg.get::<i64, ProfileBatchLoader>().unwrap();
+                let loader = reg.get::<ProfileBatchLoader>().unwrap();
                 let bio = loader.load(id).await.map_err(FieldError::new)?;
                 Ok(Value::String(bio.unwrap_or_default()))
             }
@@ -357,7 +359,7 @@ async fn a_ready_stream_does_not_starve_a_deferred_load() {
         .async_resolver("User", "bio", |ctx| {
             let reg = ctx.data_arc::<LoaderRegistry>().unwrap();
             async move {
-                let loader = reg.get::<i64, ProfileBatchLoader>().unwrap();
+                let loader = reg.get::<ProfileBatchLoader>().unwrap();
                 let bio = loader.load(1).await.map_err(FieldError::new)?;
                 Ok(Value::String(bio.unwrap_or_default()))
             }

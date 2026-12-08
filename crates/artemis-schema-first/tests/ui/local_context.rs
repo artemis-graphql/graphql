@@ -17,7 +17,8 @@ struct Tenant(String);
 #[derive(Clone)]
 struct OrgLoader;
 
-impl BatchLoader<String> for OrgLoader {
+impl BatchLoader for OrgLoader {
+    type Key = String;
     type Value = Value;
     type Error = String;
 
