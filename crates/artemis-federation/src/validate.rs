@@ -80,43 +80,17 @@ pub(crate) fn validate_subgraph(schema: &Schema, metadata: &SubgraphMetadata) ->
                 } else {
                     continue;
                 };
-                let ctx = FieldSetContext::Field(type_name, field_name);
-                let fs = match field_set_argument(dir) {
-                    Ok(src) => match FieldSet::parse(src) {
-                        Ok(fs) => fs,
-                        Err(msg) => {
-                            out.push(Diagnostic::new(
-                                invalid_code(usage),
-                                format!("{ctx}, for @{}: {msg}", dir.name),
-                            ));
-                            continue;
-                        }
-                    },
-                    Err(msg) => {
-                        out.push(Diagnostic::new(
-                            ErrorCode::InvalidDirectiveArgument,
-                            format!("{ctx}: {msg}"),
-                        ));
-                        continue;
-                    }
-                };
-                let target = if usage == FieldSetUsage::Provides {
-                    let ret = field.ty.named_type();
-                    if !schema.get_type(ret).is_some_and(TypeDef::is_composite_type) {
-                        out.push(Diagnostic::new(
-                            ErrorCode::ProvidesOnNonObjectField,
-                            format!(
-                                "{ctx}: @{} cannot be used on a field of non-composite type \"{}\"",
-                                dir.name, field.ty
-                            ),
-                        ));
-                        continue;
-                    }
-                    ret
-                } else {
-                    type_name.as_str()
-                };
-                fs.validate_into(schema, target, usage, fed2, &is_external, &ctx, &mut out);
+                validate_field_set_directive(
+                    schema,
+                    type_name,
+                    field_name,
+                    field,
+                    dir,
+                    usage,
+                    fed2,
+                    &is_external,
+                    &mut out,
+                );
             }
         }
     }
@@ -126,6 +100,79 @@ pub(crate) fn validate_subgraph(schema: &Schema, metadata: &SubgraphMetadata) ->
         check_compose_directives(schema, metadata, &mut out);
     }
     out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_field_set_directive(
+    schema: &Schema,
+    type_name: &str,
+    field_name: &str,
+    field: &FieldDef,
+    dir: &AppliedDirective,
+    usage: FieldSetUsage,
+    fed2: bool,
+    is_external: &dyn Fn(&TypeDef, &FieldDef) -> bool,
+    out: &mut Vec<Diagnostic>,
+) {
+    let ctx = FieldSetContext::Field(type_name, field_name);
+    let src = match field_set_argument(dir) {
+        Ok(src) => src,
+        Err(msg) => {
+            out.push(Diagnostic::new(
+                ErrorCode::InvalidDirectiveArgument,
+                format!("{ctx}: {msg}"),
+            ));
+            return;
+        }
+    };
+    let target = if usage == FieldSetUsage::Provides {
+        let ret = field.ty.named_type();
+        if !schema.get_type(ret).is_some_and(TypeDef::is_composite_type) {
+            // Preserve exact diagnostic order: parse errors on `fields:`
+            // are reported before `ProvidesOnNonObjectField`.
+            if let Err(msg) = FieldSet::parse(src) {
+                out.push(Diagnostic::new(
+                    invalid_code(usage),
+                    format!("{ctx}, for @{}: {msg}", dir.name),
+                ));
+                return;
+            }
+            out.push(Diagnostic::new(
+                ErrorCode::ProvidesOnNonObjectField,
+                format!(
+                    "{ctx}: @{} cannot be used on a field of non-composite type \"{}\"",
+                    dir.name, field.ty
+                ),
+            ));
+            return;
+        }
+        ret
+    } else {
+        type_name
+    };
+    if FieldSet::try_validate_flat_str_into(
+        src,
+        schema,
+        target,
+        usage,
+        fed2,
+        is_external,
+        &ctx,
+        out,
+    ) {
+        return;
+    }
+    let fs = match FieldSet::parse(src) {
+        Ok(fs) => fs,
+        Err(msg) => {
+            out.push(Diagnostic::new(
+                invalid_code(usage),
+                format!("{ctx}, for @{}: {msg}", dir.name),
+            ));
+            return;
+        }
+    };
+    fs.validate_into(schema, target, usage, fed2, is_external, &ctx, out);
 }
 
 const fn invalid_code(usage: FieldSetUsage) -> ErrorCode {

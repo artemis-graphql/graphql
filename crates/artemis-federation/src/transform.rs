@@ -3,6 +3,7 @@
 //! `Query._service`, and `Query._entities` added.
 
 use std::collections::HashSet;
+use std::hash::{BuildHasher, Hasher};
 
 use artemis_core::OrderedMap;
 use artemis_parser as ast;
@@ -11,6 +12,38 @@ use crate::error::{Diagnostic, ErrorCode, FederationError};
 use crate::field_set::FieldSet;
 use crate::link::Links;
 use crate::spec::{FederationDirective, FederationSpec};
+
+/// Fast FNV-1a hasher for transient startup-only type-name sets (matching
+/// `artemis_core::OrderedMap`), avoiding `RandomState` initialization and
+/// `SipHash` overhead on short GraphQL identifiers.
+#[derive(Default, Clone, Copy)]
+struct FnvBuildHasher;
+
+struct FnvHasher(u64);
+
+impl BuildHasher for FnvBuildHasher {
+    type Hasher = FnvHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> FnvHasher {
+        FnvHasher(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl Hasher for FnvHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+}
 
 /// Names the transform adds; user schemas must not define them.
 pub const RESERVED_TYPE_NAMES: [&str; 3] = ["_Service", "_Entity", "_Any"];
@@ -173,9 +206,7 @@ pub fn transform(docs: Vec<ast::Document>) -> Result<TransformedSubgraph, Federa
     };
 
     let mut definitions = if docs.len() == 1 {
-        let mut defs = docs.into_iter().next().expect("len == 1").definitions;
-        defs.reserve(32);
-        defs
+        docs.into_iter().next().expect("len == 1").definitions
     } else {
         let total: usize = docs.iter().map(|d| d.definitions.len()).sum();
         let mut defs: Vec<ast::Definition> = Vec::with_capacity(total + 32);
@@ -185,17 +216,22 @@ pub fn transform(docs: Vec<ast::Document>) -> Result<TransformedSubgraph, Federa
         defs
     };
 
-    let (metadata, extra_defs, promote_indices) = {
+    let (metadata, existing_defs, spec_def_count, has_query, promote_indices) = {
         let mut query_type: Option<&str> = None;
-        let mut defined_types: HashSet<&str> = HashSet::with_capacity(definitions.len() + 16);
-        let mut defined_directives: HashSet<&str> = HashSet::new();
+        let mut defined_types: HashSet<&str, FnvBuildHasher> =
+            HashSet::with_capacity_and_hasher(definitions.len(), FnvBuildHasher);
+        let mut defined_directives: Vec<&str> = Vec::new();
+        let mut has_type_extensions = false;
         for def in &definitions {
             match def {
                 ast::Definition::Type(td) => {
                     defined_types.insert(td.name().as_str());
                 }
+                ast::Definition::TypeExtension(_) => {
+                    has_type_extensions = true;
+                }
                 ast::Definition::Directive(dd) => {
-                    defined_directives.insert(dd.name.as_str());
+                    defined_directives.push(dd.name.as_str());
                 }
                 ast::Definition::Schema(ast::SchemaDefinition {
                     root_operation_types,
@@ -218,11 +254,13 @@ pub fn transform(docs: Vec<ast::Document>) -> Result<TransformedSubgraph, Federa
 
         // Record orphan extensions to promote in place once borrows of `definitions` end.
         let mut promote_indices = Vec::new();
-        for (idx, def) in definitions.iter().enumerate() {
-            if let ast::Definition::TypeExtension(ext) = def
-                && defined_types.insert(type_extension_name(ext))
-            {
-                promote_indices.push(idx);
+        if has_type_extensions {
+            for (idx, def) in definitions.iter().enumerate() {
+                if let ast::Definition::TypeExtension(ext) = def
+                    && defined_types.insert(type_extension_name(ext))
+                {
+                    promote_indices.push(idx);
+                }
             }
         }
 
@@ -274,21 +312,20 @@ pub fn transform(docs: Vec<ast::Document>) -> Result<TransformedSubgraph, Federa
             for dir in directives.iter().filter(|d| d.name.as_str() == key_name) {
                 match parse_key(dir, name.as_str()) {
                     Ok(key) => {
-                        let entry = if let Some(e) = entities.get_mut(name.as_str()) {
-                            e
+                        if let Some(entry) = entities.get_mut(name.as_str()) {
+                            entry.keys.push(key);
                         } else {
+                            let owned_name = name.as_str().to_owned();
                             entities.insert(
-                                name.as_str().to_owned(),
+                                owned_name.clone(),
                                 EntityType {
-                                    name: name.as_str().to_owned(),
+                                    name: owned_name,
                                     kind,
-                                    keys: Vec::new(),
+                                    keys: vec![key],
                                     is_interface_object: false,
                                 },
                             );
-                            entities.get_mut(name.as_str()).expect("just inserted")
-                        };
-                        entry.keys.push(key);
+                        }
                     }
                     Err(d) => diagnostics.push(d),
                 }
@@ -311,15 +348,18 @@ pub fn transform(docs: Vec<ast::Document>) -> Result<TransformedSubgraph, Federa
             query_type,
         };
 
-        let mut extra_defs: Vec<ast::Definition> = Vec::with_capacity(24);
-        metadata.spec.push_definitions_ast(
-            &mut extra_defs,
+        let (existing_defs, spec_def_count) = metadata.spec.check_existing_defs(
             |t| defined_types.contains(t),
-            |d| defined_directives.contains(d),
+            |d| defined_directives.contains(&d),
         );
-        push_subgraph_definitions_ast(&mut extra_defs, &metadata, has_query);
 
-        (metadata, extra_defs, promote_indices)
+        (
+            metadata,
+            existing_defs,
+            spec_def_count,
+            has_query,
+            promote_indices,
+        )
     };
 
     // Promote orphan extensions in place without reallocating `definitions`.
@@ -336,7 +376,12 @@ pub fn transform(docs: Vec<ast::Document>) -> Result<TransformedSubgraph, Federa
         definitions[idx] = ast::Definition::Type(promote_extension(ext));
     }
 
-    definitions.extend(extra_defs);
+    let subgraph_def_count = if metadata.has_entities() { 4 } else { 3 };
+    definitions.reserve(spec_def_count + subgraph_def_count);
+    metadata
+        .spec
+        .push_definitions_ast(&mut definitions, &existing_defs);
+    push_subgraph_definitions_ast(&mut definitions, &metadata, has_query);
 
     Ok(TransformedSubgraph {
         document: ast::Document {
@@ -451,10 +496,11 @@ fn push_subgraph_definitions_ast(
     }
 
     if has_entities {
-        let member_types = metadata
-            .entity_union_members()
-            .map(|e| name(&e.name))
-            .collect();
+        let member_count = metadata.entity_union_members().count();
+        let mut member_types = Vec::with_capacity(member_count);
+        for e in metadata.entity_union_members() {
+            member_types.push(name(&e.name));
+        }
         out.push(ast::Definition::Type(ast::TypeDefinition::Union(
             ast::UnionTypeDefinition {
                 description: None,
