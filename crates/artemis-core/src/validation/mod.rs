@@ -104,12 +104,83 @@ impl<'a> OpsList<'a> {
     }
 }
 
+/// Zero-allocation spread list for the common 0–1 fragment-spread cases.
+pub(crate) enum FragSpreads<'a> {
+    Empty,
+    One((usize, &'a ast::FragmentSpread)),
+    Many(Vec<(usize, &'a ast::FragmentSpread)>),
+}
+
+impl<'a> FragSpreads<'a> {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[(usize, &'a ast::FragmentSpread)] {
+        match self {
+            Self::Empty => &[],
+            Self::One(item) => std::slice::from_ref(item),
+            Self::Many(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, item: (usize, &'a ast::FragmentSpread)) {
+        match self {
+            Self::Empty => *self = Self::One(item),
+            Self::One(first) => *self = Self::Many(vec![*first, item]),
+            Self::Many(v) => v.push(item),
+        }
+    }
+}
+
+/// Zero-allocation dense bitset for `<= 64` fragments, spilling to `Vec<bool>`
+/// only for larger documents.
+pub(crate) enum FragBitset {
+    Small(u64),
+    Large(Vec<bool>),
+}
+
+impl FragBitset {
+    #[inline]
+    pub(crate) fn new(len: usize) -> Self {
+        if len <= 64 {
+            Self::Small(0)
+        } else {
+            Self::Large(vec![false; len])
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, idx: usize) -> bool {
+        match self {
+            Self::Small(bits) => idx < 64 && ((*bits >> idx) & 1) != 0,
+            Self::Large(flags) => flags.get(idx).copied().unwrap_or(false),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set(&mut self, idx: usize) -> bool {
+        match self {
+            Self::Small(bits) => {
+                let mask = 1u64 << idx;
+                let was = (*bits & mask) != 0;
+                *bits |= mask;
+                was
+            }
+            Self::Large(flags) => std::mem::replace(&mut flags[idx], true),
+        }
+    }
+}
+
 /// Indexed fragment metadata populated once and reused across validation rules.
 pub(crate) struct FragmentEntry<'a> {
     pub(crate) def: &'a ast::FragmentDefinition,
     pub(crate) type_def: Option<&'a TypeDef>,
     pub(crate) composite_type: Option<&'a TypeDef>,
-    pub(crate) spreads: Vec<(usize, &'a ast::FragmentSpread)>,
+    pub(crate) spreads: FragSpreads<'a>,
     pub(crate) var_usages: Vec<VarUsage<'a>>,
 }
 
@@ -120,7 +191,7 @@ pub(crate) struct ValidationContext<'a> {
     pub(crate) source: Option<&'a str>,
     pub(crate) fragments: OrderedMap<&'a str, FragmentEntry<'a>>,
     pub(crate) operations: OpsList<'a>,
-    pub(crate) used_fragments: Vec<bool>,
+    pub(crate) used_fragments: FragBitset,
     pub(crate) any_frag_var_usages: bool,
     /// `true` once the fused walk saw a `@defer` or `@stream` directive on a
     /// selection.
@@ -130,7 +201,20 @@ pub(crate) struct ValidationContext<'a> {
 
 impl<'a> ValidationContext<'a> {
     fn new(schema: &'a Schema, document: &'a ast::Document, source: Option<&'a str>) -> Self {
-        let mut fragments: OrderedMap<&'a str, FragmentEntry<'a>> = OrderedMap::new();
+        let frag_hint = if document.definitions.len() > 1 {
+            document
+                .definitions
+                .iter()
+                .filter(|d| matches!(d, ast::Definition::Fragment(_)))
+                .count()
+        } else {
+            0
+        };
+        let mut fragments: OrderedMap<&'a str, FragmentEntry<'a>> = if frag_hint > 0 {
+            OrderedMap::with_capacity(frag_hint)
+        } else {
+            OrderedMap::new()
+        };
         let mut operations = OpsList::Empty;
         let mut errors = Vec::new();
 
@@ -156,7 +240,7 @@ impl<'a> ValidationContext<'a> {
                                 def: frag,
                                 type_def,
                                 composite_type,
-                                spreads: Vec::new(),
+                                spreads: FragSpreads::Empty,
                                 var_usages: Vec::new(),
                             },
                         );
@@ -172,13 +256,14 @@ impl<'a> ValidationContext<'a> {
             }
         }
 
+        let used_fragments = FragBitset::new(fragments.len());
         Self {
             schema,
             document,
             source,
             fragments,
             operations,
-            used_fragments: Vec::new(),
+            used_fragments,
             any_frag_var_usages: false,
             saw_incremental: false,
             errors,
@@ -203,11 +288,11 @@ fn walk_document_fused(ctx: &mut ValidationContext<'_>) {
     if has_fragments {
         struct FragWalkResult<'a> {
             idx: usize,
-            spreads: Vec<(usize, &'a ast::FragmentSpread)>,
+            spreads: FragSpreads<'a>,
             usages: Vec<VarUsage<'a>>,
         }
         let frag_count = ctx.fragments.len();
-        let mut frag_results: Vec<FragWalkResult<'_>> = Vec::new();
+        let mut frag_results: Vec<FragWalkResult<'_>> = Vec::with_capacity(frag_count);
 
         for def in &ctx.document.definitions {
             let ast::Definition::Fragment(frag) = def else {
@@ -243,7 +328,7 @@ fn walk_document_fused(ctx: &mut ValidationContext<'_>) {
                 Some(_) => {}
             }
 
-            let mut spreads = Vec::new();
+            let mut spreads = FragSpreads::Empty;
             let mut usages = Vec::new();
             rules_values::check_directives_and_vars(
                 ctx.schema,
@@ -282,7 +367,6 @@ fn walk_document_fused(ctx: &mut ValidationContext<'_>) {
             entry.spreads = res.spreads;
             entry.var_usages = res.usages;
         }
-        ctx.used_fragments = vec![false; frag_count];
     }
 
     // 2. Walk all operation definitions.
@@ -295,7 +379,7 @@ fn walk_document_fused(ctx: &mut ValidationContext<'_>) {
         };
 
         let mut op_usages: Vec<VarUsage<'_>> = Vec::new();
-        let mut op_spreads: Vec<(usize, &ast::FragmentSpread)> = Vec::new();
+        let mut op_spreads = FragSpreads::Empty;
 
         rules_values::check_directives_and_vars(
             ctx.schema,
@@ -336,13 +420,12 @@ fn walk_document_fused(ctx: &mut ValidationContext<'_>) {
         // Mark transitively referenced fragments as used (for 5.5.1.4 NoUnusedFragments)
         // and gather any fragment variable usages if needed.
         if has_fragments && !op_spreads.is_empty() {
-            let mut visited = vec![false; ctx.fragments.len()];
-            let mut stack: Vec<usize> = Vec::with_capacity(op_spreads.len());
-            for (idx, _) in &op_spreads {
-                if !visited[*idx] {
-                    visited[*idx] = true;
-                    ctx.used_fragments[*idx] = true;
-                    stack.push(*idx);
+            let mut visited = FragBitset::new(ctx.fragments.len());
+            let mut stack = crate::depth::InlineStack::<usize, 32>::new(0);
+            for &(idx, _) in op_spreads.as_slice() {
+                if !visited.set(idx) {
+                    ctx.used_fragments.set(idx);
+                    stack.push(idx);
                 }
             }
             let frags_slice = ctx.fragments.as_slice();
@@ -351,10 +434,9 @@ fn walk_document_fused(ctx: &mut ValidationContext<'_>) {
                 if ctx.any_frag_var_usages && !entry.var_usages.is_empty() {
                     op_usages.extend_from_slice(&entry.var_usages);
                 }
-                for &(next_idx, _) in &entry.spreads {
-                    if !visited[next_idx] {
-                        visited[next_idx] = true;
-                        ctx.used_fragments[next_idx] = true;
+                for &(next_idx, _) in entry.spreads.as_slice() {
+                    if !visited.set(next_idx) {
+                        ctx.used_fragments.set(next_idx);
                         stack.push(next_idx);
                     }
                 }
@@ -388,7 +470,7 @@ fn walk_selection_set_fused<'a>(
     field_parent: Option<&'a TypeDef>,
     spread_parent: Option<&'a TypeDef>,
     ss: &'a ast::SelectionSet,
-    spreads: &mut Vec<(usize, &'a ast::FragmentSpread)>,
+    spreads: &mut FragSpreads<'a>,
     var_usages: &mut Vec<VarUsage<'a>>,
     errors: &mut Vec<(String, ast::Span)>,
     saw_incremental: &mut bool,

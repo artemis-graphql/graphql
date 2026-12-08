@@ -186,9 +186,6 @@ impl Value {
 const HINT_LEVELS: usize = 8;
 /// The largest capacity a hint asks for.
 const MAX_HINT: usize = 64;
-/// A `Vec` that grows by pushes first allocates room for four elements:
-/// hints up to that are not worth sizing for.
-const GROWS_AT: usize = 4;
 
 struct Parser<'a> {
     bytes: &'a [u8],
@@ -302,12 +299,22 @@ impl<'a> Parser<'a> {
             Self::record(&mut self.lists, level, 0);
             return Ok(Value::List(Vec::new()));
         }
+        let first = self.value()?;
+        self.skip_ws();
+        match self.peek() {
+            Some(b']') => {
+                self.pos += 1;
+                self.leave();
+                Self::record(&mut self.lists, level, 1);
+                return Ok(Value::List(vec![first]));
+            }
+            Some(b',') => self.pos += 1,
+            None => return Err(self.err("unexpected end of input")),
+            Some(_) => return Err(self.err("expected ',' or ']'")),
+        }
         let hint = Self::hint(self.lists, level);
-        let mut items = if hint > GROWS_AT {
-            Vec::with_capacity(hint)
-        } else {
-            Vec::new()
-        };
+        let mut items = Vec::with_capacity(if hint >= 2 { hint } else { 4 });
+        items.push(first);
         loop {
             self.skip_ws();
             items.push(self.value()?);
@@ -328,17 +335,78 @@ impl<'a> Parser<'a> {
     }
 
     fn object(&mut self) -> Result<Value, JsonError> {
-        // The level `object_with` opens.
-        let level = self.level() + 1;
+        self.enter()?;
+        self.pos += 1; // '{'
+        let level = self.level();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            self.leave();
+            Self::record(&mut self.objects, level, 0);
+            return Ok(Value::Object(OrderedMap::new()));
+        }
+        if self.peek() != Some(b'"') {
+            return Err(if self.peek().is_none() {
+                self.err("unexpected end of input")
+            } else {
+                self.err("expected a string key")
+            });
+        }
+        let first_key = self.string()?;
+        self.skip_ws();
+        if self.peek() != Some(b':') {
+            return Err(self.err("expected ':'"));
+        }
+        self.pos += 1;
+        self.skip_ws();
+        let first_val = self.value()?;
+        self.skip_ws();
+        match self.peek() {
+            Some(b'}') => {
+                self.pos += 1;
+                self.leave();
+                Self::record(&mut self.objects, level, 1);
+                let mut map = OrderedMap::with_capacity(1);
+                map.push_unique(first_key, first_val);
+                return Ok(Value::Object(map));
+            }
+            Some(b',') => self.pos += 1,
+            None => return Err(self.err("unexpected end of input")),
+            Some(_) => return Err(self.err("expected ',' or '}'")),
+        }
         let hint = Self::hint(self.objects, level);
-        let mut map = if hint > GROWS_AT {
-            OrderedMap::with_capacity(hint)
-        } else {
-            OrderedMap::new()
-        };
-        self.object_with(Self::string, |key, value| {
+        let mut map = OrderedMap::with_capacity(if hint >= 2 { hint } else { 4 });
+        map.push_unique(first_key, first_val);
+        loop {
+            self.skip_ws();
+            if self.peek() != Some(b'"') {
+                return Err(if self.peek().is_none() {
+                    self.err("unexpected end of input")
+                } else {
+                    self.err("expected a string key")
+                });
+            }
+            let key = self.string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err(self.err("expected ':'"));
+            }
+            self.pos += 1;
+            self.skip_ws();
+            let value = self.value()?;
             map.insert(key, value);
-        })?;
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    break;
+                }
+                None => return Err(self.err("unexpected end of input")),
+                Some(_) => return Err(self.err("expected ',' or '}'")),
+            }
+        }
+        self.leave();
         Self::record(&mut self.objects, level, map.len());
         Ok(Value::Object(map))
     }

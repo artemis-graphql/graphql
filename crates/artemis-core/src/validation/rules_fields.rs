@@ -330,7 +330,10 @@ impl<'a> MergeValidator<'a> {
         }
     }
 
-    fn collect_direct_fragment_names(ss: &'a ast::SelectionSet, out: &mut Vec<&'a str>) {
+    fn collect_direct_fragment_names(
+        ss: &'a ast::SelectionSet,
+        out: &mut crate::depth::InlineStack<&'a str, 32>,
+    ) {
         for sel in &ss.selections {
             match sel {
                 ast::Selection::Field(_) => {}
@@ -348,14 +351,16 @@ impl<'a> MergeValidator<'a> {
         if initial.is_empty() {
             return Vec::new();
         }
-        let mut visited = vec![false; self.fragments.len()];
-        let mut queue: Vec<&'a str> = initial.to_vec();
+        let mut visited = crate::validation::FragBitset::new(self.fragments.len());
+        let mut queue = crate::depth::InlineStack::<&'a str, 32>::new("");
+        for &name in initial {
+            queue.push(name);
+        }
         let mut out = Vec::with_capacity(initial.len());
         while let Some(name) = queue.pop() {
             if let Some((idx, entry)) = self.fragments.get_full(name)
-                && !visited[idx]
+                && !visited.set(idx)
             {
-                visited[idx] = true;
                 out.push(idx);
                 Self::collect_direct_fragment_names(&entry.def.selection_set, &mut queue);
             }
