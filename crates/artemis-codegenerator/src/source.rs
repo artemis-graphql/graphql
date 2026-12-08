@@ -1,15 +1,16 @@
 //! SDL sources: files, directories (read like `artemis-server`'s
 //! `ServerBuilder::sdl_file`) and in-memory strings.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use crate::error::{Diagnostic, Location};
 
 /// One SDL text, its name in diagnostics, and the file it came from.
 #[derive(Debug, Clone)]
-pub(crate) struct Source {
-    pub(crate) name: String,
-    pub(crate) text: String,
+pub(crate) struct Source<'a> {
+    pub(crate) name: Cow<'a, str>,
+    pub(crate) text: Cow<'a, str>,
     pub(crate) path: Option<PathBuf>,
 }
 
@@ -30,7 +31,7 @@ fn is_sdl(path: &Path) -> bool {
 /// in path order — the order `artemis-server` merges them in).
 pub(crate) fn read_path(
     path: &Path,
-    out: &mut Vec<Source>,
+    out: &mut Vec<Source<'_>>,
     tracked: &mut Tracked,
     errors: &mut Vec<Diagnostic>,
 ) {
@@ -60,8 +61,8 @@ pub(crate) fn read_path(
     }
     match std::fs::read_to_string(path) {
         Ok(text) => out.push(Source {
-            name: display,
-            text,
+            name: Cow::Owned(display),
+            text: Cow::Owned(text),
             path: Some(path.to_path_buf()),
         }),
         Err(e) => errors.push(Diagnostic::new(

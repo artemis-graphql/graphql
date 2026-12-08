@@ -3,12 +3,14 @@
 //! including federation subgraphs that extend types they do not define),
 //! references checked, and federation `@key`s and `@external`s recorded.
 
-use std::collections::HashMap;
+use std::fmt;
 
 use artemis_core::Value;
-use artemis_parser::{self as ast, OperationType};
+use artemis_parser::{self as ast, CompactStr, OperationType};
 
+use crate::arena::{IdxRange, StrArena, Sym};
 use crate::error::{Diagnostic, Location};
+use crate::hash::{FxBuildHasher, FxHashMap};
 use crate::source::Source;
 
 /// A position in one of the sources, resolved to a line and column only
@@ -19,57 +21,122 @@ pub(crate) struct Pos {
     pub(crate) offset: u32,
 }
 
-/// A type reference (`Named`, `[T]`, `T!`).
+/// A type reference (`Named`, `Named!`, `[T]`, `[T!]`, `[T]!`, `[T!]!`, or
+/// nested lists).
+///
+/// Flattening `NonNull` and 1-D lists onto `Sym` avoids `Box` heap allocations
+/// for every scalar/object type and every non-nested list (nearly 100% of
+/// fields in real schemas), while keeping `size_of::<TypeRef>() == 16`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TypeRef {
-    Named(String),
+    Named(Sym),
+    NonNullNamed(Sym),
+    ListNamed(Sym),
+    ListNonNullNamed(Sym),
+    NonNullListNamed(Sym),
+    NonNullListNonNullNamed(Sym),
     List(Box<TypeRef>),
-    NonNull(Box<TypeRef>),
+    NonNullList(Box<TypeRef>),
 }
 
 impl TypeRef {
-    fn from_ast(ty: &ast::Type) -> Self {
+    fn from_ast(ty: ast::Type, arena: &mut StrArena) -> Self {
         match ty {
-            ast::Type::Named(n) => Self::Named(n.value.as_str().to_owned()),
-            ast::Type::List { inner, .. } => Self::List(Box::new(Self::from_ast(inner))),
-            ast::Type::NonNull { inner, .. } => Self::NonNull(Box::new(Self::from_ast(inner))),
+            ast::Type::Named(n) => Self::Named(arena.push(n.value.as_str())),
+            ast::Type::List { inner, .. } => match Self::from_ast(*inner, arena) {
+                Self::Named(s) => Self::ListNamed(s),
+                Self::NonNullNamed(s) => Self::ListNonNullNamed(s),
+                other => Self::List(Box::new(other)),
+            },
+            ast::Type::NonNull { inner, .. } => Self::from_ast_non_null(*inner, arena),
+        }
+    }
+
+    fn from_ast_non_null(inner: ast::Type, arena: &mut StrArena) -> Self {
+        match inner {
+            ast::Type::Named(n) => Self::NonNullNamed(arena.push(n.value.as_str())),
+            ast::Type::List { inner, .. } => match Self::from_ast(*inner, arena) {
+                Self::Named(s) => Self::NonNullListNamed(s),
+                Self::NonNullNamed(s) => Self::NonNullListNonNullNamed(s),
+                other => Self::NonNullList(Box::new(other)),
+            },
+            ast::Type::NonNull { inner, .. } => Self::from_ast_non_null(*inner, arena),
+        }
+    }
+
+    /// The named type handle at the bottom of the wrappers.
+    #[inline]
+    pub(crate) fn base_sym(&self) -> Sym {
+        match self {
+            Self::Named(n)
+            | Self::NonNullNamed(n)
+            | Self::ListNamed(n)
+            | Self::ListNonNullNamed(n)
+            | Self::NonNullListNamed(n)
+            | Self::NonNullListNonNullNamed(n) => *n,
+            Self::List(inner) | Self::NonNullList(inner) => inner.base_sym(),
         }
     }
 
     /// The named type at the bottom of the wrappers.
-    pub(crate) fn base(&self) -> &str {
-        match self {
-            Self::Named(n) => n,
-            Self::List(inner) | Self::NonNull(inner) => inner.base(),
-        }
+    #[inline]
+    pub(crate) fn base<'a>(&self, arena: &'a StrArena) -> &'a str {
+        arena.get(self.base_sym())
+    }
+
+    /// Is the outermost wrapper non-null (`T!` or `[T]!`)?
+    #[inline]
+    pub(crate) const fn is_non_null(&self) -> bool {
+        matches!(
+            self,
+            Self::NonNullNamed(_)
+                | Self::NonNullListNamed(_)
+                | Self::NonNullListNonNullNamed(_)
+                | Self::NonNullList(_)
+        )
     }
 
     /// The item type of a list type (`[T]`, `[T]!`), `None` if it is not a
     /// list.
-    pub(crate) fn list_item(&self) -> Option<&Self> {
+    #[inline]
+    pub(crate) fn list_item(&self) -> Option<Self> {
         match self {
-            Self::Named(_) => None,
-            Self::List(item) => Some(item),
-            Self::NonNull(inner) => inner.list_item(),
+            Self::Named(_) | Self::NonNullNamed(_) => None,
+            Self::ListNamed(n) | Self::NonNullListNamed(n) => Some(Self::Named(*n)),
+            Self::ListNonNullNamed(n) | Self::NonNullListNonNullNamed(n) => {
+                Some(Self::NonNullNamed(*n))
+            }
+            Self::List(item) | Self::NonNullList(item) => Some((**item).clone()),
         }
     }
 
     /// Does a list wrap the named type?
-    pub(crate) fn has_list(&self) -> bool {
-        match self {
-            Self::Named(_) => false,
-            Self::List(_) => true,
-            Self::NonNull(inner) => inner.has_list(),
-        }
+    #[inline]
+    pub(crate) const fn has_list(&self) -> bool {
+        !matches!(self, Self::Named(_) | Self::NonNullNamed(_))
+    }
+
+    pub(crate) const fn display<'a>(&'a self, arena: &'a StrArena) -> TypeRefDisplay<'a> {
+        TypeRefDisplay { ty: self, arena }
     }
 }
 
-impl std::fmt::Display for TypeRef {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Named(n) => f.write_str(n),
-            Self::List(inner) => write!(f, "[{inner}]"),
-            Self::NonNull(inner) => write!(f, "{inner}!"),
+pub(crate) struct TypeRefDisplay<'a> {
+    ty: &'a TypeRef,
+    arena: &'a StrArena,
+}
+
+impl fmt::Display for TypeRefDisplay<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.ty {
+            TypeRef::Named(n) => f.write_str(self.arena.get(*n)),
+            TypeRef::NonNullNamed(n) => write!(f, "{}!", self.arena.get(*n)),
+            TypeRef::ListNamed(n) => write!(f, "[{}]", self.arena.get(*n)),
+            TypeRef::ListNonNullNamed(n) => write!(f, "[{}!]", self.arena.get(*n)),
+            TypeRef::NonNullListNamed(n) => write!(f, "[{}]!", self.arena.get(*n)),
+            TypeRef::NonNullListNonNullNamed(n) => write!(f, "[{}!]!", self.arena.get(*n)),
+            TypeRef::List(inner) => write!(f, "[{}]", inner.display(self.arena)),
+            TypeRef::NonNullList(inner) => write!(f, "[{}]!", inner.display(self.arena)),
         }
     }
 }
@@ -77,25 +144,26 @@ impl std::fmt::Display for TypeRef {
 /// An argument or input field.
 #[derive(Debug, Clone)]
 pub(crate) struct InputValue {
-    pub(crate) name: String,
-    pub(crate) description: Option<String>,
+    pub(crate) name: Sym,
+    pub(crate) description: Option<Sym>,
     pub(crate) ty: TypeRef,
     pub(crate) ty_pos: Pos,
     /// The default value, and its GraphQL text for documentation.
-    pub(crate) default: Option<(Value, String)>,
-    pub(crate) deprecated: Option<String>,
+    pub(crate) default: Option<(Value, Sym)>,
+    pub(crate) deprecated: Option<Sym>,
     pub(crate) pos: Pos,
 }
 
 /// A field of an object or interface.
 #[derive(Debug, Clone)]
 pub(crate) struct Field {
-    pub(crate) name: String,
-    pub(crate) description: Option<String>,
-    pub(crate) args: Vec<InputValue>,
+    pub(crate) name: Sym,
+    pub(crate) description: Option<Sym>,
+    /// Range into [`Model::all_args`].
+    pub(crate) args: IdxRange,
     pub(crate) ty: TypeRef,
     pub(crate) ty_pos: Pos,
-    pub(crate) deprecated: Option<String>,
+    pub(crate) deprecated: Option<Sym>,
     /// Federation `@external` in a federation subgraph: its value comes
     /// from the representation (always `false` outside one).
     pub(crate) external: bool,
@@ -103,17 +171,17 @@ pub(crate) struct Field {
 }
 
 /// A value of an enum type.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct EnumValue {
-    pub(crate) name: String,
-    pub(crate) description: Option<String>,
-    pub(crate) deprecated: Option<String>,
+    pub(crate) name: Sym,
+    pub(crate) description: Option<Sym>,
+    pub(crate) deprecated: Option<Sym>,
 }
 
 /// One federation `@key`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct Key {
-    pub(crate) fields: String,
+    pub(crate) fields: Sym,
     pub(crate) resolvable: bool,
     pub(crate) pos: Pos,
 }
@@ -153,17 +221,19 @@ impl Kind {
 /// A named type: its definition merged with every extension.
 #[derive(Debug, Clone)]
 pub(crate) struct TypeDef {
-    pub(crate) name: String,
+    pub(crate) name: Sym,
     pub(crate) kind: Kind,
-    pub(crate) description: Option<String>,
+    /// Which root operation this type serves, if any (populated in `finish()`).
+    pub(crate) root_op: Option<OperationType>,
+    pub(crate) description: Option<Sym>,
     pub(crate) pos: Pos,
     /// A built-in scalar (`Int`, `Float`, `String`, `Boolean`, `ID`).
     pub(crate) builtin: bool,
     /// Seen as a definition (not only extended).
     defined: bool,
     pub(crate) fields: Vec<Field>,
-    pub(crate) implements: Vec<(String, Pos)>,
-    pub(crate) members: Vec<(String, Pos)>,
+    pub(crate) implements: Vec<(Sym, Pos)>,
+    pub(crate) members: Vec<(Sym, Pos)>,
     pub(crate) values: Vec<EnumValue>,
     pub(crate) input_fields: Vec<InputValue>,
     pub(crate) keys: Vec<Key>,
@@ -171,10 +241,11 @@ pub(crate) struct TypeDef {
 }
 
 impl TypeDef {
-    fn new(name: &str, kind: Kind, pos: Pos) -> Self {
+    fn new(name: Sym, kind: Kind, pos: Pos) -> Self {
         Self {
-            name: name.to_owned(),
+            name,
             kind,
+            root_op: None,
             description: None,
             pos,
             builtin: false,
@@ -189,8 +260,9 @@ impl TypeDef {
         }
     }
 
-    pub(crate) fn field(&self, name: &str) -> Option<&Field> {
-        self.fields.iter().find(|f| f.name == name)
+    #[inline]
+    pub(crate) fn field(&self, name: &str, arena: &StrArena) -> Option<&Field> {
+        self.fields.iter().find(|f| arena.get(f.name) == name)
     }
 
     /// Is this an entity whose representations the router sends here?
@@ -204,10 +276,13 @@ const BUILTIN_SCALARS: [&str; 5] = ["Int", "Float", "String", "Boolean", "ID"];
 /// The merged schema.
 #[derive(Debug, Default)]
 pub(crate) struct Model {
+    pub(crate) arena: StrArena,
     /// Types in first-seen order (built-in scalars last).
     pub(crate) types: Vec<TypeDef>,
-    index: HashMap<String, usize>,
-    roots: [Option<String>; 3],
+    /// Flat pool of all field arguments, indexed by [`Field::args`].
+    pub(crate) all_args: Vec<InputValue>,
+    index: FxHashMap<CompactStr, usize>,
+    roots: [Option<Sym>; 3],
     /// A federation subgraph (links the federation spec or uses `@key`).
     pub(crate) federated: bool,
 }
@@ -215,14 +290,14 @@ pub(crate) struct Model {
 /// The local names of the federation directives the generator reads.
 #[derive(Debug, Default)]
 struct FederationNames {
-    key: Vec<String>,
-    external: Vec<String>,
-    extends: Vec<String>,
+    key: Vec<CompactStr>,
+    external: Vec<CompactStr>,
+    extends: Vec<CompactStr>,
 }
 
 /// Is `name` one of `names`?
-fn is_one_of(names: &[String], name: &str) -> bool {
-    names.iter().any(|n| n == name)
+fn is_one_of(names: &[CompactStr], name: &str) -> bool {
+    names.iter().any(|n| n.as_bytes() == name.as_bytes())
 }
 
 const fn op_index(op: OperationType) -> usize {
@@ -233,26 +308,26 @@ const fn op_index(op: OperationType) -> usize {
     }
 }
 
-fn string_arg(directive: &ast::Directive, name: &str) -> Option<String> {
+fn string_arg<'a>(directive: &'a ast::Directive, name: &str) -> Option<&'a str> {
     directive
         .arguments
         .iter()
-        .find(|a| a.name.value.as_str() == name)
+        .find(|a| a.name.value.as_bytes() == name.as_bytes())
         .and_then(|a| match &a.value.kind {
-            ast::ValueKind::String(s) => Some(s.value.as_str().to_owned()),
+            ast::ValueKind::String(s) => Some(s.value.as_str()),
             _ => None,
         })
 }
 
-fn deprecation(directives: &[ast::Directive]) -> Option<String> {
+fn deprecation(directives: &[ast::Directive], arena: &mut StrArena) -> Option<Sym> {
     directives
         .iter()
-        .find(|d| d.name.value.as_str() == "deprecated")
-        .map(|d| string_arg(d, "reason").unwrap_or_else(|| "No longer supported".to_owned()))
+        .find(|d| d.name.value.as_bytes() == b"deprecated")
+        .map(|d| arena.push(string_arg(d, "reason").unwrap_or("No longer supported")))
 }
 
-fn description(d: Option<&ast::StringValue>) -> Option<String> {
-    d.map(|s| s.value.as_str().to_owned())
+fn description(d: Option<&ast::StringValue>, arena: &mut StrArena) -> Option<Sym> {
+    d.map(|s| arena.push(s.value.as_str()))
 }
 
 /// Federation directive names: from a federation `@link` (imports,
@@ -276,18 +351,18 @@ fn federation_names(docs: &[(usize, ast::Document)]) -> (FederationNames, bool) 
             continue;
         }
         linked = true;
-        let prefix = string_arg(directive, "as").unwrap_or_else(|| "federation".to_owned());
+        let prefix = string_arg(directive, "as").unwrap_or("federation");
         for (list, element) in [
             (&mut names.key, "key"),
             (&mut names.external, "external"),
             (&mut names.extends, "extends"),
         ] {
-            list.push(format!("{prefix}__{element}"));
+            list.push(CompactStr::from(format!("{prefix}__{element}")));
         }
         let imports = directive
             .arguments
             .iter()
-            .find(|a| a.name.value.as_str() == "import")
+            .find(|a| a.name.value.as_bytes() == b"import")
             .and_then(|a| Value::from_const_ast(&a.value));
         for import in imports
             .as_ref()
@@ -302,7 +377,7 @@ fn federation_names(docs: &[(usize, ast::Document)]) -> (FederationNames, bool) 
                 }
                 _ => continue,
             };
-            let alias = alias.trim_start_matches('@').to_owned();
+            let alias = CompactStr::new(alias.trim_start_matches('@'));
             match name {
                 "@key" => names.key.push(alias),
                 "@external" => names.external.push(alias),
@@ -312,9 +387,9 @@ fn federation_names(docs: &[(usize, ast::Document)]) -> (FederationNames, bool) 
         }
     }
     if !linked {
-        names.key.push("key".to_owned());
-        names.external.push("external".to_owned());
-        names.extends.push("extends".to_owned());
+        names.key.push(CompactStr::new("key"));
+        names.external.push(CompactStr::new("external"));
+        names.extends.push(CompactStr::new("extends"));
     }
     (names, linked)
 }
@@ -338,7 +413,7 @@ fn is_federation_type(name: &str) -> bool {
 struct Builder<'a> {
     model: Model,
     names: FederationNames,
-    sources: &'a [Source],
+    sources: &'a [Source<'a>],
     diags: Vec<Diagnostic>,
     source: usize,
     explicit_roots: bool,
@@ -348,31 +423,40 @@ impl Model {
     /// Parse and merge `sources`. Returns the model and every problem
     /// found (syntax errors, conflicting definitions, unknown or misused
     /// types).
-    pub(crate) fn build(sources: &[Source]) -> (Self, Vec<Diagnostic>) {
+    pub(crate) fn build(sources: &[Source<'_>]) -> (Self, Vec<Diagnostic>) {
         let mut diags = Vec::new();
         let mut docs = Vec::with_capacity(sources.len());
+        let mut total_defs = 0usize;
+        let mut total_bytes = 0usize;
         for (i, src) in sources.iter().enumerate() {
+            total_bytes += src.text.len();
             let output = ast::parse_type_system(&src.text);
             for e in &output.errors {
                 diags.push(Diagnostic::new(
                     Location::Sdl {
-                        source: src.name.clone(),
+                        source: src.name.as_ref().to_owned(),
                         line: e.location.line,
                         column: e.location.column,
                     },
                     e.message.clone(),
                 ));
             }
+            total_defs += output.document.definitions.len();
             docs.push((i, output.document));
         }
         if !diags.is_empty() {
             return (Self::default(), diags);
         }
         let (names, linked) = federation_names(&docs);
+        let cap = total_defs + BUILTIN_SCALARS.len();
         let mut b = Builder {
             model: Self {
+                arena: StrArena::with_capacity((total_bytes / 2).max(1024)),
+                types: Vec::with_capacity(cap),
+                all_args: Vec::with_capacity(cap),
+                index: FxHashMap::with_capacity_and_hasher(cap, FxBuildHasher::default()),
+                roots: [None, None, None],
                 federated: linked,
-                ..Self::default()
             },
             names,
             sources,
@@ -380,51 +464,55 @@ impl Model {
             source: 0,
             explicit_roots: false,
         };
-        for (i, doc) in &docs {
-            b.source = *i;
+        for (i, doc) in docs {
+            b.source = i;
             b.add_document(doc);
         }
         b.finish();
         (b.model, b.diags)
     }
 
+    #[inline]
+    pub(crate) fn str(&self, sym: Sym) -> &str {
+        self.arena.get(sym)
+    }
+
+    #[inline]
+    pub(crate) fn field_args(&self, field: &Field) -> &[InputValue] {
+        &self.all_args[field.args.range()]
+    }
+
+    #[inline]
     pub(crate) fn get(&self, name: &str) -> Option<&TypeDef> {
         self.index.get(name).map(|&i| &self.types[i])
     }
 
+    #[inline]
     pub(crate) fn root(&self, op: OperationType) -> Option<&str> {
-        self.roots[op_index(op)].as_deref()
+        self.roots[op_index(op)].map(|sym| self.arena.get(sym))
     }
 
     /// The operation `name` is the root type of, if any.
+    #[inline]
     pub(crate) fn root_operation(&self, name: &str) -> Option<OperationType> {
-        [
-            OperationType::Query,
-            OperationType::Mutation,
-            OperationType::Subscription,
-        ]
-        .into_iter()
-        .find(|&op| self.root(op) == Some(name))
-    }
-
-    /// Object types implementing `interface` (directly; object types list
-    /// every interface they implement, transitively).
-    pub(crate) fn implementers<'a>(
-        &'a self,
-        interface: &'a str,
-    ) -> impl Iterator<Item = &'a TypeDef> {
-        self.types.iter().filter(move |t| {
-            t.kind == Kind::Object && t.implements.iter().any(|(i, _)| i == interface)
-        })
+        if self.root(OperationType::Query) == Some(name) {
+            Some(OperationType::Query)
+        } else if self.root(OperationType::Mutation) == Some(name) {
+            Some(OperationType::Mutation)
+        } else if self.root(OperationType::Subscription) == Some(name) {
+            Some(OperationType::Subscription)
+        } else {
+            None
+        }
     }
 }
 
 /// Resolve `pos` in `sources` to a diagnostic location.
-pub(crate) fn location(sources: &[Source], pos: Pos) -> Location {
+pub(crate) fn location(sources: &[Source<'_>], pos: Pos) -> Location {
     let src = &sources[pos.source];
     let loc = ast::Location::from_offset(&src.text, pos.offset as usize);
     Location::Sdl {
-        source: src.name.clone(),
+        source: src.name.as_ref().to_owned(),
         line: loc.line,
         column: loc.column,
     }
@@ -444,16 +532,16 @@ impl Builder<'_> {
         self.diags.last_mut().expect("just pushed")
     }
 
-    fn add_document(&mut self, doc: &ast::Document) {
-        for def in &doc.definitions {
+    fn add_document(&mut self, doc: ast::Document) {
+        for def in doc.definitions {
             match def {
                 ast::Definition::Schema(s) => {
                     self.explicit_roots = true;
-                    self.add_roots(&s.root_operation_types);
+                    self.add_roots(s.root_operation_types);
                 }
                 ast::Definition::SchemaExtension(s) => {
                     self.explicit_roots |= !s.root_operation_types.is_empty();
-                    self.add_roots(&s.root_operation_types);
+                    self.add_roots(s.root_operation_types);
                 }
                 ast::Definition::Type(t) => self.add_type(t),
                 ast::Definition::TypeExtension(t) => self.add_extension(t),
@@ -462,16 +550,16 @@ impl Builder<'_> {
         }
     }
 
-    fn add_roots(&mut self, roots: &[ast::RootOperationTypeDefinition]) {
+    fn add_roots(&mut self, roots: Vec<ast::RootOperationTypeDefinition>) {
         for r in roots {
-            self.model.roots[op_index(r.operation_type)] =
-                Some(r.named_type.value.as_str().to_owned());
+            let sym = self.model.arena.push(r.named_type.value.as_str());
+            self.model.roots[op_index(r.operation_type)] = Some(sym);
         }
     }
 
     /// The entry for `name`, checking that a definition or extension of
     /// another kind does not already exist. `None` for federation types.
-    fn entry(&mut self, name: &ast::Name, kind: Kind, definition: bool) -> Option<usize> {
+    fn entry(&mut self, name: ast::Name, kind: Kind, definition: bool) -> Option<usize> {
         let key = name.value.as_str();
         if self.model.federated && is_federation_type(key) {
             return None;
@@ -510,28 +598,13 @@ impl Builder<'_> {
             }
             return Some(i);
         }
-        let mut t = TypeDef::new(key, kind, pos);
+        let idx = self.model.types.len();
+        let sym = self.model.arena.push(key);
+        let mut t = TypeDef::new(sym, kind, pos);
         t.defined = definition;
-        self.model
-            .index
-            .insert(key.to_owned(), self.model.types.len());
+        self.model.index.insert(name.value, idx);
         self.model.types.push(t);
-        Some(self.model.types.len() - 1)
-    }
-
-    fn keys(&self, directives: &[ast::Directive]) -> Vec<Key> {
-        directives
-            .iter()
-            .filter(|d| is_one_of(&self.names.key, d.name.value.as_str()))
-            .map(|d| Key {
-                fields: string_arg(d, "fields").unwrap_or_default(),
-                resolvable: !d.arguments.iter().any(|a| {
-                    a.name.value.as_str() == "resolvable"
-                        && matches!(a.value.kind, ast::ValueKind::Boolean(false))
-                }),
-                pos: self.pos(d.span),
-            })
-            .collect()
+        Some(idx)
     }
 
     fn note_federation(&mut self, directives: &[ast::Directive]) {
@@ -543,133 +616,278 @@ impl Builder<'_> {
         }
     }
 
-    fn input_value(&self, v: &ast::InputValueDefinition) -> InputValue {
+    fn input_value(&mut self, v: ast::InputValueDefinition) -> InputValue {
+        let ty_pos = self.pos(v.ty.span());
+        let pos = self.pos(v.name.span);
+        let arena = &mut self.model.arena;
+        let name = arena.push(v.name.value.as_str());
+        let desc = description(v.description.as_ref(), arena);
+        let ty = TypeRef::from_ast(v.ty, arena);
+        let default = v.default_value.as_ref().and_then(|d| {
+            Value::from_const_ast(d).map(|value| {
+                let printed = ast::print_value(d);
+                (value, arena.push(&printed))
+            })
+        });
+        let deprecated = deprecation(&v.directives, arena);
         InputValue {
-            name: v.name.value.as_str().to_owned(),
-            description: description(v.description.as_ref()),
-            ty: TypeRef::from_ast(&v.ty),
-            ty_pos: self.pos(v.ty.span()),
-            default: v
-                .default_value
-                .as_ref()
-                .and_then(|d| Value::from_const_ast(d).map(|value| (value, ast::print_value(d)))),
-            deprecated: deprecation(&v.directives),
-            pos: self.pos(v.name.span),
+            name,
+            description: desc,
+            ty,
+            ty_pos,
+            default,
+            deprecated,
+            pos,
         }
     }
 
-    fn fields(&self, fields: &[ast::FieldDefinition]) -> Vec<Field> {
-        fields
-            .iter()
-            .map(|f| Field {
-                name: f.name.value.as_str().to_owned(),
-                description: description(f.description.as_ref()),
-                args: f.arguments.iter().map(|a| self.input_value(a)).collect(),
-                ty: TypeRef::from_ast(&f.ty),
-                ty_pos: self.pos(f.ty.span()),
-                deprecated: deprecation(&f.directives),
-                external: f
-                    .directives
-                    .iter()
-                    .any(|d| is_one_of(&self.names.external, d.name.value.as_str())),
-                pos: self.pos(f.name.span),
-            })
-            .collect()
+    fn add_type(&mut self, def: ast::TypeDefinition) {
+        let (name, kind, desc, body) = match def {
+            ast::TypeDefinition::Scalar(s) => {
+                (s.name, Kind::Scalar, s.description, Body::new(s.directives))
+            }
+            ast::TypeDefinition::Object(o) => (
+                o.name,
+                Kind::Object,
+                o.description,
+                Body {
+                    fields: o.fields,
+                    implements: o.implements,
+                    ..Body::new(o.directives)
+                },
+            ),
+            ast::TypeDefinition::Interface(i) => (
+                i.name,
+                Kind::Interface,
+                i.description,
+                Body {
+                    fields: i.fields,
+                    implements: i.implements,
+                    ..Body::new(i.directives)
+                },
+            ),
+            ast::TypeDefinition::Union(u) => (
+                u.name,
+                Kind::Union,
+                u.description,
+                Body {
+                    members: u.member_types,
+                    ..Body::new(u.directives)
+                },
+            ),
+            ast::TypeDefinition::Enum(e) => (
+                e.name,
+                Kind::Enum,
+                e.description,
+                Body {
+                    values: e.values,
+                    ..Body::new(e.directives)
+                },
+            ),
+            ast::TypeDefinition::InputObject(i) => (
+                i.name,
+                Kind::InputObject,
+                i.description,
+                Body {
+                    input_fields: i.fields,
+                    ..Body::new(i.directives)
+                },
+            ),
+        };
+        let Some(i) = self.entry(name, kind, true) else {
+            return;
+        };
+        self.model.types[i].description = description(desc.as_ref(), &mut self.model.arena);
+        self.add_body(i, body);
     }
 
-    fn push_fields(&mut self, i: usize, fields: Vec<Field>) {
-        for f in fields {
-            if self.model.types[i].field(&f.name).is_some() {
-                let message = format!(
-                    "field `{}.{}` is declared more than once",
-                    self.model.types[i].name, f.name
-                );
-                self.error(f.pos, message);
-            } else {
-                self.model.types[i].fields.push(f);
+    fn add_extension(&mut self, ext: ast::TypeExtension) {
+        let (name, kind, body) = match ext {
+            ast::TypeExtension::Scalar(s) => (s.name, Kind::Scalar, Body::new(s.directives)),
+            ast::TypeExtension::Object(o) => (
+                o.name,
+                Kind::Object,
+                Body {
+                    fields: o.fields,
+                    implements: o.implements,
+                    ..Body::new(o.directives)
+                },
+            ),
+            ast::TypeExtension::Interface(i) => (
+                i.name,
+                Kind::Interface,
+                Body {
+                    fields: i.fields,
+                    implements: i.implements,
+                    ..Body::new(i.directives)
+                },
+            ),
+            ast::TypeExtension::Union(u) => (
+                u.name,
+                Kind::Union,
+                Body {
+                    members: u.member_types,
+                    ..Body::new(u.directives)
+                },
+            ),
+            ast::TypeExtension::Enum(e) => (
+                e.name,
+                Kind::Enum,
+                Body {
+                    values: e.values,
+                    ..Body::new(e.directives)
+                },
+            ),
+            ast::TypeExtension::InputObject(i) => (
+                i.name,
+                Kind::InputObject,
+                Body {
+                    input_fields: i.fields,
+                    ..Body::new(i.directives)
+                },
+            ),
+        };
+        let Some(i) = self.entry(name, kind, false) else {
+            return;
+        };
+        self.add_body(i, body);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn add_body(&mut self, i: usize, body: Body) {
+        self.note_federation(&body.directives);
+        for d in &body.directives {
+            let dname = d.name.value.as_str();
+            if dname == "oneOf" {
+                self.model.types[i].one_of = true;
+            }
+            if is_one_of(&self.names.key, dname) {
+                let fields_sym = self
+                    .model
+                    .arena
+                    .push(string_arg(d, "fields").unwrap_or_default());
+                let key = Key {
+                    fields: fields_sym,
+                    resolvable: !d.arguments.iter().any(|a| {
+                        a.name.value.as_bytes() == b"resolvable"
+                            && matches!(a.value.kind, ast::ValueKind::Boolean(false))
+                    }),
+                    pos: self.pos(d.span),
+                };
+                self.model.types[i].keys.push(key);
             }
         }
-    }
-
-    fn names(&self, names: &[ast::Name]) -> Vec<(String, Pos)> {
-        names
-            .iter()
-            .map(|n| (n.value.as_str().to_owned(), self.pos(n.span)))
-            .collect()
-    }
-
-    fn add_type(&mut self, def: &ast::TypeDefinition) {
-        let (kind, desc) = match def {
-            ast::TypeDefinition::Scalar(s) => (Kind::Scalar, &s.description),
-            ast::TypeDefinition::Object(o) => (Kind::Object, &o.description),
-            ast::TypeDefinition::Interface(i) => (Kind::Interface, &i.description),
-            ast::TypeDefinition::Union(u) => (Kind::Union, &u.description),
-            ast::TypeDefinition::Enum(e) => (Kind::Enum, &e.description),
-            ast::TypeDefinition::InputObject(i) => (Kind::InputObject, &i.description),
-        };
-        let Some(i) = self.entry(def.name(), kind, true) else {
-            return;
-        };
-        self.model.types[i].description = description(desc.as_ref());
-        self.add_body(i, &def_body(def));
-    }
-
-    fn add_extension(&mut self, ext: &ast::TypeExtension) {
-        let kind = match ext {
-            ast::TypeExtension::Scalar(_) => Kind::Scalar,
-            ast::TypeExtension::Object(_) => Kind::Object,
-            ast::TypeExtension::Interface(_) => Kind::Interface,
-            ast::TypeExtension::Union(_) => Kind::Union,
-            ast::TypeExtension::Enum(_) => Kind::Enum,
-            ast::TypeExtension::InputObject(_) => Kind::InputObject,
-        };
-        let Some(i) = self.entry(ext.name(), kind, false) else {
-            return;
-        };
-        self.add_body(i, &ext_body(ext));
-    }
-
-    fn add_body(&mut self, i: usize, body: &Body<'_>) {
-        self.note_federation(body.directives);
-        let keys = self.keys(body.directives);
-        let fields = self.fields(body.fields);
-        let implements = self.names(body.implements);
-        let members = self.names(body.members);
-        let input_fields: Vec<_> = body
-            .input_fields
-            .iter()
-            .map(|v| self.input_value(v))
-            .collect();
-        let one_of = body
-            .directives
-            .iter()
-            .any(|d| d.name.value.as_str() == "oneOf");
-        let values: Vec<_> = body
-            .values
-            .iter()
-            .map(|v| EnumValue {
-                name: v.name.value.as_str().to_owned(),
-                description: description(v.description.as_ref()),
-                deprecated: deprecation(&v.directives),
-            })
-            .collect();
-        self.push_fields(i, fields);
-        let t = &mut self.model.types[i];
-        t.keys.extend(keys);
-        t.implements.extend(implements);
-        t.members.extend(members);
-        t.one_of |= one_of;
-        t.values.extend(values);
-        for v in input_fields {
-            let t = &self.model.types[i];
-            if t.input_fields.iter().any(|f| f.name == v.name) {
-                let message = format!(
-                    "input field `{}.{}` is declared more than once",
-                    t.name, v.name
-                );
-                self.error(v.pos, message);
-            } else {
-                self.model.types[i].input_fields.push(v);
+        if !body.fields.is_empty() {
+            self.model.types[i].fields.reserve(body.fields.len());
+            for f in body.fields {
+                let ty_pos = self.pos(f.ty.span());
+                let pos = self.pos(f.name.span);
+                let external = f
+                    .directives
+                    .iter()
+                    .any(|d| is_one_of(&self.names.external, d.name.value.as_str()));
+                let args_start = self.model.all_args.len();
+                for a in f.arguments {
+                    let arg = self.input_value(a);
+                    self.model.all_args.push(arg);
+                }
+                let args = IdxRange::new(args_start, self.model.all_args.len());
+                let arena = &mut self.model.arena;
+                let fname = arena.push(f.name.value.as_str());
+                let desc = description(f.description.as_ref(), arena);
+                let ty = TypeRef::from_ast(f.ty, arena);
+                let deprecated = deprecation(&f.directives, arena);
+                let field = Field {
+                    name: fname,
+                    description: desc,
+                    args,
+                    ty,
+                    ty_pos,
+                    deprecated,
+                    external,
+                    pos,
+                };
+                let fname_str = self.model.arena.get(field.name);
+                if self.model.types[i]
+                    .field(fname_str, &self.model.arena)
+                    .is_some()
+                {
+                    let message = format!(
+                        "field `{}.{}` is declared more than once",
+                        self.model.arena.get(self.model.types[i].name),
+                        fname_str
+                    );
+                    self.error(field.pos, message);
+                } else {
+                    self.model.types[i].fields.push(field);
+                }
+            }
+        }
+        if !body.implements.is_empty() {
+            let source = self.source;
+            self.model.types[i]
+                .implements
+                .reserve(body.implements.len());
+            for n in body.implements {
+                let sym = self.model.arena.push(n.value.as_str());
+                self.model.types[i].implements.push((
+                    sym,
+                    Pos {
+                        source,
+                        offset: n.span.start,
+                    },
+                ));
+            }
+        }
+        if !body.members.is_empty() {
+            let source = self.source;
+            self.model.types[i].members.reserve(body.members.len());
+            for n in body.members {
+                let sym = self.model.arena.push(n.value.as_str());
+                self.model.types[i].members.push((
+                    sym,
+                    Pos {
+                        source,
+                        offset: n.span.start,
+                    },
+                ));
+            }
+        }
+        if !body.values.is_empty() {
+            self.model.types[i].values.reserve(body.values.len());
+            for v in body.values {
+                let arena = &mut self.model.arena;
+                let name = arena.push(v.name.value.as_str());
+                let desc = description(v.description.as_ref(), arena);
+                let deprecated = deprecation(&v.directives, arena);
+                self.model.types[i].values.push(EnumValue {
+                    name,
+                    description: desc,
+                    deprecated,
+                });
+            }
+        }
+        if !body.input_fields.is_empty() {
+            self.model.types[i]
+                .input_fields
+                .reserve(body.input_fields.len());
+            for v in body.input_fields {
+                let v = self.input_value(v);
+                let vname = self.model.arena.get(v.name);
+                let t = &self.model.types[i];
+                if t.input_fields
+                    .iter()
+                    .any(|f| self.model.arena.get(f.name) == vname)
+                {
+                    let message = format!(
+                        "input field `{}.{}` is declared more than once",
+                        self.model.arena.get(t.name),
+                        vname
+                    );
+                    self.error(v.pos, message);
+                } else {
+                    self.model.types[i].input_fields.push(v);
+                }
             }
         }
     }
@@ -677,8 +895,9 @@ impl Builder<'_> {
     fn finish(&mut self) {
         for name in BUILTIN_SCALARS {
             if !self.model.index.contains_key(name) {
+                let sym = self.model.arena.push(name);
                 let mut t = TypeDef::new(
-                    name,
+                    sym,
                     Kind::Scalar,
                     Pos {
                         source: 0,
@@ -687,9 +906,8 @@ impl Builder<'_> {
                 );
                 t.builtin = true;
                 t.defined = true;
-                self.model
-                    .index
-                    .insert(name.to_owned(), self.model.types.len());
+                let idx = self.model.types.len();
+                self.model.index.insert(CompactStr::new(name), idx);
                 self.model.types.push(t);
             }
         }
@@ -698,9 +916,25 @@ impl Builder<'_> {
                 .into_iter()
                 .enumerate()
             {
-                if self.model.get(name).is_some_and(|t| t.kind == Kind::Object) {
-                    self.model.roots[i] = Some(name.to_owned());
+                if let Some(&idx) = self.model.index.get(name)
+                    && self.model.types[idx].kind == Kind::Object
+                {
+                    self.model.roots[i] = Some(self.model.types[idx].name);
                 }
+            }
+        }
+        for (i, op) in [
+            OperationType::Query,
+            OperationType::Mutation,
+            OperationType::Subscription,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if let Some(sym) = self.model.roots[i]
+                && let Some(&idx) = self.model.index.get(self.model.arena.get(sym))
+            {
+                self.model.types[idx].root_op = Some(op);
             }
         }
         // `@external` means something only in a federation subgraph: in a
@@ -712,12 +946,13 @@ impl Builder<'_> {
             }
         }
         if self.model.federated
-            && let Some(query) = self.model.roots[0].clone()
-            && let Some(&i) = self.model.index.get(&query)
+            && let Some(query_sym) = self.model.roots[0]
+            && let Some(&i) = self.model.index.get(self.model.arena.get(query_sym))
         {
+            let arena = &self.model.arena;
             self.model.types[i]
                 .fields
-                .retain(|f| !matches!(f.name.as_str(), "_service" | "_entities"));
+                .retain(|f| !matches!(arena.get(f.name), "_service" | "_entities"));
         }
         self.check_references();
     }
@@ -730,7 +965,10 @@ impl Builder<'_> {
         owner: impl FnOnce() -> String,
         diags: &mut Vec<Diagnostic>,
     ) {
-        let name = ty.base();
+        let name = ty.base(&self.model.arena);
+        if matches!(name, "String" | "ID" | "Int" | "Boolean" | "Float") {
+            return;
+        }
         let (what, ok) = match self.model.get(name) {
             None => {
                 let owner = owner();
@@ -756,26 +994,31 @@ impl Builder<'_> {
     }
 
     fn suggest(&self, name: &str) -> Option<String> {
-        crate::plan::did_you_mean(name, self.model.types.iter().map(|t| t.name.as_str()))
+        crate::plan::did_you_mean(
+            name,
+            self.model.types.iter().map(|t| self.model.str(t.name)),
+        )
     }
 
     fn check_references(&mut self) {
         let mut new_diags = Vec::new();
         for t in &self.model.types {
+            let tname = self.model.str(t.name);
             for f in &t.fields {
+                let fname = self.model.str(f.name);
                 self.check_type(
                     &f.ty,
                     f.ty_pos,
                     true,
-                    || format!("{}.{}", t.name, f.name),
+                    || format!("{tname}.{fname}"),
                     &mut new_diags,
                 );
-                for a in &f.args {
+                for a in self.model.field_args(f) {
                     self.check_type(
                         &a.ty,
                         a.ty_pos,
                         false,
-                        || format!("{}.{}({}:)", t.name, f.name, a.name),
+                        || format!("{tname}.{fname}({}:)", self.model.str(a.name)),
                         &mut new_diags,
                     );
                 }
@@ -785,19 +1028,19 @@ impl Builder<'_> {
                     &v.ty,
                     v.ty_pos,
                     false,
-                    || format!("{}.{}", t.name, v.name),
+                    || format!("{tname}.{}", self.model.str(v.name)),
                     &mut new_diags,
                 );
             }
-            for (m, pos) in &t.members {
+            for &(m_sym, pos) in &t.members {
+                let m = self.model.str(m_sym);
                 match self.model.get(m).map(|d| d.kind) {
                     Some(Kind::Object) => {}
                     Some(k) => {
                         new_diags.push(Diagnostic::new(
-                            location(self.sources, *pos),
+                            location(self.sources, pos),
                             format!(
-                                "`{}` refers to `{m}` as {}, but it is {}",
-                                t.name,
+                                "`{tname}` refers to `{m}` as {}, but it is {}",
                                 Kind::Object.describe(),
                                 k.describe()
                             ),
@@ -805,23 +1048,23 @@ impl Builder<'_> {
                     }
                     None => {
                         let mut d = Diagnostic::new(
-                            location(self.sources, *pos),
-                            format!("`{}` refers to unknown type `{m}`", t.name),
+                            location(self.sources, pos),
+                            format!("`{tname}` refers to unknown type `{m}`"),
                         );
                         d.help = self.suggest(m);
                         new_diags.push(d);
                     }
                 }
             }
-            for (i, pos) in &t.implements {
+            for &(i_sym, pos) in &t.implements {
+                let i = self.model.str(i_sym);
                 match self.model.get(i).map(|d| d.kind) {
                     Some(Kind::Interface) => {}
                     Some(k) => {
                         new_diags.push(Diagnostic::new(
-                            location(self.sources, *pos),
+                            location(self.sources, pos),
                             format!(
-                                "`{}` refers to `{i}` as {}, but it is {}",
-                                t.name,
+                                "`{tname}` refers to `{i}` as {}, but it is {}",
                                 Kind::Interface.describe(),
                                 k.describe()
                             ),
@@ -829,8 +1072,8 @@ impl Builder<'_> {
                     }
                     None => {
                         let mut d = Diagnostic::new(
-                            location(self.sources, *pos),
-                            format!("`{}` refers to unknown type `{i}`", t.name),
+                            location(self.sources, pos),
+                            format!("`{tname}` refers to unknown type `{i}`"),
                         );
                         d.help = self.suggest(i);
                         new_diags.push(d);
@@ -843,80 +1086,24 @@ impl Builder<'_> {
 }
 
 /// The parts of a definition or extension the builder merges.
-struct Body<'a> {
-    directives: &'a [ast::Directive],
-    fields: &'a [ast::FieldDefinition],
-    implements: &'a [ast::Name],
-    members: &'a [ast::Name],
-    values: &'a [ast::EnumValueDefinition],
-    input_fields: &'a [ast::InputValueDefinition],
+struct Body {
+    directives: Vec<ast::Directive>,
+    fields: Vec<ast::FieldDefinition>,
+    implements: Vec<ast::Name>,
+    members: Vec<ast::Name>,
+    values: Vec<ast::EnumValueDefinition>,
+    input_fields: Vec<ast::InputValueDefinition>,
 }
 
-impl<'a> Body<'a> {
-    const fn new(directives: &'a [ast::Directive]) -> Self {
+impl Body {
+    const fn new(directives: Vec<ast::Directive>) -> Self {
         Self {
             directives,
-            fields: &[],
-            implements: &[],
-            members: &[],
-            values: &[],
-            input_fields: &[],
+            fields: Vec::new(),
+            implements: Vec::new(),
+            members: Vec::new(),
+            values: Vec::new(),
+            input_fields: Vec::new(),
         }
-    }
-}
-
-fn def_body(def: &ast::TypeDefinition) -> Body<'_> {
-    match def {
-        ast::TypeDefinition::Scalar(s) => Body::new(&s.directives),
-        ast::TypeDefinition::Object(o) => Body {
-            fields: &o.fields,
-            implements: &o.implements,
-            ..Body::new(&o.directives)
-        },
-        ast::TypeDefinition::Interface(i) => Body {
-            fields: &i.fields,
-            implements: &i.implements,
-            ..Body::new(&i.directives)
-        },
-        ast::TypeDefinition::Union(u) => Body {
-            members: &u.member_types,
-            ..Body::new(&u.directives)
-        },
-        ast::TypeDefinition::Enum(e) => Body {
-            values: &e.values,
-            ..Body::new(&e.directives)
-        },
-        ast::TypeDefinition::InputObject(i) => Body {
-            input_fields: &i.fields,
-            ..Body::new(&i.directives)
-        },
-    }
-}
-
-fn ext_body(ext: &ast::TypeExtension) -> Body<'_> {
-    match ext {
-        ast::TypeExtension::Scalar(s) => Body::new(&s.directives),
-        ast::TypeExtension::Object(o) => Body {
-            fields: &o.fields,
-            implements: &o.implements,
-            ..Body::new(&o.directives)
-        },
-        ast::TypeExtension::Interface(i) => Body {
-            fields: &i.fields,
-            implements: &i.implements,
-            ..Body::new(&i.directives)
-        },
-        ast::TypeExtension::Union(u) => Body {
-            members: &u.member_types,
-            ..Body::new(&u.directives)
-        },
-        ast::TypeExtension::Enum(e) => Body {
-            values: &e.values,
-            ..Body::new(&e.directives)
-        },
-        ast::TypeExtension::InputObject(i) => Body {
-            input_fields: &i.fields,
-            ..Body::new(&i.directives)
-        },
     }
 }

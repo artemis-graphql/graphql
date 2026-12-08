@@ -125,7 +125,7 @@ impl Rt {
 /// code used so only those are imported.
 #[derive(Debug)]
 pub(crate) struct Paths {
-    qualified: Vec<bool>,
+    qualified: u32,
     used: Cell<u32>,
 }
 
@@ -133,18 +133,39 @@ impl Paths {
     /// Short names unless `taken` (the generated type and function names)
     /// contains them.
     pub(crate) fn new(taken: impl Fn(&str) -> bool) -> Self {
+        let mut qualified = 0u32;
+        for rt in Rt::ALL {
+            if taken(rt.spec().0) {
+                qualified |= 1 << (rt as usize);
+            }
+        }
         Self {
-            qualified: Rt::ALL.iter().map(|rt| taken(rt.spec().0)).collect(),
+            qualified,
             used: Cell::new(0),
         }
     }
 
     /// The name to write for `rt` (and record that it is used).
     pub(crate) fn get(&self, rt: Rt) -> &'static str {
-        let i = rt as usize;
-        self.used.set(self.used.get() | (1 << i));
+        let bit = 1u32 << (rt as usize);
+        self.used.set(self.used.get() | bit);
         let (short, full, _) = rt.spec();
-        if self.qualified[i] { full } else { short }
+        if self.qualified & bit != 0 {
+            full
+        } else {
+            short
+        }
+    }
+
+    /// Record that `rt` will be used by the emitter.
+    #[inline]
+    pub(crate) fn mark(&self, rt: Rt) {
+        self.used.set(self.used.get() | (1u32 << (rt as usize)));
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn used_bits(&self) -> u32 {
+        self.used.get()
     }
 
     /// The `use` lines for the short names used.
@@ -153,12 +174,12 @@ impl Paths {
         let mut server = BTreeSet::new();
         let mut std = Vec::new();
         for rt in Rt::ALL {
-            let i = rt as usize;
+            let bit = 1u32 << (rt as usize);
             let (short, full, import) = rt.spec();
-            if used & (1 << i) == 0 || !import {
+            if used & bit == 0 || !import {
                 continue;
             }
-            if self.qualified[i] {
+            if self.qualified & bit != 0 {
                 // Conversion traits are used with method syntax, so they
                 // must be in scope even when their name is taken.
                 if matches!(rt, Rt::FromValue | Rt::FromValueRef | Rt::IntoValue) {
