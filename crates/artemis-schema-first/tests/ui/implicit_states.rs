@@ -4,7 +4,7 @@
 #![allow(unused)]
 
 use artemis_dataloader::{BatchLoader, DataLoader};
-use artemis_schema_first::{Enum, InputObject, entity, query, resolvers};
+use artemis_schema_first::{Enum, InputObject, entity, entity_key, query, resolvers};
 use artemis_server::{Ctx, EntityCtx, Representation, Value};
 
 struct Db;
@@ -24,9 +24,9 @@ impl BatchLoader<String> for Loader {
     }
 }
 
-// A dataloader-backed entity only maps key fields to a key.
-#[entity(Product, loader = Loader)]
-fn product_key(ctx: EntityCtx<'_>, sku: String) -> String {
+// An #[entity_key] function only maps key fields (or &Representation) to a key.
+#[entity_key(Product, loader = Loader)]
+fn product_key(ctx: EntityCtx<'_>, rep: Representation, sku: String) -> String {
     sku
 }
 

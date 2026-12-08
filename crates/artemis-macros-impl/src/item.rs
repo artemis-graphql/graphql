@@ -13,12 +13,13 @@ use crate::check;
 use crate::diag::Errors;
 use crate::emit::{self, Callee, CratePath, lazy};
 use crate::forms::{
-    EntityError, EntityKind, EntitySym, EntityType, MarkerSym, NameRule, Naming, NamingError, Pos1,
-    StreamError, decide_entity, decide_naming, decide_stream,
+    EntityFlags, EntityFnError, EntityFnKind, EntityItemError, EntityItemKind, EntityKeyError,
+    EntitySym, EntityType, MarkerSym, NameRule, Naming, NamingError, Pos1, StreamError,
+    decide_entity_fn, decide_entity_item, decide_entity_key, decide_naming, decide_stream,
 };
 use crate::func::{self, Func, Gen, Role, Site, StrippedHelper};
 use crate::names::{did_you_mean, to_camel_case_owned};
-use crate::sdl::{DisplayAstType, FieldInfo, Kind, Loaded, Root, Schema, SchemaSource};
+use crate::sdl::{DisplayAstType, FieldInfo, Kind, Loaded, Root, Schema, SchemaSource, TypeInfo};
 use crate::types::{Shape, unwrap_named};
 
 /// Which attribute a function carries.
@@ -34,6 +35,8 @@ pub enum Marker {
     Resolver,
     /// `#[entity]`.
     Entity,
+    /// `#[entity_key]`: maps key fields to a dataloader key.
+    EntityKey,
 }
 
 impl Marker {
@@ -48,6 +51,8 @@ impl Marker {
             Some(Self::Resolver)
         } else if ident == "entity" {
             Some(Self::Entity)
+        } else if ident == "entity_key" {
+            Some(Self::EntityKey)
         } else {
             None
         }
@@ -58,6 +63,7 @@ impl Marker {
     const fn fallback_site(self) -> Site {
         match self {
             Self::Entity => Site::EntitySingle,
+            Self::EntityKey => Site::EntityLoader,
             Self::Subscription => Site::Subscription,
             Self::Query | Self::Mutation | Self::Resolver => Site::Resolver,
         }
@@ -75,6 +81,7 @@ impl Marker {
             Self::Subscription => "#[subscription]",
             Self::Resolver => "#[resolver]",
             Self::Entity => "#[entity]",
+            Self::EntityKey => "#[entity_key]",
         }
     }
 }
@@ -106,10 +113,16 @@ enum Target {
 enum EntityMode {
     Single,
     Batch,
-    Loader {
+    LoaderKey {
         loader: Box<Type>,
         name: Option<LitStr>,
     },
+    LoaderDirect {
+        loader: Box<Type>,
+        name: Option<LitStr>,
+        keys: Vec<LitStr>,
+    },
+    FromRepresentation,
 }
 
 impl Target {
@@ -129,7 +142,9 @@ impl Target {
             Self::Entity { mode, .. } => match mode {
                 EntityMode::Single => Site::EntitySingle,
                 EntityMode::Batch => Site::EntityBatch,
-                EntityMode::Loader { .. } => Site::EntityLoader,
+                EntityMode::LoaderKey { .. }
+                | EntityMode::LoaderDirect { .. }
+                | EntityMode::FromRepresentation => Site::EntityLoader,
             },
         }
     }
@@ -347,28 +362,64 @@ fn target(
         }
         Marker::Entity => {
             let allowed: &[&str] = if free {
-                &["loader", "loader_name", "schema", "crate"]
+                &["loader", "loader_name", "key", "schema", "crate"]
             } else {
-                &["loader", "loader_name"]
+                &["loader", "loader_name", "key"]
             };
             args.check(what, allowed, 2)?;
-            let loader = args.ty("loader").cloned().map(Box::new);
-            let loader_name = args.str("loader_name")?;
+            let loader = args.get("loader").is_some();
+            let loader_name = args.get("loader_name").is_some();
+            let key = args.get("key").is_some();
             let mut sym_buf = [EntitySym::Other; 2];
             let sym_len = args.positional.len().min(2);
             for (slot, p) in sym_buf[..sym_len].iter_mut().zip(&args.positional) {
                 *slot = EntitySym::of(p);
             }
             let syms = &sym_buf[..sym_len];
-            let decided = decide_entity(
+            let decided = decide_entity_fn(
                 syms,
-                loader.is_some(),
-                loader_name.is_some(),
-                cx.default_type.is_some(),
+                EntityFlags {
+                    loader,
+                    loader_name,
+                    key,
+                    default_type: cx.default_type.is_some(),
+                },
             );
             let (ty_from, kind) = match decided {
                 Ok(d) => d,
-                Err(EntityError::Form) => {
+                Err(EntityFnError::FromRepresentationOnFn) => {
+                    return Err(syn::Error::new(
+                        args.flag("from_representation")
+                            .unwrap_or_else(Span::call_site),
+                        "`from_representation` needs no function: put \
+                         `#[entity(Type, from_representation)]` on the `#[resolvers]` impl block \
+                         (or on a unit struct)",
+                    ));
+                }
+                Err(EntityFnError::LoaderOnFn) => {
+                    let span = if loader {
+                        key_span("loader")
+                    } else {
+                        key_span("loader_name")
+                    };
+                    return Err(syn::Error::new(
+                        span,
+                        "`#[entity]` on a function returns the entity, not a loader key: use \
+                         `#[entity(Type, key = \"...\", loader = L)]` on the `#[resolvers]` impl \
+                         block (or a unit struct) when a key field maps directly, or \
+                         `#[entity_key(Type, loader = L)]` on a function that computes the loader \
+                         key",
+                    ));
+                }
+                Err(EntityFnError::KeyOnFn) => {
+                    return Err(syn::Error::new(
+                        key_span("key"),
+                        "`key = ...` goes on a declarative `#[entity(Type, key = \"...\", loader = L)]` \
+                         on a `#[resolvers]` impl block (or unit struct); on a function, take the \
+                         key fields as parameters",
+                    ));
+                }
+                Err(EntityFnError::Form) => {
                     let bad = args
                         .positional
                         .iter()
@@ -381,10 +432,10 @@ fn target(
                         .map_or_else(Span::call_site, |(_, p)| p.span());
                     return Err(syn::Error::new(
                         bad,
-                        "expected #[entity(Type)], #[entity(Type, batch)] or #[entity(Type, loader = L)]",
+                        "expected #[entity(Type)] or #[entity(Type, batch)]",
                     ));
                 }
-                Err(EntityError::NoType) => {
+                Err(EntityFnError::NoType) => {
                     return Err(syn::Error::new(
                         func_ident.span(),
                         if syms.is_empty() {
@@ -392,18 +443,6 @@ fn target(
                         } else {
                             "name the entity type: #[entity(Product, batch)] (`batch` is a keyword, not a type)"
                         },
-                    ));
-                }
-                Err(EntityError::BatchAndLoader) => {
-                    return Err(syn::Error::new(
-                        args.flag("batch").unwrap_or_else(Span::call_site),
-                        "`batch` and `loader` are exclusive: a dataloader batches already",
-                    ));
-                }
-                Err(EntityError::LoaderNameWithoutLoader) => {
-                    return Err(syn::Error::new(
-                        key_span("loader_name"),
-                        "`loader_name` needs `loader = L`",
                     ));
                 }
             };
@@ -415,12 +454,8 @@ fn target(
                 EntityType::Default => cx.default_type.as_ref().expect("decided from the default"),
             };
             let mode = match kind {
-                EntityKind::Single => EntityMode::Single,
-                EntityKind::Batch => EntityMode::Batch,
-                EntityKind::Loader => EntityMode::Loader {
-                    loader: loader.expect("decided from `loader`"),
-                    name: loader_name,
-                },
+                EntityFnKind::Single => EntityMode::Single,
+                EntityFnKind::Batch => EntityMode::Batch,
             };
             Ok(Target::Entity {
                 ty_span: ty.span(),
@@ -428,7 +463,198 @@ fn target(
                 mode,
             })
         }
+        Marker::EntityKey => {
+            let allowed: &[&str] = if free {
+                &["loader", "loader_name", "schema", "crate"]
+            } else {
+                &["loader", "loader_name"]
+            };
+            args.check(what, allowed, 1)?;
+            let loader = args.ty("loader").cloned().map(Box::new);
+            let loader_name = args.str("loader_name")?;
+            let mut sym_buf = [EntitySym::Other; 1];
+            let sym_len = args.positional.len().min(1);
+            for (slot, p) in sym_buf[..sym_len].iter_mut().zip(&args.positional) {
+                *slot = EntitySym::of(p);
+            }
+            let syms = &sym_buf[..sym_len];
+            let ty_from = match decide_entity_key(syms, loader.is_some(), cx.default_type.is_some())
+            {
+                Ok(t) => t,
+                Err(EntityKeyError::Form) => {
+                    let bad = first.map_or_else(Span::call_site, Positional::span);
+                    return Err(syn::Error::new(
+                        bad,
+                        "expected #[entity_key(Type, loader = L)]",
+                    ));
+                }
+                Err(EntityKeyError::NoType) => {
+                    return Err(syn::Error::new(
+                        func_ident.span(),
+                        "name the entity type: #[entity_key(Product, loader = ProductLoader)]",
+                    ));
+                }
+                Err(EntityKeyError::MissingLoader) => {
+                    return Err(syn::Error::new(
+                        func_ident.span(),
+                        "`#[entity_key]` requires `loader = L` to name the dataloader receiving \
+                         the key",
+                    ));
+                }
+            };
+            let ty: &Ident = match ty_from {
+                EntityType::Positional => match first.and_then(Positional::as_ident) {
+                    Some(i) => i,
+                    None => unreachable!("decided from a type name"),
+                },
+                EntityType::Default => cx.default_type.as_ref().expect("decided from the default"),
+            };
+            Ok(Target::Entity {
+                ty_span: ty.span(),
+                ty: ty.to_string(),
+                mode: EntityMode::LoaderKey {
+                    loader: loader.expect("decided from `loader`"),
+                    name: loader_name,
+                },
+            })
+        }
     }
+}
+
+/// Parse a declarative `#[entity(...)]` on a `#[resolvers]` impl block or unit
+/// struct: `#[entity(Type, key = "sku", loader = L)]`,
+/// `#[entity(Type, key = ["a", "b"], loader = L)]`, or
+/// `#[entity(Type, from_representation)]`.
+#[allow(clippy::too_many_lines)]
+fn item_entity_target(
+    args: &Args,
+    attr_span: Span,
+    cx: &Context<'_>,
+    standalone: bool,
+) -> syn::Result<Target> {
+    if !standalone
+        && let Some(n) = args
+            .named
+            .iter()
+            .find(|n| n.key == "schema" || n.key == "crate")
+    {
+        return Err(syn::Error::new(
+            n.key.span(),
+            format!("set `{}` on #[resolvers], not on #[entity]", n.key),
+        ));
+    }
+    let allowed: &[&str] = if standalone {
+        &["loader", "loader_name", "key", "schema", "crate"]
+    } else {
+        &["loader", "loader_name", "key"]
+    };
+    args.check("#[entity]", allowed, 2)?;
+    let loader = args.ty("loader").cloned().map(Box::new);
+    let loader_name = args.str("loader_name")?;
+    let keys = args.key_spec()?;
+    let key_span = |key: &str| args.get(key).map_or(attr_span, |n| n.key.span());
+    let mut sym_buf = [EntitySym::Other; 2];
+    let sym_len = args.positional.len().min(2);
+    for (slot, p) in sym_buf[..sym_len].iter_mut().zip(&args.positional) {
+        *slot = EntitySym::of(p);
+    }
+    let syms = &sym_buf[..sym_len];
+    let (ty_from, kind) = match decide_entity_item(
+        syms,
+        EntityFlags {
+            loader: loader.is_some(),
+            loader_name: loader_name.is_some(),
+            key: keys.is_some(),
+            default_type: cx.default_type.is_some(),
+        },
+    ) {
+        Ok(d) => d,
+        Err(EntityItemError::BatchOnItem) => {
+            return Err(syn::Error::new(
+                args.flag("batch").unwrap_or(attr_span),
+                "`batch` goes on an `#[entity(Type, batch)]` function, not on an impl block or \
+                 struct",
+            ));
+        }
+        Err(EntityItemError::Form) => {
+            let bad = args
+                .positional
+                .iter()
+                .enumerate()
+                .find(|(i, p)| match (i, EntitySym::of(p)) {
+                    (0, EntitySym::Ident) | (1, EntitySym::FromRepresentation) => false,
+                    (0, EntitySym::FromRepresentation) => syms.len() > 1,
+                    _ => true,
+                })
+                .map_or(attr_span, |(_, p)| p.span());
+            return Err(syn::Error::new(
+                bad,
+                "expected #[entity(Type, key = \"field\", loader = L)] or \
+                 #[entity(Type, from_representation)]",
+            ));
+        }
+        Err(EntityItemError::NoType) => {
+            return Err(syn::Error::new(
+                attr_span,
+                if syms.is_empty() {
+                    "name the entity type: #[entity(Product, key = \"sku\", loader = ProductLoader)]"
+                } else {
+                    "name the entity type: #[entity(Product, from_representation)] \
+                     (`from_representation` is a keyword, not a type)"
+                },
+            ));
+        }
+        Err(EntityItemError::FromRepresentationConflict) => {
+            return Err(syn::Error::new(
+                args.flag("from_representation").unwrap_or(attr_span),
+                "`from_representation` cannot be combined with `loader`, `loader_name`, or `key`",
+            ));
+        }
+        Err(EntityItemError::LoaderWithoutKey) => {
+            return Err(syn::Error::new(
+                key_span("loader"),
+                "`loader = ...` on an impl block or struct needs `key = \"field\"` (or \
+                 `key = [\"a\", \"b\"]`); for custom key projection, use \
+                 `#[entity_key(Type, loader = ...)]` on a function",
+            ));
+        }
+        Err(EntityItemError::KeyWithoutLoader) => {
+            return Err(syn::Error::new(key_span("key"), "`key` needs `loader = L`"));
+        }
+        Err(EntityItemError::LoaderNameWithoutLoader) => {
+            return Err(syn::Error::new(
+                key_span("loader_name"),
+                "`loader_name` needs `loader = L`",
+            ));
+        }
+        Err(EntityItemError::MissingMode) => {
+            return Err(syn::Error::new(
+                attr_span,
+                "expected `key = \"field\", loader = L` or `from_representation` (per-representation \
+                 and batch `#[entity]` resolvers go on functions)",
+            ));
+        }
+    };
+    let ty: &Ident = match ty_from {
+        EntityType::Positional => match args.positional.first().and_then(Positional::as_ident) {
+            Some(i) => i,
+            None => unreachable!("decided from a type name"),
+        },
+        EntityType::Default => cx.default_type.as_ref().expect("decided from the default"),
+    };
+    let mode = match kind {
+        EntityItemKind::Loader => EntityMode::LoaderDirect {
+            loader: loader.expect("decided from `loader`"),
+            name: loader_name,
+            keys: keys.expect("decided from `key`"),
+        },
+        EntityItemKind::FromRepresentation => EntityMode::FromRepresentation,
+    };
+    Ok(Target::Entity {
+        ty_span: ty.span(),
+        ty: ty.to_string(),
+        mode,
+    })
 }
 
 /// Check a target and its function against the SDL.
@@ -761,14 +987,12 @@ fn misplaced_stream(
     errors.spanned(ret, message);
 }
 
-fn check_entity(
+fn check_entity_type<'a>(
     ty: &str,
     ty_span: Span,
-    mode: &EntityMode,
-    f: &Func<'_>,
-    schema: &Schema,
+    schema: &'a Schema,
     errors: &mut Errors,
-) {
+) -> Option<&'a TypeInfo> {
     let index = &schema.index;
     let Some(info) = index.get(ty) else {
         errors.at(
@@ -778,7 +1002,7 @@ fn check_entity(
                 did_you_mean(ty, index.type_names())
             ),
         );
-        return;
+        return None;
     };
     if !matches!(info.kind, Kind::Object | Kind::Interface) {
         errors.at(
@@ -788,16 +1012,38 @@ fn check_entity(
                 info.kind.describe()
             ),
         );
-        return;
+        return None;
     }
     if !info.has_key {
         errors.at(
             ty_span,
             format!("`{ty}` is not an entity: it has no `@key` directive in the schema"),
         );
-        return;
+        return None;
     }
+    Some(info)
+}
+
+fn check_entity(
+    ty: &str,
+    ty_span: Span,
+    mode: &EntityMode,
+    f: &Func<'_>,
+    schema: &Schema,
+    errors: &mut Errors,
+) {
+    let Some(info) = check_entity_type(ty, ty_span, schema, errors) else {
+        return;
+    };
+    let index = &schema.index;
     for (p, name, span) in f.inputs() {
+        let rust = match mode {
+            EntityMode::Batch => match (&p.role, unwrap_named(p.ty, "Vec")) {
+                (Role::Input { explicit: true, .. }, Some(k)) => k,
+                _ => continue,
+            },
+            _ => p.ty,
+        };
         let Some(field) = info.field(name) else {
             errors.at(
                 span,
@@ -808,35 +1054,91 @@ fn check_entity(
             );
             continue;
         };
-        let rust = match mode {
-            EntityMode::Batch => match (&p.role, unwrap_named(p.ty, "Vec")) {
-                (Role::Input { explicit: true, .. }, Some(k)) => k,
-                _ => continue,
-            },
-            _ => p.ty,
-        };
         if let Err(e) = check::input(index, &field.ty, &Shape::of(rust), false) {
             errors.spanned(rust, format!("representation field `{ty}.{name}`: {e}"));
+        }
+        if matches!(mode, EntityMode::LoaderKey { .. })
+            && !info.keys.is_empty()
+            && !info.has_key_field(name)
+        {
+            errors.at(
+                span,
+                format!(
+                    "`{ty}.{name}` is not part of any `@key` on `{ty}` (declared: {})",
+                    info.format_keys()
+                ),
+            );
+        }
+    }
+}
+
+fn check_item_entity(target: &Target, schema: &Schema, errors: &mut Errors) {
+    let Target::Entity { ty, ty_span, mode } = target else {
+        return;
+    };
+    let Some(info) = check_entity_type(ty, *ty_span, schema, errors) else {
+        return;
+    };
+    if let EntityMode::LoaderDirect { keys, .. } = mode {
+        let mut all_in_some_key = true;
+        let mut key_names = Vec::with_capacity(keys.len());
+        for lit in keys {
+            let name = lit.value();
+            if info.field(&name).is_none() {
+                errors.at(
+                    lit.span(),
+                    format!(
+                        "`{ty}` has no field `{name}` to read from the representation{}",
+                        did_you_mean(&name, info.fields.iter().map(|f| f.name.as_str()))
+                    ),
+                );
+                all_in_some_key = false;
+                continue;
+            }
+            if !info.keys.is_empty() && !info.has_key_field(&name) {
+                errors.at(
+                    lit.span(),
+                    format!(
+                        "`{ty}.{name}` is not part of any `@key` on `{ty}` (declared: {})",
+                        info.format_keys()
+                    ),
+                );
+                all_in_some_key = false;
+            }
+            key_names.push(name);
+        }
+        if all_in_some_key && key_names.len() > 1 && !info.keys.is_empty() {
+            let refs: Vec<&str> = key_names.iter().map(String::as_str).collect();
+            if !info.has_key_covering(&refs) {
+                errors.at(
+                    keys[0].span(),
+                    format!(
+                        "`{ty}` has no single `@key` containing all of [{}] (declared: {})",
+                        refs.join(", "),
+                        info.format_keys()
+                    ),
+                );
+            }
         }
     }
 }
 
 /// Extra validated metadata needed to emit a registration without
 /// re-validating or building intermediate `TokenStream`s.
-enum RegistrationPlan<'a> {
+enum RegistrationPlan {
     Standard,
     Batch(func::BatchOutput),
-    Loader { key: &'a Type, returns_option: bool },
+    Loader { returns_option: bool },
 }
 
 /// Validate registration-specific constraints for `target` and `f` before
 /// emitting tokens.
-fn plan_registration<'a>(
+fn plan_registration(
     target: &Target,
-    f: &Func<'a>,
+    f: &Func<'_>,
     errors: &mut Errors,
     ret_span: Span,
-) -> Option<RegistrationPlan<'a>> {
+) -> Option<RegistrationPlan> {
     match target {
         Target::Root {
             root: Root::Subscription,
@@ -886,28 +1188,30 @@ fn plan_registration<'a>(
                 };
                 Some(RegistrationPlan::Batch(out))
             }
-            EntityMode::Loader { .. } => {
-                let (key, returns_option) = match f.output {
-                    func::Output::Plain(t) => match unwrap_named(t, "Option") {
-                        Some(inner) => (inner, true),
-                        None => (t, false),
-                    },
+            EntityMode::LoaderKey { .. } => {
+                let returns_option = match f.output {
+                    func::Output::Plain(t) => unwrap_named(t, "Option").is_some(),
                     func::Output::Result(_) | func::Output::Unit => {
                         errors.at(
                             ret_span,
-                            "a dataloader-backed #[entity] function returns the loader key built from the key fields (or `Option<K>`)",
+                            "an #[entity_key] function returns the loader key `K` (or `Option<K>` \
+                             to reject a representation with `BAD_USER_INPUT`)",
                         );
                         return None;
                     }
                 };
                 if f.is_async {
-                    errors.at(f.ident.span(), "a dataloader-backed #[entity] function maps key fields to a loader key; it cannot be async");
+                    errors.at(
+                        f.ident.span(),
+                        "an #[entity_key] function projects key fields to a loader key \
+                         synchronously; remove `async`",
+                    );
                     return None;
                 }
-                Some(RegistrationPlan::Loader {
-                    key,
-                    returns_option,
-                })
+                Some(RegistrationPlan::Loader { returns_option })
+            }
+            EntityMode::LoaderDirect { .. } | EntityMode::FromRepresentation => {
+                unreachable!("declarative entity has no function plan")
             }
         },
     }
@@ -921,7 +1225,7 @@ fn plan_registration<'a>(
 fn emit_registration_chain(
     target: &Target,
     f: &Func<'_>,
-    plan: &RegistrationPlan<'_>,
+    plan: &RegistrationPlan,
     cx: &Context<'_>,
     callee: Callee<'_>,
     empty: &TokenStream,
@@ -1055,11 +1359,8 @@ fn emit_registration_chain(
                 });
             }
             (
-                EntityMode::Loader { loader, name },
-                RegistrationPlan::Loader {
-                    key,
-                    returns_option,
-                },
+                EntityMode::LoaderKey { loader, name },
+                RegistrationPlan::Loader { returns_option },
             ) => {
                 emit::ident(
                     out,
@@ -1072,7 +1373,7 @@ fn emit_registration_chain(
                 );
                 emit::colon2(out, cs);
                 emit::punct(out, '<', Spacing::Alone, cs);
-                key.to_tokens(out);
+                emit::ident(out, "_", cs);
                 emit::punct(out, ',', Spacing::Alone, cs);
                 loader.to_tokens(out);
                 emit::punct(out, '>', Spacing::Alone, cs);
@@ -1088,6 +1389,57 @@ fn emit_registration_chain(
             }
             _ => unreachable!("mismatched entity plan"),
         },
+    }
+}
+
+/// Emit `.entity_loader(...)` / `.entity_loader_named(...)` /
+/// `.entity_from_representation(...)` for a declarative `#[entity(...)]` on a
+/// `#[resolvers]` impl block or unit struct.
+fn emit_item_entity_chain(
+    target: &Target,
+    krate: CratePath<'_>,
+    empty: &TokenStream,
+    out: &mut TokenStream,
+) {
+    let cs = Span::call_site();
+    let Target::Entity { ty, mode, .. } = target else {
+        unreachable!("declarative target is always an entity");
+    };
+    emit::punct(out, '.', Spacing::Alone, cs);
+    match mode {
+        EntityMode::LoaderDirect { loader, name, keys } => {
+            emit::ident(
+                out,
+                if name.is_some() {
+                    "entity_loader_named"
+                } else {
+                    "entity_loader"
+                },
+                cs,
+            );
+            emit::colon2(out, cs);
+            emit::punct(out, '<', Spacing::Alone, cs);
+            emit::ident(out, "_", cs);
+            emit::punct(out, ',', Spacing::Alone, cs);
+            loader.to_tokens(out);
+            emit::punct(out, '>', Spacing::Alone, cs);
+            emit::group(out, Delimiter::Parenthesis, cs, |args| {
+                emit::str_lit(args, ty, cs);
+                emit::punct(args, ',', Spacing::Alone, cs);
+                if let Some(n) = name {
+                    n.to_tokens(args);
+                    emit::punct(args, ',', Spacing::Alone, cs);
+                }
+                func::emit_entity_loader_key_closure(krate, ty, keys, empty, args);
+            });
+        }
+        EntityMode::FromRepresentation => {
+            emit::ident(out, "entity_from_representation", cs);
+            emit::group(out, Delimiter::Parenthesis, cs, |args| {
+                emit::str_lit(args, ty, cs);
+            });
+        }
+        _ => unreachable!("declarative entity mode"),
     }
 }
 
@@ -1389,13 +1741,29 @@ impl ToTokens for RawItemImpl {
     }
 }
 
+/// Label of a previously registered coordinate for duplicate-target diagnostics.
+#[derive(Clone, Copy)]
+enum CoordOrigin<'a> {
+    Method(&'a Ident),
+    EntityAttr,
+}
+
+impl std::fmt::Display for CoordOrigin<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Method(id) => write!(f, "`{id}`"),
+            Self::EntityAttr => f.write_str("an earlier `#[entity]` attribute"),
+        }
+    }
+}
+
 /// Zero-allocation coordinate index for duplicate target detection inside a
-/// `#[resolvers]` block: stores each unique `(Target, &Ident)` once and uses
+/// `#[resolvers]` block: stores each unique `(Target, CoordOrigin)` once and uses
 /// a linear scan for small blocks or an open-addressed `Vec<u32>` hash table
 /// for larger blocks (avoiding `format!("{ty}.{field}")` + `Ident::clone()`
 /// per method).
 struct CoordIndex<'a> {
-    entries: Vec<(Target, &'a Ident)>,
+    entries: Vec<(Target, CoordOrigin<'a>)>,
     table: Vec<u32>,
 }
 
@@ -1436,23 +1804,23 @@ impl<'a> CoordIndex<'a> {
     }
 
     /// Insert `target` if its coordinate is unseen, returning `Ok(index)` into
-    /// `self.entries`; otherwise return `Err((target, prev_ident))`.
+    /// `self.entries`; otherwise return `Err((target, prev_origin))`.
     fn insert(
         &mut self,
         target: Target,
-        ident: &'a Ident,
+        origin: CoordOrigin<'a>,
         schema: Option<&Schema>,
-    ) -> Result<usize, (Target, &'a Ident)> {
+    ) -> Result<usize, (Target, CoordOrigin<'a>)> {
         let key = Self::parts(&target, schema);
         if self.table.is_empty() {
-            for (existing, prev_ident) in &self.entries {
+            for (existing, prev_origin) in &self.entries {
                 if Self::parts(existing, schema) == key {
-                    let prev = *prev_ident;
+                    let prev = *prev_origin;
                     return Err((target, prev));
                 }
             }
             let idx = self.entries.len();
-            self.entries.push((target, ident));
+            self.entries.push((target, origin));
             return Ok(idx);
         }
         let mask = self.table.len() - 1;
@@ -1466,12 +1834,12 @@ impl<'a> CoordIndex<'a> {
                 {
                     self.table[slot] = idx as u32;
                 }
-                self.entries.push((target, ident));
+                self.entries.push((target, origin));
                 return Ok(idx);
             }
-            let (existing, prev_ident) = &self.entries[entry as usize];
+            let (existing, prev_origin) = &self.entries[entry as usize];
             if Self::parts(existing, schema) == key {
-                let prev = *prev_ident;
+                let prev = *prev_origin;
                 return Err((target, prev));
             }
             slot = (slot + 1) & mask;
@@ -1540,8 +1908,32 @@ pub(crate) fn resolvers(attr: TokenStream, item: TokenStream) -> TokenStream {
         default_type,
     };
 
-    // Pass 1 (mutable): strip marker attributes and parameter helper attributes
-    // in place so pass 2 can borrow `&imp` without cloning AST nodes.
+    // Pass 1 (mutable): strip impl-level `#[entity(...)]` attributes, method
+    // marker attributes, and parameter helper attributes in place so pass 2 can
+    // borrow `&imp` without cloning AST nodes.
+    let mut item_entity_attrs: Vec<Attribute> = Vec::new();
+    if !imp.attrs.is_empty() {
+        let mut i = 0;
+        while i < imp.attrs.len() {
+            match marker_of(&imp.attrs[i]) {
+                Some(Marker::Entity) => {
+                    item_entity_attrs.push(imp.attrs.remove(i));
+                }
+                Some(Marker::EntityKey) => {
+                    let attr = imp.attrs.remove(i);
+                    errors.spanned(
+                        &attr,
+                        "`#[entity_key]` goes on a function that computes a loader key; for a \
+                         direct key field with no function, put \
+                         `#[entity(Type, key = \"...\", loader = L)]` on the `#[resolvers]` impl \
+                         block",
+                    );
+                }
+                _ => i += 1,
+            }
+        }
+    }
+
     let mut prepared: Vec<MarkedMethod> = Vec::with_capacity(imp.items.len());
     for (item_idx, item) in imp.items.iter_mut().enumerate() {
         let RawImplItem::Fn(method) = item else {
@@ -1586,10 +1978,54 @@ pub(crate) fn resolvers(attr: TokenStream, item: TokenStream) -> TokenStream {
 
     // Pass 2 (shared borrow of `imp`): parse targets, analyse signatures, run
     // SDL and duplicate checks, and collect registration plans.
-    let mut registered: Vec<(usize, Func<'_>, RegistrationPlan<'_>)> =
+    let mut item_registered: Vec<usize> = Vec::with_capacity(item_entity_attrs.len());
+    let mut registered: Vec<(usize, Func<'_>, RegistrationPlan)> =
         Vec::with_capacity(prepared.len());
     let mut uses_self = false;
-    let mut seen = CoordIndex::with_capacity(prepared.len());
+    let mut seen = CoordIndex::with_capacity(item_entity_attrs.len() + prepared.len());
+
+    for attr in item_entity_attrs {
+        let attr_span = attr.span();
+        let margs = errors.take(match &attr.meta {
+            syn::Meta::Path(_) => Ok(Args::default()),
+            _ => Args::from_attr(&attr),
+        });
+        let Some(margs) = margs else { continue };
+        if !args_ok {
+            continue;
+        }
+        let Some(target) = errors.take(item_entity_target(&margs, attr_span, &cx, false)) else {
+            continue;
+        };
+        let before = errors.is_empty();
+        let mut local = Errors::default();
+        if let Some(schema) = &cx.schema {
+            check_item_entity(&target, schema, &mut local);
+        }
+        let target_idx = match seen.insert(target, CoordOrigin::EntityAttr, cx.schema.as_ref()) {
+            Ok(idx) => Some(idx),
+            Err((dup_target, prev)) => {
+                let coord = dup_target.coordinate(cx.schema.as_ref());
+                let span = match dup_target {
+                    Target::Entity { ty_span, .. } => ty_span,
+                    _ => attr_span,
+                };
+                local.at(span, format!("`{coord}` is already registered by {prev}"));
+                None
+            }
+        };
+        let ok = local.is_empty();
+        if let Err(e) = local.finish() {
+            errors.push(e);
+        }
+        if ok
+            && before
+            && let Some(target_idx) = target_idx
+        {
+            item_registered.push(target_idx);
+        }
+    }
+
     for m in prepared {
         let RawImplItem::Fn(method) = &imp.items[m.item_idx] else {
             unreachable!("marked index points to a method");
@@ -1633,7 +2069,11 @@ pub(crate) fn resolvers(attr: TokenStream, item: TokenStream) -> TokenStream {
         if target.site() == Site::Resolver {
             misplaced_stream(m.marker, &target, &f, cx.schema.as_ref(), &mut local);
         }
-        let (target_idx, plan) = match seen.insert(target, &method.sig.ident, cx.schema.as_ref()) {
+        let (target_idx, plan) = match seen.insert(
+            target,
+            CoordOrigin::Method(&method.sig.ident),
+            cx.schema.as_ref(),
+        ) {
             Ok(idx) => {
                 uses_self |= f.receiver;
                 let plan =
@@ -1644,7 +2084,7 @@ pub(crate) fn resolvers(attr: TokenStream, item: TokenStream) -> TokenStream {
                 let coord = dup_target.coordinate(cx.schema.as_ref());
                 local.at(
                     method.sig.ident.span(),
-                    format!("`{coord}` is already registered by `{prev}`"),
+                    format!("`{coord}` is already registered by {prev}"),
                 );
                 uses_self |= f.receiver;
                 let plan = plan_registration(&dup_target, &f, &mut local, ret_span(&method.sig));
@@ -1685,6 +2125,10 @@ pub(crate) fn resolvers(attr: TokenStream, item: TokenStream) -> TokenStream {
                 emit::punct(out, ';', Spacing::Alone, cs);
             }
             emit::ident(out, "__artemis_builder", cs);
+            for &target_idx in &item_registered {
+                let target = &seen.entries[target_idx].0;
+                emit_item_entity_chain(target, cx.krate, &empty, out);
+            }
             for (target_idx, f, plan) in &registered {
                 let target = &seen.entries[*target_idx].0;
                 emit_registration_chain(target, f, plan, &cx, Callee::Method(f.ident), &empty, out);
@@ -1714,18 +2158,131 @@ pub(crate) fn resolvers(attr: TokenStream, item: TokenStream) -> TokenStream {
     }
 }
 
-/// `#[query]` / `#[mutation]` / `#[resolver]` / `#[entity]` on a free
-/// function: the function plus `register_<name>(builder) -> builder`.
+/// `#[entity]` on a free function (per-representation or batch) or on a unit
+/// struct (declarative `key = "...", loader = L` or `from_representation`).
+pub(crate) fn entity(attr: TokenStream, item: TokenStream) -> TokenStream {
+    if syn::parse2::<RawItemFn>(item.clone()).is_ok() {
+        return function(Marker::Entity, attr, item);
+    }
+    if let Ok(item_struct) = syn::parse2::<syn::ItemStruct>(item.clone()) {
+        return entity_struct(attr, &item_struct);
+    }
+    if syn::parse2::<RawItemImpl>(item.clone()).is_ok() {
+        let e = syn::Error::new(
+            first_span(&item),
+            "put #[resolvers] above #[entity(...)]: #[resolvers] collects #[entity(...)] \
+             attributes on its impl block",
+        );
+        let mut out = item;
+        out.extend(e.to_compile_error());
+        return out;
+    }
+    let e = syn::Error::new(
+        first_span(&item),
+        "#[entity] goes on a function, a #[resolvers] impl block, or a unit struct",
+    );
+    let mut out = item;
+    out.extend(e.to_compile_error());
+    out
+}
+
+/// Declarative `#[entity(Type, key = "...", loader = L)]` or
+/// `#[entity(Type, from_representation)]` on a standalone unit struct.
+fn entity_struct(attr: TokenStream, item_struct: &syn::ItemStruct) -> TokenStream {
+    let mut errors = Errors::default();
+    if !matches!(item_struct.fields, syn::Fields::Unit) {
+        errors.spanned(
+            &item_struct.fields,
+            "declarative #[entity] goes on a unit struct (`struct ProductEntity;`) or on a \
+             #[resolvers] impl block",
+        );
+    }
+    if !item_struct.generics.params.is_empty() {
+        errors.spanned(
+            &item_struct.generics,
+            "declarative #[entity] structs cannot be generic",
+        );
+    }
+    let (args, args_ok) = match Args::parse_tokens(attr) {
+        Ok(a) => (a, true),
+        Err(e) => {
+            errors.push(e);
+            (Args::default(), false)
+        }
+    };
+    let loaded = load_schema(&args, item_struct.ident.span(), &mut errors);
+    let cx = Context {
+        krate: CratePath::from_args(&args),
+        schema: loaded.schema.clone(),
+        default_type: None,
+    };
+    let target = if args_ok {
+        errors.take(item_entity_target(
+            &args,
+            item_struct.ident.span(),
+            &cx,
+            true,
+        ))
+    } else {
+        None
+    };
+    if let (Some(target), Some(schema)) = (&target, &cx.schema) {
+        check_item_entity(target, schema, &mut errors);
+    }
+    let krate = cx.krate;
+    let ident = &item_struct.ident;
+    let empty = TokenStream::new();
+    let body = lazy(|out| {
+        let cs = Span::call_site();
+        emit::ident(out, "let", cs);
+        emit::ident(out, "_", cs);
+        emit::punct(out, '=', Spacing::Alone, cs);
+        emit::ident(out, "self", cs);
+        emit::punct(out, ';', Spacing::Alone, cs);
+        emit::ident(out, "__artemis_builder", cs);
+        if errors.is_empty()
+            && let Some(target) = &target
+        {
+            emit_item_entity_chain(target, cx.krate, &empty, out);
+        }
+    });
+    let tracking = lazy(|out| loaded.emit_tracking(out));
+    let errs = lazy(|out| errors.emit(out));
+    quote! {
+        #item_struct
+        #[automatically_derived]
+        impl #krate::Registration for #ident {
+            fn register(self, __artemis_builder: #krate::ServerBuilder) -> #krate::ServerBuilder {
+                #body
+            }
+        }
+        #tracking
+        #errs
+    }
+}
+
+/// `#[entity_key]` on a free function: maps key fields to a dataloader key.
+pub(crate) fn entity_key(attr: TokenStream, item: TokenStream) -> TokenStream {
+    function(Marker::EntityKey, attr, item)
+}
+
+/// `#[query]` / `#[mutation]` / `#[resolver]` / `#[entity]` / `#[entity_key]`
+/// on a free function: the function plus `register_<name>(builder) -> builder`.
 pub(crate) fn function(marker: Marker, attr: TokenStream, item: TokenStream) -> TokenStream {
     let mut errors = Errors::default();
     let Ok(mut item_fn) = syn::parse2::<RawItemFn>(item.clone()) else {
-        let e = syn::Error::new(
-            first_span(&item),
+        let msg = if marker == Marker::EntityKey {
+            "#[entity_key] goes on a function (or a method inside a #[resolvers] impl block); for \
+             a direct key field with no function, use #[entity(Type, key = \"...\", loader = L)] \
+             on a #[resolvers] impl block or unit struct"
+                .to_owned()
+        } else {
             format!(
                 "{} goes on a function (or on a method inside a #[resolvers] impl block)",
                 marker.attr()
-            ),
-        );
+            )
+        };
+        let e = syn::Error::new(first_span(&item), msg);
         let mut out = item;
         out.extend(e.to_compile_error());
         return out;
@@ -1752,7 +2309,7 @@ pub(crate) fn function(marker: Marker, attr: TokenStream, item: TokenStream) -> 
     };
     let helpers = func::strip_helpers(&mut item_fn.sig, &mut errors);
     let ret = ret_span(&item_fn.sig);
-    let mut registered: Option<(Target, Func<'_>, RegistrationPlan<'_>)> = None;
+    let mut registered: Option<(Target, Func<'_>, RegistrationPlan)> = None;
     if let Some(target) = target {
         let f = func::parse(&item_fn.sig, &helpers, target.site(), &mut errors);
         if f.receiver {

@@ -41,12 +41,15 @@
 //! | `stream` last on any of `#[query]`, `#[mutation]`, `#[resolver]`: `#[query(stream)]`, `#[resolver(Type.field, stream)]` | the async-list resolver of a list field | `list_stream` / `list_stream_async` |
 //! | `#[entity(Type)]` | a per-representation reference resolver | `entity_fn` / `try_entity_fn_async` |
 //! | `#[entity(Type, batch)]` | a batch reference resolver | `entity_batch` |
-//! | `#[entity(Type, loader = L)]` | a dataloader-backed reference resolver | `entity_loader` / `entity_loader_named` (`loader_name = "..."`) |
+//! | `#[entity(Type, key = "field", loader = L)]` (or `key = ["a", "b"]`) on `#[resolvers]` impl or unit struct | a dataloader-backed reference resolver reading key field(s) directly (no function needed) | `entity_loader` / `entity_loader_named` (`loader_name = "..."`) |
+//! | `#[entity_key(Type, loader = L)]` on a function | a dataloader-backed reference resolver with custom key projection (`K` or `Option<K>`) | `entity_loader` / `entity_loader_named` (`loader_name = "..."`) |
+//! | `#[entity(Type, from_representation)]` on `#[resolvers]` impl or unit struct | a representation passthrough (no lookup) | `entity_from_representation` |
 //!
 //! The field name defaults to the function name in camelCase
 //! (`fn updated_at` → `updatedAt`); `#[resolvers(Product)]` gives
-//! `#[resolver]` (and `#[entity]`, so `#[entity(batch)]` and
-//! `#[entity(loader = L)]` there mean that type) a default type. Each
+//! `#[resolver]`, `#[entity]` and `#[entity_key]` a default type (so
+//! `#[entity(key = "sku", loader = L)]`, `#[entity(from_representation)]`,
+//! `#[entity(batch)]` and `#[entity_key(loader = L)]` there mean that type). Each
 //! argument is given once, and a name either positionally or with
 //! `name = "..."`, not both. The block implements
 //! [`Registration`], so the whole block registers in one call:
@@ -192,15 +195,21 @@
 //! | `#[parent("field")] f: T` | one field of the parent value |
 //! | `ctx: &Ctx<'_>` / `Ctx<'_>` | the context itself (sync resolvers) |
 //!
-//! In `#[entity]` functions, plain parameters are fields of the
-//! representation (`#[key("field")]` renames them), and `EntityCtx<'_>`,
-//! `Representation` (single) or `Vec<Representation>` (batch) give raw
-//! access. A batch function takes its keys as `Vec<K>`:
-//! `#[key("sku")] skus: Vec<String>` reads one field of each
-//! representation, `keys: Vec<K>` converts each whole representation with
-//! `K: FromValue` (e.g. a `#[derive(InputObject)]` struct for compound
-//! keys). A dataloader-backed function maps key fields to the loader key
-//! (`fn product(sku: String) -> String { sku }`) and takes nothing else.
+//! In `#[entity]` and `#[entity_key]` functions, plain parameters are fields
+//! of the representation (`#[key("field")]` renames them), and
+//! `EntityCtx<'_>`, `Representation` (single) or `Vec<Representation>` (batch)
+//! give raw access. A batch function takes its keys as `Vec<K>`:
+//! `#[key("sku")] skus: Vec<String>` (or `#[key] sku: Vec<String>`) reads one
+//! field of each representation, while an unannotated `keys: Vec<K>` converts
+//! each whole representation with `K: FromValue` (e.g. a
+//! `#[derive(InputObject)]` struct for compound keys). When a dataloader's key
+//! comes straight from `@key` field(s), put
+//! `#[entity(Type, key = "sku", loader = L)]` (or `key = ["a", "b"]` for a
+//! tuple key) directly on the `#[resolvers]` impl block (or a unit struct) —
+//! no function needed. When a key needs conversion, filtering (`Option<K>`),
+//! or a custom struct, put `#[entity_key(Type, loader = L)]` on a sync
+//! function taking only key fields (and/or `&Representation`) and returning
+//! `K` or `Option<K>`.
 //! The context and the representation can be taken by reference any
 //! number of times, or by value once.
 //!
@@ -546,12 +555,25 @@ pub fn resolver(attr: TokenStream, item: TokenStream) -> TokenStream {
     artemis_macros_impl::resolver(attr.into(), item.into()).into()
 }
 
-/// Register a federation reference resolver for an entity type:
-/// `#[entity(Type)]` (one representation per call, sync or async),
-/// `#[entity(Type, batch)]` (every representation of a request at once)
-/// or `#[entity(Type, loader = L)]` (backed by this request's
-/// `DataLoader<K, L>`; the function maps key fields to the key `K`). On a
-/// free function this also defines `register_<name>`.
+/// Register a federation reference resolver for an entity type.
+///
+/// Forms on a function (returning the resolved entity or entities):
+/// - `#[entity(Type)]` — one representation per call, sync or async (`entity_fn` / `try_entity_fn_async`)
+/// - `#[entity(Type, batch)]` — every representation of a request at once (`entity_batch`)
+///
+/// Declarative forms on a `#[resolvers]` impl block (below `#[resolvers]`) or
+/// a standalone unit struct (no function needed):
+/// - `#[entity(Type, key = "sku", loader = L)]` (or `key = ["a", "b"]`, with
+///   optional `loader_name = "..."`) — backed by this request's dataloader,
+///   reading the key field(s) directly (`entity_loader` / `entity_loader_named`)
+/// - `#[entity(Type, from_representation)]` — the representation itself is the
+///   entity (`entity_from_representation`)
+///
+/// When a dataloader key needs conversion, filtering (`Option<K>`), or a custom
+/// struct, use [`#[entity_key]`](macro@entity_key) on a function instead.
+///
+/// On a free function this defines `register_<name>`; on a unit struct it
+/// implements `artemis_server::Registration`.
 ///
 /// ```
 /// use artemis_schema_first::{entity, query};
@@ -578,6 +600,61 @@ pub fn resolver(attr: TokenStream, item: TokenStream) -> TokenStream {
 #[proc_macro_attribute]
 pub fn entity(attr: TokenStream, item: TokenStream) -> TokenStream {
     artemis_macros_impl::entity(attr.into(), item.into()).into()
+}
+
+/// Register a key-projection function for a dataloader-backed federation entity:
+/// `#[entity_key(Type, loader = L)]` (with optional `loader_name = "..."`).
+///
+/// Use this when building the loader key needs logic — converting a field,
+/// assembling a compound key struct, or returning `Option<K>` to reject
+/// invalid representations with `BAD_USER_INPUT`. When `@key` field(s) map
+/// directly to the loader's key, prefer the declarative
+/// `#[entity(Type, key = "field", loader = L)]` on the `#[resolvers]` impl
+/// block or a unit struct.
+///
+/// The function must be synchronous, take only key fields (and/or
+/// `&Representation`), and return `K` or `Option<K>`. On a free function this
+/// also defines `register_<name>`.
+///
+/// ```
+/// use std::collections::HashMap;
+/// use artemis_dataloader::BatchLoader;
+/// use artemis_schema_first::{entity_key, query};
+/// use artemis_server::{Server, Value};
+///
+/// #[derive(Clone)]
+/// struct UserLoader;
+///
+/// impl BatchLoader<u64> for UserLoader {
+///     type Value = Value;
+///     type Error = std::convert::Infallible;
+///     async fn load(&self, keys: &[u64]) -> Result<HashMap<u64, Value>, Self::Error> {
+///         Ok(keys.iter().map(|&id| (id, Value::object([("id", Value::from(id.to_string()))]))).collect())
+///     }
+/// }
+///
+/// #[query]
+/// fn ping() -> bool { true }
+///
+/// #[entity_key(User, loader = UserLoader)]
+/// fn user_key(id: String) -> Option<u64> {
+///     id.parse().ok()
+/// }
+///
+/// let server = Server::builder()
+///     .sdl(r#"
+///         extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+///         type Query { ping: Boolean }
+///         type User @key(fields: "id") { id: ID! }
+///     "#)
+///     .batch_loader(UserLoader)
+///     .register((register_ping, register_user_key))
+///     .build()
+///     .unwrap();
+/// ```
+#[proc_macro_attribute]
+pub fn entity_key(attr: TokenStream, item: TokenStream) -> TokenStream {
+    artemis_macros_impl::entity_key(attr.into(), item.into()).into()
 }
 
 /// Derive `FromValue` for a struct with named fields read from a GraphQL

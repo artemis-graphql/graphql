@@ -159,10 +159,15 @@ Tester::new(server)
 ```
 
 With `[package.metadata.artemis] schema = "path/to/schema.graphql"` in
-`Cargo.toml`, the macros also check names and argument types against the
-SDL at compile time (see the `artemis-schema-first` crate docs and
-`examples/subgraph-macros`). The derives `InputObject`, `Enum` and
-`Scalar` implement the value conversions.
+`Cargo.toml`, the macros also check names, `@key` fields and argument types
+against the SDL at compile time (see the `artemis-schema-first` crate docs and
+`examples/subgraph-macros`). Federation entities can be declared directly on
+the `#[resolvers]` impl block when no function body is needed
+(`#[entity(Product, key = "sku", loader = ProductLoader)]` or
+`#[entity(Product, from_representation)]`), or on methods for custom logic
+(`#[entity(Product)]`, `#[entity(Product, batch)]`, or
+`#[entity_key(Product, loader = ProductLoader)]`). The derives `InputObject`,
+`Enum` and `Scalar` implement the value conversions.
 
 ## Code generation
 

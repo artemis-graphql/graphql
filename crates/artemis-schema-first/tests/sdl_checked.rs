@@ -134,6 +134,115 @@ fn author_ref(id: String) -> Value {
     Value::object([("id", Value::from(id)), ("name", Value::from("Ursula"))])
 }
 
+#[derive(Clone)]
+struct BookLoader;
+
+impl artemis_dataloader::BatchLoader<String> for BookLoader {
+    type Value = Value;
+    type Error = std::convert::Infallible;
+
+    async fn load(
+        &self,
+        keys: &[String],
+    ) -> Result<std::collections::HashMap<String, Value>, Self::Error> {
+        Ok(keys
+            .iter()
+            .map(|id| (id.clone(), book_value(id, "Loaded", Genre::ScienceFiction)))
+            .collect())
+    }
+}
+
+#[derive(InputObject)]
+struct AuthorKey {
+    id: String,
+}
+
+struct CheckedEntities;
+
+#[resolvers(schema = "tests/fixtures/library.graphql")]
+#[entity(Book, key = "id", loader = BookLoader)]
+impl CheckedEntities {
+    #[entity(Author, batch)]
+    fn authors(keys: Vec<AuthorKey>) -> Vec<Value> {
+        keys.into_iter()
+            .map(|k| Value::object([("id", Value::from(k.id)), ("name", Value::from("Octavia"))]))
+            .collect()
+    }
+}
+
+struct CheckedKeyProjection;
+
+#[resolvers(schema = "tests/fixtures/library.graphql")]
+#[entity(Author, from_representation)]
+impl CheckedKeyProjection {
+    #[entity_key(Book, loader = BookLoader)]
+    fn book_key(id: String) -> Option<String> {
+        (!id.is_empty()).then_some(id)
+    }
+}
+
+#[test]
+fn checked_declarative_and_batch_entities_compile_and_run() {
+    let server = Server::builder()
+        .sdl(SCHEMA)
+        .batch_loader(BookLoader)
+        .query("book", |_| Ok(Value::Null))
+        .query("books", |_| Ok(Vec::<Value>::new()))
+        .query("count", |_| Ok(0))
+        .query("titles", |_| Ok(Vec::<String>::new()))
+        .query("rating", |_| Ok(Value::Null))
+        .mutation("addBook", |_| Ok(book_value("x", "X", Genre::History)))
+        .resolver("Book", "author", |_| {
+            Ok(Value::object([
+                ("id", Value::from("a1")),
+                ("name", Value::from("A")),
+            ]))
+        })
+        .register(CheckedEntities)
+        .build()
+        .unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let res = rt
+        .block_on(server.execute(Request::new(
+            r#"{ _entities(representations: [{ __typename: "Book", id: "b1" }, { __typename: "Author", id: "a1" }]) { ... on Book { title } ... on Author { name } } }"#,
+        )))
+        .to_json_string();
+    assert_eq!(
+        res,
+        r#"{"data":{"_entities":[{"title":"Loaded"},{"name":"Octavia"}]}}"#
+    );
+
+    let server2 = Server::builder()
+        .sdl(SCHEMA)
+        .batch_loader(BookLoader)
+        .query("book", |_| Ok(Value::Null))
+        .query("books", |_| Ok(Vec::<Value>::new()))
+        .query("count", |_| Ok(0))
+        .query("titles", |_| Ok(Vec::<String>::new()))
+        .query("rating", |_| Ok(Value::Null))
+        .mutation("addBook", |_| Ok(book_value("x", "X", Genre::History)))
+        .resolver("Book", "author", |_| {
+            Ok(Value::object([
+                ("id", Value::from("a1")),
+                ("name", Value::from("A")),
+            ]))
+        })
+        .register(CheckedKeyProjection)
+        .build()
+        .unwrap();
+    let res2 = rt
+        .block_on(server2.execute(Request::new(
+            r#"{ _entities(representations: [{ __typename: "Book", id: "b2" }, { __typename: "Author", id: "a2" }]) { ... on Book { title } ... on Author { id } } }"#,
+        )))
+        .to_json_string();
+    assert_eq!(
+        res2,
+        r#"{"data":{"_entities":[{"title":"Loaded"},{"id":"a2"}]}}"#
+    );
+}
+
 #[test]
 fn checked_code_serves_the_schema() {
     let server = Server::builder()

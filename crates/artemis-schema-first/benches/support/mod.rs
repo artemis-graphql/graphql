@@ -247,6 +247,7 @@ struct ProductFilter {
 pub struct MacroResolvers;
 
 #[resolvers]
+#[entity(Product, key = "id", loader = ProductLoader)]
 impl MacroResolvers {
     #[query]
     async fn product(
@@ -302,11 +303,6 @@ impl MacroResolvers {
         #[data] store: Arc<Store>,
     ) -> Iter<std::vec::IntoIter<Value>> {
         iter(store.list(first.unwrap_or(3), Some(price), None))
-    }
-
-    #[entity(Product, loader = ProductLoader)]
-    fn product_reference(id: String) -> String {
-        id
     }
 }
 

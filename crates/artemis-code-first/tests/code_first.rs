@@ -391,12 +391,8 @@ struct Item {
 }
 
 #[object(complex)]
-impl Item {
-    #[entity(loader = ItemLoader)]
-    fn load_item(id: String) -> String {
-        id
-    }
-}
+#[entity(key = "id", loader = ItemLoader)]
+impl Item {}
 
 #[derive(SimpleObject, Debug, Clone)]
 #[graphql(key = "code", complex)]

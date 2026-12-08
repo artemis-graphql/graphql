@@ -53,6 +53,7 @@ pub struct DateTime(pub i64);
 pub struct InventoryResolvers;
 
 #[resolvers]
+#[entity(Product, key = "sku", loader = ProductLoader)]
 impl InventoryResolvers {
     /// A product by SKU, through this request's product loader (so
     /// `_entities` and `product` share one batch and cache).
@@ -118,12 +119,6 @@ impl InventoryResolvers {
             .load(code.clone())
             .await?
             .ok_or_else(|| Error::internal_message(format!("warehouse {code} is missing")))
-    }
-
-    /// `Product` entities: the `sku` key is the product loader's key.
-    #[entity(Product, loader = ProductLoader)]
-    fn product_reference(sku: String) -> String {
-        sku
     }
 }
 
