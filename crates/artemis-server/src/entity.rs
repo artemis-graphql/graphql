@@ -11,9 +11,10 @@ use std::task::{Context, Poll};
 use artemis_core::{BoxFuture, FieldError, ResolvedValue, Value};
 use artemis_dataloader::BatchLoader;
 use artemis_federation::{EntityBatchResult, EntityContext, EntityResolver, Representation};
+use futures_util::FutureExt;
 
 use crate::context::{EntityCtx, Shared};
-use crate::error::{Error, codes};
+use crate::error::{Error, ErrorPolicy, codes};
 use crate::local::IntoResolveOutput;
 
 /// One representation at a time, synchronously.
@@ -60,23 +61,30 @@ where
     fn resolve_entities<'a>(
         &'a self,
         ctx: EntityContext<'a>,
-        representations: Vec<Representation>,
+        mut representations: Vec<Representation>,
     ) -> BoxFuture<'a, EntityBatchResult> {
+        if representations.is_empty() {
+            return Box::pin(std::future::ready(Ok(Vec::new())));
+        }
         let ctx = EntityCtx::new(ctx, &self.shared);
-        let futures: Vec<_> = representations
+        let policy = &self.shared.policy;
+        if representations.len() == 1 {
+            let fut = (self.f)(ctx, representations.pop().expect("len == 1"));
+            return Box::pin(fut.map(move |res| {
+                let item = match res {
+                    Ok(v) => Ok(v.into_resolve_output()),
+                    Err(e) => Err(policy.map(e)),
+                };
+                Ok(vec![item])
+            }));
+        }
+        let futures: Vec<Slot<Fut>> = representations
             .into_iter()
             .map(|r| Slot::Pending(Box::pin((self.f)(ctx, r))))
             .collect();
-        let policy = &self.shared.policy;
-        Box::pin(async move {
-            let results = JoinAll { slots: futures }.await;
-            Ok(results
-                .into_iter()
-                .map(|r| match r {
-                    Ok(v) => Ok(v.into_resolve_output()),
-                    Err(e) => Err(policy.map(e)),
-                })
-                .collect())
+        Box::pin(JoinAll {
+            slots: futures,
+            policy,
         })
     }
 }
@@ -100,57 +108,71 @@ where
     fn resolve_entities<'a>(
         &'a self,
         ctx: EntityContext<'a>,
-        representations: Vec<Representation>,
+        mut representations: Vec<Representation>,
     ) -> BoxFuture<'a, EntityBatchResult> {
+        if representations.is_empty() {
+            return Box::pin(std::future::ready(Ok(Vec::new())));
+        }
         let ctx = EntityCtx::new(ctx, &self.shared);
-        let futures: Vec<Slot<Fut, T>> = representations
+        let policy = &self.shared.policy;
+        if representations.len() == 1 {
+            return match (self.f)(ctx, representations.pop().expect("len == 1")) {
+                Ok(fut) => Box::pin(fut.map(move |res| {
+                    let item = match res {
+                        Ok(v) => Ok(v.into_resolve_output()),
+                        Err(e) => Err(policy.map(e.into())),
+                    };
+                    Ok(vec![item])
+                })),
+                Err(e) => Box::pin(std::future::ready(Ok(vec![Err(policy.map(e))]))),
+            };
+        }
+        let futures: Vec<Slot<Fut>> = representations
             .into_iter()
             .map(|r| match (self.f)(ctx, r) {
                 Ok(fut) => Slot::Pending(Box::pin(fut)),
-                Err(e) => Slot::Ready(Err(e)),
+                Err(e) => Slot::Ready(Err(policy.map(e))),
             })
             .collect();
-        let policy = &self.shared.policy;
-        Box::pin(async move {
-            let results = JoinAll { slots: futures }.await;
-            Ok(results
-                .into_iter()
-                .map(|r| match r {
-                    Ok(v) => Ok(v.into_resolve_output()),
-                    Err(e) => Err(policy.map(e)),
-                })
-                .collect())
+        Box::pin(JoinAll {
+            slots: futures,
+            policy,
         })
     }
 }
 
-enum Slot<Fut: Future, T> {
+enum Slot<Fut: Future> {
     Pending(Pin<Box<Fut>>),
-    Ready(Result<T, Error>),
+    Ready(Result<ResolvedValue, FieldError>),
     Taken,
 }
 
-/// Polls every future of a batch until all are ready (no allocation
-/// beyond the slots themselves).
-struct JoinAll<Fut: Future, T> {
-    slots: Vec<Slot<Fut, T>>,
+/// Polls every future of a batch until all are ready, mapping outputs directly
+/// into `Result<ResolvedValue, FieldError>` without an intermediate `Vec`.
+struct JoinAll<'a, Fut: Future> {
+    slots: Vec<Slot<Fut>>,
+    policy: &'a ErrorPolicy,
 }
 
-impl<Fut: Future, T> Unpin for JoinAll<Fut, T> {}
+impl<Fut: Future> Unpin for JoinAll<'_, Fut> {}
 
-impl<Fut, T, E> Future for JoinAll<Fut, T>
+impl<Fut, T, E> Future for JoinAll<'_, Fut>
 where
     Fut: Future<Output = Result<T, E>>,
+    T: IntoResolveOutput,
     E: Into<Error>,
 {
-    type Output = Vec<Result<T, Error>>;
+    type Output = EntityBatchResult;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.as_mut().get_mut();
+        let policy = this.policy;
         let mut pending = false;
-        for slot in &mut self.slots {
+        for slot in &mut this.slots {
             if let Slot::Pending(fut) = slot {
                 match fut.as_mut().poll(cx) {
-                    Poll::Ready(v) => *slot = Slot::Ready(v.map_err(Into::into)),
+                    Poll::Ready(Ok(v)) => *slot = Slot::Ready(Ok(v.into_resolve_output())),
+                    Poll::Ready(Err(e)) => *slot = Slot::Ready(Err(policy.map(e.into()))),
                     Poll::Pending => pending = true,
                 }
             }
@@ -158,17 +180,16 @@ where
         if pending {
             return Poll::Pending;
         }
-        Poll::Ready(
-            self.slots
-                .iter_mut()
-                .map(|slot| match std::mem::replace(slot, Slot::Taken) {
-                    Slot::Ready(v) => v,
-                    Slot::Pending(_) | Slot::Taken => {
-                        unreachable!("JoinAll polled after completion")
-                    }
-                })
-                .collect(),
-        )
+        Poll::Ready(Ok(this
+            .slots
+            .iter_mut()
+            .map(|slot| match std::mem::replace(slot, Slot::Taken) {
+                Slot::Ready(v) => v,
+                Slot::Pending(_) | Slot::Taken => {
+                    unreachable!("JoinAll polled after completion")
+                }
+            })
+            .collect()))
     }
 }
 
@@ -191,8 +212,8 @@ where
     ) -> BoxFuture<'a, EntityBatchResult> {
         let fut = (self.f)(EntityCtx::new(ctx, &self.shared), representations);
         let policy = &self.shared.policy;
-        Box::pin(async move {
-            let items = fut.await.map_err(|e| policy.map(e))?;
+        Box::pin(fut.map(move |res| {
+            let items = res.map_err(|e| policy.map(e))?;
             Ok(items
                 .into_iter()
                 .map(|r| match r {
@@ -200,7 +221,7 @@ where
                     Err(e) => Err(policy.map(e)),
                 })
                 .collect())
-        })
+        }))
     }
 }
 
@@ -241,39 +262,61 @@ where
             Ok(loader) => loader,
             Err(e) => return Box::pin(std::future::ready(Err(self.shared.policy.map(e)))),
         };
-        let mut keys = Vec::with_capacity(representations.len());
-        let has_key: Vec<bool> = representations
-            .iter()
-            .map(|r| match (self.key)(r) {
-                Some(k) => {
-                    keys.push(k);
-                    true
+        let len = representations.len();
+        let mut keys = Vec::with_capacity(len);
+        // Only allocate a presence mask when some representation is missing
+        // its key fields (the error path); valid batches allocate nothing extra.
+        let mut has_key: Option<Vec<bool>> = None;
+        for (i, r) in representations.iter().enumerate() {
+            if let Some(k) = (self.key)(r) {
+                keys.push(k);
+                if let Some(mask) = &mut has_key {
+                    mask.push(true);
                 }
-                None => false,
-            })
-            .collect();
+            } else {
+                let mask = has_key.get_or_insert_with(|| {
+                    let mut v = Vec::with_capacity(len);
+                    v.resize(i, true);
+                    v
+                });
+                mask.push(false);
+            }
+        }
         let fut = loader.load_many_ordered(keys);
         let policy = &self.shared.policy;
         let type_name = ctx.type_name();
-        Box::pin(async move {
-            let values = fut.await.map_err(|e| policy.map(e.into()))?;
-            let mut values = values.into_iter();
-            Ok(has_key
-                .into_iter()
-                .map(|has| {
-                    if has {
-                        Ok(values.next().flatten().map_or_else(
+        Box::pin(fut.map(move |res| {
+            let values = res.map_err(|e| policy.map(e.into()))?;
+            match has_key {
+                None => Ok(values
+                    .into_iter()
+                    .map(|opt| {
+                        Ok(opt.map_or_else(
                             || ResolvedValue::new(Value::Null),
                             IntoResolveOutput::into_resolve_output,
                         ))
-                    } else {
-                        Err(FieldError::new(format!(
-                            "representation of {type_name} does not contain its key fields"
-                        ))
-                        .with_extension("code", Value::from(codes::BAD_USER_INPUT)))
-                    }
-                })
-                .collect())
-        })
+                    })
+                    .collect()),
+                Some(mask) => {
+                    let mut values = values.into_iter();
+                    Ok(mask
+                        .into_iter()
+                        .map(|has| {
+                            if has {
+                                Ok(values.next().flatten().map_or_else(
+                                    || ResolvedValue::new(Value::Null),
+                                    IntoResolveOutput::into_resolve_output,
+                                ))
+                            } else {
+                                Err(FieldError::new(format!(
+                                    "representation of {type_name} does not contain its key fields"
+                                ))
+                                .with_extension("code", Value::from(codes::BAD_USER_INPUT)))
+                            }
+                        })
+                        .collect())
+                }
+            }
+        }))
     }
 }

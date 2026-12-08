@@ -144,10 +144,9 @@ impl<E: StdError + Send + Sync + 'static> ErrorInner for InternalError<E> {
         fmt::Display::fmt(&self.error, f)
     }
 
-    fn into_field_error(self: Box<Self>, policy: &ErrorPolicy) -> FieldError {
-        let Self { error, extensions } = *self;
-        let mut out = policy.map_internal(TypeId::of::<E>(), &error);
-        if let Some(extensions) = extensions {
+    fn into_field_error(mut self: Box<Self>, policy: &ErrorPolicy) -> FieldError {
+        let mut out = policy.map_internal(TypeId::of::<E>(), &self.error);
+        if let Some(extensions) = self.extensions.take() {
             for (k, v) in *extensions {
                 out.extensions.insert(k, v);
             }

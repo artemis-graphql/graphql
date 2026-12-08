@@ -227,6 +227,12 @@ impl<'a, T: FromValueRef<'a>> FromValueRef<'a> for Option<T> {
 
 #[cold]
 #[inline(never)]
+fn mismatch_named(kind: &str, name: &str, value: &Value) -> Error {
+    mismatch(&format!("{kind} {name}"), value)
+}
+
+#[cold]
+#[inline(never)]
 fn field_error(type_name: &str, field: &str, e: &Error) -> Error {
     Error::new(format!("{type_name}.{field}: {e}")).with_code(codes::BAD_USER_INPUT)
 }
@@ -276,7 +282,7 @@ pub fn input_object<'a>(
 ) -> Result<&'a OrderedMap<String, Value>, Error> {
     value
         .as_object()
-        .ok_or_else(|| mismatch(&format!("input object {type_name}"), value))
+        .ok_or_else(|| mismatch_named("input object", type_name, value))
 }
 
 /// Field `field` of an input object (see [`input_object`]) converted to
@@ -365,7 +371,7 @@ pub fn input_field_or_else<T: FromValue>(
 pub fn enum_value<'a>(value: &'a Value, enum_type: &str) -> Result<&'a str, Error> {
     match value {
         Value::Enum(s) | Value::String(s) => Ok(s),
-        _ => Err(mismatch(&format!("enum {enum_type}"), value)),
+        _ => Err(mismatch_named("enum", enum_type, value)),
     }
 }
 

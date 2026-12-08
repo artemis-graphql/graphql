@@ -5,19 +5,61 @@
 //! schema so that resolver problems are still reported when the schema
 //! itself has errors: one failed build lists everything.
 
-use std::collections::HashSet;
+use std::hash::{BuildHasher, Hasher};
 use std::path::Path;
 
-use artemis_core::{OrderedMap, Value};
+use artemis_core::Value;
 use artemis_parser as ast;
 
 use crate::diagnostics::{Diagnostic, DiagnosticCode};
 
-/// One SDL text and the name used in diagnostics (a file path, or
-/// `"sdl #n"`).
+/// Fast non-cryptographic FNV-1a hasher for build-time registration maps
+/// (trusted server configuration, never untrusted client input).
+#[derive(Default, Clone, Copy)]
+pub(crate) struct FnvBuildHasher;
+
+pub(crate) struct FnvHasher(u64);
+
+impl BuildHasher for FnvBuildHasher {
+    type Hasher = FnvHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FnvHasher(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl Hasher for FnvHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+}
+
+#[inline]
+fn hash_str(s: &str) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    for &b in s.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// One SDL text and the optional name used in diagnostics (a file path or
+/// caller-provided name; unnamed `.sdl(...)` sources lazily format `"sdl #n"`
+/// only when a syntax error is reported).
 #[derive(Debug, Clone)]
 pub(crate) struct SdlSource {
-    pub(crate) name: String,
+    pub(crate) name: Option<String>,
     pub(crate) text: String,
 }
 
@@ -56,7 +98,7 @@ pub(crate) fn read_path(path: &Path, out: &mut Vec<SdlSource>, errors: &mut Vec<
     }
     match std::fs::read_to_string(path) {
         Ok(text) => out.push(SdlSource {
-            name: display,
+            name: Some(display),
             text,
         }),
         Err(e) => errors.push(
@@ -93,36 +135,76 @@ impl Kind {
     }
 }
 
-#[derive(Debug, Clone)]
+/// A byte range `(start, len)` inside [`SchemaIndex::strings`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StrSpan {
+    start: u32,
+    len: u32,
+}
+
+/// A linked chunk of items in a flat arena, used only when a type is extended
+/// non-contiguously across definitions.
+#[derive(Debug, Clone, Copy)]
+struct RangeChunk {
+    start: u32,
+    len: u32,
+    next: u32,
+}
+
+const NO_CHUNK: u32 = u32::MAX;
+const EMPTY_SLOT: u32 = u32::MAX;
+const INDEX_THRESHOLD: usize = 12;
+
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct IndexedField {
-    pub(crate) name: String,
+    name: StrSpan,
+    dirs_start: u32,
+    dirs_len: u32,
     pub(crate) has_arguments: bool,
     /// `true` if the field's type is a list (`[T]` or `[T]!`).
     pub(crate) is_list: bool,
-    pub(crate) directives: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct IndexedType {
+    name: StrSpan,
     pub(crate) kind: Kind,
-    pub(crate) fields: Vec<IndexedField>,
-    pub(crate) implements: Vec<String>,
-}
-
-impl IndexedType {
-    pub(crate) fn field(&self, name: &str) -> Option<&IndexedField> {
-        self.fields.iter().find(|f| f.name == name)
-    }
+    fields_start: u32,
+    fields_len: u32,
+    extra_fields_head: u32,
+    extra_fields_tail: u32,
+    impls_start: u32,
+    impls_len: u32,
+    extra_impls_head: u32,
+    extra_impls_tail: u32,
 }
 
 /// Names, kinds, fields and roots of the user's SDL (definitions and
-/// extensions merged across all sources).
+/// extensions merged across all sources), stored in flat contiguous arenas
+/// so startup verification allocates only a handful of buffers regardless of
+/// schema size.
 #[derive(Debug, Default)]
 pub(crate) struct SchemaIndex {
-    /// Types in declaration order (one owned name per type).
-    types: OrderedMap<String, IndexedType>,
-    roots: [Option<String>; 3],
-    pub(crate) directive_definitions: HashSet<String>,
+    /// Contiguous UTF-8 arena holding every indexed type, field, directive and
+    /// interface name.
+    strings: String,
+    /// Types in declaration order.
+    types: Vec<IndexedType>,
+    /// Flat open-addressed `(hash, type_idx)` index populated once
+    /// `types.len() > INDEX_THRESHOLD`.
+    type_slots: Vec<(u64, u32)>,
+    type_mask: usize,
+    /// Flat field arena indexed by `IndexedType`'s primary range and optional
+    /// `extra_field_chunks`.
+    fields: Vec<IndexedField>,
+    extra_field_chunks: Vec<RangeChunk>,
+    /// Flat field-directive arena (`StrSpan`s into `strings`).
+    field_directives: Vec<StrSpan>,
+    /// Flat implemented-interface arena (`StrSpan`s into `strings`).
+    implements: Vec<StrSpan>,
+    extra_impl_chunks: Vec<RangeChunk>,
+    roots: [Option<StrSpan>; 3],
+    directive_definitions: Vec<StrSpan>,
     pub(crate) federation_detected: bool,
 }
 
@@ -132,23 +214,6 @@ const fn op_index(op: ast::OperationType) -> usize {
         ast::OperationType::Mutation => 1,
         ast::OperationType::Subscription => 2,
     }
-}
-
-fn field_list(fields: &[ast::FieldDefinition]) -> impl Iterator<Item = IndexedField> + '_ {
-    fields.iter().map(|f| IndexedField {
-        name: f.name.value.as_str().to_owned(),
-        has_arguments: !f.arguments.is_empty(),
-        is_list: match &f.ty {
-            ast::Type::List { .. } => true,
-            ast::Type::NonNull { inner, .. } => matches!(**inner, ast::Type::List { .. }),
-            ast::Type::Named(_) => false,
-        },
-        directives: f
-            .directives
-            .iter()
-            .map(|d| d.name.value.as_str().to_owned())
-            .collect(),
-    })
 }
 
 /// A schema-level application linking the federation spec, under any name:
@@ -173,12 +238,139 @@ fn has_key(directives: &[ast::Directive]) -> bool {
         .any(|d| matches!(d.name.value.as_str(), "key" | "extends"))
 }
 
+struct ChunkRangeIter<'a, T> {
+    items: &'a [T],
+    extra: &'a [RangeChunk],
+    cur: &'a [T],
+    next_chunk: u32,
+}
+
+impl<'a, T> Iterator for ChunkRangeIter<'a, T> {
+    type Item = &'a T;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some((first, rest)) = self.cur.split_first() {
+                self.cur = rest;
+                return Some(first);
+            }
+            if self.next_chunk == NO_CHUNK {
+                return None;
+            }
+            let chunk = self.extra[self.next_chunk as usize];
+            self.next_chunk = chunk.next;
+            let start = chunk.start as usize;
+            self.cur = &self.items[start..start + chunk.len as usize];
+        }
+    }
+}
+
+#[derive(Default)]
+struct IndexCapacities {
+    types: usize,
+    fields: usize,
+    directives: usize,
+    implements: usize,
+    directive_defs: usize,
+    strings: usize,
+}
+
+impl IndexCapacities {
+    fn count_fields(&mut self, fields: &[ast::FieldDefinition]) {
+        self.fields += fields.len();
+        for f in fields {
+            self.strings += f.name.value.len();
+            self.directives += f.directives.len();
+            for d in &f.directives {
+                self.strings += d.name.value.len();
+            }
+        }
+    }
+}
+
+fn estimate_capacities(docs: &[ast::Document]) -> IndexCapacities {
+    let mut cap = IndexCapacities::default();
+    for doc in docs {
+        for def in &doc.definitions {
+            match def {
+                ast::Definition::Schema(s) => {
+                    for r in &s.root_operation_types {
+                        cap.strings += r.named_type.value.len();
+                    }
+                }
+                ast::Definition::SchemaExtension(s) => {
+                    for r in &s.root_operation_types {
+                        cap.strings += r.named_type.value.len();
+                    }
+                }
+                ast::Definition::Directive(d) => {
+                    cap.directive_defs += 1;
+                    cap.strings += d.name.value.len();
+                }
+                ast::Definition::Type(t) => {
+                    cap.types += 1;
+                    cap.strings += t.name().value.len();
+                    match t {
+                        ast::TypeDefinition::Object(o) => {
+                            cap.count_fields(&o.fields);
+                            cap.implements += o.implements.len();
+                            for imp in &o.implements {
+                                cap.strings += imp.value.len();
+                            }
+                        }
+                        ast::TypeDefinition::Interface(i) => cap.count_fields(&i.fields),
+                        _ => {}
+                    }
+                }
+                ast::Definition::TypeExtension(t) => {
+                    cap.types += 1;
+                    cap.strings += t.name().value.len();
+                    match t {
+                        ast::TypeExtension::Object(o) => {
+                            cap.count_fields(&o.fields);
+                            cap.implements += o.implements.len();
+                            for imp in &o.implements {
+                                cap.strings += imp.value.len();
+                            }
+                        }
+                        ast::TypeExtension::Interface(i) => cap.count_fields(&i.fields),
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    cap
+}
+
 impl SchemaIndex {
     pub(crate) fn new(docs: &[ast::Document]) -> Self {
-        let mut index = Self {
-            types: OrderedMap::with_capacity(docs.iter().map(|d| d.definitions.len()).sum()),
-            ..Self::default()
+        let cap = estimate_capacities(docs);
+        let (type_slots, type_mask) = if cap.types > INDEX_THRESHOLD {
+            let min_slots = ((cap.types.saturating_mul(10)) / 7).saturating_add(1);
+            let slot_cap = min_slots.max(16).next_power_of_two();
+            (vec![(0, EMPTY_SLOT); slot_cap], slot_cap - 1)
+        } else {
+            (Vec::new(), 0)
         };
+
+        let mut index = Self {
+            strings: String::with_capacity(cap.strings),
+            types: Vec::with_capacity(cap.types),
+            type_slots,
+            type_mask,
+            fields: Vec::with_capacity(cap.fields),
+            extra_field_chunks: Vec::new(),
+            field_directives: Vec::with_capacity(cap.directives),
+            implements: Vec::with_capacity(cap.implements),
+            extra_impl_chunks: Vec::new(),
+            roots: [None, None, None],
+            directive_definitions: Vec::with_capacity(cap.directive_defs),
+            federation_detected: false,
+        };
+
         let mut explicit_roots = false;
         for doc in docs {
             for def in &doc.definitions {
@@ -194,9 +386,8 @@ impl SchemaIndex {
                         index.add_roots(&s.root_operation_types);
                     }
                     ast::Definition::Directive(d) => {
-                        index
-                            .directive_definitions
-                            .insert(d.name.value.as_str().to_owned());
+                        let span = index.intern(d.name.value.as_str());
+                        index.directive_definitions.push(span);
                     }
                     ast::Definition::Type(t) => index.add_type(t),
                     ast::Definition::TypeExtension(t) => index.add_extension(t),
@@ -209,32 +400,216 @@ impl SchemaIndex {
                 .into_iter()
                 .enumerate()
             {
-                if index.get(name).is_some_and(|t| t.kind == Kind::Object) {
-                    index.roots[i] = Some(name.to_owned());
+                if let Some(t) = index.get(name)
+                    && t.kind == Kind::Object
+                {
+                    index.roots[i] = Some(t.name);
                 }
             }
         }
         index
     }
 
+    #[inline]
+    fn intern(&mut self, s: &str) -> StrSpan {
+        let start = u32::try_from(self.strings.len()).expect("SDL index exceeds 4 GiB");
+        let len = u32::try_from(s.len()).expect("identifier exceeds 4 GiB");
+        self.strings.push_str(s);
+        StrSpan { start, len }
+    }
+
+    #[inline]
+    pub(crate) fn str(&self, span: StrSpan) -> &str {
+        let start = span.start as usize;
+        &self.strings[start..start + span.len as usize]
+    }
+
     fn add_roots(&mut self, roots: &[ast::RootOperationTypeDefinition]) {
         for r in roots {
-            self.roots[op_index(r.operation_type)] = Some(r.named_type.value.as_str().to_owned());
+            let span = self.intern(r.named_type.value.as_str());
+            self.roots[op_index(r.operation_type)] = Some(span);
         }
     }
 
-    fn entry(&mut self, name: &str, kind: Kind) -> &mut IndexedType {
-        if !self.types.contains_key(name) {
-            self.types.insert(
-                name.to_owned(),
-                IndexedType {
-                    kind,
-                    fields: Vec::new(),
-                    implements: Vec::new(),
-                },
-            );
+    fn rebuild_type_index(&mut self) {
+        let min_slots = ((self.types.len().saturating_mul(10)) / 7).saturating_add(1);
+        let cap = min_slots.max(16).next_power_of_two();
+        let mask = cap - 1;
+        let mut slots = vec![(0, EMPTY_SLOT); cap];
+        for (i, t) in self.types.iter().enumerate() {
+            let h = hash_str(self.str(t.name));
+            #[allow(clippy::cast_possible_truncation)]
+            let mut pos = (h as usize) & mask;
+            while slots[pos].1 != EMPTY_SLOT {
+                pos = (pos + 1) & mask;
+            }
+            slots[pos] = (h, u32::try_from(i).expect("type count fits in u32"));
         }
-        self.types.get_mut(name).expect("inserted above")
+        self.type_slots = slots;
+        self.type_mask = mask;
+    }
+
+    fn find_type_idx(&self, name: &str) -> Option<usize> {
+        if self.type_slots.is_empty() {
+            self.types.iter().position(|t| self.str(t.name) == name)
+        } else {
+            let h = hash_str(name);
+            #[allow(clippy::cast_possible_truncation)]
+            let mut pos = (h as usize) & self.type_mask;
+            loop {
+                let (slot_h, idx) = self.type_slots[pos];
+                if idx == EMPTY_SLOT {
+                    return None;
+                }
+                if slot_h == h && self.str(self.types[idx as usize].name) == name {
+                    return Some(idx as usize);
+                }
+                pos = (pos + 1) & self.type_mask;
+            }
+        }
+    }
+
+    fn entry_idx(&mut self, name: &str, kind: Kind) -> usize {
+        if self.type_slots.is_empty() {
+            if let Some(idx) = self.types.iter().position(|t| self.str(t.name) == name) {
+                return idx;
+            }
+            let span = self.intern(name);
+            let idx = self.types.len();
+            self.types.push(IndexedType {
+                name: span,
+                kind,
+                fields_start: 0,
+                fields_len: 0,
+                extra_fields_head: NO_CHUNK,
+                extra_fields_tail: NO_CHUNK,
+                impls_start: 0,
+                impls_len: 0,
+                extra_impls_head: NO_CHUNK,
+                extra_impls_tail: NO_CHUNK,
+            });
+            if self.types.len() > INDEX_THRESHOLD {
+                self.rebuild_type_index();
+            }
+            return idx;
+        }
+
+        let h = hash_str(name);
+        #[allow(clippy::cast_possible_truncation)]
+        let mut pos = (h as usize) & self.type_mask;
+        loop {
+            let (slot_h, idx) = self.type_slots[pos];
+            if idx == EMPTY_SLOT {
+                let span = self.intern(name);
+                let new_idx = self.types.len();
+                self.types.push(IndexedType {
+                    name: span,
+                    kind,
+                    fields_start: 0,
+                    fields_len: 0,
+                    extra_fields_head: NO_CHUNK,
+                    extra_fields_tail: NO_CHUNK,
+                    impls_start: 0,
+                    impls_len: 0,
+                    extra_impls_head: NO_CHUNK,
+                    extra_impls_tail: NO_CHUNK,
+                });
+                if self.types.len().saturating_mul(10) > self.type_slots.len().saturating_mul(7) {
+                    self.rebuild_type_index();
+                } else {
+                    self.type_slots[pos] =
+                        (h, u32::try_from(new_idx).expect("type count fits in u32"));
+                }
+                return new_idx;
+            }
+            if slot_h == h && self.str(self.types[idx as usize].name) == name {
+                return idx as usize;
+            }
+            pos = (pos + 1) & self.type_mask;
+        }
+    }
+
+    fn extend_fields(&mut self, type_idx: usize, ast_fields: &[ast::FieldDefinition]) {
+        if ast_fields.is_empty() {
+            return;
+        }
+        let start = u32::try_from(self.fields.len()).expect("field count fits in u32");
+        for f in ast_fields {
+            let name = self.intern(f.name.value.as_str());
+            let dirs_start =
+                u32::try_from(self.field_directives.len()).expect("directive count fits in u32");
+            for d in &f.directives {
+                let d_span = self.intern(d.name.value.as_str());
+                self.field_directives.push(d_span);
+            }
+            let dirs_len = u32::try_from(f.directives.len()).expect("directive count fits in u32");
+            self.fields.push(IndexedField {
+                name,
+                dirs_start,
+                dirs_len,
+                has_arguments: !f.arguments.is_empty(),
+                is_list: match &f.ty {
+                    ast::Type::List { .. } => true,
+                    ast::Type::NonNull { inner, .. } => matches!(**inner, ast::Type::List { .. }),
+                    ast::Type::Named(_) => false,
+                },
+            });
+        }
+        let len = u32::try_from(ast_fields.len()).expect("field count fits in u32");
+        let t = &mut self.types[type_idx];
+        if t.fields_len == 0 {
+            t.fields_start = start;
+            t.fields_len = len;
+        } else if t.extra_fields_head == NO_CHUNK && t.fields_start + t.fields_len == start {
+            t.fields_len += len;
+        } else {
+            let chunk_idx =
+                u32::try_from(self.extra_field_chunks.len()).expect("chunk count fits in u32");
+            self.extra_field_chunks.push(RangeChunk {
+                start,
+                len,
+                next: NO_CHUNK,
+            });
+            if t.extra_fields_tail == NO_CHUNK {
+                t.extra_fields_head = chunk_idx;
+            } else {
+                self.extra_field_chunks[t.extra_fields_tail as usize].next = chunk_idx;
+            }
+            t.extra_fields_tail = chunk_idx;
+        }
+    }
+
+    fn extend_implements(&mut self, type_idx: usize, ast_impls: &[ast::Name]) {
+        if ast_impls.is_empty() {
+            return;
+        }
+        let start = u32::try_from(self.implements.len()).expect("implements count fits in u32");
+        for imp in ast_impls {
+            let span = self.intern(imp.value.as_str());
+            self.implements.push(span);
+        }
+        let len = u32::try_from(ast_impls.len()).expect("implements count fits in u32");
+        let t = &mut self.types[type_idx];
+        if t.impls_len == 0 {
+            t.impls_start = start;
+            t.impls_len = len;
+        } else if t.extra_impls_head == NO_CHUNK && t.impls_start + t.impls_len == start {
+            t.impls_len += len;
+        } else {
+            let chunk_idx =
+                u32::try_from(self.extra_impl_chunks.len()).expect("chunk count fits in u32");
+            self.extra_impl_chunks.push(RangeChunk {
+                start,
+                len,
+                next: NO_CHUNK,
+            });
+            if t.extra_impls_tail == NO_CHUNK {
+                t.extra_impls_head = chunk_idx;
+            } else {
+                self.extra_impl_chunks[t.extra_impls_tail as usize].next = chunk_idx;
+            }
+            t.extra_impls_tail = chunk_idx;
+        }
     }
 
     fn add_type(&mut self, def: &ast::TypeDefinition) {
@@ -242,23 +617,32 @@ impl SchemaIndex {
         match def {
             ast::TypeDefinition::Object(o) => {
                 self.federation_detected |= has_key(&o.directives);
-                let t = self.entry(name, Kind::Object);
-                t.kind = Kind::Object;
-                t.fields.extend(field_list(&o.fields));
-                t.implements
-                    .extend(o.implements.iter().map(|n| n.value.as_str().to_owned()));
+                let idx = self.entry_idx(name, Kind::Object);
+                self.types[idx].kind = Kind::Object;
+                self.extend_fields(idx, &o.fields);
+                self.extend_implements(idx, &o.implements);
             }
             ast::TypeDefinition::Interface(i) => {
                 self.federation_detected |= has_key(&i.directives);
-                let t = self.entry(name, Kind::Interface);
-                t.kind = Kind::Interface;
-                t.fields.extend(field_list(&i.fields));
+                let idx = self.entry_idx(name, Kind::Interface);
+                self.types[idx].kind = Kind::Interface;
+                self.extend_fields(idx, &i.fields);
             }
-            ast::TypeDefinition::Union(_) => self.entry(name, Kind::Union).kind = Kind::Union,
-            ast::TypeDefinition::Scalar(_) => self.entry(name, Kind::Scalar).kind = Kind::Scalar,
-            ast::TypeDefinition::Enum(_) => self.entry(name, Kind::Enum).kind = Kind::Enum,
+            ast::TypeDefinition::Union(_) => {
+                let idx = self.entry_idx(name, Kind::Union);
+                self.types[idx].kind = Kind::Union;
+            }
+            ast::TypeDefinition::Scalar(_) => {
+                let idx = self.entry_idx(name, Kind::Scalar);
+                self.types[idx].kind = Kind::Scalar;
+            }
+            ast::TypeDefinition::Enum(_) => {
+                let idx = self.entry_idx(name, Kind::Enum);
+                self.types[idx].kind = Kind::Enum;
+            }
             ast::TypeDefinition::InputObject(_) => {
-                self.entry(name, Kind::InputObject).kind = Kind::InputObject;
+                let idx = self.entry_idx(name, Kind::InputObject);
+                self.types[idx].kind = Kind::InputObject;
             }
         }
     }
@@ -271,57 +655,116 @@ impl SchemaIndex {
         match ext {
             ast::TypeExtension::Object(o) => {
                 self.federation_detected |= has_key(&o.directives);
-                let t = self.entry(name, Kind::Object);
-                t.fields.extend(field_list(&o.fields));
-                t.implements
-                    .extend(o.implements.iter().map(|n| n.value.as_str().to_owned()));
+                let idx = self.entry_idx(name, Kind::Object);
+                self.extend_fields(idx, &o.fields);
+                self.extend_implements(idx, &o.implements);
             }
             ast::TypeExtension::Interface(i) => {
                 self.federation_detected |= has_key(&i.directives);
-                self.entry(name, Kind::Interface)
-                    .fields
-                    .extend(field_list(&i.fields));
+                let idx = self.entry_idx(name, Kind::Interface);
+                self.extend_fields(idx, &i.fields);
             }
             ast::TypeExtension::Union(_) => {
-                self.entry(name, Kind::Union);
+                self.entry_idx(name, Kind::Union);
             }
             ast::TypeExtension::Scalar(_) => {
-                self.entry(name, Kind::Scalar);
+                self.entry_idx(name, Kind::Scalar);
             }
             ast::TypeExtension::Enum(_) => {
-                self.entry(name, Kind::Enum);
+                self.entry_idx(name, Kind::Enum);
             }
             ast::TypeExtension::InputObject(_) => {
-                self.entry(name, Kind::InputObject);
+                self.entry_idx(name, Kind::InputObject);
             }
         }
     }
 
+    #[inline]
     pub(crate) fn get(&self, name: &str) -> Option<&IndexedType> {
-        self.types.get(name)
+        self.find_type_idx(name).map(|i| &self.types[i])
+    }
+
+    #[inline]
+    pub(crate) fn field<'a>(&'a self, t: &IndexedType, name: &str) -> Option<&'a IndexedField> {
+        self.type_fields(t).find(|f| self.str(f.name) == name)
+    }
+
+    #[inline]
+    pub(crate) fn type_fields<'a>(
+        &'a self,
+        t: &IndexedType,
+    ) -> impl Iterator<Item = &'a IndexedField> {
+        let start = t.fields_start as usize;
+        let len = t.fields_len as usize;
+        ChunkRangeIter {
+            items: &self.fields,
+            extra: &self.extra_field_chunks,
+            cur: &self.fields[start..start + len],
+            next_chunk: t.extra_fields_head,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn field_name(&self, f: &IndexedField) -> &str {
+        self.str(f.name)
+    }
+
+    #[inline]
+    pub(crate) fn field_directives<'a>(
+        &'a self,
+        f: &IndexedField,
+    ) -> impl Iterator<Item = &'a str> {
+        let start = f.dirs_start as usize;
+        let len = f.dirs_len as usize;
+        self.field_directives[start..start + len]
+            .iter()
+            .map(|&span| self.str(span))
+    }
+
+    #[inline]
+    pub(crate) fn directive_definitions(&self) -> impl Iterator<Item = &str> {
+        self.directive_definitions
+            .iter()
+            .map(|&span| self.str(span))
     }
 
     /// Types in declaration order.
+    #[inline]
     pub(crate) fn types(&self) -> impl Iterator<Item = (&str, &IndexedType)> {
-        self.types.iter().map(|(n, t)| (n.as_str(), t))
+        self.types.iter().map(|t| (self.str(t.name), t))
     }
 
+    #[inline]
     pub(crate) fn type_names(&self) -> impl Iterator<Item = &str> {
-        self.types.keys().map(String::as_str)
+        self.types.iter().map(|t| self.str(t.name))
     }
 
+    #[inline]
     pub(crate) fn root(&self, op: ast::OperationType) -> Option<&str> {
-        self.roots[op_index(op)].as_deref()
+        self.roots[op_index(op)].map(|span| self.str(span))
     }
 
+    #[inline]
     pub(crate) fn is_root(&self, name: &str) -> bool {
-        self.roots.iter().flatten().any(|r| r == name)
+        self.roots
+            .iter()
+            .flatten()
+            .any(|&span| self.str(span) == name)
     }
 
     /// Object types implementing `interface`.
     pub(crate) fn implementers<'a>(&'a self, interface: &'a str) -> impl Iterator<Item = &'a str> {
-        self.types()
-            .filter(move |(_, t)| t.implements.iter().any(|i| i == interface))
-            .map(|(n, _)| n)
+        self.types.iter().filter_map(move |t| {
+            let start = t.impls_start as usize;
+            let len = t.impls_len as usize;
+            let mut iter = ChunkRangeIter {
+                items: &self.implements,
+                extra: &self.extra_impl_chunks,
+                cur: &self.implements[start..start + len],
+                next_chunk: t.extra_impls_head,
+            };
+            iter.any(|&span| self.str(span) == interface)
+                .then(|| self.str(t.name))
+        })
     }
 }

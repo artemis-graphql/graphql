@@ -8,6 +8,7 @@ use artemis_core::{
     FieldError, FieldResolver, ResolveContext, ResolveFuture, ResolvedValue, Value,
     default_field_resolver,
 };
+use futures_util::FutureExt;
 
 use crate::context::{Ctx, Shared};
 use crate::error::Error;
@@ -65,23 +66,19 @@ where
     fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
         let fut = (self.f)(Ctx::new(ctx, &self.shared));
         let policy = &self.shared.policy;
-        ResolveFuture::pending(async move {
-            match fut.await {
-                Ok(v) => Ok(v.into_resolve_output()),
-                Err(e) => Err(policy.map(e)),
-            }
-        })
+        ResolveFuture::pending(fut.map(move |res| match res {
+            Ok(v) => Ok(v.into_resolve_output()),
+            Err(e) => Err(policy.map(e)),
+        }))
     }
 
     fn resolve_detached(&self, ctx: ResolveContext<'_>) -> Option<ResolveFuture<'static>> {
         let fut = (self.f)(Ctx::new(ctx, &self.shared));
         let shared = Arc::clone(&self.shared);
-        Some(ResolveFuture::pending(async move {
-            match fut.await {
-                Ok(v) => Ok(v.into_resolve_output()),
-                Err(e) => Err(shared.policy.map(e)),
-            }
-        }))
+        Some(ResolveFuture::pending(fut.map(move |res| match res {
+            Ok(v) => Ok(v.into_resolve_output()),
+            Err(e) => Err(shared.policy.map(e)),
+        })))
     }
 
     /// Borrows the error policy from `&self` (which outlives execution)
@@ -93,12 +90,10 @@ where
     ) -> Option<ResolveFuture<'a>> {
         let fut = (self.f)(Ctx::new(ctx, &self.shared));
         let policy = &self.shared.policy;
-        Some(ResolveFuture::pending(async move {
-            match fut.await {
-                Ok(v) => Ok(v.into_resolve_output()),
-                Err(e) => Err(policy.map(e)),
-            }
-        }))
+        Some(ResolveFuture::pending(fut.map(move |res| match res {
+            Ok(v) => Ok(v.into_resolve_output()),
+            Err(e) => Err(policy.map(e)),
+        })))
     }
 }
 
@@ -127,12 +122,10 @@ where
             Err(e) => return ResolveFuture::Ready(Err(self.shared.policy.map(e))),
         };
         let policy = &self.shared.policy;
-        ResolveFuture::pending(async move {
-            match fut.await {
-                Ok(v) => Ok(v.into_resolve_output()),
-                Err(e) => Err(policy.map(e.into())),
-            }
-        })
+        ResolveFuture::pending(fut.map(move |res| match res {
+            Ok(v) => Ok(v.into_resolve_output()),
+            Err(e) => Err(policy.map(e.into())),
+        }))
     }
 
     fn resolve_detached(&self, ctx: ResolveContext<'_>) -> Option<ResolveFuture<'static>> {
@@ -141,12 +134,10 @@ where
             Err(e) => return Some(ResolveFuture::Ready(Err(self.shared.policy.map(e)))),
         };
         let shared = Arc::clone(&self.shared);
-        Some(ResolveFuture::pending(async move {
-            match fut.await {
-                Ok(v) => Ok(v.into_resolve_output()),
-                Err(e) => Err(shared.policy.map(e.into())),
-            }
-        }))
+        Some(ResolveFuture::pending(fut.map(move |res| match res {
+            Ok(v) => Ok(v.into_resolve_output()),
+            Err(e) => Err(shared.policy.map(e.into())),
+        })))
     }
 
     fn resolve_detached_borrowed<'a>(
@@ -158,12 +149,10 @@ where
             Err(e) => return Some(ResolveFuture::Ready(Err(self.shared.policy.map(e)))),
         };
         let policy = &self.shared.policy;
-        Some(ResolveFuture::pending(async move {
-            match fut.await {
-                Ok(v) => Ok(v.into_resolve_output()),
-                Err(e) => Err(policy.map(e.into())),
-            }
-        }))
+        Some(ResolveFuture::pending(fut.map(move |res| match res {
+            Ok(v) => Ok(v.into_resolve_output()),
+            Err(e) => Err(policy.map(e.into())),
+        })))
     }
 }
 
@@ -225,5 +214,14 @@ where
 {
     fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
         self.inner.resolve(ctx).map_value(|r| (self.f)(r))
+    }
+
+    fn resolve_detached_borrowed<'a>(
+        &'a self,
+        ctx: ResolveContext<'_>,
+    ) -> Option<ResolveFuture<'a>> {
+        self.inner
+            .resolve_detached_borrowed(ctx)
+            .map(|fut| fut.map_value(|r| (self.f)(r)))
     }
 }

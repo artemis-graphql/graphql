@@ -1,13 +1,29 @@
 //! Dataloader registration: factories registered once on the builder and
-//! instantiated into a fresh [`LoaderRegistry`] for every request.
+//! instantiated into per-request scoped loaders.
 
-use std::any::{TypeId, type_name};
+use std::any::{Any, TypeId, type_name};
 use std::fmt;
 use std::hash::Hash;
 use std::marker::PhantomData;
 
 use artemis_core::RequestData;
-use artemis_dataloader::{BatchLoader, DataLoader, LoaderRegistry};
+use artemis_dataloader::{BatchLoader, DataLoader, Dispatchable};
+
+/// A type-erased per-request [`DataLoader`] stored inside [`crate::context::RequestScope`].
+pub(crate) trait ScopedLoader: Dispatchable + Any + Send + Sync {
+    fn as_any(&self) -> &dyn Any;
+}
+
+impl<K, L> ScopedLoader for DataLoader<K, L>
+where
+    K: Eq + Hash + Clone + Send + Sync + 'static,
+    L: BatchLoader<K> + 'static,
+{
+    #[inline]
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
 
 /// How a loader is looked up: by its `(K, L)` type or by name.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -85,27 +101,28 @@ impl fmt::Display for LoaderLookup<'_> {
     }
 }
 
-/// Creates the request's `DataLoader` and adds it to the request's
-/// registry. A trait object rather than a closure so that its vtable also
-/// answers [`Install::loader_type`] without a field per factory.
-trait Install: Send + Sync {
-    fn install(&self, data: &RequestData, registry: &mut LoaderRegistry);
+/// Creates a request's `DataLoader` as a boxed [`ScopedLoader`]. A trait object
+/// rather than a closure so its vtable also answers [`Create::loader_type`]
+/// without a field per factory.
+trait Create: Send + Sync {
+    fn create(&self, data: &RequestData) -> Box<dyn ScopedLoader>;
     fn loader_type(&self) -> LoaderType;
 }
 
-struct TypedInstall<K, L, F> {
+struct LoaderCreate<K, L, F> {
     f: F,
     _types: PhantomData<fn() -> (K, L)>,
 }
 
-impl<K, L, F> Install for TypedInstall<K, L, F>
+impl<K, L, F> Create for LoaderCreate<K, L, F>
 where
     K: Eq + Hash + Clone + Send + Sync + 'static,
     L: BatchLoader<K> + 'static,
     F: Fn(&RequestData) -> DataLoader<K, L> + Send + Sync + 'static,
 {
-    fn install(&self, data: &RequestData, registry: &mut LoaderRegistry) {
-        registry.register((self.f)(data));
+    #[inline]
+    fn create(&self, data: &RequestData) -> Box<dyn ScopedLoader> {
+        Box::new((self.f)(data))
     }
 
     fn loader_type(&self) -> LoaderType {
@@ -113,32 +130,10 @@ where
     }
 }
 
-struct NamedInstall<K, L, F> {
-    name: String,
-    f: F,
-    _types: PhantomData<fn() -> (K, L)>,
-}
-
-impl<K, L, F> Install for NamedInstall<K, L, F>
-where
-    K: Eq + Hash + Clone + Send + Sync + 'static,
-    L: BatchLoader<K> + 'static,
-    F: Fn(&RequestData) -> DataLoader<K, L> + Send + Sync + 'static,
-{
-    fn install(&self, data: &RequestData, registry: &mut LoaderRegistry) {
-        registry.register_named(self.name.clone(), (self.f)(data));
-    }
-
-    fn loader_type(&self) -> LoaderType {
-        LoaderType::of::<K, L>()
-    }
-}
-
-/// A registered loader: creates the request's `DataLoader` and adds it to
-/// the request's registry.
+/// A registered loader: creates a fresh `DataLoader` for each request.
 pub(crate) struct LoaderFactory {
     pub(crate) key: LoaderKey,
-    install: Box<dyn Install>,
+    create: Box<dyn Create>,
 }
 
 impl LoaderFactory {
@@ -150,7 +145,7 @@ impl LoaderFactory {
     {
         Self {
             key: LoaderKey::of::<K, L>(),
-            install: Box::new(TypedInstall {
+            create: Box::new(LoaderCreate {
                 f,
                 _types: PhantomData,
             }),
@@ -163,11 +158,9 @@ impl LoaderFactory {
         L: BatchLoader<K> + 'static,
         F: Fn(&RequestData) -> DataLoader<K, L> + Send + Sync + 'static,
     {
-        let registered = name.clone();
         Self {
             key: LoaderKey::Named(name),
-            install: Box::new(NamedInstall {
-                name: registered,
+            create: Box::new(LoaderCreate {
                 f,
                 _types: PhantomData,
             }),
@@ -176,10 +169,11 @@ impl LoaderFactory {
 
     /// The `DataLoader<K, L>` type this factory creates.
     pub(crate) fn loader_type(&self) -> LoaderType {
-        self.install.loader_type()
+        self.create.loader_type()
     }
 
-    pub(crate) fn install(&self, data: &RequestData, registry: &mut LoaderRegistry) {
-        self.install.install(data, registry);
+    #[inline]
+    pub(crate) fn create(&self, data: &RequestData) -> Box<dyn ScopedLoader> {
+        self.create.create(data)
     }
 }
