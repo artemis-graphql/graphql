@@ -336,56 +336,9 @@ pub(crate) struct StreamRecord<'a> {
     pub(crate) item_plan: Option<CompiledItemPlan<'a>>,
 }
 
-/// Metadata of a [`StreamRecord`] separated from its owned [`StreamSource`]
-/// during a single batch step so no dummy placeholder source is ever needed.
-struct StreamMeta<'a> {
-    path: Vec<PathSegment>,
-    label: Option<String>,
-    local_context: LocalContext,
-    next_index: usize,
-    item_type: &'a TypeRef,
-    parent_type_name: &'a str,
-    field_name: &'a str,
-    nodes: Vec<&'a ast::Field>,
-    item_spine: bool,
-    item_plan: Option<CompiledItemPlan<'a>>,
-}
-
-impl<'a> StreamRecord<'a> {
-    fn into_parts(self) -> (StreamMeta<'a>, StreamSource) {
-        (
-            StreamMeta {
-                path: self.path,
-                label: self.label,
-                local_context: self.local_context,
-                next_index: self.next_index,
-                item_type: self.item_type,
-                parent_type_name: self.parent_type_name,
-                field_name: self.field_name,
-                nodes: self.nodes,
-                item_spine: self.item_spine,
-                item_plan: self.item_plan,
-            },
-            self.source,
-        )
-    }
-}
-
-impl<'a> StreamMeta<'a> {
-    fn into_record(self, source: StreamSource, next_index: usize) -> StreamRecord<'a> {
-        StreamRecord {
-            path: self.path,
-            label: self.label,
-            source,
-            local_context: self.local_context,
-            next_index,
-            item_type: self.item_type,
-            parent_type_name: self.parent_type_name,
-            field_name: self.field_name,
-            nodes: self.nodes,
-            item_spine: self.item_spine,
-            item_plan: self.item_plan,
-        }
+impl StreamRecord<'_> {
+    fn take_source(&mut self) -> StreamSource {
+        std::mem::replace(&mut self.source, StreamSource::Empty)
     }
 }
 
@@ -670,7 +623,11 @@ pub(crate) fn start_group_step<'a>(
         || !op.execute_instrumentations.is_empty()
         || !op.field_instrumentations.is_empty()
     {
-        return StepResult::Pending(Box::pin(run_group(op, record)));
+        return StepResult::Pending(if op.execute_instrumentations.is_empty() {
+            Box::pin(run_group_uninstrumented(op, record))
+        } else {
+            Box::pin(run_group_instrumented(op, record))
+        });
     }
 
     if group_has_no_custom_resolvers(op, record.parent_type, &record.fields) {
@@ -854,7 +811,7 @@ pub(crate) fn start_group_step<'a>(
         }
     }
 
-    StepResult::Pending(Box::pin(run_group(op, record)))
+    StepResult::Pending(Box::pin(run_group_uninstrumented(op, record)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1043,12 +1000,16 @@ fn selection_set_has_no_custom_resolvers(
     true
 }
 
-/// Execute a deferred grouped field set.
-pub(crate) async fn run_group<'a>(op: &'a OpCtx<'a>, record: GroupRecord<'a>) -> GroupDone<'a> {
+/// Execute a deferred grouped field set without `EXECUTE` hooks (small future).
+async fn run_group_uninstrumented<'a>(op: &'a OpCtx<'a>, record: GroupRecord<'a>) -> GroupDone<'a> {
     let unit = Unit::new(op);
-    if op.execute_instrumentations.is_empty() {
-        return run_group_body(unit, record).await;
-    }
+    run_group_body(unit, record).await
+}
+
+/// Execute a deferred grouped field set with `EXECUTE` instrumentation hooks.
+#[cold]
+async fn run_group_instrumented<'a>(op: &'a OpCtx<'a>, record: GroupRecord<'a>) -> GroupDone<'a> {
+    let unit = Unit::new(op);
     let exec_ctx = ExecuteContext {
         info: unit.info(),
         variables: op.variables,
@@ -1231,11 +1192,11 @@ fn pull_async_ready(
 }
 
 /// Apply [`stream_batch_transition`] to a completed batch, split errors around
-/// `failed_at`, advance `next_index`, and either return the live continuation
+/// `failed_at`, advance `next_index`, and either reuse the live `Box<StreamRecord>`
 /// (`BatchEnd::More`) or drop the record/source on terminal endings.
 #[allow(clippy::too_many_arguments)]
 fn finish_stream_batch<'a>(
-    meta: StreamMeta<'a>,
+    mut record: Box<StreamRecord<'a>>,
     source_kind: StreamSourceKind,
     next_stream: Option<ItemStream>,
     items: Vec<Value>,
@@ -1259,7 +1220,7 @@ fn finish_stream_batch<'a>(
     let (errors, terminal) = if let Some(failed) = failed_at {
         // Errors of the failed item end the stream; errors of earlier items
         // go with them; later items were dropped.
-        let depth = meta.path.len();
+        let depth = record.path.len();
         let mut errors = Vec::new();
         let mut terminal = Vec::new();
         for err in all_errors {
@@ -1277,10 +1238,9 @@ fn finish_stream_batch<'a>(
     let end = match outcome {
         StreamBatchOutcome::ContinueAsync => {
             let stream = next_stream.expect("ContinueAsync requires live async ItemStream");
-            let next_index = meta.next_index + items.len();
-            BatchEnd::More(Box::new(
-                meta.into_record(StreamSource::Async(stream), next_index),
-            ))
+            record.next_index += items.len();
+            record.source = StreamSource::Async(stream);
+            BatchEnd::More(record)
         }
         StreamBatchOutcome::FinishExhausted => BatchEnd::Exhausted,
         StreamBatchOutcome::FinishFailed => BatchEnd::Failed(terminal),
@@ -1305,14 +1265,22 @@ fn finish_stream_batch<'a>(
 #[allow(clippy::too_many_lines)]
 pub(crate) fn start_stream_batch<'a>(
     op: &'a OpCtx<'a>,
-    record: StreamRecord<'a>,
+    mut record: Box<StreamRecord<'a>>,
     cx: &mut Context<'_>,
 ) -> StepResult<'a, StreamDone<'a>> {
     if !op.inline_stream_batch(&record) {
-        return StepResult::Pending(Box::pin(run_stream_batch(op, record)));
+        return StepResult::Pending(if op.execute_instrumentations.is_empty() {
+            if record.item_plan.is_some() && !op.has_field_hooks {
+                Box::pin(run_stream_batch_compiled_uninstrumented(op, record))
+            } else {
+                Box::pin(run_stream_batch_uninstrumented(op, record))
+            }
+        } else {
+            Box::pin(run_stream_batch_instrumented(op, record))
+        });
     }
 
-    let (meta, source) = record.into_parts();
+    let source = record.take_source();
     let pulled = match pull_sync_source(source) {
         Ok(batch) => batch,
         Err(mut stream) => match stream.as_mut().poll_next(cx) {
@@ -1325,15 +1293,16 @@ pub(crate) fn start_stream_batch<'a>(
                 debug_assert_eq!(outcome, StreamBatchOutcome::HandoffToAsync);
                 // Keep the registered waker and hand execution off to the
                 // boxed future.
-                let next_index = meta.next_index;
-                let record = meta.into_record(StreamSource::Async(stream), next_index);
-                return StepResult::Pending(Box::pin(run_stream_batch(op, record)));
+                record.source = StreamSource::Async(stream);
+                return StepResult::Pending(Box::pin(run_stream_batch_compiled_uninstrumented(
+                    op, record,
+                )));
             }
             Poll::Ready(next) => pull_async_ready(next, stream),
         },
     };
 
-    let plan = meta
+    let plan = record
         .item_plan
         .as_ref()
         .expect("checked always-sync plan above");
@@ -1366,8 +1335,8 @@ pub(crate) fn start_stream_batch<'a>(
             debug_assert_eq!(outcome, StreamBatchOutcome::FinishFailed);
             let loc = op
                 .source
-                .map(|src| ErrorLocation::from_span(src, meta.nodes[0].span));
-            let err = err.into_graphql_error(loc, meta.path);
+                .map(|src| ErrorLocation::from_span(src, record.nodes[0].span));
+            let err = err.into_graphql_error(loc, std::mem::take(&mut record.path));
             return StepResult::Ready(StreamDone {
                 items: Vec::new(),
                 errors: Vec::new(),
@@ -1386,7 +1355,7 @@ pub(crate) fn start_stream_batch<'a>(
 
     if raw.is_empty() {
         return StepResult::Ready(finish_stream_batch(
-            meta,
+            record,
             source_kind,
             next_stream,
             Vec::new(),
@@ -1396,15 +1365,15 @@ pub(crate) fn start_stream_batch<'a>(
         ));
     }
 
-    let start = meta.next_index;
+    let start = record.next_index;
     let mut all_errors = Vec::new();
     let StreamItemsCompleted { items, failed_at } = if is_leaf {
         plan.complete_leaf_items(
             op.source,
-            meta.parent_type_name,
-            meta.field_name,
-            meta.nodes[0].span,
-            &meta.path,
+            record.parent_type_name,
+            record.field_name,
+            record.nodes[0].span,
+            &record.path,
             start,
             raw,
             &mut all_errors,
@@ -1435,12 +1404,12 @@ pub(crate) fn start_stream_batch<'a>(
         let done = match complete_stream_items_step(
             &ctx,
             plan,
-            meta.item_type,
-            meta.parent_type_name,
-            meta.field_name,
-            &meta.nodes,
-            &meta.path,
-            &meta.local_context,
+            record.item_type,
+            record.parent_type_name,
+            record.field_name,
+            &record.nodes,
+            &record.path,
+            &record.local_context,
             item_locals,
             start,
             raw,
@@ -1453,7 +1422,7 @@ pub(crate) fn start_stream_batch<'a>(
     };
 
     StepResult::Ready(finish_stream_batch(
-        meta,
+        record,
         source_kind,
         next_stream,
         items,
@@ -1463,17 +1432,145 @@ pub(crate) fn start_stream_batch<'a>(
     ))
 }
 
-/// Execute the next batch of a stream: every remaining item of a list, or the
-/// next item of an async list.
+/// Lean async stream batch runner for uninstrumented streams with a compiled
+/// item plan (no `Unit`/`Mutex` records, no `EXECUTE` hook state, and awaits a
+/// single item future directly without an extra `finalize_stream_items` box).
 #[allow(clippy::too_many_lines)]
-pub(crate) async fn run_stream_batch<'a>(
+async fn run_stream_batch_compiled_uninstrumented<'a>(
     op: &'a OpCtx<'a>,
-    record: StreamRecord<'a>,
+    mut record: Box<StreamRecord<'a>>,
+) -> StreamDone<'a> {
+    let source = record.take_source();
+    let pulled = match pull_sync_source(source) {
+        Ok(batch) => batch,
+        Err(mut stream) => {
+            let next = next_item(&mut stream).await;
+            pull_async_ready(next, stream)
+        }
+    };
+
+    let (source_kind, raw, item_locals, next_stream) = match pulled {
+        BatchPull::Exhausted => {
+            let outcome =
+                stream_batch_transition(StreamSourceKind::Async, StreamBatchEvent::AsyncExhausted)
+                    .expect("Async + AsyncExhausted is valid");
+            debug_assert_eq!(outcome, StreamBatchOutcome::FinishExhausted);
+            return StreamDone {
+                items: Vec::new(),
+                errors: Vec::new(),
+                extensions: OrderedMap::new(),
+                end: BatchEnd::Exhausted,
+                records: Vec::new(),
+            };
+        }
+        BatchPull::SourceError(err) => {
+            let outcome = stream_batch_transition(
+                StreamSourceKind::Async,
+                StreamBatchEvent::AsyncSourceError,
+            )
+            .expect("Async + AsyncSourceError is valid");
+            debug_assert_eq!(outcome, StreamBatchOutcome::FinishFailed);
+            let loc = op
+                .source
+                .map(|src| ErrorLocation::from_span(src, record.nodes[0].span));
+            let err = err.into_graphql_error(loc, std::mem::take(&mut record.path));
+            return StreamDone {
+                items: Vec::new(),
+                errors: Vec::new(),
+                extensions: OrderedMap::new(),
+                end: BatchEnd::Failed(vec![err]),
+                records: Vec::new(),
+            };
+        }
+        BatchPull::Items {
+            source_kind,
+            raw,
+            item_locals,
+            next_stream,
+        } => (source_kind, raw, item_locals, next_stream),
+    };
+
+    if raw.is_empty() {
+        return finish_stream_batch(
+            record,
+            source_kind,
+            next_stream,
+            Vec::new(),
+            None,
+            Vec::new(),
+            Vec::new(),
+        );
+    }
+
+    let start = record.next_index;
+    let ctx = ExecCtx {
+        schema: op.schema,
+        source: op.source,
+        operation: op.operation,
+        fragments: op.fragments,
+        variables: op.variables,
+        data: op.data,
+        root_field_local: None,
+        extensions: op.extensions,
+        request_resolvers: op.resolvers,
+        instrumentations: &[],
+        request_states: op.request_states,
+        field_mask: 0,
+        field_cb_mask: 0,
+        has_field_hooks: false,
+        has_field_callbacks: false,
+        has_field_wrappers: false,
+        execution_id: ExecutionId::NONE,
+        errors: ErrorSink::new(op.source),
+    };
+    let plan = record
+        .item_plan
+        .as_ref()
+        .expect("compiled uninstrumented runner requires item_plan");
+    op.hit(FastPath::CompiledItems);
+    let StreamItemsCompleted { items, failed_at } = crate::executor::complete_stream_items_async(
+        &ctx,
+        plan,
+        record.item_type,
+        record.parent_type_name,
+        record.field_name,
+        &record.nodes,
+        &record.path,
+        &record.local_context,
+        item_locals,
+        start,
+        raw,
+    )
+    .await;
+    let all_errors = ctx.errors.into_errors();
+    finish_stream_batch(
+        record,
+        source_kind,
+        next_stream,
+        items,
+        failed_at,
+        all_errors,
+        Vec::new(),
+    )
+}
+
+/// Execute the next batch of a stream without `EXECUTE` hooks.
+async fn run_stream_batch_uninstrumented<'a>(
+    op: &'a OpCtx<'a>,
+    record: Box<StreamRecord<'a>>,
 ) -> StreamDone<'a> {
     let unit = Unit::new(op);
-    if op.execute_instrumentations.is_empty() {
-        return run_stream_batch_body(unit, record).await;
-    }
+    run_stream_batch_body(unit, record).await
+}
+
+/// Execute the next batch of a stream with `EXECUTE` instrumentation hooks.
+#[cold]
+#[allow(clippy::too_many_lines)]
+async fn run_stream_batch_instrumented<'a>(
+    op: &'a OpCtx<'a>,
+    record: Box<StreamRecord<'a>>,
+) -> StreamDone<'a> {
+    let unit = Unit::new(op);
     let exec_ctx = ExecuteContext {
         info: unit.info(),
         variables: op.variables,
@@ -1535,9 +1632,12 @@ pub(crate) async fn run_stream_batch<'a>(
 }
 
 #[allow(clippy::too_many_lines)]
-async fn run_stream_batch_body<'a>(unit: Unit<'a>, record: StreamRecord<'a>) -> StreamDone<'a> {
+async fn run_stream_batch_body<'a>(
+    unit: Unit<'a>,
+    mut record: Box<StreamRecord<'a>>,
+) -> StreamDone<'a> {
     let op = unit.op;
-    let (meta, source) = record.into_parts();
+    let source = record.take_source();
     let pulled = match pull_sync_source(source) {
         Ok(batch) => batch,
         Err(mut stream) => {
@@ -1567,7 +1667,7 @@ async fn run_stream_batch_body<'a>(unit: Unit<'a>, record: StreamRecord<'a>) -> 
             )
             .expect("Async + AsyncSourceError is valid");
             debug_assert_eq!(outcome, StreamBatchOutcome::FinishFailed);
-            let err = unit.located(err, meta.nodes[0], meta.path);
+            let err = unit.located(err, record.nodes[0], std::mem::take(&mut record.path));
             return StreamDone {
                 items: Vec::new(),
                 errors: Vec::new(),
@@ -1584,42 +1684,40 @@ async fn run_stream_batch_body<'a>(unit: Unit<'a>, record: StreamRecord<'a>) -> 
         } => (source_kind, raw, item_locals, next_stream),
     };
 
-    let start = meta.next_index;
-    let StreamItemsCompleted { items, failed_at } = if let Some(plan) = meta.item_plan.as_ref() {
+    let start = record.next_index;
+    let StreamItemsCompleted { items, failed_at } = if let Some(plan) = record.item_plan.as_ref() {
         op.hit(FastPath::CompiledItems);
-        match complete_stream_items_step(
+        crate::executor::complete_stream_items_async(
             &unit.ctx,
             plan,
-            meta.item_type,
-            meta.parent_type_name,
-            meta.field_name,
-            &meta.nodes,
-            &meta.path,
-            &meta.local_context,
+            record.item_type,
+            record.parent_type_name,
+            record.field_name,
+            &record.nodes,
+            &record.path,
+            &record.local_context,
             item_locals,
             start,
             raw,
-        ) {
-            StepResult::Ready(done) => done,
-            StepResult::Pending(fut) => fut.await,
-        }
+        )
+        .await
     } else if raw.is_empty() {
         StreamItemsCompleted {
             items: raw,
             failed_at: None,
         }
-    } else if !meta.item_spine {
+    } else if !record.item_spine {
         let paths: Vec<Vec<PathSegment>> = (0..raw.len())
-            .map(|i| with_index(&meta.path, start + i))
+            .map(|i| with_index(&record.path, start + i))
             .collect();
         let results = complete_delegated_items(
             &unit.ctx,
-            meta.item_type,
-            meta.parent_type_name,
-            meta.field_name,
-            &meta.nodes,
+            record.item_type,
+            record.parent_type_name,
+            record.field_name,
+            &record.nodes,
             &paths,
-            &meta.local_context,
+            &record.local_context,
             item_locals,
             raw,
         )
@@ -1636,7 +1734,7 @@ async fn run_stream_batch_body<'a>(unit: Unit<'a>, record: StreamRecord<'a>) -> 
         }
         StreamItemsCompleted { items, failed_at }
     } else {
-        let group: FieldGroup<'a> = meta
+        let group: FieldGroup<'a> = record
             .nodes
             .iter()
             .map(|node| crate::incremental::plan::FieldDetail { node, tag: None })
@@ -1652,14 +1750,14 @@ async fn run_stream_batch_body<'a>(unit: Unit<'a>, record: StreamRecord<'a>) -> 
                     .map(Box::new);
                 complete_item(
                     &unit,
-                    meta.item_type,
-                    meta.parent_type_name,
-                    meta.field_name,
+                    record.item_type,
+                    record.parent_type_name,
+                    record.field_name,
                     &group,
-                    &meta.nodes,
-                    meta.item_spine,
-                    with_index(&meta.path, start + i),
-                    &meta.local_context,
+                    &record.nodes,
+                    record.item_spine,
+                    with_index(&record.path, start + i),
+                    &record.local_context,
                     ResolvedValue::with_tree(item, item_tree),
                     DeferSet::default(),
                     DeferMap::default(),
@@ -1681,13 +1779,13 @@ async fn run_stream_batch_body<'a>(unit: Unit<'a>, record: StreamRecord<'a>) -> 
     };
 
     let items_value = Value::List(items);
-    let (all_errors, records) = unit.finish(&meta.path, Some(&items_value), Some(start));
+    let (all_errors, records) = unit.finish(&record.path, Some(&items_value), Some(start));
     let Value::List(items) = items_value else {
         unreachable!("built as a list")
     };
 
     finish_stream_batch(
-        meta,
+        record,
         source_kind,
         next_stream,
         items,
