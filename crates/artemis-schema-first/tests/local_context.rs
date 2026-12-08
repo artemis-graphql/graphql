@@ -125,7 +125,7 @@ impl Api {
     // (verifies `emit_pre` binds local extractions before moving `ctx`).
     #[resolver(Org)]
     fn with_moved_ctx(ctx: Ctx<'_>, lc: &LocalContext, #[local] tenant: &Tenant) -> String {
-        let from_ctx = ctx.local::<Tenant>().map_or("-", |t| t.0.as_str());
+        let from_ctx = ctx.local_opt::<Tenant>().map_or("-", |t| t.0.as_str());
         let from_lc = lc.get::<Tenant>().map_or("-", |t| t.0.as_str());
         format!("{from_ctx}|{from_lc}|{}", tenant.0)
     }

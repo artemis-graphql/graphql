@@ -8,8 +8,8 @@
 //! (for field resolvers) as an async-list stream — with zero extra allocations
 //! or boxing on the synchronous and detached-async fast paths.
 //!
-//! The low-level trait entry points (`field_resolver`, `list_stream_resolver`,
-//! `subscription_resolver`, `subscription_event_resolver`, `entity_resolver`)
+//! The low-level trait entry points (`resolver_impl`, `list_stream_impl`,
+//! `subscription_impl`, `subscription_event_impl`, `entity_impl`)
 //! accept both `artemis-core` / `artemis-federation` trait implementations and
 //! `artemis-server`'s borrowing / detached async resolver traits.
 
@@ -551,8 +551,8 @@ where
 // ---------------------------------------------------------------------------
 
 /// A trait-based field resolver accepted by
-/// [`crate::ServerBuilder::field_resolver`] and
-/// [`crate::ServerBuilder::subscription_event_resolver`].
+/// [`crate::ServerBuilder::resolver_impl`] and
+/// [`crate::ServerBuilder::subscription_event_impl`].
 ///
 /// Implemented for `artemis-core`'s [`FieldResolver`], [`AsyncResolver`], and
 /// [`DetachedAsyncResolver`].
@@ -624,7 +624,7 @@ where
 }
 
 /// A trait-based async-list resolver accepted by
-/// [`crate::ServerBuilder::list_stream_resolver`].
+/// [`crate::ServerBuilder::list_stream_impl`].
 ///
 /// Implemented for `artemis-core`'s [`ListStreamResolver`] and
 /// [`AsyncStreamResolver`].
@@ -668,7 +668,7 @@ where
 }
 
 /// A trait-based subscription resolver accepted by
-/// [`crate::ServerBuilder::subscription_resolver`].
+/// [`crate::ServerBuilder::subscription_impl`].
 ///
 /// Implemented for `artemis-core`'s [`SubscriptionResolver`] and
 /// [`AsyncStreamResolver`].
@@ -710,7 +710,7 @@ where
 }
 
 /// A trait-based entity resolver accepted by
-/// [`crate::ServerBuilder::entity_resolver`].
+/// [`crate::ServerBuilder::entity_impl`].
 ///
 /// Implemented for `artemis-federation`'s [`EntityResolver`] and
 /// [`AsyncEntityResolver`].

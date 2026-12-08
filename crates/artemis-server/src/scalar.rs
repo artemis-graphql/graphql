@@ -8,7 +8,7 @@ use crate::context::Shared;
 use crate::error::Error;
 
 /// A [`ScalarCoercer`] from two closures (see
-/// [`crate::ServerBuilder::scalar_fn`]): `serialize` turns a resolver's
+/// [`crate::ServerBuilder::scalar`]): `serialize` turns a resolver's
 /// value into the wire representation, `parse` validates and converts
 /// client input (variables and, through them, literals).
 pub(crate) struct FnScalar<S, P> {

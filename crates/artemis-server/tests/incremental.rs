@@ -52,7 +52,7 @@ fn builder(calls: &Arc<AtomicUsize>) -> ServerBuilder {
     Server::builder()
         .sdl(SDL)
         .incremental_delivery(true)
-        .loader(move || {
+        .loader_factory(move || {
             artemis_dataloader::DataLoader::new(BioLoader {
                 calls: Arc::clone(&calls),
             })
@@ -76,7 +76,7 @@ fn builder(calls: &Arc<AtomicUsize>) -> ServerBuilder {
         })
         .resolver("User", "bio", |ctx| {
             let id = ctx
-                .parent()
+                .parent_value()
                 .as_object()
                 .and_then(|o| o.get("id"))
                 .and_then(Value::as_i64);
@@ -90,7 +90,7 @@ fn builder(calls: &Arc<AtomicUsize>) -> ServerBuilder {
         })
         .resolver("User", "friends", |ctx| {
             let id = ctx
-                .parent()
+                .parent_value()
                 .as_object()
                 .and_then(|o| o.get("id"))
                 .and_then(Value::as_i64)
@@ -346,7 +346,7 @@ fn federation_subgraphs_support_incremental_delivery() {
         .query("topProducts", |_| Ok(vec![product("1"), product("2")]))
         .resolver("Product", "reviews", |ctx| {
             let id = ctx
-                .parent()
+                .parent_value()
                 .as_object()
                 .and_then(|o| o.get("id"))
                 .and_then(Value::as_str)

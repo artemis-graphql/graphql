@@ -124,16 +124,16 @@ fn with_local_builders_and_containers() {
             )])))
         })
         .query("missing", |ctx| {
-            let org = ctx.try_local::<Org>()?;
+            let org = ctx.local::<Org>()?;
             Ok(org.0.clone())
         })
         .resolver("Node", "summary", |ctx| {
-            let org = ctx.local::<Org>().map_or("-", |o| o.0.as_str());
+            let org = ctx.local_opt::<Org>().map_or("-", |o| o.0.as_str());
             let cur = ctx
                 .local_context()
                 .get_arc::<Currency>()
                 .map_or("-", |c| c.0);
-            let note = ctx.local::<RowNote>().map_or("-", |n| n.0.as_str());
+            let note = ctx.local_opt::<RowNote>().map_or("-", |n| n.0.as_str());
             Ok(format!("{org}|{cur}|{note}"))
         })
         .build()
@@ -214,7 +214,7 @@ fn map_result_directive_preserves_local_context() {
             ))
         })
         .resolver("Org", "label", |ctx| {
-            let org = ctx.try_local::<Org>()?;
+            let org = ctx.local::<Org>()?;
             Ok(org.0.clone())
         })
         .build()
@@ -282,7 +282,7 @@ fn federation_entities_propagate_per_entity_local_context() {
     let server = Server::builder()
         .sdl(sdl)
         .query("ok", |_| Ok(true))
-        .batch_loader(ItemLoader)
+        .loader(ItemLoader)
         .entity("Single", |ctx, rep| {
             let id = rep
                 .fields()
@@ -291,7 +291,7 @@ fn federation_entities_propagate_per_entity_local_context() {
                 .unwrap_or("")
                 .to_owned();
             let req_org = ctx
-                .local::<Org>()
+                .local_opt::<Org>()
                 .map_or_else(|| "none".to_owned(), |o| o.0.clone());
             Ok(WithLocal::new(
                 Value::object([("id", Value::from(id.as_str()))]),
@@ -300,7 +300,7 @@ fn federation_entities_propagate_per_entity_local_context() {
         })
         .entity_batch("Batched", |ctx, reps| {
             let req_org = ctx
-                .local::<Org>()
+                .local_opt::<Org>()
                 .map_or_else(|| "none".to_owned(), |o| o.0.clone());
             async move {
                 let items = reps
@@ -328,18 +328,18 @@ fn federation_entities_propagate_per_entity_local_context() {
                 .map(ToOwned::to_owned)
         })
         .resolver("Single", "info", |ctx| {
-            let org = ctx.local::<Org>().map_or("-", |o| o.0.as_str());
-            let note = ctx.try_local::<RowNote>()?;
+            let org = ctx.local_opt::<Org>().map_or("-", |o| o.0.as_str());
+            let note = ctx.local::<RowNote>()?;
             Ok(format!("{org}/{}", note.0))
         })
         .resolver("Batched", "info", |ctx| {
-            let org = ctx.local::<Org>().map_or("-", |o| o.0.as_str());
-            let note = ctx.try_local::<RowNote>()?;
+            let org = ctx.local_opt::<Org>().map_or("-", |o| o.0.as_str());
+            let note = ctx.local::<RowNote>()?;
             Ok(format!("{org}/{}", note.0))
         })
         .resolver("Loaded", "info", |ctx| {
-            let org = ctx.local::<Org>().map_or("-", |o| o.0.as_str());
-            let note = ctx.try_local::<RowNote>()?;
+            let org = ctx.local_opt::<Org>().map_or("-", |o| o.0.as_str());
+            let note = ctx.local::<RowNote>()?;
             Ok(format!("{org}/{}", note.0))
         })
         .build()
@@ -414,7 +414,7 @@ fn subscription_and_list_stream_with_local() {
         .incremental_delivery(true)
         .query("items", |ctx| {
             let org = ctx
-                .local::<Org>()
+                .local_opt::<Org>()
                 .map_or_else(|| "none".to_owned(), |o| o.0.clone());
             Ok(iter((1..=2).map(move |i| {
                 WithLocal::new(
@@ -425,7 +425,7 @@ fn subscription_and_list_stream_with_local() {
         })
         .subscription("feed", |ctx| {
             let org = ctx
-                .local::<Org>()
+                .local_opt::<Org>()
                 .map_or_else(|| "none".to_owned(), |o| o.0.clone());
             Ok(iter((1..=2).map(move |i| {
                 WithLocal::new(
@@ -435,7 +435,7 @@ fn subscription_and_list_stream_with_local() {
             })))
         })
         .resolver("Item", "note", |ctx| {
-            let note = ctx.try_local::<RowNote>()?;
+            let note = ctx.local::<RowNote>()?;
             Ok(note.0.clone())
         })
         .build()

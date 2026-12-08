@@ -1389,7 +1389,7 @@ where
     R: PersonResolvers + Send + Sync + 'static,
 {
     builder.resolver("Person", "friends", move |ctx| {
-        resolvers.friends(&ctx, PersonRef::from_value_ref(ctx.parent())?)
+        resolvers.friends(&ctx, PersonRef::from_value_ref(ctx.parent_value())?)
     })
 }
 
@@ -1476,7 +1476,7 @@ pub fn register_tree<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuil
 where
     R: TreeResolvers + Send + Sync + 'static,
 {
-    builder.field_resolver("Tree", "children", {
+    builder.resolver_impl("Tree", "children", {
         struct __Handler<__R>(Arc<__R>);
         impl<__R: TreeResolvers + Send + Sync + 'static> DetachedAsyncResolver for __Handler<__R> {
             type Output = Vec<Tree>;
@@ -1484,7 +1484,7 @@ where
                 &'a self,
                 ctx: &Ctx<'_>,
             ) -> Result<impl Future<Output = Result<Vec<Tree>, ::artemis_server::Error>> + Send + use<'a, __R>, ::artemis_server::Error> {
-                let parent = TreeRef::from_value_ref(ctx.parent())?;
+                let parent = TreeRef::from_value_ref(ctx.parent_value())?;
                 Ok(self.0.children(ctx, parent))
             }
         }

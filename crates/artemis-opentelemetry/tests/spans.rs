@@ -126,7 +126,7 @@ where
             ])
         })
         .resolver("Item", "computed", |ctx| {
-            let id: i64 = ctx.parent_as("id")?;
+            let id: i64 = ctx.parent_field("id")?;
             Ok(format!("item-{id}"))
         })
         .mutation("renameUser", |ctx| {
@@ -411,7 +411,7 @@ async fn incoming_traceparent_and_resolver_outbound_span_propagation_through_axu
         .query("callDownstream", move |ctx| {
             let tracer = outbound_tracer.clone();
             let req_trace_id = ctx
-                .data::<RequestTraceContext>()
+                .data_opt::<RequestTraceContext>()
                 .map(|c| c.span_context().trace_id().to_string());
             async move {
                 // Inside the async resolver, `current_context()` and
@@ -642,7 +642,7 @@ async fn non_trivial_fast_path_preserves_nested_custom_resolvers_and_ftv1() {
         })
         .resolver("Nested", "computed", |ctx| {
             let label = ctx
-                .parent()
+                .parent_value()
                 .as_object()
                 .and_then(|o| o.get("label"))
                 .and_then(Value::as_str)
@@ -707,7 +707,7 @@ async fn noop_tracer_skips_field_work_and_exposes_request_trace_context() {
         .sdl("type Query { ping: String! }")
         .query("ping", move |ctx| {
             if ctx
-                .data::<artemis_opentelemetry::RequestTraceContext>()
+                .data_opt::<artemis_opentelemetry::RequestTraceContext>()
                 .is_some()
             {
                 saw_flag.store(true, Ordering::SeqCst);

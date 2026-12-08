@@ -185,9 +185,9 @@
 //! | Parameter | Receives |
 //! |---|---|
 //! | `name: T` | GraphQL argument `name` (camelCased), converted with `FromValue`; `#[arg("gqlName")]` renames it |
-//! | `#[data] x: &T`, `Option<&T>` | application or request data (`Ctx::try_data` / `Ctx::data`) |
+//! | `#[data] x: &T`, `Option<&T>` | application or request data (`Ctx::data` / `Ctx::data_opt`) |
 //! | `#[data] x: Arc<T>`, `Option<Arc<T>>`, `T`, `Option<T>` | the same, shared or cloned (usable in `async fn`) |
-//! | `#[local] x: &T`, `Option<&T>` | subtree local context (`Ctx::try_local` / `Ctx::local`) |
+//! | `#[local] x: &T`, `Option<&T>` | subtree local context (`Ctx::local` / `Ctx::local_opt`) |
 //! | `#[local] x: Arc<T>`, `Option<Arc<T>>`, `T`, `Option<T>` | the same, shared or cloned (usable in `async fn`) |
 //! | `local: &LocalContext` / `LocalContext` | the subtree `LocalContext` map (by value in `async fn`) |
 //! | `loader: DataLoader<L>`, `#[loader("name")]` | this request's dataloader |
@@ -228,7 +228,7 @@
 //! - [`Scalar`] (newtypes): `FromValue` and `IntoValue` through the
 //!   wrapped type, and with `#[graphql(serialize = f, parse = g)]` a
 //!   `register_scalar` function registering the coercion
-//!   (`ServerBuilder::scalar_fn`).
+//!   (`ServerBuilder::scalar`).
 //!
 //! Names are overridable with `#[graphql(name = "...")]` (type, field,
 //! variant) and `#[graphql(rename_all = "...")]` (`camelCase`,
@@ -648,7 +648,7 @@ pub fn entity(attr: TokenStream, item: TokenStream) -> TokenStream {
 ///         type Query { ping: Boolean }
 ///         type User @key(fields: "id") { id: ID! }
 ///     "#)
-///     .batch_loader(UserLoader)
+///     .loader(UserLoader)
 ///     .register((register_ping, register_user_key))
 ///     .build()
 ///     .unwrap();

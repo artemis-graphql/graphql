@@ -84,7 +84,7 @@
 //!         type Book { title: String! authorId: Int! author: Author! }
 //!         type Author { name: String! }
 //!     "#)
-//!     .batch_loader(AuthorLoader)
+//!     .loader(AuthorLoader)
 //!     .query("books", |_ctx| {
 //!         Ok((1..=3_i64)
 //!             .map(|i| Value::object([("title", Value::from(format!("Book {i}"))), ("authorId", Value::Int(i % 2))]))
@@ -92,7 +92,7 @@
 //!     })
 //!     .resolver("Book", "author", |ctx| {
 //!         let loader = ctx.loader::<AuthorLoader>()?;
-//!         let id = ctx.parent_as::<i64>("authorId")?;
+//!         let id = ctx.parent_field::<i64>("authorId")?;
 //!         Ok(async move { Ok(loader.load(id).await?.unwrap_or(Value::Null)) })
 //!     })
 //!     .build()

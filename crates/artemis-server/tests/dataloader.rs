@@ -101,13 +101,13 @@ fn server() -> (Server, Logs) {
     let tenant = |data: &RequestData| data.get::<Tenant>().map_or("none", |t| t.0);
     let server = Server::builder()
         .sdl(SDL)
-        .loader_with_context(move |data| {
+        .loader_factory_with_context(move |data| {
             DataLoader::new(PostAuthor(Recorder {
                 tenant: tenant(data),
                 log: Arc::clone(&posts),
             }))
         })
-        .loader_with_context(move |data| {
+        .loader_factory_with_context(move |data| {
             DataLoader::new(Authors(Recorder {
                 tenant: tenant(data),
                 log: Arc::clone(&authors),
@@ -122,14 +122,14 @@ fn server() -> (Server, Logs) {
         .resolver("Post", "author", |ctx| {
             let posts = ctx.loader::<PostAuthor>()?;
             let authors = ctx.loader::<Authors>()?;
-            let id = ctx.parent_as::<i64>("id")?;
+            let id = ctx.parent_field::<i64>("id")?;
             Ok(async move {
                 let author_id = posts.load(id).await?.ok_or_else(|| Error::new("no post"))?;
                 Ok(authors.load(author_id).await?.unwrap_or(Value::Null))
             })
         })
         .resolver("Author", "posts", |ctx| {
-            let id: i64 = ctx.parent_as("id")?;
+            let id: i64 = ctx.parent_field("id")?;
             Ok(vec![Value::object([("id", Value::Int(id + 100))])])
         })
         .build()
@@ -254,11 +254,11 @@ fn loader_configuration_and_named_loaders() {
     };
     let server = Server::builder()
         .sdl("type Query { authors(ids: [Int!]!): [String] }")
-        .batch_loader_with_config(
+        .loader_with_config(
             Authors(recorder.clone()),
             LoaderConfig::new().with_max_batch_size(2),
         )
-        .loader_named("other", move || DataLoader::new(Authors(recorder.clone())))
+        .loader_factory_named("other", move || DataLoader::new(Authors(recorder.clone())))
         .query("authors", |ctx| {
             let main = ctx.loader::<Authors>()?;
             let other = ctx.loader_named::<Authors>("other")?;

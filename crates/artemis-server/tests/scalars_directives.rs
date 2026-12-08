@@ -66,8 +66,8 @@ fn scalar_server() -> Server {
             }
             "#,
         )
-        .scalar_fn("Money", money_serialize, money_parse)
-        .scalar("Upper", Upper)
+        .scalar("Money", money_serialize, money_parse)
+        .scalar_impl("Upper", Upper)
         .query("price", |_| Ok(1234))
         .query("prices", |_| Ok(vec![5, 100_000, 99]))
         .query("double", |ctx| Ok(ctx.arg::<i64>("amount")? * 2))

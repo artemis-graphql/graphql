@@ -17,7 +17,7 @@ use crate::value::IntoValue;
 /// resolver. Every descendant field in `value`'s subtree — children,
 /// grandchildren, list elements, `@defer` fragments, `@stream` items — sees
 /// the attached local context through [`crate::Ctx::local`],
-/// [`crate::Ctx::try_local`], [`crate::Ctx::local_arc`], or the `#[local]`
+/// [`crate::Ctx::local_opt`], [`crate::Ctx::local_arc`], or the `#[local]`
 /// macro attribute, while sibling fields remain isolated.
 ///
 /// # Examples
@@ -43,8 +43,8 @@ use crate::value::IntoValue;
 ///         Ok(WithLocal::new(org, OrgScope { currency }))
 ///     })
 ///     .resolver("Invoice", "total", |ctx| {
-///         let cents: i64 = ctx.parent_as("cents")?;
-///         let scope = ctx.try_local::<OrgScope>()?;
+///         let cents: i64 = ctx.parent_field("cents")?;
+///         let scope = ctx.local::<OrgScope>()?;
 ///         Ok(format!("{}.{:02} {}", cents / 100, cents % 100, scope.currency))
 ///     })
 ///     .build()

@@ -679,7 +679,7 @@ pub(crate) fn scalar(item: TokenStream) -> TokenStream {
                 impl #ident {
                     #[doc = #doc]
                     #vis fn register_scalar(__artemis_builder: #krate::ServerBuilder) -> #krate::ServerBuilder {
-                        __artemis_builder.scalar_fn(#name, #ser, #par)
+                        __artemis_builder.scalar(#name, #ser, #par)
                     }
                 }
             });

@@ -424,7 +424,7 @@ type Viewer {
   id: ID!
 }
 "#)
-        .scalar_fn("DateTime", crate::datetime::serialize, crate::datetime::parse_value)
+        .scalar("DateTime", crate::datetime::serialize, crate::datetime::parse_value)
 }
 
 /// Register the resolvers of [`MutationResolvers`] with `builder`.
@@ -442,7 +442,7 @@ pub fn register_product<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerB
 where
     R: ProductResolvers + Send + Sync + 'static,
 {
-    builder.field_resolver("Product", "warehouse", {
+    builder.resolver_impl("Product", "warehouse", {
         struct __Handler<__R>(Arc<__R>);
         impl<__R: ProductResolvers + Send + Sync + 'static> DetachedAsyncResolver for __Handler<__R> {
             type Output = Warehouse;
@@ -450,7 +450,7 @@ where
                 &'a self,
                 ctx: &Ctx<'_>,
             ) -> Result<impl Future<Output = Result<Warehouse, Error>> + Send + use<'a, __R>, Error> {
-                let parent = ProductRef::from_value_ref(ctx.parent())?;
+                let parent = ProductRef::from_value_ref(ctx.parent_value())?;
                 Ok(self.0.warehouse(ctx, parent))
             }
         }
@@ -463,7 +463,7 @@ pub fn register_product_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> 
 where
     R: ProductEntity + Send + Sync + 'static,
 {
-    builder.entity_resolver("Product", {
+    builder.entity_impl("Product", {
         struct __Handler<__R>(Arc<__R>);
         impl<__R: ProductEntity + Send + Sync + 'static> AsyncEntityResolver for __Handler<__R> {
             type Output = Option<Product>;
@@ -486,7 +486,7 @@ where
     R: QueryResolvers + Send + Sync + 'static,
 {
     builder
-        .field_resolver("Query", "product", {
+        .resolver_impl("Query", "product", {
             struct __Handler<__R>(Arc<__R>);
             impl<__R: QueryResolvers + Send + Sync + 'static> AsyncResolver for __Handler<__R> {
                 type Output = Option<Product>;

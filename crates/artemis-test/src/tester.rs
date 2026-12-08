@@ -29,7 +29,7 @@ use crate::stream::TestStream;
 /// let server = Server::builder()
 ///     .sdl("type Query { greet(name: String!): String! me: String }")
 ///     .query("greet", |ctx| Ok(format!("Hello, {}!", ctx.arg::<String>("name")?)))
-///     .query("me", |ctx| Ok(ctx.data::<Viewer>().map(|v| v.0)))
+///     .query("me", |ctx| Ok(ctx.data_opt::<Viewer>().map(|v| v.0)))
 ///     .build()
 ///     .unwrap();
 /// let tester = Tester::new(server);

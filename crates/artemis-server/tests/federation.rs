@@ -139,7 +139,7 @@ impl artemis_dataloader::BatchLoader for ProductLoader {
 fn products_server(loader: &ProductLoader) -> Server {
     Server::builder()
         .sdl_named("products.graphql", PRODUCTS_SDL)
-        .batch_loader(loader.clone())
+        .loader(loader.clone())
         .query("product", |ctx| {
             let loader = ctx.loader::<ProductLoader>()?;
             let id = ctx.arg::<String>("id")?;
@@ -160,8 +160,8 @@ fn products_server(loader: &ProductLoader) -> Server {
             )
         })
         .resolver("User", "averageProductsCreatedPerYear", |ctx| {
-            let total: Option<i64> = ctx.parent_as("totalProductsCreated")?;
-            let years: Option<i64> = ctx.parent_as("yearsOfEmployment")?;
+            let total: Option<i64> = ctx.parent_field("totalProductsCreated")?;
+            let years: Option<i64> = ctx.parent_field("yearsOfEmployment")?;
             #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
             Ok(match (total, years) {
                 (Some(t), Some(y)) if y != 0 => Some((t as f64 / y as f64).round() as i64),

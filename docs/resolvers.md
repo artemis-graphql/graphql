@@ -37,10 +37,10 @@ let server = Server::builder()
     })
     // A field resolver reads its parent.
     .resolver("Product", "price", |ctx| {
-        let cents: i64 = ctx.parent_as("cents")?;
+        let cents: i64 = ctx.parent_field("cents")?;
         let with_tax: bool = ctx.arg("withTax")?;
         let cents = if with_tax { cents * 120 / 100 } else { cents };
-        let catalog = ctx.try_data::<Catalog>()?;
+        let catalog = ctx.data::<Catalog>()?;
         Ok(format!("{}.{:02} {}", cents / 100, cents % 100, catalog.currency))
     })
     .build()
@@ -56,7 +56,7 @@ Tester::new(server)
   fallible-setup async closure (`|ctx| { let x = ctx.arg("x")?; Ok(async move { ... }) }`),
   or (on a list field) a `Stream` of items for `@stream` and list collection.
   For trait-based resolvers whose futures borrow `&self` and `&Ctx<'_>` across
-  `.await`, use `field_resolver` (`AsyncResolver`, `DetachedAsyncResolver`, or
+  `.await`, use `resolver_impl` (`AsyncResolver`, `DetachedAsyncResolver`, or
   `artemis_core::FieldResolver`).
 - Values convert through `IntoValue` (results) and `FromValue` /
   `FromValueRef` (arguments and parents). These are implemented for the
@@ -73,7 +73,7 @@ When a parent field computes contextual state that only applies to its own
 subtree (such as a resolved tenant, locale, currency, or authorization scope)
 without polluting sibling fields or smuggling hidden keys into `Value` maps,
 return `WithLocal<T>` and read it in descendant resolvers via
-`ctx.local::<T>()` / `ctx.try_local::<T>()` (or `#[local]` in macros):
+`ctx.local::<T>()` / `ctx.local_opt::<T>()` (or `#[local]` in macros):
 
 ```rust
 use artemis_schema_first::resolvers;

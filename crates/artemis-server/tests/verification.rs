@@ -242,10 +242,10 @@ fn explicit_root_type_names_are_followed() {
 fn type_resolvers() {
     let err = build_err(
         library()
-            .type_resolver_fn("Book", |_, _, _| None)
-            .type_resolver_fn("Nodes", |_, _, _| None)
-            .type_resolver_fn("SearchResult", |_, _, _| Some("Book".to_owned()))
-            .type_resolver_fn("SearchResult", |_, _, _| Some("Book".to_owned())),
+            .type_resolver("Book", |_, _, _| None)
+            .type_resolver("Nodes", |_, _, _| None)
+            .type_resolver("SearchResult", |_, _, _| Some("Book".to_owned()))
+            .type_resolver("SearchResult", |_, _, _| Some("Book".to_owned())),
     );
     assert_eq!(
         problems(&err),
@@ -257,7 +257,7 @@ fn type_resolvers() {
     );
 }
 
-#[allow(clippy::unnecessary_wraps)] // must match the scalar_fn signature
+#[allow(clippy::unnecessary_wraps)] // must match the scalar signature
 fn identity(v: &Value) -> Result<Value, artemis_server::Error> {
     Ok(v.clone())
 }
@@ -266,11 +266,11 @@ fn identity(v: &Value) -> Result<Value, artemis_server::Error> {
 fn scalars() {
     let err = build_err(
         library()
-            .scalar_fn("Date", identity, identity)
-            .scalar_fn("Date", identity, identity)
-            .scalar_fn("String", identity, identity)
-            .scalar_fn("Genre", identity, identity)
-            .scalar_fn("Dat", identity, identity),
+            .scalar("Date", identity, identity)
+            .scalar("Date", identity, identity)
+            .scalar("String", identity, identity)
+            .scalar("Genre", identity, identity)
+            .scalar("Dat", identity, identity),
     );
     assert_eq!(
         problems(&err),
@@ -299,7 +299,7 @@ fn scalars() {
     );
     library()
         .requirements(strict)
-        .scalar_fn("Date", identity, identity)
+        .scalar("Date", identity, identity)
         .build()
         .expect("implemented");
 }
@@ -411,7 +411,7 @@ fn entity_resolvers() {
     );
 
     let server = subgraph()
-        .loader(|| DataLoader::new(UserLoader))
+        .loader_factory(|| DataLoader::new(UserLoader))
         .entity_loader::<UserLoader>("User", |rep| {
             rep.get("id").and_then(Value::as_str).map(str::to_owned)
         })
@@ -487,10 +487,10 @@ fn duplicate_loaders_app_data_and_error_mappers() {
 
     let err = build_err(
         library()
-            .loader(|| DataLoader::new(UserLoader))
-            .batch_loader(UserLoader)
-            .loader_named("a", || DataLoader::new(UserLoader))
-            .loader_named("a", || DataLoader::new(UserLoader))
+            .loader_factory(|| DataLoader::new(UserLoader))
+            .loader(UserLoader)
+            .loader_factory_named("a", || DataLoader::new(UserLoader))
+            .loader_factory_named("a", || DataLoader::new(UserLoader))
             .app_data(1_u8)
             .app_data(2_u8)
             .error_mapper(|_: &MyError| FieldError::new("x"))
@@ -520,7 +520,7 @@ fn every_problem_is_reported_in_one_build() {
             .resolver("Query", "zzz", |_| Ok(1))
             .resolver("Query", "c", |_| Ok(1))
             .resolver("Query", "c", |_| Ok(2))
-            .scalar_fn("Int", identity, identity)
+            .scalar("Int", identity, identity)
             .directive("nope", |_: &artemis_server::DirectiveSite<'_>, r| Ok(r))
             .app_data(1_u8)
             .app_data(1_u8),

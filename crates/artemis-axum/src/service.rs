@@ -57,7 +57,7 @@ enum ContextHook {
 ///
 /// let server = Server::builder()
 ///     .sdl("type Query { me: String }")
-///     .query("me", |ctx| Ok(ctx.data::<UserId>().map(|u| u.0.clone())))
+///     .query("me", |ctx| Ok(ctx.data_opt::<UserId>().map(|u| u.0.clone())))
 ///     .build()
 ///     .unwrap();
 ///

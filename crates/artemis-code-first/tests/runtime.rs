@@ -36,7 +36,7 @@ fn runtime_only_code_first_schema() {
                 ),
             );
             reg.add_registration(|b: artemis_server::ServerBuilder| {
-                b.scalar_fn("Raw", |v| Ok(v.clone()), |v| Ok(v.clone()))
+                b.scalar("Raw", |v| Ok(v.clone()), |v| Ok(v.clone()))
                     .query("ping", |ctx| {
                         let input: Option<Value> = ctx.arg("input")?;
                         let prefix = input

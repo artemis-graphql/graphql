@@ -22,7 +22,9 @@ fn server() -> Server {
             ",
         )
         .incremental_delivery(true)
-        .query("me", |ctx| Ok(ctx.data::<Viewer>().map(|v| v.0.clone())))
+        .query("me", |ctx| {
+            Ok(ctx.data_opt::<Viewer>().map(|v| v.0.clone()))
+        })
         .query("fast", |_| Ok("now"))
         .query("slow", |_| Ok("later"))
         .query("items", |ctx| Ok(stream::iter(1..=ctx.arg::<i64>("n")?)))

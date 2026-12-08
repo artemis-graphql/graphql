@@ -598,9 +598,9 @@ fn entity_server(batches: &Arc<AtomicUsize>) -> Server {
     let named = loader.clone();
     Server::builder()
         .sdl(ENTITY_SDL)
-        .batch_loader(loader)
-        .batch_loader(PairLoader(Arc::clone(batches)))
-        .loader_named("prices", move || DataLoader::new(named.clone()))
+        .loader(loader)
+        .loader(PairLoader(Arc::clone(batches)))
+        .loader_factory_named("prices", move || DataLoader::new(named.clone()))
         .register((
             Entities { suffix: "!" },
             UnitLoadedEntity,

@@ -11,7 +11,8 @@ mod streaming_support;
 use std::sync::Arc;
 use std::time::Duration;
 
-use artemis_axum::ws::{ConnectionData, ConnectionRejected, GraphQLWs, Shutdown, close_code};
+use artemis_axum::Shutdown;
+use artemis_axum::ws::{ConnectionData, ConnectionRejected, GraphQLWs, close_code};
 use artemis_core::{GraphQLError, OrderedMap, Value};
 use axum::extract::ws::Message;
 use streaming_support::{ClientSocket, Probe, Received, User, server, socket_pair};

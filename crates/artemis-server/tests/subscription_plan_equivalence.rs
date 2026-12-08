@@ -110,7 +110,7 @@ fn server(
     let mut builder = Server::builder()
         .sdl(SDL)
         .query("hello", |_| Ok("world"))
-        .scalar_fn("Money", money_serialize, |v: &Value| Ok(v.clone()))
+        .scalar("Money", money_serialize, |v: &Value| Ok(v.clone()))
         .directive("upper", Upper)
         .subscription("postAdded", |_| Ok(stream::iter(events())))
         .subscription("maybePost", |_| Ok(stream::iter(events())))
@@ -123,7 +123,7 @@ fn server(
             ]))
         });
     if loaders {
-        builder = builder.batch_loader(Names);
+        builder = builder.loader(Names);
     }
     extra(builder).build().expect("server")
 }
@@ -223,7 +223,7 @@ fn field_resolvers_and_instrumentation_use_the_executor() {
     let server = server(true, |b| {
         b.resolver("Post", "title", |ctx| {
             let loader = ctx.loader::<Names>()?;
-            let id = ctx.parent_as::<i64>("id")?;
+            let id = ctx.parent_field::<i64>("id")?;
             Ok(async move { Ok(loader.load(id).await?.unwrap_or(Value::Null)) })
         })
     });
@@ -381,7 +381,7 @@ fn source_loads_are_dispatched_on_both_paths() {
         let server = Server::builder()
             .sdl("type Query { ok: Boolean } type Tick { n: Int! label: String } type Subscription { ticks: Tick! }")
             .query("ok", |_| Ok(true))
-            .batch_loader(loader.clone())
+            .loader(loader.clone())
             .subscription("ticks", |ctx| {
                 Ok(LoadEach {
                     loader: ctx.loader::<Recorded>()?,

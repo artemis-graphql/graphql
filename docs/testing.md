@@ -22,7 +22,7 @@ struct Viewer(&'static str);
 
 let server = Server::builder()
     .sdl("type Query { me: String! items: [Int!]! fail: Int }")
-    .query("me", |ctx| Ok(ctx.try_data::<Viewer>()?.0))
+    .query("me", |ctx| Ok(ctx.data::<Viewer>()?.0))
     .query("items", |_| Ok(vec![1, 2, 3]))
     .query("fail", |_| -> Result<Value, Error> { Err(Error::new("nope").with_code("TEAPOT")) })
     .build()

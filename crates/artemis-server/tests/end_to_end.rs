@@ -227,23 +227,23 @@ fn subgraph(db: &Arc<Db>) -> Server {
         .sdl_named("schema.graphql", SCHEMA)
         .sdl_named("types.graphql", TYPES)
         .app_data_arc(Arc::clone(db))
-        .loader(move || DataLoader::new(UserLoader(Arc::clone(&loader_db))))
-        .scalar_fn("Rating", rating, rating)
+        .loader_factory(move || DataLoader::new(UserLoader(Arc::clone(&loader_db))))
+        .scalar("Rating", rating, rating)
         .directive("trim", trim)
         .map_error::<ReviewError>()
         // Queries
         .query("review", |ctx| {
             let id: String = ctx.arg("id")?;
-            let db = ctx.try_data::<Db>()?;
+            let db = ctx.data::<Db>()?;
             Ok(reviews_where(db, |r| r.id.to_string() == id).pop())
         })
         .query("reviews", |ctx| {
             let first: usize = ctx.arg("first")?;
-            let db = ctx.try_data::<Db>()?;
+            let db = ctx.data::<Db>()?;
             Ok(reviews_where(db, |_| true).into_iter().take(first).collect::<Vec<_>>())
         })
         .query("me", |ctx| {
-            let viewer = ctx.data::<Viewer>().map(|v| v.0);
+            let viewer = ctx.data_opt::<Viewer>().map(|v| v.0);
             let users = ctx.loader::<UserLoader>()?;
             Ok(async move {
                 match viewer {
@@ -255,10 +255,10 @@ fn subgraph(db: &Arc<Db>) -> Server {
         // Mutations
         .mutation("addReview", |ctx| {
             let viewer = ctx
-                .data::<Viewer>()
+                .data_opt::<Viewer>()
                 .ok_or_else(|| Error::new("Not signed in").with_code(codes::UNAUTHENTICATED))?;
             let input = ctx.arg_value("input").and_then(Value::as_object).cloned().unwrap_or_default();
-            let db = ctx.try_data::<Db>()?;
+            let db = ctx.data::<Db>()?;
             let row = ReviewRow {
                 id: i64::try_from(db.next_id.fetch_add(1, Ordering::SeqCst))?,
                 author: viewer.0,
@@ -272,8 +272,8 @@ fn subgraph(db: &Arc<Db>) -> Server {
         })
         .mutation("deleteReview", |ctx| {
             let id: String = ctx.arg("id")?;
-            let db = ctx.try_data::<Db>()?;
-            let viewer = ctx.data::<Viewer>().map(|v| v.0);
+            let db = ctx.data::<Db>()?;
+            let viewer = ctx.data_opt::<Viewer>().map(|v| v.0);
             let mut reviews = db.reviews.lock().unwrap();
             let pos = reviews
                 .iter()
@@ -288,25 +288,25 @@ fn subgraph(db: &Arc<Db>) -> Server {
         // Fields
         .resolver("Review", "author", |ctx| {
             let users = ctx.loader::<UserLoader>()?;
-            let author = ctx.parent_as::<i64>("authorId")?;
+            let author = ctx.parent_field::<i64>("authorId")?;
             Ok(async move { Ok(users.load(author).await?) })
         })
         .resolver("Review", "product", |ctx| {
-            Ok(Value::object([("upc", ctx.parent_field("productUpc").cloned().unwrap_or(Value::Null))]))
+            Ok(Value::object([("upc", ctx.parent_field_value("productUpc").cloned().unwrap_or(Value::Null))]))
         })
         .resolver("User", "reviews", |ctx| {
-            let id: String = ctx.parent_as("id")?;
-            let db = ctx.try_data::<Db>()?;
+            let id: String = ctx.parent_field("id")?;
+            let db = ctx.data::<Db>()?;
             Ok(reviews_where(db, |r| r.author.to_string() == id))
         })
         .resolver("Product", "reviews", |ctx| {
-            let upc: String = ctx.parent_as("upc")?;
-            let db = ctx.try_data::<Db>()?;
+            let upc: String = ctx.parent_field("upc")?;
+            let db = ctx.data::<Db>()?;
             Ok(reviews_where(db, |r| r.product == upc))
         })
         .resolver("Product", "averageRating", |ctx| {
-            let upc: String = ctx.parent_as("upc")?;
-            let db = ctx.try_data::<Db>()?;
+            let upc: String = ctx.parent_field("upc")?;
+            let db = ctx.data::<Db>()?;
             let reviews = db.reviews.lock().unwrap();
             let ratings: Vec<i64> = reviews.iter().filter(|r| r.product == upc).map(|r| r.rating).collect();
             #[allow(clippy::cast_precision_loss)]
@@ -315,7 +315,7 @@ fn subgraph(db: &Arc<Db>) -> Server {
         // Entities
         .entity("Review", |ctx, rep| {
             let id = rep.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
-            let db = ctx.try_data::<Db>()?;
+            let db = ctx.data::<Db>()?;
             Ok(reviews_where(db, |r| r.id.to_string() == id).pop())
         })
         .entity_loader::<UserLoader>("User", |rep| {
