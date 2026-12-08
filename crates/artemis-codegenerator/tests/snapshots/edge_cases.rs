@@ -19,11 +19,11 @@
 )]
 
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 use artemis_server::{
-    Ctx, FromValue, FromValueRef, IntoValue, OrderedMap, Registration, ServerBuilder, codes,
-    enum_value, input_field, input_field_or_else, input_field_ref, input_object, unknown_enum_value,
+    Ctx, DetachedAsyncResolver, FromValue, FromValueRef, IntoValue, OrderedMap, Registration,
+    ServerBuilder, codes, enum_value, input_field, input_field_or_else, input_field_ref,
+    input_object, unknown_enum_value,
 };
 
 // ----------------------------------------------------------------------
@@ -1058,9 +1058,6 @@ impl QueryKindArgs {
 // Resolver traits and registration
 // ----------------------------------------------------------------------
 
-/// The future an async resolver method returns: boxed, `Send` and `'static`, so it cannot borrow `self` or the context — take what it needs (arguments, `ctx.loader()`, `ctx.data_arc()`) before the `async move` block, and return `Box::pin(async move { .. })`.
-pub type ResolverFuture<T> = Pin<Box<dyn Future<Output = Result<T, ::artemis_server::Error>> + Send + 'static>>;
-
 /// Resolvers of `Mutation`: every root field. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait MutationResolvers {
     /// Resolves `Mutation.mutate: Boolean`.
@@ -1187,7 +1184,11 @@ pub trait QueryResolvers {
 /// Resolvers of `Tree`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait TreeResolvers {
     /// Resolves `Tree.children: [Tree!]!`.
-    fn children(&self, ctx: &Ctx<'_>, parent: TreeRef<'_>) -> ResolverFuture<Vec<Tree>>;
+    fn children<'a>(
+        &'a self,
+        ctx: &Ctx<'_>,
+        parent: TreeRef<'_>,
+    ) -> impl Future<Output = Result<Vec<Tree>, ::artemis_server::Error>> + Send + use<'a, Self>;
 }
 
 /// Every resolver trait of the schema: [`register`] takes one value implementing all of them. A missing trait implementation is a compile error at the `register` call naming the trait.
@@ -1475,8 +1476,19 @@ pub fn register_tree<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuil
 where
     R: TreeResolvers + Send + Sync + 'static,
 {
-    builder.try_resolver_async("Tree", "children", move |ctx| {
-        Ok(resolvers.children(&ctx, TreeRef::from_value_ref(ctx.parent())?))
+    builder.detached_async_resolver("Tree", "children", {
+        struct __Handler<__R>(Arc<__R>);
+        impl<__R: TreeResolvers + Send + Sync + 'static> DetachedAsyncResolver for __Handler<__R> {
+            type Output = Vec<Tree>;
+            fn resolve<'a>(
+                &'a self,
+                ctx: &Ctx<'_>,
+            ) -> Result<impl Future<Output = Result<Vec<Tree>, ::artemis_server::Error>> + Send + use<'a, __R>, ::artemis_server::Error> {
+                let parent = TreeRef::from_value_ref(ctx.parent())?;
+                Ok(self.0.children(ctx, parent))
+            }
+        }
+        __Handler(resolvers)
     })
 }
 

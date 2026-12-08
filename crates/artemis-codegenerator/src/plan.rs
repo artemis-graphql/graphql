@@ -799,7 +799,6 @@ impl<'a> Planner<'a> {
 
     fn name_types(&mut self) {
         self.types.reserve("Resolvers");
-        self.types.reserve("ResolverFuture");
         for name in [
             "register",
             "register_schema",

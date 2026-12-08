@@ -144,14 +144,15 @@ pub use builder::{FederationMode, ResolverRequirements, ServerBuilder};
 pub use context::{Ctx, EntityCtx};
 pub use diagnostics::{BuildError, Diagnostic, DiagnosticCode};
 pub use directive::{DirectiveLocation, DirectiveSite, DirectiveWiring};
+pub use entity::AsyncEntityResolver;
 pub use error::{
     Error, ErrorPolicy, INTERNAL_ERROR_MESSAGE, InternalErrorHook, Result, ToFieldError, codes,
 };
 pub use local::{IntoResolveOutput, WithLocal};
 pub use registration::Registration;
-pub use resolver::{MapResult, PropertyResolver};
+pub use resolver::{AsyncResolver, DetachedAsyncResolver, MapResult, PropertyResolver};
 pub use server::{Request, Response, Server};
-pub use subscription::{EventStream, IntoEvent, ResponseStream};
+pub use subscription::{AsyncStreamResolver, EventStream, IntoEvent, ResponseStream};
 
 /// Streams for subscriptions: the [`Stream`](stream::Stream) trait
 /// (`futures-core`'s) and [`iter`](stream::iter), a stream over an

@@ -599,8 +599,7 @@ pub(crate) struct TypeName<'a> {
 pub(crate) enum RenameConflict {
     /// A Rust keyword (`type`, `Self`, ...).
     Keyword,
-    /// The name of an item the generator always emits (`Resolvers`,
-    /// `ResolverFuture`).
+    /// The name of an item the generator always emits (`Resolvers`).
     Reserved,
     /// Another type's rename.
     Rename(usize),

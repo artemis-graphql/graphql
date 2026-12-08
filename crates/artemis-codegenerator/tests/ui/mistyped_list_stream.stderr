@@ -11,24 +11,21 @@ error[E0046]: not all trait items implemented, missing: `posts`
    | |         ctx: &Ctx<'_>,
    | |         parent: PersonRef<'_>,
    | |         args: PersonPostsArgs,
-   | |     ) -> ResolverFuture<EventStream<Option<String>>>;
-   | |_____________________________________________________- `posts` from trait
+   | |     ) -> impl Future<Output = Result<EventStream<Option<String>>, Error>> + Send;
+   | |_________________________________________________________________________________- `posts` from trait
 
-error[E0053]: method `posts` has an incompatible type for trait
+error[E0271]: expected `impl Future<Output = Result<Vec<Option<String>>, Error>>` to be a future that resolves to `Result<Pin<Box<dyn Stream<Item = Result<Option<String>, Error>> + Send>>, Error>`, but it resolves to `Result<Vec<Option<String>>, Error>`
   --> tests/ui/mistyped_list_stream.rs:31:10
    |
-31 |     ) -> schema::ResolverFuture<Vec<Option<String>>> {
-   |          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `Pin<Box<dyn Stream<Item = _> + Send>>`, found `Vec<Option<std::string::String>>`
+31 |     ) -> Result<Vec<Option<String>>, Error> {
+   |          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `Result<Pin<Box<_>>, Error>`, found `Result<Vec<Option<String>>, Error>`
    |
-note: type in trait
+   = note: expected enum `Result<Pin<Box<(dyn Stream<Item = Result<Option<std::string::String>, artemis_server::Error>> + Send + 'static)>>, Error>`
+              found enum `Result<Vec<Option<std::string::String>>, Error>`
+note: required by a bound in `PersonResolvers::posts::{anon_assoc#0}`
   --> tests/ui/../snapshots/behaviour.rs
    |
-   |     ) -> ResolverFuture<EventStream<Option<String>>>;
-   |          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-   = note: expected signature `fn(&Whole, &Ctx<'_>, PersonRef<'_>, PersonPostsArgs) -> Pin<Box<(dyn Future<Output = Result<Pin<Box<(dyn Stream<Item = Result<Option<std::string::String>, artemis_server::Error>> + Send + 'static)>>, artemis_server::Error>> + Send + 'static)>>`
-              found signature `fn(&Whole, &Ctx<'_>, PersonRef<'_>, PersonPostsArgs) -> Pin<Box<(dyn Future<Output = Result<Vec<Option<std::string::String>>, artemis_server::Error>> + Send + 'static)>>`
-help: change the output type to match the trait
-   |
-31 -     ) -> schema::ResolverFuture<Vec<Option<String>>> {
-31 +     ) -> Pin<Box<(dyn Future<Output = Result<Pin<Box<(dyn Stream<Item = Result<Option<std::string::String>, artemis_server::Error>> + Send + 'static)>>, artemis_server::Error>> + Send + 'static)>> {
-   |
+   | pub trait PersonResolvers {
+...
+   |     ) -> impl Future<Output = Result<EventStream<Option<String>>, Error>> + Send;
+   |                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `PersonResolvers::posts::{anon_assoc#0}`

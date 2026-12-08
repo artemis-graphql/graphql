@@ -32,6 +32,7 @@
 //!
 //! Run it with `cargo run -p artemis-example-subgraph-codegen`.
 
+use std::future::Future;
 use std::sync::Arc;
 
 use artemis_axum::ws::Shutdown;
@@ -49,7 +50,7 @@ include!(concat!(env!("OUT_DIR"), "/artemis_schema.rs"));
 
 use schema::{
     MutationRestockArgs, Product, ProductKey, ProductRef, QueryProductArgs, QueryProductsArgs,
-    ResolverFuture, SubscriptionStockChangedArgs, Warehouse,
+    SubscriptionStockChangedArgs, Warehouse,
 };
 
 /// An instant, in seconds since the Unix epoch: the Rust type of the
@@ -94,9 +95,13 @@ pub struct InventoryResolvers;
 impl schema::QueryResolvers for InventoryResolvers {
     /// Through this request's product loader, so `_entities` and `product`
     /// share one batch and cache.
-    fn product(&self, ctx: &Ctx<'_>, args: QueryProductArgs) -> ResolverFuture<Option<Product>> {
-        let loader = ctx.loader::<String, ProductLoader>();
-        Box::pin(async move { loaded_product(loader?.load(args.sku).await?.as_ref()) })
+    async fn product(
+        &self,
+        ctx: &Ctx<'_>,
+        args: QueryProductArgs,
+    ) -> Result<Option<Product>, Error> {
+        let loader = ctx.loader::<String, ProductLoader>()?;
+        loaded_product(loader.load(args.sku).await?.as_ref())
     }
 
     /// An async list (`Config::list_stream`): the stream of its items.
@@ -157,28 +162,32 @@ impl schema::SubscriptionResolvers for InventoryResolvers {
 impl schema::ProductResolvers for InventoryResolvers {
     /// A product's warehouse, batched per level by the warehouse loader;
     /// the parent carries the warehouse code (`Config::extra_field`).
-    fn warehouse(&self, ctx: &Ctx<'_>, parent: ProductRef<'_>) -> ResolverFuture<Warehouse> {
+    fn warehouse<'a>(
+        &'a self,
+        ctx: &Ctx<'_>,
+        parent: ProductRef<'_>,
+    ) -> impl Future<Output = Result<Warehouse, Error>> + Send + use<'a> {
         let loader = ctx.loader::<String, WarehouseLoader>();
         let code = parent.warehouse_code().map(str::to_owned);
-        Box::pin(async move {
+        async move {
             let code = code?;
             let warehouse = loader?.load(code.clone()).await?;
             let warehouse = warehouse
                 .ok_or_else(|| Error::internal_message(format!("warehouse {code} is missing")))?;
             Warehouse::from_value(&warehouse)
-        })
+        }
     }
 }
 
 impl schema::ProductEntity for InventoryResolvers {
     /// `Product` entities by SKU, through the product loader.
-    fn resolve_reference(
+    async fn resolve_reference(
         &self,
         ctx: &EntityCtx<'_>,
         key: ProductKey,
-    ) -> ResolverFuture<Option<Product>> {
-        let loader = ctx.loader::<String, ProductLoader>();
-        Box::pin(async move { loaded_product(loader?.load(key.sku).await?.as_ref()) })
+    ) -> Result<Option<Product>, Error> {
+        let loader = ctx.loader::<String, ProductLoader>()?;
+        loaded_product(loader.load(key.sku).await?.as_ref())
     }
 }
 

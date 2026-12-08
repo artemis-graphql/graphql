@@ -19,11 +19,10 @@
 )]
 
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 use artemis_server::{
-    Ctx, EntityCtx, Error, FromValue, FromValueRef, IntoValue, OrderedMap, Registration,
-    Representation, ServerBuilder, Value, codes, input_field, input_object,
+    AsyncEntityResolver, Ctx, EntityCtx, Error, FromValue, FromValueRef, IntoValue, OrderedMap,
+    Registration, Representation, ServerBuilder, Value, codes, input_field, input_object,
 };
 
 // ----------------------------------------------------------------------
@@ -412,9 +411,6 @@ impl QueryMediaArgs {
 // Resolver traits and registration
 // ----------------------------------------------------------------------
 
-/// The future an async resolver method returns: boxed, `Send` and `'static`, so it cannot borrow `self` or the context — take what it needs (arguments, `ctx.loader()`, `ctx.data_arc()`) before the `async move` block, and return `Box::pin(async move { .. })`.
-pub type ResolverFuture<T> = Pin<Box<dyn Future<Output = Result<T, Error>> + Send + 'static>>;
-
 /// Resolvers of `Account`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait AccountResolvers {
     /// Resolves `Account.score: Int`.
@@ -440,7 +436,11 @@ pub trait AccountEntity {
 /// The reference resolver of entity `Book`: resolves `_entities` representations of it by key. Return `None` for an entity that does not exist.
 pub trait BookEntity {
     /// Resolve the entity with this key.
-    fn resolve_reference(&self, ctx: &EntityCtx<'_>, key: BookKey) -> ResolverFuture<Option<Book>>;
+    fn resolve_reference(
+        &self,
+        ctx: &EntityCtx<'_>,
+        key: BookKey,
+    ) -> impl Future<Output = Result<Option<Book>, Error>> + Send;
 }
 
 /// The reference resolver of entity `Media`: resolves `_entities` representations of it by key. Return `None` for an entity that does not exist.
@@ -575,8 +575,20 @@ pub fn register_book_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> Ser
 where
     R: BookEntity + Send + Sync + 'static,
 {
-    builder.try_entity_fn_async("Book", move |ctx, representation| {
-        Ok(resolvers.resolve_reference(&ctx, BookKey::from_representation(&representation)?))
+    builder.async_entity("Book", {
+        struct __Handler<__R>(Arc<__R>);
+        impl<__R: BookEntity + Send + Sync + 'static> AsyncEntityResolver for __Handler<__R> {
+            type Output = Option<Book>;
+            async fn resolve(
+                &self,
+                ctx: &EntityCtx<'_>,
+                representation: Representation,
+            ) -> Result<Option<Book>, Error> {
+                let key = BookKey::from_representation(&representation)?;
+                self.0.resolve_reference(ctx, key).await
+            }
+        }
+        __Handler(resolvers)
     })
 }
 

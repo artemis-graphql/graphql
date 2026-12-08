@@ -4,6 +4,8 @@
 //! and `@oneOf` inputs convert, recursive and nested-list types round-trip,
 //! keyword names work, and entities resolve by every key form.
 
+#![allow(clippy::unused_async_trait_impl)]
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -23,8 +25,8 @@ mod federation;
 use behaviour::{
     Choice, EchoInput, EchoOutput, Kind, MutationRenameArgs, Named, Node, Person, PersonPostsArgs,
     PersonRef, QueryEchoArgs, QueryKindArgs, QueryMatrixArgs, QueryNumbersArgs, QueryPickArgs,
-    QueryRawArgs, QuerySearchArgs, QueryTreeArgs, QueryTypeArgs, ResolverFuture, Robot,
-    SearchResult, SubscriptionGreetingsArgs, SubscriptionPersonArgs, Tree,
+    QueryRawArgs, QuerySearchArgs, QueryTreeArgs, QueryTypeArgs, Robot, SearchResult,
+    SubscriptionGreetingsArgs, SubscriptionPersonArgs, Tree,
 };
 
 fn run(server: &Server, request: Request) -> String {
@@ -115,12 +117,10 @@ impl behaviour::QueryResolvers for App {
     }
 
     /// An async list set up asynchronously.
-    fn people(&self, _: &Ctx<'_>) -> ResolverFuture<EventStream<Person>> {
-        Box::pin(async move {
-            let people: EventStream<Person> =
-                Box::pin(artemis_server::stream::iter([Ok(ada()), Ok(ada())]));
-            Ok(people)
-        })
+    async fn people(&self, _: &Ctx<'_>) -> Result<EventStream<Person>, Error> {
+        let people: EventStream<Person> =
+            Box::pin(artemis_server::stream::iter([Ok(ada()), Ok(ada())]));
+        Ok(people)
     }
 
     fn search(&self, _: &Ctx<'_>, args: QuerySearchArgs) -> Result<Vec<SearchResult>, Error> {
@@ -133,8 +133,8 @@ impl behaviour::QueryResolvers for App {
             .collect())
     }
 
-    fn nodes(&self, _: &Ctx<'_>) -> ResolverFuture<Vec<Node>> {
-        Box::pin(async { Ok(vec![Node::from(r2()), ada().into()]) })
+    async fn nodes(&self, _: &Ctx<'_>) -> Result<Vec<Node>, Error> {
+        Ok(vec![Node::from(r2()), ada().into()])
     }
 
     fn named(&self, _: &Ctx<'_>) -> Result<Option<Named>, Error> {
@@ -243,31 +243,27 @@ impl behaviour::SubscriptionResolvers for App {
         Ok(Box::pin(artemis_server::stream::iter([Ok(ada())])))
     }
 
-    fn names_event(&self, _: &Ctx<'_>, event: Person) -> ResolverFuture<String> {
-        Box::pin(async move { Ok(event.name.to_uppercase()) })
+    async fn names_event(&self, _: &Ctx<'_>, event: Person) -> Result<String, Error> {
+        Ok(event.name.to_uppercase())
     }
 }
 
 impl behaviour::PersonResolvers for App {
-    /// An async list with the typed parent (read before the future) and
-    /// arguments.
-    fn posts(
+    /// An async list with the typed parent and arguments.
+    async fn posts(
         &self,
         _: &Ctx<'_>,
         parent: PersonRef<'_>,
         args: PersonPostsArgs,
-    ) -> ResolverFuture<EventStream<Option<String>>> {
-        let name = parent.name().map(str::to_owned);
-        Box::pin(async move {
-            let name = name?;
-            let first = usize::try_from(args.first.unwrap_or(3)).unwrap_or(0);
-            let posts: Vec<Result<Option<String>, Error>> = (1..=3)
-                .map(|i| Ok((i != 2).then(|| format!("{name} #{i}"))))
-                .take(first)
-                .collect();
-            let posts: EventStream<Option<String>> = Box::pin(artemis_server::stream::iter(posts));
-            Ok(posts)
-        })
+    ) -> Result<EventStream<Option<String>>, Error> {
+        let name = parent.name()?;
+        let first = usize::try_from(args.first.unwrap_or(3)).unwrap_or(0);
+        let posts: Vec<Result<Option<String>, Error>> = (1..=3)
+            .map(|i| Ok((i != 2).then(|| format!("{name} #{i}"))))
+            .take(first)
+            .collect();
+        let posts: EventStream<Option<String>> = Box::pin(artemis_server::stream::iter(posts));
+        Ok(posts)
     }
 
     /// The typed borrowed parent view: reads fields on demand from the parent value.
@@ -303,8 +299,8 @@ impl behaviour::QueryResolvers for Shared {
     fn search(&self, ctx: &Ctx<'_>, args: QuerySearchArgs) -> Result<Vec<SearchResult>, Error> {
         self.0.search(ctx, args)
     }
-    fn nodes(&self, ctx: &Ctx<'_>) -> ResolverFuture<Vec<Node>> {
-        self.0.nodes(ctx)
+    async fn nodes(&self, ctx: &Ctx<'_>) -> Result<Vec<Node>, Error> {
+        self.0.nodes(ctx).await
     }
     fn named(&self, ctx: &Ctx<'_>) -> Result<Option<Named>, Error> {
         self.0.named(ctx)
@@ -333,8 +329,8 @@ impl behaviour::QueryResolvers for Shared {
     fn numbers(&self, ctx: &Ctx<'_>, args: QueryNumbersArgs) -> Result<EventStream<i32>, Error> {
         self.0.numbers(ctx, args)
     }
-    fn people(&self, ctx: &Ctx<'_>) -> ResolverFuture<EventStream<Person>> {
-        self.0.people(ctx)
+    async fn people(&self, ctx: &Ctx<'_>) -> Result<EventStream<Person>, Error> {
+        self.0.people(ctx).await
     }
 }
 
@@ -374,8 +370,8 @@ impl behaviour::SubscriptionResolvers for Shared {
         self.0.names(ctx)
     }
 
-    fn names_event(&self, ctx: &Ctx<'_>, event: Person) -> ResolverFuture<String> {
-        self.0.names_event(ctx, event)
+    async fn names_event(&self, ctx: &Ctx<'_>, event: Person) -> Result<String, Error> {
+        self.0.names_event(ctx, event).await
     }
 }
 
@@ -383,13 +379,13 @@ impl behaviour::PersonResolvers for Shared {
     fn friend(&self, ctx: &Ctx<'_>, parent: PersonRef<'_>) -> Result<Option<Person>, Error> {
         self.0.friend(ctx, parent)
     }
-    fn posts(
+    async fn posts(
         &self,
         ctx: &Ctx<'_>,
         parent: PersonRef<'_>,
         args: PersonPostsArgs,
-    ) -> ResolverFuture<EventStream<Option<String>>> {
-        self.0.posts(ctx, parent, args)
+    ) -> Result<EventStream<Option<String>>, Error> {
+        self.0.posts(ctx, parent, args).await
     }
 }
 
@@ -730,13 +726,13 @@ impl federation::AccountResolvers for Subgraph {
 }
 
 impl federation::BookEntity for Subgraph {
-    fn resolve_reference(
+    async fn resolve_reference(
         &self,
         _: &EntityCtx<'_>,
         key: federation::BookKey,
-    ) -> federation::ResolverFuture<Option<federation::Book>> {
+    ) -> Result<Option<federation::Book>, Error> {
         self.books.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async move { Ok((key.id != "missing").then(|| book(&key.id))) })
+        Ok((key.id != "missing").then(|| book(&key.id)))
     }
 }
 

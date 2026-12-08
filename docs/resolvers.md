@@ -176,12 +176,27 @@ use artemis_codegenerator::{Config, Generator};
 
 let code = Generator::new()
     .schema_str("books.graphql", "type Query { book(id: ID!): Book } type Book { id: ID! title: String! }")
-    .config(Config::new())
+    .config(Config::new().resolve_async("Query.book"))
     .render()
     .unwrap();
 assert!(code.contains("pub trait QueryResolvers"));
 assert!(code.contains("pub struct QueryBookArgs"));
+assert!(code.contains("-> impl Future<Output = Result<Option<Book>, Error>> + Send;"));
 ```
+
+Async resolvers are configured with `Config::resolve_async`,
+`Config::entity_async`, `Config::list_stream_async`, and
+`Config::subscription_event_async`:
+
+- Root fields (`Query`, `Mutation`, `Subscription`), federation entities, and
+  async list streams return `impl Future<Output = Result<T, Error>> + Send` and
+  are implemented as plain `async fn` borrowing `&self` and `&Ctx<'_>` (or
+  `&EntityCtx<'_>`) directly across `.await`.
+- Non-root object field resolvers return
+  `impl Future<Output = Result<T, Error>> + Send + use<'a, Self>` so they stay
+  on the executor's zero-clone detached fast path without cloning each parent
+  object; extract fields from `ctx` and `{Type}Ref<'_>` before `async move`
+  (`&self` can still be borrowed across `.await`, and no `Box::pin` is needed).
 
 In a real crate, `build.rs` calls `generate()`, and the crate includes
 `$OUT_DIR/artemis_schema.rs`. See `examples/subgraph-codegen` (its

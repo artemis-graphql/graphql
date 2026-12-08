@@ -20,12 +20,15 @@ pub(crate) enum Rt {
     Send,
     Sync,
     Future,
-    Pin,
     Arc,
     Value,
     Error,
     Ctx,
     EntityCtx,
+    AsyncResolver,
+    DetachedAsyncResolver,
+    AsyncStreamResolver,
+    AsyncEntityResolver,
     FromValue,
     FromValueRef,
     IntoValue,
@@ -44,7 +47,7 @@ pub(crate) enum Rt {
 }
 
 impl Rt {
-    const ALL: [Self; 29] = [
+    const ALL: [Self; 32] = [
         Self::Option,
         Self::Vec,
         Self::String,
@@ -53,12 +56,15 @@ impl Rt {
         Self::Send,
         Self::Sync,
         Self::Future,
-        Self::Pin,
         Self::Arc,
         Self::Value,
         Self::Error,
         Self::Ctx,
         Self::EntityCtx,
+        Self::AsyncResolver,
+        Self::DetachedAsyncResolver,
+        Self::AsyncStreamResolver,
+        Self::AsyncEntityResolver,
         Self::FromValue,
         Self::FromValueRef,
         Self::IntoValue,
@@ -88,12 +94,27 @@ impl Rt {
             Self::Send => ("Send", "::core::marker::Send", false),
             Self::Sync => ("Sync", "::core::marker::Sync", false),
             Self::Future => ("Future", "::std::future::Future", true),
-            Self::Pin => ("Pin", "::std::pin::Pin", true),
             Self::Arc => ("Arc", "::std::sync::Arc", true),
             Self::Value => ("Value", "::artemis_server::Value", true),
             Self::Error => ("Error", "::artemis_server::Error", true),
             Self::Ctx => ("Ctx", "::artemis_server::Ctx", true),
             Self::EntityCtx => ("EntityCtx", "::artemis_server::EntityCtx", true),
+            Self::AsyncResolver => ("AsyncResolver", "::artemis_server::AsyncResolver", true),
+            Self::DetachedAsyncResolver => (
+                "DetachedAsyncResolver",
+                "::artemis_server::DetachedAsyncResolver",
+                true,
+            ),
+            Self::AsyncStreamResolver => (
+                "AsyncStreamResolver",
+                "::artemis_server::AsyncStreamResolver",
+                true,
+            ),
+            Self::AsyncEntityResolver => (
+                "AsyncEntityResolver",
+                "::artemis_server::AsyncEntityResolver",
+                true,
+            ),
             Self::FromValue => ("FromValue", "::artemis_server::FromValue", true),
             Self::FromValueRef => ("FromValueRef", "::artemis_server::FromValueRef", true),
             Self::IntoValue => ("IntoValue", "::artemis_server::IntoValue", true),
@@ -125,18 +146,18 @@ impl Rt {
 /// code used so only those are imported.
 #[derive(Debug)]
 pub(crate) struct Paths {
-    qualified: u32,
-    used: Cell<u32>,
+    qualified: u64,
+    used: Cell<u64>,
 }
 
 impl Paths {
     /// Short names unless `taken` (the generated type and function names)
     /// contains them.
     pub(crate) fn new(taken: impl Fn(&str) -> bool) -> Self {
-        let mut qualified = 0u32;
+        let mut qualified = 0u64;
         for rt in Rt::ALL {
             if taken(rt.spec().0) {
-                qualified |= 1 << (rt as usize);
+                qualified |= 1u64 << (rt as usize);
             }
         }
         Self {
@@ -147,7 +168,7 @@ impl Paths {
 
     /// The name to write for `rt` (and record that it is used).
     pub(crate) fn get(&self, rt: Rt) -> &'static str {
-        let bit = 1u32 << (rt as usize);
+        let bit = 1u64 << (rt as usize);
         self.used.set(self.used.get() | bit);
         let (short, full, _) = rt.spec();
         if self.qualified & bit != 0 {
@@ -160,11 +181,11 @@ impl Paths {
     /// Record that `rt` will be used by the emitter.
     #[inline]
     pub(crate) fn mark(&self, rt: Rt) {
-        self.used.set(self.used.get() | (1u32 << (rt as usize)));
+        self.used.set(self.used.get() | (1u64 << (rt as usize)));
     }
 
     #[cfg(debug_assertions)]
-    pub(crate) fn used_bits(&self) -> u32 {
+    pub(crate) fn used_bits(&self) -> u64 {
         self.used.get()
     }
 
@@ -174,7 +195,7 @@ impl Paths {
         let mut server = BTreeSet::new();
         let mut std = Vec::new();
         for rt in Rt::ALL {
-            let bit = 1u32 << (rt as usize);
+            let bit = 1u64 << (rt as usize);
             let (short, full, import) = rt.spec();
             if used & bit == 0 || !import {
                 continue;

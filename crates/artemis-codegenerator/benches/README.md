@@ -15,9 +15,9 @@ byte-identical responses without errors for every workload.
 
 ## What the runtime comparison measures
 
-Both sides make the same builder calls (`resolver`, `resolver_async` /
-`try_resolver_async`, `entity_fn_async` / `try_entity_fn_async`,
-`list_stream`, `list_stream_async`) over
+Both sides make the same builder calls (hand-written closures vs the
+generated traits' `async_resolver`, `detached_async_resolver`,
+`async_entity`, `list_stream`, `async_list_stream`) over
 the same typed store and dataloaders; the generated side is the
 checked-in `tests/snapshots/bench_runtime.rs`. The difference is the
 typed layer:
@@ -28,19 +28,22 @@ typed layer:
   zero allocations, decoding primitives/enums in place, and avoiding
   decoding unused fields (or `TryFrom<{Type}Ref<'_>>` when the full
   owned struct is needed).
-- **Boxed async futures.** An async method returns `ResolverFuture<T>`,
-  a `Pin<Box<dyn Future>>` (see the crate docs for why): +1 allocation
-  per async call, while `try_resolver_async` / `try_entity_fn_async`
-  avoid an extra wrapper future around fallible sync setup.
+- **Unboxed async futures.** Async trait methods return
+  `impl Future<Output = Result<T, Error>> + Send` (or `+ use<'a, Self>`
+  for detached non-root field resolvers) instead of a boxed trait object,
+  so generated async resolvers add zero future-boxing allocations over
+  hand-written registrations (0 Δ allocs on `dataloader fields (async)`,
+  `parent-heavy list (async)` and `async root + loader`, and −50 allocs on
+  `_entities (50, loader)`).
 - **Arguments and results** decode and encode through structs instead of
   raw `Value`s; generated structs build `Value::Object` via
   `Value::object_unique` (skipping per-field duplicate-key scans) and
   apply input defaults directly via `input_field_or_else`.
 - **Boxed item streams.** An async-list method (`Config::list_stream`)
   returns `EventStream<Item>`, a `Pin<Box<dyn Stream>>`: +1 allocation
-  per call (+2 with `list_stream_async`, whose `ResolverFuture` is boxed
-  too), and its items are `Result<Item, Error>` until the server converts
-  them.
+  per call (including `list_stream_async`, whose setup future is now
+  unboxed), and its items are `Result<Item, Error>` until the server
+  converts them.
 
 ## Async lists
 

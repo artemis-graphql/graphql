@@ -4,17 +4,17 @@
 //! dynamic API, and through the traits `artemis-codegenerator` generates
 //! (the checked-in `tests/snapshots/bench_runtime.rs`).
 //!
-//! Both sides make the same builder calls (`resolver`, `resolver_async`,
-//! `entity_fn_async`, `list_stream`, `list_stream_async`) and load through the same dataloaders, so the
-//! difference is what the typed layer costs: decoding arguments and
-//! parents into structs, building structs and converting them to values,
-//! and one boxed future per async resolver call.
+//! Both sides load through the same dataloaders and execute against the
+//! same store, so the difference is what the typed layer costs: decoding
+//! arguments and parents into structs, building structs and converting them
+//! to values, and boxed item streams for async lists.
 
 #![allow(
     dead_code,
     unreachable_pub,
     clippy::missing_panics_doc,
-    clippy::unnecessary_wraps
+    clippy::unnecessary_wraps,
+    clippy::unused_async_trait_impl
 )]
 
 use std::collections::HashMap;
@@ -36,7 +36,7 @@ pub mod generated;
 use generated::{
     Author, Listing, ListingRef, ListingStatus, Product, ProductKey, ProductRef,
     ProductRelatedArgs, QueryListingsArgs, QueryProductArgs, QueryProductStreamArgs,
-    QueryProductsArgs, ResolverFuture,
+    QueryProductsArgs,
 };
 
 pub const SDL: &str = include_str!("../../tests/fixtures/bench_runtime.graphql");
@@ -419,9 +419,13 @@ fn listing(r: &ListingRecord) -> Listing {
 pub struct Generated;
 
 impl generated::QueryResolvers for Generated {
-    fn product(&self, ctx: &Ctx<'_>, args: QueryProductArgs) -> ResolverFuture<Option<Product>> {
-        let loader = ctx.loader::<String, ProductLoader>();
-        Box::pin(async move { Ok(loader?.load(args.id).await?.as_ref().map(product)) })
+    async fn product(
+        &self,
+        ctx: &Ctx<'_>,
+        args: QueryProductArgs,
+    ) -> Result<Option<Product>, Error> {
+        let loader = ctx.loader::<String, ProductLoader>()?;
+        Ok(loader.load(args.id).await?.as_ref().map(product))
     }
 
     fn products(&self, ctx: &Ctx<'_>, args: QueryProductsArgs) -> Result<Vec<Product>, Error> {
@@ -477,10 +481,14 @@ impl generated::ProductResolvers for Generated {
         Ok(label(parent.name()?, i64::from(parent.price()?)))
     }
 
-    fn author(&self, ctx: &Ctx<'_>, parent: ProductRef<'_>) -> ResolverFuture<Author> {
+    fn author<'a>(
+        &'a self,
+        ctx: &Ctx<'_>,
+        parent: ProductRef<'_>,
+    ) -> impl Future<Output = Result<Author, Error>> + Send + use<'a> {
         let loader = ctx.loader::<String, AuthorLoader>();
         let id = parent.author_id().map(str::to_owned);
-        Box::pin(async move {
+        async move {
             let id = id?;
             let author = loader?.load(id.clone()).await?;
             author
@@ -489,27 +497,25 @@ impl generated::ProductResolvers for Generated {
                     name: a.name,
                 })
                 .ok_or_else(|| Error::internal_message(format!("no author {id}")))
-        })
+        }
     }
 
-    fn related(
+    async fn related(
         &self,
         ctx: &Ctx<'_>,
         parent: ProductRef<'_>,
         args: ProductRelatedArgs,
-    ) -> ResolverFuture<EventStream<Product>> {
-        let price = parent.price();
-        let store = ctx.data_arc::<Store>();
-        Box::pin(async move {
-            let first = usize::try_from(args.first.unwrap_or(3)).unwrap_or(0);
-            let items: Vec<Result<Product, Error>> = store?
-                .list(first, Some(i64::from(price?)), None)
-                .into_iter()
-                .map(|r| Ok(product(r)))
-                .collect();
-            let stream: EventStream<Product> = Box::pin(iter(items));
-            Ok(stream)
-        })
+    ) -> Result<EventStream<Product>, Error> {
+        let first = usize::try_from(args.first.unwrap_or(3)).unwrap_or(0);
+        let price = parent.price()?;
+        let store = ctx.try_data::<Store>()?;
+        let items: Vec<Result<Product, Error>> = store
+            .list(first, Some(i64::from(price)), None)
+            .into_iter()
+            .map(|r| Ok(product(r)))
+            .collect();
+        let stream: EventStream<Product> = Box::pin(iter(items));
+        Ok(stream)
     }
 }
 
@@ -522,10 +528,14 @@ impl generated::ListingResolvers for Generated {
         Ok(badge(parent.currency()?, i64::from(parent.price()?)))
     }
 
-    fn author(&self, ctx: &Ctx<'_>, parent: ListingRef<'_>) -> ResolverFuture<Author> {
+    fn author<'a>(
+        &'a self,
+        ctx: &Ctx<'_>,
+        parent: ListingRef<'_>,
+    ) -> impl Future<Output = Result<Author, Error>> + Send + use<'a> {
         let loader = ctx.loader::<String, AuthorLoader>();
         let id = parent.author_id().map(str::to_owned);
-        Box::pin(async move {
+        async move {
             let id = id?;
             let author = loader?.load(id.clone()).await?;
             author
@@ -534,18 +544,18 @@ impl generated::ListingResolvers for Generated {
                     name: a.name,
                 })
                 .ok_or_else(|| Error::internal_message(format!("no author {id}")))
-        })
+        }
     }
 }
 
 impl generated::ProductEntity for Generated {
-    fn resolve_reference(
+    async fn resolve_reference(
         &self,
         ctx: &EntityCtx<'_>,
         key: ProductKey,
-    ) -> ResolverFuture<Option<Product>> {
-        let loader = ctx.loader::<String, ProductLoader>();
-        Box::pin(async move { Ok(loader?.load(key.id).await?.as_ref().map(product)) })
+    ) -> Result<Option<Product>, Error> {
+        let loader = ctx.loader::<String, ProductLoader>()?;
+        Ok(loader.load(key.id).await?.as_ref().map(product))
     }
 }
 

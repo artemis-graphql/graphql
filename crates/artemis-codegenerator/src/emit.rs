@@ -38,6 +38,13 @@ pub(crate) const ALLOWED_LINTS: &[&str] = &[
 const SECTION_RULE: &str =
     "// ----------------------------------------------------------------------";
 
+#[derive(Clone, Copy)]
+enum AsyncMode {
+    Sync,
+    Borrowing,
+    Detached,
+}
+
 /// How the generated source is wrapped.
 #[derive(Debug, Clone)]
 pub(crate) struct Frame<'a> {
@@ -215,30 +222,35 @@ fn premark_paths(plan: &Plan<'_>) {
         p.mark(Rt::Error);
     }
 
-    let mut any_async = false;
     if !plan.traits.is_empty() {
         p.mark(Rt::Arc);
         for t in &plan.traits {
             match &t.kind {
-                TraitKind::Fields { methods, .. } => {
+                TraitKind::Fields {
+                    parent, methods, ..
+                } => {
                     for m in plan.methods(*methods) {
                         p.mark(Rt::Ctx);
+                        p.mark(Rt::Result);
+                        p.mark(Rt::Error);
                         if m.subscription || m.stream {
                             p.mark(Rt::EventStream);
                         }
                         if m.is_async {
-                            any_async = true;
-                        } else {
-                            p.mark(Rt::Result);
-                            p.mark(Rt::Error);
+                            p.mark(Rt::Future);
+                            if m.subscription || m.stream {
+                                p.mark(Rt::AsyncStreamResolver);
+                            } else if parent.is_some() {
+                                p.mark(Rt::DetachedAsyncResolver);
+                            } else {
+                                p.mark(Rt::AsyncResolver);
+                            }
                         }
                         if let Some(e) = m.event {
                             p.mark(Rt::FromValue);
                             if e.is_async {
-                                any_async = true;
-                            } else {
-                                p.mark(Rt::Result);
-                                p.mark(Rt::Error);
+                                p.mark(Rt::Future);
+                                p.mark(Rt::AsyncResolver);
                             }
                         }
                     }
@@ -249,25 +261,18 @@ fn premark_paths(plan: &Plan<'_>) {
                     ..
                 } => {
                     p.mark(Rt::EntityCtx);
-                    if *representation {
+                    p.mark(Rt::Result);
+                    p.mark(Rt::Error);
+                    if *representation || *is_async {
                         p.mark(Rt::Representation);
                     }
                     if *is_async {
-                        any_async = true;
-                    } else {
-                        p.mark(Rt::Result);
-                        p.mark(Rt::Error);
+                        p.mark(Rt::Future);
+                        p.mark(Rt::AsyncEntityResolver);
                     }
                 }
             }
         }
-    }
-    if any_async {
-        p.mark(Rt::Pin);
-        p.mark(Rt::Box);
-        p.mark(Rt::Future);
-        p.mark(Rt::Result);
-        p.mark(Rt::Error);
     }
     if any_value_default {
         p.mark(Rt::OrderedMap);
@@ -1929,18 +1934,31 @@ impl Emitter<'_> {
     // Traits and registration
     // ------------------------------------------------------------------
 
-    fn write_return_ty(&self, ty: &str, is_async: bool, out: &mut String) {
-        if is_async {
-            out.push_str("ResolverFuture<");
-            out.push_str(ty);
-            out.push('>');
-        } else {
-            out.push_str(self.rt(Rt::Result));
-            out.push('<');
-            out.push_str(ty);
-            out.push_str(", ");
-            out.push_str(self.rt(Rt::Error));
-            out.push('>');
+    fn write_return_ty(&self, ty: &str, mode: AsyncMode, out: &mut String) {
+        match mode {
+            AsyncMode::Sync => {
+                out.push_str(self.rt(Rt::Result));
+                out.push('<');
+                out.push_str(ty);
+                out.push_str(", ");
+                out.push_str(self.rt(Rt::Error));
+                out.push('>');
+            }
+            AsyncMode::Borrowing | AsyncMode::Detached => {
+                out.push_str("impl ");
+                out.push_str(self.rt(Rt::Future));
+                out.push_str("<Output = ");
+                out.push_str(self.rt(Rt::Result));
+                out.push('<');
+                out.push_str(ty);
+                out.push_str(", ");
+                out.push_str(self.rt(Rt::Error));
+                out.push_str(">> + ");
+                out.push_str(self.rt(Rt::Send));
+                if matches!(mode, AsyncMode::Detached) {
+                    out.push_str(" + use<'a, Self>");
+                }
+            }
         }
     }
 
@@ -1949,6 +1967,14 @@ impl Emitter<'_> {
         let ctx_rt = self.rt(Rt::Ctx);
         let m_rust = self.s(m.rust);
         let m_ret = self.s(m.ret);
+        let mode = if !m.is_async {
+            AsyncMode::Sync
+        } else if !m.subscription && !m.stream && parent.is_some() {
+            AsyncMode::Detached
+        } else {
+            AsyncMode::Borrowing
+        };
+        let detached = matches!(mode, AsyncMode::Detached);
         self.scratch.clear();
         if m.subscription {
             let item = m.event.map_or(m_ret, |e| e.ty);
@@ -1960,7 +1986,7 @@ impl Emitter<'_> {
             self.scratch2.push('>');
             let ev = std::mem::take(&mut self.scratch2);
             let mut ret = std::mem::take(&mut self.scratch);
-            self.write_return_ty(&ev, m.is_async, &mut ret);
+            self.write_return_ty(&ev, mode, &mut ret);
             self.scratch = ret;
             self.scratch2 = ev;
         } else if m.stream {
@@ -1972,17 +1998,21 @@ impl Emitter<'_> {
             self.scratch2.push('>');
             let items = std::mem::take(&mut self.scratch2);
             let mut ret = std::mem::take(&mut self.scratch);
-            self.write_return_ty(&items, m.is_async, &mut ret);
+            self.write_return_ty(&items, mode, &mut ret);
             self.scratch = ret;
             self.scratch2 = items;
         } else {
             let mut ret = std::mem::take(&mut self.scratch);
-            self.write_return_ty(m_ret, m.is_async, &mut ret);
+            self.write_return_ty(m_ret, mode, &mut ret);
             self.scratch = ret;
         }
 
-        let mut len =
-            "fn ".len() + m_rust.len() + "(&self, ctx: &".len() + ctx_rt.len() + "<'_>".len();
+        let self_part = if detached {
+            "<'a>(&'a self, ctx: &"
+        } else {
+            "(&self, ctx: &"
+        };
+        let mut len = "fn ".len() + m_rust.len() + self_part.len() + ctx_rt.len() + "<'_>".len();
         if let Some(p) = parent {
             len += ", parent: ".len()
                 + match p {
@@ -1999,7 +2029,7 @@ impl Emitter<'_> {
             c.begin_line();
             c.push("fn ");
             c.push(m_rust);
-            c.push("(&self, ctx: &");
+            c.push(self_part);
             c.push(ctx_rt);
             c.push("<'_>");
             if let Some(p) = parent {
@@ -2024,9 +2054,13 @@ impl Emitter<'_> {
             c.begin_line();
             c.push("fn ");
             c.push(m_rust);
-            c.push_char('(');
+            if detached {
+                c.push("<'a>(");
+            } else {
+                c.push_char('(');
+            }
             c.end_open();
-            c.line("&self,");
+            c.line(if detached { "&'a self," } else { "&self," });
             c.begin_line();
             c.push("ctx: &");
             c.push(ctx_rt);
@@ -2068,9 +2102,14 @@ impl Emitter<'_> {
         let ctx_rt = self.rt(Rt::Ctx);
         let e_rust = self.s(e.rust);
         let m_ret = self.s(m.ret);
+        let mode = if e.is_async {
+            AsyncMode::Borrowing
+        } else {
+            AsyncMode::Sync
+        };
         let mut ret = std::mem::take(&mut self.scratch);
         ret.clear();
-        self.write_return_ty(m_ret, e.is_async, &mut ret);
+        self.write_return_ty(m_ret, mode, &mut ret);
         self.scratch = ret;
 
         let mut len = "fn ".len()
@@ -2133,33 +2172,7 @@ impl Emitter<'_> {
         }
     }
 
-    fn any_async(&self) -> bool {
-        self.plan.traits.iter().any(|t| match &t.kind {
-            TraitKind::Fields { methods, .. } => self
-                .plan
-                .methods(*methods)
-                .iter()
-                .any(|m| m.is_async || m.event.is_some_and(|e| e.is_async)),
-            TraitKind::Entity { is_async, .. } => *is_async,
-        })
-    }
-
     fn resolvers(&mut self, c: &mut Code) {
-        if self.any_async() {
-            c.blank();
-            c.line(
-                "/// The future an async resolver method returns: boxed, `Send` and `'static`, so it cannot borrow `self` or the context — take what it needs (arguments, `ctx.loader()`, `ctx.data_arc()`) before the `async move` block, and return `Box::pin(async move { .. })`.",
-            );
-            c.line_fmt(format_args!(
-                "pub type ResolverFuture<T> = {}<{}<dyn {}<Output = {}<T, {}>> + {} + 'static>>;",
-                self.rt(Rt::Pin),
-                self.rt(Rt::Box),
-                self.rt(Rt::Future),
-                self.rt(Rt::Result),
-                self.rt(Rt::Error),
-                self.rt(Rt::Send)
-            ));
-        }
         for t in &self.plan.traits {
             self.trait_item(c, t);
         }
@@ -2301,9 +2314,14 @@ impl Emitter<'_> {
                 } else {
                     None
                 };
+                let mode = if *is_async {
+                    AsyncMode::Borrowing
+                } else {
+                    AsyncMode::Sync
+                };
                 let mut ret_buf = std::mem::take(&mut self.scratch);
                 ret_buf.clear();
-                self.write_return_ty(ret_str, *is_async, &mut ret_buf);
+                self.write_return_ty(ret_str, mode, &mut ret_buf);
                 self.scratch = ret_buf;
 
                 let mut len = "fn resolve_reference(&self, ctx: &".len()
@@ -2676,154 +2694,195 @@ impl Emitter<'_> {
             } => {
                 let methods = self.plan.methods(*methods);
                 if methods.len() == 1 && methods[0].event.is_none() {
-                    self.register_method(c, t.type_name, *parent, &methods[0], true, true);
+                    self.register_method(c, t.type_name, t_rust, *parent, &methods[0], true, true);
                 } else {
                     c.line("builder");
                     c.indent();
                     for (i, m) in methods.iter().enumerate() {
                         let last = i + 1 == methods.len();
-                        self.register_method(c, t.type_name, *parent, m, false, last);
+                        self.register_method(c, t.type_name, t_rust, *parent, m, false, last);
                     }
                     c.dedent();
                 }
             }
             TraitKind::Entity {
                 key,
+                ret,
                 is_async,
                 representation,
-                ..
             } => {
                 let key_str = self.s(*key);
-                let call = if *is_async {
-                    "try_entity_fn_async"
-                } else {
-                    "entity_fn"
-                };
-                c.begin_line();
-                c.push("builder.");
-                c.push(call);
-                c.push_char('(');
-                c.push_lit(t.type_name);
-                c.push(", move |ctx, representation| {");
-                c.end_open();
-                if *representation {
+                if *is_async {
+                    let ret_str = self.s(*ret);
+                    let entity_ctx = self.rt(Rt::EntityCtx);
+                    let repr_rt = self.rt(Rt::Representation);
+                    let res_rt = self.rt(Rt::Result);
+                    let err_rt = self.rt(Rt::Error);
+                    let send = self.rt(Rt::Send);
+                    let sync = self.rt(Rt::Sync);
+                    let handler_trait = self.rt(Rt::AsyncEntityResolver);
                     c.begin_line();
-                    c.push("let key = ");
-                    c.push(key_str);
-                    c.push("::from_representation(&representation)?;");
-                    c.end_line();
-                    if *is_async {
-                        c.line("Ok(resolvers.resolve_reference(&ctx, key, representation))");
+                    c.push("builder.async_entity(");
+                    c.push_lit(t.type_name);
+                    c.push(", {");
+                    c.end_open();
+                    c.line_fmt(format_args!("struct __Handler<__R>({arc}<__R>);"));
+                    c.line_fmt(format_args!(
+                        "impl<__R: {t_rust} + {send} + {sync} + 'static> {handler_trait} for __Handler<__R> {{"
+                    ));
+                    c.indent();
+                    c.line_fmt(format_args!("type Output = {ret_str};"));
+                    c.open("async fn resolve(");
+                    c.line("&self,");
+                    c.line_fmt(format_args!("ctx: &{entity_ctx}<'_>,"));
+                    c.line_fmt(format_args!("representation: {repr_rt},"));
+                    c.dedent();
+                    c.open_fmt(format_args!(") -> {res_rt}<{ret_str}, {err_rt}> {{"));
+                    c.line_fmt(format_args!(
+                        "let key = {key_str}::from_representation(&representation)?;"
+                    ));
+                    if *representation {
+                        c.line("self.0.resolve_reference(ctx, key, representation).await");
                     } else {
-                        c.line("resolvers.resolve_reference(&ctx, key, representation)");
+                        c.line("self.0.resolve_reference(ctx, key).await");
                     }
+                    c.close("}");
+                    c.close("}");
+                    c.line("__Handler(resolvers)");
+                    c.close("})");
                 } else {
-                    let invoke_len = (if *is_async { "Ok()".len() } else { 0 })
-                        + "resolvers.resolve_reference(&ctx, ".len()
-                        + key_str.len()
-                        + "::from_representation(&representation)?)".len();
-                    if c.fits_len(invoke_len) {
-                        c.begin_line();
-                        if *is_async {
-                            c.push("Ok(");
-                        }
-                        c.push("resolvers.resolve_reference(&ctx, ");
-                        c.push(key_str);
-                        c.push("::from_representation(&representation)?)");
-                        if *is_async {
-                            c.push_char(')');
-                        }
-                        c.end_line();
-                    } else {
+                    c.begin_line();
+                    c.push("builder.entity_fn(");
+                    c.push_lit(t.type_name);
+                    c.push(", move |ctx, representation| {");
+                    c.end_open();
+                    if *representation {
                         c.begin_line();
                         c.push("let key = ");
                         c.push(key_str);
                         c.push("::from_representation(&representation)?;");
                         c.end_line();
-                        if *is_async {
-                            c.line("Ok(resolvers.resolve_reference(&ctx, key))");
+                        c.line("resolvers.resolve_reference(&ctx, key, representation)");
+                    } else {
+                        let invoke_len = "resolvers.resolve_reference(&ctx, ".len()
+                            + key_str.len()
+                            + "::from_representation(&representation)?)".len();
+                        if c.fits_len(invoke_len) {
+                            c.begin_line();
+                            c.push("resolvers.resolve_reference(&ctx, ");
+                            c.push(key_str);
+                            c.push("::from_representation(&representation)?)");
+                            c.end_line();
                         } else {
+                            c.begin_line();
+                            c.push("let key = ");
+                            c.push(key_str);
+                            c.push("::from_representation(&representation)?;");
+                            c.end_line();
                             c.line("resolvers.resolve_reference(&ctx, key)");
                         }
                     }
+                    c.close("})");
                 }
-                c.close("})");
             }
         }
         c.close("}");
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn register_method(
         &mut self,
         c: &mut Code,
         type_name: &str,
+        trait_rust: &str,
         parent: Option<ParentParam>,
         m: &Method<'_>,
         sole: bool,
         last: bool,
     ) {
         if let Some(e) = m.event {
-            self.register_call(c, type_name, parent, m, false, false);
-            self.register_event(c, m, e, last);
+            self.register_call(c, type_name, trait_rust, parent, m, false, false);
+            self.register_event(c, trait_rust, m, e, last);
         } else {
-            self.register_call(c, type_name, parent, m, sole, last);
+            self.register_call(c, type_name, trait_rust, parent, m, sole, last);
         }
     }
 
-    /// `.subscription_event(field, ..)` (or `_async`) for `m`'s event step.
-    fn register_event(&self, c: &mut Code, m: &Method<'_>, e: EventMethod<'_>, last: bool) {
-        let call = if e.is_async {
-            "subscription_event_async"
-        } else {
-            "subscription_event"
-        };
+    /// `.subscription_event(field, ..)` or `.async_subscription_event(field, ..)` for `m`'s event step.
+    fn register_event(
+        &self,
+        c: &mut Code,
+        trait_rust: &str,
+        m: &Method<'_>,
+        e: EventMethod<'_>,
+        last: bool,
+    ) {
         let from_value = self.rt(Rt::FromValue);
         let e_rust = self.s(e.rust);
-        let body = |c: &mut Code| {
-            if e.is_async {
-                if let Some(args_sym) = m.args {
-                    c.line_fmt(format_args!(
-                        "let args = {}::from_ctx(&ctx);",
-                        self.s(args_sym)
-                    ));
-                    c.line_fmt(format_args!(
-                        "let event = <{} as {from_value}>::from_value(ctx.parent());",
-                        e.ty
-                    ));
-                    c.line_fmt(format_args!(
-                        "let call = event.and_then(|event| Ok(resolvers.{e_rust}(&ctx, event, args?)));"
-                    ));
-                } else {
-                    c.line_fmt(format_args!(
-                        "let event = <{} as {from_value}>::from_value(ctx.parent());",
-                        e.ty
-                    ));
-                    c.line_fmt(format_args!(
-                        "let call = event.map(|event| resolvers.{e_rust}(&ctx, event));"
-                    ));
-                }
-                c.line("async move { call?.await }");
-            } else {
+        let arc = self.rt(Rt::Arc);
+        if e.is_async {
+            let m_ret = self.s(m.ret);
+            let ctx_rt = self.rt(Rt::Ctx);
+            let res_rt = self.rt(Rt::Result);
+            let err_rt = self.rt(Rt::Error);
+            let send = self.rt(Rt::Send);
+            let sync = self.rt(Rt::Sync);
+            let handler_trait = self.rt(Rt::AsyncResolver);
+            c.begin_line();
+            c.push(".async_subscription_event(");
+            c.push_lit(m.field);
+            c.push(", {");
+            c.end_open();
+            c.line_fmt(format_args!("struct __Handler<__R>({arc}<__R>);"));
+            c.line_fmt(format_args!(
+                "impl<__R: {trait_rust} + {send} + {sync} + 'static> {handler_trait} for __Handler<__R> {{"
+            ));
+            c.indent();
+            c.line_fmt(format_args!("type Output = {m_ret};"));
+            c.open_fmt(format_args!(
+                "async fn resolve(&self, ctx: &{ctx_rt}<'_>) -> {res_rt}<{m_ret}, {err_rt}> {{"
+            ));
+            c.line_fmt(format_args!(
+                "let event = <{} as {from_value}>::from_value(ctx.parent())?;",
+                e.ty
+            ));
+            if let Some(args_sym) = m.args {
                 c.line_fmt(format_args!(
-                    "let event = <{} as {from_value}>::from_value(ctx.parent())?;",
-                    e.ty
+                    "let args = {}::from_ctx(ctx)?;",
+                    self.s(args_sym)
                 ));
-                if let Some(args_sym) = m.args {
-                    c.line_fmt(format_args!(
-                        "let args = {}::from_ctx(&ctx)?;",
-                        self.s(args_sym)
-                    ));
-                    c.line_fmt(format_args!("resolvers.{e_rust}(&ctx, event, args)"));
-                } else {
-                    c.line_fmt(format_args!("resolvers.{e_rust}(&ctx, event)"));
-                }
+                c.line_fmt(format_args!("self.0.{e_rust}(ctx, event, args).await"));
+            } else {
+                c.line_fmt(format_args!("self.0.{e_rust}(ctx, event).await"));
+            }
+            c.close("}");
+            c.close("}");
+            if last {
+                c.line("__Handler(resolvers)");
+            } else {
+                c.line_fmt(format_args!("__Handler({arc}::clone(&resolvers))"));
+            }
+            c.close("})");
+            return;
+        }
+        let body = |c: &mut Code| {
+            c.line_fmt(format_args!(
+                "let event = <{} as {from_value}>::from_value(ctx.parent())?;",
+                e.ty
+            ));
+            if let Some(args_sym) = m.args {
+                c.line_fmt(format_args!(
+                    "let args = {}::from_ctx(&ctx)?;",
+                    self.s(args_sym)
+                ));
+                c.line_fmt(format_args!("resolvers.{e_rust}(&ctx, event, args)"));
+            } else {
+                c.line_fmt(format_args!("resolvers.{e_rust}(&ctx, event)"));
             }
         };
         if last {
             c.begin_line();
-            c.push_char('.');
-            c.push(call);
-            c.push_char('(');
+            c.push(".subscription_event(");
             c.push_lit(m.field);
             c.push(", move |ctx| {");
             c.end_open();
@@ -2831,15 +2890,13 @@ impl Emitter<'_> {
             c.close("})");
         } else {
             c.begin_line();
-            c.push_char('.');
-            c.push(call);
-            c.push_char('(');
+            c.push(".subscription_event(");
             c.push_lit(m.field);
             c.push(", {");
             c.end_open();
             c.begin_line();
             c.push("let resolvers = ");
-            c.push(self.rt(Rt::Arc));
+            c.push(arc);
             c.push("::clone(&resolvers);");
             c.end_line();
             c.open("move |ctx| {");
@@ -2849,30 +2906,30 @@ impl Emitter<'_> {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn register_call(
         &mut self,
         c: &mut Code,
         type_name: &str,
+        trait_rust: &str,
         parent: Option<ParentParam>,
         m: &Method<'_>,
         sole: bool,
         last: bool,
     ) {
         let m_rust = self.s(m.rust);
-        let has_inputs = parent.is_some() || m.args.is_some();
-        let call = match (m.subscription, m.stream, m.is_async, !has_inputs) {
-            (false, false, false, _) => "resolver",
-            (false, false, true, true) => "resolver_async",
-            (false, false, true, false) => "try_resolver_async",
-            (false, true, false, _) => "list_stream",
-            (false, true, true, _) => "list_stream_async",
-            (true, _, false, _) => "subscription",
-            (true, _, true, true) => "subscription_async",
-            (true, _, true, false) => "try_subscription_async",
-        };
-        let deferred = m.stream && m.is_async && has_inputs;
         let receiver = if sole { "builder." } else { "." };
+
+        if m.is_async {
+            self.register_async_call(c, type_name, trait_rust, parent, m, receiver, last);
+            return;
+        }
+
+        let call = match (m.subscription, m.stream) {
+            (false, false) => "resolver",
+            (false, true) => "list_stream",
+            (true, _) => "subscription",
+        };
 
         // Build `head` into `scratch` and `inline_expr` into `scratch2`.
         self.scratch.clear();
@@ -2886,9 +2943,6 @@ impl Emitter<'_> {
         }
 
         self.scratch2.clear();
-        if m.is_async && has_inputs {
-            self.scratch2.push_str("Ok(");
-        }
         self.scratch2.push_str("resolvers.");
         self.scratch2.push_str(m_rust);
         self.scratch2.push_str("(&ctx");
@@ -2911,19 +2965,12 @@ impl Emitter<'_> {
             self.scratch2.push_str("::from_ctx(&ctx)?");
         }
         self.scratch2.push(')');
-        if m.is_async && has_inputs {
-            self.scratch2.push(')');
-        }
 
         let head_len = self.scratch.len();
         let inline_len = self.scratch2.len();
         let plan = self.plan;
 
         let emit_body = |c: &mut Code, inline_expr: &str| {
-            if deferred {
-                Self::deferred_list_stream(plan, c, m, parent);
-                return;
-            }
             if c.fits(inline_expr) {
                 c.line(inline_expr);
             } else {
@@ -2950,9 +2997,6 @@ impl Emitter<'_> {
                     c.end_line();
                 }
                 c.begin_line();
-                if m.is_async && has_inputs {
-                    c.push("Ok(");
-                }
                 c.push("resolvers.");
                 c.push(m_rust);
                 c.push("(&ctx");
@@ -2963,15 +3007,12 @@ impl Emitter<'_> {
                     c.push(", args");
                 }
                 c.push_char(')');
-                if m.is_async && has_inputs {
-                    c.push_char(')');
-                }
                 c.end_line();
             }
         };
 
         if last {
-            if !deferred && c.fits_len(head_len + "move |ctx| ".len() + inline_len + ")".len()) {
+            if c.fits_len(head_len + "move |ctx| ".len() + inline_len + ")".len()) {
                 c.begin_line();
                 c.push(&self.scratch);
                 c.push("move |ctx| ");
@@ -2997,7 +3038,7 @@ impl Emitter<'_> {
             c.push(arc);
             c.push("::clone(&resolvers);");
             c.end_line();
-            if !deferred && c.fits_len("move |ctx| ".len() + inline_len) {
+            if c.fits_len("move |ctx| ".len() + inline_len) {
                 c.begin_line();
                 c.push("move |ctx| ");
                 c.push(&self.scratch2);
@@ -3011,88 +3052,150 @@ impl Emitter<'_> {
         }
     }
 
-    fn deferred_list_stream(
-        plan: &Plan<'_>,
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn register_async_call(
+        &mut self,
         c: &mut Code,
-        m: &Method<'_>,
+        type_name: &str,
+        trait_rust: &str,
         parent: Option<ParentParam>,
+        m: &Method<'_>,
+        receiver: &str,
+        last: bool,
     ) {
-        let m_rust = plan.str(m.rust);
-        let both = parent.is_some() && m.args.is_some();
-        if let (Some(_), Some(args_sym)) = (parent, m.args) {
-            c.begin_line();
-            c.push("let args = ");
-            c.push(plan.str(args_sym));
-            c.push("::from_ctx(&ctx);");
-            c.end_line();
-        }
-        let first_len = match parent {
-            Some(ParentParam::Borrowed(ref_sym)) => {
-                plan.str(ref_sym).len() + "::from_value_ref(ctx.parent())".len()
-            }
-            Some(ParentParam::Owned(rust_sym)) => {
-                plan.str(rust_sym).len() + "::from_value(ctx.parent())".len()
-            }
-            None => m.args.map_or(0, |a| plan.str(a).len()) + "::from_ctx(&ctx)".len(),
-        };
-        let then_len = if both {
-            ".and_then(|parent| Ok(resolvers.".len()
-                + m_rust.len()
-                + "(&ctx, parent, args?)));".len()
-        } else if parent.is_some() {
-            ".map(|parent| resolvers.".len() + m_rust.len() + "(&ctx, parent));".len()
+        let m_rust = self.s(m.rust);
+        let m_ret = self.s(m.ret);
+        let arc = self.rt(Rt::Arc);
+        let ctx_rt = self.rt(Rt::Ctx);
+        let res_rt = self.rt(Rt::Result);
+        let err_rt = self.rt(Rt::Error);
+        let send = self.rt(Rt::Send);
+        let sync = self.rt(Rt::Sync);
+
+        let is_stream = m.subscription || m.stream;
+        let is_detached = !is_stream && parent.is_some();
+        let (call, handler_trait) = if m.subscription {
+            ("async_subscription", self.rt(Rt::AsyncStreamResolver))
+        } else if m.stream {
+            ("async_list_stream", self.rt(Rt::AsyncStreamResolver))
+        } else if is_detached {
+            (
+                "detached_async_resolver",
+                self.rt(Rt::DetachedAsyncResolver),
+            )
         } else {
-            ".map(|args| resolvers.".len() + m_rust.len() + "(&ctx, args));".len()
+            ("async_resolver", self.rt(Rt::AsyncResolver))
         };
-        let push_first = |c: &mut Code| match parent {
-            Some(ParentParam::Borrowed(ref_sym)) => {
-                c.push(plan.str(ref_sym));
-                c.push("::from_value_ref(ctx.parent())");
-            }
-            Some(ParentParam::Owned(rust_sym)) => {
-                c.push(plan.str(rust_sym));
-                c.push("::from_value(ctx.parent())");
-            }
-            None => {
-                if let Some(args_sym) = m.args {
-                    c.push(plan.str(args_sym));
-                    c.push("::from_ctx(&ctx)");
+
+        self.scratch.clear();
+        if is_stream {
+            let item = if m.subscription {
+                m.event.map_or(m_ret, |e| e.ty)
+            } else {
+                m_ret
+            };
+            self.scratch.push_str(self.rt(Rt::EventStream));
+            self.scratch.push('<');
+            self.scratch.push_str(item);
+            self.scratch.push('>');
+        } else {
+            self.scratch.push_str(m_ret);
+        }
+        let out_ty = std::mem::take(&mut self.scratch);
+
+        c.begin_line();
+        c.push(receiver);
+        c.push(call);
+        c.push_char('(');
+        if m.subscription {
+            c.push_lit(m.field);
+            c.push(", {");
+        } else {
+            c.push_lit(type_name);
+            c.push(", ");
+            c.push_lit(m.field);
+            c.push(", {");
+        }
+        c.end_open();
+
+        c.line_fmt(format_args!("struct __Handler<__R>({arc}<__R>);"));
+        c.line_fmt(format_args!(
+            "impl<__R: {trait_rust} + {send} + {sync} + 'static> {handler_trait} for __Handler<__R> {{"
+        ));
+        c.indent();
+        if is_stream {
+            c.line_fmt(format_args!("type Stream = {out_ty};"));
+        } else {
+            c.line_fmt(format_args!("type Output = {out_ty};"));
+        }
+        if is_detached {
+            let fut_rt = self.rt(Rt::Future);
+            c.open("fn resolve<'a>(");
+            c.line("&'a self,");
+            c.line_fmt(format_args!("ctx: &{ctx_rt}<'_>,"));
+            c.dedent();
+            c.open_fmt(format_args!(
+                ") -> {res_rt}<impl {fut_rt}<Output = {res_rt}<{out_ty}, {err_rt}>> + {send} + use<'a, __R>, {err_rt}> {{"
+            ));
+        } else {
+            c.open_fmt(format_args!(
+                "async fn resolve(&self, ctx: &{ctx_rt}<'_>) -> {res_rt}<{out_ty}, {err_rt}> {{"
+            ));
+        }
+
+        if let Some(p) = parent {
+            c.begin_line();
+            c.push("let parent = ");
+            match p {
+                ParentParam::Borrowed(ref_sym) => {
+                    c.push(self.s(ref_sym));
+                    c.push("::from_value_ref(ctx.parent())?;");
+                }
+                ParentParam::Owned(rust_sym) => {
+                    c.push(self.s(rust_sym));
+                    c.push("::from_value(ctx.parent())?;");
                 }
             }
-        };
-        let push_then = |c: &mut Code| {
-            if both {
-                c.push(".and_then(|parent| Ok(resolvers.");
-                c.push(m_rust);
-                c.push("(&ctx, parent, args?)));");
-            } else if parent.is_some() {
-                c.push(".map(|parent| resolvers.");
-                c.push(m_rust);
-                c.push("(&ctx, parent));");
-            } else {
-                c.push(".map(|args| resolvers.");
-                c.push(m_rust);
-                c.push("(&ctx, args));");
-            }
-        };
-        if c.fits_len("let call = ".len() + first_len + then_len) {
-            c.begin_line();
-            c.push("let call = ");
-            push_first(c);
-            push_then(c);
             c.end_line();
-        } else {
-            c.begin_line();
-            c.push("let call = ");
-            push_first(c);
-            c.end_line();
-            c.indent();
-            c.begin_line();
-            push_then(c);
-            c.end_line();
-            c.dedent();
         }
-        c.line("async move { call?.await }");
+        if let Some(args_sym) = m.args {
+            c.begin_line();
+            c.push("let args = ");
+            c.push(self.s(args_sym));
+            c.push("::from_ctx(ctx)?;");
+            c.end_line();
+        }
+        c.begin_line();
+        if is_detached {
+            c.push("Ok(");
+        }
+        c.push("self.0.");
+        c.push(m_rust);
+        c.push("(ctx");
+        if parent.is_some() {
+            c.push(", parent");
+        }
+        if m.args.is_some() {
+            c.push(", args");
+        }
+        c.push_char(')');
+        if is_detached {
+            c.push_char(')');
+        } else {
+            c.push(".await");
+        }
+        c.end_line();
+
+        c.close("}");
+        c.close("}");
+        if last {
+            c.line("__Handler(resolvers)");
+        } else {
+            c.line_fmt(format_args!("__Handler({arc}::clone(&resolvers))"));
+        }
+        c.close("})");
+
+        self.scratch = out_ty;
     }
 
     fn register(&self, c: &mut Code) {

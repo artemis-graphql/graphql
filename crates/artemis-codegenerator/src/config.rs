@@ -343,9 +343,13 @@ impl Config {
     }
 
     /// Like [`resolve`](Config::resolve), with an async resolver method
-    /// (returning the generated `ResolverFuture<T>`, a boxed `Send +
-    /// 'static` future; see the crate docs). Also makes a field that has a
-    /// method anyway (a root field, a field with arguments) async.
+    /// (see the crate docs). Root fields become `async fn`-compatible
+    /// (`-> impl Future<Output = Result<T, Error>> + Send`), borrowing `&self`
+    /// and `&Ctx<'_>` across `.await`; non-root object fields return
+    /// `impl Future<Output = Result<T, Error>> + Send + use<'a, Self>` so they
+    /// stay on the executor's zero-clone detached fast path while borrowing
+    /// `&self`. Also makes a field that has a method anyway (a root field, a
+    /// field with arguments) async.
     ///
     /// ```
     /// use artemis_codegenerator::{Config, Generator};
@@ -354,7 +358,9 @@ impl Config {
     ///     .schema_str("s.graphql", "type Query { me: User } type User { id: ID! }")
     ///     .config(Config::new().resolve_async("Query.me"))
     ///     .render()?;
-    /// assert!(code.contains("fn me(&self, ctx: &Ctx<'_>) -> ResolverFuture<Option<User>>;"));
+    /// assert!(code.contains(
+    ///     "fn me(&self, ctx: &Ctx<'_>) -> impl Future<Output = Result<Option<User>, Error>> + Send;"
+    /// ));
     /// # Ok::<(), artemis_codegenerator::CodegenError>(())
     /// ```
     pub fn resolve_async(mut self, coordinate: impl Into<String>) -> Self {
@@ -413,8 +419,9 @@ impl Config {
 
     /// Like [`list_stream`](Config::list_stream), with an async trait
     /// method setting the stream up (returning
-    /// `ResolverFuture<EventStream<Item>>`), registered with
-    /// `ServerBuilder::list_stream_async`.
+    /// `impl Future<Output = Result<EventStream<Item>, Error>> + Send`,
+    /// implemented as `async fn`), registered with
+    /// `ServerBuilder::async_list_stream`.
     ///
     /// ```
     /// use artemis_codegenerator::{Config, Generator};
@@ -423,8 +430,10 @@ impl Config {
     ///     .schema_str("s.graphql", "type Query { me: User } type User { posts: [String] }")
     ///     .config(Config::new().list_stream_async("User.posts"))
     ///     .render()?;
-    /// assert!(code.contains("-> ResolverFuture<EventStream<Option<String>>>;"));
-    /// assert!(code.contains(r#".list_stream_async("User", "posts", "#));
+    /// assert!(code.contains(
+    ///     "-> impl Future<Output = Result<EventStream<Option<String>>, Error>> + Send;"
+    /// ));
+    /// assert!(code.contains(r#".async_list_stream("User", "posts", "#));
     /// # Ok::<(), artemis_codegenerator::CodegenError>(())
     /// ```
     pub fn list_stream_async(mut self, coordinate: impl Into<String>) -> Self {
@@ -473,7 +482,8 @@ impl Config {
     }
 
     /// Like [`subscription_event`](Config::subscription_event), with an
-    /// async event method (returning `ResolverFuture<T>`).
+    /// async event method (implemented as `async fn`, registered with
+    /// `ServerBuilder::async_subscription_event`).
     pub fn subscription_event_async(
         mut self,
         coordinate: impl Into<String>,
@@ -489,7 +499,8 @@ impl Config {
         self
     }
 
-    /// Make the reference resolver of entity `type_name` async.
+    /// Make the reference resolver of entity `type_name` async (implemented as
+    /// `async fn`, registered with `ServerBuilder::async_entity`).
     ///
     /// ```
     /// use artemis_codegenerator::{Config, Generator};
@@ -498,7 +509,9 @@ impl Config {
     ///     .schema_str("s.graphql", r#"type Query { a: Int } type User @key(fields: "id") { id: ID! }"#)
     ///     .config(Config::new().entity_async("User"))
     ///     .render()?;
-    /// assert!(code.contains("key: UserKey,\n        ) -> ResolverFuture<Option<User>>;"));
+    /// assert!(code.contains(
+    ///     "key: UserKey,\n        ) -> impl Future<Output = Result<Option<User>, Error>> + Send;"
+    /// ));
     /// # Ok::<(), artemis_codegenerator::CodegenError>(())
     /// ```
     pub fn entity_async(mut self, type_name: impl Into<String>) -> Self {

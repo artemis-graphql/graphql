@@ -336,3 +336,208 @@ fn sdl_ast_builds_standalone_and_merges_with_sdl_strings() {
         r#"{"hello":"from-sdl","extra":42}"#
     );
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn async_trait_handlers_borrow_self_and_context_across_await() {
+    use artemis_server::{
+        AsyncEntityResolver, AsyncResolver, AsyncStreamResolver, Ctx, DetachedAsyncResolver,
+        EntityCtx, EventStream, Representation, stream,
+    };
+
+    struct Prefix(String);
+
+    struct RootItem {
+        tag: String,
+    }
+
+    impl AsyncResolver for RootItem {
+        type Output = Value;
+
+        async fn resolve(&self, ctx: &Ctx<'_>) -> Result<Value, Error> {
+            let id: String = ctx.arg("id")?;
+            tokio::task::yield_now().await;
+            let prefix = ctx.try_data::<Prefix>()?;
+            Ok(Value::object([
+                ("id", Value::from(format!("{}:{}:{id}", self.tag, prefix.0))),
+                ("raw", Value::from(id)),
+            ]))
+        }
+    }
+
+    struct ItemLabel {
+        suffix: String,
+    }
+
+    impl DetachedAsyncResolver for ItemLabel {
+        type Output = String;
+
+        fn resolve<'a>(
+            &'a self,
+            ctx: &Ctx<'_>,
+        ) -> Result<impl Future<Output = Result<String, Error>> + Send + use<'a>, Error> {
+            let raw: String = ctx.parent_as("raw")?;
+            Ok(async move {
+                tokio::task::yield_now().await;
+                Ok(format!("{raw}-{}", self.suffix))
+            })
+        }
+    }
+
+    struct ItemEntity {
+        tag: String,
+    }
+
+    impl AsyncEntityResolver for ItemEntity {
+        type Output = Option<Value>;
+
+        async fn resolve(
+            &self,
+            ctx: &EntityCtx<'_>,
+            representation: Representation,
+        ) -> Result<Option<Value>, Error> {
+            let id = representation
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Error::new("missing id"))?
+                .to_owned();
+            tokio::task::yield_now().await;
+            let prefix = ctx.try_data::<Prefix>()?;
+            if id == "missing" {
+                return Ok(None);
+            }
+            Ok(Some(Value::object([
+                ("id", Value::from(format!("{}:{}:{id}", self.tag, prefix.0))),
+                ("raw", Value::from(id)),
+            ])))
+        }
+    }
+
+    struct NumberStream {
+        offset: i64,
+    }
+
+    impl AsyncStreamResolver for NumberStream {
+        type Stream = EventStream<i64>;
+
+        async fn resolve(&self, ctx: &Ctx<'_>) -> Result<EventStream<i64>, Error> {
+            let count: i64 = ctx.arg("count")?;
+            tokio::task::yield_now().await;
+            let prefix = ctx.try_data::<Prefix>()?;
+            let extra = i64::try_from(prefix.0.len()).unwrap_or(0);
+            let offset = self.offset + extra;
+            Ok(Box::pin(stream::iter(
+                (0..count).map(move |i| Ok(i + offset)),
+            )))
+        }
+    }
+
+    struct EventStep {
+        tag: String,
+    }
+
+    impl AsyncResolver for EventStep {
+        type Output = String;
+
+        async fn resolve(&self, ctx: &Ctx<'_>) -> Result<String, Error> {
+            let n = ctx.parent().as_i64().unwrap_or(0);
+            tokio::task::yield_now().await;
+            let prefix = ctx.try_data::<Prefix>()?;
+            Ok(format!("{}:{}:{n}", self.tag, prefix.0))
+        }
+    }
+
+    let sdl = r#"
+        extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+        type Query {
+            item(id: ID!): Item!
+            numbers(count: Int!): [Int!]!
+        }
+        type Subscription {
+            ticks(count: Int!): String!
+        }
+        type Item @key(fields: "id") {
+            id: ID!
+            label: String!
+        }
+    "#;
+
+    let server = Server::builder()
+        .sdl(sdl)
+        .app_data(Prefix("app".into()))
+        .async_resolver("Query", "item", RootItem { tag: "q".into() })
+        .detached_async_resolver(
+            "Item",
+            "label",
+            ItemLabel {
+                suffix: "ok".into(),
+            },
+        )
+        .async_list_stream("Query", "numbers", NumberStream { offset: 10 })
+        .async_subscription("ticks", NumberStream { offset: 1 })
+        .async_subscription_event("ticks", EventStep { tag: "ev".into() })
+        .async_entity("Item", ItemEntity { tag: "e".into() })
+        .build()
+        .unwrap();
+
+    // Query + detached non-root field + async list stream
+    assert_eq!(
+        data(
+            &server,
+            Request::new(r#"{ item(id: "7") { id label } numbers(count: 3) }"#)
+        ),
+        r#"{"item":{"id":"q:app:7","label":"7-ok"},"numbers":[13,14,15]}"#
+    );
+
+    // Single entity (len == 1 fast path)
+    assert_eq!(
+        data(
+            &server,
+            Request::new(
+                r#"{ _entities(representations: [{ __typename: "Item", id: "1" }]) { ... on Item { id label } } }"#
+            )
+        ),
+        r#"{"_entities":[{"id":"e:app:1","label":"1-ok"}]}"#
+    );
+
+    // Multi-entity batch (len > 1 concurrent JoinAll path + missing + error)
+    let resp = run(
+        &server,
+        Request::new(
+            r#"{ _entities(representations: [
+                { __typename: "Item", id: "1" },
+                { __typename: "Item", id: "missing" },
+                { __typename: "Item" }
+            ]) { ... on Item { id label } } }"#,
+        ),
+    );
+    assert_eq!(
+        resp.data.unwrap().to_json_string(),
+        r#"{"_entities":[{"id":"e:app:1","label":"1-ok"},null,null]}"#
+    );
+    assert_eq!(resp.errors.len(), 1);
+    assert_eq!(resp.errors[0].message, "missing id");
+
+    // Async subscription + async subscription event
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let events: Vec<String> = rt.block_on(async {
+        let mut s = server
+            .subscribe(Request::new("subscription { ticks(count: 2) }"))
+            .await
+            .expect("stream");
+        let mut out = Vec::new();
+        while let Some(resp) = s.next().await {
+            out.push(resp.to_json_string());
+        }
+        out
+    });
+    assert_eq!(
+        events,
+        vec![
+            r#"{"data":{"ticks":"ev:app:4"}}"#,
+            r#"{"data":{"ticks":"ev:app:5"}}"#,
+        ]
+    );
+}

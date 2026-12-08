@@ -17,24 +17,21 @@ help: change the output type to match the trait
 27 +     ) -> Result<Pin<Box<(dyn Stream<Item = Result<Person, artemis_server::Error>> + Send + 'static)>>, artemis_server::Error> {
    |
 
-error[E0053]: method `names_event` has an incompatible type for trait
-  --> tests/ui/mistyped_subscription.rs:35:66
+error[E0271]: expected `impl Future<Output = Result<Person, Error>>` to be a future that resolves to `Result<String, Error>`, but it resolves to `Result<Person, Error>`
+  --> tests/ui/mistyped_subscription.rs:39:10
    |
-35 |     fn names_event(&self, _: &Ctx<'_>, event: schema::Person) -> schema::ResolverFuture<schema::Person> {
-   |                                                                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `std::string::String`, found `Person`
+39 |     ) -> Result<schema::Person, Error> {
+   |          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `Result<String, Error>`, found `Result<Person, Error>`
    |
-note: type in trait
+   = note: expected enum `Result<std::string::String, Error>`
+              found enum `Result<Person, Error>`
+note: required by a bound in `SubscriptionResolvers::names_event::{anon_assoc#0}`
   --> tests/ui/../snapshots/behaviour.rs
    |
-   |     fn names_event(&self, ctx: &Ctx<'_>, event: Person) -> ResolverFuture<String>;
-   |                                                            ^^^^^^^^^^^^^^^^^^^^^^
-   = note: expected signature `fn(&Resolvers, &Ctx<'_>, Person) -> Pin<Box<(dyn Future<Output = Result<std::string::String, artemis_server::Error>> + Send + 'static)>>`
-              found signature `fn(&Resolvers, &Ctx<'_>, Person) -> Pin<Box<(dyn Future<Output = Result<Person, artemis_server::Error>> + Send + 'static)>>`
-help: change the output type to match the trait
-   |
-35 -     fn names_event(&self, _: &Ctx<'_>, event: schema::Person) -> schema::ResolverFuture<schema::Person> {
-35 +     fn names_event(&self, _: &Ctx<'_>, event: schema::Person) -> Pin<Box<(dyn Future<Output = Result<std::string::String, artemis_server::Error>> + Send + 'static)>> {
-   |
+   | pub trait SubscriptionResolvers {
+...
+   |     ) -> impl Future<Output = Result<String, Error>> + Send;
+   |                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `SubscriptionResolvers::names_event::{anon_assoc#0}`
 
 error[E0046]: not all trait items implemented, missing: `greetings_event`
   --> tests/ui/mistyped_subscription.rs:14:1

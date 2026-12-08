@@ -156,6 +156,97 @@ where
     }
 }
 
+/// An async field resolver whose future may borrow `&self` and [`Ctx`].
+///
+/// Register with [`crate::ServerBuilder::async_resolver`] or
+/// [`crate::ServerBuilder::async_subscription_event`]. Because the returned
+/// future can borrow `&Ctx` across `.await`, implementations can be written as
+/// `async fn` without boxing or hoisting context lookups.
+///
+/// Note that borrowing [`Ctx`] uses [`FieldResolver::resolve`] rather than the
+/// zero-clone detached fast path (`resolve_detached_borrowed`). For hot
+/// non-root object fields whose parent objects would otherwise be cloned, use
+/// [`DetachedAsyncResolver`] instead.
+pub trait AsyncResolver: Send + Sync + 'static {
+    /// The resolved GraphQL value type.
+    type Output: IntoResolveOutput;
+
+    /// Resolve the field asynchronously.
+    fn resolve(&self, ctx: &Ctx<'_>) -> impl Future<Output = Result<Self::Output, Error>> + Send;
+}
+
+/// Adapter for [`AsyncResolver`] whose future borrows `&self` and `ctx`.
+pub(crate) struct BorrowingAsyncFn<R> {
+    pub(crate) resolver: R,
+    pub(crate) shared: Arc<Shared>,
+}
+
+impl<R: AsyncResolver> FieldResolver for BorrowingAsyncFn<R> {
+    fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+        ResolveFuture::pending(async move {
+            let ctx = Ctx::new(ctx, &self.shared);
+            match self.resolver.resolve(&ctx).await {
+                Ok(v) => Ok(v.into_resolve_output()),
+                Err(e) => Err(self.shared.policy.map(e)),
+            }
+        })
+    }
+}
+
+/// A detached async field resolver whose synchronous setup reads what it needs
+/// from [`Ctx`] and whose returned future may borrow `&self` (but not `ctx`).
+///
+/// Register with [`crate::ServerBuilder::detached_async_resolver`]. Setup
+/// errors short-circuit synchronously as [`ResolveFuture::Ready`] without
+/// boxing, and the future stays on the executor's zero-clone detached fast
+/// path (`FieldResolver::resolve_detached_borrowed`) while still avoiding a
+/// second heap box for the future.
+pub trait DetachedAsyncResolver: Send + Sync + 'static {
+    /// The resolved GraphQL value type.
+    type Output: IntoResolveOutput;
+
+    /// Extract synchronous inputs from `ctx` and return the resolution future.
+    fn resolve<'a>(
+        &'a self,
+        ctx: &Ctx<'_>,
+    ) -> Result<impl Future<Output = Result<Self::Output, Error>> + Send + use<'a, Self>, Error>;
+}
+
+/// Adapter for [`DetachedAsyncResolver`] using `resolve_detached_borrowed`.
+pub(crate) struct DetachedAsyncFn<R> {
+    pub(crate) resolver: R,
+    pub(crate) shared: Arc<Shared>,
+}
+
+impl<R: DetachedAsyncResolver> FieldResolver for DetachedAsyncFn<R> {
+    fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+        let fut = match self.resolver.resolve(&Ctx::new(ctx, &self.shared)) {
+            Ok(fut) => fut,
+            Err(e) => return ResolveFuture::Ready(Err(self.shared.policy.map(e))),
+        };
+        let policy = &self.shared.policy;
+        ResolveFuture::pending(fut.map(move |res| match res {
+            Ok(v) => Ok(v.into_resolve_output()),
+            Err(e) => Err(policy.map(e)),
+        }))
+    }
+
+    fn resolve_detached_borrowed<'a>(
+        &'a self,
+        ctx: ResolveContext<'_>,
+    ) -> Option<ResolveFuture<'a>> {
+        let fut = match self.resolver.resolve(&Ctx::new(ctx, &self.shared)) {
+            Ok(fut) => fut,
+            Err(e) => return Some(ResolveFuture::Ready(Err(self.shared.policy.map(e)))),
+        };
+        let policy = &self.shared.policy;
+        Some(ResolveFuture::pending(fut.map(move |res| match res {
+            Ok(v) => Ok(v.into_resolve_output()),
+            Err(e) => Err(policy.map(e)),
+        })))
+    }
+}
+
 /// The default property resolver as a [`FieldResolver`]: reads the field's
 /// name from the parent object (what the executor does for fields without a
 /// resolver). Directive wirings receive it for such fields.

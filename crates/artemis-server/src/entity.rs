@@ -193,6 +193,64 @@ where
     }
 }
 
+/// An async per-representation entity resolver whose future may borrow `&self`
+/// and [`EntityCtx`].
+///
+/// Register with [`crate::ServerBuilder::async_entity`]. All representations
+/// in a batch run concurrently inside one batch wave so their dataloader loads
+/// share a single dispatch, and implementations can be written as `async fn`
+/// without boxing or hoisting context lookups.
+pub trait AsyncEntityResolver: Send + Sync + 'static {
+    /// The resolved entity value type.
+    type Output: IntoResolveOutput + Send + 'static;
+
+    /// Resolve one federation entity representation asynchronously.
+    fn resolve(
+        &self,
+        ctx: &EntityCtx<'_>,
+        representation: Representation,
+    ) -> impl Future<Output = Result<Self::Output, Error>> + Send;
+}
+
+/// Adapter for [`AsyncEntityResolver`] whose per-representation futures borrow
+/// `&self` and `&EntityCtx`.
+pub(crate) struct BorrowingEntityAsyncFn<R> {
+    pub(crate) resolver: R,
+    pub(crate) shared: Arc<Shared>,
+}
+
+impl<R: AsyncEntityResolver> EntityResolver for BorrowingEntityAsyncFn<R> {
+    fn resolve_entities<'a>(
+        &'a self,
+        ctx: EntityContext<'a>,
+        mut representations: Vec<Representation>,
+    ) -> BoxFuture<'a, EntityBatchResult> {
+        if representations.is_empty() {
+            return Box::pin(std::future::ready(Ok(Vec::new())));
+        }
+        let policy = &self.shared.policy;
+        if representations.len() == 1 {
+            let rep = representations.pop().expect("len == 1");
+            return Box::pin(async move {
+                let ctx = EntityCtx::new(ctx, &self.shared);
+                let item = match self.resolver.resolve(&ctx, rep).await {
+                    Ok(v) => Ok(v.into_resolve_output()),
+                    Err(e) => Err(policy.map(e)),
+                };
+                Ok(vec![item])
+            });
+        }
+        Box::pin(async move {
+            let ctx = EntityCtx::new(ctx, &self.shared);
+            let slots: Vec<Slot<_>> = representations
+                .into_iter()
+                .map(|r| Slot::Pending(Box::pin(self.resolver.resolve(&ctx, r))))
+                .collect();
+            JoinAll { slots, policy }.await
+        })
+    }
+}
+
 /// A whole batch at once, asynchronously.
 pub(crate) struct EntityBatchFn<F> {
     pub(crate) f: F,
