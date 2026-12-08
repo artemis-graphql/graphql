@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
-use artemis_parser as ast;
+use artemis_parser::{self as ast, CompactStr};
 use proc_macro2::{Delimiter, Spacing, Span, TokenStream};
 
 use crate::args::{Args, Value};
@@ -47,57 +47,70 @@ impl Kind {
     }
 }
 
-/// A GraphQL type reference (`[Product!]!`).
+/// A GraphQL type reference (`[Product!]!`), wrapping the parsed AST node
+/// directly so indexing moves it without re-allocating boxes or strings.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TypeRef {
-    /// A named type.
-    Named(String),
-    /// `[T]`.
-    List(Box<TypeRef>),
-    /// `T!`.
-    NonNull(Box<TypeRef>),
-}
+pub struct TypeRef(ast::Type);
 
 impl TypeRef {
-    fn from_ast(ty: &ast::Type) -> Self {
-        match ty {
-            ast::Type::Named(n) => Self::Named(n.as_str().to_owned()),
-            ast::Type::List { inner, .. } => Self::List(Box::new(Self::from_ast(inner))),
-            ast::Type::NonNull { inner, .. } => Self::NonNull(Box::new(Self::from_ast(inner))),
-        }
+    #[inline]
+    pub(crate) const fn from_ast(ty: ast::Type) -> Self {
+        Self(ty)
+    }
+
+    #[inline]
+    pub(crate) const fn as_ast(&self) -> &ast::Type {
+        &self.0
     }
 
     /// The innermost named type.
     pub fn named(&self) -> &str {
-        match self {
-            Self::Named(n) => n,
-            Self::List(i) | Self::NonNull(i) => i.named(),
-        }
+        ast_type_named(&self.0)
     }
 
     /// Whether the type is non-null at the top level.
     pub const fn is_non_null(&self) -> bool {
-        matches!(self, Self::NonNull(_))
+        matches!(self.0, ast::Type::NonNull { .. })
     }
 
     /// The item type of a list type (`[T]`, `[T]!`), `None` if it is not a
     /// list.
-    pub fn list_item(&self) -> Option<&Self> {
-        match self {
-            Self::NonNull(i) => i.list_item(),
-            Self::List(i) => Some(i),
-            Self::Named(_) => None,
+    pub(crate) fn list_item_ast(&self) -> Option<&ast::Type> {
+        ast_type_list_item(&self.0)
+    }
+}
+
+fn ast_type_named(ty: &ast::Type) -> &str {
+    match ty {
+        ast::Type::Named(n) => n.as_str(),
+        ast::Type::List { inner, .. } | ast::Type::NonNull { inner, .. } => ast_type_named(inner),
+    }
+}
+
+pub(crate) fn ast_type_list_item(ty: &ast::Type) -> Option<&ast::Type> {
+    match ty {
+        ast::Type::NonNull { inner, .. } => ast_type_list_item(inner),
+        ast::Type::List { inner, .. } => Some(inner),
+        ast::Type::Named(_) => None,
+    }
+}
+
+/// Format an `artemis_parser::Type` in standard GraphQL SDL syntax.
+pub(crate) struct DisplayAstType<'a>(pub(crate) &'a ast::Type);
+
+impl fmt::Display for DisplayAstType<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            ast::Type::Named(n) => f.write_str(n.as_str()),
+            ast::Type::List { inner, .. } => write!(f, "[{}]", DisplayAstType(inner)),
+            ast::Type::NonNull { inner, .. } => write!(f, "{}!", DisplayAstType(inner)),
         }
     }
 }
 
 impl fmt::Display for TypeRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Named(n) => f.write_str(n),
-            Self::List(i) => write!(f, "[{i}]"),
-            Self::NonNull(i) => write!(f, "{i}!"),
-        }
+        DisplayAstType(&self.0).fmt(f)
     }
 }
 
@@ -105,7 +118,7 @@ impl fmt::Display for TypeRef {
 #[derive(Debug, Clone)]
 pub struct InputInfo {
     /// Its name.
-    pub name: String,
+    pub name: CompactStr,
     /// Its type.
     pub ty: TypeRef,
     /// Whether it declares a default value.
@@ -113,10 +126,10 @@ pub struct InputInfo {
 }
 
 impl InputInfo {
-    fn from_ast(v: &ast::InputValueDefinition) -> Self {
+    fn from_ast(v: ast::InputValueDefinition) -> Self {
         Self {
-            name: v.name.as_str().to_owned(),
-            ty: TypeRef::from_ast(&v.ty),
+            name: v.name.value,
+            ty: TypeRef::from_ast(v.ty),
             has_default: v.default_value.is_some(),
         }
     }
@@ -131,7 +144,7 @@ impl InputInfo {
 #[derive(Debug, Clone)]
 pub struct FieldInfo {
     /// Its name.
-    pub name: String,
+    pub name: CompactStr,
     /// Its arguments.
     pub args: Vec<InputInfo>,
     /// Its type.
@@ -148,7 +161,7 @@ pub struct TypeInfo {
     /// Fields of an input object.
     pub input_fields: Vec<InputInfo>,
     /// Values of an enum.
-    pub values: Vec<String>,
+    pub values: Vec<CompactStr>,
     /// Whether it carries a federation `@key`.
     pub has_key: bool,
 }
@@ -201,11 +214,11 @@ impl Root {
 /// extensions merged).
 #[derive(Debug, Default)]
 pub struct SchemaIndex {
-    types: Vec<(Arc<str>, TypeInfo)>,
-    by_name: HashMap<Arc<str>, usize>,
-    query: Option<String>,
-    mutation: Option<String>,
-    subscription: Option<String>,
+    types: Vec<(CompactStr, TypeInfo)>,
+    by_name: HashMap<CompactStr, usize>,
+    query: Option<CompactStr>,
+    mutation: Option<CompactStr>,
+    subscription: Option<CompactStr>,
 }
 
 const BUILTIN_SCALARS: [&str; 5] = ["Int", "Float", "String", "Boolean", "ID"];
@@ -223,6 +236,20 @@ impl SchemaIndex {
     /// assert_eq!(index.root(artemis_macros_impl::sdl::Root::Query), Some("Query"));
     /// ```
     pub fn parse(sources: &[(&str, &str)]) -> Result<Self, String> {
+        if let [(name, text)] = sources {
+            let doc = ast::parse_type_system(text).into_result().map_err(|errs| {
+                errs.into_iter()
+                    .map(|e| {
+                        format!(
+                            "{name}:{}:{}: {}",
+                            e.location.line, e.location.column, e.message
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            })?;
+            return Ok(Self::index_one(doc));
+        }
         let mut docs = Vec::with_capacity(sources.len());
         let mut errors = Vec::new();
         for (name, text) in sources {
@@ -239,11 +266,10 @@ impl SchemaIndex {
         if !errors.is_empty() {
             return Err(errors.join("; "));
         }
-        Ok(Self::index(&docs))
+        Ok(Self::index(docs))
     }
 
-    fn index(docs: &[ast::Document]) -> Self {
-        let def_count: usize = docs.iter().map(|d| d.definitions.len()).sum();
+    fn new_with_capacity(def_count: usize) -> Self {
         let cap = BUILTIN_SCALARS.len() + def_count;
         let mut index = Self {
             types: Vec::with_capacity(cap),
@@ -253,32 +279,55 @@ impl SchemaIndex {
             subscription: None,
         };
         for name in BUILTIN_SCALARS {
-            index.entry(name, Kind::Scalar);
-        }
-        for def in docs.iter().flat_map(|d| &d.definitions) {
-            match def {
-                ast::Definition::Schema(s) => index.roots(&s.root_operation_types),
-                ast::Definition::SchemaExtension(s) => index.roots(&s.root_operation_types),
-                ast::Definition::Type(t) => index.add_type(t),
-                ast::Definition::TypeExtension(t) => index.add_extension(t),
-                _ => {}
-            }
-        }
-        if index.query.is_none() && index.by_name.contains_key("Query") {
-            index.query = Some("Query".to_owned());
-        }
-        if index.mutation.is_none() && index.by_name.contains_key("Mutation") {
-            index.mutation = Some("Mutation".to_owned());
-        }
-        if index.subscription.is_none() && index.by_name.contains_key("Subscription") {
-            index.subscription = Some("Subscription".to_owned());
+            index.entry(CompactStr::new(name), Kind::Scalar);
         }
         index
     }
 
-    fn roots(&mut self, roots: &[ast::RootOperationTypeDefinition]) {
+    fn finish_roots(&mut self) {
+        if self.query.is_none() && self.by_name.contains_key("Query") {
+            self.query = Some(CompactStr::new("Query"));
+        }
+        if self.mutation.is_none() && self.by_name.contains_key("Mutation") {
+            self.mutation = Some(CompactStr::new("Mutation"));
+        }
+        if self.subscription.is_none() && self.by_name.contains_key("Subscription") {
+            self.subscription = Some(CompactStr::new("Subscription"));
+        }
+    }
+
+    fn add_definitions(&mut self, definitions: Vec<ast::Definition>) {
+        for def in definitions {
+            match def {
+                ast::Definition::Schema(s) => self.roots(s.root_operation_types),
+                ast::Definition::SchemaExtension(s) => self.roots(s.root_operation_types),
+                ast::Definition::Type(t) => self.add_type(t),
+                ast::Definition::TypeExtension(t) => self.add_extension(t),
+                _ => {}
+            }
+        }
+    }
+
+    fn index_one(doc: ast::Document) -> Self {
+        let mut index = Self::new_with_capacity(doc.definitions.len());
+        index.add_definitions(doc.definitions);
+        index.finish_roots();
+        index
+    }
+
+    fn index(docs: Vec<ast::Document>) -> Self {
+        let def_count: usize = docs.iter().map(|d| d.definitions.len()).sum();
+        let mut index = Self::new_with_capacity(def_count);
+        for doc in docs {
+            index.add_definitions(doc.definitions);
+        }
+        index.finish_roots();
+        index
+    }
+
+    fn roots(&mut self, roots: Vec<ast::RootOperationTypeDefinition>) {
         for r in roots {
-            let name = Some(r.named_type.as_str().to_owned());
+            let name = Some(r.named_type.value);
             match r.operation_type {
                 ast::OperationType::Query => self.query = name,
                 ast::OperationType::Mutation => self.mutation = name,
@@ -287,22 +336,21 @@ impl SchemaIndex {
         }
     }
 
-    fn entry(&mut self, name: &str, kind: Kind) -> &mut TypeInfo {
-        if let Some(&idx) = self.by_name.get(name) {
+    fn entry(&mut self, name: CompactStr, kind: Kind) -> &mut TypeInfo {
+        if let Some(&idx) = self.by_name.get(name.as_str()) {
             return &mut self.types[idx].1;
         }
-        let key: Arc<str> = Arc::from(name);
         let idx = self.types.len();
-        self.types.push((Arc::clone(&key), TypeInfo::new(kind)));
-        self.by_name.insert(key, idx);
+        self.types.push((name.clone(), TypeInfo::new(kind)));
+        self.by_name.insert(name, idx);
         &mut self.types[idx].1
     }
 
-    fn fields(info: &mut TypeInfo, fields: &[ast::FieldDefinition]) {
-        info.fields.extend(fields.iter().map(|f| FieldInfo {
-            name: f.name.as_str().to_owned(),
-            args: f.arguments.iter().map(InputInfo::from_ast).collect(),
-            ty: TypeRef::from_ast(&f.ty),
+    fn fields(info: &mut TypeInfo, fields: Vec<ast::FieldDefinition>) {
+        info.fields.extend(fields.into_iter().map(|f| FieldInfo {
+            name: f.name.value,
+            args: f.arguments.into_iter().map(InputInfo::from_ast).collect(),
+            ty: TypeRef::from_ast(f.ty),
         }));
     }
 
@@ -310,70 +358,70 @@ impl SchemaIndex {
         info.has_key |= directives.iter().any(|d| d.name.as_str() == "key");
     }
 
-    fn add_type(&mut self, t: &ast::TypeDefinition) {
+    fn add_type(&mut self, t: ast::TypeDefinition) {
         use ast::TypeDefinition as T;
         match t {
             T::Scalar(s) => {
-                self.entry(s.name.as_str(), Kind::Scalar);
+                self.entry(s.name.value, Kind::Scalar);
             }
             T::Object(o) => {
-                let info = self.entry(o.name.as_str(), Kind::Object);
+                let info = self.entry(o.name.value, Kind::Object);
                 info.kind = Kind::Object;
-                Self::fields(info, &o.fields);
+                Self::fields(info, o.fields);
                 Self::keyed(info, &o.directives);
             }
             T::Interface(i) => {
-                let info = self.entry(i.name.as_str(), Kind::Interface);
+                let info = self.entry(i.name.value, Kind::Interface);
                 info.kind = Kind::Interface;
-                Self::fields(info, &i.fields);
+                Self::fields(info, i.fields);
                 Self::keyed(info, &i.directives);
             }
             T::Union(u) => {
-                self.entry(u.name.as_str(), Kind::Union).kind = Kind::Union;
+                self.entry(u.name.value, Kind::Union).kind = Kind::Union;
             }
             T::Enum(e) => {
-                let info = self.entry(e.name.as_str(), Kind::Enum);
+                let info = self.entry(e.name.value, Kind::Enum);
                 info.kind = Kind::Enum;
                 info.values
-                    .extend(e.values.iter().map(|v| v.name.as_str().to_owned()));
+                    .extend(e.values.into_iter().map(|v| v.name.value));
             }
             T::InputObject(i) => {
-                let info = self.entry(i.name.as_str(), Kind::InputObject);
+                let info = self.entry(i.name.value, Kind::InputObject);
                 info.kind = Kind::InputObject;
                 info.input_fields
-                    .extend(i.fields.iter().map(InputInfo::from_ast));
+                    .extend(i.fields.into_iter().map(InputInfo::from_ast));
             }
         }
     }
 
-    fn add_extension(&mut self, t: &ast::TypeExtension) {
+    fn add_extension(&mut self, t: ast::TypeExtension) {
         use ast::TypeExtension as T;
         match t {
             T::Scalar(s) => {
-                self.entry(s.name.as_str(), Kind::Scalar);
+                self.entry(s.name.value, Kind::Scalar);
             }
             T::Object(o) => {
-                let info = self.entry(o.name.as_str(), Kind::Object);
-                Self::fields(info, &o.fields);
+                let info = self.entry(o.name.value, Kind::Object);
+                Self::fields(info, o.fields);
                 Self::keyed(info, &o.directives);
             }
             T::Interface(i) => {
-                let info = self.entry(i.name.as_str(), Kind::Interface);
-                Self::fields(info, &i.fields);
+                let info = self.entry(i.name.value, Kind::Interface);
+                Self::fields(info, i.fields);
                 Self::keyed(info, &i.directives);
             }
             T::Union(u) => {
-                self.entry(u.name.as_str(), Kind::Union);
+                self.entry(u.name.value, Kind::Union);
             }
             T::Enum(e) => {
-                self.entry(e.name.as_str(), Kind::Enum)
+                self.entry(e.name.value, Kind::Enum)
                     .values
-                    .extend(e.values.iter().map(|v| v.name.as_str().to_owned()));
+                    .extend(e.values.into_iter().map(|v| v.name.value));
             }
             T::InputObject(i) => {
-                self.entry(i.name.as_str(), Kind::InputObject)
+                self.entry(i.name.value, Kind::InputObject)
                     .input_fields
-                    .extend(i.fields.iter().map(InputInfo::from_ast));
+                    .extend(i.fields.into_iter().map(InputInfo::from_ast));
             }
         }
     }
@@ -385,7 +433,7 @@ impl SchemaIndex {
 
     /// Every type name, in definition order (built-in scalars first).
     pub fn type_names(&self) -> impl Iterator<Item = &str> {
-        self.types.iter().map(|(n, _)| n.as_ref())
+        self.types.iter().map(|(n, _)| n.as_str())
     }
 
     /// The name of a root operation type.
@@ -540,8 +588,9 @@ pub(crate) fn decide_source(
 
 /// Where a macro gets its schema from.
 pub(crate) enum SchemaSource {
-    /// `schema = "..."` / `schema = [..]` on the macro (paths relative to
-    /// `CARGO_MANIFEST_DIR`).
+    /// `schema = "..."` (the common single-path case, avoiding a `Vec` alloc).
+    ExplicitOne(String, Span),
+    /// `schema = [..]` on the macro (paths relative to `CARGO_MANIFEST_DIR`).
     Explicit(Vec<String>, Span),
     /// No argument: the crate's `[package.metadata.artemis] schema`, if
     /// any.
@@ -554,7 +603,7 @@ impl SchemaSource {
         match args.get("schema") {
             None => Ok(Self::Crate(default_span)),
             Some(n) => match &n.value {
-                Value::Str(s) => Ok(Self::Explicit(vec![s.value()], s.span())),
+                Value::Str(s) => Ok(Self::ExplicitOne(s.value(), s.span())),
                 Value::StrList(items, span) if !items.is_empty() => Ok(Self::Explicit(
                     items.iter().map(syn::LitStr::value).collect(),
                     *span,
@@ -577,7 +626,7 @@ impl SchemaSource {
     /// [`load`](Self::load) with the crate directory given.
     pub(crate) fn load_from(&self, manifest_dir: Option<&Path>) -> syn::Result<Loaded> {
         let (origin, span) = match self {
-            Self::Explicit(_, span) => (Origin::Explicit, *span),
+            Self::ExplicitOne(_, span) | Self::Explicit(_, span) => (Origin::Explicit, *span),
             Self::Crate(span) => (Origin::Crate, *span),
         };
         let mut config: Result<CrateConfig, String> = Err(String::new());
@@ -626,6 +675,9 @@ impl SchemaSource {
             Err(_) => (None, None),
         };
         let (paths, what): (&[String], &str) = match (origin, self) {
+            (Origin::Explicit, Self::ExplicitOne(path, _)) => {
+                (std::slice::from_ref(path), "`schema`")
+            }
             (Origin::Explicit, Self::Explicit(paths, _)) => (paths.as_slice(), "`schema`"),
             _ => (
                 crate_paths.as_deref().unwrap_or(&[]),

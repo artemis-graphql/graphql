@@ -23,12 +23,12 @@ pub(crate) enum Pos1 {
 }
 
 impl Pos1 {
-    pub(crate) fn of(p: Option<&Positional>) -> Self {
+    pub(crate) const fn of(p: Option<&Positional>) -> Self {
         match p {
             None => Self::None,
             Some(Positional::Str(_)) => Self::Str,
-            Some(Positional::Path(p)) if p.len() == 1 => Self::Type,
-            Some(Positional::Path(_)) => Self::Dotted,
+            Some(Positional::Ident(_)) => Self::Type,
+            Some(Positional::Dotted(_, _)) => Self::Dotted,
         }
     }
 }
@@ -117,9 +117,9 @@ impl MarkerSym {
     pub(crate) fn of(p: &Positional) -> Self {
         match p {
             Positional::Str(_) => Self::Str,
-            Positional::Path(p) if p.len() == 1 && p[0] == "stream" => Self::Stream,
-            Positional::Path(p) if p.len() == 1 => Self::Type,
-            Positional::Path(_) => Self::Dotted,
+            Positional::Ident(id) if id == "stream" => Self::Stream,
+            Positional::Ident(_) => Self::Type,
+            Positional::Dotted(_, _) => Self::Dotted,
         }
     }
 

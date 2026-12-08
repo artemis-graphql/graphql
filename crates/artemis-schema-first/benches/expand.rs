@@ -126,6 +126,60 @@ fn bench_derives(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_code_first(c: &mut Criterion) {
+    let mut group = c.benchmark_group("code_first");
+    let cf_obj = sup::cf_object_block();
+    let cf_simple = sup::cf_simple_object_item();
+    let cf_input = sup::cf_input_object_item();
+    let cf_enum = sup::cf_enum_item();
+    let cf_union = sup::cf_union_item();
+    let cf_iface = sup::cf_interface_item();
+    group.bench_function("object (20 methods)", |b| {
+        b.iter(|| {
+            black_box(artemis_macros_impl::code_first::object(
+                quote!(),
+                cf_obj.clone(),
+            ))
+        });
+    });
+    group.bench_function("simple_object", |b| {
+        b.iter(|| {
+            black_box(artemis_macros_impl::code_first::derive_simple_object(
+                cf_simple.clone(),
+            ))
+        });
+    });
+    group.bench_function("input_object", |b| {
+        b.iter(|| {
+            black_box(artemis_macros_impl::code_first::derive_input_object(
+                cf_input.clone(),
+            ))
+        });
+    });
+    group.bench_function("enum", |b| {
+        b.iter(|| {
+            black_box(artemis_macros_impl::code_first::derive_enum(
+                cf_enum.clone(),
+            ))
+        });
+    });
+    group.bench_function("union", |b| {
+        b.iter(|| {
+            black_box(artemis_macros_impl::code_first::derive_union(
+                cf_union.clone(),
+            ))
+        });
+    });
+    group.bench_function("interface", |b| {
+        b.iter(|| {
+            black_box(artemis_macros_impl::code_first::derive_interface(
+                cf_iface.clone(),
+            ))
+        });
+    });
+    group.finish();
+}
+
 fn bench_sdl_parse(c: &mut Criterion) {
     let mut group = c.benchmark_group("sdl");
     let schema = sup::SCHEMA;
@@ -203,6 +257,7 @@ fn bench_all(c: &mut Criterion) {
     bench_resolvers(c);
     bench_functions(c);
     bench_derives(c);
+    bench_code_first(c);
     bench_sdl_parse(c);
     bench_crate_workloads(c);
 }

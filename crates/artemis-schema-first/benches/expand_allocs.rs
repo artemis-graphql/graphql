@@ -128,6 +128,34 @@ fn main() {
         artemis_macros_impl::derive_scalar(scalar_item.clone())
     });
 
+    let cf_obj = sup::cf_object_block();
+    let cf_simple = sup::cf_simple_object_item();
+    let cf_input = sup::cf_input_object_item();
+    let cf_enum = sup::cf_enum_item();
+    let cf_union = sup::cf_union_item();
+    let cf_iface = sup::cf_interface_item();
+    measure_item(
+        "code_first/object (20 methods)",
+        &mut rows,
+        &mut sizes,
+        || artemis_macros_impl::code_first::object(empty.clone(), cf_obj.clone()),
+    );
+    measure_item("code_first/simple_object", &mut rows, &mut sizes, || {
+        artemis_macros_impl::code_first::derive_simple_object(cf_simple.clone())
+    });
+    measure_item("code_first/input_object", &mut rows, &mut sizes, || {
+        artemis_macros_impl::code_first::derive_input_object(cf_input.clone())
+    });
+    measure_item("code_first/enum", &mut rows, &mut sizes, || {
+        artemis_macros_impl::code_first::derive_enum(cf_enum.clone())
+    });
+    measure_item("code_first/union", &mut rows, &mut sizes, || {
+        artemis_macros_impl::code_first::derive_union(cf_union.clone())
+    });
+    measure_item("code_first/interface", &mut rows, &mut sizes, || {
+        artemis_macros_impl::code_first::derive_interface(cf_iface.clone())
+    });
+
     // SDL parse & index across small (library), medium (~35 KB) and large (~215 KB).
     let library_sdl =
         std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(schema))

@@ -21,11 +21,13 @@ impl<F: Fn(&mut TokenStream)> ToTokens for Lazy<F> {
     }
 }
 
-/// Path to `artemis_server` (`::artemis_server` or a user-supplied `crate = ...`).
+/// Path to `artemis_server` (`::artemis_server`, `::artemis_code_first::__private::artemis_server`,
+/// or a user-supplied `crate = ...` / `server_crate = ...`).
 #[derive(Clone, Copy)]
 pub(crate) enum CratePath<'a> {
     Default,
     Custom(&'a Type),
+    CodeFirst(Option<&'a Type>),
 }
 
 impl<'a> CratePath<'a> {
@@ -40,6 +42,18 @@ impl<'a> CratePath<'a> {
                 ident(out, "artemis_server", span);
             }
             Self::Custom(ty) => ty.to_tokens(out),
+            Self::CodeFirst(cf) => {
+                if let Some(ty) = cf {
+                    ty.to_tokens(out);
+                } else {
+                    colon2(out, span);
+                    ident(out, "artemis_code_first", span);
+                }
+                colon2(out, span);
+                ident(out, "__private", span);
+                colon2(out, span);
+                ident(out, "artemis_server", span);
+            }
         }
     }
 }
@@ -110,18 +124,42 @@ pub(crate) fn group(
     out.append(TokenTree::Group(g));
 }
 
+#[inline]
+pub(crate) fn empty_parens(out: &mut TokenStream, empty: &TokenStream, span: Span) {
+    let mut g = Group::new(Delimiter::Parenthesis, empty.clone());
+    g.set_span(span);
+    out.append(TokenTree::Group(g));
+}
+
+/// Build the `[allow(clippy::needless_pass_by_value)]` bracket group once so
+/// a `#[resolvers]` or `#[object]` block can reuse it via cheap `Group::clone`
+/// across every method instead of rebuilding 3 `Ident`s and 2 `TokenStream`s
+/// per method.
+pub(crate) fn allow_needless_pass_by_value_group() -> Group {
+    let span = Span::call_site();
+    let mut g = TokenStream::new();
+    ident(&mut g, "allow", span);
+    group(&mut g, Delimiter::Parenthesis, span, |inner| {
+        ident(inner, "clippy", span);
+        colon2(inner, span);
+        ident(inner, "needless_pass_by_value", span);
+    });
+    let mut grp = Group::new(Delimiter::Bracket, g);
+    grp.set_span(span);
+    grp
+}
+
+/// Emit `#[allow(clippy::needless_pass_by_value)]` reusing a prebuilt bracket group.
+#[inline]
+pub(crate) fn emit_allow_needless_pass_by_value(out: &mut TokenStream, group: &Group) {
+    punct(out, '#', Spacing::Alone, Span::call_site());
+    out.append(TokenTree::Group(group.clone()));
+}
+
 /// Emit `#[allow(clippy::needless_pass_by_value)]` directly.
 pub(crate) fn allow_needless_pass_by_value(out: &mut TokenStream) {
-    let span = Span::call_site();
-    punct(out, '#', Spacing::Alone, span);
-    group(out, Delimiter::Bracket, span, |g| {
-        ident(g, "allow", span);
-        group(g, Delimiter::Parenthesis, span, |inner| {
-            ident(inner, "clippy", span);
-            colon2(inner, span);
-            ident(inner, "needless_pass_by_value", span);
-        });
-    });
+    let group = allow_needless_pass_by_value_group();
+    emit_allow_needless_pass_by_value(out, &group);
 }
 
 /// Emit `::core::result::Result::Ok`.
