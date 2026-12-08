@@ -35,6 +35,7 @@ use std::sync::Arc;
 
 use artemis_axum::GraphQL;
 use artemis_axum::ws::{ConnectionData, ConnectionInit, ConnectionRejected, GraphQLWs, Shutdown};
+use artemis_schema_first::SimpleObject;
 use artemis_server::{Error, Request, Server, Value, codes, stream};
 use axum::Router;
 use axum::http::StatusCode;
@@ -43,7 +44,7 @@ use axum::response::IntoResponse;
 use axum::routing::get;
 
 pub use inventory::{
-    CHANGES_CAPACITY, Inventory, InventoryError, Product, ProductLoader, StockChanges,
+    CHANGES_CAPACITY, Inventory, InventoryError, Product, ProductLoader, StockChanges, Warehouse,
     WarehouseLoader,
 };
 
@@ -55,7 +56,7 @@ pub const USER_HEADER: &str = "x-user-id";
 
 /// The authenticated caller, attached to requests that carry
 /// [`USER_HEADER`].
-#[derive(Debug, Clone)]
+#[derive(SimpleObject, Debug, Clone)]
 pub struct Viewer {
     /// The caller's id.
     pub id: String,
@@ -75,7 +76,7 @@ pub fn server(inventory: &Arc<Inventory>) -> Result<Server, artemis_server::Buil
         .query("product", |ctx| {
             let loader = ctx.loader::<ProductLoader>()?;
             let sku = ctx.arg::<String>("sku")?;
-            Ok(async move { Ok(loader.load(sku).await?.unwrap_or(Value::Null)) })
+            Ok(async move { Ok(loader.load(sku).await?) })
         })
         // An async list: with `@stream` each product is sent as the stream
         // yields it, otherwise the stream is collected into the list.
@@ -83,14 +84,9 @@ pub fn server(inventory: &Arc<Inventory>) -> Result<Server, artemis_server::Buil
             let first = ctx.arg::<Option<usize>>("first")?.unwrap_or(10);
             let since = ctx.arg::<Option<i64>>("updatedSince")?;
             let inventory = ctx.try_data::<Inventory>()?;
-            let products = inventory.list(first, since);
-            Ok(stream::iter(products.into_iter().map(|p| p.to_value())))
+            Ok(stream::iter(inventory.list(first, since)))
         })
-        .query("me", |ctx| {
-            Ok(ctx
-                .data::<Viewer>()
-                .map(|v| Value::object([("id", Value::from(v.id.as_str()))])))
-        })
+        .query("me", |ctx| Ok(ctx.data::<Viewer>().cloned()))
         .mutation("restock", |ctx| {
             if ctx.data::<Viewer>().is_none() {
                 return Err(
@@ -100,20 +96,15 @@ pub fn server(inventory: &Arc<Inventory>) -> Result<Server, artemis_server::Buil
             }
             let sku: String = ctx.arg("sku")?;
             let quantity: i64 = ctx.arg("quantity")?;
-            Ok(ctx
-                .try_data::<Inventory>()?
-                .restock(&sku, quantity)?
-                .to_value())
+            Ok(ctx.try_data::<Inventory>()?.restock(&sku, quantity)?)
         })
         .subscription("stockChanged", |ctx| {
             let sku = ctx.arg::<Option<String>>("sku")?;
-            Ok(ctx
-                .try_data::<Inventory>()?
-                .stock_changes(sku, Product::to_value))
+            Ok(ctx.try_data::<Inventory>()?.stock_changes(sku, Product::clone))
         })
         .resolver("Product", "warehouse", |ctx| {
             let loader = ctx.loader::<WarehouseLoader>()?;
-            let code = ctx.parent_as::<String>("warehouseCode")?;
+            let code = ctx.parent_typed::<Product>()?.warehouse.clone();
             Ok(async move {
                 loader
                     .load(code.clone())

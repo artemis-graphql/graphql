@@ -118,7 +118,7 @@ pub(crate) fn describe(value: &Value) -> String {
         Value::String(_) => "a string",
         Value::Enum(_) => "an enum value",
         Value::List(_) => "a list",
-        Value::Object(_) => "an object",
+        Value::Object(_) | Value::Typed(_) => "an object",
     };
     format!("{kind} {}", truncate(&value.to_json_string(), 200))
 }

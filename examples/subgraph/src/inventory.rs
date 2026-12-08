@@ -11,6 +11,7 @@ use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use artemis_dataloader::BatchLoader;
+use artemis_schema_first::SimpleObject;
 use artemis_server::stream::Stream;
 use artemis_server::{FieldError, ToFieldError, Value, codes};
 use tokio::sync::broadcast;
@@ -20,7 +21,8 @@ use tokio::sync::broadcast;
 pub const CHANGES_CAPACITY: usize = 64;
 
 /// A product record.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(SimpleObject, Debug, Clone, PartialEq, Eq)]
+#[graphql(resolvers = "warehouse")]
 pub struct Product {
     /// Stock keeping unit (the entity key).
     pub sku: String,
@@ -28,25 +30,21 @@ pub struct Product {
     pub name: String,
     /// Units in stock.
     pub stock: i64,
-    /// Last change, in seconds since the Unix epoch.
+    /// Last change, in seconds since the Unix epoch (`DateTime` scalar).
     pub updated_at: i64,
-    /// Code of the warehouse holding the stock.
+    /// Code of the warehouse holding the stock (resolved to a [`Warehouse`]
+    /// by `Product.warehouse`; never serialized directly).
+    #[graphql(internal)]
     pub warehouse: String,
 }
 
-impl Product {
-    /// The GraphQL value resolvers return (`updatedAt` is serialized by the
-    /// `DateTime` scalar; `warehouse` is resolved from `warehouseCode`).
-    pub fn to_value(&self) -> Value {
-        Value::object([
-            ("__typename", Value::from("Product")),
-            ("sku", Value::from(self.sku.as_str())),
-            ("name", Value::from(self.name.as_str())),
-            ("stock", Value::Int(self.stock)),
-            ("updatedAt", Value::Int(self.updated_at)),
-            ("warehouseCode", Value::from(self.warehouse.as_str())),
-        ])
-    }
+/// A warehouse holding inventory.
+#[derive(SimpleObject, Debug, Clone, PartialEq, Eq)]
+pub struct Warehouse {
+    /// Short warehouse code.
+    pub code: String,
+    /// City where the warehouse is located.
+    pub city: String,
 }
 
 /// A domain error, mapped to GraphQL errors with `extensions.code` by
@@ -246,18 +244,18 @@ pub struct ProductLoader(pub Arc<Inventory>);
 
 impl BatchLoader for ProductLoader {
     type Key = String;
-    type Value = Value;
+    type Value = Product;
     type Error = Infallible;
 
     fn load(
         &self,
         skus: &[String],
-    ) -> impl Future<Output = Result<HashMap<String, Value>, Infallible>> + Send {
+    ) -> impl Future<Output = Result<HashMap<String, Product>, Infallible>> + Send {
         self.0.product_batches.fetch_add(1, Ordering::SeqCst);
         let products = self.0.products.read().expect("lock");
         let found = skus
             .iter()
-            .filter_map(|sku| products.get(sku).map(|p| (sku.clone(), p.to_value())))
+            .filter_map(|sku| products.get(sku).map(|p| (sku.clone(), p.clone())))
             .collect();
         ready(Ok(found))
     }
@@ -269,23 +267,25 @@ pub struct WarehouseLoader(pub Arc<Inventory>);
 
 impl BatchLoader for WarehouseLoader {
     type Key = String;
-    type Value = Value;
+    type Value = Warehouse;
     type Error = Infallible;
 
     fn load(
         &self,
         codes: &[String],
-    ) -> impl Future<Output = Result<HashMap<String, Value>, Infallible>> + Send {
+    ) -> impl Future<Output = Result<HashMap<String, Warehouse>, Infallible>> + Send {
         self.0.warehouse_batches.fetch_add(1, Ordering::SeqCst);
         let found = codes
             .iter()
             .filter_map(|code| {
                 self.0.warehouses.get(code).map(|city| {
-                    let value = Value::object([
-                        ("code", Value::from(code.as_str())),
-                        ("city", Value::from(city.as_str())),
-                    ]);
-                    (code.clone(), value)
+                    (
+                        code.clone(),
+                        Warehouse {
+                            code: code.clone(),
+                            city: city.clone(),
+                        },
+                    )
                 })
             })
             .collect();

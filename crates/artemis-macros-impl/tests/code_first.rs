@@ -4,7 +4,7 @@ use artemis_macros_impl::code_first;
 use quote::quote;
 
 #[test]
-fn simple_object_expands_into_value_from_value_and_graphql_type() {
+fn simple_object_expands_typed_object_into_value_and_graphql_type() {
     let out = code_first::derive_simple_object(quote! {
         /// A book.
         #[graphql(key = "id", complex)]
@@ -17,17 +17,20 @@ fn simple_object_expands_into_value_from_value_and_graphql_type() {
     })
     .to_string();
 
+    assert!(out.contains("TypedObject"), "{out}");
     assert!(out.contains("IntoValue"), "{out}");
-    assert!(out.contains("FromValue"), "{out}");
+    assert!(out.contains("AsFieldValue"), "{out}");
     assert!(out.contains("GraphQLType"), "{out}");
     assert!(out.contains("OutputType"), "{out}");
     assert!(out.contains("ComplexObject"), "{out}");
     assert!(out.contains("DirectiveMeta :: key"), "{out}");
-    assert!(out.contains("\"authorId\""), "{out}");
+    // Internal fields stay on the Rust struct (reachable via `&self` / `parent_typed`)
+    // and are never exposed as GraphQL fields.
+    assert!(!out.contains("\"authorId\""), "{out}");
 }
 
 #[test]
-fn simple_object_with_skip_omits_from_value() {
+fn simple_object_with_skip_still_implements_typed_object() {
     let out = code_first::derive_simple_object(quote! {
         struct Holder {
             id: Id,
@@ -37,8 +40,9 @@ fn simple_object_with_skip_omits_from_value() {
     })
     .to_string();
 
+    assert!(out.contains("TypedObject"), "{out}");
     assert!(out.contains("IntoValue"), "{out}");
-    assert!(!out.contains("FromValue"), "{out}");
+    assert!(!out.contains("\"secret\""), "{out}");
 }
 
 #[test]

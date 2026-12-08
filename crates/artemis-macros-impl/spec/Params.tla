@@ -83,7 +83,6 @@ Classify(s, a, h, t) ==
            [] h = "loader" -> IF t = "DL" THEN "Loader" ELSE "err"
            [] h = "parent" ->
                 IF IsEntity(s) THEN "err"
-                ELSE IF a /\ t \in Refs THEN "err"
                 ELSE IF t \in Refs THEN "ParentRef" ELSE "ParentOwned"
            [] h = "ctx" -> Context(s, a, t)
            [] h = "none" ->
@@ -168,8 +167,10 @@ Supplied(s) ==
          }
 
 \* Roles that borrow from the request context and cannot cross an async
-\* `'static` future boundary.
-BorrowingRoles == {"CtxV", "CtxR", "ECtx", "RepR", "LCtxR", "DataRef", "LocalRef", "ParentRef"}
+\* `'static` future boundary. Typed `#[parent] p: &T` extracts an owned
+\* `Arc<T>` in async functions and borrows from it inside `async move`, so
+\* `ParentRef` (for non-`Value` types without a field name) is valid in async.
+BorrowingRoles == {"CtxV", "CtxR", "ECtx", "RepR", "LCtxR", "DataRef", "LocalRef"}
 
 \* Uses of the closure's context / representation(s) in the call. A
 \* by-value use moves a non-Copy value (`Ctx`, `Representation`,

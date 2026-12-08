@@ -1927,6 +1927,22 @@ impl Emitter<'_> {
                 }
                 c.push("])");
             }
+            Value::Typed(obj) => {
+                let fields = obj.to_value_object();
+                c.push(v);
+                c.push("::object([");
+                for (i, (k, item)) in fields.iter().enumerate() {
+                    if i > 0 {
+                        c.push(", ");
+                    }
+                    c.push_char('(');
+                    c.push_lit(k);
+                    c.push(", ");
+                    self.push_value_expr(c, item);
+                    c.push_char(')');
+                }
+                c.push("])");
+            }
         }
     }
 

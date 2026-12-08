@@ -1,0 +1,30 @@
+extend schema
+  @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key", "@external"])
+
+type Query {
+  product(sku: ID!): Product
+}
+
+type Product @key(fields: "sku") {
+  sku: ID!
+  name: String!
+  stock: Int!
+  tags: [String!]!
+  note: String
+  warehouse: Warehouse!
+  reviews(first: Int = 5): [String!]!
+  externalField: String! @external
+}
+
+type Warehouse {
+  code: ID!
+  city: String!
+}
+
+input ProductInput {
+  name: String!
+}
+
+enum Status {
+  ACTIVE
+}

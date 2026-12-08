@@ -10,8 +10,9 @@
 //! Compare [`server`] with `artemis_example_subgraph::server`:
 //!
 //! - resolver functions take typed GraphQL arguments, injected data
-//!   (`#[data]`), dataloaders and parent fields (`#[parent("...")]`) as
-//!   parameters instead of pulling them out of a `Ctx`;
+//!   (`#[data]`), dataloaders and typed parents (`#[parent] product: &Product`)
+//!   as parameters instead of pulling them out of a `Ctx`, and return domain
+//!   structs deriving [`SimpleObject`](artemis_schema_first::SimpleObject);
 //! - `#[resolvers]` turns the impl block into one
 //!   [`Registration`](artemis_server::Registration), registered with
 //!   `ServerBuilder::register`;
@@ -36,11 +37,11 @@ use artemis_dataloader::DataLoader;
 use artemis_example_subgraph::datetime;
 use artemis_schema_first::{Scalar, resolvers};
 use artemis_server::stream::{Iter, Stream, iter};
-use artemis_server::{Error, Server, Value, codes};
+use artemis_server::{Error, Server, codes};
 use axum::Router;
 
 pub use artemis_example_subgraph::{
-    Inventory, InventoryError, Product, ProductLoader, SCHEMA, USER_HEADER, Viewer,
+    Inventory, InventoryError, Product, ProductLoader, SCHEMA, USER_HEADER, Viewer, Warehouse,
     WarehouseLoader, routes, serve_with,
 };
 
@@ -61,7 +62,7 @@ impl InventoryResolvers {
     async fn product(
         sku: String,
         products: DataLoader<ProductLoader>,
-    ) -> Result<Option<Value>, Error> {
+    ) -> Result<Option<Product>, Error> {
         Ok(products.load(sku).await?)
     }
 
@@ -72,15 +73,14 @@ impl InventoryResolvers {
         first: Option<usize>,
         updated_since: Option<DateTime>,
         #[data] inventory: &Inventory,
-    ) -> Iter<std::vec::IntoIter<Value>> {
-        let products = inventory.list(first.unwrap_or(10), updated_since.map(|d| d.0));
-        iter(products.iter().map(Product::to_value).collect::<Vec<_>>())
+    ) -> Iter<std::vec::IntoIter<Product>> {
+        iter(inventory.list(first.unwrap_or(10), updated_since.map(|d| d.0)))
     }
 
     /// The caller, if the request names one.
     #[query]
-    fn me(#[data] viewer: Option<&Viewer>) -> Option<Value> {
-        viewer.map(|v| Value::object([("id", Value::from(v.id.as_str()))]))
+    fn me(#[data] viewer: Option<&Viewer>) -> Option<Viewer> {
+        viewer.cloned()
     }
 
     /// Add stock; requires a caller.
@@ -90,14 +90,14 @@ impl InventoryResolvers {
         quantity: i64,
         #[data] viewer: Option<&Viewer>,
         #[data] inventory: &Inventory,
-    ) -> Result<Value, Error> {
+    ) -> Result<Product, Error> {
         if viewer.is_none() {
             return Err(
                 Error::new(format!("restocking requires the {USER_HEADER} header"))
                     .with_code(codes::UNAUTHENTICATED),
             );
         }
-        Ok(inventory.restock(&sku, quantity)?.to_value())
+        Ok(inventory.restock(&sku, quantity)?)
     }
 
     /// Each product as `restock` changes it (only `sku`'s when given).
@@ -105,20 +105,22 @@ impl InventoryResolvers {
     fn stock_changed(
         sku: Option<String>,
         #[data] inventory: &Inventory,
-    ) -> impl Stream<Item = Value> + Send + use<> {
-        inventory.stock_changes(sku, Product::to_value)
+    ) -> impl Stream<Item = Product> + Send + use<> {
+        inventory.stock_changes(sku, Product::clone)
     }
 
     /// A product's warehouse, batched per level by the warehouse loader.
     #[resolver(Product)]
     async fn warehouse(
-        #[parent("warehouseCode")] code: String,
+        #[parent] product: &Product,
         warehouses: DataLoader<WarehouseLoader>,
-    ) -> Result<Value, Error> {
+    ) -> Result<Warehouse, Error> {
         warehouses
-            .load(code.clone())
+            .load(product.warehouse.clone())
             .await?
-            .ok_or_else(|| Error::internal_message(format!("warehouse {code} is missing")))
+            .ok_or_else(|| {
+                Error::internal_message(format!("warehouse {} is missing", product.warehouse))
+            })
     }
 }
 

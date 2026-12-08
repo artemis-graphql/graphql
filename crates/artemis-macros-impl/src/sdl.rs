@@ -149,6 +149,8 @@ pub struct FieldInfo {
     pub args: Vec<InputInfo>,
     /// Its type.
     pub ty: TypeRef,
+    /// Whether the field carries `@external` (federation).
+    pub is_external: bool,
 }
 
 /// A named type.
@@ -420,6 +422,7 @@ impl SchemaIndex {
             name: f.name.value,
             args: f.arguments.into_iter().map(InputInfo::from_ast).collect(),
             ty: TypeRef::from_ast(f.ty),
+            is_external: f.directives.iter().any(|d| d.name.as_str() == "external"),
         }));
     }
 

@@ -78,6 +78,11 @@ pub fn entity_key(attr: TokenStream, item: TokenStream) -> TokenStream {
     item::entity_key(attr, item)
 }
 
+/// `#[derive(SimpleObject)]` (schema-first).
+pub fn derive_simple_object(item: TokenStream) -> TokenStream {
+    derive::simple_object(item)
+}
+
 /// `#[derive(InputObject)]`.
 pub fn derive_input_object(item: TokenStream) -> TokenStream {
     derive::input_object(item)

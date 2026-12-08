@@ -1,6 +1,7 @@
 //! Schema-first proc macros for [`artemis-server`]: resolver and entity registration
-//! with typed argument and context extraction, derives for input objects,
-//! enums and scalars, and compile-time checks against the SDL.
+//! with typed argument, parent and context extraction, derives for output
+//! objects (`SimpleObject`), input objects, enums and scalars, and
+//! compile-time checks against the SDL.
 //!
 //! The macros only generate calls a user could write by hand: every
 //! expansion is plain calls into `artemis-server`'s public API
@@ -21,7 +22,7 @@
 //! ```
 //!
 //! ```ignore
-//! use artemis_schema_first::{resolvers, Enum, InputObject};
+//! use artemis_schema_first::{resolvers, Enum, InputObject, SimpleObject};
 //! ```
 //!
 //! If `artemis-server` is renamed in your `Cargo.toml`, pass its path with
@@ -191,8 +192,9 @@
 //! | `#[local] x: Arc<T>`, `Option<Arc<T>>`, `T`, `Option<T>` | the same, shared or cloned (usable in `async fn`) |
 //! | `local: &LocalContext` / `LocalContext` | the subtree `LocalContext` map (by value in `async fn`) |
 //! | `loader: DataLoader<L>`, `#[loader("name")]` | this request's dataloader |
-//! | `#[parent] p: T` | the parent value (`&Value`, `Value`, or any `T: FromValue`) |
-//! | `#[parent("field")] f: T` | one field of the parent value |
+//! | `#[parent] p: &T`, `Arc<T>`, `T` | the typed parent struct (`T: TypedObject`, e.g. `#[derive(SimpleObject)]`); `&T` works in both sync and `async fn` |
+//! | `#[parent] p: &Value`, `Value`, `T` | escape hatch: raw parent `Value`, or any `T: FromValue` |
+//! | `#[parent("field")] f: T` | one field of the parent value (works on both `SimpleObject` and `Value::Object` parents) |
 //! | `ctx: &Ctx<'_>` / `Ctx<'_>` | the context itself (sync resolvers) |
 //!
 //! In `#[entity]` and `#[entity_key]` functions, plain parameters are fields
@@ -218,6 +220,15 @@
 //!
 //! # Derives
 //!
+//! - [`SimpleObject`] (structs with named fields): `TypedObject`, `IntoValue`,
+//!   and `AsFieldValue` so the struct can be returned directly from resolvers,
+//!   streams, `WithLocal<T>`, and dataloaders, and read back in child resolvers
+//!   via `#[parent] p: &T` or `ctx.parent_typed::<T>()`. Fields are camelCased
+//!   by default; `#[graphql(internal)]` and `#[graphql(skip)]` hide Rust-only
+//!   fields from GraphQL responses while keeping them accessible on the typed
+//!   parent; `#[graphql(resolvers = "a")]` (or `resolvers = ["a", "b"]`)
+//!   declares SDL fields served by field resolvers when compile-time SDL
+//!   checking is enabled.
 //! - [`InputObject`] (structs with named fields): `FromValue` reading each
 //!   field (camelCased) with `input_field`; `Option` fields are optional,
 //!   `#[graphql(default)]` / `#[graphql(default = expr)]` fill absent
@@ -267,9 +278,12 @@
 //!   `Box<dyn Stream<Item = T>>`, `BoxStream<'_, T>`, unwrapping
 //!   `Result<T, E>`) against the field's type, and for an async-list
 //!   resolver the items against the list's item type;
-//! - derive mismatches: an input object field or enum value missing from
-//!   the SDL, a required input field or an enum value without a Rust
-//!   counterpart, a type of the wrong kind.
+//! - derive mismatches: an output object (`SimpleObject`) field missing from
+//!   the SDL, matching an SDL field that takes arguments, having the wrong
+//!   type/nullability/list-ness, or missing an SDL field not listed in
+//!   `#[graphql(resolvers = ...)]`; an input object field or enum value missing
+//!   from the SDL, a required input field or an enum value without a Rust
+//!   counterpart, or a type of the wrong kind.
 //!
 //! What only rustc can tell (user types, aliases, `Value`) is accepted
 //! here; the server's startup verification remains the safety net, and
@@ -290,8 +304,8 @@
 //!
 //! ```
 //! use std::sync::Arc;
-//! use artemis_schema_first::{Enum, InputObject, resolvers};
-//! use artemis_server::{Request, Server, Value};
+//! use artemis_schema_first::{Enum, InputObject, SimpleObject, resolvers};
+//! use artemis_server::{Request, Server};
 //!
 //! #[derive(Enum, Clone, Copy, PartialEq)]
 //! enum Shelf { Top, Bottom }
@@ -303,25 +317,38 @@
 //!     limit: usize,
 //! }
 //!
-//! struct Library { books: Vec<(String, Shelf)> }
+//! #[derive(SimpleObject, Clone)]
+//! struct Book {
+//!     title: String,
+//!     shelf: Shelf,
+//!     #[graphql(internal)]
+//!     author: String,
+//! }
+//!
+//! struct Library { books: Vec<Book> }
 //!
 //! struct LibraryResolvers;
 //!
 //! #[resolvers]
 //! impl LibraryResolvers {
 //!     #[query]
-//!     fn books(filter: Option<BookFilter>, #[data] library: &Library) -> Vec<String> {
+//!     fn books(filter: Option<BookFilter>, #[data] library: &Library) -> Vec<Book> {
 //!         let (shelf, limit) = filter.map_or((None, 10), |f| (f.shelf, f.limit));
 //!         library.books.iter()
-//!             .filter(|(_, s)| shelf.is_none_or(|want| *s == want))
+//!             .filter(|b| shelf.is_none_or(|want| b.shelf == want))
 //!             .take(limit)
-//!             .map(|(title, _)| title.clone())
+//!             .cloned()
 //!             .collect()
+//!     }
+//!
+//!     #[resolver(Book)]
+//!     fn byline(#[parent] book: &Book) -> String {
+//!         format!("{} by {}", book.title, book.author)
 //!     }
 //!
 //!     #[query]
 //!     async fn shelf_of(title: String, #[data] library: Arc<Library>) -> Option<Shelf> {
-//!         library.books.iter().find(|(t, _)| *t == title).map(|(_, s)| *s)
+//!         library.books.iter().find(|b| b.title == title).map(|b| b.shelf)
 //!     }
 //! }
 //!
@@ -329,19 +356,28 @@
 //!     .sdl(r#"
 //!         enum Shelf { TOP BOTTOM }
 //!         input BookFilter { shelf: Shelf limit: Int }
-//!         type Query { books(filter: BookFilter): [String!]! shelfOf(title: String!): Shelf }
+//!         type Book { title: String! shelf: Shelf! byline: String! }
+//!         type Query { books(filter: BookFilter): [Book!]! shelfOf(title: String!): Shelf }
 //!     "#)
-//!     .app_data(Library { books: vec![("Dune".into(), Shelf::Top), ("Emma".into(), Shelf::Bottom)] })
+//!     .app_data(Library {
+//!         books: vec![
+//!             Book { title: "Dune".into(), shelf: Shelf::Top, author: "Frank Herbert".into() },
+//!             Book { title: "Emma".into(), shelf: Shelf::Bottom, author: "Jane Austen".into() },
+//!         ],
+//!     })
 //!     .register(LibraryResolvers)
 //!     .build()
 //!     .unwrap();
 //!
 //! let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
 //! let response = rt.block_on(server.execute(Request::new(
-//!     r#"{ books(filter: { shelf: BOTTOM }) shelfOf(title: "Dune") }"#,
+//!     r#"{ books(filter: { shelf: BOTTOM }) { title byline } shelfOf(title: "Dune") }"#,
 //! )));
 //! assert!(response.errors.is_empty(), "{:?}", response.errors);
-//! assert_eq!(response.data.unwrap().to_json_string(), r#"{"books":["Emma"],"shelfOf":"TOP"}"#);
+//! assert_eq!(
+//!     response.data.unwrap().to_json_string(),
+//!     r#"{"books":[{"title":"Emma","byline":"Emma by Jane Austen"}],"shelfOf":"TOP"}"#,
+//! );
 //! ```
 //!
 //! [`artemis-server`]: https://docs.rs/artemis-server
@@ -656,6 +692,56 @@ pub fn entity(attr: TokenStream, item: TokenStream) -> TokenStream {
 #[proc_macro_attribute]
 pub fn entity_key(attr: TokenStream, item: TokenStream) -> TokenStream {
     artemis_macros_impl::entity_key(attr.into(), item.into()).into()
+}
+
+/// Derive `TypedObject`, `IntoValue`, and `AsFieldValue` for a struct with
+/// named fields representing a GraphQL output object.
+///
+/// When a schema path is configured (`#[graphql(schema = "...")]` or
+/// `[package.metadata.artemis] schema`), every visible field is checked against
+/// the SDL object type at compile time (unknown fields, missing fields without
+/// resolvers, fields with arguments, wrong types, wrong nullability).
+///
+/// Use `#[graphql(internal)]` (or `#[graphql(skip)]`) for Rust-only fields
+/// carried on the parent struct for child resolvers that must never reach a
+/// response, and `#[graphql(resolvers = "field")]` (or
+/// `#[graphql(resolvers = ["a", "b"])]`) for SDL fields served by registered
+/// field resolvers.
+///
+/// ```
+/// use artemis_schema_first::SimpleObject;
+/// use artemis_server::{Request, Server};
+///
+/// #[derive(SimpleObject)]
+/// #[graphql(resolvers = "byline")]
+/// struct Book {
+///     id: String,
+///     title: String,
+///     #[graphql(internal)]
+///     author_name: String,
+/// }
+///
+/// let server = Server::builder()
+///     .sdl("type Query { book: Book! } type Book { id: ID! title: String! byline: String! }")
+///     .query("book", |_| Ok(Book {
+///         id: "1".into(),
+///         title: "Dune".into(),
+///         author_name: "Frank Herbert".into(),
+///     }))
+///     .resolver("Book", "byline", |ctx| {
+///         let book = ctx.parent_typed::<Book>()?;
+///         Ok(format!("{} by {}", book.title, book.author_name))
+///     })
+///     .build()
+///     .unwrap();
+///
+/// let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+/// let resp = rt.block_on(server.execute(Request::new("{ book { id title byline } }")));
+/// assert_eq!(resp.to_json_string(), r#"{"data":{"book":{"id":"1","title":"Dune","byline":"Dune by Frank Herbert"}}}"#);
+/// ```
+#[proc_macro_derive(SimpleObject, attributes(graphql))]
+pub fn derive_simple_object(item: TokenStream) -> TokenStream {
+    artemis_macros_impl::derive_simple_object(item.into()).into()
 }
 
 /// Derive `FromValue` for a struct with named fields read from a GraphQL

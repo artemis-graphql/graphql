@@ -15,14 +15,26 @@ three answer every request identically.
 
 ## The runtime API
 
-A resolver is a closure over a `Ctx`. The context gives typed arguments,
-the parent value, request and application data, and dataloaders:
+A resolver is a closure over a `Ctx`. Return domain structs deriving
+`SimpleObject` (with `#[graphql(internal)]` for Rust-only fields that child
+resolvers need without exposing them in the schema) and read the typed parent
+with `ctx.parent_typed::<T>()` (or `ctx.parent_arc::<T>()` to carry it into an
+`async move` block). Dynamic `Value::object` and `ctx.parent_as` remain
+available as an escape hatch:
 
 ```rust
-use artemis_server::{Server, Value};
+use artemis_schema_first::SimpleObject;
+use artemis_server::Server;
 use artemis_test::Tester;
 
 struct Catalog { currency: &'static str }
+
+#[derive(SimpleObject)]
+struct Product {
+    sku: String,
+    #[graphql(internal)]
+    cents: i64,
+}
 
 let server = Server::builder()
     .sdl(r#"
@@ -33,11 +45,11 @@ let server = Server::builder()
     .app_data(Catalog { currency: "EUR" })
     .query("product", |ctx| {
         let sku: String = ctx.arg("sku")?;
-        Ok(Value::object([("sku", Value::from(sku)), ("cents", Value::from(1999))]))
+        Ok(Product { sku, cents: 1999 })
     })
-    // A field resolver reads its parent.
+    // A field resolver reads its typed parent (including internal fields).
     .resolver("Product", "price", |ctx| {
-        let cents: i64 = ctx.parent_as("cents")?;
+        let cents = ctx.parent_typed::<Product>()?.cents;
         let with_tax: bool = ctx.arg("withTax")?;
         let cents = if with_tax { cents * 120 / 100 } else { cents };
         let catalog = ctx.try_data::<Catalog>()?;
@@ -58,10 +70,18 @@ Tester::new(server)
   For trait-based resolvers whose futures borrow `&self` and `&Ctx<'_>` across
   `.await`, use `field_resolver` (`AsyncResolver`, `DetachedAsyncResolver`, or
   `artemis_core::FieldResolver`).
-- Values convert through `IntoValue` (results) and `FromValue` /
-  `FromValueRef` (arguments and parents). These are implemented for the
-  scalars, `Option`, `Vec`, `Value` and `OrderedMap`, and derived by the
-  macros.
+- Output structs deriving `SimpleObject` implement `TypedObject` and
+  `IntoValue`: the executor carries the struct directly as `Value::Typed`
+  without allocating an intermediate `Value::Object` map, reads visible fields
+  directly (moving them when unshared), and downcasts the parent in O(1) for
+  `ctx.parent_typed::<T>()` and `ctx.parent_arc::<T>()`. If a field resolver
+  is registered for a field that the struct also has, the registered resolver
+  takes precedence while still seeing the struct's original field via
+  `ctx.parent_typed::<T>()`.
+- Other values convert through `IntoValue` (results) and `FromValue` /
+  `FromValueRef` (arguments and dynamic `ctx.parent_as` / `ctx.parent_ref`
+  lookups). These are implemented for the scalars, `Option`, `Vec`, `Value`
+  and `OrderedMap`, and derived by the macros.
 - `Registration` groups registrations. `ServerBuilder::register` applies
   them.
 - Request data is attached per request with `Request::data` (a transport's
@@ -71,32 +91,45 @@ Tester::new(server)
 
 When a parent field computes contextual state that only applies to its own
 subtree (such as a resolved tenant, locale, currency, or authorization scope)
-without polluting sibling fields or smuggling hidden keys into `Value` maps,
-return `WithLocal<T>` and read it in descendant resolvers via
-`ctx.local::<T>()` / `ctx.try_local::<T>()` (or `#[local]` in macros):
+without polluting sibling fields, return `WithLocal<T>` and read it in
+descendant resolvers via `ctx.local::<T>()` / `ctx.try_local::<T>()` (or
+`#[local]` in macros):
 
 ```rust
-use artemis_schema_first::resolvers;
-use artemis_server::{Server, Value, WithLocal};
+use artemis_schema_first::{SimpleObject, resolvers};
+use artemis_server::{Server, WithLocal};
 use artemis_test::Tester;
 
 #[derive(Clone)]
 struct Currency(&'static str);
+
+#[derive(SimpleObject)]
+struct Org {
+    invoice: Invoice,
+}
+
+#[derive(SimpleObject, Clone)]
+struct Invoice {
+    #[graphql(internal)]
+    cents: i64,
+}
 
 struct Billing;
 
 #[resolvers]
 impl Billing {
     #[query]
-    fn org(id: String) -> WithLocal<Value> {
+    fn org(id: String) -> WithLocal<Org> {
         let cur = if id == "eu" { "EUR" } else { "USD" };
-        let org = Value::object([("invoice", Value::object([("cents", Value::Int(1999))]))]);
+        let org = Org {
+            invoice: Invoice { cents: 1999 },
+        };
         WithLocal::new(org, Currency(cur))
     }
 
     #[resolver(Invoice)]
-    fn total(#[parent("cents")] cents: i64, #[local] cur: &Currency) -> String {
-        format!("{}.{:02} {}", cents / 100, cents % 100, cur.0)
+    fn total(#[parent] invoice: &Invoice, #[local] cur: &Currency) -> String {
+        format!("{}.{:02} {}", invoice.cents / 100, invoice.cents % 100, cur.0)
     }
 }
 
@@ -127,50 +160,68 @@ Tester::new(server)
 ## Macros
 
 Depend on `artemis-schema-first` alongside `artemis-server`. `#[resolvers]`
-on an `impl` block registers its marked functions with typed arguments.
-Arguments are taken by name, with `#[data]`, `#[parent]` and loader
-parameters:
+on an `impl` block registers its marked functions with typed arguments, typed
+outputs (`#[derive(SimpleObject)]`), and typed parents (`#[parent] p: &T` in
+both sync and `async` resolvers, `Arc<T>`, or owned `T` — with
+`#[parent("field")]` and `Value` still available as escape hatches):
 
 ```rust
-use artemis_schema_first::resolvers;
+use artemis_schema_first::{SimpleObject, resolvers};
 use artemis_server::Server;
 use artemis_test::Tester;
+
+#[derive(SimpleObject)]
+struct Book {
+    id: String,
+    title: String,
+    #[graphql(internal)]
+    author: String,
+}
 
 struct Books;
 
 #[resolvers]
 impl Books {
     #[query]
-    fn book(id: String) -> Option<String> {
-        (id == "1").then(|| "Dune".to_owned())
+    fn book(id: String) -> Option<Book> {
+        (id == "1").then(|| Book {
+            id,
+            title: "Dune".into(),
+            author: "Frank Herbert".into(),
+        })
     }
 
-    #[query]
-    fn shout(text: String, times: Option<i64>) -> String {
-        text.to_uppercase().repeat(times.unwrap_or(1) as usize)
+    #[resolver(Book)]
+    fn byline(#[parent] book: &Book) -> String {
+        format!("{} by {}", book.title, book.author)
     }
 }
 
 let server = Server::builder()
-    .sdl("type Query { book(id: ID!): String shout(text: String!, times: Int): String! }")
+    .sdl(r#"
+        type Query { book(id: ID!): Book }
+        type Book { id: ID! title: String! byline: String! }
+    "#)
     .register(Books)
     .build()
     .unwrap();
 Tester::new(server)
-    .execute_blocking(r#"{ book(id: "1") shout(text: "hi", times: 2) }"#)
-    .assert_data(r#"{"book":"Dune","shout":"HIHI"}"#);
+    .execute_blocking(r#"{ book(id: "1") { title byline } }"#)
+    .assert_data(r#"{"book":{"title":"Dune","byline":"Dune by Frank Herbert"}}"#);
 ```
 
 With `[package.metadata.artemis] schema = "path/to/schema.graphql"` in
-`Cargo.toml`, the macros also check names, `@key` fields and argument types
-against the SDL at compile time (see the `artemis-schema-first` crate docs and
+`Cargo.toml`, the macros also check names, `@key` fields, argument types, and
+`SimpleObject` structs (unknown fields, missing fields without
+`#[graphql(resolvers = "...")]`, wrong types and nullability) against the SDL
+at compile time (see the `artemis-schema-first` crate docs and
 `examples/subgraph-macros`). Federation entities can be declared directly on
 the `#[resolvers]` impl block when no function body is needed
 (`#[entity(Product, key = "sku", loader = ProductLoader)]` or
 `#[entity(Product, from_representation)]`), or on methods for custom logic
 (`#[entity(Product)]`, `#[entity(Product, batch)]`, or
-`#[entity_key(Product, loader = ProductLoader)]`). The derives `InputObject`,
-`Enum` and `Scalar` implement the value conversions.
+`#[entity_key(Product, loader = ProductLoader)]`). The derives `SimpleObject`,
+`InputObject`, `Enum` and `Scalar` implement the value conversions.
 
 ## Code generation
 
