@@ -1978,9 +1978,12 @@ fn emit_inferred_input_field(
     });
 }
 
-/// Emit the key closure for a declarative `#[entity(Type, key = "...", loader = L)]`
-/// or `#[entity(Type, key = ["a", "b"], loader = L)]`: reads the named key field(s)
-/// directly into the loader's key type without a user function.
+/// Emit the key closure for a declarative compound-key
+/// `#[entity(Type, key = ["a", "b"], loader = L)]`: reads the named key fields
+/// into a tuple loader key without a user function.
+///
+/// Single-key `#[entity(Type, key = "a", loader = L)]` does not call this; it
+/// emits `ServerBuilder::entity_loader` / `entity_loader_named` directly.
 pub(crate) fn emit_entity_loader_key_closure(
     krate: CratePath<'_>,
     type_name: &str,
@@ -2000,42 +2003,34 @@ pub(crate) fn emit_entity_loader_key_closure(
     emit::ident(out, "Representation", cs);
     emit::punct(out, '|', Spacing::Alone, cs);
     emit::group(out, Delimiter::Brace, cs, |body| {
-        if let [single] = keys {
-            let span = single.span();
-            emit_inferred_input_field(body, krate, rep, type_name, &single.value(), empty, span);
-            emit::punct(body, '.', Spacing::Alone, span);
-            emit::ident(body, "ok", span);
-            emit::empty_parens(body, empty, span);
-        } else {
-            emit::path(body, &["core", "option", "Option", "Some"], cs);
-            emit::group(body, Delimiter::Parenthesis, cs, |some_arg| {
-                emit::group(some_arg, Delimiter::Parenthesis, cs, |tup| {
-                    for (i, key) in keys.iter().enumerate() {
-                        if i > 0 {
-                            emit::punct(tup, ',', Spacing::Alone, cs);
-                        }
-                        let span = key.span();
-                        emit_inferred_input_field(
-                            tup,
-                            krate,
-                            rep,
-                            type_name,
-                            &key.value(),
-                            empty,
-                            span,
-                        );
-                        emit::punct(tup, '.', Spacing::Alone, span);
-                        emit::ident(tup, "ok", span);
-                        emit::empty_parens(tup, empty, span);
-                        emit::punct(tup, '?', Spacing::Alone, span);
+        emit::path(body, &["core", "option", "Option", "Some"], cs);
+        emit::group(body, Delimiter::Parenthesis, cs, |some_arg| {
+            emit::group(some_arg, Delimiter::Parenthesis, cs, |tup| {
+                for (i, key) in keys.iter().enumerate() {
+                    if i > 0 {
+                        emit::punct(tup, ',', Spacing::Alone, cs);
                     }
-                });
+                    let span = key.span();
+                    emit_inferred_input_field(
+                        tup,
+                        krate,
+                        rep,
+                        type_name,
+                        &key.value(),
+                        empty,
+                        span,
+                    );
+                    emit::punct(tup, '.', Spacing::Alone, span);
+                    emit::ident(tup, "ok", span);
+                    emit::empty_parens(tup, empty, span);
+                    emit::punct(tup, '?', Spacing::Alone, span);
+                }
             });
-        }
+        });
     });
 }
 
-/// Emit the key closure for `ServerBuilder::entity_loader`: key fields (and/or
+/// Emit the key closure for `ServerBuilder::entity_loader_with_key`: key fields (and/or
 /// `&Representation`) → the loader key (`None` when a field is missing or malformed).
 pub(crate) fn emit_entity_loader_closure(
     g: &Gen<'_>,

@@ -15,6 +15,7 @@ use futures_util::FutureExt;
 use crate::context::{EntityCtx, Shared};
 use crate::error::{Error, ErrorPolicy, codes};
 use crate::local::IntoResolveOutput;
+use crate::value::FromValue;
 
 /// One representation at a time, synchronously.
 pub(crate) struct EntityFn<F> {
@@ -281,6 +282,42 @@ where
     }
 }
 
+/// How [`LoaderEntity`] extracts a loader key from a federation representation.
+pub(crate) trait EntityKey<K>: Send + Sync {
+    fn extract(&self, rep: &Representation) -> Option<K>;
+
+    /// The named `@key` field extracted by a by-name entity loader, if any.
+    fn key_field(&self) -> Option<&str> {
+        None
+    }
+}
+
+/// Extracts a single named key field from a representation via [`FromValue`].
+pub(crate) struct FieldKey {
+    pub(crate) field: String,
+}
+
+impl<K: FromValue> EntityKey<K> for FieldKey {
+    #[inline]
+    fn extract(&self, rep: &Representation) -> Option<K> {
+        rep.get(&self.field).and_then(|v| K::from_value(v).ok())
+    }
+
+    fn key_field(&self) -> Option<&str> {
+        Some(&self.field)
+    }
+}
+
+impl<K, F> EntityKey<K> for F
+where
+    F: Fn(&Representation) -> Option<K> + Send + Sync,
+{
+    #[inline]
+    fn extract(&self, rep: &Representation) -> Option<K> {
+        self(rep)
+    }
+}
+
 /// Resolves a batch through this request's `DataLoader<L>`: each
 /// representation is projected to a key with `key`, the keys go through
 /// one `load_many_ordered`, and the values come back in representation
@@ -289,19 +326,19 @@ where
 /// The batch is dispatched by the executor together with any other loads of
 /// the same level, and the loader's per-request cache is shared with field
 /// resolvers using the same loader.
-pub(crate) struct LoaderEntity<L, KF> {
-    pub(crate) key: KF,
+pub(crate) struct LoaderEntity<L, K> {
+    pub(crate) key: K,
     pub(crate) name: Option<String>,
     pub(crate) shared: Arc<Shared>,
     pub(crate) _types: PhantomData<fn() -> L>,
 }
 
-impl<L, KF> EntityResolver for LoaderEntity<L, KF>
+impl<L, K> EntityResolver for LoaderEntity<L, K>
 where
     L: BatchLoader + 'static,
     L::Value: IntoResolveOutput,
     L::Error: Into<Error>,
-    KF: Fn(&Representation) -> Option<L::Key> + Send + Sync,
+    K: EntityKey<L::Key>,
 {
     fn resolve_entities<'a>(
         &'a self,
@@ -323,7 +360,7 @@ where
         // its key fields (the error path); valid batches allocate nothing extra.
         let mut has_key: Option<Vec<bool>> = None;
         for (i, r) in representations.iter().enumerate() {
-            if let Some(k) = (self.key)(r) {
+            if let Some(k) = self.key.extract(r) {
                 keys.push(k);
                 if let Some(mask) = &mut has_key {
                     mask.push(true);

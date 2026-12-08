@@ -318,7 +318,7 @@ fn subgraph(db: &Arc<Db>) -> Server {
             let db = ctx.data::<Db>()?;
             Ok(reviews_where(db, |r| r.id.to_string() == id).pop())
         })
-        .entity_loader::<UserLoader>("User", |rep| {
+        .entity_loader_with_key::<UserLoader>("User", |rep| {
             rep.get("id").and_then(Value::as_str)?.parse().ok()
         })
         .entity_from_representation("Product")

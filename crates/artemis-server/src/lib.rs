@@ -30,9 +30,9 @@
 //! - **Federation.** When the SDL is a federation subgraph (it links the
 //!   federation spec, or uses `@key`), the schema is built by
 //!   `artemis-federation` and entity resolvers registered with
-//!   [`ServerBuilder::entity`], [`ServerBuilder::entity_batch`] or
-//!   [`ServerBuilder::entity_loader`] (backed by a dataloader) serve
-//!   `_entities`. Plain schemas work the same way without it.
+//!   [`ServerBuilder::entity`], [`ServerBuilder::entity_batch`], or
+//!   [`ServerBuilder::entity_loader`] / [`ServerBuilder::entity_loader_with_key`]
+//!   (backed by a dataloader) serve `_entities`. Plain schemas work the same way without it.
 //! - **Subscriptions.** A subscription field gets a *subscribe resolver*
 //!   ([`ServerBuilder::subscription`]) returning a stream of events, and
 //!   optionally an event resolver ([`ServerBuilder::subscription_event`])

@@ -20,15 +20,15 @@ use artemis_core::{
 use artemis_dataloader::{BatchLoader, DataLoader, LoaderConfig};
 use artemis_federation::{
     EntityResolver, FederatedTracingInstrumentation, FederatedTracingOptions, FederationDirective,
-    FederationError, Representation, RepresentationEntityResolver, SubgraphBuilder,
-    SubgraphMetadata, TransformedSubgraph, transform,
+    FederationError, FieldSetSelection, Representation, RepresentationEntityResolver,
+    SubgraphBuilder, SubgraphMetadata, TransformedSubgraph, transform,
 };
 use artemis_parser::{self as ast, OperationType};
 
 use crate::context::{Ctx, EntityCtx, Shared};
 use crate::diagnostics::{BuildError, Diagnostic, DiagnosticCode, hint};
 use crate::directive::{DirectiveLocation, DirectiveSite, DirectiveWiring};
-use crate::entity::{EntityBatchFn, LoaderEntity};
+use crate::entity::{EntityBatchFn, EntityKey, FieldKey, LoaderEntity};
 use crate::error::{
     Error, ErrorPolicy, InternalErrorHook, RegisteredMapper, ToFieldError, mapper_for,
 };
@@ -50,6 +50,7 @@ use crate::resolver::PropertyResolver;
 use crate::scalar::FnScalar;
 use crate::sdl::{FnvBuildHasher, Kind, SchemaIndex, SdlSource, read_path};
 use crate::server::{BuiltSchema, FederationInfo, INST_STRIPES, Server, ServerInner};
+use crate::value::FromValue;
 
 /// Whether the server builds a federation subgraph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -208,6 +209,13 @@ impl EntityMake {
         }
     }
 
+    fn key_field(&self) -> Option<&str> {
+        match self {
+            Self::Ready(_) => None,
+            Self::Factory(f) => f.key_field(),
+        }
+    }
+
     fn make(self, shared: &Arc<Shared>) -> Arc<dyn EntityResolver> {
         match self {
             Self::Ready(r) => r,
@@ -227,6 +235,10 @@ struct EntityRegistration {
 pub(crate) trait EntityFactory {
     /// The dataloader the resolver looks up, and its type.
     fn loader(&self) -> Option<(LoaderLookup<'_>, LoaderType)>;
+    /// The named `@key` field extracted by a by-name entity loader, if any.
+    fn key_field(&self) -> Option<&str> {
+        None
+    }
     fn make(self: Box<Self>, shared: &Arc<Shared>) -> Arc<dyn EntityResolver>;
 }
 
@@ -247,18 +259,18 @@ where
 }
 
 /// A dataloader-backed entity resolver ([`LoaderEntity`]).
-struct LoaderEntityFactory<L, KF> {
-    key: KF,
+struct LoaderEntityFactory<L, K> {
+    key: K,
     name: Option<String>,
     _types: PhantomData<fn() -> L>,
 }
 
-impl<L, KF> EntityFactory for LoaderEntityFactory<L, KF>
+impl<L, K> EntityFactory for LoaderEntityFactory<L, K>
 where
     L: BatchLoader + 'static,
     L::Value: IntoResolveOutput,
     L::Error: Into<Error>,
-    KF: Fn(&Representation) -> Option<L::Key> + Send + Sync + 'static,
+    K: EntityKey<L::Key> + 'static,
 {
     fn loader(&self) -> Option<(LoaderLookup<'_>, LoaderType)> {
         let loader_type = LoaderType::of::<L>();
@@ -267,6 +279,10 @@ where
             Some(name) => LoaderLookup::Named(name),
         };
         Some((lookup, loader_type))
+    }
+
+    fn key_field(&self) -> Option<&str> {
+        self.key.key_field()
     }
 
     fn make(self: Box<Self>, shared: &Arc<Shared>) -> Arc<dyn EntityResolver> {
@@ -337,7 +353,12 @@ enum SchemaInput {
 ///   `loader_factory_with_context`): takes a per-request factory closure
 ///   returning [`DataLoader`] instead of a cloneable [`BatchLoader`].
 /// - **`_named`** (`sdl_named`, `loader_factory_named`,
-///   `entity_loader_named`): registers under a string name.
+///   `entity_loader_named`, `entity_loader_named_with_key`): registers under a
+///   string name.
+/// - **`_with_*`** (`loader_with_config`, `loader_factory_with_context`,
+///   `entity_loader_with_key`, `entity_loader_named_with_key`): takes an extra
+///   configuration or closure (such as a custom key projection for compound
+///   keys).
 #[derive(Default)]
 #[must_use]
 pub struct ServerBuilder {
@@ -998,18 +1019,85 @@ impl ServerBuilder {
     }
 
     /// Back entity type `type_name` with this request's `DataLoader<L>`
-    /// (which must be registered with [`ServerBuilder::loader`]): `key`
-    /// projects a representation to a loader key, the batch goes through
-    /// one `load_many`, and keys the loader does not return resolve to
-    /// `null`. A representation `key` returns `None` for fails with
-    /// `BAD_USER_INPUT`.
+    /// (which must be registered with [`ServerBuilder::loader`]), extracting
+    /// `key_field` from each representation via [`FromValue`].
     ///
-    /// ```ignore
-    /// builder.entity_loader::<ProductLoader>("Product", |rep| {
-    ///     rep.get("id").and_then(Value::as_str).map(str::to_owned)
-    /// })
+    /// `key_field` must be part of a resolvable `@key` of `type_name` in the
+    /// SDL (checked at [`ServerBuilder::build`]). The batch goes through one
+    /// `load_many`, and keys the loader does not return resolve to `null`. A
+    /// representation missing `key_field` or carrying a value of the wrong
+    /// type fails with a per-item `BAD_USER_INPUT` error.
+    ///
+    /// For compound keys or custom conversions, use
+    /// [`ServerBuilder::entity_loader_with_key`].
+    ///
+    /// ```
+    /// # use std::collections::HashMap;
+    /// # use std::future::Future;
+    /// # use artemis_dataloader::BatchLoader;
+    /// # use artemis_server::{Server, Value};
+    /// # #[derive(Clone)]
+    /// # struct ProductLoader;
+    /// # impl BatchLoader for ProductLoader {
+    /// #     type Key = String;
+    /// #     type Value = Value;
+    /// #     type Error = std::convert::Infallible;
+    /// #     fn load(&self, keys: &[String]) -> impl Future<Output = Result<HashMap<String, Value>, Self::Error>> + Send {
+    /// #         std::future::ready(Ok(keys.iter().map(|k| (k.clone(), Value::object([("sku", Value::from(k.as_str()))]))).collect()))
+    /// #     }
+    /// # }
+    /// let server = Server::builder()
+    ///     .sdl(r#"
+    ///         extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+    ///         type Query { ping: Boolean }
+    ///         type Product @key(fields: "sku") { sku: ID! }
+    ///     "#)
+    ///     .loader(ProductLoader)
+    ///     .query("ping", |_ctx| Ok(true))
+    ///     .entity_loader::<ProductLoader>("Product", "sku")
+    ///     .build()
+    ///     .unwrap();
     /// ```
     pub fn entity_loader<L>(
+        self,
+        type_name: impl Into<String>,
+        key_field: impl Into<String>,
+    ) -> Self
+    where
+        L: BatchLoader + 'static,
+        L::Key: FromValue,
+        L::Value: IntoResolveOutput,
+        L::Error: Into<Error>,
+    {
+        self.push_entity(
+            type_name,
+            Box::new(LoaderEntityFactory::<L, FieldKey> {
+                key: FieldKey {
+                    field: key_field.into(),
+                },
+                name: None,
+                _types: PhantomData,
+            }),
+        )
+    }
+
+    /// Back entity type `type_name` with this request's `DataLoader<L>`,
+    /// projecting each representation to a loader key with `key`.
+    ///
+    /// Use this for compound keys, multi-`@key` entities, or custom key
+    /// conversions; for a single key field convertible via [`FromValue`],
+    /// prefer [`ServerBuilder::entity_loader`]. The batch goes through one
+    /// `load_many`, keys the loader does not return resolve to `null`, and a
+    /// representation `key` returns `None` for fails with `BAD_USER_INPUT`.
+    ///
+    /// ```ignore
+    /// builder.entity_loader_with_key::<ProductLoader>("Product", |rep| {
+    ///     let sku = rep.get("sku")?.as_str()?.to_owned();
+    ///     let package = rep.get("package")?.as_str()?.to_owned();
+    ///     Some((sku, package))
+    /// })
+    /// ```
+    pub fn entity_loader_with_key<L>(
         self,
         type_name: impl Into<String>,
         key: impl Fn(&Representation) -> Option<L::Key> + Send + Sync + 'static,
@@ -1032,6 +1120,32 @@ impl ServerBuilder {
     /// Like [`ServerBuilder::entity_loader`], with the loader registered
     /// under `loader_name`.
     pub fn entity_loader_named<L>(
+        self,
+        type_name: impl Into<String>,
+        loader_name: impl Into<String>,
+        key_field: impl Into<String>,
+    ) -> Self
+    where
+        L: BatchLoader + 'static,
+        L::Key: FromValue,
+        L::Value: IntoResolveOutput,
+        L::Error: Into<Error>,
+    {
+        self.push_entity(
+            type_name,
+            Box::new(LoaderEntityFactory::<L, FieldKey> {
+                key: FieldKey {
+                    field: key_field.into(),
+                },
+                name: Some(loader_name.into()),
+                _types: PhantomData,
+            }),
+        )
+    }
+
+    /// Like [`ServerBuilder::entity_loader_with_key`], with the loader
+    /// registered under `loader_name`.
+    pub fn entity_loader_named_with_key<L>(
         self,
         type_name: impl Into<String>,
         loader_name: impl Into<String>,
@@ -1643,7 +1757,13 @@ impl ServerBuilder {
                         );
                     }
                 }
-                keep_entities.push(v.check_entity(&reg.type_name));
+                let valid_entity = v.check_entity(&reg.type_name);
+                let valid_key = !valid_entity
+                    || reg
+                        .make
+                        .key_field()
+                        .is_none_or(|field| v.check_entity_key(&reg.type_name, field));
+                keep_entities.push(valid_entity && valid_key);
             }
             if self.requirements.entity_resolvers {
                 v.check_entities_resolved(&seen_entities);
@@ -2554,6 +2674,49 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    fn check_entity_key(&mut self, type_name: &str, key_field: &str) -> bool {
+        let Some(entity) = self.metadata.and_then(|m| m.entity(type_name)) else {
+            return true;
+        };
+        if entity
+            .keys
+            .iter()
+            .filter(|k| k.resolvable)
+            .any(|k| field_set_has_top_field(k.fields.selections(), key_field))
+        {
+            return true;
+        }
+        let has_unresolvable = entity.keys.iter().any(|k| !k.resolvable);
+        let available_keys = entity
+            .keys
+            .iter()
+            .filter(|k| k.resolvable)
+            .map(|k| format!("@key(fields: \"{}\")", k.fields.source()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut candidates = Vec::new();
+        for k in entity.keys.iter().filter(|k| k.resolvable) {
+            collect_top_fields(k.fields.selections(), &mut candidates);
+        }
+        let qualifier = if has_unresolvable {
+            "resolvable @key"
+        } else {
+            "@key"
+        };
+        self.diags.push(
+            Diagnostic::new(
+                DiagnosticCode::NotAnEntityKey,
+                format!(
+                    "\"{key_field}\" is not part of any {qualifier} on \"{type_name}\" \
+                     (available keys: {available_keys}).{}",
+                    hint(key_field, candidates),
+                ),
+            )
+            .at(format!("{type_name}.{key_field}")),
+        );
+        false
+    }
+
     fn check_entities_resolved(&mut self, registered: &FastHashSet<&str>) {
         let Some(metadata) = self.metadata else {
             return;
@@ -2569,6 +2732,26 @@ impl<'a> Verifier<'a> {
                     )
                     .at(e.name.clone()),
                 );
+            }
+        }
+    }
+}
+
+fn field_set_has_top_field(selections: &[FieldSetSelection], field: &str) -> bool {
+    selections.iter().any(|s| match s {
+        FieldSetSelection::Field { name, .. } => name == field,
+        FieldSetSelection::InlineFragment { selections, .. } => {
+            field_set_has_top_field(selections, field)
+        }
+    })
+}
+
+fn collect_top_fields<'a>(selections: &'a [FieldSetSelection], out: &mut Vec<&'a str>) {
+    for s in selections {
+        match s {
+            FieldSetSelection::Field { name, .. } => out.push(name.as_str()),
+            FieldSetSelection::InlineFragment { selections, .. } => {
+                collect_top_fields(selections, out);
             }
         }
     }

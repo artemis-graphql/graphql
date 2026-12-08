@@ -387,9 +387,7 @@ fn entity_resolvers() {
             .entity("User", |_, rep| Ok(rep.into_value()))
             .entity("Review", |_, rep| Ok(rep.into_value()))
             .entity("Query", |_, rep| Ok(rep.into_value()))
-            .entity_loader::<UserLoader>("Usr", |rep| {
-                rep.get("id").and_then(Value::as_str).map(str::to_owned)
-            }),
+            .entity_loader::<UserLoader>("Usr", "id"),
     );
     assert_eq!(
         problems(&err),
@@ -412,13 +410,92 @@ fn entity_resolvers() {
 
     let server = subgraph()
         .loader_factory(|| DataLoader::new(UserLoader))
-        .entity_loader::<UserLoader>("User", |rep| {
-            rep.get("id").and_then(Value::as_str).map(str::to_owned)
-        })
+        .entity_loader::<UserLoader>("User", "id")
         .entity_from_representation("Product")
         .build()
         .expect("every resolvable entity has a resolver");
     assert!(server.is_federated());
+}
+
+#[test]
+fn entity_loader_rejects_non_key_field() {
+    let sdl = r#"
+        extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+        type Query { ok: Boolean }
+        type Product @key(fields: "sku") @key(fields: "id legacy") @key(fields: "externalId", resolvable: false) {
+            sku: ID!
+            id: ID!
+            legacy: String!
+            externalId: ID!
+            name: String!
+        }
+        type User @key(fields: "id") { id: ID! email: String! }
+    "#;
+
+    // Non-key field that exists on the type, plus a typo of a key field.
+    let err = build_err(
+        Server::builder()
+            .sdl(sdl)
+            .query("ok", |_| Ok(true))
+            .loader(UserLoader)
+            .loader_factory_named("users", || DataLoader::new(UserLoader))
+            .entity_loader::<UserLoader>("Product", "name")
+            .entity_loader_named::<UserLoader>("User", "users", "di"),
+    );
+    assert_eq!(
+        problems(&err),
+        [
+            (C::NotAnEntityKey, Some("Product.name".to_owned())),
+            (C::NotAnEntityKey, Some("User.di".to_owned())),
+        ]
+    );
+    let product_msg = &err.diagnostics[0].message;
+    assert!(
+        product_msg.contains("\"Product\"")
+            && product_msg.contains("\"name\"")
+            && product_msg.contains(r#"@key(fields: "sku")"#)
+            && product_msg.contains(r#"@key(fields: "id legacy")"#),
+        "{product_msg}"
+    );
+    let user_msg = &err.diagnostics[1].message;
+    assert!(
+        user_msg.contains("\"User\"")
+            && user_msg.contains("\"di\"")
+            && user_msg.contains(r#"@key(fields: "id")"#)
+            && user_msg.contains(r#"Did you mean "id"?"#),
+        "{user_msg}"
+    );
+
+    // A field that only appears in a `resolvable: false` @key is rejected too.
+    let err = build_err(
+        Server::builder()
+            .sdl(sdl)
+            .query("ok", |_| Ok(true))
+            .loader(UserLoader)
+            .entity_loader::<UserLoader>("Product", "externalId")
+            .entity_from_representation("User"),
+    );
+    assert_eq!(
+        problems(&err),
+        [(C::NotAnEntityKey, Some("Product.externalId".to_owned()))]
+    );
+    let msg = &err.diagnostics[0].message;
+    assert!(
+        msg.contains("resolvable @key")
+            && msg.contains("\"externalId\"")
+            && msg.contains(r#"@key(fields: "sku")"#),
+        "{msg}"
+    );
+
+    // Any top-level field of a resolvable @key is accepted.
+    Server::builder()
+        .sdl(sdl)
+        .query("ok", |_| Ok(true))
+        .loader(UserLoader)
+        .entity_loader::<UserLoader>("Product", "sku")
+        .entity_loader::<UserLoader>("User", "id")
+        .build()
+        .expect("valid key fields build");
 }
 
 #[test]

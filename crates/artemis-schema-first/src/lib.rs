@@ -42,8 +42,8 @@
 //! | `stream` last on any of `#[query]`, `#[mutation]`, `#[resolver]`: `#[query(stream)]`, `#[resolver(Type.field, stream)]` | the async-list resolver of a list field | `query` / `mutation` / `resolver` |
 //! | `#[entity(Type)]` | a per-representation reference resolver | `entity` |
 //! | `#[entity(Type, batch)]` | a batch reference resolver | `entity_batch` |
-//! | `#[entity(Type, key = "field", loader = L)]` (or `key = ["a", "b"]`) on `#[resolvers]` impl or unit struct | a dataloader-backed reference resolver reading key field(s) directly (no function needed) | `entity_loader` / `entity_loader_named` (`loader_name = "..."`) |
-//! | `#[entity_key(Type, loader = L)]` on a function | a dataloader-backed reference resolver with custom key projection (`K` or `Option<K>`) | `entity_loader` / `entity_loader_named` (`loader_name = "..."`) |
+//! | `#[entity(Type, key = "field", loader = L)]` (or `key = ["a", "b"]`) on `#[resolvers]` impl or unit struct | a dataloader-backed reference resolver reading key field(s) directly (no function needed) | `entity_loader` / `entity_loader_named` (single key), or `entity_loader_with_key` / `entity_loader_named_with_key` (compound key) |
+//! | `#[entity_key(Type, loader = L)]` on a function | a dataloader-backed reference resolver with custom key projection (`K` or `Option<K>`) | `entity_loader_with_key` / `entity_loader_named_with_key` (`loader_name = "..."`) |
 //! | `#[entity(Type, from_representation)]` on `#[resolvers]` impl or unit struct | a representation passthrough (no lookup) | `entity_from_representation` |
 //!
 //! The field name defaults to the function name in camelCase
@@ -601,7 +601,9 @@ pub fn resolver(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// a standalone unit struct (no function needed):
 /// - `#[entity(Type, key = "sku", loader = L)]` (or `key = ["a", "b"]`, with
 ///   optional `loader_name = "..."`) — backed by this request's `DataLoader<L>`,
-///   reading the key field(s) directly into `L::Key` (`entity_loader` / `entity_loader_named`)
+///   reading the key field(s) directly into `L::Key` (`entity_loader` /
+///   `entity_loader_named` for a single key, or `entity_loader_with_key` /
+///   `entity_loader_named_with_key` for compound keys)
 /// - `#[entity(Type, from_representation)]` — the representation itself is the
 ///   entity (`entity_from_representation`)
 ///
