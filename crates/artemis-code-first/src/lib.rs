@@ -9,18 +9,19 @@
 //! runtime traits ([`GraphQLType`], [`OutputType`], [`InputType`],
 //! [`ObjectType`], [`ComplexObject`], [`ObjectExtension`],
 //! [`SubscriptionType`]) and [`artemis_server::ServerBuilder`] calls.
+//! Built-in scalar conversions (including [`Id`], re-exported from
+//! `artemis-server`) follow
+//! [`artemis_server`'s built-in scalar mapping](artemis_server#built-in-scalar-mapping).
 
 mod ast_util;
-mod id;
 mod registry;
 mod schema;
 mod types;
 
-pub use artemis_server::{LocalContext, LocalContextUpdate, WithLocal};
+pub use artemis_server::{Id, LocalContext, LocalContextUpdate, WithLocal};
 pub use ast_util::{
     DirectiveMeta, FederationVersion, TypeRef, ast_string, parse_const_value, value_to_ast,
 };
-pub use id::Id;
 pub use registry::{
     EnumMeta, EnumValueMeta, FieldMeta, InputObjectMeta, InputValueMeta, InterfaceMeta,
     ObjectExtensionMeta, ObjectMeta, ScalarMeta, TypeRegistry, UnionMeta,

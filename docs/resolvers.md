@@ -80,7 +80,9 @@ Tester::new(server)
   `ctx.parent::<T>()`.
 - Other values convert through `IntoValue` (results) and `FromValue` /
   `FromValueRef` (arguments and dynamic `ctx.parent_field` /
-  `ctx.parent_field_ref` lookups). These are implemented for the scalars,
+  `ctx.parent_field_ref` lookups). These are implemented for the built-in
+  scalars (`bool`, `i32`, `i64`, `u32`, `u64`, `usize`, `f64`, `String`,
+  `Id` — see [built-in scalar mapping](scalars-and-directives.md#built-in-scalar-mapping)),
   `Option`, `Vec`, `Value` and `OrderedMap`, and derived by the macros.
 - `Registration` groups registrations. `ServerBuilder::register` applies
   them.
@@ -211,8 +213,9 @@ Tester::new(server)
 ```
 
 With `[package.metadata.artemis] schema = "path/to/schema.graphql"` in
-`Cargo.toml`, the macros also check names, `@key` fields, argument types, and
-`SimpleObject` structs (unknown fields, missing fields without
+`Cargo.toml`, the macros also check names, `@key` fields, argument types
+(using the shared [built-in scalar mapping](scalars-and-directives.md#built-in-scalar-mapping)),
+and `SimpleObject` structs (unknown fields, missing fields without
 `#[graphql(resolvers = "...")]`, wrong types and nullability) against the SDL
 at compile time (see the `artemis-schema-first` crate docs and
 `examples/subgraph-macros`). Federation entities can be declared directly on
@@ -254,8 +257,16 @@ Async resolvers are configured with `Config::resolve_async`,
 - Non-root object field resolvers return
   `impl Future<Output = Result<T, Error>> + Send + use<'a, Self>` so they stay
   on the executor's zero-clone detached fast path without cloning each parent
-  object; extract fields from `ctx` and `{Type}Ref<'_>` before `async move`
+  object; extract fields from `ctx` and `{Type}Ref<'_>` (or `&T` when the
+  object is bound with `Config::map_type`) before `async move`
   (`&self` can still be borrowed across `.await`, and no `Box::pin` is needed).
+
+Use `Config::map_type` to bind GraphQL object types to existing
+`#[derive(SimpleObject)]` domain structs (passing `parent: &T` via
+`Ctx::parent::<T>()`), and `Config::scalar`, `Config::field_type`, or
+`Config::arg_type` to pick `artemis_server::Id` or any of the five `Int`
+types (`i32`, `i64`, `u32`, `u64`, `usize`; see
+[built-in scalar mapping](scalars-and-directives.md#built-in-scalar-mapping)).
 
 In a real crate, `build.rs` calls `generate()`, and the crate includes
 `$OUT_DIR/artemis_schema.rs`. See `examples/subgraph-codegen` (its

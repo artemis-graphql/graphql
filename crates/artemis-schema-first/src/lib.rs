@@ -272,8 +272,10 @@
 //! - argument / input field / return types that cannot match:
 //!   `Option` for a non-null field, a non-`Option` for a nullable argument
 //!   without a default, `Vec` against a non-list and vice versa, and
-//!   primitives against the wrong scalar kind (`String` for `Int`, a
-//!   primitive for an object, enum or input type); for a
+//!   primitives against the wrong scalar kind (`String` for `Int`, `Id` for
+//!   `String`, integer widths outside `i32`/`i64`/`u32`/`u64`/`usize`, a
+//!   primitive for an object, enum or input type — see
+//!   [`artemis-server`'s built-in scalar mapping][scalar-mapping]); for a
 //!   `#[subscription]`, the events (the `Item` of `impl Stream<Item = T>`,
 //!   `Box<dyn Stream<Item = T>>`, `BoxStream<'_, T>`, unwrapping
 //!   `Result<T, E>`) against the field's type, and for an async-list
@@ -382,6 +384,7 @@
 //!
 //! [`artemis-server`]: https://docs.rs/artemis-server
 //! [`Registration`]: https://docs.rs/artemis-server/latest/artemis_server/trait.Registration.html
+//! [scalar-mapping]: https://docs.rs/artemis-server/latest/artemis_server/#built-in-scalar-mapping
 
 use proc_macro::TokenStream;
 

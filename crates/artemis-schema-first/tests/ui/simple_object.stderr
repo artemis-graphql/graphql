@@ -64,7 +64,7 @@ error: field `Product.name`: the field is non-null (`String!`) and the Rust type
 67 |     name: Option<String>,
    |           ^^^^^^^^^^^^^^
 
-error: field `Product.stock`: `Int` is a built-in scalar and the Rust type is a string; use an integer type such as `i32` or `i64`
+error: field `Product.stock`: `Int` is a built-in scalar and the Rust type is a string; use `i32`, `i64`, `u32`, `u64`, or `usize`
   --> tests/ui/simple_object.rs:69:12
    |
 69 |     stock: String,

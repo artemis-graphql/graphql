@@ -36,13 +36,14 @@ use std::sync::Arc;
 use artemis_axum::ws::{ConnectionData, ConnectionInit, ConnectionRejected, GraphQLWs};
 use artemis_axum::{GraphQL, Shutdown};
 use artemis_schema_first::SimpleObject;
-use artemis_server::{Error, Request, Server, Value, codes, stream};
+use artemis_server::{Error, Id, Request, Server, Value, codes, stream};
 use axum::Router;
 use axum::http::StatusCode;
 use axum::http::request::Parts;
 use axum::response::IntoResponse;
 use axum::routing::get;
 
+pub use datetime::DateTime;
 pub use inventory::{
     CHANGES_CAPACITY, Inventory, InventoryError, Product, ProductLoader, StockChanges, Warehouse,
     WarehouseLoader,
@@ -56,10 +57,10 @@ pub const USER_HEADER: &str = "x-user-id";
 
 /// The authenticated caller, attached to requests that carry
 /// [`USER_HEADER`].
-#[derive(SimpleObject, Debug, Clone)]
+#[derive(SimpleObject, Debug, Clone, PartialEq, Eq)]
 pub struct Viewer {
     /// The caller's id.
-    pub id: String,
+    pub id: Id,
 }
 
 /// Build the subgraph's GraphQL server over `inventory`.
@@ -75,14 +76,14 @@ pub fn server(inventory: &Arc<Inventory>) -> Result<Server, artemis_server::Buil
         .map_error::<InventoryError>()
         .query("product", |ctx| {
             let loader = ctx.loader::<ProductLoader>()?;
-            let sku = ctx.arg::<String>("sku")?;
-            Ok(async move { Ok(loader.load(sku).await?) })
+            let sku = ctx.arg::<Id>("sku")?;
+            Ok(async move { Ok(loader.load(sku.into_inner()).await?) })
         })
         // An async list: with `@stream` each product is sent as the stream
         // yields it, otherwise the stream is collected into the list.
         .query("products", |ctx| {
             let first = ctx.arg::<Option<usize>>("first")?.unwrap_or(10);
-            let since = ctx.arg::<Option<i64>>("updatedSince")?;
+            let since = ctx.arg::<Option<DateTime>>("updatedSince")?;
             let inventory = ctx.data::<Inventory>()?;
             Ok(stream::iter(inventory.list(first, since)))
         })
@@ -94,12 +95,12 @@ pub fn server(inventory: &Arc<Inventory>) -> Result<Server, artemis_server::Buil
                         .with_code(codes::UNAUTHENTICATED),
                 );
             }
-            let sku: String = ctx.arg("sku")?;
+            let sku: Id = ctx.arg("sku")?;
             let quantity: i64 = ctx.arg("quantity")?;
             Ok(ctx.data::<Inventory>()?.restock(&sku, quantity)?)
         })
         .subscription("stockChanged", |ctx| {
-            let sku = ctx.arg::<Option<String>>("sku")?;
+            let sku = ctx.arg::<Option<Id>>("sku")?.map(Id::into_inner);
             Ok(ctx.data::<Inventory>()?.stock_changes(sku, Product::clone))
         })
         .resolver("Product", "warehouse", |ctx| {
@@ -129,7 +130,7 @@ pub fn viewer_from_headers(
     };
     match header.to_str() {
         Ok(id) if !id.trim().is_empty() => Ok(request.data(Viewer {
-            id: id.trim().to_owned(),
+            id: Id::from(id.trim()),
         })),
         _ => Err((
             StatusCode::BAD_REQUEST,
@@ -156,7 +157,7 @@ pub fn viewer_from_init(init: &ConnectionInit) -> Result<ConnectionData, Connect
         (None, None) => return Ok(ConnectionData::new()),
     };
     match id.map(str::trim) {
-        Some(id) if !id.is_empty() => Ok(ConnectionData::new().data(Viewer { id: id.to_owned() })),
+        Some(id) if !id.is_empty() => Ok(ConnectionData::new().data(Viewer { id: Id::from(id) })),
         _ => Err(ConnectionRejected::new(format!("invalid {USER_HEADER}"))),
     }
 }

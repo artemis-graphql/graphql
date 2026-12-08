@@ -197,8 +197,8 @@ pub(crate) struct EventMethod<'a> {
 pub(crate) enum ParentParam {
     /// Generated borrowed view `{Type}Ref<'_>` over the parent `Value`.
     Borrowed(Sym),
-    /// Owned type (for `Config::map_type`) decoded via `FromValue`.
-    Owned(Sym),
+    /// Typed parent reference `&T` (for `Config::map_type`) read via `Ctx::parent::<T>()`.
+    Typed(Sym),
 }
 
 #[derive(Debug)]
@@ -341,6 +341,8 @@ struct Planner<'a> {
     /// Edges `(type, field)` whose struct field is boxed.
     boxed_edges: FxHashSet<(&'a str, &'a str)>,
     boxed_types: FxHashSet<&'a str>,
+    /// `Config::field_type` coordinates consumed during `build` (for `NoOptionIgnored`).
+    used_field_types: FxHashSet<String>,
     paths: Option<Paths>,
     /// Reusable formatting buffer for type names, identifiers and lookups.
     scratch: String,
@@ -395,6 +397,7 @@ pub(crate) fn plan<'a>(
         fns: Namer::snake_with_capacity(n / 2 + 16),
         boxed_edges: FxHashSet::default(),
         boxed_types: FxHashSet::default(),
+        used_field_types: FxHashSet::default(),
         paths: None,
         scratch: String::with_capacity(64),
         coord_buf: String::with_capacity(64),
@@ -441,6 +444,7 @@ pub(crate) fn plan<'a>(
     p.paths = Some(Paths::new(|n| types.is_taken(n) || fns.is_taken(n)));
     p.build(&mut plan, &aux, &aux_args);
     p.check_attribute_targets(&plan);
+    p.check_field_type_targets();
     if !p.diags.is_empty() {
         return Err(p.diags);
     }
@@ -707,6 +711,157 @@ impl<'a> Planner<'a> {
                 Some(_) => {}
                 None => self.unknown_type(&option, &extra.type_name),
             }
+        }
+        for coordinate in config.field_types.keys() {
+            let option = format!("field_type(\"{coordinate}\")");
+            let Some((type_name, field)) = coordinate.split_once('.') else {
+                self.config_error(
+                    format!("{option}: expected a field coordinate `Type.field`"),
+                    None,
+                );
+                continue;
+            };
+            if field == "*" {
+                self.config_error(
+                    format!("{option}: expected a field coordinate `Type.field`"),
+                    Some("name each field individually, or use `Config::scalar` to remap a scalar schema-wide".into()),
+                );
+                continue;
+            }
+            let Some(t) = self.model.get(type_name) else {
+                self.unknown_type(&option, type_name);
+                continue;
+            };
+            match t.kind {
+                Kind::Object => {
+                    if t.field(field, &self.model.arena).is_none() {
+                        let help =
+                            did_you_mean(field, t.fields.iter().map(|f| self.model.str(f.name)));
+                        self.config_error(
+                            format!("{option}: type `{type_name}` has no field `{field}`"),
+                            help,
+                        );
+                    }
+                }
+                Kind::InputObject => {
+                    if !t
+                        .input_fields
+                        .iter()
+                        .any(|f| self.model.str(f.name) == field)
+                    {
+                        let help = did_you_mean(
+                            field,
+                            t.input_fields.iter().map(|f| self.model.str(f.name)),
+                        );
+                        self.config_error(
+                            format!("{option}: input object `{type_name}` has no field `{field}`"),
+                            help,
+                        );
+                    } else if let Some(target) = config.type_map.get(type_name) {
+                        self.config_error(
+                            format!(
+                                "{option}: `{type_name}` is mapped to `{target}` so it has no generated fields"
+                            ),
+                            None,
+                        );
+                    }
+                }
+                _ => self.config_error(
+                    format!(
+                        "{option}: `{type_name}` is {}, not an object or input object",
+                        t.kind.describe()
+                    ),
+                    None,
+                ),
+            }
+        }
+        for (coordinate, args) in &config.arg_types {
+            for arg in args.keys() {
+                let option = format!("arg_type(\"{coordinate}\", \"{arg}\")");
+                let Some((type_name, field)) = coordinate.split_once('.') else {
+                    self.config_error(
+                        format!("{option}: expected a field coordinate `Type.field`"),
+                        None,
+                    );
+                    continue;
+                };
+                if field == "*" {
+                    self.config_error(
+                        format!("{option}: expected a field coordinate `Type.field`"),
+                        None,
+                    );
+                    continue;
+                }
+                let Some(t) = self.model.get(type_name) else {
+                    self.unknown_type(&option, type_name);
+                    continue;
+                };
+                if t.kind != Kind::Object {
+                    self.config_error(
+                        format!(
+                            "{option}: `{type_name}` is {}; only object fields have arguments",
+                            t.kind.describe()
+                        ),
+                        None,
+                    );
+                    continue;
+                }
+                let Some(f) = t.field(field, &self.model.arena) else {
+                    let help = did_you_mean(field, t.fields.iter().map(|f| self.model.str(f.name)));
+                    self.config_error(
+                        format!("{option}: type `{type_name}` has no field `{field}`"),
+                        help,
+                    );
+                    continue;
+                };
+                let field_args = self.model.field_args(f);
+                if !field_args.iter().any(|a| self.model.str(a.name) == arg) {
+                    let help = did_you_mean(arg, field_args.iter().map(|a| self.model.str(a.name)));
+                    self.config_error(
+                        format!("{option}: field `{coordinate}` has no argument `{arg}`"),
+                        help,
+                    );
+                    continue;
+                }
+                if self.is_property(t, f) {
+                    self.config_error(
+                        format!(
+                            "{option}: `{coordinate}` is served by the default property resolver and has no argument struct"
+                        ),
+                        None,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Every `field_type` coordinate was applied (spec/Options.tla `NoOptionIgnored`).
+    fn check_field_type_targets(&mut self) {
+        if self.config.field_types.is_empty() {
+            return;
+        }
+        for coordinate in self.config.field_types.keys() {
+            if self.used_field_types.contains(coordinate.as_str()) {
+                continue;
+            }
+            let Some((type_name, _)) = coordinate.split_once('.') else {
+                continue;
+            };
+            let Some(target) = self.config.type_map.get(type_name) else {
+                continue;
+            };
+            let Some(t) = self.model.get(type_name) else {
+                continue;
+            };
+            if t.kind != Kind::Object {
+                continue;
+            }
+            self.config_error(
+                format!(
+                    "field_type(\"{coordinate}\"): `{type_name}` is mapped to `{target}` and `{coordinate}` is neither a resolver method nor an entity key field"
+                ),
+                None,
+            );
         }
     }
 
@@ -1132,34 +1287,77 @@ impl<'a> Planner<'a> {
         }
     }
 
-    fn ty(&mut self, ty: &TypeRef, boxed: bool, force_non_null: bool) -> Sym {
+    fn field_type_override(&mut self, type_name: &str, field: &str) -> Option<&'a str> {
+        if self.config.field_types.is_empty() {
+            return None;
+        }
+        self.coord_buf.clear();
+        self.coord_buf.push_str(type_name);
+        self.coord_buf.push('.');
+        self.coord_buf.push_str(field);
+        let target = self
+            .config
+            .field_types
+            .get(self.coord_buf.as_str())
+            .map(String::as_str);
+        if target.is_some() {
+            self.used_field_types.insert(self.coord_buf.clone());
+        }
+        target
+    }
+
+    fn arg_type_override(&mut self, type_name: &str, field: &str, arg: &str) -> Option<&'a str> {
+        if self.config.arg_types.is_empty() {
+            return None;
+        }
+        self.coord_buf.clear();
+        self.coord_buf.push_str(type_name);
+        self.coord_buf.push('.');
+        self.coord_buf.push_str(field);
+        self.config
+            .arg_types
+            .get(self.coord_buf.as_str())
+            .and_then(|args| args.get(arg))
+            .map(String::as_str)
+    }
+
+    fn ty_with_override(
+        &mut self,
+        ty: &TypeRef,
+        boxed: bool,
+        force_non_null: bool,
+        override_base: Option<&str>,
+    ) -> Sym {
         let mut buf = std::mem::take(&mut self.scratch);
         buf.clear();
-        self.write_ty_inner(ty, boxed, force_non_null, None, &mut buf);
+        self.write_ty_inner(ty, boxed, force_non_null, override_base, &mut buf);
         let out = self.arena.push(&buf);
         self.scratch = buf;
         out
     }
 
     fn ty_override(&mut self, ty: &TypeRef, base: &str) -> Sym {
-        let mut buf = std::mem::take(&mut self.scratch);
-        buf.clear();
-        self.write_ty_inner(ty, false, false, Some(base), &mut buf);
-        let out = self.arena.push(&buf);
-        self.scratch = buf;
-        out
+        self.ty_with_override(ty, false, false, Some(base))
     }
 
     /// Borrowed return kind for a `{Type}Ref<'a>` accessor when the GraphQL
     /// field can be read zero-copy via `input_field_ref`.
-    fn ref_ty_for_graphql(&self, ty: &TypeRef) -> Option<RefKind> {
+    fn ref_ty_for_graphql(&self, ty: &TypeRef, override_base: Option<&str>) -> Option<RefKind> {
         let (non_null, name) = match ty {
             TypeRef::NonNullNamed(name) => (true, self.model.str(*name)),
             TypeRef::Named(name) => (false, self.model.str(*name)),
             _ => return None,
         };
-        let is_value = if matches!(name, "String" | "ID") && !self.config.scalars.contains_key(name)
-        {
+        let is_value = if let Some(rust_type) = override_base {
+            match rust_type.trim() {
+                "String" | "::std::string::String" => false,
+                "Value" | "artemis_server::Value" | "::artemis_server::Value" => {
+                    let _ = self.paths().get(Rt::Value);
+                    true
+                }
+                _ => return None,
+            }
+        } else if matches!(name, "String" | "ID") && !self.config.scalars.contains_key(name) {
             false
         } else {
             let scalar = self.config.scalars.get(name)?;
@@ -1394,8 +1592,9 @@ impl<'a> Planner<'a> {
         t: &'a TypeDef,
         values: &'a [model::InputValue],
         one_of: bool,
-        for_input: bool,
+        arg_field: Option<&str>,
     ) -> IdxRange {
+        let for_input = arg_field.is_none();
         let mut namer = if one_of {
             LocalNamer::pascal()
         } else {
@@ -1411,8 +1610,12 @@ impl<'a> Planner<'a> {
                 namer.claim_field(vname, &mut self.scratch, &mut self.arena)
             };
             let boxed = !self.boxed_edges.is_empty() && self.boxed_edges.contains(&(tname, vname));
+            let override_base = match arg_field {
+                Some(fname) => self.arg_type_override(tname, fname, vname),
+                None => self.field_type_override(tname, vname),
+            };
             let default = v.default.as_ref().map(|(value, _)| {
-                if for_input && !one_of {
+                if for_input && !one_of && override_base.is_none() {
                     self.typed_default(&v.ty, boxed, one_of, value)
                         .map_or(DefaultExpr::Value(value), |s| {
                             DefaultExpr::Typed(self.arena.push(&s))
@@ -1421,7 +1624,7 @@ impl<'a> Planner<'a> {
                     DefaultExpr::Value(value)
                 }
             });
-            let ty = self.ty(&v.ty, boxed, one_of);
+            let ty = self.ty_with_override(&v.ty, boxed, one_of, override_base);
             plan.all_fields.push(FieldItem {
                 key: vname,
                 rust,
@@ -1509,7 +1712,7 @@ impl<'a> Planner<'a> {
                     }
                     Kind::InputObject => {
                         let fields =
-                            self.push_input_fields(plan, t, &t.input_fields, t.one_of, true);
+                            self.push_input_fields(plan, t, &t.input_fields, t.one_of, None);
                         plan.inputs.push(StructItem {
                             name: tname,
                             rust,
@@ -1544,9 +1747,11 @@ impl<'a> Planner<'a> {
                                     && self.boxed_edges.contains(&(tname, fname));
                                 let rust_f =
                                     namer.claim_field(fname, &mut self.scratch, &mut self.arena);
-                                let ty = self.ty(&f.ty, boxed, false);
-                                let ref_ty =
-                                    has_ref.then(|| self.ref_ty_for_graphql(&f.ty)).flatten();
+                                let field_ov = self.field_type_override(tname, fname);
+                                let ty = self.ty_with_override(&f.ty, boxed, false, field_ov);
+                                let ref_ty = has_ref
+                                    .then(|| self.ref_ty_for_graphql(&f.ty, field_ov))
+                                    .flatten();
                                 plan.all_fields.push(FieldItem {
                                     key: fname,
                                     rust: rust_f,
@@ -1689,7 +1894,7 @@ impl<'a> Planner<'a> {
                 let sym = arg_names[arg_cursor].1;
                 arg_cursor += 1;
                 let fields =
-                    self.push_input_fields(plan, t, self.model.field_args(f), false, false);
+                    self.push_input_fields(plan, t, self.model.field_args(f), false, Some(fname));
                 plan.args.push(ArgsItem {
                     type_name: tname,
                     field_name: fname,
@@ -1728,7 +1933,8 @@ impl<'a> Planner<'a> {
                 FieldRole::Property { .. } => (false, false),
             };
             let item = if stream { f.ty.list_item() } else { None };
-            let ret = self.ty(item.as_ref().unwrap_or(&f.ty), false, false);
+            let ret_ov = self.field_type_override(tname, fname);
+            let ret = self.ty_with_override(item.as_ref().unwrap_or(&f.ty), false, false, ret_ov);
             plan.all_methods.push(Method {
                 field: fname,
                 rust: rust_name,
@@ -1755,7 +1961,7 @@ impl<'a> Planner<'a> {
                 } else if let Some(ref_name) = aux.parent_ref {
                     Some(ParentParam::Borrowed(ref_name))
                 } else {
-                    Some(ParentParam::Owned(rust))
+                    Some(ParentParam::Typed(rust))
                 },
                 methods: IdxRange::new(methods_start, plan.all_methods.len()),
             },
@@ -1931,12 +2137,18 @@ impl<'a> Planner<'a> {
                     nested_ty
                 }
                 (None, Some(Kind::Scalar | Kind::Enum)) => {
-                    let leaf_hashable = matches!(base_name, "Int" | "String" | "ID" | "Boolean")
-                        && !self.config.scalars.contains_key(base_name)
-                        || base_def
-                            .is_some_and(|d| d.kind == Kind::Enum && !self.mapped(base_name));
+                    let field_ov = self.field_type_override(owner_name, fname);
+                    let leaf_hashable = if let Some(rust) = field_ov {
+                        is_hashable_rust_scalar(rust)
+                    } else if let Some(scalar) = self.config.scalars.get(base_name) {
+                        is_hashable_rust_scalar(&scalar.rust_type)
+                    } else {
+                        matches!(base_name, "Int" | "String" | "ID" | "Boolean")
+                            || base_def
+                                .is_some_and(|d| d.kind == Kind::Enum && !self.mapped(base_name))
+                    };
                     *hashable &= leaf_hashable;
-                    self.ty(&field.ty, false, false)
+                    self.ty_with_override(&field.ty, false, false, field_ov)
                 }
                 _ => {
                     let message = format!(
@@ -1960,6 +2172,23 @@ impl<'a> Planner<'a> {
             });
         }
     }
+}
+
+fn is_hashable_rust_scalar(rust: &str) -> bool {
+    matches!(
+        rust.trim(),
+        "i32"
+            | "i64"
+            | "u32"
+            | "u64"
+            | "usize"
+            | "bool"
+            | "String"
+            | "::std::string::String"
+            | "Id"
+            | "artemis_server::Id"
+            | "::artemis_server::Id"
+    )
 }
 
 pub(crate) const fn kind_word(kind: Kind) -> &'static str {

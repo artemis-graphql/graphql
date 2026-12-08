@@ -16,7 +16,7 @@ error: `Book` has no field `isbn` to read from the representation
 24 |     fn book(isbn: String, id: i64) -> Value {
    |             ^^^^
 
-error: representation field `Book.id`: `ID` is a built-in scalar and the Rust type is an integer; use `String`
+error: representation field `Book.id`: `ID` is a built-in scalar and the Rust type is an integer; use `Id` or `String`
   --> tests/ui/entities.rs:24:31
    |
 24 |     fn book(isbn: String, id: i64) -> Value {

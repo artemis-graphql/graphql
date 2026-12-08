@@ -104,9 +104,10 @@ fn scalar(index: &SchemaIndex, name: &str, kind: ScalarKind, dir: Direction) -> 
             ("Int", _) => kind == K::Int,
             ("Float", Direction::Output) => matches!(kind, K::Float | K::Int),
             ("Float", Direction::Input) => kind == K::Float,
-            ("String", _) | ("ID", Direction::Input) => kind == K::String,
+            ("String", _) => kind == K::String,
             ("Boolean", _) => kind == K::Boolean,
-            ("ID", Direction::Output) => matches!(kind, K::String | K::Int),
+            ("ID", Direction::Input) => matches!(kind, K::Id | K::String),
+            ("ID", Direction::Output) => matches!(kind, K::Id | K::String | K::Int),
             // A custom scalar's representation is up to its implementation.
             _ => true,
         },
@@ -117,12 +118,13 @@ fn scalar(index: &SchemaIndex, name: &str, kind: ScalarKind, dir: Direction) -> 
         return Ok(());
     }
     let expected = match (info.kind, name) {
-        (Kind::Scalar, "Int") => "an integer type such as `i32` or `i64`",
+        (Kind::Scalar, "Int") => "`i32`, `i64`, `u32`, `u64`, or `usize`",
         (Kind::Scalar, "Float") if dir == Direction::Output => "`f64` (or an integer)",
         (Kind::Scalar, "Float") => "`f64`",
         (Kind::Scalar, "Boolean") => "`bool`",
-        (Kind::Scalar, "ID") if dir == Direction::Output => "`String` (or an integer)",
-        (Kind::Scalar, "String" | "ID") => "`String`",
+        (Kind::Scalar, "ID") if dir == Direction::Output => "`Id`, `String`, or an integer",
+        (Kind::Scalar, "ID") => "`Id` or `String`",
+        (Kind::Scalar, "String") => "`String`",
         (Kind::Enum, _) => "a type deriving `Enum` (or `String`)",
         (Kind::InputObject, _) => "a type deriving `InputObject` (or `Value`)",
         _ => "a type deriving `SimpleObject` (or `Value`)",

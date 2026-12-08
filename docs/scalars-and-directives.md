@@ -1,6 +1,83 @@
-# Custom scalars and directives
+# Scalars and directives
 
-## Scalars
+## Built-in scalar mapping
+
+All four tiers — the runtime API (`artemis-server`), `artemis-schema-first`,
+`artemis-codegenerator`, and `artemis-code-first` — share one Rust mapping for
+GraphQL's built-in scalars, so one domain struct can be used across tiers:
+
+| GraphQL scalar | Runtime (`artemis-server`) | Macros (`artemis-schema-first`) | Codegen (`artemis-codegenerator`) | Code-first (`artemis-code-first`) |
+|---|---|---|---|---|
+| `Boolean` | `bool` | `bool` | `bool` | `bool` |
+| `Int` | `i32`, `i64`, `u32`, `u64`, `usize` | `i32`, `i64`, `u32`, `u64`, `usize` | `i32` default; `Config::scalar`, `Config::field_type`, `Config::arg_type` for `i32`, `i64`, `u32`, `u64`, `usize` | `i32`, `i64`, `u32`, `u64`, `usize` |
+| `Float` | `f64` | `f64` (outputs also accept the five `Int` types) | `f64` | `f64` |
+| `String` | `String`; `&str` / `Cow<'_, str>` on output (`&str` via `FromValueRef`) | `String`, `&str`, `Cow<'_, str>` | `String` (`&str` on `{Type}Ref<'_>`) | `String`; `&str` on output |
+| `ID` | `Id`, `String` | `Id`, `String` (outputs also accept the five `Int` types) | `String` default; `Config::scalar("ID", ScalarType::new("artemis_server::Id"))`, `Config::field_type`, `Config::arg_type` for `Id` | `Id` (`String` emits GraphQL `String`) |
+
+### `ID` and `artemis_server::Id`
+
+`artemis_server::Id` (re-exported as `artemis_code_first::Id`) is a
+zero-overhead newtype around `String`. It is accepted for SDL `ID` as an
+argument, output field, input-object field, and federation `@key` in every
+tier; `String` stays accepted for `ID` in all schema-first tiers too. `Id`
+adds no heap allocations over `String` (`IntoValue` moves the inner `String`,
+`AsFieldValue` borrows `&str`, and `TakeFieldValue` moves it out via
+`std::mem::take`), and `FromValue` accepts both strings and integers to match
+GraphQL `ID` coercion.
+
+### `Int` range and error rules
+
+GraphQL `Int` is a signed 32-bit integer (`i32::MIN..=i32::MAX`). Every tier
+accepts the exact same five Rust integer types — `i32`, `i64`, `u32`, `u64`,
+and `usize` — in both input and output positions (narrower or other integer
+primitives such as `i8`, `i16`, `u8`, `u16`, and `isize` are rejected).
+
+Out-of-range values produce the same error in every tier:
+
+- **Input outside `i32`**: rejected by GraphQL input coercion before any
+  resolver runs (`Int cannot represent non 32-bit signed integer value: <n>`).
+- **Negative input for `u32`, `u64`, or `usize`**: rejected by `FromValue`
+  with `BAD_USER_INPUT` (`expected non-negative Int, found Int`, prefixed with
+  `argument "<name>": ` for field arguments or `<Type>.<field>: ` for input
+  fields).
+- **Output outside `i32`**: any value from `i64`, `u32`, `u64`, or `usize`
+  outside `i32::MIN..=i32::MAX` (values above `i64::MAX` saturate to
+  `i64::MAX` first) fails leaf serialization with
+  `Int cannot represent non 32-bit signed integer value: <n>`.
+
+```rust
+use artemis_server::{Id, Server};
+use artemis_test::{ExpectedError, Tester};
+
+let server = Server::builder()
+    .sdl("type Query { item(id: ID!, limit: Int!): ID! count: Int }")
+    .query("item", |ctx| {
+        let id: Id = ctx.arg("id")?;
+        let _limit: usize = ctx.arg("limit")?;
+        Ok(id)
+    })
+    .query("count", |_| Ok(i64::from(i32::MAX) + 1))
+    .build()
+    .unwrap();
+let tester = Tester::new(server);
+
+tester
+    .execute_blocking(r#"{ item(id: "p1", limit: 5) }"#)
+    .assert_data(r#"{"item":"p1"}"#);
+tester
+    .execute_blocking(r#"{ item(id: "p1", limit: -1) }"#)
+    .assert_error(
+        ExpectedError::message(r#"argument "limit": expected non-negative Int, found Int"#)
+            .code("BAD_USER_INPUT"),
+    );
+tester
+    .execute_blocking("{ count }")
+    .assert_error(ExpectedError::containing(
+        "Int cannot represent non 32-bit signed integer value: 2147483648",
+    ));
+```
+
+## Custom scalars
 
 A custom scalar declared in the SDL needs a coercion. Without one, the
 build fails. `scalar` takes two functions. `serialize` turns the value a

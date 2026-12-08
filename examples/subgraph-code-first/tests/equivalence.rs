@@ -12,6 +12,7 @@ use std::sync::Arc;
 mod streaming;
 
 use artemis_example_subgraph::{Inventory, USER_HEADER, Viewer};
+use artemis_server::Id;
 use artemis_test::{ExpectedError, TestResponse, Tester};
 
 struct Case {
@@ -48,6 +49,7 @@ fn cases() -> Vec<Case> {
         ),
         case("first", "{ products(first: 2) { sku } }", "{}"),
         case("first: null", "{ products(first: null) { sku } }", "{}"),
+        case("negative first", "{ products(first: -1) { sku } }", "{}"),
         case(
             "scalar input",
             "query($s: DateTime) { products(updatedSince: $s) { sku } }",
@@ -163,7 +165,7 @@ impl Side {
         );
         let mut request = self.tester.query(c.query).variables_json(c.variables);
         if let Some(id) = c.viewer {
-            request = request.data(Viewer { id: id.to_owned() });
+            request = request.data(Viewer { id: Id::from(id) });
         }
         let response = request.execute().await;
         (

@@ -1,21 +1,29 @@
 //! The GraphQL `ID` scalar newtype.
 
-use std::borrow::Cow;
+use std::borrow::Borrow;
 use std::fmt;
 use std::ops::Deref;
 
-use artemis_server::{
-    AsFieldValue, Error, FromValue, IntoValue, ObjectField, TakeFieldValue, Value, codes,
-};
+use artemis_core::{ObjectField, Value};
 
-use crate::registry::TypeRegistry;
-use crate::types::{GraphQLType, InputType, OutputType};
+use crate::error::Error;
+use crate::value::{AsFieldValue, FromValue, IntoValue, TakeFieldValue, mismatch};
 
 /// A GraphQL `ID` scalar value.
 ///
-/// Using `Id` in fields, arguments, or return types emits the built-in `ID`
-/// GraphQL scalar instead of `String`. When reading from GraphQL inputs,
-/// `Id` accepts both strings and integers (per GraphQL `ID` coercion).
+/// `Id` is a zero-overhead newtype around `String` shared across every
+/// Artemis tier (runtime API, `artemis-schema-first`,
+/// `artemis-codegenerator`, and `artemis-code-first`):
+///
+/// - In `artemis-code-first`, `Id` emits the built-in `ID` scalar (whereas
+///   `String` emits `String`).
+/// - In schema-first tiers (`artemis-server`, `artemis-schema-first`,
+///   `artemis-codegenerator`), both `Id` and `String` are accepted for SDL
+///   `ID` fields, arguments, input-object fields, and federation keys.
+/// - [`FromValue`] accepts both `Value::String` and `Value::Int` (matching
+///   GraphQL `ID` input coercion). [`IntoValue`], [`AsFieldValue`], and
+///   [`TakeFieldValue`] move or borrow the inner `String` with zero extra
+///   allocations compared with `String`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct Id(pub String);
 
@@ -55,6 +63,13 @@ impl AsRef<str> for Id {
     }
 }
 
+impl Borrow<str> for Id {
+    #[inline]
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
 impl fmt::Display for Id {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
@@ -89,6 +104,13 @@ impl From<Id> for String {
     }
 }
 
+impl From<Id> for Value {
+    #[inline]
+    fn from(id: Id) -> Self {
+        Self::String(id.0)
+    }
+}
+
 impl From<i32> for Id {
     #[inline]
     fn from(v: i32) -> Self {
@@ -99,6 +121,13 @@ impl From<i32> for Id {
 impl From<i64> for Id {
     #[inline]
     fn from(v: i64) -> Self {
+        Self(v.to_string())
+    }
+}
+
+impl From<u32> for Id {
+    #[inline]
+    fn from(v: u32) -> Self {
         Self(v.to_string())
     }
 }
@@ -144,7 +173,7 @@ impl FromValue for Id {
         match value {
             Value::String(s) => Ok(Self(s.clone())),
             Value::Int(i) => Ok(Self(i.to_string())),
-            _ => Err(Error::new("expected ID").with_code(codes::BAD_USER_INPUT)),
+            _ => Err(mismatch("ID", value)),
         }
     }
 }
@@ -169,15 +198,3 @@ impl TakeFieldValue for Id {
         Value::String(std::mem::take(&mut self.0))
     }
 }
-
-impl GraphQLType for Id {
-    fn type_name() -> Cow<'static, str> {
-        Cow::Borrowed("ID")
-    }
-
-    fn register(_registry: &mut TypeRegistry) {}
-}
-
-impl OutputType for Id {}
-
-impl InputType for Id {}

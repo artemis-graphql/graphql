@@ -27,3 +27,15 @@ error: `Book.author` returns `Author!`: `Author` is an object type and the Rust 
    |
 33 |     fn author() -> String {
    |                    ^^^^^^
+
+error: `Author.name` returns `String!`: `String` is a built-in scalar and the Rust type is an `Id`; use `String`
+  --> tests/ui/return_types.rs:39:25
+   |
+39 |     fn author_name() -> Id {
+   |                         ^^
+
+error: `Query.count` returns `Int!`: `Int` is a built-in scalar and the Rust type is an integer; use `i32`, `i64`, `u32`, `u64`, or `usize`
+  --> tests/ui/return_types.rs:52:19
+   |
+52 | fn count_u16() -> u16 {
+   |                   ^^^

@@ -2,7 +2,10 @@
 //! arguments ([`FromValue`]) and results ([`IntoValue`]).
 //!
 //! Implement these for your own types to return them from resolvers and
-//! read them from arguments; `artemis-codegenerator` will generate them.
+//! read them from arguments; `artemis-schema-first` derives them and
+//! `artemis-codegenerator` generates them. See the
+//! [built-in scalar mapping](crate#built-in-scalar-mapping) for the
+//! shared scalar types ([`crate::Id`] and the five `Int` integer types).
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -30,7 +33,7 @@ pub trait FromValue: Sized {
 
 #[cold]
 #[inline(never)]
-fn mismatch(expected: &str, value: &Value) -> Error {
+pub(crate) fn mismatch(expected: &str, value: &Value) -> Error {
     let got = match value {
         Value::Null => "null",
         Value::Boolean(_) => "Boolean",
@@ -76,6 +79,16 @@ impl FromValue for i32 {
         value
             .as_i32()
             .ok_or_else(|| mismatch("Int (32-bit)", value))
+    }
+}
+
+impl FromValue for u32 {
+    #[inline]
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        value
+            .as_i64()
+            .and_then(|i| u32::try_from(i).ok())
+            .ok_or_else(|| mismatch("non-negative Int", value))
     }
 }
 

@@ -54,10 +54,24 @@
 //!
 //! Everything is plain method calls — no macros are needed. Front-end
 //! crates such as `artemis-schema-first` (proc macros with compile-time
-//! SDL checks) and `artemis-codegenerator` (`build.rs` code generation)
-//! generate these same [`ServerBuilder`] calls. Group registrations with
-//! [`Registration`] and apply them with [`ServerBuilder::register`]. The
-//! crate depends on no async runtime and knows nothing about HTTP.
+//! SDL checks), `artemis-codegenerator` (`build.rs` code generation) and
+//! `artemis-code-first` generate these same [`ServerBuilder`] calls. Group
+//! registrations with [`Registration`] and apply them with
+//! [`ServerBuilder::register`]. The crate depends on no async runtime and
+//! knows nothing about HTTP.
+//!
+//! # Built-in scalar mapping
+//!
+//! Every tier uses the same Rust scalar conversions from this crate
+//! ([`FromValue`], [`IntoValue`], [`AsFieldValue`], [`TakeFieldValue`]):
+//!
+//! | GraphQL scalar | Accepted Rust types | Notes |
+//! |---|---|---|
+//! | `Boolean` | `bool` | |
+//! | `Int` | `i32`, `i64`, `u32`, `u64`, `usize` | 32-bit signed range; negative inputs for unsigned types fail with `BAD_USER_INPUT` (`expected non-negative Int, found Int`), and out-of-range outputs fail leaf serialization (`Int cannot represent non 32-bit signed integer value: <n>`) identically in every tier |
+//! | `Float` | `f64` | |
+//! | `String` | `String`, `&str`, `Cow<'_, str>` | `&str` via [`FromValueRef`] for zero-copy reads |
+//! | `ID` | [`Id`], `String` | [`Id`] is zero-overhead over `String` (re-exported from `artemis-code-first`); accepts string and integer inputs |
 //!
 //! # Example
 //!
@@ -113,6 +127,7 @@ mod directive;
 mod entity;
 mod error;
 mod handler;
+mod id;
 mod lifecycle;
 mod loaders;
 mod local;
@@ -159,6 +174,7 @@ pub use handler::{
     EntityOutput, FieldItem, FieldOutput, IntoEntityResolver, IntoFieldResolver,
     IntoListStreamResolver, IntoSubscriptionResolver, ResolveOutput, StreamOutput, marker,
 };
+pub use id::Id;
 pub use local::{IntoResolveOutput, WithLocal};
 pub use registration::Registration;
 pub use resolver::{

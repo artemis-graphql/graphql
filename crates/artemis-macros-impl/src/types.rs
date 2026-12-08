@@ -89,18 +89,26 @@ pub(crate) fn named_or_ref(ty: &Type, name: &str) -> Option<bool> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ScalarKind {
     Boolean,
+    /// One of the five integer types accepted for GraphQL `Int`:
+    /// `i32`, `i64`, `u32`, `u64`, `usize`.
     Int,
+    /// Another integer primitive (`i8`, `i16`, `u8`, `u16`, `isize`) that does
+    /// not implement `FromValue` / `IntoValue`.
+    UnsupportedInt,
     Float,
     String,
+    /// `artemis_server::Id` (GraphQL `ID`).
+    Id,
 }
 
 impl ScalarKind {
     pub(crate) const fn describe(self) -> &'static str {
         match self {
             Self::Boolean => "a boolean",
-            Self::Int => "an integer",
+            Self::Int | Self::UnsupportedInt => "an integer",
             Self::Float => "a float",
             Self::String => "a string",
+            Self::Id => "an `Id`",
         }
     }
 }
@@ -161,20 +169,24 @@ impl Shape {
             (0, _) => {
                 if ident == "String" || ident == "str" || ident == "Cow" {
                     Self::Scalar(ScalarKind::String)
+                } else if ident == "Id" {
+                    Self::Scalar(ScalarKind::Id)
                 } else if ident == "Value" || ident == "OrderedMap" {
                     Self::Any
-                } else if ident == "i64"
-                    || ident == "i32"
-                    || ident == "usize"
-                    || ident == "u64"
+                } else if ident == "i32"
+                    || ident == "i64"
                     || ident == "u32"
-                    || ident == "isize"
+                    || ident == "u64"
+                    || ident == "usize"
+                {
+                    Self::Scalar(ScalarKind::Int)
+                } else if ident == "isize"
                     || ident == "i16"
                     || ident == "i8"
                     || ident == "u16"
                     || ident == "u8"
                 {
-                    Self::Scalar(ScalarKind::Int)
+                    Self::Scalar(ScalarKind::UnsupportedInt)
                 } else if ident == "bool" {
                     Self::Scalar(ScalarKind::Boolean)
                 } else if ident == "f64" || ident == "f32" {
@@ -202,9 +214,10 @@ impl fmt::Display for Shape {
             Self::Option(i) => write!(f, "Option<{i}>"),
             Self::List(i) => write!(f, "Vec<{i}>"),
             Self::Scalar(ScalarKind::Boolean) => f.write_str("bool"),
-            Self::Scalar(ScalarKind::Int) => f.write_str("i64"),
+            Self::Scalar(ScalarKind::Int | ScalarKind::UnsupportedInt) => f.write_str("i64"),
             Self::Scalar(ScalarKind::Float) => f.write_str("f64"),
             Self::Scalar(ScalarKind::String) => f.write_str("String"),
+            Self::Scalar(ScalarKind::Id) => f.write_str("Id"),
             Self::Any => f.write_str("Value"),
             Self::Unknown => f.write_str("_"),
         }

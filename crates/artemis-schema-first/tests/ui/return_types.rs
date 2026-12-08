@@ -2,8 +2,8 @@
 //! (`target/tests/trybuild/artemis-schema-first`).
 #![allow(unused)]
 
-use artemis_schema_first::resolvers;
-use artemis_server::{Error, Value};
+use artemis_schema_first::{query, resolvers};
+use artemis_server::{Error, Id, Value};
 
 struct Resolvers;
 
@@ -34,11 +34,23 @@ impl Resolvers {
         String::new()
     }
 
+    // `Id` is only for `ID`, not `String`.
+    #[resolver(Author.name)]
+    fn author_name() -> Id {
+        Id::from("a")
+    }
+
     // Fine: `Value` and user types are left to rustc and the server.
     #[query]
     fn book(id: String) -> Option<Value> {
         None
     }
+}
+
+// Unsupported integer width (`u16` is not in the five accepted `Int` types).
+#[query("count", schema = "../../../../crates/artemis-schema-first/tests/fixtures/library.graphql")]
+fn count_u16() -> u16 {
+    0
 }
 
 fn main() {}

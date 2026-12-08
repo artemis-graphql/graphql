@@ -2033,7 +2033,7 @@ impl Emitter<'_> {
             len += ", parent: ".len()
                 + match p {
                     ParentParam::Borrowed(ref_sym) => self.s(ref_sym).len() + "<'_>".len(),
-                    ParentParam::Owned(rust_sym) => self.s(rust_sym).len(),
+                    ParentParam::Typed(rust_sym) => "&".len() + self.s(rust_sym).len(),
                 };
         }
         if let Some(args_sym) = m.args {
@@ -2055,7 +2055,10 @@ impl Emitter<'_> {
                         c.push(self.s(ref_sym));
                         c.push("<'_>");
                     }
-                    ParentParam::Owned(rust_sym) => c.push(self.s(rust_sym)),
+                    ParentParam::Typed(rust_sym) => {
+                        c.push_char('&');
+                        c.push(self.s(rust_sym));
+                    }
                 }
             }
             if let Some(args_sym) = m.args {
@@ -2090,7 +2093,8 @@ impl Emitter<'_> {
                         c.push(self.s(ref_sym));
                         c.push("<'_>,");
                     }
-                    ParentParam::Owned(rust_sym) => {
+                    ParentParam::Typed(rust_sym) => {
+                        c.push_char('&');
                         c.push(self.s(rust_sym));
                         c.push_char(',');
                     }
@@ -2970,9 +2974,10 @@ impl Emitter<'_> {
                     self.scratch2
                         .push_str("::from_value_ref(ctx.parent_value())?");
                 }
-                ParentParam::Owned(rust_sym) => {
+                ParentParam::Typed(rust_sym) => {
+                    self.scratch2.push_str("ctx.parent::<");
                     self.scratch2.push_str(self.s(rust_sym));
-                    self.scratch2.push_str("::from_value(ctx.parent_value())?");
+                    self.scratch2.push_str(">()?");
                 }
             }
         }
@@ -2999,9 +3004,10 @@ impl Emitter<'_> {
                             c.push(plan.str(ref_sym));
                             c.push("::from_value_ref(ctx.parent_value())?;");
                         }
-                        ParentParam::Owned(rust_sym) => {
+                        ParentParam::Typed(rust_sym) => {
+                            c.push("ctx.parent::<");
                             c.push(plan.str(rust_sym));
-                            c.push("::from_value(ctx.parent_value())?;");
+                            c.push(">()?;");
                         }
                     }
                     c.end_line();
@@ -3160,9 +3166,10 @@ impl Emitter<'_> {
                     c.push(self.s(ref_sym));
                     c.push("::from_value_ref(ctx.parent_value())?;");
                 }
-                ParentParam::Owned(rust_sym) => {
+                ParentParam::Typed(rust_sym) => {
+                    c.push("ctx.parent::<");
                     c.push(self.s(rust_sym));
-                    c.push("::from_value(ctx.parent_value())?;");
+                    c.push(">()?;");
                 }
             }
             c.end_line();
