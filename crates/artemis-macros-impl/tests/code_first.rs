@@ -146,6 +146,8 @@ fn object_entity_forms_expand_cleanly() {
     .to_string();
     assert!(!direct.contains("compile_error"), "{direct}");
     assert!(direct.contains("entity_loader"), "{direct}");
+    assert!(!direct.contains("entity_loader_with_key"), "{direct}");
+    assert!(!direct.contains("input_field"), "{direct}");
 
     let from_rep = code_first::object(
         quote!(complex),
@@ -174,5 +176,5 @@ fn object_entity_forms_expand_cleanly() {
     )
     .to_string();
     assert!(!key_fn.contains("compile_error"), "{key_fn}");
-    assert!(key_fn.contains("entity_loader"), "{key_fn}");
+    assert!(key_fn.contains("entity_loader_with_key"), "{key_fn}");
 }

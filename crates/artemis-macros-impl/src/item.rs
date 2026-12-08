@@ -1312,9 +1312,9 @@ fn emit_registration_chain(
                 emit::ident(
                     out,
                     if name.is_some() {
-                        "entity_loader_named"
+                        "entity_loader_named_with_key"
                     } else {
-                        "entity_loader"
+                        "entity_loader_with_key"
                     },
                     cs,
                 );
@@ -1353,15 +1353,17 @@ fn emit_item_entity_chain(
     emit::punct(out, '.', Spacing::Alone, cs);
     match mode {
         EntityMode::LoaderDirect { loader, name, keys } => {
-            emit::ident(
-                out,
-                if name.is_some() {
-                    "entity_loader_named"
-                } else {
-                    "entity_loader"
-                },
-                cs,
-            );
+            let single = match keys.as_slice() {
+                [only] => Some(only),
+                _ => None,
+            };
+            let method = match (name.is_some(), single.is_some()) {
+                (false, true) => "entity_loader",
+                (true, true) => "entity_loader_named",
+                (false, false) => "entity_loader_with_key",
+                (true, false) => "entity_loader_named_with_key",
+            };
+            emit::ident(out, method, cs);
             emit::colon2(out, cs);
             emit::punct(out, '<', Spacing::Alone, cs);
             loader.to_tokens(out);
@@ -1373,7 +1375,11 @@ fn emit_item_entity_chain(
                     n.to_tokens(args);
                     emit::punct(args, ',', Spacing::Alone, cs);
                 }
-                func::emit_entity_loader_key_closure(krate, ty, keys, empty, args);
+                if let Some(key) = single {
+                    key.to_tokens(args);
+                } else {
+                    func::emit_entity_loader_key_closure(krate, ty, keys, empty, args);
+                }
             });
         }
         EntityMode::FromRepresentation => {

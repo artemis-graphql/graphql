@@ -642,9 +642,7 @@ fn closure_server() -> Server {
             let wrong = ctx.parent::<Product>()?;
             Ok(wrong.sku.clone())
         })
-        .entity_loader::<ProductLoader>("Product", |rep| {
-            rep.get("sku").and_then(Value::as_str).map(str::to_owned)
-        })
+        .entity_loader::<ProductLoader>("Product", "sku")
         .build()
         .expect("closure server")
 }

@@ -123,6 +123,9 @@ async fn main() -> std::io::Result<()> {
 }
 ```
 
+Attach per-request data from HTTP headers or middleware extensions with
+`GraphQL::context`, which accepts either a synchronous or an async hook.
+
 `examples/subgraph` is a complete service. It is a federated inventory
 subgraph with dataloaders, a custom scalar, mapped errors, per-request
 context from a header, a subscription over SSE and WebSocket, and `@defer`

@@ -325,7 +325,7 @@ async fn a_registering_post_between_a_gets_check_and_execution() {
     let registered = Arc::new(tokio::sync::Notify::new());
     let get_service = {
         let (checked, registered) = (Arc::clone(&checked), Arc::clone(&registered));
-        GraphQL::new(server.clone()).context_async(move |_, request| {
+        GraphQL::new(server.clone()).context(move |_, request| {
             let (checked, registered) = (Arc::clone(&checked), Arc::clone(&registered));
             async move {
                 checked.notify_one();
@@ -362,7 +362,7 @@ async fn a_registering_post_between_a_gets_check_and_execution() {
 async fn registering_posts_race_polling_gets() {
     const ROUNDS: usize = 64;
     let bumps = Arc::new(AtomicUsize::new(0));
-    let service = GraphQL::new(build(&bumps, true)).context_async(|_, request| async move {
+    let service = GraphQL::new(build(&bumps, true)).context(|_, request| async move {
         // Widen the window between the check and execution.
         tokio::task::yield_now().await;
         Ok(request)

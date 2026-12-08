@@ -59,6 +59,7 @@ prost = { workspace = true }
 tokio = { workspace = true, features = ["net", "test-util"] }
 tokio-tungstenite = { workspace = true }
 tower = { workspace = true, features = ["util"] }
+trybuild = { workspace = true }
 
 [[bench]]
 name = "axum"

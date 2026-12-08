@@ -52,14 +52,15 @@ block_on(async {
 ## Over WebSocket
 
 `artemis-axum`'s `ws` feature serves the `graphql-transport-ws` protocol
-(`GraphQLWs`). `on_connection_init` turns the `connection_init` payload
-into connection data that every operation's resolvers can read. `context`
-is the per-operation hook. You can also set `max_operations`,
+(`GraphQLWs`). `on_connection_init` accepts either a synchronous or an async
+closure or function, turning the `connection_init` payload (and the upgrade
+request's parts) into connection data that every operation's resolvers can
+read. `context` is the per-operation hook. You can also set `max_operations`,
 `max_message_size`, `connection_init_timeout` (4408), `keep_alive` and
 `shutdown` (1001):
 
 ```rust
-use artemis_axum::ws::{ConnectionData, ConnectionInit, GraphQLWs};
+use artemis_axum::ws::{ConnectionData, GraphQLWs};
 use artemis_server::{Server, Value, stream};
 use artemis_test::ws::WsClient;
 
@@ -74,7 +75,7 @@ let server = Server::builder()
     })
     .build()
     .unwrap();
-let ws = GraphQLWs::new(server).on_connection_init(|init: &ConnectionInit| {
+let ws = GraphQLWs::new(server).on_connection_init(|init| {
     Ok(match init.payload_field("user") {
         Some(Value::String(u)) => ConnectionData::new().data(Viewer(u.clone())),
         _ => ConnectionData::new(),
