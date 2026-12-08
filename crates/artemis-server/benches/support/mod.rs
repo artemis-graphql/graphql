@@ -22,8 +22,10 @@ use artemis_core::{
 };
 use artemis_dataloader::{BatchLoader, DataLoader, LoaderRegistry};
 use artemis_federation::{RepresentationEntityResolver, SubgraphBuilder};
+use artemis_schema_first::SimpleObject;
 use artemis_server::{
-    Error, Request, Response, ResponseStream, Server, ServerBuilder, ToFieldError, stream,
+    AsyncResolver, Ctx, Error, IntoValue, Request, Response, ResponseStream, Server, ServerBuilder,
+    ToFieldError, stream,
 };
 
 // ---------------------------------------------------------------------------
@@ -201,6 +203,11 @@ impl Workload {
             context_di(),
             dispatch(),
             dataloader(),
+            dataloader_async_fn(),
+            dataloader_async_resolver(),
+            dataloader_typed(),
+            dataloader_typed_async_fn(),
+            dataloader_typed_async_resolver(),
             scalars(),
             errors(),
             entities(),
@@ -489,6 +496,329 @@ fn dataloader() -> Workload {
                 .with_dispatcher(Arc::new(RegistryDispatcher(reg)))
         }),
     }
+}
+
+/// Same N+1 dataloader workload registered with named `async fn(&Ctx<'_>)`
+/// resolvers (`resolver_async_fn`, borrowing `&Ctx<'_>` across `.await`).
+fn dataloader_async_fn() -> Workload {
+    async fn post_author(ctx: &Ctx<'_>) -> Result<Option<Value>, Error> {
+        let id = ctx.parent_field::<i64>("id")?;
+        Ok(ctx.loader::<AuthorLoader>()?.load(id % 20).await?)
+    }
+
+    async fn author_org(ctx: &Ctx<'_>) -> Result<Option<Value>, Error> {
+        let id = ctx.parent_field::<i64>("id")?;
+        Ok(ctx.loader::<OrgLoader>()?.load(id % 5).await?)
+    }
+
+    let server = Server::builder()
+        .sdl(LOADER_SDL)
+        .loader(AuthorLoader)
+        .loader(OrgLoader)
+        .query("posts", |ctx| Ok(post_items(ctx.arg::<i64>("n")?)))
+        .resolver_async_fn("Post", "author", post_author)
+        .resolver_async_fn("Author", "org", author_org)
+        .build()
+        .unwrap();
+
+    let core = SchemaBuilder::new()
+        .add_sdl(LOADER_SDL)
+        .sync_resolver("Query", "posts", |ctx| {
+            Ok(post_items(
+                ctx.arg("n").and_then(Value::as_i64).unwrap_or_default(),
+            ))
+        });
+    let core = core_loaders(core).build().unwrap();
+
+    Workload {
+        name: "dataloader N+1 (async_fn, 100 posts)",
+        fields: 1 + 100 * 5,
+        server,
+        server_request: Box::new(|| Request::new(LOADER_QUERY)),
+        core: Arc::new(core),
+        core_request: Box::new(|| {
+            let reg = Arc::new(
+                LoaderRegistry::new()
+                    .with(DataLoader::new(AuthorLoader))
+                    .with(DataLoader::new(OrgLoader)),
+            );
+            ExecutionRequest::new(LOADER_QUERY)
+                .with_data_arc(Arc::clone(&reg))
+                .with_dispatcher(Arc::new(RegistryDispatcher(reg)))
+        }),
+    }
+}
+
+/// Same N+1 dataloader workload registered via `AsyncResolver` (`resolver_impl`)
+/// to verify `resolver_async_fn` adds zero overhead over the borrowing trait path.
+fn dataloader_async_resolver() -> Workload {
+    struct PostAuthor;
+    impl AsyncResolver for PostAuthor {
+        type Output = Option<Value>;
+        async fn resolve(&self, ctx: &Ctx<'_>) -> Result<Self::Output, Error> {
+            let id = ctx.parent_field::<i64>("id")?;
+            Ok(ctx.loader::<AuthorLoader>()?.load(id % 20).await?)
+        }
+    }
+
+    struct AuthorOrg;
+    impl AsyncResolver for AuthorOrg {
+        type Output = Option<Value>;
+        async fn resolve(&self, ctx: &Ctx<'_>) -> Result<Self::Output, Error> {
+            let id = ctx.parent_field::<i64>("id")?;
+            Ok(ctx.loader::<OrgLoader>()?.load(id % 5).await?)
+        }
+    }
+
+    let server = Server::builder()
+        .sdl(LOADER_SDL)
+        .loader(AuthorLoader)
+        .loader(OrgLoader)
+        .query("posts", |ctx| Ok(post_items(ctx.arg::<i64>("n")?)))
+        .resolver_impl("Post", "author", PostAuthor)
+        .resolver_impl("Author", "org", AuthorOrg)
+        .build()
+        .unwrap();
+
+    let core = SchemaBuilder::new()
+        .add_sdl(LOADER_SDL)
+        .sync_resolver("Query", "posts", |ctx| {
+            Ok(post_items(
+                ctx.arg("n").and_then(Value::as_i64).unwrap_or_default(),
+            ))
+        });
+    let core = core_loaders(core).build().unwrap();
+
+    Workload {
+        name: "dataloader N+1 (AsyncResolver, 100 posts)",
+        fields: 1 + 100 * 5,
+        server,
+        server_request: Box::new(|| Request::new(LOADER_QUERY)),
+        core: Arc::new(core),
+        core_request: Box::new(|| {
+            let reg = Arc::new(
+                LoaderRegistry::new()
+                    .with(DataLoader::new(AuthorLoader))
+                    .with(DataLoader::new(OrgLoader)),
+            );
+            ExecutionRequest::new(LOADER_QUERY)
+                .with_data_arc(Arc::clone(&reg))
+                .with_dispatcher(Arc::new(RegistryDispatcher(reg)))
+        }),
+    }
+}
+
+#[derive(SimpleObject, Clone)]
+#[graphql(name = "Post", resolvers = "author")]
+pub struct TypedPost {
+    pub id: i64,
+}
+
+#[derive(SimpleObject, Clone)]
+#[graphql(name = "Author", resolvers = "org")]
+pub struct TypedAuthor {
+    pub id: i64,
+    pub name: String,
+}
+
+#[derive(SimpleObject, Clone)]
+#[graphql(name = "Org")]
+pub struct TypedOrg {
+    pub name: String,
+}
+
+#[derive(Clone, Copy)]
+pub struct TypedAuthorLoader;
+
+impl BatchLoader for TypedAuthorLoader {
+    type Key = i64;
+    type Value = TypedAuthor;
+    type Error = std::convert::Infallible;
+    fn load(
+        &self,
+        keys: &[i64],
+    ) -> impl Future<Output = Result<HashMap<i64, TypedAuthor>, Self::Error>> + Send {
+        std::future::ready(Ok(keys
+            .iter()
+            .map(|&k| {
+                (
+                    k,
+                    TypedAuthor {
+                        id: k,
+                        name: format!("author {k}"),
+                    },
+                )
+            })
+            .collect()))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct TypedOrgLoader;
+
+impl BatchLoader for TypedOrgLoader {
+    type Key = i64;
+    type Value = TypedOrg;
+    type Error = std::convert::Infallible;
+    fn load(
+        &self,
+        keys: &[i64],
+    ) -> impl Future<Output = Result<HashMap<i64, TypedOrg>, Self::Error>> + Send {
+        std::future::ready(Ok(keys
+            .iter()
+            .map(|&k| {
+                (
+                    k,
+                    TypedOrg {
+                        name: format!("org {k}"),
+                    },
+                )
+            })
+            .collect()))
+    }
+}
+
+fn typed_post_items(n: i64) -> Vec<TypedPost> {
+    (0..n).map(|id| TypedPost { id }).collect()
+}
+
+fn typed_core_workload(name: &'static str, server: Server) -> Workload {
+    let core = SchemaBuilder::new()
+        .add_sdl(LOADER_SDL)
+        .sync_resolver("Query", "posts", |ctx| {
+            let n = ctx.arg("n").and_then(Value::as_i64).unwrap_or_default();
+            Ok(typed_post_items(n).into_value())
+        })
+        .async_resolver("Post", "author", |ctx| {
+            let reg = ctx.data_arc::<LoaderRegistry>();
+            let id = ctx.parent.downcast_ref::<TypedPost>().map_or(0, |p| p.id);
+            async move {
+                let reg = reg.ok_or_else(|| FieldError::new("no registry"))?;
+                let loader = reg
+                    .get::<TypedAuthorLoader>()
+                    .ok_or_else(|| FieldError::new("no loader"))?;
+                Ok(loader
+                    .load(id % 20)
+                    .await
+                    .map_err(|e| -> FieldError { match e {} })?
+                    .map_or(Value::Null, IntoValue::into_value))
+            }
+        })
+        .async_resolver("Author", "org", |ctx| {
+            let reg = ctx.data_arc::<LoaderRegistry>();
+            let id = ctx.parent.downcast_ref::<TypedAuthor>().map_or(0, |a| a.id);
+            async move {
+                let reg = reg.ok_or_else(|| FieldError::new("no registry"))?;
+                let loader = reg
+                    .get::<TypedOrgLoader>()
+                    .ok_or_else(|| FieldError::new("no loader"))?;
+                Ok(loader
+                    .load(id % 5)
+                    .await
+                    .map_err(|e| -> FieldError { match e {} })?
+                    .map_or(Value::Null, IntoValue::into_value))
+            }
+        })
+        .build()
+        .unwrap();
+
+    Workload {
+        name,
+        fields: 1 + 100 * 5,
+        server,
+        server_request: Box::new(|| Request::new(LOADER_QUERY)),
+        core: Arc::new(core),
+        core_request: Box::new(|| {
+            let reg = Arc::new(
+                LoaderRegistry::new()
+                    .with(DataLoader::new(TypedAuthorLoader))
+                    .with(DataLoader::new(TypedOrgLoader)),
+            );
+            ExecutionRequest::new(LOADER_QUERY)
+                .with_data_arc(Arc::clone(&reg))
+                .with_dispatcher(Arc::new(RegistryDispatcher(reg)))
+        }),
+    }
+}
+
+/// Same N+1 dataloader workload with `#[derive(SimpleObject)]` typed parents
+/// and detached closure resolvers (`ctx.parent::<T>()`).
+fn dataloader_typed() -> Workload {
+    let server = Server::builder()
+        .sdl(LOADER_SDL)
+        .loader(TypedAuthorLoader)
+        .loader(TypedOrgLoader)
+        .query("posts", |ctx| Ok(typed_post_items(ctx.arg::<i64>("n")?)))
+        .resolver("Post", "author", |ctx| {
+            let loader = ctx.loader::<TypedAuthorLoader>()?;
+            let id = ctx.parent::<TypedPost>()?.id;
+            Ok(async move { Ok(loader.load(id % 20).await?) })
+        })
+        .resolver("Author", "org", |ctx| {
+            let loader = ctx.loader::<TypedOrgLoader>()?;
+            let id = ctx.parent::<TypedAuthor>()?.id;
+            Ok(async move { Ok(loader.load(id % 5).await?) })
+        })
+        .build()
+        .unwrap();
+    typed_core_workload("dataloader N+1 (typed, 100 posts)", server)
+}
+
+/// Same N+1 dataloader workload with typed parents and `resolver_async_fn`.
+fn dataloader_typed_async_fn() -> Workload {
+    async fn post_author(ctx: &Ctx<'_>) -> Result<Option<TypedAuthor>, Error> {
+        let id = ctx.parent::<TypedPost>()?.id;
+        Ok(ctx.loader::<TypedAuthorLoader>()?.load(id % 20).await?)
+    }
+
+    async fn author_org(ctx: &Ctx<'_>) -> Result<Option<TypedOrg>, Error> {
+        let id = ctx.parent::<TypedAuthor>()?.id;
+        Ok(ctx.loader::<TypedOrgLoader>()?.load(id % 5).await?)
+    }
+
+    let server = Server::builder()
+        .sdl(LOADER_SDL)
+        .loader(TypedAuthorLoader)
+        .loader(TypedOrgLoader)
+        .query("posts", |ctx| Ok(typed_post_items(ctx.arg::<i64>("n")?)))
+        .resolver_async_fn("Post", "author", post_author)
+        .resolver_async_fn("Author", "org", author_org)
+        .build()
+        .unwrap();
+    typed_core_workload("dataloader N+1 (typed async_fn, 100 posts)", server)
+}
+
+/// Same N+1 dataloader workload with typed parents and `AsyncResolver`
+/// (`resolver_impl`).
+fn dataloader_typed_async_resolver() -> Workload {
+    struct TypedPostAuthor;
+    impl AsyncResolver for TypedPostAuthor {
+        type Output = Option<TypedAuthor>;
+        async fn resolve(&self, ctx: &Ctx<'_>) -> Result<Self::Output, Error> {
+            let id = ctx.parent::<TypedPost>()?.id;
+            Ok(ctx.loader::<TypedAuthorLoader>()?.load(id % 20).await?)
+        }
+    }
+
+    struct TypedAuthorOrg;
+    impl AsyncResolver for TypedAuthorOrg {
+        type Output = Option<TypedOrg>;
+        async fn resolve(&self, ctx: &Ctx<'_>) -> Result<Self::Output, Error> {
+            let id = ctx.parent::<TypedAuthor>()?.id;
+            Ok(ctx.loader::<TypedOrgLoader>()?.load(id % 5).await?)
+        }
+    }
+
+    let server = Server::builder()
+        .sdl(LOADER_SDL)
+        .loader(TypedAuthorLoader)
+        .loader(TypedOrgLoader)
+        .query("posts", |ctx| Ok(typed_post_items(ctx.arg::<i64>("n")?)))
+        .resolver_impl("Post", "author", TypedPostAuthor)
+        .resolver_impl("Author", "org", TypedAuthorOrg)
+        .build()
+        .unwrap();
+    typed_core_workload("dataloader N+1 (typed AsyncResolver, 100 posts)", server)
 }
 
 /// The server's loader-backed `Post.author` / `Author.org` resolvers.

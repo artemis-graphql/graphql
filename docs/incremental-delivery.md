@@ -13,8 +13,9 @@ format (`pending` ids and `subPath`, as implemented by graphql-js 17), not
 the older `path`/`label` one. `Server::execute` still returns the complete,
 merged result for the same document.
 
-A list field returning a `Stream` of items (from `query`, `mutation`, or
-`resolver`) streams its items instead of returning a whole list. Under
+A list field returning a `Stream` of items (from `query`, `mutation`,
+`resolver`, or their `*_async_fn` counterparts) streams its items instead of
+returning a whole list. Under
 `@stream`, the first `initialCount` items go in the initial result and each
 later item is sent as the stream produces it. Without `@stream`, the stream is
 collected into the list.

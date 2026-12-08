@@ -266,7 +266,9 @@ impl<'a> ResolveContext<'a> {
 #[derive(Clone)]
 pub(crate) enum OwnedFieldNodes<'a> {
     One(&'a ast::Field),
-    Many(Vec<&'a ast::Field>),
+    // Boxed to keep `OwnedFieldNodes` 16 bytes on the common `One` path inside `OwnedResolveContext`.
+    #[allow(clippy::box_collection)]
+    Many(Box<Vec<&'a ast::Field>>),
 }
 
 impl<'a> OwnedFieldNodes<'a> {
@@ -294,21 +296,29 @@ pub(crate) enum BorrowedPathSeg<'a> {
     Index(usize),
 }
 
-/// Zero-allocation snapshot of a response path for depths `<= 3`, spilling to
+/// Default inline capacity of [`SavedPath`] for detached async continuations.
+pub(crate) const SAVED_PATH_INLINE_CAP: usize = 3;
+
+/// Inline capacity of [`OwnedResolveContext`]'s path snapshot: covers two-level
+/// list traversals such as `["posts", i, "author", "org"]` with zero heap
+/// allocation without growing detached-closure continuations.
+pub(crate) const OWNED_CTX_PATH_INLINE_CAP: usize = 4;
+
+/// Zero-allocation snapshot of a response path for depths `<= N`, spilling to
 /// the heap only for deeper async continuations.
-pub(crate) enum SavedPath<'a> {
+pub(crate) enum SavedPath<'a, const N: usize = SAVED_PATH_INLINE_CAP> {
     Inline {
         len: u8,
-        segs: [BorrowedPathSeg<'a>; 3],
+        segs: [BorrowedPathSeg<'a>; N],
     },
     Heap(Vec<BorrowedPathSeg<'a>>),
 }
 
-impl<'a> SavedPath<'a> {
+impl<'a, const N: usize> SavedPath<'a, N> {
     #[inline]
     pub(crate) fn from_borrowed_slice(slice: &[BorrowedPathSeg<'a>]) -> Self {
-        if slice.len() <= 3 {
-            let mut segs = [BorrowedPathSeg::Index(0); 3];
+        if slice.len() <= N {
+            let mut segs = [BorrowedPathSeg::Index(0); N];
             segs[..slice.len()].copy_from_slice(slice);
             #[allow(clippy::cast_possible_truncation)]
             Self::Inline {
@@ -339,6 +349,14 @@ impl<'a> SavedPath<'a> {
         }
         out
     }
+
+    #[inline]
+    pub(crate) fn into_default_cap(self) -> SavedPath<'a, SAVED_PATH_INLINE_CAP> {
+        match self {
+            Self::Inline { len, segs } => SavedPath::from_borrowed_slice(&segs[..usize::from(len)]),
+            Self::Heap(v) => SavedPath::Heap(v),
+        }
+    }
 }
 
 /// Execution context that owns the per-field values (`parent`, `arguments`,
@@ -348,27 +366,24 @@ impl<'a> SavedPath<'a> {
 /// the executor's single-box detached list-join path without allocating a
 /// `Vec<PathSegment>` unless [`OwnedResolveContext::path`] is read.
 pub struct OwnedResolveContext<'a> {
-    pub(crate) schema: &'a Schema,
+    pub(crate) exec: &'a crate::executor::ExecCtx<'a>,
     pub(crate) parent: Value,
     pub(crate) parent_type: &'a ObjectType,
     pub(crate) field_def: &'a FieldDef,
     pub(crate) field_nodes: OwnedFieldNodes<'a>,
     pub(crate) arguments: OrderedMap<String, Value>,
-    pub(crate) variables: &'a OrderedMap<String, Value>,
-    pub(crate) saved_path: SavedPath<'a>,
-    pub(crate) path_cache: OnceLock<Box<[PathSegment]>>,
-    pub(crate) data: &'a RequestData,
+    pub(crate) saved_path: SavedPath<'a, OWNED_CTX_PATH_INLINE_CAP>,
+    // Double-boxed to keep `path_cache` 16 bytes (instead of 24–32) while unpopulated.
+    #[allow(clippy::box_collection)]
+    pub(crate) path_cache: OnceLock<Box<Vec<PathSegment>>>,
     pub(crate) local_context: LocalContext,
-    pub(crate) operation: &'a ast::OperationDefinition,
-    pub(crate) fragments: &'a HashMap<String, &'a ast::FragmentDefinition>,
-    pub(crate) errors: &'a ErrorSink<'a>,
 }
 
 impl<'a> OwnedResolveContext<'a> {
     /// The GraphQL schema being executed against.
     #[inline]
     pub const fn schema(&self) -> &'a Schema {
-        self.schema
+        self.exec.schema
     }
 
     /// The resolved parent value.
@@ -404,7 +419,7 @@ impl<'a> OwnedResolveContext<'a> {
     /// Request-scoped dependency-injection / context data.
     #[inline]
     pub const fn data(&self) -> &'a RequestData {
-        self.data
+        self.exec.data
     }
 
     /// Subtree-scoped local context inherited from ancestor fields.
@@ -417,7 +432,8 @@ impl<'a> OwnedResolveContext<'a> {
     #[inline]
     pub fn path(&self) -> &[PathSegment] {
         self.path_cache
-            .get_or_init(|| self.saved_path.to_vec().into_boxed_slice())
+            .get_or_init(|| Box::new(self.saved_path.to_vec()))
+            .as_slice()
     }
 
     /// Report an additional error located at this field extended by
@@ -427,7 +443,8 @@ impl<'a> OwnedResolveContext<'a> {
         let mut path = Vec::with_capacity(base.len() + relative_path.len());
         path.extend_from_slice(base);
         path.extend_from_slice(relative_path);
-        self.errors
+        self.exec
+            .errors
             .push_field_error(error, self.field_nodes.first().span, path);
     }
 
@@ -435,20 +452,20 @@ impl<'a> OwnedResolveContext<'a> {
     #[inline]
     pub fn as_resolve_context(&self) -> ResolveContext<'_> {
         ResolveContext {
-            schema: self.schema,
+            schema: self.exec.schema,
             parent: &self.parent,
             parent_type: self.parent_type,
             field_def: self.field_def,
             field_node: self.field_nodes.first(),
             field_nodes: self.field_nodes.as_slice(),
             arguments: &self.arguments,
-            variables: self.variables,
+            variables: self.exec.variables,
             path: self.path(),
-            data: self.data,
+            data: self.exec.data,
             local_context: &self.local_context,
-            operation: self.operation,
-            fragments: self.fragments,
-            errors: self.errors,
+            operation: self.exec.operation,
+            fragments: self.exec.fragments,
+            errors: &self.exec.errors,
         }
     }
 }
@@ -548,6 +565,14 @@ macro_rules! forward_field_resolver_arc {
             ctx: ResolveContext<'_>,
         ) -> Option<ResolveFuture<'a>> {
             (**self).resolve_detached_borrowed(ctx)
+        }
+
+        #[inline]
+        fn resolve_owned<'a>(
+            &'a self,
+            ctx: &mut Option<OwnedResolveContext<'a>>,
+        ) -> Option<ResolveFuture<'a>> {
+            (**self).resolve_owned(ctx)
         }
 
         #[inline]
@@ -1121,5 +1146,54 @@ mod arc_unwrap_tests {
         // One in local var, one in list_streams, one in CollectListStream fallback.
         assert_eq!(Arc::strong_count(&concrete), 3);
         assert_eq!(Arc::strong_count(&dyn_arc), 3);
+    }
+
+    #[test]
+    fn arc_field_resolver_forwards_resolve_owned() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingOwnedResolver {
+            owned_calls: Arc<AtomicUsize>,
+            borrowed_calls: Arc<AtomicUsize>,
+        }
+
+        impl FieldResolver for CountingOwnedResolver {
+            fn resolve<'a>(&'a self, _ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+                self.borrowed_calls.fetch_add(1, Ordering::SeqCst);
+                ResolveFuture::ready_value(Ok(Value::Int(1)))
+            }
+
+            fn resolve_owned<'a>(
+                &'a self,
+                ctx: &mut Option<OwnedResolveContext<'a>>,
+            ) -> Option<ResolveFuture<'a>> {
+                let _owned = ctx.take()?;
+                self.owned_calls.fetch_add(1, Ordering::SeqCst);
+                Some(ResolveFuture::pending_value(async { Ok(Value::Int(42)) }))
+            }
+        }
+
+        let owned_calls = Arc::new(AtomicUsize::new(0));
+        let borrowed_calls = Arc::new(AtomicUsize::new(0));
+        let resolver = CountingOwnedResolver {
+            owned_calls: Arc::clone(&owned_calls),
+            borrowed_calls: Arc::clone(&borrowed_calls),
+        };
+        let schema = crate::SchemaBuilder::new()
+            .add_sdl("type Query { answer: Int! }")
+            .field_resolver("Query", "answer", resolver)
+            .build()
+            .unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let resp = rt.block_on(crate::execute(
+            &schema,
+            crate::ExecutionRequest::new("{ answer }"),
+        ));
+        assert_eq!(resp.to_json_string(), r#"{"data":{"answer":42}}"#);
+        assert_eq!(owned_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(borrowed_calls.load(Ordering::SeqCst), 0);
     }
 }

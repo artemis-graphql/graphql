@@ -14,6 +14,7 @@ use futures_util::FutureExt;
 
 use crate::context::{EntityCtx, Shared};
 use crate::error::{Error, ErrorPolicy, codes};
+use crate::handler::{AsyncEntityBatchCtxFn, AsyncEntityCtxFn};
 use crate::local::IntoResolveOutput;
 use crate::value::FromValue;
 
@@ -218,6 +219,32 @@ pub(crate) struct BorrowingEntityAsyncFn<R> {
     pub(crate) shared: Arc<Shared>,
 }
 
+/// Zero-sized adapter turning a named
+/// `async fn(&EntityCtx<'_>, Representation) -> Result<T, Error>` into an
+/// [`AsyncEntityResolver`] without extra boxing or dynamic dispatch.
+pub(crate) struct AsyncEntityFnAdapter<F, T> {
+    pub(crate) f: F,
+    pub(crate) _out: PhantomData<fn() -> T>,
+}
+
+impl<F, T> AsyncEntityResolver for AsyncEntityFnAdapter<F, T>
+where
+    F: for<'a> AsyncEntityCtxFn<'a>,
+    for<'a> <F as AsyncEntityCtxFn<'a>>::Fut: Future<Output = Result<T, Error>> + Send,
+    T: IntoResolveOutput + Send + 'static,
+{
+    type Output = T;
+
+    #[inline]
+    fn resolve(
+        &self,
+        ctx: &EntityCtx<'_>,
+        representation: Representation,
+    ) -> impl Future<Output = Result<Self::Output, Error>> + Send {
+        (self.f)(ctx, representation)
+    }
+}
+
 impl<R: AsyncEntityResolver> EntityResolver for BorrowingEntityAsyncFn<R> {
     fn resolve_entities<'a>(
         &'a self,
@@ -279,6 +306,43 @@ where
                 })
                 .collect())
         }))
+    }
+}
+
+/// A whole batch at once, asynchronously, with a named `async fn` whose
+/// future may borrow `&EntityCtx<'_>` across `.await`.
+pub(crate) struct BorrowingEntityBatchAsyncFn<F, T> {
+    pub(crate) f: F,
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) _out: PhantomData<fn() -> T>,
+}
+
+impl<F, T> EntityResolver for BorrowingEntityBatchAsyncFn<F, T>
+where
+    F: for<'a> AsyncEntityBatchCtxFn<'a>,
+    for<'a> <F as AsyncEntityBatchCtxFn<'a>>::Fut:
+        Future<Output = Result<Vec<Result<T, Error>>, Error>> + Send,
+    T: IntoResolveOutput + 'static,
+{
+    fn resolve_entities<'a>(
+        &'a self,
+        ctx: EntityContext<'a>,
+        representations: Vec<Representation>,
+    ) -> BoxFuture<'a, EntityBatchResult> {
+        let policy = &self.shared.policy;
+        Box::pin(async move {
+            let ctx = EntityCtx::new(ctx, &self.shared);
+            let items = (self.f)(&ctx, representations)
+                .await
+                .map_err(|e| policy.map(e))?;
+            Ok(items
+                .into_iter()
+                .map(|r| match r {
+                    Ok(v) => Ok(v.into_resolve_output()),
+                    Err(e) => Err(policy.map(e)),
+                })
+                .collect())
+        })
     }
 }
 

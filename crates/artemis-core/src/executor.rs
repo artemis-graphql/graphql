@@ -32,7 +32,8 @@ use crate::local_context::{LocalContext, LocalContextTree, ResolvedValue};
 use crate::map::OrderedMap;
 use crate::resolver::{
     BorrowedPathSeg, BoxFuture, FieldResolver, OwnedFieldNodes, OwnedResolveContext, RequestData,
-    ResolveContext, ResolveFuture, ResolverRegistry, SavedPath, default_type_resolver,
+    ResolveContext, ResolveFuture, ResolverRegistry, SAVED_PATH_INLINE_CAP, SavedPath,
+    default_type_resolver,
 };
 use crate::subscription::EventScope;
 use crate::types::{
@@ -976,7 +977,7 @@ impl<'a> FieldNodes<'a> {
     fn to_owned_nodes(&self) -> OwnedFieldNodes<'a> {
         match self {
             Self::One(f) => OwnedFieldNodes::One(f),
-            Self::Many(v) => OwnedFieldNodes::Many(v.clone()),
+            Self::Many(v) => OwnedFieldNodes::Many(Box::new(v.clone())),
         }
     }
 
@@ -984,7 +985,7 @@ impl<'a> FieldNodes<'a> {
     fn from_owned_nodes(nodes: OwnedFieldNodes<'a>) -> Self {
         match nodes {
             OwnedFieldNodes::One(f) => Self::One(f),
-            OwnedFieldNodes::Many(v) => Self::Many(v),
+            OwnedFieldNodes::Many(v) => Self::Many(*v),
         }
     }
 }
@@ -1027,7 +1028,7 @@ impl<'a> PathNode<'_, 'a> {
         }
     }
 
-    fn to_saved(self) -> SavedPath<'a> {
+    fn to_saved_cap<const N: usize>(self) -> SavedPath<'a, N> {
         let mut extra = 0usize;
         let mut cur = self;
         let prefix: &[BorrowedPathSeg<'a>] = loop {
@@ -1041,8 +1042,8 @@ impl<'a> PathNode<'_, 'a> {
             }
         };
         let total = prefix.len() + extra;
-        if total <= 3 {
-            let mut segs = [BorrowedPathSeg::Index(0); 3];
+        if total <= N {
+            let mut segs = [BorrowedPathSeg::Index(0); N];
             segs[..prefix.len()].copy_from_slice(prefix);
             let mut write = total;
             cur = self;
@@ -1087,6 +1088,10 @@ impl<'a> PathNode<'_, 'a> {
         }
         out[start..].reverse();
         SavedPath::Heap(out)
+    }
+
+    fn to_saved(self) -> SavedPath<'a> {
+        self.to_saved_cap()
     }
 
     fn to_vec(self) -> Vec<PathSegment> {
@@ -1207,7 +1212,7 @@ impl<'a> ActivePathBuf<'a> {
     }
 
     #[inline]
-    fn to_saved(&self) -> SavedPath<'a> {
+    fn to_saved_cap<const N: usize>(&self) -> SavedPath<'a, N> {
         SavedPath::from_borrowed_slice(&self.borrowed)
     }
 }
@@ -1238,11 +1243,16 @@ impl<'a> ExecPath<'_, '_, 'a> {
     }
 
     #[inline]
-    fn to_saved(&self) -> SavedPath<'a> {
+    fn to_saved_cap<const N: usize>(&self) -> SavedPath<'a, N> {
         match self {
-            Self::Lazy(node) => node.to_saved(),
-            Self::Active(buf) => buf.to_saved(),
+            Self::Lazy(node) => node.to_saved_cap(),
+            Self::Active(buf) => buf.to_saved_cap(),
         }
+    }
+
+    #[inline]
+    fn to_saved(&self) -> SavedPath<'a> {
+        self.to_saved_cap()
     }
 
     #[inline]
@@ -6401,7 +6411,7 @@ fn box_borrowed_async_fallback<'a>(
             owned_nodes,
             named_return_type,
             child_selection.as_deref(),
-            saved_path,
+            saved_path.into_default_cap(),
             &owned_local,
             inst_states,
             outcome,
@@ -6426,20 +6436,15 @@ fn resolve_hybrid_owned_or_borrowed_async<'a>(
     phase1_bubbled: &mut bool,
 ) -> HybridSlot<'a> {
     let mut owned_slot = Some(OwnedResolveContext {
-        schema: ctx.schema,
+        exec: ctx,
         parent: parent_val.clone(),
         parent_type: object_type,
         field_def,
         field_nodes: cf.nodes.to_owned_nodes(),
         arguments,
-        variables: ctx.variables,
-        saved_path: field_path.to_saved(),
+        saved_path: field_path.to_saved_cap(),
         path_cache: OnceLock::new(),
-        data: ctx.data,
         local_context: local.clone(),
-        operation: ctx.operation,
-        fragments: ctx.fragments,
-        errors: &ctx.errors,
     });
     match resolver.resolve_owned(&mut owned_slot) {
         Some(ResolveFuture::Ready(res)) => match finish_resolved_value_step(
@@ -6508,20 +6513,15 @@ fn execute_field_step_owned_or_borrowed_async<'a>(
     detached_out: &mut Option<PendingDetachedField<'a>>,
 ) -> FieldStep<'a> {
     let mut owned_slot = Some(OwnedResolveContext {
-        schema: ctx.schema,
+        exec: ctx,
         parent: parent_value.clone(),
         parent_type,
         field_def,
         field_nodes: cf.nodes.to_owned_nodes(),
         arguments,
-        variables: ctx.variables,
-        saved_path: path.to_saved(),
+        saved_path: path.to_saved_cap(),
         path_cache: OnceLock::new(),
-        data: ctx.data,
         local_context: local.clone(),
-        operation: ctx.operation,
-        fragments: ctx.fragments,
-        errors: &ctx.errors,
     });
     match resolver.resolve_owned(&mut owned_slot) {
         Some(ResolveFuture::Ready(res)) => match finish_resolved_value_step(
@@ -10294,11 +10294,11 @@ fn borrowed_segments(path: &[PathSegment]) -> Vec<BorrowedPathSeg<'_>> {
         .collect()
 }
 
-/// Zero-allocation saved path for depths `<= 3`, spilling to the heap only
-/// for deeper paths.
+/// Zero-allocation saved path for depths `<= SAVED_PATH_INLINE_CAP`, spilling
+/// to the heap only for deeper paths.
 fn saved_segments(path: &[PathSegment]) -> SavedPath<'_> {
-    if path.len() <= 3 {
-        let mut segs = [BorrowedPathSeg::Index(0); 3];
+    if path.len() <= SAVED_PATH_INLINE_CAP {
+        let mut segs = [BorrowedPathSeg::Index(0); SAVED_PATH_INLINE_CAP];
         for (slot, seg) in segs.iter_mut().zip(path) {
             *slot = match seg {
                 PathSegment::Field(name) => BorrowedPathSeg::Field(name.as_str()),

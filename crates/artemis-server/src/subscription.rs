@@ -32,6 +32,7 @@ use futures_util::{FutureExt, StreamExt};
 
 use crate::context::{Ctx, RequestScope, Shared};
 use crate::error::Error;
+use crate::handler::AsyncCtxFn;
 use crate::local::{IntoResolveOutput, WithLocal};
 use crate::server::ServerInner;
 
@@ -115,7 +116,7 @@ where
     S::Item: IntoEvent,
 {
     fn subscribe<'a>(&'a self, ctx: ResolveContext<'a>) -> SubscribeFuture<'a> {
-        SubscribeFuture::Ready(match (self.f)(Ctx::new(ctx, &self.shared)) {
+        SubscribeFuture::Ready(match (self.f)(Ctx::new(&ctx, &self.shared)) {
             Ok(stream) => Ok(map_events(stream, &self.shared)),
             Err(e) => Err(self.shared.policy.map(e)),
         })
@@ -138,7 +139,7 @@ where
     S::Item: IntoEvent,
 {
     fn subscribe<'a>(&'a self, ctx: ResolveContext<'a>) -> SubscribeFuture<'a> {
-        let fut = (self.f)(Ctx::new(ctx, &self.shared));
+        let fut = (self.f)(Ctx::new(&ctx, &self.shared));
         let shared = &self.shared;
         SubscribeFuture::pending(fut.map(move |res| match res {
             Ok(stream) => Ok(map_events(stream, shared)),
@@ -163,7 +164,7 @@ where
     S::Item: IntoEvent,
 {
     fn subscribe<'a>(&'a self, ctx: ResolveContext<'a>) -> SubscribeFuture<'a> {
-        let fut = match (self.f)(Ctx::new(ctx, &self.shared)) {
+        let fut = match (self.f)(Ctx::new(&ctx, &self.shared)) {
             Ok(fut) => fut,
             Err(e) => return SubscribeFuture::Ready(Err(self.shared.policy.map(e))),
         };
@@ -197,6 +198,30 @@ pub(crate) struct BorrowingSubscribeAsyncFn<R> {
     pub(crate) shared: Arc<Shared>,
 }
 
+/// Zero-sized adapter turning a named `async fn(&Ctx<'_>) -> Result<S, Error>`
+/// into an [`AsyncStreamResolver`] without extra boxing or dynamic dispatch.
+pub(crate) struct AsyncStreamFnAdapter<F, S> {
+    pub(crate) f: F,
+    pub(crate) _stream: PhantomData<fn() -> S>,
+}
+
+impl<F, S> AsyncStreamResolver for AsyncStreamFnAdapter<F, S>
+where
+    F: for<'a> AsyncCtxFn<'a>,
+    for<'a> <F as AsyncCtxFn<'a>>::Fut: Future<Output = Result<S, Error>> + Send,
+    S: Stream + Send + 'static,
+    S::Item: IntoEvent,
+{
+    #[inline]
+    fn resolve(
+        &self,
+        ctx: &Ctx<'_>,
+    ) -> impl Future<Output = Result<impl Stream<Item: IntoEvent> + Send + use<F, S>, Error>> + Send
+    {
+        (self.f)(ctx)
+    }
+}
+
 impl<R> SubscriptionResolver for BorrowingSubscribeAsyncFn<R>
 where
     R: AsyncStreamResolver,
@@ -204,7 +229,7 @@ where
     fn subscribe<'a>(&'a self, ctx: ResolveContext<'a>) -> SubscribeFuture<'a> {
         let shared = &self.shared;
         SubscribeFuture::pending(async move {
-            let ctx = Ctx::new(ctx, shared);
+            let ctx = Ctx::new(&ctx, shared);
             match self.resolver.resolve(&ctx).await {
                 Ok(stream) => Ok(map_events(stream, shared)),
                 Err(e) => Err(shared.policy.map(e)),
@@ -226,7 +251,7 @@ where
     fn resolve_stream<'a>(&'a self, ctx: ResolveContext<'a>) -> ListStreamFuture<'a> {
         let shared = &self.shared;
         ListStreamFuture::pending(async move {
-            let ctx = Ctx::new(ctx, shared);
+            let ctx = Ctx::new(&ctx, shared);
             match self.resolver.resolve(&ctx).await {
                 Ok(stream) => Ok(map_events(stream, shared)),
                 Err(e) => Err(shared.policy.map(e)),
@@ -290,7 +315,7 @@ where
     S::Item: IntoEvent,
 {
     fn resolve_stream<'a>(&'a self, ctx: ResolveContext<'a>) -> ListStreamFuture<'a> {
-        ListStreamFuture::Ready(match (self.f)(Ctx::new(ctx, &self.shared)) {
+        ListStreamFuture::Ready(match (self.f)(Ctx::new(&ctx, &self.shared)) {
             Ok(stream) => Ok(map_events(stream, &self.shared)),
             Err(e) => Err(self.shared.policy.map(e)),
         })
@@ -313,7 +338,7 @@ where
     S::Item: IntoEvent,
 {
     fn resolve_stream<'a>(&'a self, ctx: ResolveContext<'a>) -> ListStreamFuture<'a> {
-        let fut = (self.f)(Ctx::new(ctx, &self.shared));
+        let fut = (self.f)(Ctx::new(&ctx, &self.shared));
         let shared = &self.shared;
         ListStreamFuture::pending(fut.map(move |res| match res {
             Ok(stream) => Ok(map_events(stream, shared)),
@@ -338,7 +363,7 @@ where
     S::Item: IntoEvent,
 {
     fn resolve_stream<'a>(&'a self, ctx: ResolveContext<'a>) -> ListStreamFuture<'a> {
-        let fut = match (self.f)(Ctx::new(ctx, &self.shared)) {
+        let fut = match (self.f)(Ctx::new(&ctx, &self.shared)) {
             Ok(fut) => fut,
             Err(e) => return ListStreamFuture::Ready(Err(self.shared.policy.map(e))),
         };

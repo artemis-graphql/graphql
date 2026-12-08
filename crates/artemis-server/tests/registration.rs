@@ -697,3 +697,363 @@ fn unified_closure_inference_subscriptions() {
         assert_eq!(ev, format!(r#"{{"data":{{"{field}":"{expected}"}}}}"#));
     }
 }
+
+mod async_fn_helpers {
+    use artemis_dataloader::BatchLoader;
+    use artemis_server::{
+        Ctx, EntityCtx, Error, EventStream, Representation, Value, WithLocal, input_field, stream,
+    };
+
+    use super::NameLoader;
+
+    pub(super) struct Prefix(pub(super) &'static str);
+    pub(super) struct Tenant(pub(super) &'static str);
+
+    pub(super) struct Helpers;
+    impl Helpers {
+        pub(super) async fn shout(ctx: &Ctx<'_>) -> Result<String, Error> {
+            let prefix = ctx.data::<Prefix>()?;
+            let tenant = ctx.local::<Tenant>()?;
+            let name = ctx.parent_field_ref::<&str>("name")?;
+            std::future::ready(()).await;
+            Ok(format!("{}:{}:{}", tenant.0, prefix.0, name.to_uppercase()))
+        }
+    }
+
+    pub(super) async fn query_user(ctx: &Ctx<'_>) -> Result<WithLocal<Option<Value>>, Error> {
+        let id = ctx.arg_ref::<&str>("id")?;
+        let loader = ctx.loader::<NameLoader>()?;
+        let name = loader.load(id.to_owned()).await?;
+        let prefix = ctx.data::<Prefix>()?;
+        Ok(WithLocal::new(
+            name.map(|name| {
+                Value::object([
+                    ("id", Value::from(id)),
+                    ("name", Value::from(format!("{}{name}", prefix.0))),
+                ])
+            }),
+            Tenant("acme"),
+        ))
+    }
+
+    pub(super) async fn same_lifetime<'a>(ctx: &'a Ctx<'a>) -> Result<String, Error> {
+        let v = ctx.arg_ref::<&str>("v")?;
+        std::future::ready(()).await;
+        Ok(format!("same:{v}"))
+    }
+
+    #[allow(clippy::elidable_lifetime_names)]
+    pub(super) async fn distinct_lifetimes<'a, 'b>(ctx: &'a Ctx<'b>) -> Result<String, Error> {
+        let v = ctx.arg_ref::<&str>("v")?;
+        std::future::ready(()).await;
+        Ok(format!("distinct:{v}"))
+    }
+
+    pub(super) async fn generic_load<L>(ctx: &Ctx<'_>) -> Result<Option<String>, Error>
+    where
+        L: BatchLoader<Key = String, Value = String, Error = std::convert::Infallible> + 'static,
+    {
+        let key = ctx.arg_ref::<&str>("id")?;
+        let loader = ctx.loader::<L>()?;
+        Ok(loader.load(key.to_owned()).await?)
+    }
+
+    pub(super) async fn numbers(
+        ctx: &Ctx<'_>,
+    ) -> Result<stream::Iter<std::ops::RangeInclusive<i64>>, Error> {
+        let to: i64 = ctx.arg("to")?;
+        std::future::ready(()).await;
+        Ok(stream::iter(1..=to))
+    }
+
+    pub(super) async fn impl_stream_numbers(
+        ctx: &Ctx<'_>,
+    ) -> Result<impl stream::Stream<Item = i64> + Send + use<>, Error> {
+        let to: i64 = ctx.arg("to")?;
+        let prefix = ctx.data::<Prefix>()?;
+        std::future::ready(()).await;
+        let offset = i64::try_from(prefix.0.len()).unwrap_or(0);
+        Ok(stream::iter((1..=to).map(move |n| n + offset)))
+    }
+
+    pub(super) async fn user_tags(ctx: &Ctx<'_>) -> Result<EventStream<String>, Error> {
+        let id = ctx.parent_field_ref::<&str>("id")?;
+        let prefix = ctx.data::<Prefix>()?;
+        std::future::ready(()).await;
+        let tags = vec![Ok(format!("{}{id}", prefix.0)), Ok(format!("tag:{id}"))];
+        Ok(Box::pin(stream::iter(tags)))
+    }
+
+    pub(super) async fn mutate_echo(ctx: &Ctx<'_>) -> Result<String, Error> {
+        let msg = ctx.arg_ref::<&str>("msg")?;
+        let prefix = ctx.data::<Prefix>()?;
+        std::future::ready(()).await;
+        Ok(format!("{}{msg}", prefix.0))
+    }
+
+    pub(super) async fn mutate_stream(
+        ctx: &Ctx<'_>,
+    ) -> Result<stream::Iter<std::ops::RangeInclusive<i64>>, Error> {
+        let to: i64 = ctx.arg("to")?;
+        std::future::ready(()).await;
+        Ok(stream::iter(1..=to))
+    }
+
+    pub(super) async fn subscribe_ticks(
+        ctx: &Ctx<'_>,
+    ) -> Result<impl stream::Stream<Item = i64> + Send + use<>, Error> {
+        let count: i64 = ctx.arg("count")?;
+        let _prefix = ctx.data::<Prefix>()?;
+        std::future::ready(()).await;
+        Ok(stream::iter(0..count))
+    }
+
+    pub(super) async fn tick_event(ctx: &Ctx<'_>) -> Result<String, Error> {
+        let n = ctx
+            .parent_value()
+            .as_i64()
+            .ok_or_else(|| Error::new("expected int"))?;
+        let prefix = ctx.data::<Prefix>()?;
+        let loader = ctx.loader::<NameLoader>()?;
+        let name = loader.load(n.to_string()).await?.unwrap_or_default();
+        Ok(format!("{}{name}", prefix.0))
+    }
+
+    pub(super) async fn resolve_user_entity(
+        ctx: &EntityCtx<'_>,
+        rep: Representation,
+    ) -> Result<Option<Value>, Error> {
+        let ty = ctx.type_name();
+        let id = input_field::<String>(rep.fields(), ty, "id")?;
+        if id == "boom" {
+            return Err(Error::new("entity boom"));
+        }
+        let loader = ctx.loader::<NameLoader>()?;
+        let name = loader.load(id.clone()).await?;
+        let prefix = ctx.data::<Prefix>()?;
+        Ok(name.map(|name| {
+            Value::object([
+                ("id", Value::from(id.as_str())),
+                ("name", Value::from(format!("{}{name}", prefix.0))),
+            ])
+        }))
+    }
+
+    pub(super) async fn resolve_tag_batch(
+        ctx: &EntityCtx<'_>,
+        reps: Vec<Representation>,
+    ) -> Result<Vec<Result<Value, Error>>, Error> {
+        let prefix = ctx.data::<Prefix>()?;
+        std::future::ready(()).await;
+        Ok(reps
+            .into_iter()
+            .map(|rep| {
+                let code = input_field::<String>(rep.fields(), ctx.type_name(), "code")?;
+                Ok(Value::object([
+                    ("code", Value::from(code.as_str())),
+                    ("label", Value::from(format!("{}{code}", prefix.0))),
+                ]))
+            })
+            .collect())
+    }
+}
+
+#[test]
+fn async_fn_resolvers_cover_fields_streams_lifetimes_and_generics() {
+    use async_fn_helpers::{
+        Helpers, Prefix, distinct_lifetimes, generic_load, impl_stream_numbers, mutate_echo,
+        mutate_stream, numbers, query_user, same_lifetime, user_tags,
+    };
+
+    let batches = Arc::new(AtomicUsize::new(0));
+    let server = Server::builder()
+        .sdl(
+            "
+            type Query {
+                user(id: ID!): User
+                same(v: String!): String!
+                distinct(v: String!): String!
+                generic(id: ID!): String
+                numbers(to: Int!): [Int!]!
+                offsetNumbers(to: Int!): [Int!]!
+            }
+            type Mutation {
+                echo(msg: String!): String!
+                streamEcho(to: Int!): [Int!]!
+            }
+            type User {
+                id: ID!
+                name: String!
+                shout: String!
+                tags: [String!]!
+            }
+            ",
+        )
+        .incremental_delivery(true)
+        .app_data(Prefix("p:"))
+        .loader(NameLoader(Arc::clone(&batches)))
+        .query_async_fn("user", query_user)
+        .query_async_fn("same", same_lifetime)
+        .query_async_fn("distinct", distinct_lifetimes)
+        .query_async_fn("generic", generic_load::<NameLoader>)
+        .query_async_fn("numbers", numbers)
+        .query_async_fn("offsetNumbers", impl_stream_numbers)
+        .mutation_async_fn("echo", mutate_echo)
+        .mutation_async_fn("streamEcho", mutate_stream)
+        .resolver_async_fn("User", "shout", Helpers::shout)
+        .resolver_async_fn("User", "tags", user_tags)
+        .build()
+        .unwrap();
+
+    assert_eq!(
+        data(
+            &server,
+            Request::new(
+                r#"{
+                    user(id: "1") { id name shout tags }
+                    same(v: "a")
+                    distinct(v: "b")
+                    generic(id: "2")
+                    numbers(to: 3)
+                    offsetNumbers(to: 2)
+                }"#
+            )
+        ),
+        r#"{"user":{"id":"1","name":"p:User 1","shout":"acme:p::P:USER 1","tags":["p:1","tag:1"]},"same":"same:a","distinct":"distinct:b","generic":"User 2","numbers":[1,2,3],"offsetNumbers":[3,4]}"#
+    );
+
+    assert_eq!(
+        data(
+            &server,
+            Request::new(r#"mutation { echo(msg: "hi") streamEcho(to: 2) }"#)
+        ),
+        r#"{"echo":"p:hi","streamEcho":[1,2]}"#
+    );
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let streamed = rt.block_on(async {
+        let mut s = server
+            .execute_incremental(Request::new("{ numbers(to: 3) @stream(initialCount: 1) }"))
+            .await
+            .unwrap();
+        let mut payloads = Vec::new();
+        while let Some(p) = s.next().await {
+            payloads.push(p.to_json_string());
+        }
+        payloads
+    });
+    assert_eq!(streamed.len(), 4, "{streamed:?}");
+    assert!(streamed[0].contains(r#""numbers":[1]"#), "{}", streamed[0]);
+    assert!(
+        streamed[3].contains(r#""hasNext":false"#),
+        "{}",
+        streamed[3]
+    );
+}
+
+#[test]
+fn async_fn_resolvers_cover_subscriptions_and_entities() {
+    use async_fn_helpers::{
+        Prefix, resolve_tag_batch, resolve_user_entity, subscribe_ticks, tick_event,
+    };
+
+    let batches = Arc::new(AtomicUsize::new(0));
+    let server = Server::builder()
+        .sdl(
+            r#"
+            extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+            type Query { ok: Boolean! }
+            type Subscription { ticks(count: Int!): String! }
+            type User @key(fields: "id") { id: ID! name: String! }
+            type Tag @key(fields: "code") { code: ID! label: String! }
+            "#,
+        )
+        .app_data(Prefix("p:"))
+        .loader(NameLoader(Arc::clone(&batches)))
+        .query("ok", |_| Ok(true))
+        .subscription_async_fn("ticks", subscribe_ticks)
+        .subscription_event_async_fn("ticks", tick_event)
+        .entity_async_fn("User", resolve_user_entity)
+        .entity_batch_async_fn("Tag", resolve_tag_batch)
+        .build()
+        .unwrap();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let events = rt.block_on(async {
+        let mut s = server
+            .subscribe(Request::new("subscription { ticks(count: 2) }"))
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        while let Some(ev) = s.next().await {
+            out.push(ev.to_json_string());
+        }
+        out
+    });
+    assert_eq!(
+        events,
+        [
+            r#"{"data":{"ticks":"p:User 0"}}"#,
+            r#"{"data":{"ticks":"p:User 1"}}"#,
+        ]
+    );
+
+    let before = batches.load(Ordering::SeqCst);
+    let resp = run(
+        &server,
+        Request::new(
+            r#"{ _entities(representations: [
+                { __typename: "User", id: "1" },
+                { __typename: "User", id: "missing" },
+                { __typename: "User", id: "2" },
+                { __typename: "User", id: "boom" },
+                { __typename: "Tag", code: "x" },
+                { __typename: "Tag", code: "y" }
+            ]) {
+                ... on User { id name }
+                ... on Tag { code label }
+            } }"#,
+        ),
+    );
+    assert_eq!(
+        resp.data.unwrap().to_json_string(),
+        r#"{"_entities":[{"id":"1","name":"p:User 1"},null,{"id":"2","name":"p:User 2"},null,{"code":"x","label":"p:x"},{"code":"y","label":"p:y"}]}"#
+    );
+    assert_eq!(resp.errors.len(), 1, "{:?}", resp.errors);
+    assert_eq!(resp.errors[0].message, "entity boom");
+    assert_eq!(batches.load(Ordering::SeqCst) - before, 1);
+}
+
+#[test]
+fn async_fn_verification_detects_duplicates_and_non_list_streams() {
+    use artemis_server::{Ctx, stream};
+
+    async fn ok_int(_ctx: &Ctx<'_>) -> Result<i32, Error> {
+        Ok(1)
+    }
+
+    async fn ok_stream(_ctx: &Ctx<'_>) -> Result<stream::Iter<std::ops::Range<i32>>, Error> {
+        Ok(stream::iter(0..2))
+    }
+
+    // Duplicate against closure form
+    let err = build_err(
+        Server::builder()
+            .sdl("type Query { a: Int }")
+            .query("a", |_| Ok(1))
+            .query_async_fn("a", ok_int),
+    );
+    assert!(err.to_string().contains("DUPLICATE"), "{err}");
+
+    // Stream-returning `async fn` on a non-list field fails startup verification
+    let err = build_err(
+        Server::builder()
+            .sdl("type Query { a: Int }")
+            .query_async_fn("a", ok_stream),
+    );
+    assert!(err.to_string().contains("list"), "{err}");
+}

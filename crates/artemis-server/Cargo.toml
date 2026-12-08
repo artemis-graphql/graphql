@@ -25,8 +25,10 @@ futures-util = { workspace = true }
 
 [dev-dependencies]
 artemis-bench = { workspace = true }
-# Dev-only: `artemis-test` depends on this crate (a dev-dependency cycle
-# cargo resolves to the one library).
+# Dev-only: `artemis-schema-first` and `artemis-test` depend on this crate (a
+# dev-dependency cycle cargo resolves to the one library; versionless so
+# `cargo package` drops them).
+artemis-schema-first = { path = "../artemis-schema-first" }
 artemis-test = { workspace = true }
 criterion = { workspace = true }
 tokio = { workspace = true }
