@@ -60,26 +60,47 @@ impl CompactStr {
         }
     }
 
-    /// Internal fast constructor for validated ASCII lexer tokens (`Name`, `Int`,
-    /// `Float`) that avoids `&str` UTF-8 char-boundary checks on the source slice
-    /// for the inline fast path (`len <= 22`).
+    /// Internal fast constructor for validated UTF-8 lexer tokens (`Name`, `Int`,
+    /// `Float`, unescaped short strings) that avoids `&str` UTF-8 char-boundary
+    /// checks and length-dependent branching on the inline fast path (`len <= 22`).
+    ///
+    /// When at least `INLINE_CAP` bytes remain in `source` from `start`, this
+    /// copies a fixed 22-byte window directly into the inline buffer with zero
+    /// length branches and zero pre-zeroing; bytes at `len..INLINE_CAP` are never
+    /// observed because every accessor slices `&buf[..len]`.
     #[inline]
     pub(crate) fn from_ascii_source(source: &str, start: usize, end: usize) -> Self {
         let len = end - start;
         if len <= INLINE_CAP {
-            let bytes = &source.as_bytes()[start..end];
-            #[allow(clippy::cast_possible_truncation)]
-            let mut out = Self(Repr::Inline {
-                len: len as u8,
-                buf: [0u8; INLINE_CAP],
-            });
-            if let Repr::Inline { buf, .. } = &mut out.0 {
-                copy_short(buf, bytes);
+            let bytes = source.as_bytes();
+            if let Some(window) = bytes.get(start..start + INLINE_CAP) {
+                let mut buf = [0u8; INLINE_CAP];
+                buf.copy_from_slice(window);
+                #[allow(clippy::cast_possible_truncation)]
+                return Self(Repr::Inline {
+                    len: len as u8,
+                    buf,
+                });
             }
-            out
+            Self::from_source_tail(bytes, start, end)
         } else {
             Self::new_heap_slice(source, start, end)
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn from_source_tail(bytes: &[u8], start: usize, end: usize) -> Self {
+        let src = &bytes[start..end];
+        #[allow(clippy::cast_possible_truncation)]
+        let mut out = Self(Repr::Inline {
+            len: src.len() as u8,
+            buf: [0u8; INLINE_CAP],
+        });
+        if let Repr::Inline { buf, .. } = &mut out.0 {
+            copy_short(buf, src);
+        }
+        out
     }
 
     #[cold]
