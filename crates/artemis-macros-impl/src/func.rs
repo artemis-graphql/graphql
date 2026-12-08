@@ -12,7 +12,7 @@
 //! | `#[data] x: &T` / `Option<&T>` / `Arc<T>` / `Option<Arc<T>>` / `T` / `Option<T>` | app or request data | `ctx.try_data` / `data` / `data_arc` / `.cloned()` |
 //! | `#[local] x: &T` / `Option<&T>` / `Arc<T>` / `Option<Arc<T>>` / `T` / `Option<T>` | subtree local context | `ctx.try_local` / `local` / `local_arc` / `.cloned()` |
 //! | `local: &LocalContext` / `LocalContext` (with or without `#[local]`) | the local context map | `ctx.local_context()` / `.clone()` |
-//! | `x: DataLoader<K, L>`, `#[loader("name")]` | this request's dataloader | `ctx.loader::<K, L>()` |
+//! | `x: DataLoader<L>`, `#[loader("name")]` | this request's dataloader | `ctx.loader::<L>()` |
 //! | `#[parent] p: T`, `#[parent("field")] f: T` | the parent value / one of its fields | `T::from_value(ctx.parent())` / `ctx.parent_as` |
 //! | `ctx: &Ctx<'_>` / `Ctx<'_>`, `ctx: EntityCtx<'_>` | the context itself | — |
 //! | `rep: Representation`, `reps: Vec<Representation>` | the raw representation(s) | — |
@@ -26,9 +26,7 @@ use crate::args::Args;
 use crate::diag::Errors;
 use crate::emit::{self, Callee, CratePath};
 use crate::names::to_camel_case_owned;
-use crate::types::{
-    is_named, named_or_ref, unwrap_first_arg, unwrap_named, unwrap_pair, unwrap_ref,
-};
+use crate::types::{is_named, named_or_ref, unwrap_first_arg, unwrap_named, unwrap_ref};
 
 /// Where a function is registered.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -46,7 +44,7 @@ pub(crate) enum Site {
     EntitySingle,
     /// `#[entity(batch)]`.
     EntityBatch,
-    /// `#[entity(loader = L)]`: maps key fields to a dataloader key.
+    /// `#[entity_key(loader = L)]`: maps key fields to a dataloader key.
     EntityLoader,
 }
 
@@ -66,19 +64,24 @@ impl Site {
             Self::Subscription => "a #[subscription] function",
             Self::ListStream => "an async-list resolver",
             Self::EntitySingle | Self::EntityBatch => "an #[entity] function",
-            Self::EntityLoader => "a dataloader-backed #[entity] function",
+            Self::EntityLoader => "an #[entity_key] function",
         }
     }
 }
 
 impl Site {
     /// Whether the generated call passes a parameter of role `role` at
-    /// this site (`Supplied` in `spec/Params.tla`). A dataloader-backed
-    /// entity's key closure only receives the representation's key fields;
-    /// a subscribe resolver has no parent value.
+    /// this site (`Supplied` in `spec/Params.tla`). An `#[entity_key]`
+    /// closure only receives the representation's key fields (or
+    /// `&Representation`); a subscribe resolver has no parent value.
     pub(crate) const fn admits(self, role: &Role<'_>) -> bool {
         match self {
-            Self::EntityLoader => matches!(role, Role::Input { .. }),
+            Self::EntityLoader => {
+                matches!(
+                    role,
+                    Role::Input { .. } | Role::Representation { by_ref: true }
+                )
+            }
             Self::Subscription => !matches!(role, Role::Parent { .. }),
             Self::Resolver | Self::ListStream | Self::EntitySingle | Self::EntityBatch => true,
         }
@@ -224,7 +227,6 @@ pub(crate) enum Role<'a> {
         by_ref: bool,
     },
     Loader {
-        key: &'a Type,
         loader: &'a Type,
         name: Option<LitStr>,
     },
@@ -440,8 +442,8 @@ pub(crate) fn parse<'a>(
                 if site == Site::EntityLoader {
                     errors.spanned(
                         r,
-                        "a dataloader-backed #[entity] function only maps key fields to a \
-                         loader key; it cannot take `self`",
+                        "an #[entity_key] function only maps key fields to a loader key; it \
+                         cannot take `self`",
                     );
                 }
                 receiver = true;
@@ -599,9 +601,11 @@ fn admit(site: Site, role: &Role<'_>, ty: &Type, uses: &mut Uses, errors: &mut E
             if site == Site::Subscription {
                 "a subscribe resolver has no parent value (it runs on the subscription root); \
                  map each event with `ServerBuilder::subscription_event` instead"
+            } else if matches!(role, Role::Representation { by_ref: false }) {
+                "an #[entity_key] function borrows the representation: take `&Representation`"
             } else {
-                "a dataloader-backed #[entity] function only takes key fields (the loader does \
-                 the loading): move this parameter to a resolver"
+                "an #[entity_key] function only takes key fields (or `&Representation`): move \
+                 this parameter to a resolver"
             },
         );
         return false;
@@ -652,8 +656,8 @@ fn role<'a>(
                 errors.spanned(
                     attr,
                     format!(
-                        "`#[{name}]` is not available here: a dataloader-backed #[entity] function \
-                         only takes key fields (the loader does the loading)"
+                        "`#[{name}]` is not available here: an #[entity_key] function only takes \
+                         key fields (or `&Representation`)"
                     ),
                 );
                 return None;
@@ -661,8 +665,8 @@ fn role<'a>(
             Some(HelperAttr::ArgName(lit)) => {
                 errors.spanned(
                     lit,
-                    "`#[arg]` is not available here: a dataloader-backed #[entity] function \
-                     only takes key fields (the loader does the loading)",
+                    "`#[arg]` is not available here: an #[entity_key] function only takes key \
+                     fields (or `&Representation`)",
                 );
                 return None;
             }
@@ -733,7 +737,7 @@ fn role<'a>(
                     let what = if *kind == "arg" { "#[arg]" } else { "#[key]" };
                     let name = errors.take(args.name(what))?;
                     if site == Site::EntityBatch {
-                        return batch_input(ident, ty, name, errors);
+                        return batch_input(ident, ty, name, true, errors);
                     }
                     input(name.as_ref(), errors)
                 }
@@ -870,7 +874,7 @@ fn role<'a>(
                     if unwrap_named(ty, "Vec").is_some_and(|t| is_named(t, "Representation")) {
                         return Some(Role::Representations);
                     }
-                    return batch_input(ident, ty, None, errors);
+                    return batch_input(ident, ty, None, false, errors);
                 }
             }
             input(None, errors)
@@ -883,9 +887,10 @@ fn batch_input<'a>(
     ident: Option<&Ident>,
     ty: &'a Type,
     name: Option<LitStr>,
+    has_key_attr: bool,
     errors: &mut Errors,
 ) -> Option<Role<'a>> {
-    if unwrap_named(ty, "Vec").is_none() {
+    let Some(elem) = unwrap_named(ty, "Vec") else {
         errors.spanned(
             ty,
             "a batch #[entity] function takes its keys as `Vec<K>`: `#[key(\"field\")] ids: \
@@ -893,8 +898,24 @@ fn batch_input<'a>(
              whole representation",
         );
         return None;
+    };
+    if !has_key_attr
+        && matches!(
+            crate::types::Shape::of(elem),
+            crate::types::Shape::Scalar(_) | crate::types::Shape::List(_)
+        )
+    {
+        errors.spanned(
+            ty,
+            format!(
+                "a representation is an object, so `Vec<{}>` cannot deserialize whole \
+                 representations: add `#[key(\"field\")]` to extract one field, or use \
+                 `Vec<KeyStruct>` with `#[derive(InputObject)]`",
+                elem.to_token_stream()
+            ),
+        );
+        return None;
     }
-    let explicit = name.is_some();
     let (name, span) = match name {
         Some(n) => (n.value(), n.span()),
         None => match ident {
@@ -905,7 +926,7 @@ fn batch_input<'a>(
     Some(Role::Input {
         name,
         span,
-        explicit,
+        explicit: has_key_attr,
     })
 }
 
@@ -930,7 +951,7 @@ fn context<'a>(ty: &'a Type, site: Site, is_async: bool, errors: &mut Errors) ->
         errors.spanned(
             ty,
             "async functions return a `'static` future, so they cannot take the context: \
-             take what you need as parameters (`#[data] x: Arc<T>`, `DataLoader<K, L>`, \
+             take what you need as parameters (`#[data] x: Arc<T>`, `DataLoader<L>`, \
              arguments)",
         );
         return None;
@@ -943,10 +964,10 @@ fn context<'a>(ty: &'a Type, site: Site, is_async: bool, errors: &mut Errors) ->
 }
 
 fn loader<'a>(ty: &'a Type, name: Option<LitStr>, errors: &mut Errors) -> Option<Role<'a>> {
-    if let Some((key, loader)) = unwrap_pair(ty, "DataLoader") {
-        Some(Role::Loader { key, loader, name })
+    if let Some(loader) = unwrap_named(ty, "DataLoader") {
+        Some(Role::Loader { loader, name })
     } else {
-        errors.spanned(ty, "dataloader parameters must be `DataLoader<K, L>`");
+        errors.spanned(ty, "dataloader parameters must be `DataLoader<L>`");
         None
     }
 }
@@ -1260,7 +1281,7 @@ fn emit_extraction_expr(g: &Gen<'_>, p: &Param<'_>, ctx: &str, rep: &str, out: &
                 });
             }
         }
-        Role::Loader { key, loader, name } => {
+        Role::Loader { loader, name } => {
             emit::ident(out, ctx, span);
             emit::punct(out, '.', Spacing::Alone, span);
             emit::ident(
@@ -1274,8 +1295,6 @@ fn emit_extraction_expr(g: &Gen<'_>, p: &Param<'_>, ctx: &str, rep: &str, out: &
             );
             emit::colon2(out, span);
             emit::punct(out, '<', Spacing::Alone, span);
-            key.to_tokens(out);
-            emit::punct(out, ',', Spacing::Alone, span);
             loader.to_tokens(out);
             emit::punct(out, '>', Spacing::Alone, span);
             if let Some(n) = name {
@@ -1935,8 +1954,90 @@ pub(crate) fn emit_entity_batch_closure(
     });
 }
 
-/// Emit the key closure for `ServerBuilder::entity_loader`: key fields → the
-/// loader key (`None` when a field is missing or malformed).
+/// Emit `krate::input_field(rep.fields(), type_name, name)` (type inferred) at `span`.
+fn emit_inferred_input_field(
+    out: &mut TokenStream,
+    krate: CratePath<'_>,
+    rep_ident: &str,
+    type_name: &str,
+    field_name: &str,
+    empty: &TokenStream,
+    span: Span,
+) {
+    krate.emit(out, span);
+    emit::colon2(out, span);
+    emit::ident(out, "input_field", span);
+    emit::group(out, Delimiter::Parenthesis, span, |g| {
+        emit::ident(g, rep_ident, span);
+        emit::punct(g, '.', Spacing::Alone, span);
+        emit::ident(g, "fields", span);
+        emit::empty_parens(g, empty, span);
+        emit::punct(g, ',', Spacing::Alone, span);
+        emit::str_lit(g, type_name, span);
+        emit::punct(g, ',', Spacing::Alone, span);
+        emit::str_lit(g, field_name, span);
+    });
+}
+
+/// Emit the key closure for a declarative `#[entity(Type, key = "...", loader = L)]`
+/// or `#[entity(Type, key = ["a", "b"], loader = L)]`: reads the named key field(s)
+/// directly into the loader's key type without a user function.
+pub(crate) fn emit_entity_loader_key_closure(
+    krate: CratePath<'_>,
+    type_name: &str,
+    keys: &[LitStr],
+    empty: &TokenStream,
+    out: &mut TokenStream,
+) {
+    let cs = Span::call_site();
+    let rep = "__artemis_rep";
+    emit::ident(out, "move", cs);
+    emit::punct(out, '|', Spacing::Alone, cs);
+    emit::ident(out, rep, cs);
+    emit::punct(out, ':', Spacing::Alone, cs);
+    emit::punct(out, '&', Spacing::Alone, cs);
+    krate.emit(out, cs);
+    emit::colon2(out, cs);
+    emit::ident(out, "Representation", cs);
+    emit::punct(out, '|', Spacing::Alone, cs);
+    emit::group(out, Delimiter::Brace, cs, |body| {
+        if let [single] = keys {
+            let span = single.span();
+            emit_inferred_input_field(body, krate, rep, type_name, &single.value(), empty, span);
+            emit::punct(body, '.', Spacing::Alone, span);
+            emit::ident(body, "ok", span);
+            emit::empty_parens(body, empty, span);
+        } else {
+            emit::path(body, &["core", "option", "Option", "Some"], cs);
+            emit::group(body, Delimiter::Parenthesis, cs, |some_arg| {
+                emit::group(some_arg, Delimiter::Parenthesis, cs, |tup| {
+                    for (i, key) in keys.iter().enumerate() {
+                        if i > 0 {
+                            emit::punct(tup, ',', Spacing::Alone, cs);
+                        }
+                        let span = key.span();
+                        emit_inferred_input_field(
+                            tup,
+                            krate,
+                            rep,
+                            type_name,
+                            &key.value(),
+                            empty,
+                            span,
+                        );
+                        emit::punct(tup, '.', Spacing::Alone, span);
+                        emit::ident(tup, "ok", span);
+                        emit::empty_parens(tup, empty, span);
+                        emit::punct(tup, '?', Spacing::Alone, span);
+                    }
+                });
+            });
+        }
+    });
+}
+
+/// Emit the key closure for `ServerBuilder::entity_loader`: key fields (and/or
+/// `&Representation`) → the loader key (`None` when a field is missing or malformed).
 pub(crate) fn emit_entity_loader_closure(
     g: &Gen<'_>,
     f: &Func<'_>,
@@ -1960,26 +2061,36 @@ pub(crate) fn emit_entity_loader_closure(
             emit::group(target, Delimiter::Parenthesis, cs, |args| {
                 let mut first = true;
                 for p in &f.params {
-                    if let Role::Input { name, .. } = &p.role {
-                        if !first {
-                            emit::punct(args, ',', Spacing::Alone, cs);
+                    match &p.role {
+                        Role::Input { name, .. } => {
+                            if !first {
+                                emit::punct(args, ',', Spacing::Alone, cs);
+                            }
+                            first = false;
+                            let span = p.ty.span();
+                            emit_input_field(
+                                args,
+                                g.krate,
+                                p.ty,
+                                rep,
+                                g.type_name,
+                                name,
+                                g.empty,
+                                span,
+                            );
+                            emit::punct(args, '.', Spacing::Alone, span);
+                            emit::ident(args, "ok", span);
+                            emit::empty_parens(args, g.empty, span);
+                            emit::punct(args, '?', Spacing::Alone, span);
                         }
-                        first = false;
-                        let span = p.ty.span();
-                        emit_input_field(
-                            args,
-                            g.krate,
-                            p.ty,
-                            rep,
-                            g.type_name,
-                            name,
-                            g.empty,
-                            span,
-                        );
-                        emit::punct(args, '.', Spacing::Alone, span);
-                        emit::ident(args, "ok", span);
-                        emit::empty_parens(args, g.empty, span);
-                        emit::punct(args, '?', Spacing::Alone, span);
+                        Role::Representation { by_ref: true } => {
+                            if !first {
+                                emit::punct(args, ',', Spacing::Alone, cs);
+                            }
+                            first = false;
+                            emit::ident(args, rep, p.ty.span());
+                        }
+                        _ => {}
                     }
                 }
             });
@@ -2286,7 +2397,7 @@ mod tests {
 
     fn model_admit(s: &str, r: &'static str) -> &'static str {
         if r == "err"
-            || (s == "loader" && r != "Input")
+            || (s == "loader" && !matches!(r, "Input" | "RepR"))
             || (s == "subscription" && matches!(r, "ParentRef" | "ParentOwned"))
         {
             "err"
@@ -2371,7 +2482,7 @@ mod tests {
             "RepV" => quote!(Representation),
             "RepR" => quote!(&Representation),
             "VecRep" => quote!(Vec<Representation>),
-            "DL" => quote!(DataLoader<K, L>),
+            "DL" => quote!(DataLoader<L>),
             "VecK" => quote!(Vec<K>),
             "Plain" => quote!(T),
             "RefPlain" => quote!(&T),

@@ -53,13 +53,14 @@ pub struct DateTime(pub i64);
 pub struct InventoryResolvers;
 
 #[resolvers]
+#[entity(Product, key = "sku", loader = ProductLoader)]
 impl InventoryResolvers {
     /// A product by SKU, through this request's product loader (so
     /// `_entities` and `product` share one batch and cache).
     #[query]
     async fn product(
         sku: String,
-        products: DataLoader<String, ProductLoader>,
+        products: DataLoader<ProductLoader>,
     ) -> Result<Option<Value>, Error> {
         Ok(products.load(sku).await?)
     }
@@ -112,18 +113,12 @@ impl InventoryResolvers {
     #[resolver(Product)]
     async fn warehouse(
         #[parent("warehouseCode")] code: String,
-        warehouses: DataLoader<String, WarehouseLoader>,
+        warehouses: DataLoader<WarehouseLoader>,
     ) -> Result<Value, Error> {
         warehouses
             .load(code.clone())
             .await?
             .ok_or_else(|| Error::internal_message(format!("warehouse {code} is missing")))
-    }
-
-    /// `Product` entities: the `sku` key is the product loader's key.
-    #[entity(Product, loader = ProductLoader)]
-    fn product_reference(sku: String) -> String {
-        sku
     }
 }
 

@@ -484,7 +484,8 @@ struct NameLoader {
     batches: Arc<Mutex<Vec<Vec<i64>>>>,
 }
 
-impl BatchLoader<i64> for NameLoader {
+impl BatchLoader for NameLoader {
+    type Key = i64;
     type Value = String;
     type Error = String;
     fn load(
@@ -545,7 +546,7 @@ fn users_schema(tx_slot: Arc<Mutex<Option<support::Receiver>>>) -> Schema {
                 .unwrap();
             let registry = ctx.data_arc::<LoaderRegistry>().expect("event loaders");
             async move {
-                let loader = registry.get::<i64, NameLoader>().unwrap();
+                let loader = registry.get::<NameLoader>().unwrap();
                 let name = loader
                     .load(id)
                     .await

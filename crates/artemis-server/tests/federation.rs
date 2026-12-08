@@ -115,7 +115,8 @@ struct ProductLoader {
     batches: Arc<Mutex<Vec<usize>>>,
 }
 
-impl artemis_dataloader::BatchLoader<ProductKey> for ProductLoader {
+impl artemis_dataloader::BatchLoader for ProductLoader {
+    type Key = ProductKey;
     type Value = Value;
     type Error = std::convert::Infallible;
     fn load(
@@ -140,7 +141,7 @@ fn products_server(loader: &ProductLoader) -> Server {
         .sdl_named("products.graphql", PRODUCTS_SDL)
         .batch_loader(loader.clone())
         .query_async("product", |ctx| {
-            let loader = ctx.loader::<ProductKey, ProductLoader>();
+            let loader = ctx.loader::<ProductLoader>();
             let id = ctx.arg::<String>("id");
             async move { Ok(loader?.load(ProductKey::Id(id?)).await?) }
         })
@@ -167,7 +168,7 @@ fn products_server(loader: &ProductLoader) -> Server {
                 _ => None,
             })
         })
-        .entity_loader::<ProductKey, ProductLoader>("Product", ProductKey::of)
+        .entity_loader::<ProductLoader>("Product", ProductKey::of)
         .entity_fn("DeprecatedProduct", |_ctx, rep| {
             let dp = deprecated_product();
             Ok(

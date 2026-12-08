@@ -45,7 +45,8 @@ fn block_on<F: Future>(future: F) -> F::Output {
 #[derive(Clone, Copy, Default)]
 struct IdentityLoader;
 
-impl BatchLoader<u64> for IdentityLoader {
+impl BatchLoader for IdentityLoader {
+    type Key = u64;
     type Value = u64;
     type Error = ();
 
@@ -61,7 +62,8 @@ impl BatchLoader<u64> for IdentityLoader {
 #[derive(Clone, Copy, Default)]
 struct ModLoader(u64);
 
-impl BatchLoader<u64> for ModLoader {
+impl BatchLoader for ModLoader {
+    type Key = u64;
     type Value = u64;
     type Error = ();
 
@@ -288,9 +290,9 @@ fn bench_nested_registry_levels(c: &mut Criterion) {
                         .with_named("authors", DataLoader::new(ModLoader(32)))
                         .with_named("orgs", DataLoader::new(IdentityLoader));
 
-                    let posts = registry.get_named::<u64, ModLoader>("posts").unwrap();
-                    let authors = registry.get_named::<u64, ModLoader>("authors").unwrap();
-                    let orgs = registry.get_named::<u64, IdentityLoader>("orgs").unwrap();
+                    let posts = registry.get_named::<ModLoader>("posts").unwrap();
+                    let authors = registry.get_named::<ModLoader>("authors").unwrap();
+                    let orgs = registry.get_named::<IdentityLoader>("orgs").unwrap();
 
                     // Level 1: posts -> author_ids
                     let l1: Vec<_> = root_keys.iter().map(|&k| posts.load(k)).collect();

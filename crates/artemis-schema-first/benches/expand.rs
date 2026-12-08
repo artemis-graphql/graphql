@@ -74,6 +74,7 @@ fn bench_functions(c: &mut Criterion) {
     let single = sup::entity_single_fn();
     let batch = sup::entity_batch_fn();
     let loader = sup::entity_loader_fn();
+    let loader_struct = sup::entity_loader_struct();
     for (name, attr, item) in [
         ("entity single", quote!(Author), &single),
         (
@@ -83,15 +84,23 @@ fn bench_functions(c: &mut Criterion) {
         ),
         ("entity batch", quote!(Author, batch), &batch),
         (
-            "entity loader",
-            quote!(Author, loader = AuthorLoader),
-            &loader,
+            "entity loader direct",
+            quote!(Author, key = "id", loader = AuthorLoader),
+            &loader_struct,
         ),
     ] {
         group.bench_function(name, |b| {
             b.iter(|| black_box(artemis_macros_impl::entity(attr.clone(), item.clone())));
         });
     }
+    group.bench_function("entity_key", |b| {
+        b.iter(|| {
+            black_box(artemis_macros_impl::entity_key(
+                quote!(Author, loader = AuthorLoader),
+                loader.clone(),
+            ))
+        });
+    });
     group.finish();
 }
 

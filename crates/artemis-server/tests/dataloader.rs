@@ -39,7 +39,8 @@ impl Recorder {
 #[derive(Clone)]
 struct PostAuthor(Recorder);
 
-impl BatchLoader<i64> for PostAuthor {
+impl BatchLoader for PostAuthor {
+    type Key = i64;
     type Value = i64;
     type Error = std::convert::Infallible;
     fn load(
@@ -55,7 +56,8 @@ impl BatchLoader<i64> for PostAuthor {
 #[derive(Clone)]
 struct Authors(Recorder);
 
-impl BatchLoader<i64> for Authors {
+impl BatchLoader for Authors {
+    type Key = i64;
     type Value = Value;
     type Error = std::convert::Infallible;
     fn load(
@@ -118,8 +120,8 @@ fn server() -> (Server, Logs) {
                 .collect::<Vec<_>>())
         })
         .resolver_async("Post", "author", |ctx| {
-            let posts = ctx.loader::<i64, PostAuthor>();
-            let authors = ctx.loader::<i64, Authors>();
+            let posts = ctx.loader::<PostAuthor>();
+            let authors = ctx.loader::<Authors>();
             let id = ctx.parent_as::<i64>("id");
             async move {
                 let author_id = posts?
@@ -261,8 +263,8 @@ fn loader_configuration_and_named_loaders() {
         )
         .loader_named("other", move || DataLoader::new(Authors(recorder.clone())))
         .query_async("authors", |ctx| {
-            let main = ctx.loader::<i64, Authors>();
-            let other = ctx.loader_named::<i64, Authors>("other");
+            let main = ctx.loader::<Authors>();
+            let other = ctx.loader_named::<Authors>("other");
             let ids = ctx.arg::<Vec<i64>>("ids");
             async move {
                 let (main, other, ids) = (main?, other?, ids?);
@@ -294,7 +296,7 @@ fn unregistered_loaders_are_internal_errors() {
         .sdl("type Query { a: Int }")
         .expose_internal_errors(true)
         .query_async("a", |ctx| {
-            let loader = ctx.loader::<i64, PostAuthor>();
+            let loader = ctx.loader::<PostAuthor>();
             async move { Ok(loader?.load(1).await?) }
         })
         .build()

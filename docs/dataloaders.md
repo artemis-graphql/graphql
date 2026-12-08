@@ -24,7 +24,8 @@ use artemis_test::Tester;
 #[derive(Clone)]
 struct AuthorLoader(Arc<AtomicUsize>);
 
-impl BatchLoader<i64> for AuthorLoader {
+impl BatchLoader for AuthorLoader {
+    type Key = i64;
     type Value = String;
     type Error = std::convert::Infallible;
 
@@ -47,7 +48,7 @@ let server = Server::builder()
             .collect::<Vec<_>>())
     })
     .resolver_async("Book", "author", |ctx| {
-        let loader = ctx.loader::<i64, AuthorLoader>();
+        let loader = ctx.loader::<AuthorLoader>();
         let id = ctx.parent_as::<i64>("authorId");
         async move { Ok(loader?.load(id?).await?.unwrap_or_default()) }
     })
@@ -63,7 +64,7 @@ assert_eq!(batches.load(Ordering::SeqCst), 1);
   also sets a `LoaderConfig` (maximum batch size, caching). `loader` and
   `loader_named` take a factory. `loader_with_context` builds the loader
   from request data, for example the caller's credentials.
-- `ctx.loader::<K, L>()` gets this request's loader.
+- `ctx.loader::<L>()` gets this request's loader.
 - `entity_loader` serves federation `_entities` through a loader, so
   `_entities` and ordinary fields that load the same keys share one batch
   and cache (see [federation](federation.md)).
@@ -81,7 +82,8 @@ use artemis_dataloader::{BatchLoader, DataLoader};
 
 struct Squares;
 
-impl BatchLoader<u64> for Squares {
+impl BatchLoader for Squares {
+    type Key = u64;
     type Value = u64;
     type Error = std::convert::Infallible;
 

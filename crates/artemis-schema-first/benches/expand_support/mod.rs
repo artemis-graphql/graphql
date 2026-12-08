@@ -41,7 +41,7 @@ pub fn large_block() -> TokenStream {
             #[resolver(#ty)]
             fn #a(#[parent("id")] id: String, #[data] store: &Store) -> Option<Value> { todo!() }
             #[resolver(#ty)]
-            async fn #b(#[parent("ownerId")] owner: String, owners: DataLoader<String, OwnerLoader>) -> Result<Value, Error> { todo!() }
+            async fn #b(#[parent("ownerId")] owner: String, owners: DataLoader<OwnerLoader>) -> Result<Value, Error> { todo!() }
             #[resolver(#ty, name = "renamedC")]
             fn #c(first: Option<i32>, after: Option<String>, ctx: &Ctx<'_>) -> Result<Vec<Value>, Error> { todo!() }
             #[query]
@@ -69,6 +69,10 @@ pub fn entity_batch_fn() -> TokenStream {
 
 pub fn entity_loader_fn() -> TokenStream {
     quote! { fn author_key(id: String) -> String { id } }
+}
+
+pub fn entity_loader_struct() -> TokenStream {
+    quote! { struct AuthorEntity; }
 }
 
 pub fn derive_input_object_item() -> TokenStream {

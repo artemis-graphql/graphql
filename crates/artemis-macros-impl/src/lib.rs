@@ -68,9 +68,14 @@ pub fn resolver(attr: TokenStream, item: TokenStream) -> TokenStream {
     item::function(Marker::Resolver, attr, item)
 }
 
-/// `#[entity]` on a function.
+/// `#[entity]` on a function or unit struct.
 pub fn entity(attr: TokenStream, item: TokenStream) -> TokenStream {
-    item::function(Marker::Entity, attr, item)
+    item::entity(attr, item)
+}
+
+/// `#[entity_key]` on a key-projection function for a dataloader-backed entity.
+pub fn entity_key(attr: TokenStream, item: TokenStream) -> TokenStream {
+    item::entity_key(attr, item)
 }
 
 /// `#[derive(InputObject)]`.

@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use artemis_dataloader::BatchLoader;
-use artemis_schema_first::{entity, query, resolvers, subscription};
+use artemis_schema_first::{entity_key, query, resolvers, subscription};
 use artemis_server::stream::{Stream, iter};
 use artemis_server::{LocalContext, Value};
 
@@ -17,7 +17,8 @@ struct Tenant(String);
 #[derive(Clone)]
 struct OrgLoader;
 
-impl BatchLoader<String> for OrgLoader {
+impl BatchLoader for OrgLoader {
+    type Key = String;
     type Value = Value;
     type Error = String;
 
@@ -76,17 +77,17 @@ async fn async_wrapped_arc(#[local] lc: Arc<LocalContext>) -> i32 {
     0
 }
 
-#[entity(Org, loader = OrgLoader)]
+#[entity_key(Org, loader = OrgLoader)]
 fn loader_local_attr(#[local] t: &Tenant, id: String) -> String {
     id
 }
 
-#[entity(Org, loader = OrgLoader)]
+#[entity_key(Org, loader = OrgLoader)]
 fn loader_lctx_val(lc: LocalContext, id: String) -> String {
     id
 }
 
-#[entity(Org, loader = OrgLoader)]
+#[entity_key(Org, loader = OrgLoader)]
 fn loader_lctx_ref(lc: &LocalContext, id: String) -> String {
     id
 }

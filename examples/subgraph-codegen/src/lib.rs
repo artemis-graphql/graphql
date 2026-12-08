@@ -100,7 +100,7 @@ impl schema::QueryResolvers for InventoryResolvers {
         ctx: &Ctx<'_>,
         args: QueryProductArgs,
     ) -> Result<Option<Product>, Error> {
-        let loader = ctx.loader::<String, ProductLoader>()?;
+        let loader = ctx.loader::<ProductLoader>()?;
         loaded_product(loader.load(args.sku).await?.as_ref())
     }
 
@@ -167,7 +167,7 @@ impl schema::ProductResolvers for InventoryResolvers {
         ctx: &Ctx<'_>,
         parent: ProductRef<'_>,
     ) -> impl Future<Output = Result<Warehouse, Error>> + Send + use<'a> {
-        let loader = ctx.loader::<String, WarehouseLoader>();
+        let loader = ctx.loader::<WarehouseLoader>();
         let code = parent.warehouse_code().map(str::to_owned);
         async move {
             let code = code?;
@@ -186,7 +186,7 @@ impl schema::ProductEntity for InventoryResolvers {
         ctx: &EntityCtx<'_>,
         key: ProductKey,
     ) -> Result<Option<Product>, Error> {
-        let loader = ctx.loader::<String, ProductLoader>()?;
+        let loader = ctx.loader::<ProductLoader>()?;
         loaded_product(loader.load(key.sku).await?.as_ref())
     }
 }

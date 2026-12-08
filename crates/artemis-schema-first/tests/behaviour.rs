@@ -17,7 +17,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use artemis_dataloader::{BatchLoader, DataLoader};
-use artemis_schema_first::{Enum, InputObject, Scalar, mutation, query, resolver, resolvers};
+use artemis_schema_first::{
+    Enum, InputObject, Scalar, entity, entity_key, mutation, query, resolver, resolvers,
+};
 use artemis_server::{
     Ctx, EntityCtx, Error, FieldError, FromValue, IntoValue, Representation, Request, Server,
     ServerBuilder, ToFieldError, Value, codes,
@@ -404,14 +406,22 @@ const ENTITY_SDL: &str = r#"
     type Team @key(fields: "id") { id: ID! size: Int! }
     type Account @key(fields: "region number") { region: String! number: Int! label: String! }
     type Item @key(fields: "sku") { sku: String! price: Int! }
+    type DirectItem @key(fields: "sku") { sku: String! price: Int! }
+    type Pair @key(fields: "region number") { region: String! number: Int! label: String! }
+    type Stub @key(fields: "id") { id: ID! note: String! }
     type Tag @key(fields: "name") { name: String! uses: Int! }
+    type BareKeyTag @key(fields: "name") { name: String! }
     type Doc @key(fields: "path") { path: String! bytes: Int! }
+    type UnitLoaded @key(fields: "sku") { sku: String! price: Int! }
+    type UnitRep @key(fields: "id") { id: ID! }
+    type RawKeyItem @key(fields: "sku") { sku: String! price: Int! }
 "#;
 
 #[derive(Clone)]
 struct PriceLoader(Arc<AtomicUsize>);
 
-impl BatchLoader<String> for PriceLoader {
+impl BatchLoader for PriceLoader {
+    type Key = String;
     type Value = Value;
     type Error = std::convert::Infallible;
 
@@ -438,10 +448,54 @@ impl BatchLoader<String> for PriceLoader {
     }
 }
 
+#[derive(Clone)]
+struct PairLoader(Arc<AtomicUsize>);
+
+impl BatchLoader for PairLoader {
+    type Key = (String, i64);
+    type Value = Value;
+    type Error = std::convert::Infallible;
+
+    fn load(
+        &self,
+        keys: &[(String, i64)],
+    ) -> impl Future<Output = Result<HashMap<(String, i64), Value>, Self::Error>> + Send {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        let found = keys
+            .iter()
+            .map(|(r, n)| {
+                (
+                    (r.clone(), *n),
+                    Value::object([
+                        ("region", Value::from(r.as_str())),
+                        ("number", Value::Int(*n)),
+                        ("label", Value::from(format!("{r}:{n}"))),
+                    ]),
+                )
+            })
+            .collect();
+        std::future::ready(Ok(found))
+    }
+}
+
 #[derive(InputObject)]
 struct AccountKey {
     region: String,
     number: i64,
+}
+
+#[entity(UnitLoaded, key = "sku", loader = PriceLoader)]
+struct UnitLoadedEntity;
+
+#[entity(UnitRep, from_representation)]
+struct UnitRepEntity;
+
+#[entity_key(RawKeyItem, loader = PriceLoader)]
+fn raw_item_key(rep: &Representation) -> Option<String> {
+    rep.get("sku")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 struct Entities {
@@ -449,6 +503,9 @@ struct Entities {
 }
 
 #[resolvers]
+#[entity(DirectItem, key = "sku", loader = PriceLoader)]
+#[entity(Pair, key = ["region", "number"], loader = PairLoader)]
+#[entity(Stub, from_representation)]
 impl Entities {
     #[query]
     fn ping() -> bool {
@@ -469,7 +526,7 @@ impl Entities {
     #[entity(Team)]
     async fn team(
         #[key("id")] team_id: String,
-        prices: DataLoader<String, PriceLoader>,
+        prices: DataLoader<PriceLoader>,
     ) -> Result<Value, Error> {
         let loaded = prices.load(team_id.clone()).await?;
         let size = loaded.map_or(0, |_| 5);
@@ -509,9 +566,21 @@ impl Entities {
             .collect())
     }
 
-    #[entity(Item, loader = PriceLoader, loader_name = "prices")]
-    fn item(sku: String) -> Option<String> {
+    #[entity(BareKeyTag, batch)]
+    fn bare_key_tags(#[key] name: Vec<String>) -> Vec<Value> {
+        name.into_iter()
+            .map(|n| Value::object([("name", Value::from(n))]))
+            .collect()
+    }
+
+    #[entity_key(Item, loader = PriceLoader, loader_name = "prices")]
+    fn item_key(sku: String) -> Option<String> {
         (!sku.is_empty()).then_some(sku)
+    }
+
+    #[resolver(Stub)]
+    fn note(#[parent("id")] id: String) -> String {
+        format!("stub:{id}")
     }
 
     #[entity(Doc)]
@@ -530,8 +599,14 @@ fn entity_server(batches: &Arc<AtomicUsize>) -> Server {
     Server::builder()
         .sdl(ENTITY_SDL)
         .batch_loader(loader)
+        .batch_loader(PairLoader(Arc::clone(batches)))
         .loader_named("prices", move || DataLoader::new(named.clone()))
-        .register(Entities { suffix: "!" })
+        .register((
+            Entities { suffix: "!" },
+            UnitLoadedEntity,
+            UnitRepEntity,
+            register_raw_item_key,
+        ))
         .build()
         .unwrap()
 }
@@ -607,12 +682,21 @@ fn batch_entities() {
         "... on Account { label }",
     );
     assert!(body.contains("AccountKey.number is missing"), "{body}");
+    assert_eq!(
+        entities(
+            &server,
+            r#"{ __typename: "BareKeyTag", name: "alpha" }, { __typename: "BareKeyTag", name: "beta" }"#,
+            "... on BareKeyTag { name }"
+        ),
+        r#"{"data":{"_entities":[{"name":"alpha"},{"name":"beta"}]}}"#
+    );
 }
 
 #[test]
 fn dataloader_entities() {
     let batches = Arc::new(AtomicUsize::new(0));
     let server = entity_server(&batches);
+    // Custom key projection via #[entity_key] with named loader.
     assert_eq!(
         entities(
             &server,
@@ -628,6 +712,52 @@ fn dataloader_entities() {
         "... on Item { sku }",
     );
     assert!(body.contains("BAD_USER_INPUT"), "{body}");
+
+    // Declarative single-key loader on #[resolvers] (no function body).
+    let before = batches.load(Ordering::SeqCst);
+    assert_eq!(
+        entities(
+            &server,
+            r#"{ __typename: "DirectItem", sku: "xy" }, { __typename: "DirectItem", sku: "gone" }, { __typename: "DirectItem", sku: "xyz" }"#,
+            "... on DirectItem { sku price }"
+        ),
+        r#"{"data":{"_entities":[{"sku":"xy","price":2},null,{"sku":"xyz","price":3}]}}"#
+    );
+    assert_eq!(batches.load(Ordering::SeqCst) - before, 1);
+
+    // Declarative compound tuple-key loader on #[resolvers].
+    let before = batches.load(Ordering::SeqCst);
+    assert_eq!(
+        entities(
+            &server,
+            r#"{ __typename: "Pair", region: "eu", number: 1 }, { __typename: "Pair", region: "us", number: 2 }"#,
+            "... on Pair { label }"
+        ),
+        r#"{"data":{"_entities":[{"label":"eu:1"},{"label":"us:2"}]}}"#
+    );
+    assert_eq!(batches.load(Ordering::SeqCst) - before, 1);
+
+    // Declarative from_representation on #[resolvers] and standalone unit structs.
+    assert_eq!(
+        entities(
+            &server,
+            r#"{ __typename: "Stub", id: "42" }, { __typename: "UnitRep", id: "9" }"#,
+            "... on Stub { id note } ... on UnitRep { id }"
+        ),
+        r#"{"data":{"_entities":[{"id":"42","note":"stub:42"},{"id":"9"}]}}"#
+    );
+
+    // Standalone unit-struct loader and free #[entity_key] taking &Representation.
+    let before = batches.load(Ordering::SeqCst);
+    assert_eq!(
+        entities(
+            &server,
+            r#"{ __typename: "UnitLoaded", sku: "abcd" }, { __typename: "RawKeyItem", sku: "ab" }"#,
+            "... on UnitLoaded { sku price } ... on RawKeyItem { sku price }"
+        ),
+        r#"{"data":{"_entities":[{"sku":"abcd","price":4},{"sku":"ab","price":2}]}}"#
+    );
+    assert_eq!(batches.load(Ordering::SeqCst) - before, 1);
 }
 
 // ---------------------------------------------------------------------------

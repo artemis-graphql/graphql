@@ -115,4 +115,60 @@ fn invalid_inputs_produce_compile_errors() {
     )
     .to_string();
     assert!(err.contains("compile_error"), "{err}");
+
+    let err = code_first::object(
+        quote!(complex),
+        quote! {
+            impl Product {
+                #[entity(loader = ProductLoader)]
+                fn product_reference(sku: String) -> String { sku }
+            }
+        },
+    )
+    .to_string();
+    assert!(err.contains("compile_error"), "{err}");
+    assert!(err.contains("entity_key"), "{err}");
+}
+
+#[test]
+fn object_entity_forms_expand_cleanly() {
+    let direct = code_first::object(
+        quote!(complex),
+        quote! {
+            #[entity(key = "sku", loader = ProductLoader)]
+            impl Product {}
+        },
+    )
+    .to_string();
+    assert!(!direct.contains("compile_error"), "{direct}");
+    assert!(direct.contains("entity_loader"), "{direct}");
+
+    let from_rep = code_first::object(
+        quote!(complex),
+        quote! {
+            #[entity(from_representation)]
+            impl Stub {}
+        },
+    )
+    .to_string();
+    assert!(!from_rep.contains("compile_error"), "{from_rep}");
+    assert!(
+        from_rep.contains("entity_from_representation"),
+        "{from_rep}"
+    );
+
+    let key_fn = code_first::object(
+        quote!(complex),
+        quote! {
+            impl Product {
+                #[entity_key(loader = ProductLoader)]
+                fn product_key(sku: String) -> Option<String> {
+                    (!sku.is_empty()).then_some(sku)
+                }
+            }
+        },
+    )
+    .to_string();
+    assert!(!key_fn.contains("compile_error"), "{key_fn}");
+    assert!(key_fn.contains("entity_loader"), "{key_fn}");
 }

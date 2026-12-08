@@ -164,6 +164,8 @@ pub struct TypeInfo {
     pub values: Vec<CompactStr>,
     /// Whether it carries a federation `@key`.
     pub has_key: bool,
+    /// Top-level field names of each `@key(fields: "...")` directive.
+    pub keys: Vec<Vec<CompactStr>>,
 }
 
 impl TypeInfo {
@@ -174,7 +176,32 @@ impl TypeInfo {
             input_fields: Vec::new(),
             values: Vec::new(),
             has_key: false,
+            keys: Vec::new(),
         }
+    }
+
+    /// Whether `name` appears in at least one `@key(fields: ...)` on this type.
+    pub fn has_key_field(&self, name: &str) -> bool {
+        self.keys.iter().any(|k| k.iter().any(|f| f == name))
+    }
+
+    /// Whether some single `@key(fields: ...)` on this type contains every field in `names`.
+    pub fn has_key_covering(&self, names: &[&str]) -> bool {
+        self.keys
+            .iter()
+            .any(|k| names.iter().all(|n| k.iter().any(|f| f == *n)))
+    }
+
+    /// Format declared `@key(fields: "...")` directives for diagnostics.
+    pub fn format_keys(&self) -> String {
+        self.keys
+            .iter()
+            .map(|k| {
+                let fields: Vec<&str> = k.iter().map(CompactStr::as_str).collect();
+                format!("@key(fields: \"{}\")", fields.join(" "))
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     /// Field `name`.
@@ -222,6 +249,48 @@ pub struct SchemaIndex {
 }
 
 const BUILTIN_SCALARS: [&str; 5] = ["Int", "Float", "String", "Boolean", "ID"];
+
+/// Extract top-level field names from a `@key(fields: "...")` field set.
+/// Fast-paths flat space-separated field lists (the common case) and falls
+/// back to `artemis_parser::parse_executable` when nested selections (`{`) or
+/// fragments (`...`) are present.
+fn parse_key_top_fields(source: &str) -> Option<Vec<CompactStr>> {
+    if !source.contains(['{', '}', '.', '(', ')', '@', ':', '#', ',']) {
+        let mut fields = Vec::new();
+        for tok in source.split_ascii_whitespace() {
+            let mut bytes = tok.bytes();
+            let first = bytes.next()?;
+            if !(first.is_ascii_alphabetic() || first == b'_') {
+                return None;
+            }
+            if !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                return None;
+            }
+            fields.push(CompactStr::new(tok));
+        }
+        return Some(fields);
+    }
+    let wrapped = format!("{{{source}}}");
+    let doc = ast::parse_executable(&wrapped).into_result().ok()?;
+    let [ast::Definition::Operation(op)] = doc.definitions.as_slice() else {
+        return None;
+    };
+    let mut fields = Vec::new();
+    collect_top_fields(&op.selection_set.selections, &mut fields);
+    Some(fields)
+}
+
+fn collect_top_fields(selections: &[ast::Selection], out: &mut Vec<CompactStr>) {
+    for sel in selections {
+        match sel {
+            ast::Selection::Field(f) => out.push(f.name.value.clone()),
+            ast::Selection::InlineFragment(frag) => {
+                collect_top_fields(&frag.selection_set.selections, out);
+            }
+            ast::Selection::FragmentSpread(_) => {}
+        }
+    }
+}
 
 impl SchemaIndex {
     /// Parse and index SDL `sources` (`(name, text)` pairs; the name is
@@ -355,7 +424,19 @@ impl SchemaIndex {
     }
 
     fn keyed(info: &mut TypeInfo, directives: &[ast::Directive]) {
-        info.has_key |= directives.iter().any(|d| d.name.as_str() == "key");
+        for d in directives {
+            if d.name.as_str() != "key" {
+                continue;
+            }
+            info.has_key = true;
+            if let Some(arg) = d.arguments.iter().find(|a| a.name.as_str() == "fields")
+                && let ast::ValueKind::String(s) = &arg.value.kind
+                && let Some(fields) = parse_key_top_fields(s.value.as_str())
+                && !fields.is_empty()
+            {
+                info.keys.push(fields);
+            }
+        }
     }
 
     fn add_type(&mut self, t: ast::TypeDefinition) {

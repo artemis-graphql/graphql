@@ -339,6 +339,64 @@ impl Args {
         Ok(self.str_ref(key)?.cloned())
     }
 
+    /// `key = "sku"` (single key field) or `key = ["region", "number"]` (tuple key)
+    /// on a declarative `#[entity(..., loader = L)]`.
+    pub(crate) fn key_spec(&self) -> syn::Result<Option<Vec<LitStr>>> {
+        let Some(named) = self.get("key") else {
+            return Ok(None);
+        };
+        match &named.value {
+            Value::Str(s) => {
+                if s.value().is_empty() {
+                    return Err(syn::Error::new(
+                        s.span(),
+                        "`key` field name cannot be empty",
+                    ));
+                }
+                Ok(Some(vec![s.clone()]))
+            }
+            Value::StrList(items, span) => {
+                if items.is_empty() {
+                    return Err(syn::Error::new(
+                        *span,
+                        "`key` must name at least one field, e.g. `key = \"sku\"` or `key = [\"region\", \"number\"]`",
+                    ));
+                }
+                if let [only] = items.as_slice() {
+                    return Err(syn::Error::new(
+                        *span,
+                        format!(
+                            "use `key = \"{}\"` for a single key field (`key = [\"a\", \"b\"]` builds a tuple key)",
+                            only.value()
+                        ),
+                    ));
+                }
+                let mut seen: Vec<String> = Vec::with_capacity(items.len());
+                for item in items {
+                    let val = item.value();
+                    if val.is_empty() {
+                        return Err(syn::Error::new(
+                            item.span(),
+                            "`key` field name cannot be empty",
+                        ));
+                    }
+                    if seen.iter().any(|s| s == &val) {
+                        return Err(syn::Error::new(
+                            item.span(),
+                            format!("duplicate key field `{val}`"),
+                        ));
+                    }
+                    seen.push(val);
+                }
+                Ok(Some(items.clone()))
+            }
+            other => Err(syn::Error::new(
+                other.span(),
+                "`key` takes a field name (`key = \"sku\"`) or a list of field names (`key = [\"region\", \"number\"]`)",
+            )),
+        }
+    }
+
     /// A type-valued `key`.
     pub(crate) fn ty(&self, key: &str) -> Option<&Type> {
         match self.get(key) {
