@@ -2,8 +2,6 @@
 //! `#[subscription]` / `#[resolver]` / `#[entity]` on functions: targets, SDL checks and the
 //! generated registration code.
 
-use std::collections::HashMap;
-
 use proc_macro2::{Delimiter, Group, Spacing, Span, TokenStream, TokenTree};
 use quote::{ToTokens, TokenStreamExt, format_ident, quote};
 use syn::parse::{Parse, ParseStream};
@@ -18,9 +16,9 @@ use crate::forms::{
     EntityError, EntityKind, EntitySym, EntityType, MarkerSym, NameRule, Naming, NamingError, Pos1,
     StreamError, decide_entity, decide_naming, decide_stream,
 };
-use crate::func::{self, Func, Gen, Role, Site};
-use crate::names::{did_you_mean, to_camel_case};
-use crate::sdl::{FieldInfo, Kind, Loaded, Root, Schema, SchemaSource};
+use crate::func::{self, Func, Gen, Role, Site, StrippedHelper};
+use crate::names::{did_you_mean, to_camel_case_owned};
+use crate::sdl::{DisplayAstType, FieldInfo, Kind, Loaded, Root, Schema, SchemaSource};
 use crate::types::{Shape, unwrap_named};
 
 /// Which attribute a function carries.
@@ -232,7 +230,12 @@ fn target(
             format!("set `{}` on #[resolvers], not on a method", n.key),
         ));
     }
-    let default_name = || (to_camel_case(&func_ident.to_string()), func_ident.span());
+    let default_name = || {
+        (
+            to_camel_case_owned(func_ident.to_string()),
+            func_ident.span(),
+        )
+    };
     let first = args.positional.first();
     let key_span = |key: &str| args.get(key).map_or_else(Span::call_site, |n| n.key.span());
     match marker {
@@ -243,7 +246,7 @@ fn target(
                 &["name"]
             };
             args.check(what, allowed, if marker.streams() { 2 } else { 1 })?;
-            let name = args.str("name")?;
+            let name = args.str_ref("name")?;
             let (pos1, stream) = split_stream(marker, args, func_ident, cx)?;
             let (field, span) = match decide_naming(NameRule::RootField, pos1, name.is_some()) {
                 Naming::Positional => match first {
@@ -289,7 +292,7 @@ fn target(
                 &["name"]
             };
             args.check(what, allowed, 2)?;
-            let name = args.str("name")?;
+            let name = args.str_ref("name")?;
             let rule = NameRule::Resolver {
                 default_type: cx.default_type.is_some(),
             };
@@ -297,14 +300,13 @@ fn target(
             let naming = decide_naming(rule, pos1, name.is_some());
             // `stream` alone is the keyword, never a type.
             let named = first.filter(|_| pos1 != Pos1::None);
-            let ty = match (named, &cx.default_type) {
-                (Some(Positional::Path(p)), _) => p[0].clone(),
-                (None, Some(t)) => t.clone(),
-                _ => func_ident.clone(),
+            let ty: &Ident = match (named, &cx.default_type) {
+                (Some(Positional::Ident(t) | Positional::Dotted(t, _)), _) | (None, Some(t)) => t,
+                _ => func_ident,
             };
             let (field, field_span) = match naming {
                 Naming::Positional => match first {
-                    Some(Positional::Path(p)) => (p[1].to_string(), p[1].span()),
+                    Some(Positional::Dotted(_, f)) => (f.to_string(), f.span()),
                     _ => unreachable!("decided from `Type.field`"),
                 },
                 Naming::Key => {
@@ -405,12 +407,12 @@ fn target(
                     ));
                 }
             };
-            let ty = match ty_from {
+            let ty: &Ident = match ty_from {
                 EntityType::Positional => match first.and_then(Positional::as_ident) {
-                    Some(i) => i.clone(),
+                    Some(i) => i,
                     None => unreachable!("decided from a type name"),
                 },
-                EntityType::Default => cx.default_type.clone().expect("decided from the default"),
+                EntityType::Default => cx.default_type.as_ref().expect("decided from the default"),
             };
             let mode = match kind {
                 EntityKind::Single => EntityMode::Single,
@@ -431,7 +433,13 @@ fn target(
 
 /// Check a target and its function against the SDL.
 #[allow(clippy::too_many_lines)]
-fn check_sdl(target: &Target, f: &Func, schema: &Schema, sig_ident: &Ident, errors: &mut Errors) {
+fn check_sdl(
+    target: &Target,
+    f: &Func<'_>,
+    schema: &Schema,
+    sig_ident: &Ident,
+    errors: &mut Errors,
+) {
     let index = &schema.index;
     let field: Option<&FieldInfo> = match target {
         Target::Root {
@@ -529,9 +537,9 @@ fn check_sdl(target: &Target, f: &Func, schema: &Schema, sig_ident: &Ident, erro
             errors.at(span, format!("`{coord}` has no argument `{name}`{list}"));
             continue;
         };
-        if let Err(e) = check::input(index, &arg.ty, &Shape::of(&p.ty), arg.has_default) {
+        if let Err(e) = check::input(index, &arg.ty, &Shape::of(p.ty), arg.has_default) {
             let coord = target.coordinate(Some(schema));
-            errors.spanned(&p.ty, format!("argument `{name}` of `{coord}`: {e}"));
+            errors.spanned(p.ty, format!("argument `{name}` of `{coord}`: {e}"));
         }
     }
     if !f.takes_ctx() {
@@ -579,7 +587,7 @@ fn check_sdl(target: &Target, f: &Func, schema: &Schema, sig_ident: &Ident, erro
 /// it. A named stream type is left to rustc and the server.
 fn check_events(
     target: &Target,
-    f: &Func,
+    f: &Func<'_>,
     field: &FieldInfo,
     schema: &Schema,
     errors: &mut Errors,
@@ -603,9 +611,15 @@ fn check_events(
 /// An async-list resolver's items against its field's type: the field must
 /// be a list, and the stream's item (`impl Stream<Item = T>`, or `Result<T,
 /// E>` items) its item type, when the macro can see it.
-fn check_items(target: &Target, f: &Func, field: &FieldInfo, schema: &Schema, errors: &mut Errors) {
+fn check_items(
+    target: &Target,
+    f: &Func<'_>,
+    field: &FieldInfo,
+    schema: &Schema,
+    errors: &mut Errors,
+) {
     let coord = target.coordinate(Some(schema));
-    let Some(item_ty) = field.ty.list_item() else {
+    let Some(item_ty) = field.ty.list_item_ast() else {
         let span = match target {
             Target::Root {
                 stream: Some(s), ..
@@ -632,10 +646,14 @@ fn check_items(target: &Target, f: &Func, field: &FieldInfo, schema: &Schema, er
         return;
     };
     let item = crate::types::unwrap_first_arg(item, "Result").unwrap_or(item);
-    if let Err(e) = check::output(&schema.index, item_ty, &Shape::of(item)) {
+    if let Err(e) = check::output_ast(&schema.index, item_ty, &Shape::of(item)) {
         errors.spanned(
             item,
-            format!("the items of `{coord}: {}` are `{item_ty}`: {e}", field.ty),
+            format!(
+                "the items of `{coord}: {}` are `{}`: {e}",
+                field.ty,
+                DisplayAstType(item_ty)
+            ),
         );
     }
 }
@@ -685,7 +703,7 @@ pub(crate) const fn decide_stream_hint(field: StreamedField) -> StreamHint {
 fn misplaced_stream(
     marker: Marker,
     target: &Target,
-    f: &Func,
+    f: &Func<'_>,
     schema: Option<&Schema>,
     errors: &mut Errors,
 ) {
@@ -700,7 +718,7 @@ fn misplaced_stream(
             (Some(t), Some(_)) if schema.index.subscription_root() == Some(t) => {
                 StreamedField::SubscriptionRoot
             }
-            (_, Some(info)) if info.ty.list_item().is_some() => StreamedField::List,
+            (_, Some(info)) if info.ty.list_item_ast().is_some() => StreamedField::List,
             (_, Some(_)) => StreamedField::Single,
             (_, None) => StreamedField::Unknown,
         }
@@ -747,7 +765,7 @@ fn check_entity(
     ty: &str,
     ty_span: Span,
     mode: &EntityMode,
-    f: &Func,
+    f: &Func<'_>,
     schema: &Schema,
     errors: &mut Errors,
 ) {
@@ -791,11 +809,11 @@ fn check_entity(
             continue;
         };
         let rust = match mode {
-            EntityMode::Batch => match (&p.role, unwrap_named(&p.ty, "Vec")) {
+            EntityMode::Batch => match (&p.role, unwrap_named(p.ty, "Vec")) {
                 (Role::Input { explicit: true, .. }, Some(k)) => k,
                 _ => continue,
             },
-            _ => &p.ty,
+            _ => p.ty,
         };
         if let Err(e) = check::input(index, &field.ty, &Shape::of(rust), false) {
             errors.spanned(rust, format!("representation field `{ty}.{name}`: {e}"));
@@ -805,23 +823,20 @@ fn check_entity(
 
 /// Extra validated metadata needed to emit a registration without
 /// re-validating or building intermediate `TokenStream`s.
-enum RegistrationPlan {
+enum RegistrationPlan<'a> {
     Standard,
     Batch(func::BatchOutput),
-    Loader {
-        key: Box<Type>,
-        returns_option: bool,
-    },
+    Loader { key: &'a Type, returns_option: bool },
 }
 
 /// Validate registration-specific constraints for `target` and `f` before
 /// emitting tokens.
-fn plan_registration(
+fn plan_registration<'a>(
     target: &Target,
-    f: &Func,
+    f: &Func<'a>,
     errors: &mut Errors,
     ret_span: Span,
-) -> Option<RegistrationPlan> {
+) -> Option<RegistrationPlan<'a>> {
     match target {
         Target::Root {
             root: Root::Subscription,
@@ -872,10 +887,10 @@ fn plan_registration(
                 Some(RegistrationPlan::Batch(out))
             }
             EntityMode::Loader { .. } => {
-                let (key, returns_option) = match &f.output {
+                let (key, returns_option) = match f.output {
                     func::Output::Plain(t) => match unwrap_named(t, "Option") {
-                        Some(inner) => (inner.clone(), true),
-                        None => (t.clone(), false),
+                        Some(inner) => (inner, true),
+                        None => (t, false),
                     },
                     func::Output::Result(_) | func::Output::Unit => {
                         errors.at(
@@ -890,7 +905,7 @@ fn plan_registration(
                     return None;
                 }
                 Some(RegistrationPlan::Loader {
-                    key: Box::new(key),
+                    key,
                     returns_option,
                 })
             }
@@ -905,10 +920,11 @@ fn plan_registration(
 #[allow(clippy::too_many_lines)]
 fn emit_registration_chain(
     target: &Target,
-    f: &Func,
-    plan: &RegistrationPlan,
+    f: &Func<'_>,
+    plan: &RegistrationPlan<'_>,
     cx: &Context<'_>,
     callee: Callee<'_>,
+    empty: &TokenStream,
     out: &mut TokenStream,
 ) {
     let cs = Span::call_site();
@@ -921,6 +937,7 @@ fn emit_registration_chain(
         callee,
         type_name,
         site: target.site(),
+        empty,
     };
     let emit_closure = |args: &mut TokenStream, emit_inner: &dyn Fn(&mut TokenStream)| {
         if f.receiver {
@@ -1099,7 +1116,7 @@ fn ret_span(sig: &syn::Signature) -> Span {
 
 /// Grab a `{ ... }` block as an unparsed `proc_macro2::Group` so the macro
 /// never parses or re-tokenizes function bodies it only emits verbatim.
-fn parse_braced_group(input: ParseStream<'_>) -> syn::Result<Group> {
+pub(crate) fn parse_braced_group(input: ParseStream<'_>) -> syn::Result<Group> {
     if !input.peek(syn::token::Brace) {
         return Err(input.error("expected `{`"));
     }
@@ -1148,23 +1165,27 @@ impl ToTokens for RawItemFn {
     }
 }
 
-/// A method inside a `#[resolvers]` impl block whose body is kept unparsed.
-struct RawImplFn {
-    attrs: Vec<Attribute>,
-    vis: Visibility,
-    defaultness: Option<Token![default]>,
-    sig: Signature,
-    body: Group,
-    add_allow_lint: bool,
+/// A method inside an impl block whose body is kept unparsed.
+pub(crate) struct RawImplFn {
+    pub(crate) attrs: Vec<Attribute>,
+    pub(crate) vis: Visibility,
+    pub(crate) defaultness: Option<Token![default]>,
+    pub(crate) sig: Signature,
+    pub(crate) body: Group,
+    pub(crate) add_allow_lint: bool,
 }
 
-impl ToTokens for RawImplFn {
-    fn to_tokens(&self, tokens: &mut TokenStream) {
+impl RawImplFn {
+    fn to_tokens_with_allow(&self, tokens: &mut TokenStream, allow_group: Option<&Group>) {
         for attr in &self.attrs {
             attr.to_tokens(tokens);
         }
         if self.add_allow_lint {
-            emit::allow_needless_pass_by_value(tokens);
+            if let Some(group) = allow_group {
+                emit::emit_allow_needless_pass_by_value(tokens, group);
+            } else {
+                emit::allow_needless_pass_by_value(tokens);
+            }
         }
         self.vis.to_tokens(tokens);
         self.defaultness.to_tokens(tokens);
@@ -1173,61 +1194,99 @@ impl ToTokens for RawImplFn {
     }
 }
 
-// Nearly every item in a `#[resolvers]` block is a method; keeping `Fn` inline
-// avoids a Box allocation per method while still boxing the rare `Other` case.
+impl ToTokens for RawImplFn {
+    fn to_tokens(&self, tokens: &mut TokenStream) {
+        self.to_tokens_with_allow(tokens, None);
+    }
+}
+
+// Nearly every item in a `#[resolvers]` or `#[object]` block is a method;
+// keeping `Fn` inline avoids a Box allocation per method while still boxing
+// the rare `Other` case.
 #[allow(clippy::large_enum_variant)]
-enum RawImplItem {
+pub(crate) enum RawImplItem {
     Fn(RawImplFn),
     Other(Box<ImplItem>),
 }
 
-impl ToTokens for RawImplItem {
-    fn to_tokens(&self, tokens: &mut TokenStream) {
+impl RawImplItem {
+    fn to_tokens_with_allow(&self, tokens: &mut TokenStream, allow_group: Option<&Group>) {
         match self {
-            Self::Fn(f) => f.to_tokens(tokens),
+            Self::Fn(f) => f.to_tokens_with_allow(tokens, allow_group),
             Self::Other(item) => item.to_tokens(tokens),
         }
     }
 }
 
-/// Peek without allocating whether the next item in an `impl` block is a
-/// method (`[attrs] [vis] [default] [const] [async] [unsafe] [extern ...] fn`).
-fn peek_impl_fn(input: ParseStream<'_>) -> bool {
-    let fork = input.fork();
-    while fork.peek(Token![#]) {
-        if fork.parse::<Token![#]>().is_err() || fork.parse::<TokenTree>().is_err() {
+impl ToTokens for RawImplItem {
+    fn to_tokens(&self, tokens: &mut TokenStream) {
+        self.to_tokens_with_allow(tokens, None);
+    }
+}
+
+/// Peek via `syn::buffer::Cursor` (without forking or cloning attribute
+/// groups) whether the next item in an `impl` block is a method
+/// (`[attrs] [vis] [default] [const] [async] [unsafe] [extern ...] fn`).
+pub(crate) fn peek_impl_fn(input: ParseStream<'_>) -> bool {
+    let mut c = input.cursor();
+    while let Some((p, rest)) = c.punct() {
+        if p.as_char() != '#' {
+            break;
+        }
+        let Some((_, _, after)) = rest.group(Delimiter::Bracket) else {
             return false;
+        };
+        c = after;
+    }
+    let Some((mut id, mut rest)) = c.ident() else {
+        return false;
+    };
+    if id == "pub" {
+        c = rest;
+        if let Some((_, _, after)) = c.group(Delimiter::Parenthesis) {
+            c = after;
+        }
+        let Some((next_id, next_rest)) = c.ident() else {
+            return false;
+        };
+        id = next_id;
+        rest = next_rest;
+    }
+    for kw in ["default", "const", "async", "unsafe"] {
+        if id == kw {
+            c = rest;
+            let Some((next_id, next_rest)) = c.ident() else {
+                return false;
+            };
+            id = next_id;
+            rest = next_rest;
         }
     }
-    if fork.peek(Token![pub]) {
-        let _ = fork.parse::<Token![pub]>();
-        if fork.peek(syn::token::Paren) {
-            let _ = fork.parse::<TokenTree>();
+    if id == "extern" {
+        c = rest;
+        if let Some((_, after_lit)) = c.literal() {
+            c = after_lit;
         }
+        let Some((next_id, _)) = c.ident() else {
+            return false;
+        };
+        return next_id == "fn";
     }
-    let _ = fork.parse::<Option<Token![default]>>();
-    let _ = fork.parse::<Option<Token![const]>>();
-    let _ = fork.parse::<Option<Token![async]>>();
-    let _ = fork.parse::<Option<Token![unsafe]>>();
-    if fork.peek(Token![extern]) {
-        let _ = fork.parse::<Token![extern]>();
-        let _ = fork.parse::<Option<LitStr>>();
-    }
-    fork.peek(Token![fn])
+    id == "fn"
 }
 
 /// Lightweight `ItemImpl` that keeps every method body as a raw `{ ... }` group.
-struct RawItemImpl {
-    attrs: Vec<Attribute>,
-    defaultness: Option<Token![default]>,
-    unsafety: Option<Token![unsafe]>,
-    impl_token: Token![impl],
-    generics: Generics,
-    trait_: Option<(Option<Token![!]>, Path, Token![for])>,
-    self_ty: Box<Type>,
-    brace_token: syn::token::Brace,
-    inner_attrs: Vec<Attribute>,
-    items: Vec<RawImplItem>,
+pub(crate) struct RawItemImpl {
+    pub(crate) attrs: Vec<Attribute>,
+    pub(crate) defaultness: Option<Token![default]>,
+    pub(crate) unsafety: Option<Token![unsafe]>,
+    pub(crate) impl_token: Token![impl],
+    pub(crate) generics: Generics,
+    pub(crate) trait_: Option<(Option<Token![!]>, Path, Token![for])>,
+    pub(crate) self_ty: Box<Type>,
+    pub(crate) brace_token: syn::token::Brace,
+    pub(crate) inner_attrs: Vec<Attribute>,
+    pub(crate) items: Vec<RawImplItem>,
 }
 
 impl Parse for RawItemImpl {
@@ -1314,15 +1373,121 @@ impl ToTokens for RawItemImpl {
         }
         self.self_ty.to_tokens(tokens);
         self.generics.where_clause.to_tokens(tokens);
+        let allow_group = self
+            .items
+            .iter()
+            .any(|it| matches!(it, RawImplItem::Fn(f) if f.add_allow_lint))
+            .then(emit::allow_needless_pass_by_value_group);
         self.brace_token.surround(tokens, |tokens| {
             for attr in &self.inner_attrs {
                 attr.to_tokens(tokens);
             }
             for item in &self.items {
-                item.to_tokens(tokens);
+                item.to_tokens_with_allow(tokens, allow_group.as_ref());
             }
         });
     }
+}
+
+/// Zero-allocation coordinate index for duplicate target detection inside a
+/// `#[resolvers]` block: stores each unique `(Target, &Ident)` once and uses
+/// a linear scan for small blocks or an open-addressed `Vec<u32>` hash table
+/// for larger blocks (avoiding `format!("{ty}.{field}")` + `Ident::clone()`
+/// per method).
+struct CoordIndex<'a> {
+    entries: Vec<(Target, &'a Ident)>,
+    table: Vec<u32>,
+}
+
+impl<'a> CoordIndex<'a> {
+    fn with_capacity(cap: usize) -> Self {
+        let table = if cap > 12 {
+            vec![u32::MAX; (cap * 2).next_power_of_two()]
+        } else {
+            Vec::new()
+        };
+        Self {
+            entries: Vec::with_capacity(cap),
+            table,
+        }
+    }
+
+    fn parts<'b>(target: &'b Target, schema: Option<&'b Schema>) -> (bool, &'b str, &'b str) {
+        match target {
+            Target::Root { root, field, .. } => (false, root_type(*root, schema), field.as_str()),
+            Target::Field { ty, field, .. } => (false, ty.as_str(), field.as_str()),
+            Target::Entity { ty, .. } => (true, ty.as_str(), ""),
+        }
+    }
+
+    fn hash(is_entity: bool, ty: &str, field: &str) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ u64::from(is_entity);
+        for &b in ty.as_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+        for &b in field.as_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h
+    }
+
+    /// Insert `target` if its coordinate is unseen, returning `Ok(index)` into
+    /// `self.entries`; otherwise return `Err((target, prev_ident))`.
+    fn insert(
+        &mut self,
+        target: Target,
+        ident: &'a Ident,
+        schema: Option<&Schema>,
+    ) -> Result<usize, (Target, &'a Ident)> {
+        let key = Self::parts(&target, schema);
+        if self.table.is_empty() {
+            for (existing, prev_ident) in &self.entries {
+                if Self::parts(existing, schema) == key {
+                    let prev = *prev_ident;
+                    return Err((target, prev));
+                }
+            }
+            let idx = self.entries.len();
+            self.entries.push((target, ident));
+            return Ok(idx);
+        }
+        let mask = self.table.len() - 1;
+        #[allow(clippy::cast_possible_truncation)]
+        let mut slot = (Self::hash(key.0, key.1, key.2) as usize) & mask;
+        loop {
+            let entry = self.table[slot];
+            if entry == u32::MAX {
+                let idx = self.entries.len();
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    self.table[slot] = idx as u32;
+                }
+                self.entries.push((target, ident));
+                return Ok(idx);
+            }
+            let (existing, prev_ident) = &self.entries[entry as usize];
+            if Self::parts(existing, schema) == key {
+                let prev = *prev_ident;
+                return Err((target, prev));
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+}
+
+/// Per-method attributes stripped in pass 1 so pass 2 can borrow `&imp`
+/// without cloning AST types or identifiers.
+struct MarkedMethod {
+    item_idx: usize,
+    marker: Marker,
+    attr: Attribute,
+    helpers: Vec<StrippedHelper>,
+    marker_errors: Errors,
+    helper_errors: Errors,
 }
 
 /// `#[resolvers]` on an inherent impl block.
@@ -1349,7 +1514,7 @@ pub(crate) fn resolvers(attr: TokenStream, item: TokenStream) -> TokenStream {
     };
     errors.take(args.check("#[resolvers]", &["schema", "crate"], 1));
     let default_type = match args.positional.first() {
-        Some(Positional::Path(p)) if p.len() == 1 => Some(p[0].clone()),
+        Some(Positional::Ident(t)) => Some(t.clone()),
         Some(other) => {
             errors.at(
                 other.span(),
@@ -1374,87 +1539,132 @@ pub(crate) fn resolvers(attr: TokenStream, item: TokenStream) -> TokenStream {
         schema: loaded.schema.clone(),
         default_type,
     };
-    let mut registered: Vec<(Target, Func, RegistrationPlan)> = Vec::with_capacity(imp.items.len());
-    let mut uses_self = false;
-    let mut seen: HashMap<String, Ident> = HashMap::with_capacity(imp.items.len());
-    for item in &mut imp.items {
+
+    // Pass 1 (mutable): strip marker attributes and parameter helper attributes
+    // in place so pass 2 can borrow `&imp` without cloning AST nodes.
+    let mut prepared: Vec<MarkedMethod> = Vec::with_capacity(imp.items.len());
+    for (item_idx, item) in imp.items.iter_mut().enumerate() {
         let RawImplItem::Fn(method) = item else {
             continue;
         };
         let mut found = None;
+        let mut marker_errors = Errors::default();
         if !method.attrs.is_empty() {
-            let mut keep = Vec::with_capacity(method.attrs.len());
-            for attr in method.attrs.drain(..) {
-                match marker_of(&attr) {
-                    Some(m) if found.is_some() => {
-                        errors.spanned(
+            let mut i = 0;
+            while i < method.attrs.len() {
+                if let Some(m) = marker_of(&method.attrs[i]) {
+                    let attr = method.attrs.remove(i);
+                    if found.is_some() {
+                        marker_errors.spanned(
                             &attr,
                             format!("{}: a method takes one registration attribute", m.attr()),
                         );
+                    } else {
+                        found = Some((m, attr));
                     }
-                    Some(m) => found = Some((m, attr)),
-                    None => keep.push(attr),
+                } else {
+                    i += 1;
                 }
             }
-            method.attrs = keep;
         }
         let Some((marker, attr)) = found else {
             continue;
         };
         // Arguments and data arrive as owned values by design.
         method.add_allow_lint = true;
-        let margs = errors.take(match &attr.meta {
+        let mut helper_errors = Errors::default();
+        let helpers = func::strip_helpers(&mut method.sig, &mut helper_errors);
+        prepared.push(MarkedMethod {
+            item_idx,
+            marker,
+            attr,
+            helpers,
+            marker_errors,
+            helper_errors,
+        });
+    }
+
+    // Pass 2 (shared borrow of `imp`): parse targets, analyse signatures, run
+    // SDL and duplicate checks, and collect registration plans.
+    let mut registered: Vec<(usize, Func<'_>, RegistrationPlan<'_>)> =
+        Vec::with_capacity(prepared.len());
+    let mut uses_self = false;
+    let mut seen = CoordIndex::with_capacity(prepared.len());
+    for m in prepared {
+        let RawImplItem::Fn(method) = &imp.items[m.item_idx] else {
+            unreachable!("marked index points to a method");
+        };
+        if let Err(e) = m.marker_errors.finish() {
+            errors.push(e);
+        }
+        let margs = errors.take(match &m.attr.meta {
             syn::Meta::Path(_) => Ok(Args::default()),
-            _ => Args::from_attr(&attr),
+            _ => Args::from_attr(&m.attr),
         });
         let target = match margs {
             Some(margs) if args_ok => {
-                errors.take(target(marker, &margs, &method.sig.ident, &cx, false))
+                errors.take(target(m.marker, &margs, &method.sig.ident, &cx, false))
             }
             _ => None,
         };
         let Some(target) = target else {
-            // Still check (and strip) the parameters: every problem is
-            // reported at once, and the method compiles without the
-            // helper attributes (`spec/Expansion.tla`, `HelpersStripped`).
-            // A returned stream is not reported: whether `stream` was
-            // meant is in the arguments (`NoSpuriousTargetError`).
-            func::parse(&mut method.sig, marker.fallback_site(), &mut errors);
+            // Still check the parameters: every problem is reported at once,
+            // and the method compiles without the helper attributes
+            // (`spec/Expansion.tla`, `HelpersStripped`). A returned stream is
+            // not reported: whether `stream` was meant is in the arguments
+            // (`NoSpuriousTargetError`).
+            if let Err(e) = m.helper_errors.finish() {
+                errors.push(e);
+            }
+            func::parse(
+                &method.sig,
+                &m.helpers,
+                m.marker.fallback_site(),
+                &mut errors,
+            );
             continue;
         };
         let before = errors.is_empty();
-        let mut local = Errors::default();
-        let f = func::parse(&mut method.sig, target.site(), &mut local);
+        let mut local = m.helper_errors;
+        let f = func::parse(&method.sig, &m.helpers, target.site(), &mut local);
         if let Some(schema) = &cx.schema {
             check_sdl(&target, &f, schema, &method.sig.ident, &mut local);
         }
         if target.site() == Site::Resolver {
-            misplaced_stream(marker, &target, &f, cx.schema.as_ref(), &mut local);
+            misplaced_stream(m.marker, &target, &f, cx.schema.as_ref(), &mut local);
         }
-        let coord = target.coordinate(cx.schema.as_ref());
-        if let Some(prev) = seen.get(&coord) {
-            local.at(
-                method.sig.ident.span(),
-                format!("`{coord}` is already registered by `{prev}`"),
-            );
-        } else {
-            seen.insert(coord, method.sig.ident.clone());
-        }
-        uses_self |= f.receiver;
-        let plan = plan_registration(&target, &f, &mut local, ret_span(&method.sig));
+        let (target_idx, plan) = match seen.insert(target, &method.sig.ident, cx.schema.as_ref()) {
+            Ok(idx) => {
+                uses_self |= f.receiver;
+                let plan =
+                    plan_registration(&seen.entries[idx].0, &f, &mut local, ret_span(&method.sig));
+                (Some(idx), plan)
+            }
+            Err((dup_target, prev)) => {
+                let coord = dup_target.coordinate(cx.schema.as_ref());
+                local.at(
+                    method.sig.ident.span(),
+                    format!("`{coord}` is already registered by `{prev}`"),
+                );
+                uses_self |= f.receiver;
+                let plan = plan_registration(&dup_target, &f, &mut local, ret_span(&method.sig));
+                (None, plan)
+            }
+        };
         let ok = local.is_empty();
         if let Err(e) = local.finish() {
             errors.push(e);
         }
         if ok
             && before
-            && let Some(plan) = plan
+            && let (Some(target_idx), Some(plan)) = (target_idx, plan)
         {
-            registered.push((target, f, plan));
+            registered.push((target_idx, f, plan));
         }
     }
     let self_ty = &imp.self_ty;
     let krate = cx.krate;
+    let empty = TokenStream::new();
     let body = lazy(|out| {
         let cs = Span::call_site();
         if errors.is_empty() {
@@ -1475,8 +1685,9 @@ pub(crate) fn resolvers(attr: TokenStream, item: TokenStream) -> TokenStream {
                 emit::punct(out, ';', Spacing::Alone, cs);
             }
             emit::ident(out, "__artemis_builder", cs);
-            for (target, f, plan) in &registered {
-                emit_registration_chain(target, f, plan, &cx, Callee::Method(&f.ident), out);
+            for (target_idx, f, plan) in &registered {
+                let target = &seen.entries[*target_idx].0;
+                emit_registration_chain(target, f, plan, &cx, Callee::Method(f.ident), &empty, out);
             }
         } else {
             // Keep `register` callable so the only errors are ours.
@@ -1489,7 +1700,7 @@ pub(crate) fn resolvers(attr: TokenStream, item: TokenStream) -> TokenStream {
         }
     });
     let tracking = lazy(|out| loaded.emit_tracking(out));
-    let errs = errors.to_compile_errors();
+    let errs = lazy(|out| errors.emit(out));
     quote! {
         #imp
         #[automatically_derived]
@@ -1539,10 +1750,11 @@ pub(crate) fn function(marker: Marker, attr: TokenStream, item: TokenStream) -> 
     } else {
         None
     };
+    let helpers = func::strip_helpers(&mut item_fn.sig, &mut errors);
     let ret = ret_span(&item_fn.sig);
-    let mut registered: Option<(Target, Func, RegistrationPlan)> = None;
+    let mut registered: Option<(Target, Func<'_>, RegistrationPlan<'_>)> = None;
     if let Some(target) = target {
-        let f = func::parse(&mut item_fn.sig, target.site(), &mut errors);
+        let f = func::parse(&item_fn.sig, &helpers, target.site(), &mut errors);
         if f.receiver {
             errors.at(
                 item_fn.sig.ident.span(),
@@ -1559,11 +1771,10 @@ pub(crate) fn function(marker: Marker, attr: TokenStream, item: TokenStream) -> 
             registered = Some((target, f, plan));
         }
     } else {
-        // Still check (and strip) the parameters, so every problem is
-        // reported at once and the function itself compiles.
-        // A returned stream is not reported: whether `stream` was meant is
-        // in the arguments (`NoSpuriousTargetError`).
-        func::parse(&mut item_fn.sig, marker.fallback_site(), &mut errors);
+        // Still check the parameters, so every problem is reported at once
+        // and the function itself compiles. A returned stream is not reported:
+        // whether `stream` was meant is in the arguments (`NoSpuriousTargetError`).
+        func::parse(&item_fn.sig, &helpers, marker.fallback_site(), &mut errors);
     }
     let krate = cx.krate;
     let vis = &item_fn.vis;
@@ -1573,17 +1784,18 @@ pub(crate) fn function(marker: Marker, attr: TokenStream, item: TokenStream) -> 
         "Registers [`{ident}`] on a `ServerBuilder` (generated by `{}`): pass it to `ServerBuilder::register`.",
         marker.attr()
     );
+    let empty = TokenStream::new();
     let body = lazy(|out| {
         let cs = Span::call_site();
         emit::ident(out, "__artemis_builder", cs);
         if errors.is_empty()
             && let Some((target, f, plan)) = &registered
         {
-            emit_registration_chain(target, f, plan, &cx, Callee::Free(&f.ident), out);
+            emit_registration_chain(target, f, plan, &cx, Callee::Free(f.ident), &empty, out);
         }
     });
     let tracking = lazy(|out| loaded.emit_tracking(out));
-    let errs = errors.to_compile_errors();
+    let errs = lazy(|out| errors.emit(out));
     quote! {
         #item_fn
         #[doc = #doc]

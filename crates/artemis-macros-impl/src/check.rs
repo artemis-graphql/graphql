@@ -4,7 +4,9 @@
 //! `Value` are accepted (rustc and the server's startup checks cover
 //! them).
 
-use crate::sdl::{Kind, SchemaIndex, TypeRef};
+use artemis_parser as ast;
+
+use crate::sdl::{DisplayAstType, Kind, SchemaIndex, TypeRef};
 use crate::types::{ScalarKind, Shape};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -16,13 +18,19 @@ enum Direction {
 /// Whether a resolver returning a Rust value of `shape` can serve a field
 /// of type `ty`. The error completes "… but …".
 pub(crate) fn output(index: &SchemaIndex, ty: &TypeRef, shape: &Shape) -> Result<(), String> {
+    output_ast(index, ty.as_ast(), shape)
+}
+
+/// Same as [`output`] over a borrowed `artemis_parser::Type` (for list items).
+pub(crate) fn output_ast(index: &SchemaIndex, ty: &ast::Type, shape: &Shape) -> Result<(), String> {
     match (ty, shape) {
         (_, Shape::Any | Shape::Unknown) => Ok(()),
-        (TypeRef::NonNull(_), Shape::Option(_)) => Err(format!(
-            "the field is non-null (`{ty}`) and the Rust type is an `Option`: return the \
-             value itself, or make the field nullable in the SDL"
+        (ast::Type::NonNull { .. }, Shape::Option(_)) => Err(format!(
+            "the field is non-null (`{}`) and the Rust type is an `Option`: return the \
+             value itself, or make the field nullable in the SDL",
+            DisplayAstType(ty)
         )),
-        (TypeRef::NonNull(inner), _) => output(index, inner, shape),
+        (ast::Type::NonNull { inner, .. }, _) => output_ast(index, inner, shape),
         (_, Shape::Option(inner)) => base(index, ty, inner, Direction::Output),
         _ => base(index, ty, shape, Direction::Output),
     }
@@ -37,38 +45,52 @@ pub(crate) fn input(
     shape: &Shape,
     has_default: bool,
 ) -> Result<(), String> {
+    input_ast(index, ty.as_ast(), shape, has_default)
+}
+
+fn input_ast(
+    index: &SchemaIndex,
+    ty: &ast::Type,
+    shape: &Shape,
+    has_default: bool,
+) -> Result<(), String> {
     match (ty, shape) {
         (_, Shape::Any | Shape::Unknown) => Ok(()),
         // An `Option` for a non-null argument is pointless but harmless.
-        (TypeRef::NonNull(inner), Shape::Option(s)) => base(index, inner, s, Direction::Input),
-        (TypeRef::NonNull(inner), _) => base(index, inner, shape, Direction::Input),
+        (ast::Type::NonNull { inner, .. }, Shape::Option(s)) => {
+            base(index, inner, s, Direction::Input)
+        }
+        (ast::Type::NonNull { inner, .. }, _) => base(index, inner, shape, Direction::Input),
         (_, Shape::Option(s)) => base(index, ty, s, Direction::Input),
         _ if has_default => base(index, ty, shape, Direction::Input),
         _ => Err(format!(
-            "it is nullable (`{ty}`), so the Rust type must be an `Option` (or the SDL type \
-             non-null, or given a default value)"
+            "it is nullable (`{}`), so the Rust type must be an `Option` (or the SDL type \
+             non-null, or given a default value)",
+            DisplayAstType(ty)
         )),
     }
 }
 
 /// `ty` without its top-level `!`, against `shape` without its top-level
 /// `Option`.
-fn base(index: &SchemaIndex, ty: &TypeRef, shape: &Shape, dir: Direction) -> Result<(), String> {
+fn base(index: &SchemaIndex, ty: &ast::Type, shape: &Shape, dir: Direction) -> Result<(), String> {
     match (ty, shape) {
-        (_, Shape::Any | Shape::Unknown) | (TypeRef::Named(_), Shape::Option(_)) => Ok(()),
-        (TypeRef::NonNull(inner), _) => base(index, inner, shape, dir),
-        (TypeRef::List(item), Shape::List(s)) => match dir {
-            Direction::Output => output(index, item, s),
-            Direction::Input => input(index, item, s, false),
+        (_, Shape::Any | Shape::Unknown) | (ast::Type::Named(_), Shape::Option(_)) => Ok(()),
+        (ast::Type::NonNull { inner, .. }, _) => base(index, inner, shape, dir),
+        (ast::Type::List { inner: item, .. }, Shape::List(s)) => match dir {
+            Direction::Output => output_ast(index, item, s),
+            Direction::Input => input_ast(index, item, s, false),
         }
         .map_err(|e| format!("list item: {e}")),
-        (TypeRef::List(_), _) => Err(format!(
-            "the SDL type `{ty}` is a list and the Rust type is not a `Vec`"
+        (ast::Type::List { .. }, _) => Err(format!(
+            "the SDL type `{}` is a list and the Rust type is not a `Vec`",
+            DisplayAstType(ty)
         )),
-        (TypeRef::Named(_), Shape::List(_)) => Err(format!(
-            "the SDL type `{ty}` is not a list and the Rust type is a `Vec`"
+        (ast::Type::Named(_), Shape::List(_)) => Err(format!(
+            "the SDL type `{}` is not a list and the Rust type is a `Vec`",
+            DisplayAstType(ty)
         )),
-        (TypeRef::Named(name), Shape::Scalar(kind)) => scalar(index, name, *kind, dir),
+        (ast::Type::Named(name), Shape::Scalar(kind)) => scalar(index, name.as_str(), *kind, dir),
     }
 }
 

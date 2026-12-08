@@ -101,6 +101,102 @@ pub fn derive_scalar_item() -> TokenStream {
     }
 }
 
+pub fn cf_object_block() -> TokenStream {
+    let methods = (0..10).map(|i| {
+        let sync_fn = format_ident!("item_{i}");
+        let async_fn = format_ident!("fetch_item_{i}");
+        quote! {
+            /// Get an item by id.
+            fn #sync_fn(&self, id: String, #[graphql(default = 10)] limit: i64) -> Option<Item> {
+                let _ = (self, id, limit);
+                let mut total = 0;
+                for n in 0..10 {
+                    total += n;
+                }
+                let _ = total;
+                None
+            }
+            /// Fetch an item asynchronously.
+            async fn #async_fn(id: String, #[data] store: Arc<Store>) -> Result<Vec<Item>, Error> {
+                let _ = (id, store);
+                Ok(Vec::new())
+            }
+        }
+    });
+    quote! { impl Query { #(#methods)* } }
+}
+
+pub fn cf_simple_object_item() -> TokenStream {
+    quote! {
+        /// A catalog product.
+        #[graphql(key = "id", complex)]
+        struct Product {
+            /// Unique identifier.
+            id: Id,
+            /// Display title.
+            title: String,
+            price_cents: i64,
+            in_stock: bool,
+            tags: Vec<String>,
+            #[graphql(internal)]
+            author_id: i64,
+        }
+    }
+}
+
+pub fn cf_input_object_item() -> TokenStream {
+    quote! {
+        struct ProductFilter {
+            min_price: Option<i64>,
+            max_price: Option<i64>,
+            #[graphql(default = 20)]
+            limit: i64,
+            #[graphql(default = true)]
+            include_archived: bool,
+        }
+    }
+}
+
+pub fn cf_enum_item() -> TokenStream {
+    quote! {
+        /// Publication status.
+        enum Status {
+            /// Active item.
+            Active,
+            PendingReview,
+            #[deprecated(note = "use ARCHIVED")]
+            LegacyHidden,
+            #[graphql(name = "ARCHIVED")]
+            Archived,
+        }
+    }
+}
+
+pub fn cf_union_item() -> TokenStream {
+    quote! {
+        enum SearchHit {
+            Product(Product),
+            Author(Author),
+            Review(Review),
+            Category(Category),
+        }
+    }
+}
+
+pub fn cf_interface_item() -> TokenStream {
+    quote! {
+        #[graphql(
+            field(name = "id", ty = "Id", desc = "Unique identifier"),
+            field(name = "label", ty = "String")
+        )]
+        enum Node {
+            Product(Product),
+            Author(Author),
+            Review(Review),
+        }
+    }
+}
+
 /// One macro invocation in a whole-crate workload.
 pub enum Invocation {
     Resolvers {

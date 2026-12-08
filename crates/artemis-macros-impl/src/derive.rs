@@ -11,7 +11,7 @@ use crate::args::Args;
 use crate::check;
 use crate::diag::Errors;
 use crate::emit::{self, CratePath, lazy};
-use crate::names::{RenameRule, did_you_mean, strip_raw};
+use crate::names::{RenameRule, did_you_mean, strip_raw_owned};
 use crate::sdl::{Kind, Loaded, Schema, SchemaSource, TypeInfo};
 use crate::types::Shape;
 
@@ -49,11 +49,11 @@ fn container(
 ) -> Container {
     let args = graphql_args(attrs, errors);
     errors.take(args.check(what, allowed, 0));
-    let (name, name_span) = match errors.take(args.str("name")).flatten() {
+    let (name, name_span) = match errors.take(args.str_ref("name")).flatten() {
         Some(n) => (n.value(), n.span()),
-        None => (strip_raw(&ident.to_string()).to_owned(), ident.span()),
+        None => (strip_raw_owned(ident.to_string()), ident.span()),
     };
-    let rename_all = match errors.take(args.str("rename_all")).flatten() {
+    let rename_all = match errors.take(args.str_ref("rename_all")).flatten() {
         Some(r) => RenameRule::parse(&r.value()).or_else(|| {
             errors.at(
                 r.span(),
@@ -273,9 +273,9 @@ pub(crate) fn input_object(item: TokenStream) -> TokenStream {
                 "`default` is given twice: keep `default` (for `Default::default()`) or `default = <expr>`",
             );
         }
-        let (name, span) = match errors.take(args.str("name")).flatten() {
+        let (name, span) = match errors.take(args.str_ref("name")).flatten() {
             Some(n) => (n.value(), n.span()),
-            None => (rule.apply(&ident.to_string()), ident.span()),
+            None => (rule.apply_owned(ident.to_string()), ident.span()),
         };
         let default = if let Some(expr) = args.expr("default") {
             DefaultKind::Expr(Box::new(expr.clone()))
@@ -351,6 +351,7 @@ pub(crate) fn input_object(item: TokenStream) -> TokenStream {
             fallback(krate, ident, &s.generics, &[Trait::FromValue]),
         );
     }
+    let empty = TokenStream::new();
     let inits = lazy(|out| {
         let cs = Span::call_site();
         for f in &fields {
@@ -358,7 +359,7 @@ pub(crate) fn input_object(item: TokenStream) -> TokenStream {
             emit::punct(out, ':', Spacing::Alone, cs);
             if f.skip {
                 emit::path(out, &["core", "default", "Default", "default"], cs);
-                emit::group(out, Delimiter::Parenthesis, cs, |_| {});
+                emit::empty_parens(out, &empty, cs);
             } else {
                 krate.emit(out, cs);
                 emit::colon2(out, cs);
@@ -385,7 +386,7 @@ pub(crate) fn input_object(item: TokenStream) -> TokenStream {
                             emit::punct(a, '|', Spacing::Joint, cs);
                             emit::punct(a, '|', Spacing::Alone, cs);
                             emit::path(a, &["core", "default", "Default", "default"], cs);
-                            emit::group(a, Delimiter::Parenthesis, cs, |_| {});
+                            emit::empty_parens(a, &empty, cs);
                         }
                         DefaultKind::Expr(expr) => {
                             emit::punct(a, ',', Spacing::Alone, cs);
@@ -456,9 +457,9 @@ pub(crate) fn enumeration(item: TokenStream) -> TokenStream {
         }
         let args = graphql_args(&v.attrs, &mut errors);
         errors.take(args.check("#[graphql] on an enum variant", &["name"], 0));
-        let (name, span) = match errors.take(args.str("name")).flatten() {
+        let (name, span) = match errors.take(args.str_ref("name")).flatten() {
             Some(n) => (n.value(), n.span()),
-            None => (rule.apply(&v.ident.to_string()), v.ident.span()),
+            None => (rule.apply_owned(v.ident.to_string()), v.ident.span()),
         };
         // Two variants with one GraphQL name: the second could never be
         // parsed, and both would serialize the same.
@@ -478,13 +479,16 @@ pub(crate) fn enumeration(item: TokenStream) -> TokenStream {
         && let Some(info) = sdl_type(schema, &c, Kind::Enum, "Enum", &mut errors)
     {
         for (_, name, span) in &variants {
-            if !info.values.contains(name) {
+            if !info.values.iter().any(|v| v == name) {
                 errors.at(
                     *span,
                     format!(
                         "enum `{}` has no value `{name}`{}",
                         c.name,
-                        did_you_mean(name, info.values.iter().map(String::as_str))
+                        did_you_mean(
+                            name,
+                            info.values.iter().map(artemis_parser::CompactStr::as_str)
+                        )
                     ),
                 );
             }
@@ -493,7 +497,7 @@ pub(crate) fn enumeration(item: TokenStream) -> TokenStream {
             .values
             .iter()
             .filter(|v| !variants.iter().any(|(_, n, _)| n == *v))
-            .map(String::as_str)
+            .map(artemis_parser::CompactStr::as_str)
             .collect();
         if !missing.is_empty() {
             errors.spanned(

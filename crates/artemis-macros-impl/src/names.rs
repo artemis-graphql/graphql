@@ -92,6 +92,58 @@ impl RenameRule {
             }
         }
     }
+
+    /// Apply the rule to an owned Rust identifier, reusing its buffer when
+    /// the name is already in the target form (zero extra allocation).
+    pub(crate) fn apply_owned(self, ident: String) -> String {
+        if !ident.starts_with("r#") && ident.is_ascii() {
+            let bytes = ident.as_bytes();
+            let already = match self {
+                Self::Verbatim => true,
+                Self::CamelCase => {
+                    let leading = bytes.iter().take_while(|&&b| b == b'_').count();
+                    !bytes[leading..]
+                        .iter()
+                        .any(|&b| b == b'_' || b.is_ascii_uppercase())
+                }
+                Self::LowerCase => !bytes.iter().any(|&b| b == b'_' || b.is_ascii_uppercase()),
+                Self::UpperCase => !bytes.iter().any(|&b| b == b'_' || b.is_ascii_lowercase()),
+                Self::SnakeCase => {
+                    let leading = bytes.iter().take_while(|&&b| b == b'_').count();
+                    !bytes[leading..].iter().any(u8::is_ascii_uppercase)
+                        && !bytes[leading..].windows(2).any(|w| w == b"__")
+                        && !bytes[leading..].ends_with(b"_")
+                }
+                Self::ScreamingSnakeCase => {
+                    let leading = bytes.iter().take_while(|&&b| b == b'_').count();
+                    !bytes[leading..].iter().any(u8::is_ascii_lowercase)
+                        && !bytes[leading..].windows(2).any(|w| w == b"__")
+                        && !bytes[leading..].ends_with(b"_")
+                }
+                Self::PascalCase => false,
+            };
+            if already {
+                return ident;
+            }
+        }
+        self.apply(&ident)
+    }
+}
+
+/// Strip a raw-identifier prefix (`r#type` → `type`), reusing `ident` when
+/// there is no prefix.
+pub(crate) fn strip_raw_owned(ident: String) -> String {
+    if let Some(rest) = ident.strip_prefix("r#") {
+        rest.to_owned()
+    } else {
+        ident
+    }
+}
+
+/// [`to_camel_case`] taking ownership of `ident` to avoid re-allocating when
+/// it is already camelCase.
+pub(crate) fn to_camel_case_owned(ident: String) -> String {
+    RenameRule::CamelCase.apply_owned(ident)
 }
 
 /// Single-pass ASCII fast path for [`RenameRule::apply`] (one allocation,

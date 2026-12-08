@@ -9,18 +9,20 @@
 //!   (`loader = ProductLoader`, `crate = my::server`) or an expression
 //!   (`default = 10`, `serialize = my::serialize`).
 
-use proc_macro2::{Span, TokenStream};
+use proc_macro2::{Spacing, Span, TokenStream, TokenTree};
 use quote::ToTokens;
 use syn::ext::IdentExt;
 use syn::parse::{Parse, ParseStream};
 use syn::spanned::Spanned;
-use syn::{Expr, Ident, LitBool, LitStr, Token, Type, bracketed};
+use syn::{Expr, Ident, Lit, LitBool, LitStr, Token, Type, bracketed};
 
 /// A positional attribute argument.
 #[derive(Clone)]
 pub(crate) enum Positional {
-    /// `a` or `a.b`.
-    Path(Vec<Ident>),
+    /// `a`.
+    Ident(Ident),
+    /// `a.b`.
+    Dotted(Ident, Ident),
     /// `"a"`.
     Str(LitStr),
 }
@@ -28,16 +30,16 @@ pub(crate) enum Positional {
 impl Positional {
     pub(crate) fn span(&self) -> Span {
         match self {
-            Self::Path(idents) => idents[0].span(),
+            Self::Ident(ident) | Self::Dotted(ident, _) => ident.span(),
             Self::Str(s) => s.span(),
         }
     }
 
     /// The single identifier, if this is one (`batch`).
-    pub(crate) fn as_ident(&self) -> Option<&Ident> {
+    pub(crate) const fn as_ident(&self) -> Option<&Ident> {
         match self {
-            Self::Path(idents) if idents.len() == 1 => Some(&idents[0]),
-            _ => None,
+            Self::Ident(ident) => Some(ident),
+            Self::Dotted(_, _) | Self::Str(_) => None,
         }
     }
 }
@@ -147,9 +149,9 @@ impl Parse for Args {
                 } else if input.peek(Token![.]) {
                     input.parse::<Token![.]>()?;
                     let field = input.call(Ident::parse_any)?;
-                    args.positional.push(Positional::Path(vec![ident, field]));
+                    args.positional.push(Positional::Dotted(ident, field));
                 } else {
-                    args.positional.push(Positional::Path(vec![ident]));
+                    args.positional.push(Positional::Ident(ident));
                 }
             }
             if input.is_empty() {
@@ -161,9 +163,76 @@ impl Parse for Args {
     }
 }
 
+/// Fast path for simple attribute arguments (`Ident`, `Type.field`, `"str"`,
+/// `key = "str"`, `key = true|false`), scanning `TokenTree` directly without
+/// building a `syn::buffer::TokenBuffer`. Returns `None` for expressions,
+/// types, bracketed lists, or any syntax error so `syn::parse2` handles them
+/// with identical diagnostics and spans.
+fn try_parse_fast(tokens: &TokenStream) -> Option<Args> {
+    let mut args = Args::default();
+    let mut iter = tokens.clone().into_iter().peekable();
+    while let Some(tt) = iter.next() {
+        match tt {
+            TokenTree::Literal(lit) => match Lit::new(lit) {
+                Lit::Str(s) => args.positional.push(Positional::Str(s)),
+                _ => return None,
+            },
+            TokenTree::Ident(ident) => match iter.peek() {
+                Some(TokenTree::Punct(p))
+                    if p.as_char() == '=' && p.spacing() == Spacing::Alone =>
+                {
+                    if is_expr_key(&ident) || is_type_key(&ident) {
+                        return None;
+                    }
+                    iter.next();
+                    let value = match iter.next()? {
+                        TokenTree::Literal(lit) => match Lit::new(lit) {
+                            Lit::Str(s) => Value::Str(s),
+                            _ => return None,
+                        },
+                        TokenTree::Ident(b) if b == "true" => {
+                            Value::Bool(LitBool::new(true, b.span()))
+                        }
+                        TokenTree::Ident(b) if b == "false" => {
+                            Value::Bool(LitBool::new(false, b.span()))
+                        }
+                        _ => return None,
+                    };
+                    args.named.push(Named { key: ident, value });
+                }
+                Some(TokenTree::Punct(p))
+                    if p.as_char() == '.' && p.spacing() == Spacing::Alone =>
+                {
+                    iter.next();
+                    let TokenTree::Ident(field) = iter.next()? else {
+                        return None;
+                    };
+                    args.positional.push(Positional::Dotted(ident, field));
+                }
+                _ => args.positional.push(Positional::Ident(ident)),
+            },
+            _ => return None,
+        }
+        match iter.peek() {
+            None => break,
+            Some(TokenTree::Punct(p)) if p.as_char() == ',' && p.spacing() == Spacing::Alone => {
+                iter.next();
+            }
+            _ => return None,
+        }
+    }
+    Some(args)
+}
+
 impl Args {
     /// Parse the arguments of an attribute macro invocation.
     pub(crate) fn parse_tokens(tokens: TokenStream) -> syn::Result<Self> {
+        if tokens.is_empty() {
+            return Ok(Self::default());
+        }
+        if let Some(args) = try_parse_fast(&tokens) {
+            return Ok(args);
+        }
         syn::parse2(tokens)
     }
 
@@ -171,7 +240,15 @@ impl Args {
     pub(crate) fn from_attr(attr: &syn::Attribute) -> syn::Result<Self> {
         match &attr.meta {
             syn::Meta::Path(_) => Ok(Self::default()),
-            syn::Meta::List(list) => list.parse_args(),
+            syn::Meta::List(list) => {
+                if list.tokens.is_empty() {
+                    return Ok(Self::default());
+                }
+                if let Some(args) = try_parse_fast(&list.tokens) {
+                    return Ok(args);
+                }
+                list.parse_args()
+            }
             syn::Meta::NameValue(nv) => Err(syn::Error::new_spanned(
                 nv,
                 format!(
@@ -242,19 +319,24 @@ impl Args {
             .find(|n| n.key == key || ident_eq_key(&n.key, key))
     }
 
-    /// A string-valued `key`.
-    pub(crate) fn str(&self, key: &str) -> syn::Result<Option<LitStr>> {
+    /// A string-valued `key` (borrowed).
+    pub(crate) fn str_ref(&self, key: &str) -> syn::Result<Option<&LitStr>> {
         match self.get(key) {
             None => Ok(None),
             Some(Named {
                 value: Value::Str(s),
                 ..
-            }) => Ok(Some(s.clone())),
+            }) => Ok(Some(s)),
             Some(n) => Err(syn::Error::new(
                 n.value.span(),
                 format!("`{key}` takes a string literal"),
             )),
         }
+    }
+
+    /// A string-valued `key`.
+    pub(crate) fn str(&self, key: &str) -> syn::Result<Option<LitStr>> {
+        Ok(self.str_ref(key)?.cloned())
     }
 
     /// A type-valued `key`.

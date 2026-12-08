@@ -9,12 +9,13 @@
 mod derives;
 mod object;
 
-use proc_macro2::{Span, TokenStream};
-use quote::{ToTokens, quote};
+use proc_macro2::{Delimiter, Spacing, Span, TokenStream};
+use quote::ToTokens;
 use syn::meta::ParseNestedMeta;
 use syn::{Attribute, Expr, Lit, LitBool, LitStr, Meta, Type};
 
 use crate::diag::Errors;
+use crate::emit::{self, CratePath};
 
 /// `#[object]` on an inherent `impl` block.
 pub fn object(attr: TokenStream, item: TokenStream) -> TokenStream {
@@ -64,22 +65,158 @@ impl CfCrate {
         self.0 = Some(ty);
     }
 
-    pub(crate) fn tokens(&self) -> TokenStream {
+    pub(crate) fn emit(&self, out: &mut TokenStream, span: Span) {
         if let Some(ty) = &self.0 {
-            ty.to_token_stream()
+            ty.to_tokens(out);
         } else {
-            quote!(::artemis_code_first)
+            emit::colon2(out, span);
+            emit::ident(out, "artemis_code_first", span);
         }
     }
 
     /// Path to `artemis_server` via `artemis_code_first::__private::artemis_server`
     /// unless overridden by `server_crate = ...`.
-    pub(crate) fn server_tokens(&self, server_override: Option<&Type>) -> TokenStream {
-        if let Some(ty) = server_override {
-            ty.to_token_stream()
-        } else {
-            let cf = self.tokens();
-            quote!(#cf::__private::artemis_server)
+    pub(crate) fn server<'a>(&'a self, server_override: Option<&'a Type>) -> CratePath<'a> {
+        match server_override {
+            Some(ty) => CratePath::Custom(ty),
+            None => CratePath::CodeFirst(self.0.as_ref()),
+        }
+    }
+}
+
+impl ToTokens for CfCrate {
+    fn to_tokens(&self, tokens: &mut TokenStream) {
+        self.emit(tokens, Span::call_site());
+    }
+}
+
+/// A parsed federation or standard directive attached to a GraphQL item.
+#[derive(Clone)]
+pub(crate) enum Directive {
+    Deprecated(Option<String>),
+    Key {
+        fields: LitStr,
+        resolvable: Option<bool>,
+    },
+    Shareable,
+    External,
+    Requires(LitStr),
+    Provides(LitStr),
+    OverrideFrom {
+        from: LitStr,
+        label: Option<LitStr>,
+    },
+    Inaccessible,
+    Tag(LitStr),
+    InterfaceObject,
+    OneOf,
+    SpecifiedBy(LitStr),
+    Raw(LitStr),
+}
+
+impl Directive {
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn emit(&self, cf: &CfCrate, out: &mut TokenStream) {
+        let cs = Span::call_site();
+        cf.emit(out, cs);
+        emit::colon2(out, cs);
+        emit::ident(out, "DirectiveMeta", cs);
+        emit::colon2(out, cs);
+        match self {
+            Self::Deprecated(reason) => {
+                emit::ident(out, "deprecated", cs);
+                emit::group(out, Delimiter::Parenthesis, cs, |a| {
+                    if let Some(r) = reason {
+                        emit::path(a, &["core", "option", "Option", "Some"], cs);
+                        emit::group(a, Delimiter::Parenthesis, cs, |s| emit::str_lit(s, r, cs));
+                    } else {
+                        emit::path(a, &["core", "option", "Option"], cs);
+                        emit::colon2(a, cs);
+                        emit::punct(a, '<', Spacing::Alone, cs);
+                        emit::punct(a, '&', Spacing::Alone, cs);
+                        emit::ident(a, "str", cs);
+                        emit::punct(a, '>', Spacing::Alone, cs);
+                        emit::colon2(a, cs);
+                        emit::ident(a, "None", cs);
+                    }
+                });
+            }
+            Self::Key { fields, resolvable } => {
+                emit::ident(out, "key", cs);
+                emit::group(out, Delimiter::Parenthesis, cs, |a| {
+                    fields.to_tokens(a);
+                    emit::punct(a, ',', Spacing::Alone, cs);
+                    match resolvable {
+                        Some(b) => {
+                            emit::path(a, &["core", "option", "Option", "Some"], cs);
+                            emit::group(a, Delimiter::Parenthesis, cs, |s| {
+                                emit::ident(s, if *b { "true" } else { "false" }, cs);
+                            });
+                        }
+                        None => emit::path(a, &["core", "option", "Option", "None"], cs),
+                    }
+                });
+            }
+            Self::Shareable => {
+                emit::ident(out, "shareable", cs);
+                emit::group(out, Delimiter::Parenthesis, cs, |_| {});
+            }
+            Self::External => {
+                emit::ident(out, "external", cs);
+                emit::group(out, Delimiter::Parenthesis, cs, |_| {});
+            }
+            Self::Requires(fields) => {
+                emit::ident(out, "requires", cs);
+                emit::group(out, Delimiter::Parenthesis, cs, |a| fields.to_tokens(a));
+            }
+            Self::Provides(fields) => {
+                emit::ident(out, "provides", cs);
+                emit::group(out, Delimiter::Parenthesis, cs, |a| fields.to_tokens(a));
+            }
+            Self::OverrideFrom { from, label } => {
+                emit::ident(out, "override_from", cs);
+                emit::group(out, Delimiter::Parenthesis, cs, |a| {
+                    from.to_tokens(a);
+                    emit::punct(a, ',', Spacing::Alone, cs);
+                    if let Some(l) = label {
+                        emit::path(a, &["core", "option", "Option", "Some"], cs);
+                        emit::group(a, Delimiter::Parenthesis, cs, |s| l.to_tokens(s));
+                    } else {
+                        emit::path(a, &["core", "option", "Option"], cs);
+                        emit::colon2(a, cs);
+                        emit::punct(a, '<', Spacing::Alone, cs);
+                        emit::punct(a, '&', Spacing::Alone, cs);
+                        emit::ident(a, "str", cs);
+                        emit::punct(a, '>', Spacing::Alone, cs);
+                        emit::colon2(a, cs);
+                        emit::ident(a, "None", cs);
+                    }
+                });
+            }
+            Self::Inaccessible => {
+                emit::ident(out, "inaccessible", cs);
+                emit::group(out, Delimiter::Parenthesis, cs, |_| {});
+            }
+            Self::Tag(name) => {
+                emit::ident(out, "tag", cs);
+                emit::group(out, Delimiter::Parenthesis, cs, |a| name.to_tokens(a));
+            }
+            Self::InterfaceObject => {
+                emit::ident(out, "interface_object", cs);
+                emit::group(out, Delimiter::Parenthesis, cs, |_| {});
+            }
+            Self::OneOf => {
+                emit::ident(out, "one_of", cs);
+                emit::group(out, Delimiter::Parenthesis, cs, |_| {});
+            }
+            Self::SpecifiedBy(url) => {
+                emit::ident(out, "specified_by", cs);
+                emit::group(out, Delimiter::Parenthesis, cs, |a| url.to_tokens(a));
+            }
+            Self::Raw(raw) => {
+                emit::ident(out, "parse_raw", cs);
+                emit::group(out, Delimiter::Parenthesis, cs, |a| raw.to_tokens(a));
+            }
         }
     }
 }
@@ -87,178 +224,149 @@ impl CfCrate {
 /// Collected directives from `#[graphql(...)]` and `#[deprecated]`.
 #[derive(Default, Clone)]
 pub(crate) struct Directives {
-    /// Tokens producing `DirectiveMeta` expressions.
-    pub(crate) exprs: Vec<TokenStream>,
+    pub(crate) items: Vec<Directive>,
 }
 
 impl Directives {
     /// Parse a federation or standard directive meta item if recognized.
     /// Returns `Ok(true)` if consumed, `Ok(false)` if not a directive key.
     #[allow(clippy::too_many_lines)]
-    pub(crate) fn try_parse_meta(
-        &mut self,
-        meta: &ParseNestedMeta<'_>,
-        cf: &CfCrate,
-    ) -> syn::Result<bool> {
-        let cf_tok = cf.tokens();
-        let ident = meta.path.get_ident().map(ToString::to_string);
-        match ident.as_deref() {
-            Some("deprecation") => {
-                if meta.input.peek(syn::Token![=]) {
-                    let s: LitStr = meta.value()?.parse()?;
-                    self.exprs.push(quote! {
-                        #cf_tok::DirectiveMeta::deprecated(::core::option::Option::Some(#s))
-                    });
-                } else {
-                    self.exprs.push(quote! {
-                        #cf_tok::DirectiveMeta::deprecated(::core::option::Option::<&str>::None)
-                    });
-                }
-                Ok(true)
-            }
-            Some("key") => {
-                if meta.input.peek(syn::Token![=]) {
-                    let fields: LitStr = meta.value()?.parse()?;
-                    self.exprs.push(quote! {
-                        #cf_tok::DirectiveMeta::key(#fields, ::core::option::Option::None)
-                    });
-                } else {
-                    let mut fields: Option<LitStr> = None;
-                    let mut resolvable: Option<bool> = None;
-                    meta.parse_nested_meta(|nested| {
-                        if nested.path.is_ident("fields") {
-                            fields = Some(nested.value()?.parse()?);
-                            Ok(())
-                        } else if nested.path.is_ident("resolvable") {
-                            let b: LitBool = nested.value()?.parse()?;
-                            resolvable = Some(b.value);
-                            Ok(())
-                        } else {
-                            Err(nested.error("expected `fields` or `resolvable` inside `key(...)`"))
-                        }
-                    })?;
-                    let fields = fields
-                        .ok_or_else(|| meta.error("`key(...)` requires `fields = \"...\"`"))?;
-                    let res_tok = if let Some(b) = resolvable {
-                        quote!(::core::option::Option::Some(#b))
-                    } else {
-                        quote!(::core::option::Option::None)
-                    };
-                    self.exprs.push(quote! {
-                        #cf_tok::DirectiveMeta::key(#fields, #res_tok)
-                    });
-                }
-                Ok(true)
-            }
-            Some("shareable") => {
-                self.exprs.push(quote!(#cf_tok::DirectiveMeta::shareable()));
-                Ok(true)
-            }
-            Some("external") => {
-                self.exprs.push(quote!(#cf_tok::DirectiveMeta::external()));
-                Ok(true)
-            }
-            Some("requires") => {
+    pub(crate) fn try_parse_meta(&mut self, meta: &ParseNestedMeta<'_>) -> syn::Result<bool> {
+        let Some(id) = meta.path.get_ident() else {
+            return Ok(false);
+        };
+        if id == "deprecation" {
+            let reason = if meta.input.peek(syn::Token![=]) {
+                let s: LitStr = meta.value()?.parse()?;
+                Some(s.value())
+            } else {
+                None
+            };
+            self.items.push(Directive::Deprecated(reason));
+            Ok(true)
+        } else if id == "key" {
+            if meta.input.peek(syn::Token![=]) {
                 let fields: LitStr = meta.value()?.parse()?;
-                self.exprs
-                    .push(quote!(#cf_tok::DirectiveMeta::requires(#fields)));
-                Ok(true)
-            }
-            Some("provides") => {
-                let fields: LitStr = meta.value()?.parse()?;
-                self.exprs
-                    .push(quote!(#cf_tok::DirectiveMeta::provides(#fields)));
-                Ok(true)
-            }
-            Some("override_from") => {
-                if meta.input.peek(syn::Token![=]) {
-                    let from: LitStr = meta.value()?.parse()?;
-                    self.exprs.push(quote! {
-                        #cf_tok::DirectiveMeta::override_from(#from, ::core::option::Option::<&str>::None)
-                    });
-                } else {
-                    let mut from: Option<LitStr> = None;
-                    let mut label: Option<LitStr> = None;
-                    meta.parse_nested_meta(|nested| {
-                        if nested.path.is_ident("from") {
-                            from = Some(nested.value()?.parse()?);
-                            Ok(())
-                        } else if nested.path.is_ident("label") {
-                            label = Some(nested.value()?.parse()?);
-                            Ok(())
-                        } else {
-                            Err(nested
-                                .error("expected `from` or `label` inside `override_from(...)`"))
-                        }
-                    })?;
-                    let from = from.ok_or_else(|| {
-                        meta.error("`override_from(...)` requires `from = \"...\"`")
-                    })?;
-                    let label_tok = if let Some(l) = label {
-                        quote!(::core::option::Option::Some(#l))
+                self.items.push(Directive::Key {
+                    fields,
+                    resolvable: None,
+                });
+            } else {
+                let mut fields: Option<LitStr> = None;
+                let mut resolvable: Option<bool> = None;
+                meta.parse_nested_meta(|nested| {
+                    if nested.path.is_ident("fields") {
+                        fields = Some(nested.value()?.parse()?);
+                        Ok(())
+                    } else if nested.path.is_ident("resolvable") {
+                        let b: LitBool = nested.value()?.parse()?;
+                        resolvable = Some(b.value);
+                        Ok(())
                     } else {
-                        quote!(::core::option::Option::<&str>::None)
-                    };
-                    self.exprs.push(quote! {
-                        #cf_tok::DirectiveMeta::override_from(#from, #label_tok)
-                    });
-                }
-                Ok(true)
+                        Err(nested.error("expected `fields` or `resolvable` inside `key(...)`"))
+                    }
+                })?;
+                let fields =
+                    fields.ok_or_else(|| meta.error("`key(...)` requires `fields = \"...\"`"))?;
+                self.items.push(Directive::Key { fields, resolvable });
             }
-            Some("inaccessible") => {
-                self.exprs
-                    .push(quote!(#cf_tok::DirectiveMeta::inaccessible()));
-                Ok(true)
+            Ok(true)
+        } else if id == "shareable" {
+            self.items.push(Directive::Shareable);
+            Ok(true)
+        } else if id == "external" {
+            self.items.push(Directive::External);
+            Ok(true)
+        } else if id == "requires" {
+            self.items.push(Directive::Requires(meta.value()?.parse()?));
+            Ok(true)
+        } else if id == "provides" {
+            self.items.push(Directive::Provides(meta.value()?.parse()?));
+            Ok(true)
+        } else if id == "override_from" {
+            if meta.input.peek(syn::Token![=]) {
+                let from: LitStr = meta.value()?.parse()?;
+                self.items
+                    .push(Directive::OverrideFrom { from, label: None });
+            } else {
+                let mut from: Option<LitStr> = None;
+                let mut label: Option<LitStr> = None;
+                meta.parse_nested_meta(|nested| {
+                    if nested.path.is_ident("from") {
+                        from = Some(nested.value()?.parse()?);
+                        Ok(())
+                    } else if nested.path.is_ident("label") {
+                        label = Some(nested.value()?.parse()?);
+                        Ok(())
+                    } else {
+                        Err(nested.error("expected `from` or `label` inside `override_from(...)`"))
+                    }
+                })?;
+                let from = from
+                    .ok_or_else(|| meta.error("`override_from(...)` requires `from = \"...\"`"))?;
+                self.items.push(Directive::OverrideFrom { from, label });
             }
-            Some("tag") => {
-                let name: LitStr = meta.value()?.parse()?;
-                self.exprs.push(quote!(#cf_tok::DirectiveMeta::tag(#name)));
-                Ok(true)
-            }
-            Some("interface_object") => {
-                self.exprs
-                    .push(quote!(#cf_tok::DirectiveMeta::interface_object()));
-                Ok(true)
-            }
-            Some("one_of") => {
-                self.exprs.push(quote!(#cf_tok::DirectiveMeta::one_of()));
-                Ok(true)
-            }
-            Some("specified_by") => {
-                let url: LitStr = meta.value()?.parse()?;
-                self.exprs
-                    .push(quote!(#cf_tok::DirectiveMeta::specified_by(#url)));
-                Ok(true)
-            }
-            Some("directive") => {
-                let raw: LitStr = meta.value()?.parse()?;
-                self.exprs
-                    .push(quote!(#cf_tok::DirectiveMeta::parse_raw(#raw)));
-                Ok(true)
-            }
-            _ => Ok(false),
+            Ok(true)
+        } else if id == "inaccessible" {
+            self.items.push(Directive::Inaccessible);
+            Ok(true)
+        } else if id == "tag" {
+            self.items.push(Directive::Tag(meta.value()?.parse()?));
+            Ok(true)
+        } else if id == "interface_object" {
+            self.items.push(Directive::InterfaceObject);
+            Ok(true)
+        } else if id == "one_of" {
+            self.items.push(Directive::OneOf);
+            Ok(true)
+        } else if id == "specified_by" {
+            self.items
+                .push(Directive::SpecifiedBy(meta.value()?.parse()?));
+            Ok(true)
+        } else if id == "directive" {
+            self.items.push(Directive::Raw(meta.value()?.parse()?));
+            Ok(true)
+        } else {
+            Ok(false)
         }
     }
 
     /// Add `@deprecated` if a standard Rust `#[deprecated]` attribute is present
     /// and no explicit `deprecation` was already added.
-    pub(crate) fn add_rust_deprecated(&mut self, attrs: &[Attribute], cf: &CfCrate) {
-        let cf_tok = cf.tokens();
+    pub(crate) fn add_rust_deprecated(&mut self, attrs: &[Attribute]) {
         match extract_rust_deprecated(attrs) {
             RustDeprecation::None => {}
-            RustDeprecation::Bare => self.exprs.push(quote! {
-                #cf_tok::DirectiveMeta::deprecated(::core::option::Option::<&str>::None)
-            }),
-            RustDeprecation::Reason(r) => self.exprs.push(quote! {
-                #cf_tok::DirectiveMeta::deprecated(::core::option::Option::Some(#r))
-            }),
+            RustDeprecation::Bare => self.items.push(Directive::Deprecated(None)),
+            RustDeprecation::Reason(r) => self.items.push(Directive::Deprecated(Some(r))),
+        }
+    }
+
+    /// Emit `.directive(...)` builder calls directly into `out`.
+    pub(crate) fn emit_calls(&self, cf: &CfCrate, out: &mut TokenStream) {
+        let cs = Span::call_site();
+        for d in &self.items {
+            emit::punct(out, '.', Spacing::Alone, cs);
+            emit::ident(out, "directive", cs);
+            emit::group(out, Delimiter::Parenthesis, cs, |a| d.emit(cf, a));
+        }
+    }
+
+    /// Emit comma-separated `DirectiveMeta` expressions directly into `out`.
+    pub(crate) fn emit_vec_items(&self, cf: &CfCrate, out: &mut TokenStream) {
+        let cs = Span::call_site();
+        for (i, d) in self.items.iter().enumerate() {
+            if i > 0 {
+                emit::punct(out, ',', Spacing::Alone, cs);
+            }
+            d.emit(cf, out);
         }
     }
 }
 
 /// Extract concatenated `///` / `#[doc = "..."]` doc comments, trimmed cleanly.
 pub(crate) fn extract_doc_comment(attrs: &[Attribute]) -> Option<String> {
-    let mut lines = Vec::new();
+    let mut out = String::new();
+    let mut any = false;
     for attr in attrs {
         if !attr.path().is_ident("doc") {
             continue;
@@ -267,19 +375,29 @@ pub(crate) fn extract_doc_comment(attrs: &[Attribute]) -> Option<String> {
             && let Expr::Lit(expr_lit) = &nv.value
             && let Lit::Str(s) = &expr_lit.lit
         {
-            let val = s.value();
-            lines.push(val.strip_prefix(' ').unwrap_or(&val).to_owned());
+            let mut val = s.value();
+            if any {
+                out.push('\n');
+                out.push_str(val.strip_prefix(' ').unwrap_or(&val));
+            } else {
+                any = true;
+                if val.starts_with(' ') {
+                    val.remove(0);
+                }
+                out = val;
+            }
         }
     }
-    if lines.is_empty() {
+    if !any {
         return None;
     }
-    let joined = lines.join("\n").trim().to_owned();
-    if joined.is_empty() {
-        None
-    } else {
-        Some(joined)
+    let end = out.trim_end().len();
+    out.truncate(end);
+    let start = out.len() - out.trim_start().len();
+    if start > 0 {
+        out.drain(..start);
     }
+    if out.is_empty() { None } else { Some(out) }
 }
 
 /// Parsed Rust `#[deprecated]` state.
@@ -323,47 +441,66 @@ pub(crate) fn extract_rust_deprecated(attrs: &[Attribute]) -> RustDeprecation {
     RustDeprecation::None
 }
 
-/// Emit an `artemis_parser::Value` AST expression for a `default = <expr>` attribute.
-pub(crate) fn default_expr_to_ast(
+/// Emit an `artemis_parser::Value` AST expression for a `default = <expr>`
+/// attribute directly into `out`.
+pub(crate) fn emit_default_expr_to_ast(
     expr: &Expr,
-    cf: &TokenStream,
-    server: &TokenStream,
-) -> TokenStream {
+    cf: &CfCrate,
+    server: CratePath<'_>,
+    out: &mut TokenStream,
+) {
+    let cs = Span::call_site();
+    let emit_parse = |s: &str, out: &mut TokenStream| {
+        cf.emit(out, cs);
+        emit::colon2(out, cs);
+        emit::ident(out, "parse_const_value", cs);
+        emit::group(out, Delimiter::Parenthesis, cs, |a| emit::str_lit(a, s, cs));
+    };
+    let emit_fallback = |out: &mut TokenStream| {
+        cf.emit(out, cs);
+        emit::colon2(out, cs);
+        emit::ident(out, "value_to_ast", cs);
+        emit::group(out, Delimiter::Parenthesis, cs, |a| {
+            emit::punct(a, '&', Spacing::Alone, cs);
+            server.emit(a, cs);
+            emit::colon2(a, cs);
+            emit::ident(a, "IntoValue", cs);
+            emit::colon2(a, cs);
+            emit::ident(a, "into_value", cs);
+            emit::group(a, Delimiter::Parenthesis, cs, |e| expr.to_tokens(e));
+        });
+    };
     match expr {
         Expr::Lit(el) => match &el.lit {
-            Lit::Int(i) => {
-                let s = i.base10_digits();
-                quote!(#cf::parse_const_value(#s))
+            Lit::Int(i) => emit_parse(i.base10_digits(), out),
+            Lit::Float(f) => emit_parse(f.base10_digits(), out),
+            Lit::Bool(b) => emit_parse(if b.value { "true" } else { "false" }, out),
+            Lit::Str(s) => {
+                cf.emit(out, cs);
+                emit::colon2(out, cs);
+                emit::ident(out, "ast_string", cs);
+                emit::group(out, Delimiter::Parenthesis, cs, |a| s.to_tokens(a));
             }
-            Lit::Float(f) => {
-                let s = f.base10_digits();
-                quote!(#cf::parse_const_value(#s))
-            }
-            Lit::Bool(b) => {
-                let s = if b.value { "true" } else { "false" };
-                quote!(#cf::parse_const_value(#s))
-            }
-            Lit::Str(s) => quote!(#cf::ast_string(#s)),
-            _ => quote!(#cf::value_to_ast(&#server::IntoValue::into_value(#expr))),
+            _ => emit_fallback(out),
         },
         Expr::Unary(u) if matches!(u.op, syn::UnOp::Neg(_)) => {
             if let Expr::Lit(el) = u.expr.as_ref() {
                 match &el.lit {
                     Lit::Int(i) => {
                         let s = format!("-{}", i.base10_digits());
-                        quote!(#cf::parse_const_value(#s))
+                        emit_parse(&s, out);
                     }
                     Lit::Float(f) => {
                         let s = format!("-{}", f.base10_digits());
-                        quote!(#cf::parse_const_value(#s))
+                        emit_parse(&s, out);
                     }
-                    _ => quote!(#cf::value_to_ast(&#server::IntoValue::into_value(#expr))),
+                    _ => emit_fallback(out),
                 }
             } else {
-                quote!(#cf::value_to_ast(&#server::IntoValue::into_value(#expr)))
+                emit_fallback(out);
             }
         }
-        _ => quote!(#cf::value_to_ast(&#server::IntoValue::into_value(#expr))),
+        _ => emit_fallback(out),
     }
 }
 
@@ -379,11 +516,13 @@ pub(crate) fn push_syn_err(errors: &mut Errors, err: syn::Error) {
     }
 }
 
-/// Emit `Some("desc")` or `None` as a builder call `.description(...)`.
-pub(crate) fn opt_desc_call(desc: Option<&str>) -> TokenStream {
-    match desc {
-        Some(d) => quote!(.description(#d)),
-        None => TokenStream::new(),
+/// Emit `.description("...")` directly into `out` when `desc` is `Some`.
+pub(crate) fn emit_opt_desc(desc: Option<&str>, out: &mut TokenStream) {
+    if let Some(d) = desc {
+        let cs = Span::call_site();
+        emit::punct(out, '.', Spacing::Alone, cs);
+        emit::ident(out, "description", cs);
+        emit::group(out, Delimiter::Parenthesis, cs, |a| emit::str_lit(a, d, cs));
     }
 }
 
@@ -409,10 +548,7 @@ pub(crate) fn parse_rename_rule(
     })
 }
 
-/// Helper to build a `Span`-preserving string literal from an `Ident`.
-pub(crate) fn ident_name_span(ident: &syn::Ident) -> (String, Span) {
-    (
-        crate::names::strip_raw(&ident.to_string()).to_owned(),
-        ident.span(),
-    )
+/// Helper to extract a raw-prefix-stripped identifier name without extra clones.
+pub(crate) fn ident_name(ident: &syn::Ident) -> String {
+    crate::names::strip_raw_owned(ident.to_string())
 }

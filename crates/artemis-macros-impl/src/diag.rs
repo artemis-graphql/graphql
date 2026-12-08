@@ -55,4 +55,12 @@ impl Errors {
             .map(syn::Error::to_compile_error)
             .unwrap_or_default()
     }
+
+    /// Append `compile_error!` invocations directly into `out`, doing nothing
+    /// (and allocating nothing) when there are no errors.
+    pub(crate) fn emit(&self, out: &mut TokenStream) {
+        if let Some(e) = &self.0 {
+            out.extend(e.to_compile_error());
+        }
+    }
 }
