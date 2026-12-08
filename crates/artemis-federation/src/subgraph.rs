@@ -186,23 +186,14 @@ impl SubgraphBuilder {
         self.map_schema_builder(|b| b.scalar_coercer(scalar_name, coercer))
     }
 
-    /// Register an [`EntityResolver`] for entity type `type_name`.
+    /// Register an [`EntityResolver`] (owned, `Arc<R>`, or
+    /// `Arc<dyn EntityResolver>`) for entity type `type_name`.
     pub fn entity_resolver(
         mut self,
         type_name: impl Into<String>,
         resolver: impl EntityResolver + 'static,
     ) -> Self {
         self.entity_resolvers.register(type_name, resolver);
-        self
-    }
-
-    /// Register a shared [`EntityResolver`].
-    pub fn entity_resolver_arc(
-        mut self,
-        type_name: impl Into<String>,
-        resolver: Arc<dyn EntityResolver>,
-    ) -> Self {
-        self.entity_resolvers.register_arc(type_name, resolver);
         self
     }
 

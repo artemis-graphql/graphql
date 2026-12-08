@@ -1,5 +1,5 @@
 //! Server-level integration tests for wrapping instrumentation hooks,
-//! `Request::extensions` forwarding, and `ServerBuilder::instrumentation_arc`.
+//! `Request::extensions` forwarding, and shared `ServerBuilder::instrumentation`.
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -105,7 +105,7 @@ async fn server_forwards_request_extensions_and_runs_wrapping_hooks() {
         })
         .query("forbidden", |_| Ok(Some("secret".to_owned())))
         .subscription("nums", |_| Ok(stream::iter([1_i64, 2])))
-        .instrumentation_arc(persisted)
+        .instrumentation(persisted)
         .instrumentation(TagAndGuard)
         .build()
         .expect("valid server");

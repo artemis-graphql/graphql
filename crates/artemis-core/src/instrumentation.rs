@@ -3050,6 +3050,171 @@ pub trait Instrumentation: Send + Sync {
         _result: Result<&Value, &GraphQLError>,
     ) {
     }
+
+    /// Convert into a shared trait object without double-wrapping an existing
+    /// [`Arc`].
+    #[doc(hidden)]
+    #[inline]
+    fn into_shared(self) -> Arc<dyn Instrumentation>
+    where
+        Self: Sized + 'static,
+    {
+        Arc::new(self)
+    }
+}
+
+macro_rules! forward_instrumentation_arc {
+    () => {
+        #[inline]
+        fn phases(&self) -> InstrumentationPhases {
+            (**self).phases()
+        }
+
+        #[inline]
+        fn validation_cacheability(&self) -> ValidationCacheability {
+            (**self).validation_cacheability()
+        }
+
+        #[inline]
+        fn supplies_documents(&self) -> bool {
+            (**self).supplies_documents()
+        }
+
+        #[inline]
+        fn on_request_start(&self, ctx: &mut RequestContext<'_>) -> RequestAction {
+            (**self).on_request_start(ctx)
+        }
+
+        #[inline]
+        fn on_request_end(
+            &self,
+            ctx: &RequestEndContext<'_>,
+            response: Option<&mut ExecutionResponse>,
+        ) {
+            (**self).on_request_end(ctx, response);
+        }
+
+        #[inline]
+        fn on_request_cancelled(&self, ctx: &RequestEndContext<'_>) {
+            (**self).on_request_cancelled(ctx);
+        }
+
+        #[inline]
+        fn on_parse_start(&self, source: &str) {
+            (**self).on_parse_start(source);
+        }
+
+        #[inline]
+        fn wrap_parse<'a>(&'a self, ctx: ParseContext<'a>, next: NextParse<'a>) -> ParseResult {
+            (**self).wrap_parse(ctx, next)
+        }
+
+        #[inline]
+        fn on_parse_end(&self, errors: &[GraphQLError]) {
+            (**self).on_parse_end(errors);
+        }
+
+        #[inline]
+        fn on_validate_start(&self, schema: &Schema, document: &ast::Document) {
+            (**self).on_validate_start(schema, document);
+        }
+
+        #[inline]
+        fn wrap_validate<'a>(
+            &'a self,
+            ctx: ValidateContext<'a>,
+            next: NextValidate<'a>,
+        ) -> ValidateResult {
+            (**self).wrap_validate(ctx, next)
+        }
+
+        #[inline]
+        fn on_validate_end(
+            &self,
+            schema: &Schema,
+            document: &ast::Document,
+            errors: &mut Vec<GraphQLError>,
+        ) {
+            (**self).on_validate_end(schema, document, errors);
+        }
+
+        #[inline]
+        fn wrap_subscribe<'a>(
+            &'a self,
+            ctx: SubscribeContext<'a>,
+            next: NextSubscribe<'a>,
+        ) -> BoxFuture<'a, Result<EventStream, ExecutionResponse>> {
+            (**self).wrap_subscribe(ctx, next)
+        }
+
+        #[inline]
+        fn on_execute_start(&self, info: &ExecutionInfo<'_>) {
+            (**self).on_execute_start(info);
+        }
+
+        #[inline]
+        fn wrap_execute<'a>(
+            &'a self,
+            ctx: ExecuteContext<'a>,
+            next: NextExecute<'a>,
+        ) -> ExecuteControl<'a> {
+            (**self).wrap_execute(ctx, next)
+        }
+
+        #[inline]
+        fn on_execute_end(&self, info: &ExecutionInfo<'_>, response: &mut ExecutionResponse) {
+            (**self).on_execute_end(info, response);
+        }
+
+        #[inline]
+        fn on_execute_cancelled(&self, info: &ExecutionInfo<'_>) {
+            (**self).on_execute_cancelled(info);
+        }
+
+        #[inline]
+        fn field_wrapper(&self) -> Option<&dyn FieldWrapper> {
+            (**self).field_wrapper()
+        }
+
+        #[inline]
+        fn has_field_callbacks(&self) -> bool {
+            (**self).has_field_callbacks()
+        }
+
+        #[inline]
+        fn on_field_start(
+            &self,
+            ctx: &FieldInstrumentationContext<'_>,
+        ) -> Option<Box<dyn Any + Send>> {
+            (**self).on_field_start(ctx)
+        }
+
+        #[inline]
+        fn on_field_end(
+            &self,
+            ctx: &FieldInstrumentationContext<'_>,
+            state: Option<Box<dyn Any + Send>>,
+            result: Result<&Value, &GraphQLError>,
+        ) {
+            (**self).on_field_end(ctx, state, result);
+        }
+
+        #[inline]
+        fn into_shared(self) -> Arc<dyn Instrumentation>
+        where
+            Self: Sized + 'static,
+        {
+            self
+        }
+    };
+}
+
+impl<T: Instrumentation> Instrumentation for Arc<T> {
+    forward_instrumentation_arc!();
+}
+
+impl Instrumentation for Arc<dyn Instrumentation> {
+    forward_instrumentation_arc!();
 }
 
 // ---------------------------------------------------------------------------
@@ -4069,4 +4234,34 @@ fn solve_fragment_costs(nodes: &[(usize, Vec<(usize, usize)>)]) -> Vec<usize> {
     });
 
     costs
+}
+
+#[cfg(test)]
+mod arc_unwrap_tests {
+    use super::*;
+
+    struct DummyInst;
+    impl Instrumentation for DummyInst {
+        fn phases(&self) -> InstrumentationPhases {
+            InstrumentationPhases::PARSE
+        }
+    }
+
+    #[test]
+    fn instrumentation_into_shared_unwraps_arc_without_double_wrapping() {
+        let concrete = Arc::new(DummyInst);
+        let dyn_arc: Arc<dyn Instrumentation> = Arc::new(DummyInst);
+        let concrete_ptr = Arc::as_ptr(&concrete).cast::<()>();
+        let dyn_ptr = Arc::as_ptr(&dyn_arc).cast::<()>();
+
+        let from_owned = DummyInst.into_shared();
+        let from_concrete = Arc::clone(&concrete).into_shared();
+        let from_dyn = Arc::clone(&dyn_arc).into_shared();
+
+        assert_eq!(from_owned.phases(), InstrumentationPhases::PARSE);
+        assert_eq!(Arc::as_ptr(&from_concrete).cast::<()>(), concrete_ptr);
+        assert_eq!(Arc::as_ptr(&from_dyn).cast::<()>(), dyn_ptr);
+        assert_eq!(Arc::strong_count(&concrete), 2);
+        assert_eq!(Arc::strong_count(&dyn_arc), 2);
+    }
 }

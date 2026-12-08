@@ -147,7 +147,7 @@ fn panicking_server(
             OpenTelemetryInstrumentation::new(provider.tracer("test")).field_spans(FieldSpans::All),
         );
     if let Some(extra) = extra {
-        builder = builder.instrumentation_arc(extra);
+        builder = builder.instrumentation(extra);
     }
     builder.build().expect("valid server")
 }

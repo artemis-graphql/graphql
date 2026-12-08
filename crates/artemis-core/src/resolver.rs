@@ -309,6 +309,64 @@ pub trait FieldResolver: Send + Sync {
     ) -> Result<ResolveFuture<'a>, OrderedMap<String, Value>> {
         Err(arguments)
     }
+
+    /// Convert into a shared trait object without double-wrapping an existing
+    /// [`Arc`].
+    #[doc(hidden)]
+    #[inline]
+    fn into_shared(self) -> Arc<dyn FieldResolver>
+    where
+        Self: Sized + 'static,
+    {
+        Arc::new(self)
+    }
+}
+
+macro_rules! forward_field_resolver_arc {
+    () => {
+        #[inline]
+        fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+            (**self).resolve(ctx)
+        }
+
+        #[inline]
+        fn resolve_detached(&self, ctx: ResolveContext<'_>) -> Option<ResolveFuture<'static>> {
+            (**self).resolve_detached(ctx)
+        }
+
+        #[inline]
+        fn resolve_detached_borrowed<'a>(
+            &'a self,
+            ctx: ResolveContext<'_>,
+        ) -> Option<ResolveFuture<'a>> {
+            (**self).resolve_detached_borrowed(ctx)
+        }
+
+        #[inline]
+        fn resolve_taking_args<'a>(
+            &'a self,
+            ctx: ResolveContext<'a>,
+            arguments: OrderedMap<String, Value>,
+        ) -> Result<ResolveFuture<'a>, OrderedMap<String, Value>> {
+            (**self).resolve_taking_args(ctx, arguments)
+        }
+
+        #[inline]
+        fn into_shared(self) -> Arc<dyn FieldResolver>
+        where
+            Self: Sized + 'static,
+        {
+            self
+        }
+    };
+}
+
+impl<T: FieldResolver> FieldResolver for Arc<T> {
+    forward_field_resolver_arc!();
+}
+
+impl FieldResolver for Arc<dyn FieldResolver> {
+    forward_field_resolver_arc!();
 }
 
 /// Adapter wrapping a synchronous closure returning [`Value`] as a
@@ -488,25 +546,17 @@ impl ResolverRegistry {
         Self::default()
     }
 
-    /// Register a [`FieldResolver`] for `type_name.field_name`.
+    /// Register a [`FieldResolver`] (owned, `Arc<R>`, or `Arc<dyn FieldResolver>`)
+    /// for `type_name.field_name`.
     pub fn register_field(
         &mut self,
         type_name: impl Into<String>,
         field_name: impl Into<String>,
         resolver: impl FieldResolver + 'static,
     ) -> &mut Self {
-        self.register_field_arc(type_name, field_name, Arc::new(resolver))
-    }
-
-    /// Register an `Arc<dyn FieldResolver>` for `type_name.field_name`.
-    pub fn register_field_arc(
-        &mut self,
-        type_name: impl Into<String>,
-        field_name: impl Into<String>,
-        resolver: Arc<dyn FieldResolver>,
-    ) -> &mut Self {
         let type_name = type_name.into();
         let field_name = field_name.into();
+        let resolver = resolver.into_shared();
         if let Some(by_field) = self.fields.get_mut(&type_name) {
             by_field.insert(field_name, resolver);
         } else {
@@ -573,7 +623,8 @@ impl ResolverRegistry {
         self.register_field(type_name, field_name, AsyncScopedResolver(f))
     }
 
-    /// Register a [`SubscriptionResolver`] for the root subscription field
+    /// Register a [`SubscriptionResolver`] (owned, `Arc<R>`, or
+    /// `Arc<dyn SubscriptionResolver>`) for the root subscription field
     /// `type_name.field_name`: it creates the field's source event stream
     /// (spec `ResolveFieldEventStream`). A [`FieldResolver`] registered for
     /// the same field, if any, maps each event to the field's value;
@@ -584,18 +635,9 @@ impl ResolverRegistry {
         field_name: impl Into<String>,
         resolver: impl SubscriptionResolver + 'static,
     ) -> &mut Self {
-        self.register_subscription_arc(type_name, field_name, Arc::new(resolver))
-    }
-
-    /// Register an `Arc<dyn SubscriptionResolver>` for `type_name.field_name`.
-    pub fn register_subscription_arc(
-        &mut self,
-        type_name: impl Into<String>,
-        field_name: impl Into<String>,
-        resolver: Arc<dyn SubscriptionResolver>,
-    ) -> &mut Self {
         let type_name = type_name.into();
         let field_name = field_name.into();
+        let resolver = resolver.into_shared();
         if let Some(by_field) = self.subscriptions.get_mut(&type_name) {
             by_field.insert(field_name, resolver);
         } else {
@@ -647,7 +689,8 @@ impl ResolverRegistry {
         self.subscriptions.get(type_name)?.get(field_name)
     }
 
-    /// Register a [`ListStreamResolver`] for the list field
+    /// Register a [`ListStreamResolver`] (owned, `Arc<R>`, or
+    /// `Arc<dyn ListStreamResolver>`) for the list field
     /// `type_name.field_name` (an async list; see
     /// [`crate::incremental::list_stream`]).
     ///
@@ -660,19 +703,9 @@ impl ResolverRegistry {
         field_name: impl Into<String>,
         resolver: impl ListStreamResolver + 'static,
     ) -> &mut Self {
-        self.register_list_stream_arc(type_name, field_name, Arc::new(resolver))
-    }
-
-    /// Register an `Arc<dyn ListStreamResolver>` for `type_name.field_name`
-    /// (see [`ResolverRegistry::register_list_stream`]).
-    pub fn register_list_stream_arc(
-        &mut self,
-        type_name: impl Into<String>,
-        field_name: impl Into<String>,
-        resolver: Arc<dyn ListStreamResolver>,
-    ) -> &mut Self {
         let type_name = type_name.into();
         let field_name = field_name.into();
+        let resolver = resolver.into_shared();
         self.register_field(
             type_name.clone(),
             field_name.clone(),
@@ -783,5 +816,102 @@ impl ResolverRegistry {
             && self.subscriptions.is_empty()
             && self.types.is_empty()
             && self.list_streams.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod arc_unwrap_tests {
+    use super::*;
+    use crate::incremental::list_stream::ListStreamFuture;
+    use crate::subscription::SubscribeFuture;
+
+    struct DummyResolver;
+    impl FieldResolver for DummyResolver {
+        fn resolve<'a>(&'a self, _ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+            ResolveFuture::ready_value(Ok(Value::Null))
+        }
+    }
+    impl SubscriptionResolver for DummyResolver {
+        fn subscribe<'a>(&'a self, _ctx: ResolveContext<'a>) -> SubscribeFuture<'a> {
+            SubscribeFuture::Ready(Err(FieldError::new("unused")))
+        }
+    }
+    impl ListStreamResolver for DummyResolver {
+        fn resolve_stream<'a>(&'a self, _ctx: ResolveContext<'a>) -> ListStreamFuture<'a> {
+            ListStreamFuture::Ready(Err(FieldError::new("unused")))
+        }
+    }
+
+    #[test]
+    fn register_field_unwraps_arc_without_double_wrapping() {
+        let mut reg = ResolverRegistry::new();
+        let concrete = Arc::new(DummyResolver);
+        let dyn_arc: Arc<dyn FieldResolver> = Arc::new(DummyResolver);
+        let concrete_ptr = Arc::as_ptr(&concrete).cast::<()>();
+        let dyn_ptr = Arc::as_ptr(&dyn_arc).cast::<()>();
+
+        reg.register_field("Query", "owned", DummyResolver)
+            .register_field("Query", "concrete", Arc::clone(&concrete))
+            .register_field("Query", "dyn", Arc::clone(&dyn_arc));
+
+        assert_eq!(
+            Arc::as_ptr(reg.get_field("Query", "concrete").unwrap()).cast::<()>(),
+            concrete_ptr
+        );
+        assert_eq!(
+            Arc::as_ptr(reg.get_field("Query", "dyn").unwrap()).cast::<()>(),
+            dyn_ptr
+        );
+        assert_eq!(Arc::strong_count(&concrete), 2);
+        assert_eq!(Arc::strong_count(&dyn_arc), 2);
+    }
+
+    #[test]
+    fn register_subscription_unwraps_arc_without_double_wrapping() {
+        let mut reg = ResolverRegistry::new();
+        let concrete = Arc::new(DummyResolver);
+        let dyn_arc: Arc<dyn SubscriptionResolver> = Arc::new(DummyResolver);
+        let concrete_ptr = Arc::as_ptr(&concrete).cast::<()>();
+        let dyn_ptr = Arc::as_ptr(&dyn_arc).cast::<()>();
+
+        reg.register_subscription("Subscription", "owned", DummyResolver)
+            .register_subscription("Subscription", "concrete", Arc::clone(&concrete))
+            .register_subscription("Subscription", "dyn", Arc::clone(&dyn_arc));
+
+        assert_eq!(
+            Arc::as_ptr(reg.get_subscription("Subscription", "concrete").unwrap()).cast::<()>(),
+            concrete_ptr
+        );
+        assert_eq!(
+            Arc::as_ptr(reg.get_subscription("Subscription", "dyn").unwrap()).cast::<()>(),
+            dyn_ptr
+        );
+        assert_eq!(Arc::strong_count(&concrete), 2);
+        assert_eq!(Arc::strong_count(&dyn_arc), 2);
+    }
+
+    #[test]
+    fn register_list_stream_unwraps_arc_without_double_wrapping() {
+        let mut reg = ResolverRegistry::new();
+        let concrete = Arc::new(DummyResolver);
+        let dyn_arc: Arc<dyn ListStreamResolver> = Arc::new(DummyResolver);
+        let concrete_ptr = Arc::as_ptr(&concrete).cast::<()>();
+        let dyn_ptr = Arc::as_ptr(&dyn_arc).cast::<()>();
+
+        reg.register_list_stream("Query", "owned", DummyResolver)
+            .register_list_stream("Query", "concrete", Arc::clone(&concrete))
+            .register_list_stream("Query", "dyn", Arc::clone(&dyn_arc));
+
+        assert_eq!(
+            Arc::as_ptr(reg.get_list_stream("Query", "concrete").unwrap()).cast::<()>(),
+            concrete_ptr
+        );
+        assert_eq!(
+            Arc::as_ptr(reg.get_list_stream("Query", "dyn").unwrap()).cast::<()>(),
+            dyn_ptr
+        );
+        // One in local var, one in list_streams, one in CollectListStream fallback.
+        assert_eq!(Arc::strong_count(&concrete), 3);
+        assert_eq!(Arc::strong_count(&dyn_arc), 3);
     }
 }

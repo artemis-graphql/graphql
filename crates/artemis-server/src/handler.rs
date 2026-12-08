@@ -576,7 +576,7 @@ where
             } else {
                 FieldKind::Resolver
             },
-            make: Make::FieldReady(Arc::new(self)),
+            make: Make::FieldReady(self.into_shared()),
         }
     }
 }
@@ -644,7 +644,7 @@ where
     fn into_built(self, _: marker::Token) -> marker::BuiltField {
         marker::BuiltField {
             kind: FieldKind::ListStream,
-            make: Make::ListStreamReady(Arc::new(self)),
+            make: Make::ListStreamReady(self.into_shared()),
         }
     }
 }
@@ -687,7 +687,7 @@ where
 {
     fn into_built(self, _: marker::Token) -> marker::BuiltSubscriber {
         marker::BuiltSubscriber {
-            make: SubscriberMake::Ready(Arc::new(self)),
+            make: SubscriberMake::Ready(self.into_shared()),
         }
     }
 }
@@ -729,7 +729,7 @@ where
 {
     fn into_built(self, _: marker::Token) -> marker::BuiltEntity {
         marker::BuiltEntity {
-            make: EntityMake::Ready(Arc::new(self)),
+            make: EntityMake::Ready(self.into_shared()),
         }
     }
 }

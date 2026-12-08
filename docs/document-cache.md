@@ -15,7 +15,7 @@ paths free of per-field instrumentation overhead.
 
 The cache is enabled on every `Server` with `DocumentCacheConfig::default()`.
 Customize its bounds with `ServerBuilder::document_cache`, share a pre-created
-handle with `ServerBuilder::document_cache_arc`, or turn it off with
+handle with `ServerBuilder::shared_document_cache`, or turn it off with
 `ServerBuilder::document_cache(None)` (leaving an uninstrumented server on its
 zero-cache fast path):
 
@@ -186,6 +186,6 @@ memory bounds and eviction policy:
   `get_by_key` / `insert_by_key`
 
 Persisted-operations and APQ extensions can obtain the server's cache via
-`ServerBuilder::document_cache_arc` (or `Server::document_cache`) and serve
+`ServerBuilder::shared_document_cache` (or `Server::document_cache`) and serve
 validated `Arc<ast::Document>`s directly from `wrap_parse` via
 `ParseResult::validated`.

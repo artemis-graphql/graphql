@@ -124,6 +124,47 @@ impl<'a> ListStreamFuture<'a> {
 pub trait ListStreamResolver: Send + Sync {
     /// Create the item stream for one execution of the field.
     fn resolve_stream<'a>(&'a self, ctx: ResolveContext<'a>) -> ListStreamFuture<'a>;
+
+    /// Convert into a shared trait object without double-wrapping an existing
+    /// [`Arc`].
+    #[doc(hidden)]
+    #[inline]
+    fn into_shared(self) -> Arc<dyn ListStreamResolver>
+    where
+        Self: Sized + 'static,
+    {
+        Arc::new(self)
+    }
+}
+
+impl<T: ListStreamResolver> ListStreamResolver for Arc<T> {
+    #[inline]
+    fn resolve_stream<'a>(&'a self, ctx: ResolveContext<'a>) -> ListStreamFuture<'a> {
+        (**self).resolve_stream(ctx)
+    }
+
+    #[inline]
+    fn into_shared(self) -> Arc<dyn ListStreamResolver>
+    where
+        Self: Sized + 'static,
+    {
+        self
+    }
+}
+
+impl ListStreamResolver for Arc<dyn ListStreamResolver> {
+    #[inline]
+    fn resolve_stream<'a>(&'a self, ctx: ResolveContext<'a>) -> ListStreamFuture<'a> {
+        (**self).resolve_stream(ctx)
+    }
+
+    #[inline]
+    fn into_shared(self) -> Arc<dyn ListStreamResolver>
+    where
+        Self: Sized + 'static,
+    {
+        self
+    }
 }
 
 /// Adapter wrapping a synchronous closure as a [`ListStreamResolver`].

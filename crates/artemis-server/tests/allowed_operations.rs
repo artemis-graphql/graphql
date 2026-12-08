@@ -134,12 +134,12 @@ fn server(bumps: &Arc<AtomicUsize>, p: Persisted, cache: bool, observer: bool) -
             .automatic_persisted_queries(ApqConfig::default()),
         Persisted::CustomStore => {
             let doc = Arc::new(artemis_parser::parse(BUMP).into_result().unwrap());
-            b.trusted_operations(TrustedOperationsConfig::permissive_store_arc(Arc::new(
-                Store(HashMap::from([
+            b.trusted_operations(TrustedOperationsConfig::permissive_store(Arc::new(Store(
+                HashMap::from([
                     ("bump-op", StoredOperation::source(BUMP)),
                     ("bump-validated", StoredOperation::validated(doc)),
-                ])),
-            )))
+                ]),
+            ))))
         }
     };
     if !cache {

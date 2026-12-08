@@ -203,6 +203,47 @@ pub trait OperationStore: Send + Sync {
     ///
     /// Returns `None` if `id` is not registered.
     fn get(&self, id: &str) -> Option<StoredOperation>;
+
+    /// Convert into a shared trait object without double-wrapping an existing
+    /// [`Arc`].
+    #[doc(hidden)]
+    #[inline]
+    fn into_shared(self) -> Arc<dyn OperationStore>
+    where
+        Self: Sized + 'static,
+    {
+        Arc::new(self)
+    }
+}
+
+impl<T: OperationStore> OperationStore for Arc<T> {
+    #[inline]
+    fn get(&self, id: &str) -> Option<StoredOperation> {
+        (**self).get(id)
+    }
+
+    #[inline]
+    fn into_shared(self) -> Arc<dyn OperationStore>
+    where
+        Self: Sized + 'static,
+    {
+        self
+    }
+}
+
+impl OperationStore for Arc<dyn OperationStore> {
+    #[inline]
+    fn get(&self, id: &str) -> Option<StoredOperation> {
+        (**self).get(id)
+    }
+
+    #[inline]
+    fn into_shared(self) -> Arc<dyn OperationStore>
+    where
+        Self: Sized + 'static,
+    {
+        self
+    }
 }
 
 /// One entry in an [`OperationManifest`].
@@ -685,15 +726,11 @@ impl TrustedOperationsConfig {
         }
     }
 
-    /// Strict allow-list mode backed by a custom [`OperationStore`].
+    /// Strict allow-list mode backed by a custom [`OperationStore`] (owned,
+    /// `Arc<S>`, or `Arc<dyn OperationStore>`).
     pub fn allow_list_store(store: impl OperationStore + 'static) -> Self {
-        Self::allow_list_store_arc(Arc::new(store))
-    }
-
-    /// Strict allow-list mode backed by a shared [`OperationStore`].
-    pub fn allow_list_store_arc(store: Arc<dyn OperationStore>) -> Self {
         Self {
-            backend: TrustedStoreBackend::Custom(store),
+            backend: TrustedStoreBackend::Custom(store.into_shared()),
             allow_arbitrary: false,
         }
     }
@@ -707,15 +744,11 @@ impl TrustedOperationsConfig {
         }
     }
 
-    /// Permissive trusted store backed by a custom [`OperationStore`].
+    /// Permissive trusted store backed by a custom [`OperationStore`] (owned,
+    /// `Arc<S>`, or `Arc<dyn OperationStore>`).
     pub fn permissive_store(store: impl OperationStore + 'static) -> Self {
-        Self::permissive_store_arc(Arc::new(store))
-    }
-
-    /// Permissive trusted store backed by a shared [`OperationStore`].
-    pub fn permissive_store_arc(store: Arc<dyn OperationStore>) -> Self {
         Self {
-            backend: TrustedStoreBackend::Custom(store),
+            backend: TrustedStoreBackend::Custom(store.into_shared()),
             allow_arbitrary: true,
         }
     }
@@ -1443,5 +1476,41 @@ impl Instrumentation for PersistedOperations {
             PersistedState::ValidatedHit(_) => {}
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod arc_unwrap_tests {
+    use super::*;
+
+    struct DummyStore;
+    impl OperationStore for DummyStore {
+        fn get(&self, _id: &str) -> Option<StoredOperation> {
+            None
+        }
+    }
+
+    #[test]
+    fn operation_store_constructors_unwrap_arc_without_double_wrapping() {
+        let concrete = Arc::new(DummyStore);
+        let dyn_arc: Arc<dyn OperationStore> = Arc::new(DummyStore);
+        let concrete_ptr = Arc::as_ptr(&concrete).cast::<()>();
+        let dyn_ptr = Arc::as_ptr(&dyn_arc).cast::<()>();
+
+        let cfg_allow = TrustedOperationsConfig::allow_list_store(Arc::clone(&concrete));
+        let cfg_perm = TrustedOperationsConfig::permissive_store(Arc::clone(&dyn_arc));
+        let _cfg_owned = TrustedOperationsConfig::allow_list_store(DummyStore);
+
+        let TrustedStoreBackend::Custom(stored_concrete) = cfg_allow.backend else {
+            panic!("expected custom store");
+        };
+        let TrustedStoreBackend::Custom(stored_dyn) = cfg_perm.backend else {
+            panic!("expected custom store");
+        };
+
+        assert_eq!(Arc::as_ptr(&stored_concrete).cast::<()>(), concrete_ptr);
+        assert_eq!(Arc::as_ptr(&stored_dyn).cast::<()>(), dyn_ptr);
+        assert_eq!(Arc::strong_count(&concrete), 2);
+        assert_eq!(Arc::strong_count(&dyn_arc), 2);
     }
 }
