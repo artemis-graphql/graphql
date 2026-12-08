@@ -114,4 +114,4 @@ pub use types::{
     ScalarType, Schema, TypeDef, TypeRef, UnionType, is_builtin_scalar, is_introspection_type,
 };
 pub use validation::{validate, validate_with_source};
-pub use value::{Value, print_const_value};
+pub use value::{ObjectField, TypedObject, Value, print_const_value};

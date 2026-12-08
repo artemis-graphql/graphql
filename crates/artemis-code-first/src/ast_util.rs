@@ -343,6 +343,16 @@ pub fn value_to_ast(value: &Value) -> AstValue {
                 })
                 .collect(),
         ),
+        Value::Typed(obj) => ValueKind::Object(
+            obj.to_value_object()
+                .iter()
+                .map(|(k, v)| ast::ObjectField {
+                    name: Name::new(k.as_str(), span),
+                    value: value_to_ast(v),
+                    span,
+                })
+                .collect(),
+        ),
     };
     AstValue::new(kind, span)
 }

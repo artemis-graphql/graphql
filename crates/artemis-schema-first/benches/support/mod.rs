@@ -18,7 +18,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use artemis_dataloader::{BatchLoader, DataLoader};
-use artemis_schema_first::{InputObject, resolvers};
+use artemis_schema_first::{InputObject, SimpleObject, resolvers};
 use artemis_server::stream::{Iter, iter};
 use artemis_server::{Error, Request, Response, Server, ServerBuilder, Value};
 
@@ -56,9 +56,24 @@ input ProductFilter {
 }
 "#;
 
+#[derive(SimpleObject, Clone)]
+pub struct Product {
+    pub id: String,
+    pub name: String,
+    pub price: i64,
+    #[graphql(internal)]
+    pub author_id: String,
+}
+
+#[derive(SimpleObject, Clone)]
+pub struct Author {
+    pub id: String,
+    pub name: String,
+}
+
 /// The in-memory store.
 pub struct Store {
-    products: Vec<Value>,
+    products: Vec<Product>,
 }
 
 impl Store {
@@ -66,38 +81,27 @@ impl Store {
         let products = (0..n)
             .map(|i| {
                 let i = i64::try_from(i).unwrap();
-                Value::object([
-                    ("id", Value::from(format!("p{i}"))),
-                    ("name", Value::from(format!("Product {i}"))),
-                    ("price", Value::Int(i * 7 % 100)),
-                    ("authorId", Value::from(format!("a{}", i % 8))),
-                ])
+                Product {
+                    id: format!("p{i}"),
+                    name: format!("Product {i}"),
+                    price: i * 7 % 100,
+                    author_id: format!("a{}", i % 8),
+                }
             })
             .collect();
         Arc::new(Self { products })
     }
 
-    fn get(&self, id: &str) -> Option<&Value> {
-        self.products.iter().find(|p| {
-            p.as_object()
-                .and_then(|o| o.get("id"))
-                .and_then(Value::as_str)
-                == Some(id)
-        })
+    fn get(&self, id: &str) -> Option<&Product> {
+        self.products.iter().find(|p| p.id == id)
     }
 
-    fn list(&self, first: usize, min_price: Option<i64>, contains: Option<&str>) -> Vec<Value> {
+    fn list(&self, first: usize, min_price: Option<i64>, contains: Option<&str>) -> Vec<Product> {
         self.products
             .iter()
             .filter(|p| {
-                let o = p.as_object().unwrap();
-                min_price.is_none_or(|m| o.get("price").and_then(Value::as_i64).unwrap_or(0) >= m)
-                    && contains.is_none_or(|c| {
-                        o.get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .contains(c)
-                    })
+                min_price.is_none_or(|m| p.price >= m)
+                    && contains.is_none_or(|c| p.name.contains(c))
             })
             .take(first)
             .cloned()
@@ -113,20 +117,20 @@ pub struct AuthorLoader;
 
 impl BatchLoader for AuthorLoader {
     type Key = String;
-    type Value = Value;
+    type Value = Author;
     type Error = Infallible;
 
     fn load(
         &self,
         ids: &[String],
-    ) -> impl Future<Output = Result<HashMap<String, Value>, Infallible>> + Send {
+    ) -> impl Future<Output = Result<HashMap<String, Author>, Infallible>> + Send {
         let found = ids
             .iter()
             .map(|id| {
-                let author = Value::object([
-                    ("id", Value::from(id.as_str())),
-                    ("name", Value::from(format!("Author {id}"))),
-                ]);
+                let author = Author {
+                    id: id.clone(),
+                    name: format!("Author {id}"),
+                };
                 (id.clone(), author)
             })
             .collect();
@@ -139,13 +143,13 @@ pub struct ProductLoader(pub Arc<Store>);
 
 impl BatchLoader for ProductLoader {
     type Key = String;
-    type Value = Value;
+    type Value = Product;
     type Error = Infallible;
 
     fn load(
         &self,
         ids: &[String],
-    ) -> impl Future<Output = Result<HashMap<String, Value>, Infallible>> + Send {
+    ) -> impl Future<Output = Result<HashMap<String, Product>, Infallible>> + Send {
         let found = ids
             .iter()
             .filter_map(|id| self.0.get(id).map(|p| (id.clone(), p.clone())))
@@ -197,13 +201,12 @@ pub fn hand_written(store: &Arc<Store>) -> Server {
             Ok(ctx.data_opt::<Viewer>().map(|v| v.0.clone()))
         })
         .resolver("Product", "label", |ctx| {
-            let name = ctx.parent_field::<String>("name")?;
-            let price = ctx.parent_field::<i64>("price")?;
-            Ok(label(&name, price))
+            let p = ctx.parent::<Product>()?;
+            Ok(label(&p.name, p.price))
         })
         .resolver("Product", "author", |ctx| {
             let loader = ctx.loader::<AuthorLoader>()?;
-            let id = ctx.parent_field::<String>("authorId")?;
+            let id = ctx.parent::<Product>()?.author_id.clone();
             Ok(async move {
                 loader
                     .load(id.clone())
@@ -218,7 +221,7 @@ pub fn hand_written(store: &Arc<Store>) -> Server {
         })
         .resolver("Product", "related", |ctx| {
             let first = ctx.arg::<Option<usize>>("first")?.unwrap_or(3);
-            let price = ctx.parent_field::<i64>("price")?;
+            let price = ctx.parent::<Product>()?.price;
             let store = ctx.data_arc::<Store>()?;
             Ok(async move { Ok(iter(store.list(first, Some(price), None))) })
         })
@@ -245,7 +248,7 @@ impl MacroResolvers {
     async fn product(
         id: String,
         loader: DataLoader<ProductLoader>,
-    ) -> Result<Option<Value>, Error> {
+    ) -> Result<Option<Product>, Error> {
         Ok(loader.load(id).await?)
     }
 
@@ -254,7 +257,7 @@ impl MacroResolvers {
         first: Option<usize>,
         filter: Option<ProductFilter>,
         #[data] store: &Store,
-    ) -> Vec<Value> {
+    ) -> Vec<Product> {
         let (min_price, contains) = filter.map_or((None, None), |f| (f.min_price, f.name_contains));
         store.list(first.unwrap_or(10), min_price, contains.as_deref())
     }
@@ -265,36 +268,36 @@ impl MacroResolvers {
     }
 
     #[resolver(Product)]
-    fn label(#[parent("name")] name: String, #[parent("price")] price: i64) -> String {
-        label(&name, price)
+    fn label(#[parent] product: &Product) -> String {
+        label(&product.name, product.price)
     }
 
     #[resolver(Product)]
     async fn author(
-        #[parent("authorId")] id: String,
+        #[parent] product: &Product,
         loader: DataLoader<AuthorLoader>,
-    ) -> Result<Value, Error> {
+    ) -> Result<Author, Error> {
         loader
-            .load(id.clone())
+            .load(product.author_id.clone())
             .await?
-            .ok_or_else(|| Error::internal_message(format!("no author {id}")))
+            .ok_or_else(|| Error::internal_message(format!("no author {}", product.author_id)))
     }
 
     #[query(stream)]
     fn product_stream(
         first: Option<usize>,
         #[data] store: &Store,
-    ) -> Iter<std::vec::IntoIter<Value>> {
+    ) -> Iter<std::vec::IntoIter<Product>> {
         iter(store.list(first.unwrap_or(10), None, None))
     }
 
     #[resolver(Product, stream)]
     async fn related(
         first: Option<usize>,
-        #[parent("price")] price: i64,
+        #[parent] product: &Product,
         #[data] store: Arc<Store>,
-    ) -> Iter<std::vec::IntoIter<Value>> {
-        iter(store.list(first.unwrap_or(3), Some(price), None))
+    ) -> Iter<std::vec::IntoIter<Product>> {
+        iter(store.list(first.unwrap_or(3), Some(product.price), None))
     }
 }
 

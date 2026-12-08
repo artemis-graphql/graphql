@@ -117,18 +117,6 @@ struct Book {
     internal_note: String,
 }
 
-impl artemis_server::FromValue for Book {
-    fn from_value(value: &Value) -> artemis_server::Result<Self> {
-        let obj = artemis_server::input_object(value, "Book")?;
-        Ok(Self {
-            id: artemis_server::input_field(obj, "Book", "id")?,
-            title: artemis_server::input_field(obj, "Book", "title")?,
-            author_id: artemis_server::input_field(obj, "Book", "authorId")?,
-            internal_note: String::new(),
-        })
-    }
-}
-
 #[derive(SimpleObject, Debug, Clone)]
 struct Author {
     id: Id,
@@ -137,14 +125,14 @@ struct Author {
 
 #[object(complex)]
 impl Book {
-    /// Resolved via parent field without deserializing the whole struct.
+    /// Reads the `#[graphql(internal)]` field directly from `&self` without deserializing.
     fn author_name(&self) -> String {
         format!("Author #{}", self.author_id)
     }
 
     #[deprecated(note = "use authorName")]
-    fn legacy_author(#[parent("authorId")] id: i64) -> String {
-        format!("Legacy #{id}")
+    fn legacy_author(#[parent] book: &Book) -> String {
+        format!("Legacy #{}", book.author_id)
     }
 }
 

@@ -4,8 +4,12 @@
 
 use std::borrow::Cow;
 use std::marker::PhantomData;
+use std::sync::Arc;
 
-use artemis_server::{Error, FromValue, IntoResolveOutput, IntoValue, Value, WithLocal};
+use artemis_server::{
+    AsFieldValue, Error, FromValue, IntoResolveOutput, IntoValue, ObjectField, TakeFieldValue,
+    TypedObject, Value, WithLocal,
+};
 
 use crate::ast_util::TypeRef;
 use crate::registry::TypeRegistry;
@@ -222,6 +226,20 @@ impl<T: ExternalType> IntoValue for External<T> {
     }
 }
 
+impl<T: ExternalType> AsFieldValue for External<T> {
+    #[inline]
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Value(&self.0)
+    }
+}
+
+impl<T: ExternalType> TakeFieldValue for External<T> {
+    #[inline]
+    fn take_field_value(&mut self) -> Value {
+        std::mem::replace(&mut self.0, Value::Null)
+    }
+}
+
 impl<T: ExternalType> GraphQLType for External<T> {
     fn type_name() -> Cow<'static, str> {
         Cow::Borrowed(T::NAME)
@@ -351,6 +369,22 @@ impl<T: GraphQLType> GraphQLType for Box<T> {
 
 impl<T: OutputType> OutputType for Box<T> where Box<T>: IntoValue {}
 impl<T: InputType> InputType for Box<T> where Box<T>: FromValue {}
+
+impl<T: GraphQLType> GraphQLType for Arc<T> {
+    fn type_name() -> Cow<'static, str> {
+        T::type_name()
+    }
+
+    fn type_ref() -> TypeRef {
+        T::type_ref()
+    }
+
+    fn register(registry: &mut TypeRegistry) {
+        T::register(registry);
+    }
+}
+
+impl<T: OutputType + TypedObject + 'static> OutputType for Arc<T> {}
 
 impl<T: GraphQLType> GraphQLType for WithLocal<T> {
     fn type_name() -> Cow<'static, str> {

@@ -13,7 +13,7 @@
 //! | `#[local] x: &T` / `Option<&T>` / `Arc<T>` / `Option<Arc<T>>` / `T` / `Option<T>` | subtree local context | `ctx.local` / `local_opt` / `local_arc` / `.cloned()` |
 //! | `local: &LocalContext` / `LocalContext` (with or without `#[local]`) | the local context map | `ctx.local_context()` / `.clone()` |
 //! | `x: DataLoader<L>`, `#[loader("name")]` | this request's dataloader | `ctx.loader::<L>()` |
-//! | `#[parent] p: T`, `#[parent("field")] f: T` | the parent value / one of its fields | `T::from_value(ctx.parent_value())` / `ctx.parent_field` |
+//! | `#[parent] p: &T` / `Arc<T>` / `T` / `&Value` / `Value`, `#[parent("field")] f: T` | the typed parent / raw parent value / one of its fields | `ctx.parent` / `parent_arc` / `parent_value` / `parent_field` |
 //! | `ctx: &Ctx<'_>` / `Ctx<'_>`, `ctx: EntityCtx<'_>` | the context itself | — |
 //! | `rep: Representation`, `reps: Vec<Representation>` | the raw representation(s) | — |
 
@@ -269,8 +269,9 @@ pub(crate) struct Func<'a> {
     pub(crate) ident: &'a Ident,
     pub(crate) is_async: bool,
     pub(crate) receiver: bool,
-    /// When `true`, `&self` is deserialized from `ctx.parent_value()` via `FromValue`
-    /// (used by `artemis-code-first`'s `#[object(complex)]` on `SimpleObject`s).
+    /// When `true`, `&self` is borrowed (sync) or `Arc`-cloned (async) from
+    /// `ctx.parent::<Self>()` / `ctx.parent_arc::<Self>()` (used by
+    /// `artemis-code-first`'s `#[object(complex)]` on `SimpleObject`s).
     pub(crate) parent_receiver: bool,
     pub(crate) params: Vec<Param<'a>>,
     pub(crate) output: Output<'a>,
@@ -820,7 +821,10 @@ fn role<'a>(
                         return None;
                     }
                     let field = errors.take(args.name("#[parent]"))?;
-                    if is_async && unwrap_ref(ty).is_some() {
+                    if is_async
+                        && let Some(inner) = unwrap_ref(ty)
+                        && (field.is_some() || is_named(inner, "Value"))
+                    {
                         errors.spanned(ty, format!("{borrow_hint}: take an owned value"));
                         return None;
                     }
@@ -1023,6 +1027,19 @@ enum ParamKind {
     Local { fallible: bool },
 }
 
+/// Whether `p` is `#[parent] p: &T` where `T` is a typed parent (not `&Value`).
+fn is_typed_parent_ref<'a>(p: &'a Param<'a>) -> Option<&'a Type> {
+    if !matches!(p.role, Role::Parent { field: None }) {
+        return None;
+    }
+    let inner = unwrap_ref(p.ty)?;
+    if is_named(inner, "Value") {
+        None
+    } else {
+        Some(inner)
+    }
+}
+
 fn param_kind(p: &Param<'_>) -> ParamKind {
     match &p.role {
         Role::Ctx { .. }
@@ -1035,7 +1052,10 @@ fn param_kind(p: &Param<'_>) -> ParamKind {
             ParamKind::Local { fallible: false }
         }
         Role::LocalContext { .. } => ParamKind::Local { fallible: false },
-        Role::Parent { field: None } if unwrap_ref(p.ty).is_some() || is_named(p.ty, "Value") => {
+        Role::Parent { field: None }
+            if unwrap_ref(p.ty).is_some_and(|inner| is_named(inner, "Value"))
+                || is_named(p.ty, "Value") =>
+        {
             ParamKind::Local { fallible: false }
         }
         _ => ParamKind::Local { fallible: true },
@@ -1139,7 +1159,14 @@ fn emit_input_field(
 }
 
 #[allow(clippy::too_many_lines)]
-fn emit_extraction_expr(g: &Gen<'_>, p: &Param<'_>, ctx: &str, rep: &str, out: &mut TokenStream) {
+fn emit_extraction_expr(
+    g: &Gen<'_>,
+    f_is_async: bool,
+    p: &Param<'_>,
+    ctx: &str,
+    rep: &str,
+    out: &mut TokenStream,
+) {
     let krate = g.krate;
     let empty = g.empty;
     let ty = p.ty;
@@ -1312,11 +1339,17 @@ fn emit_extraction_expr(g: &Gen<'_>, p: &Param<'_>, ctx: &str, rep: &str, out: &
         }
         Role::Parent { field: None } => {
             let cs = Span::call_site();
-            if unwrap_ref(ty).is_some() {
-                emit::ident(out, ctx, cs);
-                emit::punct(out, '.', Spacing::Alone, cs);
-                emit::ident(out, "parent_value", cs);
-                emit::empty_parens(out, empty, cs);
+            if let Some(inner) = unwrap_ref(ty) {
+                if is_named(inner, "Value") {
+                    emit::ident(out, ctx, cs);
+                    emit::punct(out, '.', Spacing::Alone, cs);
+                    emit::ident(out, "parent_value", cs);
+                    emit::empty_parens(out, empty, cs);
+                } else if f_is_async {
+                    emit_method_turbo1_empty(out, ctx, "parent_arc", inner, empty, span);
+                } else {
+                    emit_method_turbo1_empty(out, ctx, "parent", inner, empty, span);
+                }
             } else if is_named(ty, "Value") {
                 emit::path(out, &["core", "clone", "Clone", "clone"], cs);
                 emit::group(out, Delimiter::Parenthesis, cs, |a| {
@@ -1325,21 +1358,44 @@ fn emit_extraction_expr(g: &Gen<'_>, p: &Param<'_>, ctx: &str, rep: &str, out: &
                     emit::ident(a, "parent_value", cs);
                     emit::empty_parens(a, empty, cs);
                 });
+            } else if let Some(inner) = unwrap_named(ty, "Arc") {
+                emit_method_turbo1_empty(out, ctx, "parent_arc", inner, empty, span);
             } else {
-                emit::punct(out, '<', Spacing::Alone, span);
-                ty.to_tokens(out);
-                emit::ident(out, "as", span);
-                krate.emit(out, span);
-                emit::colon2(out, span);
-                emit::ident(out, "FromValue", span);
-                emit::punct(out, '>', Spacing::Alone, span);
-                emit::colon2(out, span);
-                emit::ident(out, "from_value", span);
-                emit::group(out, Delimiter::Parenthesis, span, |a| {
-                    emit::ident(a, ctx, span);
-                    emit::punct(a, '.', Spacing::Alone, span);
-                    emit::ident(a, "parent_value", span);
-                    emit::empty_parens(a, empty, span);
+                // Owned typed parent (`T: TypedObject + Clone`) or `T: FromValue`.
+                emit::group(out, Delimiter::Brace, span, |blk| {
+                    emit::ident(blk, "use", cs);
+                    krate.emit(blk, cs);
+                    emit::colon2(blk, cs);
+                    emit::ident(blk, "__private", cs);
+                    emit::colon2(blk, cs);
+                    emit::group(blk, Delimiter::Brace, cs, |u| {
+                        emit::ident(u, "ParentOwnedTier1", cs);
+                        emit::ident(u, "as", cs);
+                        emit::ident(u, "_", cs);
+                        emit::punct(u, ',', Spacing::Alone, cs);
+                        emit::ident(u, "ParentOwnedTier2", cs);
+                        emit::ident(u, "as", cs);
+                        emit::ident(u, "_", cs);
+                    });
+                    emit::punct(blk, ';', Spacing::Alone, cs);
+                    krate.emit(blk, span);
+                    emit::colon2(blk, span);
+                    emit::ident(blk, "__private", span);
+                    emit::colon2(blk, span);
+                    emit::ident(blk, "ParentOwned1", span);
+                    emit::colon2(blk, span);
+                    emit::punct(blk, '<', Spacing::Alone, span);
+                    ty.to_tokens(blk);
+                    emit::punct(blk, '>', Spacing::Alone, span);
+                    emit::colon2(blk, span);
+                    emit::ident(blk, "new", span);
+                    emit::empty_parens(blk, empty, span);
+                    emit::punct(blk, '.', Spacing::Alone, span);
+                    emit::ident(blk, "__artemis_parent_owned", span);
+                    emit::group(blk, Delimiter::Parenthesis, span, |a| {
+                        emit::punct(a, '&', Spacing::Alone, span);
+                        emit::ident(a, ctx, span);
+                    });
                 });
             }
         }
@@ -1360,25 +1416,17 @@ fn emit_pre(
 ) {
     let cs = Span::call_site();
     if f.parent_receiver {
-        let krate = g.krate;
         emit::ident(out, "let", cs);
         emit::ident(out, "__artemis_this", cs);
         emit::punct(out, '=', Spacing::Alone, cs);
+        emit::ident(out, ctx, cs);
+        emit::punct(out, '.', Spacing::Alone, cs);
+        emit::ident(out, if f.is_async { "parent_arc" } else { "parent" }, cs);
+        emit::colon2(out, cs);
         emit::punct(out, '<', Spacing::Alone, cs);
         emit::ident(out, "Self", cs);
-        emit::ident(out, "as", cs);
-        krate.emit(out, cs);
-        emit::colon2(out, cs);
-        emit::ident(out, "FromValue", cs);
         emit::punct(out, '>', Spacing::Alone, cs);
-        emit::colon2(out, cs);
-        emit::ident(out, "from_value", cs);
-        emit::group(out, Delimiter::Parenthesis, cs, |a| {
-            emit::ident(a, ctx, cs);
-            emit::punct(a, '.', Spacing::Alone, cs);
-            emit::ident(a, "parent_value", cs);
-            emit::empty_parens(a, g.empty, cs);
-        });
+        emit::empty_parens(out, g.empty, cs);
         if !defer_errors {
             emit::punct(out, '?', Spacing::Alone, cs);
         }
@@ -1391,7 +1439,7 @@ fn emit_pre(
         emit::ident(out, "let", cs);
         emit_local(out, i, cs);
         emit::punct(out, '=', Spacing::Alone, cs);
-        emit_extraction_expr(g, p, ctx, rep, out);
+        emit_extraction_expr(g, f.is_async, p, ctx, rep, out);
         if fallible && !defer_errors {
             emit::punct(out, '?', Spacing::Alone, cs);
         }
@@ -1433,8 +1481,11 @@ fn emit_call(
     g.callee.to_tokens(out);
     emit::group(out, Delimiter::Parenthesis, cs, |args| {
         let mut first = true;
-        if f.receiver || f.parent_receiver {
+        if f.receiver || (f.parent_receiver && f.is_async) {
             emit::punct(args, '&', Spacing::Alone, cs);
+            emit::ident(args, "__artemis_this", cs);
+            first = false;
+        } else if f.parent_receiver {
             emit::ident(args, "__artemis_this", cs);
             first = false;
         }
@@ -1458,10 +1509,14 @@ fn emit_call(
                 }
                 Role::Representations => emit::ident(args, rep, cs),
                 _ if inline_extractions => {
-                    emit_extraction_expr(g, p, ctx, rep, args);
+                    emit_extraction_expr(g, f.is_async, p, ctx, rep, args);
                     if matches!(param_kind(p), ParamKind::Local { fallible: true }) {
                         emit::punct(args, '?', Spacing::Alone, cs);
                     }
+                }
+                _ if f.is_async && is_typed_parent_ref(p).is_some() => {
+                    emit::punct(args, '&', Spacing::Alone, cs);
+                    emit_local(args, i, cs);
                 }
                 _ => emit_local(args, i, cs),
             }
@@ -1533,7 +1588,7 @@ fn emit_pre_collapsed(g: &Gen<'_>, f: &Func<'_>, ctx: &str, rep: &str, out: &mut
             emit::ident(out, "let", cs);
             emit_local(out, i, cs);
             emit::punct(out, '=', Spacing::Alone, cs);
-            emit_extraction_expr(g, p, ctx, rep, out);
+            emit_extraction_expr(g, f.is_async, p, ctx, rep, out);
             emit::punct(out, ';', Spacing::Alone, cs);
         }
     }
@@ -1558,27 +1613,20 @@ fn emit_pre_collapsed(g: &Gen<'_>, f: &Func<'_>, ctx: &str, rep: &str, out: &mut
             emit::group(blk, Delimiter::Parenthesis, cs, |ok| {
                 emit::group(ok, Delimiter::Parenthesis, cs, |tup| {
                     if f.parent_receiver {
+                        emit::ident(tup, ctx, cs);
+                        emit::punct(tup, '.', Spacing::Alone, cs);
+                        emit::ident(tup, if f.is_async { "parent_arc" } else { "parent" }, cs);
+                        emit::colon2(tup, cs);
                         emit::punct(tup, '<', Spacing::Alone, cs);
                         emit::ident(tup, "Self", cs);
-                        emit::ident(tup, "as", cs);
-                        krate.emit(tup, cs);
-                        emit::colon2(tup, cs);
-                        emit::ident(tup, "FromValue", cs);
                         emit::punct(tup, '>', Spacing::Alone, cs);
-                        emit::colon2(tup, cs);
-                        emit::ident(tup, "from_value", cs);
-                        emit::group(tup, Delimiter::Parenthesis, cs, |a| {
-                            emit::ident(a, ctx, cs);
-                            emit::punct(a, '.', Spacing::Alone, cs);
-                            emit::ident(a, "parent_value", cs);
-                            emit::empty_parens(a, g.empty, cs);
-                        });
+                        emit::empty_parens(tup, g.empty, cs);
                         emit::punct(tup, '?', Spacing::Alone, cs);
                         emit::punct(tup, ',', Spacing::Alone, cs);
                     }
                     for p in &f.params {
                         if matches!(param_kind(p), ParamKind::Local { fallible: true }) {
-                            emit_extraction_expr(g, p, ctx, rep, tup);
+                            emit_extraction_expr(g, f.is_async, p, ctx, rep, tup);
                             emit::punct(tup, '?', Spacing::Alone, cs);
                             emit::punct(tup, ',', Spacing::Alone, cs);
                         }
@@ -1615,7 +1663,9 @@ fn emit_post_collapsed(f: &Func<'_>, out: &mut TokenStream) {
 /// Emit the body of a resolver or single-entity closure (sync or async).
 fn emit_closure_body(g: &Gen<'_>, f: &Func<'_>, ctx: &str, rep: &str, body: &mut TokenStream) {
     let cs = Span::call_site();
-    let direct_async = f.is_async && !f.receiver && !f.parent_receiver;
+    let has_async_parent_ref =
+        f.is_async && f.params.iter().any(|p| is_typed_parent_ref(p).is_some());
+    let direct_async = f.is_async && !f.receiver && !f.parent_receiver && !has_async_parent_ref;
     let inline = (!f.is_async || direct_async) && !f.moves_ctx_or_rep() && !f.parent_receiver;
     if !inline {
         emit_pre(g, f, ctx, rep, false, body);
@@ -2318,7 +2368,7 @@ mod tests {
             "loader" if t == "DL" => "Loader",
             "loader" => "err",
             "parent" => {
-                if is_entity_site(s) || (is_async && is_ref(t)) {
+                if is_entity_site(s) {
                     "err"
                 } else if is_ref(t) {
                     "ParentRef"

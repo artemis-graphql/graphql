@@ -78,8 +78,11 @@ Tester::new(server)
     .assert_data(r#"{"books":[{"id":"1","title":"Dune","byline":"Dune by Frank Herbert"}]}"#);
 ```
 
-- **`SimpleObject`** derives `IntoValue`, `GraphQLType`, `OutputType`, and
-  (when no field is `#[graphql(skip)]`) `FromValue`. Add `#[graphql(complex)]`
+- **`SimpleObject`** derives `TypedObject`, `IntoValue`, `AsFieldValue`,
+  `GraphQLType`, and `OutputType`. The executor carries the struct directly as
+  `Value::Typed` (no `Value::Object` round-trip), so `#[graphql(internal)]`
+  and `#[graphql(skip)]` fields can be arbitrary `Send + Sync + 'static` Rust
+  types and never appear in GraphQL responses. Add `#[graphql(complex)]`
   and an `#[object(complex)] impl Type` block for computed fields and
   federation `#[entity]` resolvers.
 - **`#[object]`** turns an inherent `impl` block into a GraphQL object type

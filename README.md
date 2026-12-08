@@ -43,6 +43,7 @@ Artemis is not on crates.io. Depend on the repository by path or git:
 ```toml
 [dependencies]
 artemis-server = { git = "https://github.com/artemis-graphql/graphql" }
+artemis-schema-first = { git = "https://github.com/artemis-graphql/graphql" }
 artemis-axum = { git = "https://github.com/artemis-graphql/graphql" }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
@@ -51,11 +52,18 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
 artemis-test = { git = "https://github.com/artemis-graphql/graphql" }
 ```
 
-A schema, its resolvers, and a test:
+A schema, a typed domain struct, its resolver, and a test:
 
 ```rust
-use artemis_server::{Server, Value};
+use artemis_schema_first::SimpleObject;
+use artemis_server::Server;
 use artemis_test::Tester;
+
+#[derive(SimpleObject)]
+struct Book {
+    id: String,
+    title: String,
+}
 
 fn server() -> Server {
     Server::builder()
@@ -65,7 +73,7 @@ fn server() -> Server {
         "#)
         .query("book", |ctx| {
             let id: String = ctx.arg("id")?;
-            Ok((id == "1").then(|| Value::object([("id", Value::from(id)), ("title", Value::from("Dune"))])))
+            Ok((id == "1").then(|| Book { id, title: "Dune".into() }))
         })
         .build()
         .expect("every registration matches the schema")
@@ -104,11 +112,14 @@ All four generate the same `ServerBuilder` calls, so they can be mixed
 check that all four answer every request identically.
 
 1. **The runtime API.** Closures registered with `ServerBuilder` (`query`,
-   `resolver`, `entity_loader`, …). Checked against the SDL at startup.
+   `resolver`, `entity_loader`, …), returning typed `SimpleObject` structs
+   (or dynamic `Value`s) and reading typed parents via `ctx.parent::<T>()`.
+   Checked against the SDL at startup.
 2. **Schema-first macros (`artemis-schema-first`).** `#[resolvers]` on an
-   `impl` block with typed arguments, and derives for input objects, enums
-   and scalars. Checked at compile time when `[package.metadata.artemis]
-   schema` points at the SDL.
+   `impl` block with typed arguments and typed parents (`#[parent] p: &T`),
+   and derives for output objects (`SimpleObject`), input objects
+   (`InputObject`), enums (`Enum`) and scalars (`Scalar`). Checked at compile
+   time when `[package.metadata.artemis] schema` points at the SDL.
 3. **Code generation (`artemis-codegenerator`).** `build.rs` generates
    types and one resolver trait per type from SDL, so a missing or mistyped
    resolver does not compile.

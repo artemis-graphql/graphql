@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 
-use artemis_schema_first::{Enum, InputObject, Scalar, entity, resolvers};
+use artemis_schema_first::{Enum, InputObject, Scalar, SimpleObject, entity, resolvers};
 use artemis_server::{Error, Request, Server, Value};
 
 const SCHEMA: &str = include_str!("fixtures/library.graphql");
@@ -46,17 +46,36 @@ struct BookInput {
 #[graphql(schema = "tests/fixtures/library.graphql")]
 struct DateTime(i64);
 
+#[derive(SimpleObject, Clone)]
+#[graphql(schema = "tests/fixtures/library.graphql", resolvers = "author")]
+struct Book {
+    id: String,
+    title: String,
+    genre: Genre,
+    published: Option<DateTime>,
+    #[graphql(internal)]
+    author_id: String,
+}
+
+#[derive(SimpleObject, Clone)]
+#[graphql(schema = "tests/fixtures/library.graphql")]
+struct Author {
+    id: String,
+    name: String,
+}
+
 struct Shelf {
     books: Vec<(String, String, Genre)>,
 }
 
-fn book_value(id: &str, title: &str, genre: Genre) -> Value {
-    Value::object([
-        ("id", Value::from(id)),
-        ("title", Value::from(title)),
-        ("genre", artemis_server::IntoValue::into_value(genre)),
-        ("authorId", Value::from("a1")),
-    ])
+fn make_book(id: &str, title: &str, genre: Genre) -> Book {
+    Book {
+        id: id.to_owned(),
+        title: title.to_owned(),
+        genre,
+        published: None,
+        author_id: "a1".to_owned(),
+    }
 }
 
 struct Library;
@@ -64,12 +83,12 @@ struct Library;
 #[resolvers(schema = "tests/fixtures/library.graphql")]
 impl Library {
     #[query]
-    fn book(id: String, #[data] shelf: &Shelf) -> Option<Value> {
+    fn book(id: String, #[data] shelf: &Shelf) -> Option<Book> {
         shelf
             .books
             .iter()
             .find(|(i, ..)| *i == id)
-            .map(|(i, t, g)| book_value(i, t, *g))
+            .map(|(i, t, g)| make_book(i, t, *g))
     }
 
     #[query]
@@ -78,7 +97,7 @@ impl Library {
         genre: Option<Genre>,
         filter: Option<BookFilter>,
         #[data] shelf: Arc<Shelf>,
-    ) -> Result<Vec<Value>, Error> {
+    ) -> Result<Vec<Book>, Error> {
         let limit = filter.as_ref().map_or(first, |f| f.limit.min(first));
         let contains = filter.and_then(|f| f.title_contains);
         Ok(shelf
@@ -89,7 +108,7 @@ impl Library {
                     && contains.as_ref().is_none_or(|c| t.contains(c.as_str()))
             })
             .take(usize::try_from(limit).unwrap_or(0))
-            .map(|(i, t, g)| book_value(i, t, *g))
+            .map(|(i, t, g)| make_book(i, t, *g))
             .collect())
     }
 
@@ -109,29 +128,34 @@ impl Library {
     }
 
     #[mutation]
-    fn add_book(input: BookInput) -> Value {
-        let mut book = book_value("new", &input.title, input.genre);
-        if let (Value::Object(map), Some(p)) = (&mut book, input.published) {
-            map.insert("published".to_owned(), Value::Int(p.0));
-        }
+    fn add_book(input: BookInput) -> Book {
         assert!(input.pages > 0);
-        book
+        Book {
+            published: input.published,
+            ..make_book("new", &input.title, input.genre)
+        }
     }
 
     #[resolver(Book)]
-    fn author(#[parent("authorId")] id: String) -> Value {
-        Value::object([("id", Value::from(id)), ("name", Value::from("Frank"))])
+    fn author(#[parent] book: &Book) -> Author {
+        Author {
+            id: book.author_id.clone(),
+            name: "Frank".into(),
+        }
     }
 
     #[entity(Book)]
-    fn book_ref(id: String, #[data] shelf: &Shelf) -> Option<Value> {
+    fn book_ref(id: String, #[data] shelf: &Shelf) -> Option<Book> {
         Self::book(id, shelf)
     }
 }
 
 #[entity(Author, schema = "tests/fixtures/library.graphql")]
-fn author_ref(id: String) -> Value {
-    Value::object([("id", Value::from(id)), ("name", Value::from("Ursula"))])
+fn author_ref(id: String) -> Author {
+    Author {
+        id,
+        name: "Ursula".into(),
+    }
 }
 
 #[derive(Clone)]
@@ -139,16 +163,16 @@ struct BookLoader;
 
 impl artemis_dataloader::BatchLoader for BookLoader {
     type Key = String;
-    type Value = Value;
+    type Value = Book;
     type Error = std::convert::Infallible;
 
     async fn load(
         &self,
         keys: &[String],
-    ) -> Result<std::collections::HashMap<String, Value>, Self::Error> {
+    ) -> Result<std::collections::HashMap<String, Book>, Self::Error> {
         Ok(keys
             .iter()
-            .map(|id| (id.clone(), book_value(id, "Loaded", Genre::ScienceFiction)))
+            .map(|id| (id.clone(), make_book(id, "Loaded", Genre::ScienceFiction)))
             .collect())
     }
 }
@@ -164,9 +188,12 @@ struct CheckedEntities;
 #[entity(Book, key = "id", loader = BookLoader)]
 impl CheckedEntities {
     #[entity(Author, batch)]
-    fn authors(keys: Vec<AuthorKey>) -> Vec<Value> {
+    fn authors(keys: Vec<AuthorKey>) -> Vec<Author> {
         keys.into_iter()
-            .map(|k| Value::object([("id", Value::from(k.id)), ("name", Value::from("Octavia"))]))
+            .map(|k| Author {
+                id: k.id,
+                name: "Octavia".into(),
+            })
             .collect()
     }
 }
@@ -192,12 +219,12 @@ fn checked_declarative_and_batch_entities_compile_and_run() {
         .query("count", |_| Ok(0))
         .query("titles", |_| Ok(Vec::<String>::new()))
         .query("rating", |_| Ok(Value::Null))
-        .mutation("addBook", |_| Ok(book_value("x", "X", Genre::History)))
+        .mutation("addBook", |_| Ok(make_book("x", "X", Genre::History)))
         .resolver("Book", "author", |_| {
-            Ok(Value::object([
-                ("id", Value::from("a1")),
-                ("name", Value::from("A")),
-            ]))
+            Ok(Author {
+                id: "a1".into(),
+                name: "A".into(),
+            })
         })
         .register(CheckedEntities)
         .build()
@@ -223,12 +250,12 @@ fn checked_declarative_and_batch_entities_compile_and_run() {
         .query("count", |_| Ok(0))
         .query("titles", |_| Ok(Vec::<String>::new()))
         .query("rating", |_| Ok(Value::Null))
-        .mutation("addBook", |_| Ok(book_value("x", "X", Genre::History)))
+        .mutation("addBook", |_| Ok(make_book("x", "X", Genre::History)))
         .resolver("Book", "author", |_| {
-            Ok(Value::object([
-                ("id", Value::from("a1")),
-                ("name", Value::from("A")),
-            ]))
+            Ok(Author {
+                id: "a1".into(),
+                name: "A".into(),
+            })
         })
         .register(CheckedKeyProjection)
         .build()

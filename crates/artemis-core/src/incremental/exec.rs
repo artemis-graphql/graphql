@@ -2436,6 +2436,9 @@ async fn spine_field<'x, 'a: 'x>(
         } else {
             Ok(Resolved::Value(ResolvedValue::new(match parent_value {
                 Value::Object(map) => map.get(field_name).cloned().unwrap_or(Value::Null),
+                Value::Typed(obj) => obj
+                    .field(field_name)
+                    .map_or(Value::Null, crate::value::ObjectField::into_value),
                 _ => Value::Null,
             })))
         }

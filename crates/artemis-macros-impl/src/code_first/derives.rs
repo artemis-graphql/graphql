@@ -187,138 +187,23 @@ pub(super) fn simple_object(input: TokenStream) -> TokenStream {
     let (impl_generics, ty_generics, where_clause) = item.generics.split_for_impl();
     let server = cf.server(server_override.as_ref());
 
-    // IntoValue: include all non-skip fields (visible + internal).
-    let serialized_fields: Vec<&SimpleField<'_>> = fields.iter().filter(|f| !f.skip).collect();
-    let all_unique = serialized_fields.iter().enumerate().all(|(i, f)| {
-        !serialized_fields[..i]
-            .iter()
-            .any(|prev| prev.gql_name == f.gql_name)
-    });
-    let into_value_body = lazy(|out| {
-        let cs = Span::call_site();
-        if serialized_fields.is_empty() {
-            server.emit(out, cs);
-            emit::colon2(out, cs);
-            emit::ident(out, "Value", cs);
-            emit::colon2(out, cs);
-            emit::ident(out, "empty_object", cs);
-            emit::group(out, Delimiter::Parenthesis, cs, |_| {});
-        } else if all_unique {
-            server.emit(out, cs);
-            emit::colon2(out, cs);
-            emit::ident(out, "Value", cs);
-            emit::colon2(out, cs);
-            emit::ident(out, "object_unique", cs);
-            emit::group(out, Delimiter::Parenthesis, cs, |a| {
-                emit::group(a, Delimiter::Bracket, cs, |arr| {
-                    for (i, f) in serialized_fields.iter().enumerate() {
-                        if i > 0 {
-                            emit::punct(arr, ',', Spacing::Alone, cs);
-                        }
-                        emit::group(arr, Delimiter::Parenthesis, cs, |pair| {
-                            emit::str_lit(pair, &f.gql_name, cs);
-                            emit::punct(pair, ',', Spacing::Alone, cs);
-                            server.emit(pair, cs);
-                            emit::colon2(pair, cs);
-                            emit::ident(pair, "IntoValue", cs);
-                            emit::colon2(pair, cs);
-                            emit::ident(pair, "into_value", cs);
-                            emit::group(pair, Delimiter::Parenthesis, cs, |v| {
-                                emit::ident(v, "self", cs);
-                                emit::punct(v, '.', Spacing::Alone, cs);
-                                f.ident.to_tokens(v);
-                            });
-                        });
-                    }
-                });
-            });
-        } else {
-            let cap = serialized_fields.len();
-            quote! {
-                let mut __map = #server::OrderedMap::with_capacity(#cap);
-            }
-            .to_tokens(out);
-            for f in &serialized_fields {
-                emit::ident(out, "__map", cs);
-                emit::punct(out, '.', Spacing::Alone, cs);
-                emit::ident(out, "insert", cs);
-                emit::group(out, Delimiter::Parenthesis, cs, |a| {
-                    emit::path(a, &["std", "string", "String", "from"], cs);
-                    emit::group(a, Delimiter::Parenthesis, cs, |s| {
-                        emit::str_lit(s, &f.gql_name, cs);
-                    });
-                    emit::punct(a, ',', Spacing::Alone, cs);
-                    server.emit(a, cs);
-                    emit::colon2(a, cs);
-                    emit::ident(a, "IntoValue", cs);
-                    emit::colon2(a, cs);
-                    emit::ident(a, "into_value", cs);
-                    emit::group(a, Delimiter::Parenthesis, cs, |v| {
-                        emit::ident(v, "self", cs);
-                        emit::punct(v, '.', Spacing::Alone, cs);
-                        f.ident.to_tokens(v);
-                    });
-                });
-                emit::punct(out, ';', Spacing::Alone, cs);
-            }
-            server.emit(out, cs);
-            emit::colon2(out, cs);
-            emit::ident(out, "Value", cs);
-            emit::colon2(out, cs);
-            emit::ident(out, "Object", cs);
-            emit::group(out, Delimiter::Parenthesis, cs, |a| {
-                emit::ident(a, "__map", cs);
-            });
-        }
-    });
-
-    // FromValue: generate when there are no `skip` fields so `#[object(complex)]`
-    // `&self` and `#[parent]` work out of the box without requiring `Default`.
-    let has_skip = fields.iter().any(|f| f.skip);
-    let from_value_impl = if has_skip {
-        TokenStream::new()
-    } else {
-        let read_fields = lazy(|out| {
-            let cs = Span::call_site();
-            for f in &fields {
-                f.ident.to_tokens(out);
-                emit::punct(out, ':', Spacing::Alone, cs);
-                server.emit(out, cs);
-                emit::colon2(out, cs);
-                emit::ident(out, "input_field", cs);
-                emit::group(out, Delimiter::Parenthesis, cs, |a| {
-                    emit::ident(a, "__object", cs);
-                    emit::punct(a, ',', Spacing::Alone, cs);
-                    emit::str_lit(a, &gql_name, cs);
-                    emit::punct(a, ',', Spacing::Alone, cs);
-                    emit::str_lit(a, &f.gql_name, cs);
-                });
-                emit::punct(out, '?', Spacing::Alone, cs);
-                emit::punct(out, ',', Spacing::Alone, cs);
-            }
-        });
-        quote! {
-            #[automatically_derived]
-            #[allow(deprecated)]
-            impl #impl_generics #server::FromValue for #ident #ty_generics #where_clause {
-                fn from_value(__value: &#server::Value) -> #server::Result<Self> {
-                    let __object = #server::input_object(__value, #gql_name)?;
-                    ::core::result::Result::Ok(Self {
-                        #read_fields
-                    })
-                }
-            }
-
-            #[automatically_derived]
-            impl #impl_generics #server::FromValue for ::std::boxed::Box<#ident #ty_generics> #where_clause {
-                #[inline]
-                fn from_value(__value: &#server::Value) -> #server::Result<Self> {
-                    <#ident #ty_generics as #server::FromValue>::from_value(__value)
-                        .map(::std::boxed::Box::new)
-                }
-            }
-        }
-    };
+    // TypedObject + IntoValue + AsFieldValue: visible fields only (`internal` and
+    // `skip` stay on the Rust struct inside `Arc<Self>` and never reach responses).
+    let visible_fields: Vec<crate::derive::OutputFieldRef<'_>> = fields
+        .iter()
+        .filter(|f| !f.skip && !f.internal)
+        .map(|f| crate::derive::OutputFieldRef {
+            ident: f.ident,
+            gql_name: f.gql_name.as_str(),
+        })
+        .collect();
+    let typed_impls = crate::derive::emit_typed_object_impls(
+        ident,
+        &item.generics,
+        &gql_name,
+        server,
+        &visible_fields,
+    );
 
     // GraphQLType: register visible fields only (not `skip` or `internal`).
     let register_field_types = lazy(|out| {
@@ -373,23 +258,7 @@ pub(super) fn simple_object(input: TokenStream) -> TokenStream {
     });
 
     quote! {
-        #[automatically_derived]
-        #[allow(deprecated)]
-        impl #impl_generics #server::IntoValue for #ident #ty_generics #where_clause {
-            fn into_value(self) -> #server::Value {
-                #into_value_body
-            }
-        }
-
-        #[automatically_derived]
-        impl #impl_generics #server::IntoValue for ::std::boxed::Box<#ident #ty_generics> #where_clause {
-            #[inline]
-            fn into_value(self) -> #server::Value {
-                (*self).into_value()
-            }
-        }
-
-        #from_value_impl
+        #typed_impls
 
         impl #impl_generics #cf::GraphQLType for #ident #ty_generics #where_clause {
             fn type_name() -> ::std::borrow::Cow<'static, str> {
@@ -880,6 +749,17 @@ pub(super) fn enumeration(input: TokenStream) -> TokenStream {
                 #server::Value::Enum(::std::string::String::from(match self {
                     #into_arms
                 }))
+            }
+        }
+
+        #[automatically_derived]
+        #[allow(deprecated)]
+        impl #server::AsFieldValue for #ident {
+            #[inline]
+            fn as_field_value(&self) -> #server::ObjectField<'_> {
+                #server::ObjectField::Enum(match self {
+                    #into_arms
+                })
             }
         }
 
@@ -1531,6 +1411,22 @@ pub(super) fn scalar(input: TokenStream) -> TokenStream {
             #[inline]
             fn into_value(self) -> #server::Value {
                 #server::IntoValue::into_value(self.0)
+            }
+        }
+
+        impl #server::AsFieldValue for #ident {
+            #[inline]
+            fn as_field_value(&self) -> #server::ObjectField<'_> {
+                use #server::__private::{FieldTier1 as _, FieldTier2 as _};
+                #server::__private::Field1::new(&self.0).__artemis_field()
+            }
+        }
+
+        impl #server::TakeFieldValue for #ident {
+            #[inline]
+            fn take_field_value(&mut self) -> #server::Value {
+                use #server::__private::{TakeTier1 as _, TakeTier2 as _, TakeTier3 as _};
+                #server::__private::Take1::new(&mut self.0).__artemis_take()
             }
         }
 

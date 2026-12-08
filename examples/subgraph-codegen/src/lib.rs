@@ -83,12 +83,6 @@ fn product(record: &artemis_example_subgraph::Product) -> Product {
     }
 }
 
-/// A product as the shared product loader returns it (a `Value`), as the
-/// generated `Product`.
-fn loaded_product(value: Option<&Value>) -> Result<Option<Product>, Error> {
-    value.map(Product::from_value).transpose()
-}
-
 /// The subgraph's resolvers.
 pub struct InventoryResolvers;
 
@@ -101,7 +95,7 @@ impl schema::QueryResolvers for InventoryResolvers {
         args: QueryProductArgs,
     ) -> Result<Option<Product>, Error> {
         let loader = ctx.loader::<ProductLoader>()?;
-        loaded_product(loader.load(args.sku).await?.as_ref())
+        Ok(loader.load(args.sku).await?.as_ref().map(product))
     }
 
     /// An async list (`Config::list_stream`): the stream of its items.
@@ -171,10 +165,14 @@ impl schema::ProductResolvers for InventoryResolvers {
         let code = parent.warehouse_code().map(str::to_owned);
         async move {
             let code = code?;
-            let warehouse = loader?.load(code.clone()).await?;
-            let warehouse = warehouse
+            let warehouse = loader?
+                .load(code.clone())
+                .await?
                 .ok_or_else(|| Error::internal_message(format!("warehouse {code} is missing")))?;
-            Warehouse::from_value(&warehouse)
+            Ok(Warehouse {
+                code: warehouse.code,
+                city: warehouse.city,
+            })
         }
     }
 }
@@ -187,7 +185,7 @@ impl schema::ProductEntity for InventoryResolvers {
         key: ProductKey,
     ) -> Result<Option<Product>, Error> {
         let loader = ctx.loader::<ProductLoader>()?;
-        loaded_product(loader.load(key.sku).await?.as_ref())
+        Ok(loader.load(key.sku).await?.as_ref().map(product))
     }
 }
 

@@ -1,0 +1,107 @@
+error: `SimpleObject` can only be derived for structs with named fields
+ --> tests/ui/simple_object.rs:9:1
+  |
+9 | enum NotAStruct {
+  | ^^^^
+
+error: `SimpleObject` needs named fields: each visible field is a GraphQL field of the same name (camelCased)
+  --> tests/ui/simple_object.rs:14:13
+   |
+14 | struct Tuple(i32);
+   |             ^^^^^
+
+error: `SimpleObject` does not support generic types
+  --> tests/ui/simple_object.rs:17:15
+   |
+17 | struct Generic<T> {
+   |               ^^^
+
+error: `internal` fields are hidden from GraphQL; remove `name`
+  --> tests/ui/simple_object.rs:24:25
+   |
+24 |     #[graphql(internal, name = "x")]
+   |                         ^^^^
+
+error: choose either `internal` or `skip`, not both
+  --> tests/ui/simple_object.rs:30:25
+   |
+30 |     #[graphql(internal, skip)]
+   |                         ^^^^
+
+error: `same` is already the GraphQL name of field `first`
+  --> tests/ui/simple_object.rs:38:22
+   |
+38 |     #[graphql(name = "same")]
+   |                      ^^^^^^
+
+error: the schema has no type `Prodct` (did you mean `Product`?); name the GraphQL type with #[graphql(name = "...")]
+  --> tests/ui/simple_object.rs:45:8
+   |
+45 | struct Prodct {
+   |        ^^^^^^
+
+error: `ProductInput` is an input object type in the schema, not an object type (`SimpleObject`)
+  --> tests/ui/simple_object.rs:52:12
+   |
+52 |     name = "ProductInput"
+   |            ^^^^^^^^^^^^^^
+
+error: field `name` is both a visible field on the struct (`name`) and listed in `resolvers`; mark the struct field `#[graphql(internal)]` or remove `name` from `resolvers`
+  --> tests/ui/simple_object.rs:62:18
+   |
+62 |     resolvers = ["name", "ghost"]
+   |                  ^^^^^^
+
+error: object type `Product` has no field `ghost`
+  --> tests/ui/simple_object.rs:62:26
+   |
+62 |     resolvers = ["name", "ghost"]
+   |                          ^^^^^^^
+
+error: field `Product.name`: the field is non-null (`String!`) and the Rust type is an `Option`: return the value itself, or make the field nullable in the SDL
+  --> tests/ui/simple_object.rs:67:11
+   |
+67 |     name: Option<String>,
+   |           ^^^^^^^^^^^^^^
+
+error: field `Product.stock`: `Int` is a built-in scalar and the Rust type is a string; use an integer type such as `i32` or `i64`
+  --> tests/ui/simple_object.rs:69:12
+   |
+69 |     stock: String,
+   |            ^^^^^^
+
+error: field `Product.tags`: the SDL type `[String!]` is a list and the Rust type is not a `Vec`
+  --> tests/ui/simple_object.rs:71:11
+   |
+71 |     tags: String,
+   |           ^^^^^^
+
+error: object type `Product` has no field `notee` (did you mean `note`?); mark Rust-only fields with `#[graphql(internal)]` or `#[graphql(skip)]`
+  --> tests/ui/simple_object.rs:73:5
+   |
+73 |     notee: Option<String>,
+   |     ^^^^^
+
+error: field `Product.reviews` takes arguments in the schema, so a struct field cannot serve it; mark it `#[graphql(internal)]` and register a field resolver
+  --> tests/ui/simple_object.rs:75:5
+   |
+75 |     reviews: Vec<String>,
+   |     ^^^^^^^
+
+error: object type `Product` has field `note: String` and the struct has no field for it; add the field, or declare it as resolved with `#[graphql(resolvers = "note")]`
+  --> tests/ui/simple_object.rs:64:8
+   |
+64 | struct BadProduct {
+   |        ^^^^^^^^^^
+
+error: object type `Product` has field `warehouse: Warehouse!` and the struct has no field for it; add the field, or declare it as resolved with `#[graphql(resolvers = "warehouse")]`
+  --> tests/ui/simple_object.rs:64:8
+   |
+64 | struct BadProduct {
+   |        ^^^^^^^^^^
+
+error: async functions return a `'static` future, so they cannot borrow from the request context: take an owned value
+  --> tests/ui/simple_object.rs:82:46
+   |
+82 | async fn async_raw_parent_ref(#[parent] raw: &Value) -> String {
+   |                                              ^^^^^^

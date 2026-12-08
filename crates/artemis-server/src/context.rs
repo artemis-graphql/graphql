@@ -26,8 +26,8 @@ use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
 use artemis_core::{
-    BatchDispatcher, BoxFuture, FieldDef, LocalContext, ObjectType, OrderedMap, PathSegment,
-    RequestData, ResolveContext, Schema, Value,
+    BatchDispatcher, BoxFuture, FieldDef, LocalContext, ObjectField, ObjectType, OrderedMap,
+    PathSegment, RequestData, ResolveContext, Schema, Value,
 };
 use artemis_dataloader::{BatchLoader, DataLoader};
 use artemis_federation::EntityContext;
@@ -322,6 +322,21 @@ fn missing_parent_field(parent_type: &str, field: &str, name: &str) -> Error {
 
 #[cold]
 #[inline(never)]
+fn wrong_parent_type<T>(parent_type: &str, field: &str, actual: &Value) -> Error {
+    let got = match actual {
+        Value::Typed(obj) => format!("typed object `{}`", obj.type_name()),
+        Value::Object(_) => "raw GraphQL object `Value::Object`".to_owned(),
+        Value::Null => "null".to_owned(),
+        _ => "non-object value".to_owned(),
+    };
+    Error::internal_message(format!(
+        "parent of {parent_type}.{field} is not `{}` (got {got})",
+        type_name::<T>()
+    ))
+}
+
+#[cold]
+#[inline(never)]
 fn bad_arg_value(name: &str, e: &Error) -> Error {
     Error::new(format!("argument \"{name}\": {e}")).with_code(crate::error::codes::BAD_USER_INPUT)
 }
@@ -379,16 +394,15 @@ where
 ///
 /// Every lookup on `Ctx` and [`EntityCtx`] follows one rule:
 ///
-/// - **Bare name** (`arg`, `parent_field`, `data`, `local`, `loader`; and any
-///   typed whole-parent accessor): typed lookup returning `Result<_, Error>`,
-///   ready for `?`.
+/// - **Bare name** (`arg`, `parent`, `parent_field`, `data`, `local`, `loader`):
+///   typed lookup returning `Result<_, Error>`, ready for `?`.
 /// - **`_ref`** (`arg_ref`, `parent_field_ref`): borrows via [`FromValueRef`]
 ///   without allocating, returning `Result<_, Error>`.
 /// - **`_value`** (`arg_value`, `parent_field_value`, `parent_value`): raw
 ///   [`Value`] without typed conversion (`Option<&Value>` for a named lookup,
 ///   `&Value` for the whole parent).
-/// - **`_arc`** (`data_arc`, `local_arc`): cloned `Arc<T>` (for moving into an
-///   `async move` block), returning `Result<Arc<T>, Error>`.
+/// - **`_arc`** (`data_arc`, `local_arc`, `parent_arc`): cloned `Arc<T>` (for
+///   moving into an `async move` block), returning `Result<Arc<T>, Error>`.
 /// - **`_opt`** (`data_opt`, `local_opt`): returns `Option` instead of failing
 ///   when absent.
 /// - **`_named`** (`loader_named`): looks up a loader registered under a string
@@ -415,12 +429,33 @@ impl<'a> Ctx<'a> {
         self.inner.parent.as_object().and_then(|o| o.get(name))
     }
 
-    /// A field of the parent object value converted to `T`.
+    /// A field of the parent object value converted to `T`. Works on both raw
+    /// `Value::Object` parents and typed [`artemis_core::TypedObject`] parents.
     #[inline]
     pub fn parent_field<T: FromValue>(&self, name: &str) -> Result<T, Error> {
-        match self.parent_field_value(name) {
-            Some(v) => T::from_value(v),
-            None => T::absent().ok_or_else(|| {
+        match self.inner.parent {
+            Value::Object(o) => match o.get(name) {
+                Some(v) => T::from_value(v),
+                None => T::absent().ok_or_else(|| {
+                    missing_parent_field(
+                        &self.inner.parent_type.name,
+                        &self.inner.field_def.name,
+                        name,
+                    )
+                }),
+            },
+            Value::Typed(obj) => match obj.field(name) {
+                Some(ObjectField::Value(v)) => T::from_value(v),
+                Some(other) => T::from_value(&other.into_value()),
+                None => T::absent().ok_or_else(|| {
+                    missing_parent_field(
+                        &self.inner.parent_type.name,
+                        &self.inner.field_def.name,
+                        name,
+                    )
+                }),
+            },
+            _ => T::absent().ok_or_else(|| {
                 missing_parent_field(
                     &self.inner.parent_type.name,
                     &self.inner.field_def.name,
@@ -431,11 +466,32 @@ impl<'a> Ctx<'a> {
     }
 
     /// A field of the parent object value borrowed as `T` without allocating.
+    /// Works on both raw `Value::Object` parents and typed
+    /// [`artemis_core::TypedObject`] parents.
     #[inline]
     pub fn parent_field_ref<T: FromValueRef<'a>>(&self, name: &str) -> Result<T, Error> {
-        match self.parent_field_value(name) {
-            Some(v) => T::from_value_ref(v),
-            None => T::absent().ok_or_else(|| {
+        match self.inner.parent {
+            Value::Object(o) => match o.get(name) {
+                Some(v) => T::from_value_ref(v),
+                None => T::absent().ok_or_else(|| {
+                    missing_parent_field(
+                        &self.inner.parent_type.name,
+                        &self.inner.field_def.name,
+                        name,
+                    )
+                }),
+            },
+            Value::Typed(obj) => match obj.field(name) {
+                Some(field) => T::from_object_field(field),
+                None => T::absent().ok_or_else(|| {
+                    missing_parent_field(
+                        &self.inner.parent_type.name,
+                        &self.inner.field_def.name,
+                        name,
+                    )
+                }),
+            },
+            _ => T::absent().ok_or_else(|| {
                 missing_parent_field(
                     &self.inner.parent_type.name,
                     &self.inner.field_def.name,
@@ -443,6 +499,36 @@ impl<'a> Ctx<'a> {
                 )
             }),
         }
+    }
+
+    /// Borrow the typed parent object of concrete Rust type `T` in O(1)
+    /// without allocating or deserializing.
+    ///
+    /// Succeeds when the parent resolver returned `T` (or `Arc<T>`) for a type
+    /// implementing [`artemis_core::TypedObject`] (such as
+    /// `#[derive(SimpleObject)]`), and returns an internal error otherwise.
+    #[inline]
+    pub fn parent<T: Send + Sync + 'static>(&self) -> Result<&'a T, Error> {
+        self.inner.parent.downcast_ref::<T>().ok_or_else(|| {
+            wrong_parent_type::<T>(
+                &self.inner.parent_type.name,
+                &self.inner.field_def.name,
+                self.inner.parent,
+            )
+        })
+    }
+
+    /// Clone the shared `Arc<T>` handle to the typed parent object in O(1)
+    /// without cloning `T` (for moving into an `async move` block).
+    #[inline]
+    pub fn parent_arc<T: Send + Sync + 'static>(&self) -> Result<Arc<T>, Error> {
+        self.inner.parent.downcast_arc::<T>().ok_or_else(|| {
+            wrong_parent_type::<T>(
+                &self.inner.parent_type.name,
+                &self.inner.field_def.name,
+                self.inner.parent,
+            )
+        })
     }
 
     /// A coerced argument (defaults applied) as a raw [`Value`].

@@ -125,7 +125,7 @@ fn scalar(index: &SchemaIndex, name: &str, kind: ScalarKind, dir: Direction) -> 
         (Kind::Scalar, "String" | "ID") => "`String`",
         (Kind::Enum, _) => "a type deriving `Enum` (or `String`)",
         (Kind::InputObject, _) => "a type deriving `InputObject` (or `Value`)",
-        _ => "a type converting to an object (such as `Value`)",
+        _ => "a type deriving `SimpleObject` (or `Value`)",
     };
     Err(format!(
         "`{name}` is {} and the Rust type is {}; use {expected}",

@@ -4,7 +4,9 @@ use std::borrow::Cow;
 use std::fmt;
 use std::ops::Deref;
 
-use artemis_server::{Error, FromValue, IntoValue, Value, codes};
+use artemis_server::{
+    AsFieldValue, Error, FromValue, IntoValue, ObjectField, TakeFieldValue, Value, codes,
+};
 
 use crate::registry::TypeRegistry;
 use crate::types::{GraphQLType, InputType, OutputType};
@@ -151,6 +153,20 @@ impl IntoValue for Id {
     #[inline]
     fn into_value(self) -> Value {
         Value::String(self.0)
+    }
+}
+
+impl AsFieldValue for Id {
+    #[inline]
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Str(self.0.as_str())
+    }
+}
+
+impl TakeFieldValue for Id {
+    #[inline]
+    fn take_field_value(&mut self) -> Value {
+        Value::String(std::mem::take(&mut self.0))
     }
 }
 

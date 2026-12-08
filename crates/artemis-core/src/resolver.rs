@@ -18,7 +18,7 @@ use crate::local_context::{LocalContext, ResolvedValue};
 use crate::map::OrderedMap;
 use crate::subscription::{AsyncSubscriber, EventStream, SubscriptionResolver, SyncSubscriber};
 use crate::types::{FieldDef, ObjectType, Schema};
-use crate::value::Value;
+use crate::value::{ObjectField, Value};
 
 /// Heap-allocated, `Send` boxed future used for async resolvers and batch dispatch.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -398,6 +398,9 @@ where
 pub fn default_field_resolver(parent: &Value, field_name: &str) -> Result<Value, FieldError> {
     match parent {
         Value::Object(map) => Ok(map.get(field_name).cloned().unwrap_or(Value::Null)),
+        Value::Typed(obj) => Ok(obj
+            .field(field_name)
+            .map_or(Value::Null, ObjectField::into_value)),
         _ => Ok(Value::Null),
     }
 }
@@ -435,10 +438,11 @@ where
 /// [`Value::Object`].
 #[inline]
 pub fn default_type_resolver(value: &Value) -> Option<&str> {
-    value
-        .as_object()
-        .and_then(|map| map.get("__typename"))
-        .and_then(Value::as_str)
+    match value {
+        Value::Object(map) => map.get("__typename").and_then(Value::as_str),
+        Value::Typed(obj) => Some(obj.type_name()),
+        _ => None,
+    }
 }
 
 /// Registry mapping `(TypeName, FieldName)` to [`FieldResolver`]s, root

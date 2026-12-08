@@ -9,19 +9,21 @@
 //!
 //! Run it with `cargo run -p artemis-example-subgraph-code-first`.
 
+use std::collections::HashMap;
+use std::convert::Infallible;
 use std::sync::Arc;
 
 use artemis_axum::Shutdown;
 use artemis_code_first::{CodeFirstSchema, Id, Scalar, SimpleObject, object};
-use artemis_dataloader::DataLoader;
+use artemis_dataloader::{BatchLoader, DataLoader};
 use artemis_example_subgraph::datetime;
 use artemis_server::stream::{Iter, Stream, iter};
-use artemis_server::{Error, FromValue, Server, Value, codes};
+use artemis_server::{Error, Server, Value, codes};
 use axum::Router;
 
 pub use artemis_example_subgraph::{
     Inventory, InventoryError, Product as StoreProduct, ProductLoader, USER_HEADER,
-    Viewer as RequestViewer, WarehouseLoader, routes, serve_with,
+    Viewer as RequestViewer, Warehouse as StoreWarehouse, WarehouseLoader, routes, serve_with,
 };
 
 /// An instant in UTC, as an RFC 3339 string: `2024-01-31T12:00:00Z`.
@@ -70,17 +72,37 @@ impl From<StoreProduct> for Product {
     }
 }
 
+/// Batch-loads code-first [`Product`]s by delegating to the shared
+/// [`ProductLoader`], so `Query.product` and `_entities` share one batch and
+/// cache while returning the code-first `Product` type directly.
+#[derive(Clone)]
+struct CodeFirstProductLoader(ProductLoader);
+
+impl BatchLoader for CodeFirstProductLoader {
+    type Key = String;
+    type Value = Product;
+    type Error = Infallible;
+
+    async fn load(&self, skus: &[String]) -> Result<HashMap<String, Product>, Infallible> {
+        let loaded = self.0.load(skus).await?;
+        Ok(loaded
+            .into_iter()
+            .map(|(k, v)| (k, Product::from(v)))
+            .collect())
+    }
+}
+
 #[object(complex)]
-#[entity(key = "sku", loader = ProductLoader)]
+#[entity(key = "sku", loader = CodeFirstProductLoader)]
 impl Product {
     /// The warehouse holding this product, batched per level by the warehouse loader.
     async fn warehouse(&self, warehouses: DataLoader<WarehouseLoader>) -> Result<Warehouse, Error> {
         let code = self.warehouse_code.clone();
-        let val = warehouses
+        let loaded = warehouses
             .load(code.clone())
             .await?
             .ok_or_else(|| Error::internal_message(format!("warehouse {code} is missing")))?;
-        Warehouse::from_value(&val)
+        Ok(Warehouse::from(loaded))
     }
 }
 
@@ -91,6 +113,15 @@ pub struct Warehouse {
     pub code: Id,
     /// City where the warehouse is located.
     pub city: String,
+}
+
+impl From<StoreWarehouse> for Warehouse {
+    fn from(w: StoreWarehouse) -> Self {
+        Self {
+            code: Id::from(w.code),
+            city: w.city,
+        }
+    }
 }
 
 /// The authenticated caller identified by `x-user-id`.
@@ -108,10 +139,9 @@ impl Query {
     /// A product by SKU, or null if there is none.
     async fn product(
         sku: Id,
-        products: DataLoader<ProductLoader>,
+        products: DataLoader<CodeFirstProductLoader>,
     ) -> Result<Option<Product>, Error> {
-        let loaded = products.load(sku.into_inner()).await?;
-        loaded.as_ref().map(Product::from_value).transpose()
+        Ok(products.load(sku.into_inner()).await?)
     }
 
     /// Products in SKU order, optionally only those updated at or after `updatedSince`.
@@ -183,7 +213,7 @@ pub fn server(inventory: &Arc<Inventory>) -> Result<Server, artemis_server::Buil
     Server::builder()
         .incremental_delivery(true)
         .app_data_arc(Arc::clone(inventory))
-        .loader(ProductLoader(Arc::clone(inventory)))
+        .loader(CodeFirstProductLoader(ProductLoader(Arc::clone(inventory))))
         .loader(WarehouseLoader(Arc::clone(inventory)))
         .map_error::<InventoryError>()
         .register(schema())

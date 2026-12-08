@@ -671,6 +671,13 @@ impl BatchEntity<'_> {
                 Some(Value::String(t)) if self.admits(schema, t) => SlotEvent::PossibleType,
                 Some(_) => SlotEvent::ImpossibleType,
             },
+            Ok(Value::Typed(obj)) => {
+                if self.admits(schema, obj.type_name()) {
+                    SlotEvent::PossibleType
+                } else {
+                    SlotEvent::ImpossibleType
+                }
+            }
             Ok(_) => SlotEvent::NotAnObject,
         }
     }
@@ -696,6 +703,17 @@ impl BatchEntity<'_> {
                     .get("__typename")
                     .map(Value::to_json_string)
                     .unwrap_or_default();
+                let expected = match self.kind {
+                    EntityKind::Object => format!("\"{type_name}\""),
+                    EntityKind::Interface => format!("an implementation of \"{type_name}\""),
+                };
+                FieldError::new(format!(
+                    "Entity resolver for \"{type_name}\" returned an object with __typename \
+                     {returned}, but a representation of \"{type_name}\" must resolve to {expected}"
+                ))
+            }
+            (SlotEvent::ImpossibleType, Ok(Value::Typed(obj))) => {
+                let returned = Value::String(obj.type_name().to_owned()).to_json_string();
                 let expected = match self.kind {
                     EntityKind::Object => format!("\"{type_name}\""),
                     EntityKind::Interface => format!("an implementation of \"{type_name}\""),
