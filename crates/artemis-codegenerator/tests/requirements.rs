@@ -6,11 +6,11 @@
 //! shape.
 //!
 //! Each row is generated, the builder calls the generated registration
-//! makes (`resolver`, `resolver_async`, `default_resolver`, `entity_fn`,
-//! `entity_fn_async`, and `subscription` / `subscription_async` /
-//! `try_subscription_async` for subscription root fields, `subscription_event` /
-//! `subscription_event_async` for their per-event steps, `list_stream` /
-//! `list_stream_async` for async-list fields) are read from the code and made on a real
+//! makes (`resolver`, `async_resolver`, `detached_async_resolver`,
+//! `default_resolver`, `entity_fn`, `async_entity`, and `subscription` /
+//! `async_subscription` for subscription root fields, `subscription_event` /
+//! `async_subscription_event` for their per-event steps, `list_stream` /
+//! `async_list_stream` for async-list fields) are read from the code and made on a real
 //! `ServerBuilder` with the same SDL and the default
 //! `ResolverRequirements`, and `build` must succeed: codegen and the
 //! server never disagree about which resolvers are required. The row's
@@ -44,15 +44,14 @@ fn serve(sdl: &str, code: &str) -> Result<(), String> {
     let mut b = Server::builder().sdl(sdl);
     for a in calls(code, "resolver")
         .into_iter()
-        .chain(calls(code, "resolver_async"))
-        .chain(calls(code, "try_resolver_async"))
+        .chain(calls(code, "async_resolver"))
+        .chain(calls(code, "detached_async_resolver"))
     {
         b = b.resolver(a[0].clone(), a[1].clone(), |_| Ok(Value::Null));
     }
     for a in calls(code, "subscription")
         .into_iter()
-        .chain(calls(code, "subscription_async"))
-        .chain(calls(code, "try_subscription_async"))
+        .chain(calls(code, "async_subscription"))
     {
         b = b.subscription(a[0].clone(), |_| {
             Ok(artemis_server::stream::iter(Vec::<Value>::new()))
@@ -62,7 +61,7 @@ fn serve(sdl: &str, code: &str) -> Result<(), String> {
     // resolver and is on a subscription root field.
     for a in calls(code, "subscription_event")
         .into_iter()
-        .chain(calls(code, "subscription_event_async"))
+        .chain(calls(code, "async_subscription_event"))
     {
         b = b.subscription_event(a[0].clone(), |_| Ok(Value::Null));
     }
@@ -70,7 +69,7 @@ fn serve(sdl: &str, code: &str) -> Result<(), String> {
     // of the subscription root.
     for a in calls(code, "list_stream")
         .into_iter()
-        .chain(calls(code, "list_stream_async"))
+        .chain(calls(code, "async_list_stream"))
     {
         b = b.list_stream(a[0].clone(), a[1].clone(), |_| {
             Ok(artemis_server::stream::iter(Vec::<Value>::new()))
@@ -81,8 +80,7 @@ fn serve(sdl: &str, code: &str) -> Result<(), String> {
     }
     for a in calls(code, "entity_fn")
         .into_iter()
-        .chain(calls(code, "entity_fn_async"))
-        .chain(calls(code, "try_entity_fn_async"))
+        .chain(calls(code, "async_entity"))
     {
         b = b.entity_fn(a[0].clone(), |_, _| Ok(Value::Null));
     }
@@ -295,7 +293,7 @@ fn check(row: &Row) -> Option<String> {
         calls(
             &code,
             if is_async {
-                "list_stream_async"
+                "async_list_stream"
             } else {
                 "list_stream"
             },
@@ -306,13 +304,21 @@ fn check(row: &Row) -> Option<String> {
     if streamed != (registered == [vec![row.parent().to_owned(), "f".to_owned()]]) {
         return Some(format!("async list registered as {registered:?}"));
     }
-    let returns = if is_async {
-        format!("-> ResolverFuture<{ty}>;")
+    let detached = is_async && row.root == Root::None && !streamed;
+    let returns = if detached {
+        format!("-> impl Future<Output = Result<{ty}, Error>> + Send + use<'a, Self>;")
+    } else if is_async {
+        format!("-> impl Future<Output = Result<{ty}, Error>> + Send;")
     } else {
         format!("-> Result<{ty}, Error>;")
     };
+    let pat = if detached {
+        "    fn f<'a>("
+    } else {
+        "    fn f("
+    };
     // The trait method's signature (wrapped or not), up to its `;`.
-    let has_method = code.match_indices("    fn f(").any(|(i, _)| {
+    let has_method = code.match_indices(pat).any(|(i, _)| {
         let signature = &code[i..i + code[i..].find(';').map_or(0, |e| e + 1)];
         signature
             .split_whitespace()
@@ -352,7 +358,7 @@ fn event_steps_pass_the_server_startup_check() {
         .render()
         .unwrap();
     assert_eq!(calls(&code, "subscription_event"), [["s"]]);
-    assert_eq!(calls(&code, "subscription_event_async"), [["t"]]);
+    assert_eq!(calls(&code, "async_subscription_event"), [["t"]]);
     assert_eq!(serve(sdl, &code), Ok(()));
     // An event step alone (without its subscribe resolver) is what the
     // server refuses, so the pairing matters.

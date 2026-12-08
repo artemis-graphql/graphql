@@ -19,12 +19,11 @@
 )]
 
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 use artemis_server::{
-    Ctx, EntityCtx, Error, EventStream, FromValue, FromValueRef, IntoValue, OrderedMap,
-    Registration, Representation, ServerBuilder, Value, codes, input_field, input_field_ref,
-    input_object,
+    AsyncEntityResolver, AsyncResolver, Ctx, DetachedAsyncResolver, EntityCtx, Error, EventStream,
+    FromValue, FromValueRef, IntoValue, OrderedMap, Registration, Representation, ServerBuilder,
+    Value, codes, input_field, input_field_ref, input_object,
 };
 
 // ----------------------------------------------------------------------
@@ -292,9 +291,6 @@ impl SubscriptionStockChangedArgs {
 // Resolver traits and registration
 // ----------------------------------------------------------------------
 
-/// The future an async resolver method returns: boxed, `Send` and `'static`, so it cannot borrow `self` or the context — take what it needs (arguments, `ctx.loader()`, `ctx.data_arc()`) before the `async move` block, and return `Box::pin(async move { .. })`.
-pub type ResolverFuture<T> = Pin<Box<dyn Future<Output = Result<T, Error>> + Send + 'static>>;
-
 /// Resolvers of `Mutation`: every root field. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait MutationResolvers {
     /// Add `quantity` units to a product's stock. Requires an `x-user-id` header.
@@ -306,7 +302,11 @@ pub trait MutationResolvers {
 /// Resolvers of `Product`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait ProductResolvers {
     /// Resolves `Product.warehouse: Warehouse!`.
-    fn warehouse(&self, ctx: &Ctx<'_>, parent: ProductRef<'_>) -> ResolverFuture<Warehouse>;
+    fn warehouse<'a>(
+        &'a self,
+        ctx: &Ctx<'_>,
+        parent: ProductRef<'_>,
+    ) -> impl Future<Output = Result<Warehouse, Error>> + Send + use<'a, Self>;
 }
 
 /// The reference resolver of entity `Product`: resolves `_entities` representations of it by key. Return `None` for an entity that does not exist.
@@ -316,7 +316,7 @@ pub trait ProductEntity {
         &self,
         ctx: &EntityCtx<'_>,
         key: ProductKey,
-    ) -> ResolverFuture<Option<Product>>;
+    ) -> impl Future<Output = Result<Option<Product>, Error>> + Send;
 }
 
 /// Resolvers of `Query`: every root field. A method missing from the implementation, or with the wrong signature, is a compile error.
@@ -324,7 +324,11 @@ pub trait QueryResolvers {
     /// A product by SKU, or null if there is none.
     ///
     /// Resolves `Query.product: Product`.
-    fn product(&self, ctx: &Ctx<'_>, args: QueryProductArgs) -> ResolverFuture<Option<Product>>;
+    fn product(
+        &self,
+        ctx: &Ctx<'_>,
+        args: QueryProductArgs,
+    ) -> impl Future<Output = Result<Option<Product>, Error>> + Send;
 
     /// Products in SKU order, optionally only those updated at or after `updatedSince`.
     ///
@@ -438,8 +442,19 @@ pub fn register_product<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerB
 where
     R: ProductResolvers + Send + Sync + 'static,
 {
-    builder.try_resolver_async("Product", "warehouse", move |ctx| {
-        Ok(resolvers.warehouse(&ctx, ProductRef::from_value_ref(ctx.parent())?))
+    builder.detached_async_resolver("Product", "warehouse", {
+        struct __Handler<__R>(Arc<__R>);
+        impl<__R: ProductResolvers + Send + Sync + 'static> DetachedAsyncResolver for __Handler<__R> {
+            type Output = Warehouse;
+            fn resolve<'a>(
+                &'a self,
+                ctx: &Ctx<'_>,
+            ) -> Result<impl Future<Output = Result<Warehouse, Error>> + Send + use<'a, __R>, Error> {
+                let parent = ProductRef::from_value_ref(ctx.parent())?;
+                Ok(self.0.warehouse(ctx, parent))
+            }
+        }
+        __Handler(resolvers)
     })
 }
 
@@ -448,8 +463,20 @@ pub fn register_product_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> 
 where
     R: ProductEntity + Send + Sync + 'static,
 {
-    builder.try_entity_fn_async("Product", move |ctx, representation| {
-        Ok(resolvers.resolve_reference(&ctx, ProductKey::from_representation(&representation)?))
+    builder.async_entity("Product", {
+        struct __Handler<__R>(Arc<__R>);
+        impl<__R: ProductEntity + Send + Sync + 'static> AsyncEntityResolver for __Handler<__R> {
+            type Output = Option<Product>;
+            async fn resolve(
+                &self,
+                ctx: &EntityCtx<'_>,
+                representation: Representation,
+            ) -> Result<Option<Product>, Error> {
+                let key = ProductKey::from_representation(&representation)?;
+                self.0.resolve_reference(ctx, key).await
+            }
+        }
+        __Handler(resolvers)
     })
 }
 
@@ -459,9 +486,16 @@ where
     R: QueryResolvers + Send + Sync + 'static,
 {
     builder
-        .try_resolver_async("Query", "product", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| Ok(resolvers.product(&ctx, QueryProductArgs::from_ctx(&ctx)?))
+        .async_resolver("Query", "product", {
+            struct __Handler<__R>(Arc<__R>);
+            impl<__R: QueryResolvers + Send + Sync + 'static> AsyncResolver for __Handler<__R> {
+                type Output = Option<Product>;
+                async fn resolve(&self, ctx: &Ctx<'_>) -> Result<Option<Product>, Error> {
+                    let args = QueryProductArgs::from_ctx(ctx)?;
+                    self.0.product(ctx, args).await
+                }
+            }
+            __Handler(Arc::clone(&resolvers))
         })
         .resolver("Query", "products", {
             let resolvers = Arc::clone(&resolvers);

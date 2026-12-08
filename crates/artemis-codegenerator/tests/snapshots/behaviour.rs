@@ -19,12 +19,11 @@
 )]
 
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 use artemis_server::{
-    Ctx, Error, EventStream, FromValue, FromValueRef, IntoValue, OrderedMap, Registration,
-    ServerBuilder, Value, codes, enum_value, input_field, input_field_or_else, input_field_ref,
-    input_object, unknown_enum_value,
+    AsyncResolver, AsyncStreamResolver, Ctx, Error, EventStream, FromValue, FromValueRef, IntoValue,
+    OrderedMap, Registration, ServerBuilder, Value, codes, enum_value, input_field,
+    input_field_or_else, input_field_ref, input_object, unknown_enum_value,
 };
 
 // ----------------------------------------------------------------------
@@ -772,9 +771,6 @@ impl SubscriptionGreetingsArgs {
 // Resolver traits and registration
 // ----------------------------------------------------------------------
 
-/// The future an async resolver method returns: boxed, `Send` and `'static`, so it cannot borrow `self` or the context — take what it needs (arguments, `ctx.loader()`, `ctx.data_arc()`) before the `async move` block, and return `Box::pin(async move { .. })`.
-pub type ResolverFuture<T> = Pin<Box<dyn Future<Output = Result<T, Error>> + Send + 'static>>;
-
 /// Resolvers of `Mutation`: every root field. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait MutationResolvers {
     /// Resolves `Mutation.rename: Person`.
@@ -794,7 +790,7 @@ pub trait PersonResolvers {
         ctx: &Ctx<'_>,
         parent: PersonRef<'_>,
         args: PersonPostsArgs,
-    ) -> ResolverFuture<EventStream<Option<String>>>;
+    ) -> impl Future<Output = Result<EventStream<Option<String>>, Error>> + Send;
 }
 
 /// Resolvers of `Query`: every root field. A method missing from the implementation, or with the wrong signature, is a compile error.
@@ -803,7 +799,7 @@ pub trait QueryResolvers {
     fn search(&self, ctx: &Ctx<'_>, args: QuerySearchArgs) -> Result<Vec<SearchResult>, Error>;
 
     /// Resolves `Query.nodes: [Node!]!`.
-    fn nodes(&self, ctx: &Ctx<'_>) -> ResolverFuture<Vec<Node>>;
+    fn nodes(&self, ctx: &Ctx<'_>) -> impl Future<Output = Result<Vec<Node>, Error>> + Send;
 
     /// Resolves `Query.named: Named`.
     fn named(&self, ctx: &Ctx<'_>) -> Result<Option<Named>, Error>;
@@ -837,7 +833,10 @@ pub trait QueryResolvers {
     /// An async list set up by an async method, without arguments.
     ///
     /// Resolves `Query.people: [Person!]!` as an async list: returns the stream of its items (`Person!`). With `@stream` the first `initialCount` items go in the initial result and each later one in its own payload as the stream produces it; otherwise the stream is collected into the list. An `Err` item ends the list with that field error.
-    fn people(&self, ctx: &Ctx<'_>) -> ResolverFuture<EventStream<Person>>;
+    fn people(
+        &self,
+        ctx: &Ctx<'_>,
+    ) -> impl Future<Output = Result<EventStream<Person>, Error>> + Send;
 }
 
 /// Resolvers of `Subscription`: every root field. A method missing from the implementation, or with the wrong signature, is a compile error.
@@ -872,7 +871,11 @@ pub trait SubscriptionResolvers {
     fn names(&self, ctx: &Ctx<'_>) -> Result<EventStream<Person>, Error>;
 
     /// Maps one event of [`names`](Self::names) to the value of `names`, with this event's dataloaders (an `Err` is a field error of this event's response; the subscription goes on).
-    fn names_event(&self, ctx: &Ctx<'_>, event: Person) -> ResolverFuture<String>;
+    fn names_event(
+        &self,
+        ctx: &Ctx<'_>,
+        event: Person,
+    ) -> impl Future<Output = Result<String, Error>> + Send;
 }
 
 /// Every resolver trait of the schema: [`register`] takes one value implementing all of them. A missing trait implementation is a compile error at the `register` call naming the trait.
@@ -1017,11 +1020,17 @@ where
             let resolvers = Arc::clone(&resolvers);
             move |ctx| resolvers.friend(&ctx, PersonRef::from_value_ref(ctx.parent())?)
         })
-        .list_stream_async("Person", "posts", move |ctx| {
-            let args = PersonPostsArgs::from_ctx(&ctx);
-            let call = PersonRef::from_value_ref(ctx.parent())
-                .and_then(|parent| Ok(resolvers.posts(&ctx, parent, args?)));
-            async move { call?.await }
+        .async_list_stream("Person", "posts", {
+            struct __Handler<__R>(Arc<__R>);
+            impl<__R: PersonResolvers + Send + Sync + 'static> AsyncStreamResolver for __Handler<__R> {
+                type Stream = EventStream<Option<String>>;
+                async fn resolve(&self, ctx: &Ctx<'_>) -> Result<EventStream<Option<String>>, Error> {
+                    let parent = PersonRef::from_value_ref(ctx.parent())?;
+                    let args = PersonPostsArgs::from_ctx(ctx)?;
+                    self.0.posts(ctx, parent, args).await
+                }
+            }
+            __Handler(resolvers)
         })
 }
 
@@ -1035,9 +1044,15 @@ where
             let resolvers = Arc::clone(&resolvers);
             move |ctx| resolvers.search(&ctx, QuerySearchArgs::from_ctx(&ctx)?)
         })
-        .resolver_async("Query", "nodes", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.nodes(&ctx)
+        .async_resolver("Query", "nodes", {
+            struct __Handler<__R>(Arc<__R>);
+            impl<__R: QueryResolvers + Send + Sync + 'static> AsyncResolver for __Handler<__R> {
+                type Output = Vec<Node>;
+                async fn resolve(&self, ctx: &Ctx<'_>) -> Result<Vec<Node>, Error> {
+                    self.0.nodes(ctx).await
+                }
+            }
+            __Handler(Arc::clone(&resolvers))
         })
         .resolver("Query", "named", {
             let resolvers = Arc::clone(&resolvers);
@@ -1075,7 +1090,16 @@ where
             let resolvers = Arc::clone(&resolvers);
             move |ctx| resolvers.numbers(&ctx, QueryNumbersArgs::from_ctx(&ctx)?)
         })
-        .list_stream_async("Query", "people", move |ctx| resolvers.people(&ctx))
+        .async_list_stream("Query", "people", {
+            struct __Handler<__R>(Arc<__R>);
+            impl<__R: QueryResolvers + Send + Sync + 'static> AsyncStreamResolver for __Handler<__R> {
+                type Stream = EventStream<Person>;
+                async fn resolve(&self, ctx: &Ctx<'_>) -> Result<EventStream<Person>, Error> {
+                    self.0.people(ctx).await
+                }
+            }
+            __Handler(resolvers)
+        })
 }
 
 /// Register the resolvers of [`SubscriptionResolvers`] with `builder`.
@@ -1104,10 +1128,16 @@ where
             let resolvers = Arc::clone(&resolvers);
             move |ctx| resolvers.names(&ctx)
         })
-        .subscription_event_async("names", move |ctx| {
-            let event = <Person as FromValue>::from_value(ctx.parent());
-            let call = event.map(|event| resolvers.names_event(&ctx, event));
-            async move { call?.await }
+        .async_subscription_event("names", {
+            struct __Handler<__R>(Arc<__R>);
+            impl<__R: SubscriptionResolvers + Send + Sync + 'static> AsyncResolver for __Handler<__R> {
+                type Output = String;
+                async fn resolve(&self, ctx: &Ctx<'_>) -> Result<String, Error> {
+                    let event = <Person as FromValue>::from_value(ctx.parent())?;
+                    self.0.names_event(ctx, event).await
+                }
+            }
+            __Handler(resolvers)
         })
 }
 

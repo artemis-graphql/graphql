@@ -28,7 +28,10 @@ use artemis_parser::{self as ast, OperationType};
 use crate::context::{Ctx, EntityCtx, Shared};
 use crate::diagnostics::{BuildError, Diagnostic, DiagnosticCode, hint};
 use crate::directive::{DirectiveLocation, DirectiveSite, DirectiveWiring};
-use crate::entity::{EntityAsyncFn, EntityBatchFn, EntityFn, EntityTryAsyncFn, LoaderEntity};
+use crate::entity::{
+    AsyncEntityResolver, BorrowingEntityAsyncFn, EntityAsyncFn, EntityBatchFn, EntityFn,
+    EntityTryAsyncFn, LoaderEntity,
+};
 use crate::error::{
     Error, ErrorPolicy, InternalErrorHook, RegisteredMapper, ToFieldError, mapper_for,
 };
@@ -42,12 +45,16 @@ use crate::pipeline::{
     PersistedDecision, PersistedHooks, TrustedSetting, UserHooks, assemble, decide_persisted,
 };
 use crate::registration::Registration;
-use crate::resolver::{AsyncFn, PropertyResolver, SyncFn, TryAsyncFn};
+use crate::resolver::{
+    AsyncFn, AsyncResolver, BorrowingAsyncFn, DetachedAsyncFn, DetachedAsyncResolver,
+    PropertyResolver, SyncFn, TryAsyncFn,
+};
 use crate::scalar::FnScalar;
 use crate::sdl::{FnvBuildHasher, Kind, SchemaIndex, SdlSource, read_path};
 use crate::server::{BuiltSchema, FederationInfo, INST_STRIPES, Server, ServerInner};
 use crate::subscription::{
-    IntoEvent, ListStreamAsyncFn, ListStreamFn, SubscribeAsyncFn, SubscribeFn, TrySubscribeAsyncFn,
+    AsyncStreamResolver, BorrowingListStreamAsyncFn, BorrowingSubscribeAsyncFn, IntoEvent,
+    ListStreamAsyncFn, ListStreamFn, SubscribeAsyncFn, SubscribeFn, TrySubscribeAsyncFn,
 };
 
 /// Whether the server builds a federation subgraph.
@@ -605,6 +612,30 @@ impl ServerBuilder {
         )
     }
 
+    /// Register an [`AsyncStreamResolver`] for the list field
+    /// `type_name.field_name` whose async setup may borrow `&self` and [`Ctx`].
+    pub fn async_list_stream<R>(
+        self,
+        type_name: impl Into<String>,
+        field_name: impl Into<String>,
+        resolver: R,
+    ) -> Self
+    where
+        R: AsyncStreamResolver,
+        <R::Stream as Stream>::Item: IntoEvent,
+    {
+        self.push_list_stream(
+            Target::Type(type_name.into()),
+            field_name,
+            Box::new(move |shared| {
+                Arc::new(BorrowingListStreamAsyncFn {
+                    resolver,
+                    shared: Arc::clone(shared),
+                })
+            }),
+        )
+    }
+
     /// Register any `artemis-core` [`ListStreamResolver`] for the list
     /// field `type_name.field_name` (the escape hatch).
     pub fn list_stream_resolver(
@@ -709,6 +740,53 @@ impl ServerBuilder {
             Box::new(move |shared| {
                 Arc::new(TryAsyncFn {
                     f,
+                    shared: Arc::clone(shared),
+                })
+            }),
+        )
+    }
+
+    /// Register an [`AsyncResolver`] for `type_name.field_name` whose future
+    /// may borrow `&self` and [`Ctx`].
+    pub fn async_resolver<R>(
+        self,
+        type_name: impl Into<String>,
+        field_name: impl Into<String>,
+        resolver: R,
+    ) -> Self
+    where
+        R: AsyncResolver,
+    {
+        self.push_field(
+            Target::Type(type_name.into()),
+            field_name,
+            Box::new(move |shared| {
+                Arc::new(BorrowingAsyncFn {
+                    resolver,
+                    shared: Arc::clone(shared),
+                })
+            }),
+        )
+    }
+
+    /// Register a [`DetachedAsyncResolver`] for `type_name.field_name` whose
+    /// future may borrow `&self` while staying on the executor's zero-clone
+    /// detached fast path.
+    pub fn detached_async_resolver<R>(
+        self,
+        type_name: impl Into<String>,
+        field_name: impl Into<String>,
+        resolver: R,
+    ) -> Self
+    where
+        R: DetachedAsyncResolver,
+    {
+        self.push_field(
+            Target::Type(type_name.into()),
+            field_name,
+            Box::new(move |shared| {
+                Arc::new(DetachedAsyncFn {
+                    resolver,
                     shared: Arc::clone(shared),
                 })
             }),
@@ -1002,6 +1080,25 @@ impl ServerBuilder {
         )
     }
 
+    /// Register an [`AsyncStreamResolver`] for root subscription field
+    /// `field_name` whose async setup may borrow `&self` and [`Ctx`].
+    pub fn async_subscription<R>(self, field_name: impl Into<String>, resolver: R) -> Self
+    where
+        R: AsyncStreamResolver,
+        <R::Stream as Stream>::Item: IntoEvent,
+    {
+        self.push_subscriber(
+            Target::Root(OperationType::Subscription),
+            field_name,
+            Box::new(move |shared| {
+                Arc::new(BorrowingSubscribeAsyncFn {
+                    resolver,
+                    shared: Arc::clone(shared),
+                })
+            }),
+        )
+    }
+
     /// Register any `artemis-core` [`SubscriptionResolver`] for
     /// `type_name.field_name`, which must be a root subscription field (the
     /// escape hatch, like [`field_resolver`](Self::field_resolver)).
@@ -1073,6 +1170,26 @@ impl ServerBuilder {
             Box::new(move |shared| {
                 Arc::new(AsyncFn {
                     f,
+                    shared: Arc::clone(shared),
+                })
+            }),
+        )
+    }
+
+    /// Register an [`AsyncResolver`] as the per-event step for root
+    /// subscription field `field_name` whose future may borrow `&self` and
+    /// [`Ctx`].
+    pub fn async_subscription_event<R>(self, field_name: impl Into<String>, resolver: R) -> Self
+    where
+        R: AsyncResolver,
+    {
+        self.push_field_kind(
+            Target::Root(OperationType::Subscription),
+            field_name,
+            FieldKind::SubscriptionEvent,
+            Box::new(move |shared| {
+                Arc::new(BorrowingAsyncFn {
+                    resolver,
                     shared: Arc::clone(shared),
                 })
             }),
@@ -1273,6 +1390,20 @@ impl ServerBuilder {
         self.push_plain_entity(type_name, move |shared| {
             Arc::new(EntityTryAsyncFn {
                 f,
+                shared: Arc::clone(shared),
+            })
+        })
+    }
+
+    /// Register an [`AsyncEntityResolver`] for entity `type_name` whose
+    /// per-representation futures may borrow `&self` and [`EntityCtx`].
+    pub fn async_entity<R>(self, type_name: impl Into<String>, resolver: R) -> Self
+    where
+        R: AsyncEntityResolver,
+    {
+        self.push_plain_entity(type_name, move |shared| {
+            Arc::new(BorrowingEntityAsyncFn {
+                resolver,
                 shared: Arc::clone(shared),
             })
         })

@@ -26,12 +26,11 @@
 //!   `ServerBuilder`.
 //!
 //! The generated code uses only the public API of `artemis-server`: it
-//! makes the builder calls (`sdl_named`, `resolver`, `resolver_async`,
-//! `try_resolver_async`, `subscription`, `try_subscription_async`,
-//! `subscription_event`, `subscription_event_async`, `list_stream`,
-//! `list_stream_async`,
-//! `entity_fn`, `try_entity_fn_async`, `scalar_fn`, `default_resolver`) a
-//! hand-written server would.
+//! makes the builder calls (`sdl_named`, `resolver`, `async_resolver`,
+//! `detached_async_resolver`, `subscription`, `async_subscription`,
+//! `subscription_event`, `async_subscription_event`, `list_stream`,
+//! `async_list_stream`, `entity_fn`, `async_entity`, `scalar_fn`,
+//! `default_resolver`) a hand-written server would.
 //!
 //! # Use
 //!
@@ -177,12 +176,13 @@
 //!
 //! A field of the subscription root is a method too, but it subscribes
 //! rather than resolves: it returns the field's source stream,
-//! `Result<EventStream<T>, Error>` (or `ResolverFuture<EventStream<T>>`
+//! `Result<EventStream<T>, Error>` (or `impl Future<Output =
+//! Result<EventStream<T>, Error>> + Send`, implemented as `async fn`,
 //! when async), where `T` is the field's type and
 //! `artemis_server::EventStream<T>` is a boxed `Stream` of `Result<T,
-//! Error>` events. It is registered with `ServerBuilder::subscription`, and
-//! each event is executed against the subscription's selection set as the
-//! field's value.
+//! Error>` events. It is registered with `ServerBuilder::subscription`
+//! (or `async_subscription`), and each event is executed against the
+//! subscription's selection set as the field's value.
 //!
 //! [`Config::subscription_event`] adds the optional per-event step: the
 //! stream then carries source events of a Rust type you name (a generated
@@ -190,7 +190,7 @@
 //! second method, `{field}_event(&self, ctx, event, args) -> Result<T,
 //! Error>`, maps each event to the field's value with the field's
 //! arguments and the event's own dataloaders. It is registered with
-//! `ServerBuilder::subscription_event` (or `_async` with
+//! `ServerBuilder::subscription_event` (or `async_subscription_event` with
 //! [`Config::subscription_event_async`]); an `Err` there is a field error of
 //! that event's response, and the subscription goes on.
 //!
@@ -208,13 +208,14 @@
 //!
 //! [`Config::list_stream`] (or [`Config::list_stream_async`]) makes a list
 //! field's method return a stream of the list's items rather than the
-//! list: `Result<EventStream<Item>, Error>` (or
-//! `ResolverFuture<EventStream<Item>>`), where `Item` is the item type
-//! (`[Product!]!` streams `Product`, `[String]` streams `Option<String>`).
-//! It is registered with `ServerBuilder::list_stream` (`_async`): with
-//! `@stream` the server sends each item as the stream produces it, and
-//! otherwise collects the stream into the list. An `Err` item ends the list
-//! with that field error. The option on a field that is not a list, or on a
+//! list: `Result<EventStream<Item>, Error>` (or `impl Future<Output =
+//! Result<EventStream<Item>, Error>> + Send`, implemented as `async fn`),
+//! where `Item` is the item type (`[Product!]!` streams `Product`,
+//! `[String]` streams `Option<String>`). It is registered with
+//! `ServerBuilder::list_stream` (`async_list_stream`): with `@stream` the
+//! server sends each item as the stream produces it, and otherwise
+//! collects the stream into the list. An `Err` item ends the list with
+//! that field error. The option on a field that is not a list, or on a
 //! subscription root field, is a generator error located in the SDL.
 //!
 //! ```text
@@ -227,16 +228,25 @@
 //!
 //! ## Async methods
 //!
-//! A method configured async returns `ResolverFuture<T>`, a generated
-//! alias for `Pin<Box<dyn Future<Output = Result<T, Error>> + Send +
-//! 'static>>`; implementations return `Box::pin(async move { .. })`,
-//! taking what they need from `self` and the context first. The future
-//! must be `'static` because the runtime polls it after the resolver call
-//! returns. A trait method returning `impl Future + Send + 'static`
-//! would still capture the `&self` and `&Ctx` lifetimes; opting out
-//! (`use<>`) needs Rust 1.87 and every implementation to repeat it. The
-//! boxed alias costs one allocation per call (measured in `benches/`) and
-//! asks nothing of implementations.
+//! Async trait methods use return-position `impl Future<Output = Result<T,
+//! Error>> + Send` — no `Box::pin` and no boxed future alias in user code:
+//!
+//! - **Root fields** (`Query`, `Mutation`, `Subscription` subscribe and
+//!   event methods), **federation entities** ([`Config::entity_async`]),
+//!   and **async list streams** ([`Config::list_stream_async`]) return
+//!   `impl Future<Output = Result<T, Error>> + Send`. Implement them as
+//!   plain `async fn`: the future can borrow `&self`, `&Ctx<'_>` (or
+//!   `&EntityCtx<'_>`), and `parent` across `.await` without hoisting.
+//! - **Non-root object field resolvers** ([`Config::resolve_async`] on a
+//!   non-root type) return `impl Future<Output = Result<T, Error>> + Send +
+//!   use<'a, Self>` with `&'a self`. The executor compacts each parent
+//!   object in place on its zero-clone detached fast path
+//!   (`FieldResolver::resolve_detached_borrowed`), so the future cannot
+//!   borrow `ctx` or the borrowed `{Type}Ref<'_>` parent across `.await`
+//!   without cloning the parent object on every list element. Extract what
+//!   the future needs from `ctx` and `parent` before `async move { .. }`;
+//!   `&self` can still be borrowed across `.await`, and there is no
+//!   hand-written `Box::pin`.
 //!
 //! ## Names
 //!

@@ -157,6 +157,67 @@ where
     }
 }
 
+/// An async stream-producing resolver (for subscriptions or async lists) whose
+/// setup future may borrow `&self` and [`Ctx`].
+///
+/// Register with [`crate::ServerBuilder::async_subscription`] or
+/// [`crate::ServerBuilder::async_list_stream`]. Because the setup future can
+/// borrow `&Ctx` across `.await`, implementations can be written as `async fn`
+/// without boxing the future or hoisting context lookups.
+pub trait AsyncStreamResolver: Send + Sync + 'static {
+    /// The stream produced when setup succeeds.
+    type Stream: Stream + Send + 'static;
+
+    /// Produce the stream asynchronously.
+    fn resolve(&self, ctx: &Ctx<'_>) -> impl Future<Output = Result<Self::Stream, Error>> + Send;
+}
+
+/// Adapter for [`AsyncStreamResolver`] as a [`SubscriptionResolver`].
+pub(crate) struct BorrowingSubscribeAsyncFn<R> {
+    pub(crate) resolver: R,
+    pub(crate) shared: Arc<Shared>,
+}
+
+impl<R> SubscriptionResolver for BorrowingSubscribeAsyncFn<R>
+where
+    R: AsyncStreamResolver,
+    <R::Stream as Stream>::Item: IntoEvent,
+{
+    fn subscribe<'a>(&'a self, ctx: ResolveContext<'a>) -> SubscribeFuture<'a> {
+        let shared = &self.shared;
+        SubscribeFuture::pending(async move {
+            let ctx = Ctx::new(ctx, shared);
+            match self.resolver.resolve(&ctx).await {
+                Ok(stream) => Ok(map_events(stream, shared)),
+                Err(e) => Err(shared.policy.map(e)),
+            }
+        })
+    }
+}
+
+/// Adapter for [`AsyncStreamResolver`] as a [`ListStreamResolver`].
+pub(crate) struct BorrowingListStreamAsyncFn<R> {
+    pub(crate) resolver: R,
+    pub(crate) shared: Arc<Shared>,
+}
+
+impl<R> ListStreamResolver for BorrowingListStreamAsyncFn<R>
+where
+    R: AsyncStreamResolver,
+    <R::Stream as Stream>::Item: IntoEvent,
+{
+    fn resolve_stream<'a>(&'a self, ctx: ResolveContext<'a>) -> ListStreamFuture<'a> {
+        let shared = &self.shared;
+        ListStreamFuture::pending(async move {
+            let ctx = Ctx::new(ctx, shared);
+            match self.resolver.resolve(&ctx).await {
+                Ok(stream) => Ok(map_events(stream, shared)),
+                Err(e) => Err(shared.policy.map(e)),
+            }
+        })
+    }
+}
+
 /// The per-event scope of a server with dataloaders: a fresh lazy scope (and
 /// batch dispatcher) for every event.
 pub(crate) struct EventLoaders;

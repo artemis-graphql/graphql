@@ -23,13 +23,13 @@ impl schema::PersonResolvers for Whole {
         Ok(None)
     }
 
-    fn posts(
+    async fn posts(
         &self,
         _: &Ctx<'_>,
         _: schema::PersonRef<'_>,
         _: schema::PersonPostsArgs,
-    ) -> schema::ResolverFuture<Vec<Option<String>>> {
-        Box::pin(async move { Ok(Vec::new()) })
+    ) -> Result<Vec<Option<String>>, Error> {
+        Ok(Vec::new())
     }
 }
 

@@ -32,8 +32,12 @@ impl schema::SubscriptionResolvers for Resolvers {
         Ok(Box::pin(artemis_server::stream::iter([])))
     }
 
-    fn names_event(&self, _: &Ctx<'_>, event: schema::Person) -> schema::ResolverFuture<schema::Person> {
-        Box::pin(async move { Ok(event) })
+    async fn names_event(
+        &self,
+        _: &Ctx<'_>,
+        event: schema::Person,
+    ) -> Result<schema::Person, Error> {
+        Ok(event)
     }
 }
 
