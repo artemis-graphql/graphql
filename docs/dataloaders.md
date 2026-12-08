@@ -65,9 +65,11 @@ assert_eq!(batches.load(Ordering::SeqCst), 1);
   `loader_factory_named` take a factory. `loader_factory_with_context` builds the loader
   from request data, for example the caller's credentials.
 - `ctx.loader::<L>()` gets this request's loader.
-- `entity_loader` serves federation `_entities` through a loader, so
-  `_entities` and ordinary fields that load the same keys share one batch
-  and cache (see [federation](federation.md)).
+- `entity_loader::<L>("Product", "sku")` serves federation `_entities`
+  through a loader by naming the `@key` field (with `entity_loader_with_key`
+  for compound keys or custom projections), so `_entities` and ordinary
+  fields that load the same keys share one batch and cache (see
+  [federation](federation.md)).
 
 ## Using the crate on its own
 

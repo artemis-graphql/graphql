@@ -112,9 +112,7 @@ pub fn server(inventory: &Arc<Inventory>) -> Result<Server, artemis_server::Buil
                     .ok_or_else(|| Error::internal_message(format!("warehouse {code} is missing")))
             })
         })
-        .entity_loader::<ProductLoader>("Product", |rep| {
-            rep.get("sku").and_then(Value::as_str).map(str::to_owned)
-        })
+        .entity_loader::<ProductLoader>("Product", "sku")
         .build()
 }
 

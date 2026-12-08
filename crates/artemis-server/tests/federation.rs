@@ -168,7 +168,7 @@ fn products_server(loader: &ProductLoader) -> Server {
                 _ => None,
             })
         })
-        .entity_loader::<ProductLoader>("Product", ProductKey::of)
+        .entity_loader_with_key::<ProductLoader>("Product", ProductKey::of)
         .entity("DeprecatedProduct", |_ctx, rep| {
             let dp = deprecated_product();
             Ok(
@@ -447,6 +447,94 @@ fn bad_representations_fail_per_item() {
                 "User representation without email",
                 vec!["_entities".to_owned(), "1".to_owned()],
                 Some(codes::BAD_USER_INPUT)
+            ),
+        ]
+    );
+}
+
+#[derive(Clone)]
+struct IntIdLoader;
+
+impl artemis_dataloader::BatchLoader for IntIdLoader {
+    type Key = i64;
+    type Value = Value;
+    type Error = std::convert::Infallible;
+    fn load(
+        &self,
+        keys: &[i64],
+    ) -> impl Future<Output = Result<HashMap<i64, Value>, Self::Error>> + Send {
+        std::future::ready(Ok(keys
+            .iter()
+            .filter(|&&k| k > 0)
+            .map(|&k| {
+                (
+                    k,
+                    Value::object([
+                        ("id", Value::Int(k)),
+                        ("label", Value::from(format!("item-{k}"))),
+                    ]),
+                )
+            })
+            .collect()))
+    }
+}
+
+#[test]
+fn entity_loader_by_name_converts_via_from_value_and_errors_per_item() {
+    let server = Server::builder()
+        .sdl(
+            r#"
+            extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+            type Query { ok: Boolean }
+            type Item @key(fields: "id") { id: Int! label: String! }
+            "#,
+        )
+        .loader(IntIdLoader)
+        .query("ok", |_| Ok(true))
+        .entity_loader::<IntIdLoader>("Item", "id")
+        .build()
+        .expect("server builds");
+
+    let response = run(
+        &server,
+        Request::new(format!("{ENTITIES}... on Item {{ id label }} }} }}")).variable(
+            "representations",
+            v(r#"[
+                { __typename: "Item", id: 1 },
+                { __typename: "Item" },
+                { __typename: "Item", id: "not-an-int" },
+                { __typename: "Item", id: 0 },
+                { __typename: "Item", id: 2 }
+            ]"#),
+        ),
+    );
+    assert_eq!(
+        response.data.unwrap().to_json_string(),
+        r#"{"_entities":[{"id":1,"label":"item-1"},null,null,null,{"id":2,"label":"item-2"}]}"#
+    );
+    let errors: Vec<_> = response
+        .errors
+        .iter()
+        .map(|e| {
+            (
+                e.message.as_str(),
+                e.path.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                e.extensions.get("code").and_then(Value::as_str),
+            )
+        })
+        .collect();
+    assert_eq!(
+        errors,
+        [
+            (
+                "representation of Item does not contain its key fields",
+                vec!["_entities".to_owned(), "1".to_owned()],
+                Some(codes::BAD_USER_INPUT),
+            ),
+            (
+                "representation of Item does not contain its key fields",
+                vec!["_entities".to_owned(), "2".to_owned()],
+                Some(codes::BAD_USER_INPUT),
             ),
         ]
     );

@@ -321,12 +321,7 @@ fn federation_entities_propagate_per_entity_local_context() {
                 Ok(items)
             }
         })
-        .entity_loader::<ItemLoader>("Loaded", |rep| {
-            rep.fields()
-                .get("id")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-        })
+        .entity_loader::<ItemLoader>("Loaded", "id")
         .resolver("Single", "info", |ctx| {
             let org = ctx.local_opt::<Org>().map_or("-", |o| o.0.as_str());
             let note = ctx.local::<RowNote>()?;

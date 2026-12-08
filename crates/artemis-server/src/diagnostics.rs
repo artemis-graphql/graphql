@@ -55,6 +55,9 @@ pub enum DiagnosticCode {
     /// An entity resolver names a type that is not a resolvable entity
     /// (no `@key`, or only `resolvable: false` keys).
     NotAnEntityType,
+    /// A dataloader-backed entity resolver names a key field that is not
+    /// part of any resolvable `@key` of that entity type.
+    NotAnEntityKey,
     /// Two entity resolvers are registered for the same type.
     DuplicateEntityResolver,
     /// An entity type with a resolvable `@key` has no entity resolver.
@@ -113,6 +116,7 @@ impl DiagnosticCode {
             Self::DuplicateDirectiveWiring => "DUPLICATE_DIRECTIVE_WIRING",
             Self::DirectiveWiringFailed => "DIRECTIVE_WIRING_FAILED",
             Self::NotAnEntityType => "NOT_AN_ENTITY_TYPE",
+            Self::NotAnEntityKey => "NOT_AN_ENTITY_KEY",
             Self::DuplicateEntityResolver => "DUPLICATE_ENTITY_RESOLVER",
             Self::MissingEntityResolver => "MISSING_ENTITY_RESOLVER",
             Self::FederationDisabled => "FEDERATION_DISABLED",

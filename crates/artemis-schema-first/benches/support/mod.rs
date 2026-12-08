@@ -225,9 +225,7 @@ pub fn hand_written(store: &Arc<Store>) -> Server {
             let store = ctx.data_arc::<Store>()?;
             Ok(async move { Ok(iter(store.list(first, Some(price), None))) })
         })
-        .entity_loader::<ProductLoader>("Product", |rep| {
-            rep.get("id").and_then(Value::as_str).map(str::to_owned)
-        })
+        .entity_loader::<ProductLoader>("Product", "id")
         .build()
         .expect("hand-written server")
 }
