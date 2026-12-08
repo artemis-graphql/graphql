@@ -67,7 +67,7 @@ pub fn federation_server() -> Server {
         .query("product", |_| Ok(Value::Null))
         .query("deprecatedProduct", |_| Ok(Value::Null))
         .resolver("User", "averageProductsCreatedPerYear", |ctx| {
-            let obj = ctx.parent().as_object();
+            let obj = ctx.parent_value().as_object();
             let total = obj
                 .and_then(|o| o.get("totalProductsCreated"))
                 .and_then(Value::as_i64);

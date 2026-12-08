@@ -74,7 +74,7 @@ fn server(c: &Counters) -> Server {
     Server::builder()
         .sdl(SDL)
         .incremental_delivery(true)
-        .loader(move || {
+        .loader_factory(move || {
             c.live.fetch_add(1, Ordering::SeqCst);
             artemis_dataloader::DataLoader::new(BioLoader {
                 calls: Arc::clone(&c.calls),
@@ -108,7 +108,7 @@ fn server(c: &Counters) -> Server {
         })
         .resolver("User", "bio", |ctx| {
             let id = ctx
-                .parent()
+                .parent_value()
                 .as_object()
                 .and_then(|o| o.get("id"))
                 .and_then(Value::as_i64);
@@ -122,7 +122,7 @@ fn server(c: &Counters) -> Server {
         })
         .resolver("User", "friends", |ctx| {
             let id = ctx
-                .parent()
+                .parent_value()
                 .as_object()
                 .and_then(|o| o.get("id"))
                 .and_then(Value::as_i64)

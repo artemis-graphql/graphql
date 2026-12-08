@@ -71,8 +71,8 @@ fn nested_with_local_matches_list_with_local_precedence_and_clear_semantics() {
             Ok(WithLocal::new(inner, Org("outer")))
         })
         .resolver("Node", "summary", |ctx| {
-            let org = ctx.local::<Org>().map_or("-", |o| o.0);
-            let note = ctx.local::<RowNote>().map_or("-", |n| n.0);
+            let org = ctx.local_opt::<Org>().map_or("-", |o| o.0);
+            let note = ctx.local_opt::<RowNote>().map_or("-", |n| n.0);
             Ok(format!("{org}|{note}"))
         })
         .build()

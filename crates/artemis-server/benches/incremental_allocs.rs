@@ -61,7 +61,7 @@ fn server(incremental: bool) -> Server {
         })
         .resolver("Item", "label", |ctx| {
             let id = ctx
-                .parent()
+                .parent_value()
                 .as_object()
                 .and_then(|o| o.get("id"))
                 .and_then(Value::as_i64)
@@ -76,7 +76,7 @@ fn server(incremental: bool) -> Server {
                 Ok(v)
             })
         })
-        .loader(|| DataLoader::new(LabelLoader))
+        .loader_factory(|| DataLoader::new(LabelLoader))
         .build()
         .expect("valid server")
 }

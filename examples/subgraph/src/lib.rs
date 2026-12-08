@@ -33,8 +33,8 @@ mod inventory;
 
 use std::sync::Arc;
 
-use artemis_axum::GraphQL;
-use artemis_axum::ws::{ConnectionData, ConnectionInit, ConnectionRejected, GraphQLWs, Shutdown};
+use artemis_axum::ws::{ConnectionData, ConnectionInit, ConnectionRejected, GraphQLWs};
+use artemis_axum::{GraphQL, Shutdown};
 use artemis_server::{Error, Request, Server, Value, codes, stream};
 use axum::Router;
 use axum::http::StatusCode;
@@ -68,9 +68,9 @@ pub fn server(inventory: &Arc<Inventory>) -> Result<Server, artemis_server::Buil
         // `@defer` / `@stream`: multipart over HTTP, payloads over SSE and WS.
         .incremental_delivery(true)
         .app_data_arc(Arc::clone(inventory))
-        .batch_loader(ProductLoader(Arc::clone(inventory)))
-        .batch_loader(WarehouseLoader(Arc::clone(inventory)))
-        .scalar_fn("DateTime", datetime::serialize, datetime::parse_value)
+        .loader(ProductLoader(Arc::clone(inventory)))
+        .loader(WarehouseLoader(Arc::clone(inventory)))
+        .scalar("DateTime", datetime::serialize, datetime::parse_value)
         .map_error::<InventoryError>()
         .query("product", |ctx| {
             let loader = ctx.loader::<ProductLoader>()?;
@@ -82,17 +82,17 @@ pub fn server(inventory: &Arc<Inventory>) -> Result<Server, artemis_server::Buil
         .query("products", |ctx| {
             let first = ctx.arg::<Option<usize>>("first")?.unwrap_or(10);
             let since = ctx.arg::<Option<i64>>("updatedSince")?;
-            let inventory = ctx.try_data::<Inventory>()?;
+            let inventory = ctx.data::<Inventory>()?;
             let products = inventory.list(first, since);
             Ok(stream::iter(products.into_iter().map(|p| p.to_value())))
         })
         .query("me", |ctx| {
             Ok(ctx
-                .data::<Viewer>()
+                .data_opt::<Viewer>()
                 .map(|v| Value::object([("id", Value::from(v.id.as_str()))])))
         })
         .mutation("restock", |ctx| {
-            if ctx.data::<Viewer>().is_none() {
+            if ctx.data_opt::<Viewer>().is_none() {
                 return Err(
                     Error::new(format!("restocking requires the {USER_HEADER} header"))
                         .with_code(codes::UNAUTHENTICATED),
@@ -101,19 +101,19 @@ pub fn server(inventory: &Arc<Inventory>) -> Result<Server, artemis_server::Buil
             let sku: String = ctx.arg("sku")?;
             let quantity: i64 = ctx.arg("quantity")?;
             Ok(ctx
-                .try_data::<Inventory>()?
+                .data::<Inventory>()?
                 .restock(&sku, quantity)?
                 .to_value())
         })
         .subscription("stockChanged", |ctx| {
             let sku = ctx.arg::<Option<String>>("sku")?;
             Ok(ctx
-                .try_data::<Inventory>()?
+                .data::<Inventory>()?
                 .stock_changes(sku, Product::to_value))
         })
         .resolver("Product", "warehouse", |ctx| {
             let loader = ctx.loader::<WarehouseLoader>()?;
-            let code = ctx.parent_as::<String>("warehouseCode")?;
+            let code = ctx.parent_field::<String>("warehouseCode")?;
             Ok(async move {
                 loader
                     .load(code.clone())

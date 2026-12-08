@@ -152,7 +152,7 @@ pub(crate) fn finish_decoding(
 ///
 /// let server = Server::builder()
 ///     .sdl("type Query { tenant: String! }")
-///     .query("tenant", |ctx| Ok(ctx.try_data::<Tenant>()?.0.clone()))
+///     .query("tenant", |ctx| Ok(ctx.data::<Tenant>()?.0.clone()))
 ///     .build()
 ///     .unwrap();
 /// let app: Router = Router::new().route("/graphql", post(graphql).get(graphql)).with_state(server);

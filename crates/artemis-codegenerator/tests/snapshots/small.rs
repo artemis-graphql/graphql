@@ -501,7 +501,7 @@ where
     R: ProductResolvers + Send + Sync + 'static,
 {
     builder.resolver("Product", "price", move |ctx| {
-        let parent = ProductRef::from_value_ref(ctx.parent())?;
+        let parent = ProductRef::from_value_ref(ctx.parent_value())?;
         let args = ProductPriceArgs::from_ctx(&ctx)?;
         resolvers.price(&ctx, parent, args)
     })

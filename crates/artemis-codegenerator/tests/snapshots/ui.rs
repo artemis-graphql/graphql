@@ -164,7 +164,7 @@ where
     R: BookResolvers + Send + Sync + 'static,
 {
     builder.resolver("Book", "title", move |ctx| {
-        let parent = BookRef::from_value_ref(ctx.parent())?;
+        let parent = BookRef::from_value_ref(ctx.parent_value())?;
         let args = BookTitleArgs::from_ctx(&ctx)?;
         resolvers.title(&ctx, parent, args)
     })

@@ -30,7 +30,7 @@
 \*   "missing"        nothing (root fields are required by default)
 \*   "resolverOnRoot" resolver("Subscription", "f") instead
 \*   "eventOnly"      subscription_event("f") without a subscribe resolver
-\*   "outside"        subscription("f") plus subscription_resolver("Query", "q")
+\*   "outside"        subscription("f") plus subscription_impl("Query", "q")
 EXTENDS Naturals, FiniteSets
 
 Loads == {"ok", "unreadable", "broken"}

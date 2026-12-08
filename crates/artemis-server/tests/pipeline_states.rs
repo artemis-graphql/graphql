@@ -388,7 +388,7 @@ async fn request_extensions_agree_on_every_route() {
                 })
                 .automatic_persisted_queries(ApqConfig::default());
             if loaders {
-                b = b.batch_loader(Echo);
+                b = b.loader(Echo);
             }
             if observer {
                 b = b.instrumentation(Observer);

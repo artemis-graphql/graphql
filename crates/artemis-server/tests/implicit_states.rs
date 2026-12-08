@@ -196,7 +196,7 @@ fn a_named_entity_loader_is_verified_with_its_types() {
         Server::builder()
             .sdl(SUBGRAPH)
             .query("a", |_| Ok(1))
-            .loader_named("users", || DataLoader::new(Accounts))
+            .loader_factory_named("users", || DataLoader::new(Accounts))
             .entity_loader_named::<Users>("User", "users", user_id),
     );
     assert_eq!(
@@ -212,7 +212,7 @@ fn a_named_entity_loader_is_verified_with_its_types() {
     let server = Server::builder()
         .sdl(SUBGRAPH)
         .query("a", |_| Ok(1))
-        .loader_named("users", || DataLoader::new(Users))
+        .loader_factory_named("users", || DataLoader::new(Users))
         .entity_loader_named::<Users>("User", "users", user_id)
         .build()
         .expect("the named loader has the entity resolver's types");

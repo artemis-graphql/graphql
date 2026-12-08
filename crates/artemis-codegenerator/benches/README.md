@@ -16,8 +16,8 @@ byte-identical responses without errors for every workload.
 ## What the runtime comparison measures
 
 Both sides make the same builder calls (hand-written closures vs the
-generated traits' `field_resolver`, `list_stream_resolver`,
-`entity_resolver`, `resolver`) over
+generated traits' `resolver_impl`, `list_stream_impl`,
+`entity_impl`, `resolver`) over
 the same typed store and dataloaders; the generated side is the
 checked-in `tests/snapshots/bench_runtime.rs`. The difference is the
 typed layer:

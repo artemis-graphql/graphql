@@ -162,8 +162,8 @@ fn base(store: &Arc<Store>) -> ServerBuilder {
     Server::builder()
         .sdl(SDL)
         .app_data_arc(Arc::clone(store))
-        .batch_loader(AuthorLoader)
-        .batch_loader(ProductLoader(Arc::clone(store)))
+        .loader(AuthorLoader)
+        .loader(ProductLoader(Arc::clone(store)))
         .incremental_delivery(true)
 }
 
@@ -190,20 +190,20 @@ pub fn hand_written(store: &Arc<Store>) -> Server {
             let contains = filter
                 .and_then(|f| f.get("nameContains"))
                 .and_then(Value::as_str);
-            let store = ctx.try_data::<Store>()?;
+            let store = ctx.data::<Store>()?;
             Ok(store.list(first, min_price, contains))
         })
         .query("viewer", |ctx| {
-            Ok(ctx.data::<Viewer>().map(|v| v.0.clone()))
+            Ok(ctx.data_opt::<Viewer>().map(|v| v.0.clone()))
         })
         .resolver("Product", "label", |ctx| {
-            let name = ctx.parent_as::<String>("name")?;
-            let price = ctx.parent_as::<i64>("price")?;
+            let name = ctx.parent_field::<String>("name")?;
+            let price = ctx.parent_field::<i64>("price")?;
             Ok(label(&name, price))
         })
         .resolver("Product", "author", |ctx| {
             let loader = ctx.loader::<AuthorLoader>()?;
-            let id = ctx.parent_as::<String>("authorId")?;
+            let id = ctx.parent_field::<String>("authorId")?;
             Ok(async move {
                 loader
                     .load(id.clone())
@@ -213,12 +213,12 @@ pub fn hand_written(store: &Arc<Store>) -> Server {
         })
         .query("productStream", |ctx| {
             let first = ctx.arg::<Option<usize>>("first")?.unwrap_or(10);
-            let store = ctx.try_data::<Store>()?;
+            let store = ctx.data::<Store>()?;
             Ok(iter(store.list(first, None, None)))
         })
         .resolver("Product", "related", |ctx| {
             let first = ctx.arg::<Option<usize>>("first")?.unwrap_or(3);
-            let price = ctx.parent_as::<i64>("price")?;
+            let price = ctx.parent_field::<i64>("price")?;
             let store = ctx.data_arc::<Store>()?;
             Ok(async move { Ok(iter(store.list(first, Some(price), None))) })
         })

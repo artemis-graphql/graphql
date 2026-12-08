@@ -1018,14 +1018,14 @@ where
     builder
         .resolver("Person", "friend", {
             let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.friend(&ctx, PersonRef::from_value_ref(ctx.parent())?)
+            move |ctx| resolvers.friend(&ctx, PersonRef::from_value_ref(ctx.parent_value())?)
         })
-        .list_stream_resolver("Person", "posts", {
+        .list_stream_impl("Person", "posts", {
             struct __Handler<__R>(Arc<__R>);
             impl<__R: PersonResolvers + Send + Sync + 'static> AsyncStreamResolver for __Handler<__R> {
                 type Stream = EventStream<Option<String>>;
                 async fn resolve(&self, ctx: &Ctx<'_>) -> Result<EventStream<Option<String>>, Error> {
-                    let parent = PersonRef::from_value_ref(ctx.parent())?;
+                    let parent = PersonRef::from_value_ref(ctx.parent_value())?;
                     let args = PersonPostsArgs::from_ctx(ctx)?;
                     self.0.posts(ctx, parent, args).await
                 }
@@ -1044,7 +1044,7 @@ where
             let resolvers = Arc::clone(&resolvers);
             move |ctx| resolvers.search(&ctx, QuerySearchArgs::from_ctx(&ctx)?)
         })
-        .field_resolver("Query", "nodes", {
+        .resolver_impl("Query", "nodes", {
             struct __Handler<__R>(Arc<__R>);
             impl<__R: QueryResolvers + Send + Sync + 'static> AsyncResolver for __Handler<__R> {
                 type Output = Vec<Node>;
@@ -1090,7 +1090,7 @@ where
             let resolvers = Arc::clone(&resolvers);
             move |ctx| resolvers.numbers(&ctx, QueryNumbersArgs::from_ctx(&ctx)?)
         })
-        .list_stream_resolver("Query", "people", {
+        .list_stream_impl("Query", "people", {
             struct __Handler<__R>(Arc<__R>);
             impl<__R: QueryResolvers + Send + Sync + 'static> AsyncStreamResolver for __Handler<__R> {
                 type Stream = EventStream<Person>;
@@ -1119,7 +1119,7 @@ where
         .subscription_event("greetings", {
             let resolvers = Arc::clone(&resolvers);
             move |ctx| {
-                let event = <Person as FromValue>::from_value(ctx.parent())?;
+                let event = <Person as FromValue>::from_value(ctx.parent_value())?;
                 let args = SubscriptionGreetingsArgs::from_ctx(&ctx)?;
                 resolvers.greetings_event(&ctx, event, args)
             }
@@ -1128,12 +1128,12 @@ where
             let resolvers = Arc::clone(&resolvers);
             move |ctx| resolvers.names(&ctx)
         })
-        .subscription_event_resolver("names", {
+        .subscription_event_impl("names", {
             struct __Handler<__R>(Arc<__R>);
             impl<__R: SubscriptionResolvers + Send + Sync + 'static> AsyncResolver for __Handler<__R> {
                 type Output = String;
                 async fn resolve(&self, ctx: &Ctx<'_>) -> Result<String, Error> {
-                    let event = <Person as FromValue>::from_value(ctx.parent())?;
+                    let event = <Person as FromValue>::from_value(ctx.parent_value())?;
                     self.0.names_event(ctx, event).await
                 }
             }

@@ -553,7 +553,7 @@ where
     R: AccountResolvers + Send + Sync + 'static,
 {
     builder.resolver("Account", "score", move |ctx| {
-        let parent = AccountRef::from_value_ref(ctx.parent())?;
+        let parent = AccountRef::from_value_ref(ctx.parent_value())?;
         let args = AccountScoreArgs::from_ctx(&ctx)?;
         resolvers.score(&ctx, parent, args)
     })
@@ -575,7 +575,7 @@ pub fn register_book_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> Ser
 where
     R: BookEntity + Send + Sync + 'static,
 {
-    builder.entity_resolver("Book", {
+    builder.entity_impl("Book", {
         struct __Handler<__R>(Arc<__R>);
         impl<__R: BookEntity + Send + Sync + 'static> AsyncEntityResolver for __Handler<__R> {
             type Output = Option<Book>;

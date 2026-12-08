@@ -26,10 +26,10 @@
 //!   `ServerBuilder`.
 //!
 //! The generated code uses only the public API of `artemis-server`: it
-//! makes the builder calls (`sdl_named`, `resolver`, `field_resolver`,
-//! `subscription`, `subscription_resolver`, `subscription_event`,
-//! `subscription_event_resolver`, `list_stream_resolver`, `entity`,
-//! `entity_resolver`, `scalar_fn`, `default_resolver`) a hand-written server
+//! makes the builder calls (`sdl_named`, `resolver`, `resolver_impl`,
+//! `subscription`, `subscription_impl`, `subscription_event`,
+//! `subscription_event_impl`, `list_stream_impl`, `entity`,
+//! `entity_impl`, `scalar`, `default_resolver`) a hand-written server
 //! would.
 //!
 //! # Use
@@ -134,14 +134,14 @@
 //!
 //! impl schema::QueryResolvers for Library {
 //!     fn book(&self, ctx: &Ctx<'_>, args: schema::QueryBookArgs) -> Result<Option<schema::Book>, Error> {
-//!         let shelf = ctx.try_data::<Shelf>()?;
+//!         let shelf = ctx.data::<Shelf>()?;
 //!         Ok(shelf.find(&args.id).map(|b| schema::Book { id: b.id.clone() }))
 //!     }
 //! }
 //!
 //! impl schema::BookResolvers for Library {
 //!     fn title(&self, ctx: &Ctx<'_>, parent: schema::BookRef<'_>, args: schema::BookTitleArgs) -> Result<String, Error> {
-//!         let title = ctx.try_data::<Shelf>()?.title(parent.id()?);
+//!         let title = ctx.data::<Shelf>()?.title(parent.id()?);
 //!         Ok(if args.upper == Some(true) { title.to_uppercase() } else { title })
 //!     }
 //! }
@@ -181,7 +181,7 @@
 //! when async), where `T` is the field's type and
 //! `artemis_server::EventStream<T>` is a boxed `Stream` of `Result<T,
 //! Error>` events. It is registered with `ServerBuilder::subscription`
-//! (or `subscription_resolver`), and each event is executed against the
+//! (or `subscription_impl`), and each event is executed against the
 //! subscription's selection set as the field's value.
 //!
 //! [`Config::subscription_event`] adds the optional per-event step: the
@@ -190,7 +190,7 @@
 //! second method, `{field}_event(&self, ctx, event, args) -> Result<T,
 //! Error>`, maps each event to the field's value with the field's
 //! arguments and the event's own dataloaders. It is registered with
-//! `ServerBuilder::subscription_event` (or `subscription_event_resolver` with
+//! `ServerBuilder::subscription_event` (or `subscription_event_impl` with
 //! [`Config::subscription_event_async`]); an `Err` there is a field error of
 //! that event's response, and the subscription goes on.
 //!
@@ -212,7 +212,7 @@
 //! Result<EventStream<Item>, Error>> + Send`, implemented as `async fn`),
 //! where `Item` is the item type (`[Product!]!` streams `Product`,
 //! `[String]` streams `Option<String>`). It is registered with
-//! `ServerBuilder::resolver` (or `list_stream_resolver` when async): with `@stream` the
+//! `ServerBuilder::resolver` (or `list_stream_impl` when async): with `@stream` the
 //! server sends each item as the stream produces it, and otherwise
 //! collects the stream into the list. An `Err` item ends the list with
 //! that field error. The option on a field that is not a list, or on a

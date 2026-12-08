@@ -3,7 +3,7 @@
 ## Scalars
 
 A custom scalar declared in the SDL needs a coercion. Without one, the
-build fails. `scalar_fn` takes two functions. `serialize` turns the value a
+build fails. `scalar` takes two functions. `serialize` turns the value a
 resolver produced into the wire value. `parse` turns an input (a literal or
 a variable) into the value resolvers receive:
 
@@ -29,7 +29,7 @@ fn parse(v: &Value) -> Result<Value, Error> {
 
 let server = Server::builder()
     .sdl("scalar Money type Query { double(amount: Money!): Money! }")
-    .scalar_fn("Money", serialize, parse)
+    .scalar("Money", serialize, parse)
     .query("double", |ctx| Ok(ctx.arg::<i64>("amount")? * 2))
     .build()
     .unwrap();
@@ -42,7 +42,7 @@ tester
     .assert_error(ExpectedError::containing("Money needs two decimals"));
 ```
 
-`scalar` takes an `artemis_core::ScalarCoercer` implementation instead. The
+`scalar_impl` takes an `artemis_core::ScalarCoercer` implementation instead. The
 macros' `Scalar` derive and the codegenerator's `ScalarType::coercion`
 register the same calls.
 

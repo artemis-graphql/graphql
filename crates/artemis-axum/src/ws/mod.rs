@@ -15,7 +15,7 @@
 //!
 //! let server = Server::builder()
 //!     .sdl("type Query { me: String } type Subscription { ticks(count: Int!): Int! }")
-//!     .query("me", |ctx| Ok(ctx.data::<User>().map(|u| u.0.clone())))
+//!     .query("me", |ctx| Ok(ctx.data_opt::<User>().map(|u| u.0.clone())))
 //!     .subscription("ticks", |ctx| Ok(stream::iter(0..ctx.arg::<i64>("count")?)))
 //!     .build()
 //!     .unwrap();
@@ -120,7 +120,7 @@
 mod connection;
 pub(crate) mod lifecycle;
 
-pub use crate::Shutdown;
+use crate::Shutdown;
 pub(crate) mod message;
 
 use std::convert::Infallible;
@@ -157,7 +157,7 @@ pub const DEFAULT_MAX_MESSAGE_SIZE: usize = crate::DEFAULT_BODY_LIMIT;
 /// The close codes the server sends (PROTOCOL.md, RFC 6455 §7.4.1 and
 /// `graphql-ws`'s `CloseCode` enum).
 pub mod close_code {
-    /// Graceful server shutdown ([`super::Shutdown`]).
+    /// Graceful server shutdown ([`crate::Shutdown`]).
     pub const GOING_AWAY: u16 = 1001;
     /// A message over [`super::GraphQLWs::max_message_size`].
     pub const MESSAGE_TOO_BIG: u16 = 1009;

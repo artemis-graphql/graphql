@@ -670,13 +670,13 @@ where
     builder
         .resolver("Listing", "summary", {
             let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.summary(&ctx, ListingRef::from_value_ref(ctx.parent())?)
+            move |ctx| resolvers.summary(&ctx, ListingRef::from_value_ref(ctx.parent_value())?)
         })
         .resolver("Listing", "badge", {
             let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.badge(&ctx, ListingRef::from_value_ref(ctx.parent())?)
+            move |ctx| resolvers.badge(&ctx, ListingRef::from_value_ref(ctx.parent_value())?)
         })
-        .field_resolver("Listing", "author", {
+        .resolver_impl("Listing", "author", {
             struct __Handler<__R>(Arc<__R>);
             impl<__R: ListingResolvers + Send + Sync + 'static> DetachedAsyncResolver for __Handler<__R> {
                 type Output = Author;
@@ -684,7 +684,7 @@ where
                     &'a self,
                     ctx: &Ctx<'_>,
                 ) -> Result<impl Future<Output = Result<Author, Error>> + Send + use<'a, __R>, Error> {
-                    let parent = ListingRef::from_value_ref(ctx.parent())?;
+                    let parent = ListingRef::from_value_ref(ctx.parent_value())?;
                     Ok(self.0.author(ctx, parent))
                 }
             }
@@ -700,9 +700,9 @@ where
     builder
         .resolver("Product", "label", {
             let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.label(&ctx, ProductRef::from_value_ref(ctx.parent())?)
+            move |ctx| resolvers.label(&ctx, ProductRef::from_value_ref(ctx.parent_value())?)
         })
-        .field_resolver("Product", "author", {
+        .resolver_impl("Product", "author", {
             struct __Handler<__R>(Arc<__R>);
             impl<__R: ProductResolvers + Send + Sync + 'static> DetachedAsyncResolver for __Handler<__R> {
                 type Output = Author;
@@ -710,18 +710,18 @@ where
                     &'a self,
                     ctx: &Ctx<'_>,
                 ) -> Result<impl Future<Output = Result<Author, Error>> + Send + use<'a, __R>, Error> {
-                    let parent = ProductRef::from_value_ref(ctx.parent())?;
+                    let parent = ProductRef::from_value_ref(ctx.parent_value())?;
                     Ok(self.0.author(ctx, parent))
                 }
             }
             __Handler(Arc::clone(&resolvers))
         })
-        .list_stream_resolver("Product", "related", {
+        .list_stream_impl("Product", "related", {
             struct __Handler<__R>(Arc<__R>);
             impl<__R: ProductResolvers + Send + Sync + 'static> AsyncStreamResolver for __Handler<__R> {
                 type Stream = EventStream<Product>;
                 async fn resolve(&self, ctx: &Ctx<'_>) -> Result<EventStream<Product>, Error> {
-                    let parent = ProductRef::from_value_ref(ctx.parent())?;
+                    let parent = ProductRef::from_value_ref(ctx.parent_value())?;
                     let args = ProductRelatedArgs::from_ctx(ctx)?;
                     self.0.related(ctx, parent, args).await
                 }
@@ -735,7 +735,7 @@ pub fn register_product_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> 
 where
     R: ProductEntity + Send + Sync + 'static,
 {
-    builder.entity_resolver("Product", {
+    builder.entity_impl("Product", {
         struct __Handler<__R>(Arc<__R>);
         impl<__R: ProductEntity + Send + Sync + 'static> AsyncEntityResolver for __Handler<__R> {
             type Output = Option<Product>;
@@ -758,7 +758,7 @@ where
     R: QueryResolvers + Send + Sync + 'static,
 {
     builder
-        .field_resolver("Query", "product", {
+        .resolver_impl("Query", "product", {
             struct __Handler<__R>(Arc<__R>);
             impl<__R: QueryResolvers + Send + Sync + 'static> AsyncResolver for __Handler<__R> {
                 type Output = Option<Product>;

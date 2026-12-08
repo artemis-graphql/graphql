@@ -208,8 +208,8 @@ fn badge(currency: &str, price: i64) -> String {
 fn base(store: &Arc<Store>) -> ServerBuilder {
     Server::builder()
         .app_data_arc(Arc::clone(store))
-        .batch_loader(AuthorLoader)
-        .batch_loader(ProductLoader(Arc::clone(store)))
+        .loader(AuthorLoader)
+        .loader(ProductLoader(Arc::clone(store)))
         .incremental_delivery(true)
 }
 
@@ -264,7 +264,7 @@ pub fn dynamic(store: &Arc<Store>) -> Server {
             let contains = filter
                 .and_then(|f| f.get("nameContains"))
                 .and_then(Value::as_str);
-            let store = ctx.try_data::<Store>()?;
+            let store = ctx.data::<Store>()?;
             let first = usize::try_from(first).unwrap_or(0);
             Ok(Value::List(
                 store
@@ -296,7 +296,7 @@ pub fn dynamic(store: &Arc<Store>) -> Server {
                 Some(v) => v.as_i64().unwrap_or(50),
             };
             let search = filter.and_then(|f| f.get("search")).and_then(Value::as_str);
-            let store = ctx.try_data::<Store>()?;
+            let store = ctx.data::<Store>()?;
             let limit = usize::try_from(limit).unwrap_or(0);
             Ok(Value::List(
                 store
@@ -307,16 +307,16 @@ pub fn dynamic(store: &Arc<Store>) -> Server {
             ))
         })
         .query("viewer", |ctx| {
-            Ok(ctx.data::<Viewer>().map(|v| v.0.clone()))
+            Ok(ctx.data_opt::<Viewer>().map(|v| v.0.clone()))
         })
         .resolver("Product", "label", |ctx| {
-            let name = ctx.parent_as::<String>("name")?;
-            let price = ctx.parent_as::<i64>("price")?;
+            let name = ctx.parent_field::<String>("name")?;
+            let price = ctx.parent_field::<i64>("price")?;
             Ok(label(&name, price))
         })
         .resolver("Product", "author", |ctx| {
             let loader = ctx.loader::<AuthorLoader>()?;
-            let id = ctx.parent_as::<String>("authorId")?;
+            let id = ctx.parent_field::<String>("authorId")?;
             Ok(async move {
                 let author = loader.load(id.clone()).await?;
                 author
@@ -325,18 +325,18 @@ pub fn dynamic(store: &Arc<Store>) -> Server {
             })
         })
         .resolver("Listing", "summary", |ctx| {
-            let title = ctx.parent_as::<String>("title")?;
-            let category = ctx.parent_as::<String>("category")?;
+            let title = ctx.parent_field::<String>("title")?;
+            let category = ctx.parent_field::<String>("category")?;
             Ok(summary(&title, &category))
         })
         .resolver("Listing", "badge", |ctx| {
-            let currency = ctx.parent_as::<String>("currency")?;
-            let price = ctx.parent_as::<i64>("price")?;
+            let currency = ctx.parent_field::<String>("currency")?;
+            let price = ctx.parent_field::<i64>("price")?;
             Ok(badge(&currency, price))
         })
         .resolver("Listing", "author", |ctx| {
             let loader = ctx.loader::<AuthorLoader>()?;
-            let id = ctx.parent_as::<String>("authorId")?;
+            let id = ctx.parent_field::<String>("authorId")?;
             Ok(async move {
                 let author = loader.load(id.clone()).await?;
                 author
@@ -346,7 +346,7 @@ pub fn dynamic(store: &Arc<Store>) -> Server {
         })
         .query("productStream", |ctx| {
             let first = ctx.arg::<Option<i64>>("first")?.unwrap_or(10);
-            let store = ctx.try_data::<Store>()?;
+            let store = ctx.data::<Store>()?;
             let first = usize::try_from(first).unwrap_or(0);
             let items: Vec<Value> = store
                 .list(first, None, None)
@@ -357,7 +357,7 @@ pub fn dynamic(store: &Arc<Store>) -> Server {
         })
         .resolver("Product", "related", |ctx| {
             let first = ctx.arg::<Option<i64>>("first")?;
-            let price = ctx.parent_as::<i64>("price")?;
+            let price = ctx.parent_field::<i64>("price")?;
             let store = ctx.data_arc::<Store>()?;
             Ok(async move {
                 let first = usize::try_from(first.unwrap_or(3)).unwrap_or(0);
@@ -429,7 +429,7 @@ impl generated::QueryResolvers for Generated {
         let (min_price, contains) = args
             .filter
             .map_or((None, None), |f| (f.min_price, f.name_contains));
-        let store = ctx.try_data::<Store>()?;
+        let store = ctx.data::<Store>()?;
         Ok(store
             .list(first, min_price.map(i64::from), contains.as_deref())
             .into_iter()
@@ -443,7 +443,7 @@ impl generated::QueryResolvers for Generated {
             .map_or((Some(ListingStatus::Active), Some(0), 50, None), |f| {
                 (f.status, f.min_price, f.limit.unwrap_or(50), f.search)
             });
-        let store = ctx.try_data::<Store>()?;
+        let store = ctx.data::<Store>()?;
         let limit = usize::try_from(limit).unwrap_or(0);
         Ok(store
             .list_listings(limit, status, min_price.map(i64::from), search.as_deref())
@@ -453,7 +453,7 @@ impl generated::QueryResolvers for Generated {
     }
 
     fn viewer(&self, ctx: &Ctx<'_>) -> Result<Option<String>, Error> {
-        Ok(ctx.data::<Viewer>().map(|v| v.0.clone()))
+        Ok(ctx.data_opt::<Viewer>().map(|v| v.0.clone()))
     }
 
     fn product_stream(
@@ -462,7 +462,7 @@ impl generated::QueryResolvers for Generated {
         args: QueryProductStreamArgs,
     ) -> Result<EventStream<Product>, Error> {
         let first = usize::try_from(args.first.unwrap_or(10)).unwrap_or(0);
-        let store = ctx.try_data::<Store>()?;
+        let store = ctx.data::<Store>()?;
         let items: Vec<Result<Product, Error>> = store
             .list(first, None, None)
             .into_iter()
@@ -504,7 +504,7 @@ impl generated::ProductResolvers for Generated {
     ) -> Result<EventStream<Product>, Error> {
         let first = usize::try_from(args.first.unwrap_or(3)).unwrap_or(0);
         let price = parent.price()?;
-        let store = ctx.try_data::<Store>()?;
+        let store = ctx.data::<Store>()?;
         let items: Vec<Result<Product, Error>> = store
             .list(first, Some(i64::from(price)), None)
             .into_iter()

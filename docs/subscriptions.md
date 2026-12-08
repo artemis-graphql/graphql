@@ -14,9 +14,9 @@ let server = Server::builder()
     .query("ok", |_| Ok(true))
     // The subscribe step: a stream of source events.
     .subscription("greetings", |ctx| Ok(stream::iter(ctx.arg::<Vec<String>>("to")?)))
-    // Optional: map each event (`ctx.parent()`) to the field's value.
+    // Optional: map each event (`ctx.parent_value()`) to the field's value.
     .subscription_event("greetings", |ctx| {
-        Ok(format!("Hello, {}!", ctx.parent().as_str().unwrap_or_default()))
+        Ok(format!("Hello, {}!", ctx.parent_value().as_str().unwrap_or_default()))
     })
     .build()
     .unwrap();
@@ -69,7 +69,7 @@ let server = Server::builder()
     .sdl("type Query { ok: Boolean } type Subscription { hello: String! }")
     .query("ok", |_| Ok(true))
     .subscription("hello", |ctx| {
-        let name = ctx.data::<Viewer>().map_or("stranger", |v| v.0.as_str()).to_owned();
+        let name = ctx.data_opt::<Viewer>().map_or("stranger", |v| v.0.as_str()).to_owned();
         Ok(stream::iter([format!("hi {name}")]))
     })
     .build()

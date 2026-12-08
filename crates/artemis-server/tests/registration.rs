@@ -167,7 +167,7 @@ fn async_entities_run_concurrently_and_share_one_batch() {
     let batches = Arc::new(AtomicUsize::new(0));
     let server = Server::builder()
         .sdl(SUBGRAPH)
-        .batch_loader(NameLoader(Arc::clone(&batches)))
+        .loader(NameLoader(Arc::clone(&batches)))
         .query("ping", |_| Ok(true))
         .entity("User", |ctx, rep| {
             let loader = ctx.loader::<NameLoader>()?;
@@ -242,7 +242,7 @@ fn try_async_resolvers_short_circuit_setup_errors_and_map_future_errors() {
             type User @key(fields: "id") { id: ID! name: String! shout: String! }
             "#,
         )
-        .batch_loader(NameLoader(Arc::clone(&batches)))
+        .loader(NameLoader(Arc::clone(&batches)))
         .query("user", |ctx| {
             Ok(lookup(ctx.arg("id")?, ctx.loader::<NameLoader>()?))
         })
@@ -252,7 +252,7 @@ fn try_async_resolvers_short_circuit_setup_errors_and_map_future_errors() {
         })
         .mutation("touch", |ctx| Ok(touch(ctx.arg("v")?)))
         .resolver("User", "shout", |ctx| {
-            let name = ctx.parent_as::<String>("name")?;
+            let name = ctx.parent_field::<String>("name")?;
             Ok(async move { Ok(shout(name).await?) })
         })
         .entity("User", |ctx, rep| {
@@ -358,7 +358,7 @@ fn async_trait_handlers_borrow_self_and_context_across_await() {
         async fn resolve(&self, ctx: &Ctx<'_>) -> Result<Value, Error> {
             let id: String = ctx.arg("id")?;
             tokio::task::yield_now().await;
-            let prefix = ctx.try_data::<Prefix>()?;
+            let prefix = ctx.data::<Prefix>()?;
             Ok(Value::object([
                 ("id", Value::from(format!("{}:{}:{id}", self.tag, prefix.0))),
                 ("raw", Value::from(id)),
@@ -377,7 +377,7 @@ fn async_trait_handlers_borrow_self_and_context_across_await() {
             &'a self,
             ctx: &Ctx<'_>,
         ) -> Result<impl Future<Output = Result<String, Error>> + Send + use<'a>, Error> {
-            let raw: String = ctx.parent_as("raw")?;
+            let raw: String = ctx.parent_field("raw")?;
             Ok(async move {
                 tokio::task::yield_now().await;
                 Ok(format!("{raw}-{}", self.suffix))
@@ -403,7 +403,7 @@ fn async_trait_handlers_borrow_self_and_context_across_await() {
                 .ok_or_else(|| Error::new("missing id"))?
                 .to_owned();
             tokio::task::yield_now().await;
-            let prefix = ctx.try_data::<Prefix>()?;
+            let prefix = ctx.data::<Prefix>()?;
             if id == "missing" {
                 return Ok(None);
             }
@@ -424,7 +424,7 @@ fn async_trait_handlers_borrow_self_and_context_across_await() {
         async fn resolve(&self, ctx: &Ctx<'_>) -> Result<EventStream<i64>, Error> {
             let count: i64 = ctx.arg("count")?;
             tokio::task::yield_now().await;
-            let prefix = ctx.try_data::<Prefix>()?;
+            let prefix = ctx.data::<Prefix>()?;
             let extra = i64::try_from(prefix.0.len()).unwrap_or(0);
             let offset = self.offset + extra;
             Ok(Box::pin(stream::iter(
@@ -441,9 +441,9 @@ fn async_trait_handlers_borrow_self_and_context_across_await() {
         type Output = String;
 
         async fn resolve(&self, ctx: &Ctx<'_>) -> Result<String, Error> {
-            let n = ctx.parent().as_i64().unwrap_or(0);
+            let n = ctx.parent_value().as_i64().unwrap_or(0);
             tokio::task::yield_now().await;
-            let prefix = ctx.try_data::<Prefix>()?;
+            let prefix = ctx.data::<Prefix>()?;
             Ok(format!("{}:{}:{n}", self.tag, prefix.0))
         }
     }
@@ -466,18 +466,18 @@ fn async_trait_handlers_borrow_self_and_context_across_await() {
     let server = Server::builder()
         .sdl(sdl)
         .app_data(Prefix("app".into()))
-        .field_resolver("Query", "item", RootItem { tag: "q".into() })
-        .field_resolver(
+        .resolver_impl("Query", "item", RootItem { tag: "q".into() })
+        .resolver_impl(
             "Item",
             "label",
             ItemLabel {
                 suffix: "ok".into(),
             },
         )
-        .list_stream_resolver("Query", "numbers", NumberStream { offset: 10 })
-        .subscription_resolver("Subscription", "ticks", NumberStream { offset: 1 })
-        .subscription_event_resolver("ticks", EventStep { tag: "ev".into() })
-        .entity_resolver("Item", ItemEntity { tag: "e".into() })
+        .list_stream_impl("Query", "numbers", NumberStream { offset: 10 })
+        .subscription_impl("Subscription", "ticks", NumberStream { offset: 1 })
+        .subscription_event_impl("ticks", EventStep { tag: "ev".into() })
+        .entity_impl("Item", ItemEntity { tag: "e".into() })
         .build()
         .unwrap();
 
@@ -607,18 +607,18 @@ fn unified_closure_inference_fields_and_streams() {
         })
         .mutation("mStream", |ctx| Ok(stream::iter(1..=ctx.arg::<i64>("n")?)))
         .resolver("Item", "rSync", |ctx| {
-            Ok(format!("s:{}", ctx.parent_as::<String>("id")?))
+            Ok(format!("s:{}", ctx.parent_field::<String>("id")?))
         })
         .resolver("Item", "rAsync", |ctx| {
-            let id = ctx.parent_as::<String>("id");
+            let id = ctx.parent_field::<String>("id");
             async move { Ok(format!("a:{}", id?)) }
         })
         .resolver("Item", "rTryAsync", |ctx| {
-            let id: String = ctx.parent_as("id")?;
+            let id: String = ctx.parent_field("id")?;
             Ok(async move { Ok(format!("t:{id}")) })
         })
         .resolver("Item", "rStream", |ctx| {
-            let id: String = ctx.parent_as("id")?;
+            let id: String = ctx.parent_field("id")?;
             Ok(async move { Ok(stream::iter(vec![i64::try_from(id.len())?])) })
         })
         .entity("Item", |_ctx, rep| Ok(rep.into_value()))
@@ -660,14 +660,14 @@ fn unified_closure_inference_subscriptions() {
         .query("ok", |_| Ok(true))
         .subscription("sSync", |ctx| Ok(stream::iter(0..ctx.arg::<i64>("n")?)))
         .subscription_event("sSync", |ctx| {
-            Ok(format!("s:{}", ctx.parent().as_i64().unwrap_or(0)))
+            Ok(format!("s:{}", ctx.parent_value().as_i64().unwrap_or(0)))
         })
         .subscription("sAsync", |ctx| {
             let n = ctx.arg::<i64>("n");
             async move { Ok(stream::iter(0..n?)) }
         })
         .subscription_event("sAsync", |ctx| {
-            let n = ctx.parent().as_i64().unwrap_or(0);
+            let n = ctx.parent_value().as_i64().unwrap_or(0);
             async move { Ok(format!("a:{n}")) }
         })
         .subscription("sTryAsync", |ctx| {
@@ -675,7 +675,10 @@ fn unified_closure_inference_subscriptions() {
             Ok(async move { Ok(stream::iter(0..n)) })
         })
         .subscription_event("sTryAsync", |ctx| {
-            let n = ctx.parent().as_i64().ok_or_else(|| Error::new("not int"))?;
+            let n = ctx
+                .parent_value()
+                .as_i64()
+                .ok_or_else(|| Error::new("not int"))?;
             Ok(async move { Ok(format!("t:{n}")) })
         })
         .build()

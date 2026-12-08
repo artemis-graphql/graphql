@@ -609,7 +609,7 @@ where
         .config
         .shutdown
         .as_ref()
-        .is_some_and(super::Shutdown::is_triggered)
+        .is_some_and(crate::Shutdown::is_triggered)
     {
         connection.on(Event::Shutdown);
     }

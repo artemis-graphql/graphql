@@ -12217,7 +12217,7 @@ where
     R: Domain0EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain0Entity", "tags", move |ctx| {
-        let parent = Domain0EntityRef::from_value_ref(ctx.parent())?;
+        let parent = Domain0EntityRef::from_value_ref(ctx.parent_value())?;
         let args = Domain0EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -12239,7 +12239,7 @@ where
     R: Domain10EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain10Entity", "tags", move |ctx| {
-        let parent = Domain10EntityRef::from_value_ref(ctx.parent())?;
+        let parent = Domain10EntityRef::from_value_ref(ctx.parent_value())?;
         let args = Domain10EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -12264,7 +12264,7 @@ where
     R: Domain11EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain11Entity", "tags", move |ctx| {
-        let parent = Domain11EntityRef::from_value_ref(ctx.parent())?;
+        let parent = Domain11EntityRef::from_value_ref(ctx.parent_value())?;
         let args = Domain11EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -12289,7 +12289,7 @@ where
     R: Domain12EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain12Entity", "tags", move |ctx| {
-        let parent = Domain12EntityRef::from_value_ref(ctx.parent())?;
+        let parent = Domain12EntityRef::from_value_ref(ctx.parent_value())?;
         let args = Domain12EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -12314,7 +12314,7 @@ where
     R: Domain13EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain13Entity", "tags", move |ctx| {
-        let parent = Domain13EntityRef::from_value_ref(ctx.parent())?;
+        let parent = Domain13EntityRef::from_value_ref(ctx.parent_value())?;
         let args = Domain13EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -12339,7 +12339,7 @@ where
     R: Domain14EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain14Entity", "tags", move |ctx| {
-        let parent = Domain14EntityRef::from_value_ref(ctx.parent())?;
+        let parent = Domain14EntityRef::from_value_ref(ctx.parent_value())?;
         let args = Domain14EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -12364,7 +12364,7 @@ where
     R: Domain15EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain15Entity", "tags", move |ctx| {
-        let parent = Domain15EntityRef::from_value_ref(ctx.parent())?;
+        let parent = Domain15EntityRef::from_value_ref(ctx.parent_value())?;
         let args = Domain15EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -12389,7 +12389,7 @@ where
     R: Domain16EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain16Entity", "tags", move |ctx| {
-        let parent = Domain16EntityRef::from_value_ref(ctx.parent())?;
+        let parent = Domain16EntityRef::from_value_ref(ctx.parent_value())?;
         let args = Domain16EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -12414,7 +12414,7 @@ where
     R: Domain17EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain17Entity", "tags", move |ctx| {
-        let parent = Domain17EntityRef::from_value_ref(ctx.parent())?;
+        let parent = Domain17EntityRef::from_value_ref(ctx.parent_value())?;
         let args = Domain17EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -12439,7 +12439,7 @@ where
     R: Domain18EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain18Entity", "tags", move |ctx| {
-        let parent = Domain18EntityRef::from_value_ref(ctx.parent())?;
+        let parent = Domain18EntityRef::from_value_ref(ctx.parent_value())?;
         let args = Domain18EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -12464,7 +12464,7 @@ where
     R: Domain19EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain19Entity", "tags", move |ctx| {
-        let parent = Domain19EntityRef::from_value_ref(ctx.parent())?;
+        let parent = Domain19EntityRef::from_value_ref(ctx.parent_value())?;
         let args = Domain19EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -12489,7 +12489,7 @@ where
     R: Domain1EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain1Entity", "tags", move |ctx| {
-        let parent = Domain1EntityRef::from_value_ref(ctx.parent())?;
+        let parent = Domain1EntityRef::from_value_ref(ctx.parent_value())?;
         let args = Domain1EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -12511,7 +12511,7 @@ where
     R: Domain20EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain20Entity", "tags", move |ctx| {
-        let parent = Domain20EntityRef::from_value_ref(ctx.parent())?;
+        let parent = Domain20EntityRef::from_value_ref(ctx.parent_value())?;
         let args = Domain20EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -12536,7 +12536,7 @@ where
     R: Domain21EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain21Entity", "tags", move |ctx| {
-        let parent = Domain21EntityRef::from_value_ref(ctx.parent())?;
+        let parent = Domain21EntityRef::from_value_ref(ctx.parent_value())?;
         let args = Domain21EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -12561,7 +12561,7 @@ where
     R: Domain22EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain22Entity", "tags", move |ctx| {
-        let parent = Domain22EntityRef::from_value_ref(ctx.parent())?;
+        let parent = Domain22EntityRef::from_value_ref(ctx.parent_value())?;
         let args = Domain22EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -12586,7 +12586,7 @@ where
     R: Domain23EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain23Entity", "tags", move |ctx| {
-        let parent = Domain23EntityRef::from_value_ref(ctx.parent())?;
+        let parent = Domain23EntityRef::from_value_ref(ctx.parent_value())?;
         let args = Domain23EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -12611,7 +12611,7 @@ where
     R: Domain24EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain24Entity", "tags", move |ctx| {
-        let parent = Domain24EntityRef::from_value_ref(ctx.parent())?;
+        let parent = Domain24EntityRef::from_value_ref(ctx.parent_value())?;
         let args = Domain24EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -12636,7 +12636,7 @@ where
     R: Domain2EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain2Entity", "tags", move |ctx| {
-        let parent = Domain2EntityRef::from_value_ref(ctx.parent())?;
+        let parent = Domain2EntityRef::from_value_ref(ctx.parent_value())?;
         let args = Domain2EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -12658,7 +12658,7 @@ where
     R: Domain3EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain3Entity", "tags", move |ctx| {
-        let parent = Domain3EntityRef::from_value_ref(ctx.parent())?;
+        let parent = Domain3EntityRef::from_value_ref(ctx.parent_value())?;
         let args = Domain3EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -12680,7 +12680,7 @@ where
     R: Domain4EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain4Entity", "tags", move |ctx| {
-        let parent = Domain4EntityRef::from_value_ref(ctx.parent())?;
+        let parent = Domain4EntityRef::from_value_ref(ctx.parent_value())?;
         let args = Domain4EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -12702,7 +12702,7 @@ where
     R: Domain5EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain5Entity", "tags", move |ctx| {
-        let parent = Domain5EntityRef::from_value_ref(ctx.parent())?;
+        let parent = Domain5EntityRef::from_value_ref(ctx.parent_value())?;
         let args = Domain5EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -12724,7 +12724,7 @@ where
     R: Domain6EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain6Entity", "tags", move |ctx| {
-        let parent = Domain6EntityRef::from_value_ref(ctx.parent())?;
+        let parent = Domain6EntityRef::from_value_ref(ctx.parent_value())?;
         let args = Domain6EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -12746,7 +12746,7 @@ where
     R: Domain7EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain7Entity", "tags", move |ctx| {
-        let parent = Domain7EntityRef::from_value_ref(ctx.parent())?;
+        let parent = Domain7EntityRef::from_value_ref(ctx.parent_value())?;
         let args = Domain7EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -12768,7 +12768,7 @@ where
     R: Domain8EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain8Entity", "tags", move |ctx| {
-        let parent = Domain8EntityRef::from_value_ref(ctx.parent())?;
+        let parent = Domain8EntityRef::from_value_ref(ctx.parent_value())?;
         let args = Domain8EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })
@@ -12790,7 +12790,7 @@ where
     R: Domain9EntityResolvers + Send + Sync + 'static,
 {
     builder.resolver("Domain9Entity", "tags", move |ctx| {
-        let parent = Domain9EntityRef::from_value_ref(ctx.parent())?;
+        let parent = Domain9EntityRef::from_value_ref(ctx.parent_value())?;
         let args = Domain9EntityTagsArgs::from_ctx(&ctx)?;
         resolvers.tags(&ctx, parent, args)
     })

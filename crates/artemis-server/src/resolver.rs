@@ -182,8 +182,8 @@ where
 
 /// An async field resolver whose future may borrow `&self` and [`Ctx`].
 ///
-/// Register with [`crate::ServerBuilder::field_resolver`] or
-/// [`crate::ServerBuilder::subscription_event_resolver`]. Because the returned
+/// Register with [`crate::ServerBuilder::resolver_impl`] or
+/// [`crate::ServerBuilder::subscription_event_impl`]. Because the returned
 /// future can borrow `&Ctx` across `.await`, implementations can be written as
 /// `async fn` without boxing or hoisting context lookups.
 ///
@@ -220,7 +220,7 @@ impl<R: AsyncResolver> FieldResolver for BorrowingAsyncFn<R> {
 /// A detached async field resolver whose synchronous setup reads what it needs
 /// from [`Ctx`] and whose returned future may borrow `&self` (but not `ctx`).
 ///
-/// Register with [`crate::ServerBuilder::field_resolver`]. Setup
+/// Register with [`crate::ServerBuilder::resolver_impl`]. Setup
 /// errors short-circuit synchronously as [`ResolveFuture::Ready`] without
 /// boxing, and the future stays on the executor's zero-clone detached fast
 /// path (`FieldResolver::resolve_detached_borrowed`) while still avoiding a
