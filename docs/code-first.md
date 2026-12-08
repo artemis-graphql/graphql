@@ -96,8 +96,10 @@ Tester::new(server)
   **`#[deprecated]`** becomes `@deprecated`.
 - **Federation 2**: add `#[graphql(key = "sku")]`, `shareable`, `external`,
   `requires = "..."`, `provides = "..."`, `override_from = "..."`,
-  `inaccessible`, `tag = "..."`, and `#[entity]` / `#[entity(batch)]` /
-  `#[entity(loader = MyLoader)]`. `extend schema @link(...)` is emitted
+  `inaccessible`, `tag = "..."`, declarative `#[entity(key = "sku", loader = MyLoader)]`
+  / `#[entity(from_representation)]` on `#[object(complex)]`, or method-level
+  `#[entity]` / `#[entity(batch)]` / `#[entity_key(loader = MyLoader)]`.
+  `extend schema @link(...)` is emitted
   automatically (or pick a version with
   `CodeFirstSchemaBuilder::federation(FederationVersion::V2_7)`).
 

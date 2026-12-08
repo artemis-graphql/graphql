@@ -71,6 +71,7 @@ impl From<StoreProduct> for Product {
 }
 
 #[object(complex)]
+#[entity(key = "sku", loader = ProductLoader)]
 impl Product {
     /// The warehouse holding this product, batched per level by the warehouse loader.
     async fn warehouse(&self, warehouses: DataLoader<WarehouseLoader>) -> Result<Warehouse, Error> {
@@ -80,12 +81,6 @@ impl Product {
             .await?
             .ok_or_else(|| Error::internal_message(format!("warehouse {code} is missing")))?;
         Warehouse::from_value(&val)
-    }
-
-    /// Resolve `Product` federation entities through the request's product loader.
-    #[entity(loader = ProductLoader)]
-    fn product_reference(sku: String) -> String {
-        sku
     }
 }
 

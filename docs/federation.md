@@ -62,12 +62,12 @@ artemis_test::block_on(tester.assert_subgraph_sdl(&[SDL]));
 There are four ways to register an entity resolver. Representations are
 routed by `__typename` and batched per type:
 
-| Builder call | Called |
-|---|---|
-| `entity_fn` / `entity_fn_async` / `try_entity_fn_async` | once per representation |
-| `entity_batch` | once per type per request, with every representation |
-| `entity_loader::<L>(type, key)` | through this request's `DataLoader<L>`: `key` projects a representation to `L::Key` |
-| `entity_from_representation` | the representation itself is the entity (no lookup) |
+| Builder call | Schema-first macro | Called |
+|---|---|---|
+| `entity_fn` / `entity_fn_async` / `try_entity_fn_async` | `#[entity(Type)]` on a function | once per representation |
+| `entity_batch` | `#[entity(Type, batch)]` on a function | once per type per request, with every representation |
+| `entity_loader::<L>(type, key)` | `#[entity(Type, key = "sku", loader = L)]` (or `key = ["a", "b"]`) on `#[resolvers]` / unit struct, or `#[entity_key(Type, loader = L)]` on a key-projection function | through this request's `DataLoader<L>`: `key` projects a representation to `L::Key` |
+| `entity_from_representation` | `#[entity(Type, from_representation)]` on `#[resolvers]` / unit struct | the representation itself is the entity (no lookup) |
 
 `entity_loader` is usually best. `_entities` and ordinary fields that load
 the same keys go through one loader, so they share a batch and a cache

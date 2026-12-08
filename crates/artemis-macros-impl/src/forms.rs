@@ -158,13 +158,15 @@ pub(crate) const fn decide_stream(pos: &[MarkerSym]) -> Result<(Pos1, bool), Str
     }
 }
 
-/// A positional argument of `#[entity]`.
+/// A positional argument of `#[entity]` or `#[entity_key]`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum EntitySym {
-    /// A type name (any identifier but `batch`).
+    /// A type name (any identifier other than the keywords `batch` and `from_representation`).
     Ident,
     /// The `batch` keyword.
     Batch,
+    /// The `from_representation` keyword.
+    FromRepresentation,
     /// Anything else (`a.b`, `"x"`).
     Other,
 }
@@ -173,21 +175,29 @@ impl EntitySym {
     pub(crate) fn of(p: &Positional) -> Self {
         match p.as_ident() {
             Some(i) if i == "batch" => Self::Batch,
+            Some(i) if i == "from_representation" => Self::FromRepresentation,
             Some(_) => Self::Ident,
             None => Self::Other,
         }
     }
 }
 
-/// How `#[entity]` resolves.
+/// How an `#[entity]` function resolves.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum EntityKind {
+pub(crate) enum EntityFnKind {
     /// `#[entity(T)]`: one representation per call.
     Single,
-    /// `#[entity(T, batch)]`.
+    /// `#[entity(T, batch)]`: every representation of a request at once.
     Batch,
-    /// `#[entity(T, loader = L)]`.
+}
+
+/// How a declarative `#[entity]` on a `#[resolvers]` impl block or unit struct resolves.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum EntityItemKind {
+    /// `#[entity(T, key = "sku", loader = L)]` or `key = ["a", "b"]`.
     Loader,
+    /// `#[entity(T, from_representation)]`.
+    FromRepresentation,
 }
 
 /// Where the entity type comes from.
@@ -199,45 +209,288 @@ pub(crate) enum EntityType {
     Default,
 }
 
-/// Why `#[entity]` arguments are rejected.
+/// Why `#[entity]` on a function is rejected.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum EntityError {
-    /// Not one of `T`, `T, batch` (or `batch` with a default type).
+pub(crate) enum EntityFnError {
+    /// Not one of `T`, `T, batch` (or empty / `batch` with a default type).
     Form,
     /// No type and no default type.
     NoType,
-    /// `batch` with `loader = L`.
-    BatchAndLoader,
-    /// `loader_name` without `loader = L`.
-    LoaderNameWithoutLoader,
+    /// `from_representation` placed on a function.
+    FromRepresentationOnFn,
+    /// `loader` / `loader_name` placed on a `#[entity]` function.
+    LoaderOnFn,
+    /// `key` placed on a `#[entity]` function.
+    KeyOnFn,
 }
 
-/// `spec/AttrArgs.tla` `Entity`: `pos` are the positional arguments (more
-/// than two are rejected by `Args::check` first).
-pub(crate) fn decide_entity(
+/// Boolean flags passed to the `#[entity]` decision tables.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Clone, Copy, Default, Debug)]
+pub(crate) struct EntityFlags {
+    pub(crate) loader: bool,
+    pub(crate) loader_name: bool,
+    pub(crate) key: bool,
+    pub(crate) default_type: bool,
+}
+
+/// Decision table for `#[entity(...)]` on a function (method or free fn).
+/// `pos` has at most two items (`Args::check` rejects more first).
+pub(crate) fn decide_entity_fn(
     pos: &[EntitySym],
-    loader: bool,
-    loader_name: bool,
-    default_type: bool,
-) -> Result<(EntityType, EntityKind), EntityError> {
+    flags: EntityFlags,
+) -> Result<(EntityType, EntityFnKind), EntityFnError> {
+    if pos.contains(&EntitySym::FromRepresentation) {
+        return Err(EntityFnError::FromRepresentationOnFn);
+    }
+    if flags.loader || flags.loader_name {
+        return Err(EntityFnError::LoaderOnFn);
+    }
+    if flags.key {
+        return Err(EntityFnError::KeyOnFn);
+    }
     let (ty, batch) = match pos {
         [] => (None, false),
         [EntitySym::Batch] => (None, true),
         [EntitySym::Ident] => (Some(EntityType::Positional), false),
         [EntitySym::Ident, EntitySym::Batch] => (Some(EntityType::Positional), true),
-        _ => return Err(EntityError::Form),
+        _ => return Err(EntityFnError::Form),
+    };
+    let ty = match ty {
+        Some(t) => t,
+        None if flags.default_type => EntityType::Default,
+        None => return Err(EntityFnError::NoType),
+    };
+    let kind = if batch {
+        EntityFnKind::Batch
+    } else {
+        EntityFnKind::Single
+    };
+    Ok((ty, kind))
+}
+
+/// Why declarative `#[entity(...)]` on an `impl` block or unit `struct` is rejected.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum EntityItemError {
+    /// `batch` placed on an item rather than a function.
+    BatchOnItem,
+    /// Positional arguments are not `T`, `T, from_representation`, empty, or `from_representation`.
+    Form,
+    /// No type and no default type.
+    NoType,
+    /// `from_representation` combined with `loader`, `loader_name`, or `key`.
+    FromRepresentationConflict,
+    /// `loader = L` without `key = "..."` / `key = [...]`.
+    LoaderWithoutKey,
+    /// `key = ...` without `loader = L`.
+    KeyWithoutLoader,
+    /// `loader_name = "..."` without `loader = L`.
+    LoaderNameWithoutLoader,
+    /// Neither `loader = L, key = ...` nor `from_representation` was given.
+    MissingMode,
+}
+
+/// Decision table for declarative `#[entity(...)]` on a `#[resolvers]` impl
+/// block or unit struct. `pos` has at most two items (`Args::check` rejects more).
+pub(crate) fn decide_entity_item(
+    pos: &[EntitySym],
+    flags: EntityFlags,
+) -> Result<(EntityType, EntityItemKind), EntityItemError> {
+    if pos.contains(&EntitySym::Batch) {
+        return Err(EntityItemError::BatchOnItem);
+    }
+    let (ty, from_rep) = match pos {
+        [] => (None, false),
+        [EntitySym::FromRepresentation] => (None, true),
+        [EntitySym::Ident] => (Some(EntityType::Positional), false),
+        [EntitySym::Ident, EntitySym::FromRepresentation] => (Some(EntityType::Positional), true),
+        _ => return Err(EntityItemError::Form),
+    };
+    let ty = match ty {
+        Some(t) => t,
+        None if flags.default_type => EntityType::Default,
+        None => return Err(EntityItemError::NoType),
+    };
+    let kind = match (from_rep, flags.loader, flags.loader_name, flags.key) {
+        (true, false, false, false) => EntityItemKind::FromRepresentation,
+        (true, _, _, _) => return Err(EntityItemError::FromRepresentationConflict),
+        (false, true, _, true) => EntityItemKind::Loader,
+        (false, true, _, false) => return Err(EntityItemError::LoaderWithoutKey),
+        (false, false, _, true) => return Err(EntityItemError::KeyWithoutLoader),
+        (false, false, true, false) => return Err(EntityItemError::LoaderNameWithoutLoader),
+        (false, false, false, false) => return Err(EntityItemError::MissingMode),
+    };
+    Ok((ty, kind))
+}
+
+/// Why `#[entity_key(...)]` on a function is rejected.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum EntityKeyError {
+    /// Positional argument is not a type name.
+    Form,
+    /// No type and no default type.
+    NoType,
+    /// Missing required `loader = L`.
+    MissingLoader,
+}
+
+/// Decision table for `#[entity_key(...)]` on a function. `pos` has at most one
+/// item (`Args::check` rejects more).
+pub(crate) fn decide_entity_key(
+    pos: &[EntitySym],
+    loader: bool,
+    default_type: bool,
+) -> Result<EntityType, EntityKeyError> {
+    let ty = match pos {
+        [] => None,
+        [EntitySym::Ident] => Some(EntityType::Positional),
+        _ => return Err(EntityKeyError::Form),
     };
     let ty = match ty {
         Some(t) => t,
         None if default_type => EntityType::Default,
-        None => return Err(EntityError::NoType),
+        None => return Err(EntityKeyError::NoType),
     };
-    let kind = match (batch, loader, loader_name) {
-        (true, true, _) => return Err(EntityError::BatchAndLoader),
-        (_, false, true) => return Err(EntityError::LoaderNameWithoutLoader),
-        (true, false, false) => EntityKind::Batch,
-        (false, true, _) => EntityKind::Loader,
-        (false, false, false) => EntityKind::Single,
-    };
-    Ok((ty, kind))
+    if !loader {
+        return Err(EntityKeyError::MissingLoader);
+    }
+    Ok(ty)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entity_fn_decision_table() {
+        let syms = [
+            EntitySym::Ident,
+            EntitySym::Batch,
+            EntitySym::FromRepresentation,
+            EntitySym::Other,
+        ];
+        let mut seqs: Vec<Vec<EntitySym>> = vec![vec![]];
+        for &a in &syms {
+            seqs.push(vec![a]);
+            for &b in &syms {
+                seqs.push(vec![a, b]);
+            }
+        }
+        for pos in &seqs {
+            for loader in [false, true] {
+                for loader_name in [false, true] {
+                    for key in [false, true] {
+                        for dflt in [false, true] {
+                            let res = decide_entity_fn(
+                                pos,
+                                EntityFlags {
+                                    loader,
+                                    loader_name,
+                                    key,
+                                    default_type: dflt,
+                                },
+                            );
+                            if pos.contains(&EntitySym::FromRepresentation) {
+                                assert_eq!(res, Err(EntityFnError::FromRepresentationOnFn));
+                            } else if loader || loader_name {
+                                assert_eq!(res, Err(EntityFnError::LoaderOnFn));
+                            } else if key {
+                                assert_eq!(res, Err(EntityFnError::KeyOnFn));
+                            } else if let Ok((ty, kind)) = res {
+                                // `batch` is never a type name and is always honoured.
+                                assert_eq!(
+                                    pos.contains(&EntitySym::Batch),
+                                    kind == EntityFnKind::Batch
+                                );
+                                if !dflt {
+                                    assert_eq!(ty, EntityType::Positional);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn entity_item_decision_table() {
+        let syms = [
+            EntitySym::Ident,
+            EntitySym::Batch,
+            EntitySym::FromRepresentation,
+            EntitySym::Other,
+        ];
+        let mut seqs: Vec<Vec<EntitySym>> = vec![vec![]];
+        for &a in &syms {
+            seqs.push(vec![a]);
+            for &b in &syms {
+                seqs.push(vec![a, b]);
+            }
+        }
+        for pos in &seqs {
+            for loader in [false, true] {
+                for loader_name in [false, true] {
+                    for key in [false, true] {
+                        for dflt in [false, true] {
+                            let res = decide_entity_item(
+                                pos,
+                                EntityFlags {
+                                    loader,
+                                    loader_name,
+                                    key,
+                                    default_type: dflt,
+                                },
+                            );
+                            if pos.contains(&EntitySym::Batch) {
+                                assert_eq!(res, Err(EntityItemError::BatchOnItem));
+                            } else if let Ok((ty, kind)) = res {
+                                match kind {
+                                    EntityItemKind::FromRepresentation => {
+                                        assert!(pos.contains(&EntitySym::FromRepresentation));
+                                        assert!(!loader && !loader_name && !key);
+                                    }
+                                    EntityItemKind::Loader => {
+                                        assert!(!pos.contains(&EntitySym::FromRepresentation));
+                                        assert!(loader && key);
+                                    }
+                                }
+                                if !dflt {
+                                    assert_eq!(ty, EntityType::Positional);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn entity_key_decision_table() {
+        for pos in [
+            vec![],
+            vec![EntitySym::Ident],
+            vec![EntitySym::Batch],
+            vec![EntitySym::FromRepresentation],
+            vec![EntitySym::Other],
+        ] {
+            for loader in [false, true] {
+                for dflt in [false, true] {
+                    let res = decide_entity_key(&pos, loader, dflt);
+                    match (pos.as_slice(), loader, dflt) {
+                        ([EntitySym::Ident], true, _) => {
+                            assert_eq!(res, Ok(EntityType::Positional));
+                        }
+                        ([], true, true) => assert_eq!(res, Ok(EntityType::Default)),
+                        ([EntitySym::Ident], false, _) | ([], false, true) => {
+                            assert_eq!(res, Err(EntityKeyError::MissingLoader));
+                        }
+                        ([], _, false) => assert_eq!(res, Err(EntityKeyError::NoType)),
+                        _ => assert_eq!(res, Err(EntityKeyError::Form)),
+                    }
+                }
+            }
+        }
+    }
 }

@@ -1,8 +1,14 @@
-error: a dataloader-backed #[entity] function only takes key fields (the loader does the loading): move this parameter to a resolver
+error: an #[entity_key] function only takes key fields (or `&Representation`): move this parameter to a resolver
   --> tests/ui/implicit_states.rs:30:21
    |
-30 | fn product_key(ctx: EntityCtx<'_>, sku: String) -> String {
+30 | fn product_key(ctx: EntityCtx<'_>, rep: Representation, sku: String) -> String {
    |                     ^^^^^^^^^^^^^
+
+error: an #[entity_key] function borrows the representation: take `&Representation`
+  --> tests/ui/implicit_states.rs:30:41
+   |
+30 | fn product_key(ctx: EntityCtx<'_>, rep: Representation, sku: String) -> String {
+   |                                         ^^^^^^^^^^^^^^
 
 error: the context is taken by another parameter: a function takes `Ctx<'_>` by value once, or `&Ctx<'_>` any number of times
   --> tests/ui/implicit_states.rs:36:33

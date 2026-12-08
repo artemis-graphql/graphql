@@ -65,6 +65,7 @@ fn main() {
     let single = sup::entity_single_fn();
     let batch = sup::entity_batch_fn();
     let loader = sup::entity_loader_fn();
+    let loader_struct = sup::entity_loader_struct();
     let input_obj = sup::derive_input_object_item();
     let input_obj_sdl = sup::derive_input_object_checked_item();
     let enum_item = sup::derive_enum_item();
@@ -76,7 +77,8 @@ fn main() {
     let entity_single_attr = quote!(Author);
     let entity_single_sdl_attr = quote!(Author, schema = #schema);
     let entity_batch_attr = quote!(Author, batch);
-    let entity_loader_attr = quote!(Author, loader = AuthorLoader);
+    let entity_loader_attr = quote!(Author, key = "id", loader = AuthorLoader);
+    let entity_key_attr = quote!(Author, loader = AuthorLoader);
 
     // Pre-clone inputs outside the measured closure so we measure expansion
     // itself rather than cloning the input TokenStream.
@@ -111,8 +113,14 @@ fn main() {
     measure_item("function/entity batch", &mut rows, &mut sizes, || {
         artemis_macros_impl::entity(entity_batch_attr.clone(), batch.clone())
     });
-    measure_item("function/entity loader", &mut rows, &mut sizes, || {
-        artemis_macros_impl::entity(entity_loader_attr.clone(), loader.clone())
+    measure_item(
+        "function/entity loader direct",
+        &mut rows,
+        &mut sizes,
+        || artemis_macros_impl::entity(entity_loader_attr.clone(), loader_struct.clone()),
+    );
+    measure_item("function/entity_key", &mut rows, &mut sizes, || {
+        artemis_macros_impl::entity_key(entity_key_attr.clone(), loader.clone())
     });
 
     measure_item("derive/input object", &mut rows, &mut sizes, || {

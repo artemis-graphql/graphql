@@ -71,6 +71,10 @@ pub fn entity_loader_fn() -> TokenStream {
     quote! { fn author_key(id: String) -> String { id } }
 }
 
+pub fn entity_loader_struct() -> TokenStream {
+    quote! { struct AuthorEntity; }
+}
+
 pub fn derive_input_object_item() -> TokenStream {
     quote! {
         struct BookInput {

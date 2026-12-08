@@ -58,19 +58,19 @@ error: `LocalContext` is always available and cheap to clone; take `LocalContext
 76 | async fn async_wrapped_arc(#[local] lc: Arc<LocalContext>) -> i32 {
    |                                         ^^^^^^^^^^^^^^^^^
 
-error: `#[local]` is not available here: a dataloader-backed #[entity] function only takes key fields (the loader does the loading)
+error: `#[local]` is not available here: an #[entity_key] function only takes key fields (or `&Representation`)
   --> tests/ui/local_context.rs:81:22
    |
 81 | fn loader_local_attr(#[local] t: &Tenant, id: String) -> String {
    |                      ^^^^^^^^
 
-error: a dataloader-backed #[entity] function only takes key fields (the loader does the loading): move this parameter to a resolver
+error: an #[entity_key] function only takes key fields (or `&Representation`): move this parameter to a resolver
   --> tests/ui/local_context.rs:86:24
    |
 86 | fn loader_lctx_val(lc: LocalContext, id: String) -> String {
    |                        ^^^^^^^^^^^^
 
-error: a dataloader-backed #[entity] function only takes key fields (the loader does the loading): move this parameter to a resolver
+error: an #[entity_key] function only takes key fields (or `&Representation`): move this parameter to a resolver
   --> tests/ui/local_context.rs:91:24
    |
 91 | fn loader_lctx_ref(lc: &LocalContext, id: String) -> String {
