@@ -1,14 +1,20 @@
 //! Rust source for a [`Plan`]: formatted text, written directly.
 
+use std::fmt::Write as _;
+
 use artemis_core::Value;
 
+use crate::arena::{StrArena, Sym};
 use crate::config::Layout;
+use crate::hash::FxHashSet;
+use crate::model::TypeRef;
 use crate::paths::{Paths, Rt};
 use crate::plan::{
-    AbstractItem, ArgsItem, DefaultExpr, EnumItem, EventMethod, FieldItem, KeyItem, KeyShape,
-    Method, ParentParam, Plan, ScalarItem, SdlEmbed, StructItem, TraitItem, TraitKind,
+    AbstractItem, ArgsItem, DefaultExpr, EnumItem, EventMethod, FieldItem, KeyDoc, KeyItem,
+    KeyShape, Method, ParentParam, Plan, RefKind, ScalarItem, SdlEmbed, StructItem, TraitItem,
+    TraitKind, kind_word,
 };
-use crate::writer::{Code, Lit, lit};
+use crate::writer::{Code, Lit, lit_len, raw_hashes};
 
 /// Lints the generated module allows: each fires (or not) depending on
 /// the schema's names and descriptions rather than on the generator, so
@@ -29,17 +35,20 @@ pub(crate) const ALLOWED_LINTS: &[&str] = &[
     "unreachable_pub",
 ];
 
+const SECTION_RULE: &str =
+    "// ----------------------------------------------------------------------";
+
 /// How the generated source is wrapped.
 #[derive(Debug, Clone)]
-pub(crate) struct Frame {
+pub(crate) struct Frame<'a> {
     /// `pub mod <name> { ... }` around everything (for `include!`), or a
     /// module file (for `mod name;`).
-    pub(crate) module: Option<String>,
+    pub(crate) module: Option<&'a str>,
     /// The source names, for the header and the module docs.
-    pub(crate) sources: Vec<String>,
+    pub(crate) sources: Vec<&'a str>,
 }
 
-fn estimate_capacity(plan: &Plan) -> usize {
+fn estimate_capacity(plan: &Plan<'_>) -> usize {
     let sdl_bytes: usize = plan
         .sdl
         .iter()
@@ -48,70 +57,285 @@ fn estimate_capacity(plan: &Plan) -> usize {
             SdlEmbed::File { name, include } => name.len() + include.len() + 64,
         })
         .sum();
-    let est = plan.scalars.len() * 128
-        + plan.enums.len() * 700
-        + plan.inputs.len() * 1100
-        + plan.objects.len() * 1800
-        + plan.abstracts.len() * 1100
-        + plan.keys.len() * 700
-        + plan.args.len() * 600
-        + plan.traits.len() * 900
+    let enum_bytes: usize = plan.enums.len() * 380 + plan.all_enum_values.len() * 110;
+    let input_bytes: usize = plan
+        .inputs
+        .iter()
+        .map(|s| 420 + s.fields.len() * 220 + if s.boxed { 240 } else { 0 })
+        .sum();
+    let object_bytes: usize = plan
+        .objects
+        .iter()
+        .map(|s| {
+            let ref_bytes = if s.parent_ref.is_some() {
+                640 + s.fields.len() * 190
+            } else {
+                0
+            };
+            420 + s.fields.len() * 200 + ref_bytes + if s.boxed { 240 } else { 0 }
+        })
+        .sum();
+    let abstract_bytes: usize = plan
+        .abstracts
+        .iter()
+        .map(|a| 520 + a.members.len() * 240 + if a.boxed { 240 } else { 0 })
+        .sum();
+    let key_bytes: usize = plan
+        .keys
+        .iter()
+        .map(|k| {
+            let n = match &k.shape {
+                KeyShape::Struct(f) => f.len(),
+                KeyShape::Enum(v) => v.iter().map(|(_, _, f)| f.len() + 2).sum(),
+            };
+            520 + n * 160
+        })
+        .sum();
+    let args_bytes: usize = plan.args.iter().map(|a| 380 + a.fields.len() * 130).sum();
+    let trait_bytes: usize = plan
+        .traits
+        .iter()
+        .map(|t| match &t.kind {
+            TraitKind::Fields { methods, .. } => 520 + methods.len() * 420,
+            TraitKind::Entity { .. } => 700,
+        })
+        .sum();
+    let est = plan.scalars.len() * 140
+        + enum_bytes
+        + input_bytes
+        + object_bytes
+        + abstract_bytes
+        + key_bytes
+        + args_bytes
+        + trait_bytes
+        + plan.traits.len() * 110
         + sdl_bytes
         + 4096;
     est.max(16 * 1024)
 }
 
-pub(crate) fn emit(plan: &Plan, frame: &Frame) -> String {
-    // The body is written at the depth it ends up at, and copied verbatim:
-    // re-indenting it line by line would also indent the lines inside its
-    // multi-line string literals (the embedded SDL), changing their text.
-    let mut body = Code::with_capacity(estimate_capacity(plan));
-    let e = Emitter {
-        plan,
-        p: &plan.paths,
-    };
-    if frame.module.is_some() {
-        body.indent();
-    }
-    e.body(&mut body);
-    if frame.module.is_some() {
-        body.dedent();
-    }
-    let body = body.finish();
+/// Pre-mark every [`Rt`] item that [`Emitter::body`] will emit so the header
+/// (`use` lines) and body can be written directly into a single `Code` buffer
+/// in one pass without a second allocation or multi-megabyte `insert_str` shift.
+#[allow(clippy::too_many_lines)]
+fn premark_paths(plan: &Plan<'_>) {
+    let p = &plan.paths;
+    // Always emitted by `resolvers`: `umbrella`, `register_schema`, `register`.
+    p.mark(Rt::Send);
+    p.mark(Rt::Sync);
+    p.mark(Rt::ServerBuilder);
+    p.mark(Rt::Registration);
 
-    let mut out = Code::with_capacity(body.len() + 2048);
-    out.line(&format!(
+    if !plan.enums.is_empty() {
+        p.mark(Rt::Value);
+        p.mark(Rt::Error);
+        p.mark(Rt::FromValue);
+        p.mark(Rt::Result);
+        p.mark(Rt::EnumValue);
+        p.mark(Rt::UnknownEnumValue);
+        p.mark(Rt::IntoValue);
+    }
+
+    let mut any_value_default = false;
+    let mut any_one_of = false;
+    for (structs, is_input) in [(&plan.inputs, true), (&plan.objects, false)] {
+        for s in structs {
+            p.mark(Rt::Value);
+            p.mark(Rt::IntoValue);
+            p.mark(Rt::FromValue);
+            p.mark(Rt::Result);
+            p.mark(Rt::Error);
+            let fields = plan.fields(s.fields);
+            if s.one_of {
+                any_one_of = true;
+                p.mark(Rt::InputObject);
+                if !fields.is_empty() {
+                    p.mark(Rt::InputField);
+                }
+            } else if s.parent_ref.is_some() {
+                p.mark(Rt::FromValueRef);
+                p.mark(Rt::OrderedMap);
+                p.mark(Rt::String);
+                p.mark(Rt::InputObject);
+                for f in fields {
+                    p.mark(Rt::InputField);
+                    if f.ref_ty.is_some() {
+                        p.mark(Rt::InputFieldRef);
+                    }
+                }
+            } else {
+                p.mark(Rt::InputObject);
+                for f in fields {
+                    match (f.default, is_input) {
+                        (Some(DefaultExpr::Typed(_)), true) => p.mark(Rt::InputFieldOrElse),
+                        (Some(DefaultExpr::Value(_)), true) => any_value_default = true,
+                        _ => p.mark(Rt::InputField),
+                    }
+                }
+            }
+            if s.boxed {
+                p.mark(Rt::Box);
+            }
+        }
+    }
+
+    if !plan.abstracts.is_empty() {
+        p.mark(Rt::Value);
+        p.mark(Rt::IntoValue);
+        p.mark(Rt::FromValue);
+        p.mark(Rt::Result);
+        p.mark(Rt::Error);
+        p.mark(Rt::InputObject);
+        p.mark(Rt::Option);
+        if plan.abstracts.iter().any(|a| a.boxed) {
+            p.mark(Rt::Box);
+        }
+    }
+
+    if !plan.keys.is_empty() {
+        p.mark(Rt::OrderedMap);
+        p.mark(Rt::String);
+        p.mark(Rt::Value);
+        p.mark(Rt::Error);
+        p.mark(Rt::FromValue);
+        p.mark(Rt::Result);
+        p.mark(Rt::Codes);
+        for k in &plan.keys {
+            if k.top_level {
+                p.mark(Rt::Representation);
+            } else if matches!(k.shape, KeyShape::Struct(_)) {
+                p.mark(Rt::InputObject);
+            }
+        }
+    }
+
+    if !plan.args.is_empty() {
+        p.mark(Rt::Ctx);
+        p.mark(Rt::Result);
+        p.mark(Rt::Error);
+    }
+
+    let mut any_async = false;
+    if !plan.traits.is_empty() {
+        p.mark(Rt::Arc);
+        for t in &plan.traits {
+            match &t.kind {
+                TraitKind::Fields { methods, .. } => {
+                    for m in plan.methods(*methods) {
+                        p.mark(Rt::Ctx);
+                        if m.subscription || m.stream {
+                            p.mark(Rt::EventStream);
+                        }
+                        if m.is_async {
+                            any_async = true;
+                        } else {
+                            p.mark(Rt::Result);
+                            p.mark(Rt::Error);
+                        }
+                        if let Some(e) = m.event {
+                            p.mark(Rt::FromValue);
+                            if e.is_async {
+                                any_async = true;
+                            } else {
+                                p.mark(Rt::Result);
+                                p.mark(Rt::Error);
+                            }
+                        }
+                    }
+                }
+                TraitKind::Entity {
+                    is_async,
+                    representation,
+                    ..
+                } => {
+                    p.mark(Rt::EntityCtx);
+                    if *representation {
+                        p.mark(Rt::Representation);
+                    }
+                    if *is_async {
+                        any_async = true;
+                    } else {
+                        p.mark(Rt::Result);
+                        p.mark(Rt::Error);
+                    }
+                }
+            }
+        }
+    }
+    if any_async {
+        p.mark(Rt::Pin);
+        p.mark(Rt::Box);
+        p.mark(Rt::Future);
+        p.mark(Rt::Result);
+        p.mark(Rt::Error);
+    }
+    if any_value_default {
+        p.mark(Rt::OrderedMap);
+        p.mark(Rt::String);
+        p.mark(Rt::Value);
+        p.mark(Rt::Error);
+        p.mark(Rt::FromValue);
+        p.mark(Rt::Result);
+        p.mark(Rt::Codes);
+    }
+    if any_one_of {
+        p.mark(Rt::Error);
+        p.mark(Rt::Codes);
+    }
+}
+
+pub(crate) fn emit(plan: &Plan<'_>, frame: &Frame<'_>) -> String {
+    premark_paths(plan);
+    #[cfg(debug_assertions)]
+    let marked_before = plan.paths.used_bits();
+
+    let mut out = Code::with_capacity(estimate_capacity(plan));
+    out.line_fmt(format_args!(
         "// @generated by artemis-codegenerator {}. Do not edit: change the schema or the",
         env!("CARGO_PKG_VERSION")
     ));
     out.line("// build script's configuration and rebuild.");
     out.line("");
-    let docs = [format!(
-        "GraphQL types, resolver traits and registration generated by `artemis-codegenerator` from {}.",
-        frame
-            .sources
-            .iter()
-            .map(|s| format!("`{s}`"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    )];
-    if let Some(module) = &frame.module {
-        out.doc(&docs);
-        out.open(&format!("pub mod {module} {{"));
-    } else {
-        for line in docs.join("\n\n").lines() {
-            if line.is_empty() {
-                out.line("//!");
-            } else {
-                out.line(&format!("//! {line}"));
+    if let Some(module) = frame.module {
+        out.begin_line();
+        out.push(
+            "/// GraphQL types, resolver traits and registration generated by `artemis-codegenerator` from ",
+        );
+        for (i, s) in frame.sources.iter().enumerate() {
+            if i > 0 {
+                out.push(", ");
             }
+            out.push_char('`');
+            out.push(s);
+            out.push_char('`');
         }
+        out.push(".");
+        out.end_line();
+        out.open_fmt(format_args!("pub mod {module} {{"));
+    } else {
+        out.begin_line();
+        out.push(
+            "//! GraphQL types, resolver traits and registration generated by `artemis-codegenerator` from ",
+        );
+        for (i, s) in frame.sources.iter().enumerate() {
+            if i > 0 {
+                out.push(", ");
+            }
+            out.push_char('`');
+            out.push(s);
+            out.push_char('`');
+        }
+        out.push(".");
+        out.end_line();
         out.line("");
     }
     out.line("#![allow(");
     out.indent();
     for lint in ALLOWED_LINTS {
-        out.line(&format!("{lint},"));
+        out.begin_line();
+        out.push(lint);
+        out.push_char(',');
+        out.end_line();
     }
     out.dedent();
     out.line(")]");
@@ -120,16 +344,67 @@ pub(crate) fn emit(plan: &Plan, frame: &Frame) -> String {
         use_line(&mut out, &u);
     }
     out.line("");
-    out.verbatim(&body);
+
+    let mut e = Emitter::new(plan);
+    e.body(&mut out);
+
     if frame.module.is_some() {
         out.close("}");
     }
+    #[cfg(debug_assertions)]
+    debug_assert_eq!(
+        marked_before,
+        plan.paths.used_bits(),
+        "premark_paths diverged from Emitter::body"
+    );
     out.finish()
 }
 
+fn format_derive_line<S: AsRef<str>>(derives: &[S]) -> Option<String> {
+    if derives.is_empty() {
+        return None;
+    }
+    let len: usize = derives.iter().map(|s| s.as_ref().len()).sum::<usize>()
+        + derives.len().saturating_sub(1) * 2
+        + 11;
+    let mut s = String::with_capacity(len);
+    s.push_str("#[derive(");
+    for (i, d) in derives.iter().enumerate() {
+        if i > 0 {
+            s.push_str(", ");
+        }
+        s.push_str(d.as_ref());
+    }
+    s.push_str(")]");
+    Some(s)
+}
+
 struct Emitter<'a> {
-    plan: &'a Plan,
+    plan: &'a Plan<'a>,
     p: &'a Paths,
+    derive_line: Option<String>,
+    enum_derive_line: Option<String>,
+    /// Reusable line/expression buffers to avoid per-item `format!` allocations.
+    scratch: String,
+    scratch2: String,
+}
+
+impl<'a> Emitter<'a> {
+    fn new(plan: &'a Plan<'a>) -> Self {
+        Self {
+            plan,
+            p: &plan.paths,
+            derive_line: format_derive_line(plan.derives),
+            enum_derive_line: format_derive_line(plan.enum_derives),
+            scratch: String::with_capacity(128),
+            scratch2: String::with_capacity(128),
+        }
+    }
+
+    #[inline]
+    fn s(&self, sym: Sym) -> &'a str {
+        self.plan.str(sym)
+    }
 }
 
 /// The sections of the output, in order: (module name in
@@ -146,7 +421,7 @@ const SECTIONS: [(&str, &str); 8] = [
 ];
 
 impl Emitter<'_> {
-    fn body(&self, c: &mut Code) {
+    fn body(&mut self, c: &mut Code) {
         let split = self.plan.layout == Layout::Split;
         let p = self.plan;
         let present = [
@@ -159,49 +434,69 @@ impl Emitter<'_> {
             !p.args.is_empty(),
             true,
         ];
-        let sections: Vec<_> = SECTIONS
-            .iter()
-            .zip(present)
-            .enumerate()
-            .filter(|(_, (_, present))| *present)
-            .map(|(i, (section, _))| (i, *section))
-            .collect();
         if split {
-            for (_, (module, _)) in &sections {
-                c.line(&format!("pub use self::{module}::*;"));
+            for (i, (module, _)) in SECTIONS.iter().enumerate() {
+                if present[i] {
+                    c.line_fmt(format_args!("pub use self::{module}::*;"));
+                }
             }
         }
-        for &(i, (module, title)) in &sections {
+        for (i, &(module, title)) in SECTIONS.iter().enumerate() {
+            if !present[i] {
+                continue;
+            }
             c.blank();
             if split {
-                c.doc(&[title]);
-                c.open(&format!("pub mod {module} {{"));
+                c.begin_line();
+                c.push("/// ");
+                c.push(title);
+                c.end_line();
+                c.open_fmt(format_args!("pub mod {module} {{"));
                 c.line("use super::*;");
             } else {
-                c.line(&format!("// {}", "-".repeat(70)));
-                c.line(&format!("// {title}"));
-                c.line(&format!("// {}", "-".repeat(70)));
+                c.line(SECTION_RULE);
+                c.begin_line();
+                c.push("// ");
+                c.push(title);
+                c.end_line();
+                c.line(SECTION_RULE);
             }
             match i {
-                0 => self.plan.scalars.iter().for_each(|s| Self::scalar(c, s)),
-                1 => self.plan.enums.iter().for_each(|s| self.enumeration(c, s)),
-                2 => self
-                    .plan
-                    .inputs
-                    .iter()
-                    .for_each(|s| self.structure(c, s, true)),
-                3 => self
-                    .plan
-                    .objects
-                    .iter()
-                    .for_each(|s| self.structure(c, s, false)),
-                4 => self
-                    .plan
-                    .abstracts
-                    .iter()
-                    .for_each(|s| self.abstract_enum(c, s)),
-                5 => self.plan.keys.iter().for_each(|s| self.key(c, s)),
-                6 => self.plan.args.iter().for_each(|s| self.args(c, s)),
+                0 => {
+                    for s in &self.plan.scalars {
+                        self.scalar(c, s);
+                    }
+                }
+                1 => {
+                    for s in &self.plan.enums {
+                        self.enumeration(c, s);
+                    }
+                }
+                2 => {
+                    for s in &self.plan.inputs {
+                        self.structure(c, s, true);
+                    }
+                }
+                3 => {
+                    for s in &self.plan.objects {
+                        self.structure(c, s, false);
+                    }
+                }
+                4 => {
+                    for s in &self.plan.abstracts {
+                        self.abstract_enum(c, s);
+                    }
+                }
+                5 => {
+                    for s in &self.plan.keys {
+                        self.key(c, s);
+                    }
+                }
+                6 => {
+                    for s in &self.plan.args {
+                        self.args(c, s);
+                    }
+                }
                 _ => self.resolvers(c),
             }
             if split {
@@ -211,38 +506,103 @@ impl Emitter<'_> {
         self.helpers(c);
     }
 
+    #[inline]
     fn rt(&self, rt: Rt) -> &'static str {
         self.p.get(rt)
     }
 
-    fn result(&self, ty: &str) -> String {
-        format!("{}<{ty}, {}>", self.rt(Rt::Result), self.rt(Rt::Error))
-    }
-
-    fn derives(c: &mut Code, derives: &[String], attrs: &[String]) {
-        if !derives.is_empty() {
-            c.line(&format!("#[derive({})]", derives.join(", ")));
+    fn emit_attrs(c: &mut Code, derive_line: Option<&str>, attrs: &[&str]) {
+        if let Some(line) = derive_line {
+            c.line(line);
         }
         for a in attrs {
             c.line(a);
         }
     }
 
-    fn deprecated(c: &mut Code, reason: Option<&String>) {
+    fn emit_key_derives(c: &mut Code, derives: &[&str]) {
+        if !derives.is_empty() {
+            c.begin_line();
+            c.push("#[derive(");
+            for (i, d) in derives.iter().enumerate() {
+                if i > 0 {
+                    c.push(", ");
+                }
+                c.push(d);
+            }
+            c.push(")]");
+            c.end_line();
+        }
+    }
+
+    #[inline]
+    fn deprecated(c: &mut Code, reason: Option<&str>) {
         if let Some(reason) = reason {
-            c.line_fmt(format_args!("#[deprecated(note = {})]", Lit(reason)));
+            c.begin_line();
+            c.push("#[deprecated(note = ");
+            c.push_lit(reason);
+            c.push(")]");
+            c.end_line();
         }
     }
 
-    fn field_docs(c: &mut Code, f: &FieldItem, fallback: &str) {
-        if f.docs.is_empty() {
-            c.line_fmt(format_args!("/// {fallback} `{}`.", f.key));
-        } else {
-            c.doc(&f.docs);
+    /// Emit `description` (if non-empty) followed by a `///` separator and a
+    /// single-line doc note written via `write_note`.
+    fn doc_with_note(c: &mut Code, description: Option<&str>, write_note: impl FnOnce(&mut Code)) {
+        if let Some(d) = description
+            && c.doc_paragraph(d)
+        {
+            c.line("///");
+        }
+        c.begin_line();
+        c.push("/// ");
+        write_note(c);
+        c.end_line();
+    }
+
+    fn field_docs(c: &mut Code, f: &FieldItem<'_>, fallback: &str, what: &str) {
+        if f.extra_doc {
+            c.begin_line();
+            c.push("/// Not in the schema: carried in the object value as `");
+            c.push(f.key);
+            c.push("` for resolvers to read (`Config::extra_field`).");
+            c.end_line();
+            return;
+        }
+        let had_desc = f.description.is_some_and(|d| c.doc_paragraph(d));
+        if let Some(default_text) = f.default_text {
+            if !had_desc {
+                c.begin_line();
+                c.push("/// The ");
+                c.push(what);
+                c.push(" `");
+                c.push(f.key);
+                c.push("`.");
+                c.end_line();
+            }
+            c.line("///");
+            if default_text.contains('\n') {
+                let s = format!("Default: `{default_text}`.");
+                c.doc_paragraph(&s);
+            } else {
+                c.begin_line();
+                c.push("/// Default: `");
+                c.push(default_text);
+                c.push("`.");
+                c.end_line();
+            }
+        } else if !had_desc {
+            c.begin_line();
+            c.push("/// ");
+            c.push(fallback);
+            c.push(" `");
+            c.push(f.key);
+            c.push("`.");
+            c.end_line();
         }
     }
 
-    fn any_deprecated(fields: &[FieldItem]) -> bool {
+    fn any_deprecated(fields: &[FieldItem<'_>]) -> bool {
         fields.iter().any(|f| f.deprecated.is_some())
     }
 
@@ -250,46 +610,89 @@ impl Emitter<'_> {
     // Types
     // ------------------------------------------------------------------
 
-    fn scalar(c: &mut Code, s: &ScalarItem) {
+    fn scalar(&self, c: &mut Code, s: &ScalarItem<'_>) {
         c.blank();
-        c.doc(&s.docs);
-        c.line(&format!("pub type {} = {};", s.rust, s.target));
+        Self::doc_with_note(c, s.description, |c| {
+            if s.mapped {
+                c.push("The GraphQL ");
+                c.push(kind_word(s.kind));
+                c.push(" `");
+                c.push(s.name);
+                c.push("`, mapped to `");
+                c.push(s.target);
+                c.push("`.");
+            } else {
+                c.push("The GraphQL scalar `");
+                c.push(s.name);
+                c.push("`.");
+            }
+        });
+        c.begin_line();
+        c.push("pub type ");
+        c.push(self.s(s.rust));
+        c.push(" = ");
+        c.push(s.target);
+        c.push_char(';');
+        c.end_line();
     }
 
-    fn enumeration(&self, c: &mut Code, e: &EnumItem) {
-        let deprecated = e.values.iter().any(|v| v.deprecated.is_some());
-        let allow = if deprecated {
-            "#[allow(deprecated)]"
-        } else {
-            ""
-        };
+    #[allow(clippy::too_many_lines)]
+    fn enumeration(&self, c: &mut Code, e: &EnumItem<'_>) {
+        let values = self.plan.enum_values(e.values);
+        let e_rust = self.s(e.rust);
+        let deprecated = values.iter().any(|v| v.deprecated.is_some());
         c.blank();
-        c.doc(&e.docs);
-        Self::derives(c, &self.plan.enum_derives, &e.attrs);
+        Self::doc_with_note(c, e.description, |c| {
+            c.push("The GraphQL enum `");
+            c.push(e.name);
+            c.push("`.");
+        });
+        Self::emit_attrs(c, self.enum_derive_line.as_deref(), &e.attrs);
         if deprecated {
-            c.line(allow);
+            c.line("#[allow(deprecated)]");
         }
-        c.open_fmt(format_args!("pub enum {} {{", e.rust));
-        for v in &e.values {
-            c.doc(&v.docs);
-            Self::deprecated(c, v.deprecated.as_ref());
-            c.line_fmt(format_args!("{},", v.rust));
+        c.begin_line();
+        c.push("pub enum ");
+        c.push(e_rust);
+        c.push(" {");
+        c.end_open();
+        for v in values {
+            Self::doc_with_note(c, v.description, |c| {
+                c.push_char('`');
+                c.push(v.name);
+                c.push_char('`');
+            });
+            Self::deprecated(c, v.deprecated);
+            c.begin_line();
+            c.push(self.s(v.rust));
+            c.push_char(',');
+            c.end_line();
         }
         c.close("}");
 
         c.blank();
         if deprecated {
-            c.line(allow);
+            c.line("#[allow(deprecated)]");
         }
-        c.open_fmt(format_args!("impl {} {{", e.rust));
-        c.doc(&["The GraphQL name of this value."]);
+        c.begin_line();
+        c.push("impl ");
+        c.push(e_rust);
+        c.push(" {");
+        c.end_open();
+        c.line("/// The GraphQL name of this value.");
         c.open("pub const fn graphql_name(self) -> &'static str {");
-        if e.values.is_empty() {
+        if values.is_empty() {
             c.line("match self {}");
         } else {
             c.open("match self {");
-            for v in &e.values {
-                c.line_fmt(format_args!("Self::{} => {},", v.rust, Lit(&v.name)));
+            for v in values {
+                c.begin_line();
+                c.push("Self::");
+                c.push(self.s(v.rust));
+                c.push(" => ");
+                c.push_lit(v.name);
+                c.push_char(',');
+                c.end_line();
             }
             c.close("}");
         }
@@ -299,119 +702,266 @@ impl Emitter<'_> {
         let (value, error) = (self.rt(Rt::Value), self.rt(Rt::Error));
         c.blank();
         if deprecated {
-            c.line(allow);
+            c.line("#[allow(deprecated)]");
         }
-        c.open_fmt(format_args!(
-            "impl {} for {} {{",
-            self.rt(Rt::FromValue),
-            e.rust
-        ));
-        c.open_fmt(format_args!(
-            "fn from_value(value: &{value}) -> {}<Self, {error}> {{",
-            self.rt(Rt::Result)
-        ));
+        c.begin_line();
+        c.push("impl ");
+        c.push(self.rt(Rt::FromValue));
+        c.push(" for ");
+        c.push(e_rust);
+        c.push(" {");
+        c.end_open();
+        c.begin_line();
+        c.push("fn from_value(value: &");
+        c.push(value);
+        c.push(") -> ");
+        c.push(self.rt(Rt::Result));
+        c.push("<Self, ");
+        c.push(error);
+        c.push("> {");
+        c.end_open();
         let enum_val = self.rt(Rt::EnumValue);
         let unknown = self.rt(Rt::UnknownEnumValue);
-        if e.values.is_empty() {
-            c.line_fmt(format_args!(
-                "let name = {enum_val}(value, {})?;",
-                Lit(&e.name)
-            ));
-            c.line_fmt(format_args!("Err({unknown}({}, name))", Lit(&e.name)));
+        if values.is_empty() {
+            c.begin_line();
+            c.push("let name = ");
+            c.push(enum_val);
+            c.push("(value, ");
+            c.push_lit(e.name);
+            c.push(")?;");
+            c.end_line();
+            c.begin_line();
+            c.push("Err(");
+            c.push(unknown);
+            c.push_char('(');
+            c.push_lit(e.name);
+            c.push(", name))");
+            c.end_line();
         } else {
-            c.open_fmt(format_args!(
-                "match {enum_val}(value, {})? {{",
-                Lit(&e.name)
-            ));
-            for v in &e.values {
-                c.line_fmt(format_args!("{} => Ok(Self::{}),", Lit(&v.name), v.rust));
+            c.begin_line();
+            c.push("match ");
+            c.push(enum_val);
+            c.push("(value, ");
+            c.push_lit(e.name);
+            c.push(")? {");
+            c.end_open();
+            for v in values {
+                c.begin_line();
+                c.push_lit(v.name);
+                c.push(" => Ok(Self::");
+                c.push(self.s(v.rust));
+                c.push("),");
+                c.end_line();
             }
-            c.line_fmt(format_args!(
-                "other => Err({unknown}({}, other)),",
-                Lit(&e.name)
-            ));
+            c.begin_line();
+            c.push("other => Err(");
+            c.push(unknown);
+            c.push_char('(');
+            c.push_lit(e.name);
+            c.push(", other)),");
+            c.end_line();
             c.close("}");
         }
         c.close("}");
         c.close("}");
 
         c.blank();
-        c.open_fmt(format_args!(
-            "impl {} for {} {{",
-            self.rt(Rt::IntoValue),
-            e.rust
-        ));
-        c.open_fmt(format_args!("fn into_value(self) -> {value} {{"));
-        c.line_fmt(format_args!(
-            "{value}::Enum(self.graphql_name().to_owned())"
-        ));
+        c.begin_line();
+        c.push("impl ");
+        c.push(self.rt(Rt::IntoValue));
+        c.push(" for ");
+        c.push(e_rust);
+        c.push(" {");
+        c.end_open();
+        c.begin_line();
+        c.push("fn into_value(self) -> ");
+        c.push(value);
+        c.push(" {");
+        c.end_open();
+        c.begin_line();
+        c.push(value);
+        c.push("::Enum(self.graphql_name().to_owned())");
+        c.end_line();
         c.close("}");
         c.close("}");
     }
 
     /// An input object or object type's struct (or `@oneOf` enum), with
     /// its conversions.
-    fn structure(&self, c: &mut Code, s: &StructItem, input: bool) {
-        let deprecated = Self::any_deprecated(&s.fields);
+    fn structure(&self, c: &mut Code, s: &StructItem<'_>, input: bool) {
+        let fields = self.plan.fields(s.fields);
+        let s_rust = self.s(s.rust);
+        let deprecated = Self::any_deprecated(fields);
         c.blank();
-        c.doc(&s.docs);
-        Self::derives(c, &self.plan.derives, &s.attrs);
+        Self::doc_with_note(c, s.description, |c| {
+            if input {
+                if s.one_of {
+                    c.push("The GraphQL `@oneOf` input object `");
+                    c.push(s.name);
+                    c.push("`: exactly one field is set.");
+                } else {
+                    c.push("The GraphQL input object `");
+                    c.push(s.name);
+                    c.push("`.");
+                }
+            } else {
+                c.push("The GraphQL object type `");
+                c.push(s.name);
+                c.push("`.");
+                if let Some((trait_sym, resolved_range)) = s.resolved_by {
+                    c.push(" Resolved by [`");
+                    c.push(self.s(trait_sym));
+                    c.push("`]: ");
+                    for (i, field) in self.plan.resolved(resolved_range).iter().enumerate() {
+                        if i > 0 {
+                            c.push(", ");
+                        }
+                        c.push_char('`');
+                        c.push(field);
+                        c.push_char('`');
+                    }
+                    c.push_char('.');
+                }
+            }
+        });
+        Self::emit_attrs(c, self.derive_line.as_deref(), &s.attrs);
         if deprecated {
             c.line("#[allow(deprecated)]");
         }
         if s.one_of {
-            c.open_fmt(format_args!("pub enum {} {{", s.rust));
-            for f in &s.fields {
-                Self::field_docs(c, f, "The field");
-                Self::deprecated(c, f.deprecated.as_ref());
-                c.line_fmt(format_args!("{}({}),", f.rust, f.ty));
+            c.begin_line();
+            c.push("pub enum ");
+            c.push(s_rust);
+            c.push(" {");
+            c.end_open();
+            for f in fields {
+                Self::field_docs(c, f, "The field", "field");
+                Self::deprecated(c, f.deprecated);
+                c.begin_line();
+                c.push(self.s(f.rust));
+                c.push_char('(');
+                c.push(self.s(f.ty));
+                c.push("),");
+                c.end_line();
             }
             c.close("}");
-        } else if s.fields.is_empty() {
-            c.line_fmt(format_args!("pub struct {} {{}}", s.rust));
+        } else if fields.is_empty() {
+            c.begin_line();
+            c.push("pub struct ");
+            c.push(s_rust);
+            c.push(" {}");
+            c.end_line();
         } else {
-            c.open_fmt(format_args!("pub struct {} {{", s.rust));
-            for f in &s.fields {
-                Self::field_docs(c, f, "The field");
-                Self::deprecated(c, f.deprecated.as_ref());
-                c.line_fmt(format_args!("pub {}: {},", f.rust, f.ty));
+            c.begin_line();
+            c.push("pub struct ");
+            c.push(s_rust);
+            c.push(" {");
+            c.end_open();
+            for f in fields {
+                Self::field_docs(c, f, "The field", "field");
+                Self::deprecated(c, f.deprecated);
+                c.begin_line();
+                c.push("pub ");
+                c.push(self.s(f.rust));
+                c.push(": ");
+                c.push(self.s(f.ty));
+                c.push_char(',');
+                c.end_line();
             }
             c.close("}");
         }
         if s.one_of {
-            self.one_of_conversions(c, s);
+            self.one_of_conversions(c, s, fields);
         } else {
-            self.struct_conversions(c, s, input);
+            self.struct_conversions(c, s, fields, input);
         }
         if s.boxed {
-            self.box_conversions(c, &s.rust);
+            self.box_conversions(c, s_rust);
         }
-        if let Some(ref_name) = &s.parent_ref {
-            self.parent_ref_view(c, s, ref_name);
+        if let Some(ref_sym) = s.parent_ref {
+            self.parent_ref_view(c, s, fields, self.s(ref_sym));
         }
     }
 
-    fn struct_conversions(&self, c: &mut Code, s: &StructItem, input: bool) {
-        let (value, deprecated) = (self.rt(Rt::Value), Self::any_deprecated(&s.fields));
+    #[allow(clippy::too_many_lines)]
+    fn struct_conversions(
+        &self,
+        c: &mut Code,
+        s: &StructItem<'_>,
+        fields: &[FieldItem<'_>],
+        input: bool,
+    ) {
+        let s_rust = self.s(s.rust);
+        let (value, deprecated) = (self.rt(Rt::Value), Self::any_deprecated(fields));
         c.blank();
         if deprecated {
             c.line("#[allow(deprecated)]");
         }
-        c.open_fmt(format_args!(
-            "impl {} for {} {{",
-            self.rt(Rt::IntoValue),
-            s.rust
-        ));
-        c.open_fmt(format_args!("fn into_value(self) -> {value} {{"));
-        if s.fields.is_empty() {
-            c.line_fmt(format_args!("{value}::empty_object()"));
+        c.begin_line();
+        c.push("impl ");
+        c.push(self.rt(Rt::IntoValue));
+        c.push(" for ");
+        c.push(s_rust);
+        c.push(" {");
+        c.end_open();
+        c.begin_line();
+        c.push("fn into_value(self) -> ");
+        c.push(value);
+        c.push(" {");
+        c.end_open();
+        if fields.is_empty() {
+            c.begin_line();
+            c.push(value);
+            c.push("::empty_object()");
+            c.end_line();
         } else {
-            let entries: Vec<String> = s
-                .fields
+            let entries_len: usize = fields
                 .iter()
-                .map(|f| format!("({}, self.{}.into_value())", Lit(&f.key), f.rust))
-                .collect();
-            c.list(&format!("{value}::object_unique(["), &entries, "])");
+                .map(|f| {
+                    "(".len()
+                        + lit_len(f.key)
+                        + ", self.".len()
+                        + self.s(f.rust).len()
+                        + ".into_value())".len()
+                })
+                .sum();
+            let one_line_len = value.len()
+                + "::object_unique([".len()
+                + entries_len
+                + fields.len().saturating_sub(1) * ", ".len()
+                + "])".len();
+            if c.fits_len(one_line_len) {
+                c.begin_line();
+                c.push(value);
+                c.push("::object_unique([");
+                for (i, f) in fields.iter().enumerate() {
+                    if i > 0 {
+                        c.push(", ");
+                    }
+                    c.push_char('(');
+                    c.push_lit(f.key);
+                    c.push(", self.");
+                    c.push(self.s(f.rust));
+                    c.push(".into_value())");
+                }
+                c.push("])");
+                c.end_line();
+            } else {
+                c.begin_line();
+                c.push(value);
+                c.push("::object_unique([");
+                c.end_open();
+                for f in fields {
+                    c.begin_line();
+                    c.push_char('(');
+                    c.push_lit(f.key);
+                    c.push(", self.");
+                    c.push(self.s(f.rust));
+                    c.push(".into_value()),");
+                    c.end_line();
+                }
+                c.close("])");
+            }
         }
         c.close("}");
         c.close("}");
@@ -420,59 +970,80 @@ impl Emitter<'_> {
         if deprecated && s.parent_ref.is_none() {
             c.line("#[allow(deprecated)]");
         }
-        c.open_fmt(format_args!(
-            "impl {} for {} {{",
-            self.rt(Rt::FromValue),
-            s.rust
-        ));
-        c.open_fmt(format_args!(
-            "fn from_value(value: &{value}) -> {}<Self, {}> {{",
-            self.rt(Rt::Result),
-            self.rt(Rt::Error)
-        ));
-        if let Some(ref_name) = &s.parent_ref {
+        c.begin_line();
+        c.push("impl ");
+        c.push(self.rt(Rt::FromValue));
+        c.push(" for ");
+        c.push(s_rust);
+        c.push(" {");
+        c.end_open();
+        c.begin_line();
+        c.push("fn from_value(value: &");
+        c.push(value);
+        c.push(") -> ");
+        c.push(self.rt(Rt::Result));
+        c.push("<Self, ");
+        c.push(self.rt(Rt::Error));
+        c.push("> {");
+        c.end_open();
+        if let Some(ref_sym) = s.parent_ref {
             let _ = self.rt(Rt::FromValueRef);
-            c.line_fmt(format_args!(
-                "Self::try_from({ref_name}::from_value_ref(value)?)"
-            ));
-        } else if s.fields.is_empty() {
-            c.line_fmt(format_args!(
-                "{}(value, {})?;",
-                self.rt(Rt::InputObject),
-                Lit(&s.name)
-            ));
+            c.begin_line();
+            c.push("Self::try_from(");
+            c.push(self.s(ref_sym));
+            c.push("::from_value_ref(value)?)");
+            c.end_line();
+        } else if fields.is_empty() {
+            c.begin_line();
+            c.push(self.rt(Rt::InputObject));
+            c.push("(value, ");
+            c.push_lit(s.name);
+            c.push(")?;");
+            c.end_line();
             c.line("Ok(Self {})");
         } else {
-            c.line_fmt(format_args!(
-                "let object = {}(value, {})?;",
-                self.rt(Rt::InputObject),
-                Lit(&s.name)
-            ));
+            c.begin_line();
+            c.push("let object = ");
+            c.push(self.rt(Rt::InputObject));
+            c.push("(value, ");
+            c.push_lit(s.name);
+            c.push(")?;");
+            c.end_line();
             c.open("Ok(Self {");
-            for f in &s.fields {
-                match (&f.default, input) {
-                    (Some(DefaultExpr::Typed(expr)), true) => c.line_fmt(format_args!(
-                        "{}: {}(object, {}, {}, || {expr})?,",
-                        f.rust,
-                        self.rt(Rt::InputFieldOrElse),
-                        Lit(&s.name),
-                        Lit(&f.key),
-                    )),
-                    (Some(DefaultExpr::Value(default)), true) => c.line_fmt(format_args!(
-                        "{}: input_field_or_default(object, {}, {}, || {})?,",
-                        f.rust,
-                        Lit(&s.name),
-                        Lit(&f.key),
-                        self.value_expr(default)
-                    )),
-                    _ => c.line_fmt(format_args!(
-                        "{}: {}(object, {}, {})?,",
-                        f.rust,
-                        self.rt(Rt::InputField),
-                        Lit(&s.name),
-                        Lit(&f.key)
-                    )),
+            for f in fields {
+                c.begin_line();
+                c.push(self.s(f.rust));
+                c.push(": ");
+                match (f.default, input) {
+                    (Some(DefaultExpr::Typed(expr)), true) => {
+                        c.push(self.rt(Rt::InputFieldOrElse));
+                        c.push("(object, ");
+                        c.push_lit(s.name);
+                        c.push(", ");
+                        c.push_lit(f.key);
+                        c.push(", || ");
+                        c.push(self.s(expr));
+                        c.push(")?,");
+                    }
+                    (Some(DefaultExpr::Value(default)), true) => {
+                        c.push("input_field_or_default(object, ");
+                        c.push_lit(s.name);
+                        c.push(", ");
+                        c.push_lit(f.key);
+                        c.push(", || ");
+                        self.push_value_expr(c, default);
+                        c.push(")?,");
+                    }
+                    _ => {
+                        c.push(self.rt(Rt::InputField));
+                        c.push("(object, ");
+                        c.push_lit(s.name);
+                        c.push(", ");
+                        c.push_lit(f.key);
+                        c.push(")?,");
+                    }
                 }
+                c.end_line();
             }
             c.close("})");
         }
@@ -481,7 +1052,14 @@ impl Emitter<'_> {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn parent_ref_view(&self, c: &mut Code, s: &StructItem, ref_name: &str) {
+    fn parent_ref_view(
+        &self,
+        c: &mut Code,
+        s: &StructItem<'_>,
+        fields: &[FieldItem<'_>],
+        ref_name: &str,
+    ) {
+        let s_rust = self.s(s.rust);
         let (value, error, map, string, result) = (
             self.rt(Rt::Value),
             self.rt(Rt::Error),
@@ -489,73 +1067,149 @@ impl Emitter<'_> {
             self.rt(Rt::String),
             self.rt(Rt::Result),
         );
-        let deprecated = Self::any_deprecated(&s.fields);
+        let deprecated = Self::any_deprecated(fields);
         c.blank();
-        c.line_fmt(format_args!(
-            "/// A borrowed view of a [`{}`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.",
-            s.rust
-        ));
+        c.begin_line();
+        c.push("/// A borrowed view of a [`");
+        c.push(s_rust);
+        c.push(
+            "`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.",
+        );
+        c.end_line();
         c.line("#[derive(Debug, Clone, Copy)]");
-        c.open_fmt(format_args!("pub struct {ref_name}<'a> {{"));
-        c.line_fmt(format_args!("object: &'a {map}<{string}, {value}>,"));
+        c.begin_line();
+        c.push("pub struct ");
+        c.push(ref_name);
+        c.push("<'a> {");
+        c.end_open();
+        c.begin_line();
+        c.push("object: &'a ");
+        c.push(map);
+        c.push_char('<');
+        c.push(string);
+        c.push(", ");
+        c.push(value);
+        c.push(">,");
+        c.end_line();
         c.close("}");
 
-        if !s.fields.is_empty() {
-            let uses_lifetime = s.fields.iter().any(|f| f.ref_ty.is_some());
+        if !fields.is_empty() {
+            let uses_lifetime = fields.iter().any(|f| f.ref_ty.is_some());
             c.blank();
             if deprecated {
                 c.line("#[allow(deprecated)]");
             }
+            c.begin_line();
             if uses_lifetime {
-                c.open_fmt(format_args!("impl<'a> {ref_name}<'a> {{"));
+                c.push("impl<'a> ");
+                c.push(ref_name);
+                c.push("<'a> {");
             } else {
-                c.open_fmt(format_args!("impl {ref_name}<'_> {{"));
+                c.push("impl ");
+                c.push(ref_name);
+                c.push("<'_> {");
             }
-            for (i, f) in s.fields.iter().enumerate() {
+            c.end_open();
+            for (i, f) in fields.iter().enumerate() {
                 if i > 0 {
                     c.line("");
                 }
-                Self::field_docs(c, f, "Read the field");
-                Self::deprecated(c, f.deprecated.as_ref());
-                let (ret_ty, helper) = match &f.ref_ty {
-                    Some(ref_ty) => (ref_ty.as_str(), self.rt(Rt::InputFieldRef)),
-                    None => (f.ty.as_str(), self.rt(Rt::InputField)),
+                Self::field_docs(c, f, "Read the field", "field");
+                Self::deprecated(c, f.deprecated);
+                c.begin_line();
+                c.push("pub fn ");
+                c.push(self.s(f.rust));
+                c.push("(self) -> ");
+                c.push(result);
+                c.push_char('<');
+                let helper = match f.ref_ty {
+                    Some(RefKind::Str) => {
+                        c.push("&'a str");
+                        self.rt(Rt::InputFieldRef)
+                    }
+                    Some(RefKind::OptStr) => {
+                        c.push(self.rt(Rt::Option));
+                        c.push("<&'a str>");
+                        self.rt(Rt::InputFieldRef)
+                    }
+                    Some(RefKind::Value) => {
+                        c.push("&'a ");
+                        c.push(value);
+                        self.rt(Rt::InputFieldRef)
+                    }
+                    Some(RefKind::OptValue) => {
+                        c.push(self.rt(Rt::Option));
+                        c.push("<&'a ");
+                        c.push(value);
+                        c.push_char('>');
+                        self.rt(Rt::InputFieldRef)
+                    }
+                    None => {
+                        c.push(self.s(f.ty));
+                        self.rt(Rt::InputField)
+                    }
                 };
-                c.open_fmt(format_args!(
-                    "pub fn {}(self) -> {result}<{ret_ty}, {error}> {{",
-                    f.rust
-                ));
-                c.line_fmt(format_args!(
-                    "{helper}(self.object, {}, {})",
-                    Lit(&s.name),
-                    Lit(&f.key)
-                ));
+                c.push(", ");
+                c.push(error);
+                c.push("> {");
+                c.end_open();
+                c.begin_line();
+                c.push(helper);
+                c.push("(self.object, ");
+                c.push_lit(s.name);
+                c.push(", ");
+                c.push_lit(f.key);
+                c.push_char(')');
+                c.end_line();
                 c.close("}");
             }
             c.close("}");
         }
 
         c.blank();
-        c.open_fmt(format_args!(
-            "impl<'a> {}<'a> for {ref_name}<'a> {{",
-            self.rt(Rt::FromValueRef)
-        ));
-        c.open_fmt(format_args!(
-            "fn from_value_ref(value: &'a {value}) -> {result}<Self, {error}> {{"
-        ));
-        c.line_fmt(format_args!(
-            "Ok(Self {{ object: {}(value, {})? }})",
-            self.rt(Rt::InputObject),
-            Lit(&s.name)
-        ));
+        c.begin_line();
+        c.push("impl<'a> ");
+        c.push(self.rt(Rt::FromValueRef));
+        c.push("<'a> for ");
+        c.push(ref_name);
+        c.push("<'a> {");
+        c.end_open();
+        c.begin_line();
+        c.push("fn from_value_ref(value: &'a ");
+        c.push(value);
+        c.push(") -> ");
+        c.push(result);
+        c.push("<Self, ");
+        c.push(error);
+        c.push("> {");
+        c.end_open();
+        c.begin_line();
+        c.push("Ok(Self { object: ");
+        c.push(self.rt(Rt::InputObject));
+        c.push("(value, ");
+        c.push_lit(s.name);
+        c.push(")? })");
+        c.end_line();
         c.close("}");
         c.close("}");
 
         c.blank();
-        c.open_fmt(format_args!(
-            "impl<'a> From<{ref_name}<'a>> for &'a {map}<{string}, {value}> {{"
-        ));
-        c.open_fmt(format_args!("fn from(value: {ref_name}<'a>) -> Self {{"));
+        c.begin_line();
+        c.push("impl<'a> From<");
+        c.push(ref_name);
+        c.push("<'a>> for &'a ");
+        c.push(map);
+        c.push_char('<');
+        c.push(string);
+        c.push(", ");
+        c.push(value);
+        c.push("> {");
+        c.end_open();
+        c.begin_line();
+        c.push("fn from(value: ");
+        c.push(ref_name);
+        c.push("<'a>) -> Self {");
+        c.end_open();
         c.line("value.object");
         c.close("}");
         c.close("}");
@@ -564,29 +1218,46 @@ impl Emitter<'_> {
         if deprecated {
             c.line("#[allow(deprecated)]");
         }
-        c.open_fmt(format_args!(
-            "impl TryFrom<{ref_name}<'_>> for {} {{",
-            s.rust
-        ));
-        c.line_fmt(format_args!("type Error = {error};"));
+        c.begin_line();
+        c.push("impl TryFrom<");
+        c.push(ref_name);
+        c.push("<'_>> for ");
+        c.push(s_rust);
+        c.push(" {");
+        c.end_open();
+        c.begin_line();
+        c.push("type Error = ");
+        c.push(error);
+        c.push_char(';');
+        c.end_line();
         c.line("");
-        c.open_fmt(format_args!(
-            "fn try_from(value: {ref_name}<'_>) -> {result}<Self, {error}> {{"
-        ));
-        if s.fields.is_empty() {
+        c.begin_line();
+        c.push("fn try_from(value: ");
+        c.push(ref_name);
+        c.push("<'_>) -> ");
+        c.push(result);
+        c.push("<Self, ");
+        c.push(error);
+        c.push("> {");
+        c.end_open();
+        if fields.is_empty() {
             c.line("let _ = value;");
             c.line("Ok(Self {})");
         } else {
             c.line("let object = value.object;");
             c.open("Ok(Self {");
-            for f in &s.fields {
-                c.line_fmt(format_args!(
-                    "{}: {}(object, {}, {})?,",
-                    f.rust,
-                    self.rt(Rt::InputField),
-                    Lit(&s.name),
-                    Lit(&f.key)
-                ));
+            let input_field = self.rt(Rt::InputField);
+            for f in fields {
+                c.begin_line();
+                c.push(self.s(f.rust));
+                c.push(": ");
+                c.push(input_field);
+                c.push("(object, ");
+                c.push_lit(s.name);
+                c.push(", ");
+                c.push_lit(f.key);
+                c.push(")?,");
+                c.end_line();
             }
             c.close("})");
         }
@@ -594,29 +1265,33 @@ impl Emitter<'_> {
         c.close("}");
     }
 
-    fn one_of_conversions(&self, c: &mut Code, s: &StructItem) {
+    fn one_of_conversions(&self, c: &mut Code, s: &StructItem<'_>, fields: &[FieldItem<'_>]) {
+        let s_rust = self.s(s.rust);
         let value = self.rt(Rt::Value);
-        let deprecated = Self::any_deprecated(&s.fields);
+        let deprecated = Self::any_deprecated(fields);
         c.blank();
         if deprecated {
             c.line("#[allow(deprecated)]");
         }
-        c.open(&format!(
-            "impl {} for {} {{",
-            self.rt(Rt::IntoValue),
-            s.rust
+        c.open_fmt(format_args!(
+            "impl {} for {s_rust} {{",
+            self.rt(Rt::IntoValue)
         ));
-        c.open(&format!("fn into_value(self) -> {value} {{"));
-        if s.fields.is_empty() {
+        c.open_fmt(format_args!("fn into_value(self) -> {value} {{"));
+        if fields.is_empty() {
             c.line("match self {}");
         } else {
             c.open("match self {");
-            for f in &s.fields {
-                c.line(&format!(
-                    "Self::{}(v) => {value}::object_unique([({}, v.into_value())]),",
-                    f.rust,
-                    lit(&f.key)
-                ));
+            for f in fields {
+                c.begin_line();
+                c.push("Self::");
+                c.push(self.s(f.rust));
+                c.push("(v) => ");
+                c.push(value);
+                c.push("::object_unique([(");
+                c.push_lit(f.key);
+                c.push(", v.into_value())]),");
+                c.end_line();
             }
             c.close("}");
         }
@@ -627,34 +1302,41 @@ impl Emitter<'_> {
         if deprecated {
             c.line("#[allow(deprecated)]");
         }
-        c.open(&format!(
-            "impl {} for {} {{",
-            self.rt(Rt::FromValue),
-            s.rust
+        c.open_fmt(format_args!(
+            "impl {} for {s_rust} {{",
+            self.rt(Rt::FromValue)
         ));
-        c.open(&format!(
-            "fn from_value(value: &{value}) -> {} {{",
-            self.result("Self")
+        c.open_fmt(format_args!(
+            "fn from_value(value: &{value}) -> {}<Self, {}> {{",
+            self.rt(Rt::Result),
+            self.rt(Rt::Error)
         ));
-        c.line(&format!(
+        c.line_fmt(format_args!(
             "let object = {}(value, {})?;",
             self.rt(Rt::InputObject),
-            lit(&s.name)
+            Lit(s.name)
         ));
         c.line(
             "let mut set = object.iter().filter(|(_, v)| !v.is_null()).map(|(k, _)| k.as_str());",
         );
         c.open("match (set.next(), set.next()) {");
-        for f in &s.fields {
-            c.line(&format!(
-                "(Some({key}), None) => {}(object, {}, {key}).map(Self::{}),",
-                self.rt(Rt::InputField),
-                lit(&s.name),
-                f.rust,
-                key = lit(&f.key),
-            ));
+        let input_field = self.rt(Rt::InputField);
+        for f in fields {
+            c.begin_line();
+            c.push("(Some(");
+            c.push_lit(f.key);
+            c.push("), None) => ");
+            c.push(input_field);
+            c.push("(object, ");
+            c.push_lit(s.name);
+            c.push(", ");
+            c.push_lit(f.key);
+            c.push(").map(Self::");
+            c.push(self.s(f.rust));
+            c.push("),");
+            c.end_line();
         }
-        c.line(&format!("_ => Err(one_of_error({})),", lit(&s.name)));
+        c.line_fmt(format_args!("_ => Err(one_of_error({})),", Lit(s.name)));
         c.close("}");
         c.close("}");
         c.close("}");
@@ -663,83 +1345,148 @@ impl Emitter<'_> {
     fn box_conversions(&self, c: &mut Code, rust: &str) {
         let (value, boxed) = (self.rt(Rt::Value), self.rt(Rt::Box));
         c.blank();
-        c.open(&format!(
+        c.open_fmt(format_args!(
             "impl {} for {boxed}<{rust}> {{",
             self.rt(Rt::IntoValue)
         ));
-        c.open(&format!("fn into_value(self) -> {value} {{"));
+        c.open_fmt(format_args!("fn into_value(self) -> {value} {{"));
         c.line("(*self).into_value()");
         c.close("}");
         c.close("}");
         c.blank();
-        c.open(&format!(
+        c.open_fmt(format_args!(
             "impl {} for {boxed}<{rust}> {{",
             self.rt(Rt::FromValue)
         ));
-        c.open(&format!(
-            "fn from_value(value: &{value}) -> {} {{",
-            self.result("Self")
+        c.open_fmt(format_args!(
+            "fn from_value(value: &{value}) -> {}<Self, {}> {{",
+            self.rt(Rt::Result),
+            self.rt(Rt::Error)
         ));
-        c.line(&format!("{rust}::from_value(value).map({boxed}::new)"));
+        c.line_fmt(format_args!("{rust}::from_value(value).map({boxed}::new)"));
         c.close("}");
         c.close("}");
     }
 
-    fn abstract_enum(&self, c: &mut Code, a: &AbstractItem) {
+    #[allow(clippy::too_many_lines)]
+    fn abstract_enum(&self, c: &mut Code, a: &AbstractItem<'_>) {
+        let a_rust = self.s(a.rust);
+        let members = self.plan.members(a.members);
         let value = self.rt(Rt::Value);
         c.blank();
-        c.doc(&a.docs);
-        Self::derives(c, &self.plan.derives, &a.attrs);
-        c.open(&format!("pub enum {} {{", a.rust));
-        for (name, variant, ty) in &a.members {
-            c.doc(&[format!("A `{name}`.")]);
-            c.line(&format!("{variant}({ty}),"));
+        Self::doc_with_note(c, a.description, |c| {
+            c.push("The GraphQL ");
+            c.push(if a.is_union { "union" } else { "interface" });
+            c.push(" `");
+            c.push(a.name);
+            c.push("`: one variant per ");
+            c.push(if a.is_union {
+                "member type"
+            } else {
+                "implementing object type"
+            });
+            c.push(". Its value carries `__typename`, which the executor resolves the concrete type from.");
+        });
+        Self::emit_attrs(c, self.derive_line.as_deref(), &a.attrs);
+        c.begin_line();
+        c.push("pub enum ");
+        c.push(a_rust);
+        c.push(" {");
+        c.end_open();
+        for &(name, ty_sym) in members {
+            let ty = self.s(ty_sym);
+            c.begin_line();
+            c.push("/// A `");
+            c.push(name);
+            c.push("`.");
+            c.end_line();
+            c.begin_line();
+            c.push(ty);
+            c.push_char('(');
+            c.push(ty);
+            c.push("),");
+            c.end_line();
         }
         c.close("}");
 
         c.blank();
-        c.open(&format!("impl {} {{", a.rust));
-        c.doc(&["The concrete GraphQL type of this value."]);
+        c.begin_line();
+        c.push("impl ");
+        c.push(a_rust);
+        c.push(" {");
+        c.end_open();
+        c.line("/// The concrete GraphQL type of this value.");
         c.open("pub const fn typename(&self) -> &'static str {");
-        if a.members.is_empty() {
+        if members.is_empty() {
             c.line("match *self {}");
         } else {
             c.open("match self {");
-            for (name, variant, _) in &a.members {
-                c.line(&format!("Self::{variant}(_) => {},", lit(name)));
+            for &(name, variant_sym) in members {
+                c.begin_line();
+                c.push("Self::");
+                c.push(self.s(variant_sym));
+                c.push("(_) => ");
+                c.push_lit(name);
+                c.push_char(',');
+                c.end_line();
             }
             c.close("}");
         }
         c.close("}");
         c.close("}");
 
-        let mut seen = std::collections::HashSet::new();
-        for (_, variant, ty) in &a.members {
+        let mut seen: FxHashSet<&str> = FxHashSet::default();
+        for &(_, ty_sym) in members {
+            let ty = self.s(ty_sym);
             if !seen.insert(ty) {
                 continue;
             }
             c.blank();
-            c.open(&format!("impl From<{ty}> for {} {{", a.rust));
-            c.open(&format!("fn from(value: {ty}) -> Self {{"));
-            c.line(&format!("Self::{variant}(value)"));
+            c.begin_line();
+            c.push("impl From<");
+            c.push(ty);
+            c.push("> for ");
+            c.push(a_rust);
+            c.push(" {");
+            c.end_open();
+            c.begin_line();
+            c.push("fn from(value: ");
+            c.push(ty);
+            c.push(") -> Self {");
+            c.end_open();
+            c.begin_line();
+            c.push("Self::");
+            c.push(ty);
+            c.push("(value)");
+            c.end_line();
             c.close("}");
             c.close("}");
         }
 
         c.blank();
-        c.open(&format!(
-            "impl {} for {} {{",
-            self.rt(Rt::IntoValue),
-            a.rust
-        ));
-        c.open(&format!("fn into_value(self) -> {value} {{"));
-        if a.members.is_empty() {
+        c.begin_line();
+        c.push("impl ");
+        c.push(self.rt(Rt::IntoValue));
+        c.push(" for ");
+        c.push(a_rust);
+        c.push(" {");
+        c.end_open();
+        c.begin_line();
+        c.push("fn into_value(self) -> ");
+        c.push(value);
+        c.push(" {");
+        c.end_open();
+        if members.is_empty() {
             c.line("match self {}");
         } else {
             c.line("let typename = self.typename();");
             c.open("let value = match self {");
-            for (_, variant, _) in &a.members {
-                c.line(&format!("Self::{variant}(v) => v.into_value(),"));
+            for &(_, variant_sym) in members {
+                c.begin_line();
+                c.push("Self::");
+                c.push(self.s(variant_sym));
+                c.push("(v) => v.into_value(),");
+                c.end_line();
             }
             c.close("};");
             c.line("with_typename(value, typename)");
@@ -748,62 +1495,107 @@ impl Emitter<'_> {
         c.close("}");
 
         c.blank();
-        c.open(&format!(
-            "impl {} for {} {{",
-            self.rt(Rt::FromValue),
-            a.rust
-        ));
-        c.open(&format!(
-            "fn from_value(value: &{value}) -> {} {{",
-            self.result("Self")
-        ));
-        c.line(&format!(
-            "let object = {}(value, {})?;",
-            self.rt(Rt::InputObject),
-            lit(&a.name)
-        ));
-        c.open(&format!(
-            "match object.get(\"__typename\").and_then({value}::as_str) {{"
-        ));
-        for (name, variant, ty) in &a.members {
-            c.line(&format!(
-                "Some({}) => {ty}::from_value(value).map(Self::{variant}),",
-                lit(name)
-            ));
+        c.begin_line();
+        c.push("impl ");
+        c.push(self.rt(Rt::FromValue));
+        c.push(" for ");
+        c.push(a_rust);
+        c.push(" {");
+        c.end_open();
+        c.begin_line();
+        c.push("fn from_value(value: &");
+        c.push(value);
+        c.push(") -> ");
+        c.push(self.rt(Rt::Result));
+        c.push("<Self, ");
+        c.push(self.rt(Rt::Error));
+        c.push("> {");
+        c.end_open();
+        c.begin_line();
+        c.push("let object = ");
+        c.push(self.rt(Rt::InputObject));
+        c.push("(value, ");
+        c.push_lit(a.name);
+        c.push(")?;");
+        c.end_line();
+        c.begin_line();
+        c.push("match object.get(\"__typename\").and_then(");
+        c.push(value);
+        c.push("::as_str) {");
+        c.end_open();
+        for &(name, ty_sym) in members {
+            let ty = self.s(ty_sym);
+            c.begin_line();
+            c.push("Some(");
+            c.push_lit(name);
+            c.push(") => ");
+            c.push(ty);
+            c.push("::from_value(value).map(Self::");
+            c.push(ty);
+            c.push("),");
+            c.end_line();
         }
-        c.line(&format!(
-            "other => Err(unknown_abstract_type({}, other)),",
-            lit(&a.name)
-        ));
+        c.begin_line();
+        c.push("other => Err(unknown_abstract_type(");
+        c.push_lit(a.name);
+        c.push(", other)),");
+        c.end_line();
         c.close("}");
         c.close("}");
         c.close("}");
         if a.boxed {
-            self.box_conversions(c, &a.rust);
+            self.box_conversions(c, a_rust);
         }
     }
 
-    fn key(&self, c: &mut Code, k: &KeyItem) {
+    fn key(&self, c: &mut Code, k: &KeyItem<'_>) {
+        let k_rust = self.s(k.rust);
         c.blank();
-        c.doc(&k.docs);
-        Self::derives(c, &k.derives, &[]);
+        match &k.doc {
+            KeyDoc::TopLevel(selections) => {
+                c.begin_line();
+                c.push("/// The key of entity `");
+                c.push(k.type_name);
+                c.push("` (");
+                for (i, sel) in selections.iter().enumerate() {
+                    if i > 0 {
+                        c.push(", ");
+                    }
+                    c.push("`@key(fields: \"");
+                    c.push(sel);
+                    c.push("\")`");
+                }
+                c.push("): what a representation of it carries.");
+                c.end_line();
+            }
+            KeyDoc::Nested { owner, field } => {
+                c.begin_line();
+                c.push("/// The `");
+                c.push(field);
+                c.push("` selection of the key of `");
+                c.push(owner);
+                c.push("`.");
+                c.end_line();
+            }
+        }
+        Self::emit_key_derives(c, &k.derives);
         match &k.shape {
             KeyShape::Struct(fields) => {
-                c.open(&format!("pub struct {} {{", k.rust));
+                c.open_fmt(format_args!("pub struct {k_rust} {{"));
                 for f in fields {
-                    Self::field_docs(c, f, "The key field");
-                    c.line(&format!("pub {}: {},", f.rust, f.ty));
+                    Self::field_docs(c, f, "The key field", "field");
+                    c.line_fmt(format_args!("pub {}: {},", self.s(f.rust), self.s(f.ty)));
                 }
                 c.close("}");
             }
             KeyShape::Enum(variants) => {
-                c.open(&format!("pub enum {} {{", k.rust));
+                c.open_fmt(format_args!("pub enum {k_rust} {{"));
                 for (variant, selection, fields) in variants {
-                    c.doc(&[format!("`@key(fields: \"{selection}\")`")]);
-                    c.open(&format!("{variant} {{"));
+                    c.line_fmt(format_args!("/// `@key(fields: \"{selection}\")`"));
+                    c.open_fmt(format_args!("{} {{", self.s(*variant)));
                     for f in fields {
-                        Self::field_docs(c, f, "The key field");
-                        c.line(&format!("{}: {},", f.rust, f.ty));
+                        Self::field_docs(c, f, "The key field", "field");
+                        c.line_fmt(format_args!("{}: {},", self.s(f.rust), self.s(f.ty)));
                     }
                     c.close("},");
                 }
@@ -818,145 +1610,318 @@ impl Emitter<'_> {
         }
     }
 
-    /// `key_field(object, "Type", "field")`.
-    fn read_key_field(k: &KeyItem, f: &FieldItem) -> String {
-        format!("key_field(object, {}, {})", lit(&k.type_name), lit(&f.key))
-    }
-
-    fn key_from_representation(&self, c: &mut Code, k: &KeyItem) {
-        c.open(&format!("impl {} {{", k.rust));
-        c.doc(&[
-            "Read the key from an `_entities` representation. A representation without the key fields fails with the error `artemis-server`'s entity resolvers report for it (`BAD_USER_INPUT`).",
-        ]);
-        c.open(&format!(
-            "pub fn from_representation(representation: &{}) -> {} {{",
+    fn key_from_representation(&self, c: &mut Code, k: &KeyItem<'_>) {
+        c.open_fmt(format_args!("impl {} {{", self.s(k.rust)));
+        c.line(
+            "/// Read the key from an `_entities` representation. A representation without the key fields fails with the error `artemis-server`'s entity resolvers report for it (`BAD_USER_INPUT`).",
+        );
+        c.open_fmt(format_args!(
+            "pub fn from_representation(representation: &{}) -> {}<Self, {}> {{",
             self.rt(Rt::Representation),
-            self.result("Self")
+            self.rt(Rt::Result),
+            self.rt(Rt::Error)
         ));
         c.line("let object = representation.fields();");
-        let variants: Vec<(String, &Vec<FieldItem>)> = match &k.shape {
-            KeyShape::Struct(fields) => vec![("Self".to_owned(), fields)],
-            KeyShape::Enum(variants) => variants
-                .iter()
-                .map(|(v, _, f)| (format!("Self::{v}"), f))
-                .collect(),
-        };
-        for (path, fields) in variants {
-            let bindings: Vec<_> = fields.iter().map(|f| f.rust.clone()).collect();
-            let reads: Vec<_> = fields.iter().map(|f| format!("Ok({})", f.rust)).collect();
-            let calls: Vec<_> = fields.iter().map(|f| Self::read_key_field(k, f)).collect();
-            let (pattern, scrutinee) = if fields.len() == 1 {
-                (reads[0].clone(), calls[0].clone())
-            } else {
-                (
-                    format!("({})", reads.join(", ")),
-                    format!("({})", calls.join(", ")),
-                )
-            };
-            let head = format!("if let {pattern} = {scrutinee} {{");
-            if c.fits(&head) {
-                c.open(&head);
-            } else {
-                c.line(&format!("if let {pattern} = ("));
-                c.indent();
-                for call in &calls {
-                    c.line(&format!("{call},"));
-                }
-                c.dedent();
-                c.open(") {");
+        match &k.shape {
+            KeyShape::Struct(fields) => {
+                self.key_variant_check(c, k.type_name, None, fields);
             }
-            c.line(&format!("return Ok({path} {{ {} }});", bindings.join(", ")));
-            c.close("}");
+            KeyShape::Enum(variants) => {
+                for (v, _, fields) in variants {
+                    self.key_variant_check(c, k.type_name, Some(self.s(*v)), fields);
+                }
+            }
         }
-        c.line(&format!("Err(missing_key({}))", lit(&k.type_name)));
+        c.line_fmt(format_args!("Err(missing_key({}))", Lit(k.type_name)));
         c.close("}");
         c.close("}");
     }
 
-    fn nested_key_from_value(&self, c: &mut Code, k: &KeyItem, fields: &[FieldItem]) {
+    #[allow(clippy::too_many_lines)]
+    fn key_variant_check(
+        &self,
+        c: &mut Code,
+        type_name: &str,
+        variant: Option<&str>,
+        fields: &[FieldItem<'_>],
+    ) {
+        let type_lit = lit_len(type_name);
+        let one_line_len = if fields.len() == 1 {
+            let f = &fields[0];
+            "if let Ok(".len()
+                + self.s(f.rust).len()
+                + ") = key_field(object, ".len()
+                + type_lit
+                + ", ".len()
+                + lit_len(f.key)
+                + ") {".len()
+        } else {
+            let pat_len: usize = fields
+                .iter()
+                .map(|f| "Ok(".len() + self.s(f.rust).len() + ")".len())
+                .sum::<usize>()
+                + fields.len().saturating_sub(1) * ", ".len()
+                + "()".len();
+            let scr_len: usize = fields
+                .iter()
+                .map(|f| {
+                    "key_field(object, ".len() + type_lit + ", ".len() + lit_len(f.key) + ")".len()
+                })
+                .sum::<usize>()
+                + fields.len().saturating_sub(1) * ", ".len()
+                + "()".len();
+            "if let ".len() + pat_len + " = ".len() + scr_len + " {".len()
+        };
+        if c.fits_len(one_line_len) {
+            c.begin_line();
+            c.push("if let ");
+            if fields.len() == 1 {
+                c.push("Ok(");
+                c.push(self.s(fields[0].rust));
+                c.push(") = key_field(object, ");
+                c.push_lit(type_name);
+                c.push(", ");
+                c.push_lit(fields[0].key);
+                c.push(") {");
+            } else {
+                c.push_char('(');
+                for (i, f) in fields.iter().enumerate() {
+                    if i > 0 {
+                        c.push(", ");
+                    }
+                    c.push("Ok(");
+                    c.push(self.s(f.rust));
+                    c.push_char(')');
+                }
+                c.push(") = (");
+                for (i, f) in fields.iter().enumerate() {
+                    if i > 0 {
+                        c.push(", ");
+                    }
+                    c.push("key_field(object, ");
+                    c.push_lit(type_name);
+                    c.push(", ");
+                    c.push_lit(f.key);
+                    c.push_char(')');
+                }
+                c.push(") {");
+            }
+            c.end_open();
+        } else {
+            c.begin_line();
+            c.push("if let ");
+            if fields.len() == 1 {
+                c.push("Ok(");
+                c.push(self.s(fields[0].rust));
+                c.push(") = (");
+            } else {
+                c.push_char('(');
+                for (i, f) in fields.iter().enumerate() {
+                    if i > 0 {
+                        c.push(", ");
+                    }
+                    c.push("Ok(");
+                    c.push(self.s(f.rust));
+                    c.push_char(')');
+                }
+                c.push(") = (");
+            }
+            c.end_line();
+            c.indent();
+            for f in fields {
+                c.begin_line();
+                c.push("key_field(object, ");
+                c.push_lit(type_name);
+                c.push(", ");
+                c.push_lit(f.key);
+                c.push("),");
+                c.end_line();
+            }
+            c.dedent();
+            c.open(") {");
+        }
+        c.begin_line();
+        c.push("return Ok(Self");
+        if let Some(v) = variant {
+            c.push("::");
+            c.push(v);
+        }
+        c.push(" { ");
+        for (i, f) in fields.iter().enumerate() {
+            if i > 0 {
+                c.push(", ");
+            }
+            c.push(self.s(f.rust));
+        }
+        c.push(" });");
+        c.end_line();
+        c.close("}");
+    }
+
+    fn nested_key_from_value(&self, c: &mut Code, k: &KeyItem<'_>, fields: &[FieldItem<'_>]) {
         let value = self.rt(Rt::Value);
-        c.open(&format!(
+        c.open_fmt(format_args!(
             "impl {} for {} {{",
             self.rt(Rt::FromValue),
-            k.rust
+            self.s(k.rust)
         ));
-        c.open(&format!(
-            "fn from_value(value: &{value}) -> {} {{",
-            self.result("Self")
+        c.open_fmt(format_args!(
+            "fn from_value(value: &{value}) -> {}<Self, {}> {{",
+            self.rt(Rt::Result),
+            self.rt(Rt::Error)
         ));
-        c.line(&format!(
+        c.line_fmt(format_args!(
             "let object = {}(value, {})?;",
             self.rt(Rt::InputObject),
-            lit(&k.type_name)
+            Lit(k.type_name)
         ));
         c.open("Ok(Self {");
         for f in fields {
-            c.line(&format!("{}: {}?,", f.rust, Self::read_key_field(k, f)));
+            c.begin_line();
+            c.push(self.s(f.rust));
+            c.push(": key_field(object, ");
+            c.push_lit(k.type_name);
+            c.push(", ");
+            c.push_lit(f.key);
+            c.push(")?,");
+            c.end_line();
         }
         c.close("})");
         c.close("}");
         c.close("}");
     }
 
-    fn args(&self, c: &mut Code, a: &ArgsItem) {
-        let deprecated = Self::any_deprecated(&a.fields);
+    fn args(&self, c: &mut Code, a: &ArgsItem<'_>) {
+        let fields = self.plan.fields(a.fields);
+        let a_rust = self.s(a.rust);
+        let deprecated = Self::any_deprecated(fields);
         c.blank();
-        c.doc(&a.docs);
-        Self::derives(c, &self.plan.derives, &a.attrs);
-        c.open_fmt(format_args!("pub struct {} {{", a.rust));
-        for f in &a.fields {
-            Self::field_docs(c, f, "The argument");
-            Self::deprecated(c, f.deprecated.as_ref());
-            c.line_fmt(format_args!("pub {}: {},", f.rust, f.ty));
+        c.begin_line();
+        c.push("/// The arguments of `");
+        c.push(a.type_name);
+        c.push_char('.');
+        c.push(a.field_name);
+        c.push("`.");
+        c.end_line();
+        if let Some(d) = a.description
+            && !d.trim().is_empty()
+        {
+            c.line("///");
+            c.doc_paragraph(d);
+        }
+        Self::emit_attrs(c, self.derive_line.as_deref(), &a.attrs);
+        c.begin_line();
+        c.push("pub struct ");
+        c.push(a_rust);
+        c.push(" {");
+        c.end_open();
+        for f in fields {
+            Self::field_docs(c, f, "The argument", "argument");
+            Self::deprecated(c, f.deprecated);
+            c.begin_line();
+            c.push("pub ");
+            c.push(self.s(f.rust));
+            c.push(": ");
+            c.push(self.s(f.ty));
+            c.push_char(',');
+            c.end_line();
         }
         c.close("}");
         c.blank();
         if deprecated {
             c.line("#[allow(deprecated)]");
         }
-        c.open_fmt(format_args!("impl {} {{", a.rust));
-        c.doc(&["Read the arguments from a resolver's context (the executor has already applied their defaults)."]);
-        c.open_fmt(format_args!(
-            "pub fn from_ctx(ctx: &{}<'_>) -> {}<Self, {}> {{",
-            self.rt(Rt::Ctx),
-            self.rt(Rt::Result),
-            self.rt(Rt::Error)
-        ));
+        c.begin_line();
+        c.push("impl ");
+        c.push(a_rust);
+        c.push(" {");
+        c.end_open();
+        c.line(
+            "/// Read the arguments from a resolver's context (the executor has already applied their defaults).",
+        );
+        c.begin_line();
+        c.push("pub fn from_ctx(ctx: &");
+        c.push(self.rt(Rt::Ctx));
+        c.push("<'_>) -> ");
+        c.push(self.rt(Rt::Result));
+        c.push("<Self, ");
+        c.push(self.rt(Rt::Error));
+        c.push("> {");
+        c.end_open();
         c.open("Ok(Self {");
-        for f in &a.fields {
-            c.line_fmt(format_args!("{}: ctx.arg({})?,", f.rust, Lit(&f.key)));
+        for f in fields {
+            c.begin_line();
+            c.push(self.s(f.rust));
+            c.push(": ctx.arg(");
+            c.push_lit(f.key);
+            c.push(")?,");
+            c.end_line();
         }
         c.close("})");
         c.close("}");
         c.close("}");
     }
 
-    /// A GraphQL value as a Rust expression building it.
-    fn value_expr(&self, value: &Value) -> String {
+    /// Write a GraphQL value as a Rust expression directly into `c`.
+    fn push_value_expr(&self, c: &mut Code, value: &Value) {
         let v = self.rt(Rt::Value);
         match value {
-            Value::Null => format!("{v}::Null"),
-            Value::Boolean(b) => format!("{v}::Boolean({b})"),
-            Value::Int(i) => format!("{v}::Int({i})"),
-            Value::Float(f) => format!("{v}::Float({f:?})"),
-            Value::String(s) => format!("{v}::String({}.to_owned())", lit(s)),
-            Value::Enum(s) => format!("{v}::Enum({}.to_owned())", lit(s)),
-            Value::List(items) => format!(
-                "{v}::List(vec![{}])",
-                items
-                    .iter()
-                    .map(|i| self.value_expr(i))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-            Value::Object(fields) => format!(
-                "{v}::object([{}])",
-                fields
-                    .iter()
-                    .map(|(k, i)| format!("({}, {})", lit(k), self.value_expr(i)))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
+            Value::Null => {
+                c.push(v);
+                c.push("::Null");
+            }
+            Value::Boolean(b) => {
+                c.push(v);
+                c.push(if *b {
+                    "::Boolean(true)"
+                } else {
+                    "::Boolean(false)"
+                });
+            }
+            Value::Int(i) => {
+                c.push_fmt(format_args!("{v}::Int({i})"));
+            }
+            Value::Float(f) => {
+                c.push_fmt(format_args!("{v}::Float({f:?})"));
+            }
+            Value::String(s) => {
+                c.push(v);
+                c.push("::String(");
+                c.push_lit(s);
+                c.push(".to_owned())");
+            }
+            Value::Enum(s) => {
+                c.push(v);
+                c.push("::Enum(");
+                c.push_lit(s);
+                c.push(".to_owned())");
+            }
+            Value::List(items) => {
+                c.push(v);
+                c.push("::List(vec![");
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        c.push(", ");
+                    }
+                    self.push_value_expr(c, item);
+                }
+                c.push("])");
+            }
+            Value::Object(fields) => {
+                c.push(v);
+                c.push("::object([");
+                for (i, (k, item)) in fields.iter().enumerate() {
+                    if i > 0 {
+                        c.push(", ");
+                    }
+                    c.push_char('(');
+                    c.push_lit(k);
+                    c.push(", ");
+                    self.push_value_expr(c, item);
+                    c.push_char(')');
+                }
+                c.push("])");
+            }
         }
     }
 
@@ -964,74 +1929,234 @@ impl Emitter<'_> {
     // Traits and registration
     // ------------------------------------------------------------------
 
-    fn method_signature(&self, c: &mut Code, m: &Method, parent: Option<&ParentParam>) {
-        let mut params = vec![
-            "&self".to_owned(),
-            format!("ctx: &{}<'_>", self.rt(Rt::Ctx)),
-        ];
-        if let Some(parent) = parent {
-            match parent {
-                ParentParam::Borrowed(ref_name) => params.push(format!("parent: {ref_name}<'_>")),
-                ParentParam::Owned(rust) => params.push(format!("parent: {rust}")),
-            }
-        }
-        if let Some(args) = &m.args {
-            params.push(format!("args: {args}"));
-        }
-        let ret = if m.subscription {
-            let item = m.event.as_ref().map_or(m.ret.as_str(), |e| e.ty.as_str());
-            let events = format!("{}<{item}>", self.rt(Rt::EventStream));
-            self.returns(&events, m.is_async)
-        } else if m.stream {
-            let items = format!("{}<{}>", self.rt(Rt::EventStream), m.ret);
-            self.returns(&items, m.is_async)
+    fn write_return_ty(&self, ty: &str, is_async: bool, out: &mut String) {
+        if is_async {
+            out.push_str("ResolverFuture<");
+            out.push_str(ty);
+            out.push('>');
         } else {
-            self.returns(&m.ret, m.is_async)
-        };
-        c.list(&format!("fn {}(", m.rust), &params, &format!(") -> {ret};"));
+            out.push_str(self.rt(Rt::Result));
+            out.push('<');
+            out.push_str(ty);
+            out.push_str(", ");
+            out.push_str(self.rt(Rt::Error));
+            out.push('>');
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn method_signature(&mut self, c: &mut Code, m: &Method<'_>, parent: Option<ParentParam>) {
+        let ctx_rt = self.rt(Rt::Ctx);
+        let m_rust = self.s(m.rust);
+        let m_ret = self.s(m.ret);
+        self.scratch.clear();
+        if m.subscription {
+            let item = m.event.map_or(m_ret, |e| e.ty);
+            let es = self.rt(Rt::EventStream);
+            self.scratch2.clear();
+            self.scratch2.push_str(es);
+            self.scratch2.push('<');
+            self.scratch2.push_str(item);
+            self.scratch2.push('>');
+            let ev = std::mem::take(&mut self.scratch2);
+            let mut ret = std::mem::take(&mut self.scratch);
+            self.write_return_ty(&ev, m.is_async, &mut ret);
+            self.scratch = ret;
+            self.scratch2 = ev;
+        } else if m.stream {
+            let es = self.rt(Rt::EventStream);
+            self.scratch2.clear();
+            self.scratch2.push_str(es);
+            self.scratch2.push('<');
+            self.scratch2.push_str(m_ret);
+            self.scratch2.push('>');
+            let items = std::mem::take(&mut self.scratch2);
+            let mut ret = std::mem::take(&mut self.scratch);
+            self.write_return_ty(&items, m.is_async, &mut ret);
+            self.scratch = ret;
+            self.scratch2 = items;
+        } else {
+            let mut ret = std::mem::take(&mut self.scratch);
+            self.write_return_ty(m_ret, m.is_async, &mut ret);
+            self.scratch = ret;
+        }
+
+        let mut len =
+            "fn ".len() + m_rust.len() + "(&self, ctx: &".len() + ctx_rt.len() + "<'_>".len();
+        if let Some(p) = parent {
+            len += ", parent: ".len()
+                + match p {
+                    ParentParam::Borrowed(ref_sym) => self.s(ref_sym).len() + "<'_>".len(),
+                    ParentParam::Owned(rust_sym) => self.s(rust_sym).len(),
+                };
+        }
+        if let Some(args_sym) = m.args {
+            len += ", args: ".len() + self.s(args_sym).len();
+        }
+        len += ") -> ".len() + self.scratch.len() + ";".len();
+
+        if c.fits_len(len) {
+            c.begin_line();
+            c.push("fn ");
+            c.push(m_rust);
+            c.push("(&self, ctx: &");
+            c.push(ctx_rt);
+            c.push("<'_>");
+            if let Some(p) = parent {
+                c.push(", parent: ");
+                match p {
+                    ParentParam::Borrowed(ref_sym) => {
+                        c.push(self.s(ref_sym));
+                        c.push("<'_>");
+                    }
+                    ParentParam::Owned(rust_sym) => c.push(self.s(rust_sym)),
+                }
+            }
+            if let Some(args_sym) = m.args {
+                c.push(", args: ");
+                c.push(self.s(args_sym));
+            }
+            c.push(") -> ");
+            c.push(&self.scratch);
+            c.push_char(';');
+            c.end_line();
+        } else {
+            c.begin_line();
+            c.push("fn ");
+            c.push(m_rust);
+            c.push_char('(');
+            c.end_open();
+            c.line("&self,");
+            c.begin_line();
+            c.push("ctx: &");
+            c.push(ctx_rt);
+            c.push("<'_>,");
+            c.end_line();
+            if let Some(p) = parent {
+                c.begin_line();
+                c.push("parent: ");
+                match p {
+                    ParentParam::Borrowed(ref_sym) => {
+                        c.push(self.s(ref_sym));
+                        c.push("<'_>,");
+                    }
+                    ParentParam::Owned(rust_sym) => {
+                        c.push(self.s(rust_sym));
+                        c.push_char(',');
+                    }
+                }
+                c.end_line();
+            }
+            if let Some(args_sym) = m.args {
+                c.begin_line();
+                c.push("args: ");
+                c.push(self.s(args_sym));
+                c.push_char(',');
+                c.end_line();
+            }
+            c.dedent();
+            c.begin_line();
+            c.push(") -> ");
+            c.push(&self.scratch);
+            c.push_char(';');
+            c.end_line();
+        }
     }
 
     /// The per-event method of a subscription field.
-    fn event_signature(&self, c: &mut Code, m: &Method, e: &EventMethod) {
-        let mut params = vec![
-            "&self".to_owned(),
-            format!("ctx: &{}<'_>", self.rt(Rt::Ctx)),
-            format!("event: {}", e.ty),
-        ];
-        if let Some(args) = &m.args {
-            params.push(format!("args: {args}"));
-        }
-        let ret = self.returns(&m.ret, e.is_async);
-        c.list(&format!("fn {}(", e.rust), &params, &format!(") -> {ret};"));
-    }
+    fn event_signature(&mut self, c: &mut Code, m: &Method<'_>, e: EventMethod<'_>) {
+        let ctx_rt = self.rt(Rt::Ctx);
+        let e_rust = self.s(e.rust);
+        let m_ret = self.s(m.ret);
+        let mut ret = std::mem::take(&mut self.scratch);
+        ret.clear();
+        self.write_return_ty(m_ret, e.is_async, &mut ret);
+        self.scratch = ret;
 
-    fn returns(&self, ty: &str, is_async: bool) -> String {
-        if is_async {
-            format!("ResolverFuture<{ty}>")
+        let mut len = "fn ".len()
+            + e_rust.len()
+            + "(&self, ctx: &".len()
+            + ctx_rt.len()
+            + "<'_>, event: ".len()
+            + e.ty.len();
+        if let Some(args_sym) = m.args {
+            len += ", args: ".len() + self.s(args_sym).len();
+        }
+        len += ") -> ".len() + self.scratch.len() + ";".len();
+
+        if c.fits_len(len) {
+            c.begin_line();
+            c.push("fn ");
+            c.push(e_rust);
+            c.push("(&self, ctx: &");
+            c.push(ctx_rt);
+            c.push("<'_>, event: ");
+            c.push(e.ty);
+            if let Some(args_sym) = m.args {
+                c.push(", args: ");
+                c.push(self.s(args_sym));
+            }
+            c.push(") -> ");
+            c.push(&self.scratch);
+            c.push_char(';');
+            c.end_line();
         } else {
-            self.result(ty)
+            c.begin_line();
+            c.push("fn ");
+            c.push(e_rust);
+            c.push_char('(');
+            c.end_open();
+            c.line("&self,");
+            c.begin_line();
+            c.push("ctx: &");
+            c.push(ctx_rt);
+            c.push("<'_>,");
+            c.end_line();
+            c.begin_line();
+            c.push("event: ");
+            c.push(e.ty);
+            c.push_char(',');
+            c.end_line();
+            if let Some(args_sym) = m.args {
+                c.begin_line();
+                c.push("args: ");
+                c.push(self.s(args_sym));
+                c.push_char(',');
+                c.end_line();
+            }
+            c.dedent();
+            c.begin_line();
+            c.push(") -> ");
+            c.push(&self.scratch);
+            c.push_char(';');
+            c.end_line();
         }
     }
 
     fn any_async(&self) -> bool {
         self.plan.traits.iter().any(|t| match &t.kind {
-            TraitKind::Fields { methods, .. } => methods
+            TraitKind::Fields { methods, .. } => self
+                .plan
+                .methods(*methods)
                 .iter()
-                .any(|m| m.is_async || m.event.as_ref().is_some_and(|e| e.is_async)),
+                .any(|m| m.is_async || m.event.is_some_and(|e| e.is_async)),
             TraitKind::Entity { is_async, .. } => *is_async,
         })
     }
 
-    fn resolvers(&self, c: &mut Code) {
+    fn resolvers(&mut self, c: &mut Code) {
         if self.any_async() {
             c.blank();
-            c.doc(&["The future an async resolver method returns: boxed, `Send` and `'static`, so it cannot borrow `self` or the context — take what it needs (arguments, `ctx.loader()`, `ctx.data_arc()`) before the `async move` block, and return `Box::pin(async move { .. })`."]);
-            c.line(&format!(
-                "pub type ResolverFuture<T> = {}<{}<dyn {}<Output = {}> + {} + 'static>>;",
+            c.line(
+                "/// The future an async resolver method returns: boxed, `Send` and `'static`, so it cannot borrow `self` or the context — take what it needs (arguments, `ctx.loader()`, `ctx.data_arc()`) before the `async move` block, and return `Box::pin(async move { .. })`.",
+            );
+            c.line_fmt(format_args!(
+                "pub type ResolverFuture<T> = {}<{}<dyn {}<Output = {}<T, {}>> + {} + 'static>>;",
                 self.rt(Rt::Pin),
                 self.rt(Rt::Box),
                 self.rt(Rt::Future),
-                self.result("T"),
+                self.rt(Rt::Result),
+                self.rt(Rt::Error),
                 self.rt(Rt::Send)
             ));
         }
@@ -1046,31 +2171,117 @@ impl Emitter<'_> {
         self.register(c);
     }
 
-    fn trait_item(&self, c: &mut Code, t: &TraitItem) {
+    fn emit_method_doc(&self, c: &mut Code, type_name: &str, m: &Method<'_>) {
+        let model_arena = self.plan.model_arena;
+        Self::doc_with_note(c, m.description, |c| {
+            if let Some(item) = &m.item_ty {
+                c.push("Resolves `");
+                c.push(type_name);
+                c.push_char('.');
+                c.push(m.field);
+                c.push(": ");
+                push_type_ref(c, m.graphql_ty, model_arena);
+                c.push("` as an async list: returns the stream of its items (`");
+                push_type_ref(c, item, model_arena);
+                c.push("`). With `@stream` the first `initialCount` items go in the initial result and each later one in its own payload as the stream produces it; otherwise the stream is collected into the list. An `Err` item ends the list with that field error.");
+            } else if let Some(e) = m.event {
+                let e_rust = self.s(e.rust);
+                c.push("Subscribes to `");
+                c.push(type_name);
+                c.push_char('.');
+                c.push(m.field);
+                c.push(": ");
+                push_type_ref(c, m.graphql_ty, model_arena);
+                c.push("`: returns the stream of its source events (`");
+                c.push(e.ty);
+                c.push("`), each mapped to the field's value by [`");
+                c.push(e_rust);
+                c.push("`](Self::");
+                c.push(e_rust);
+                c.push(") and executed against the subscription's selection set (an `Err` item ends the subscription with that error).");
+            } else if m.subscription {
+                c.push("Subscribes to `");
+                c.push(type_name);
+                c.push_char('.');
+                c.push(m.field);
+                c.push(": ");
+                push_type_ref(c, m.graphql_ty, model_arena);
+                c.push("`: returns the stream of its events, each executed against the subscription's selection set (an `Err` item ends the subscription with that error).");
+            } else {
+                c.push("Resolves `");
+                c.push(type_name);
+                c.push_char('.');
+                c.push(m.field);
+                c.push(": ");
+                push_type_ref(c, m.graphql_ty, model_arena);
+                c.push("`.");
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn trait_item(&mut self, c: &mut Code, t: &TraitItem<'_>) {
+        let t_rust = self.s(t.rust);
         c.blank();
-        c.doc(&t.docs);
-        c.open(&format!("pub trait {} {{", t.rust));
         match &t.kind {
-            TraitKind::Fields { parent, methods } => {
+            TraitKind::Fields { is_root, .. } => {
+                c.begin_line();
+                c.push("/// Resolvers of `");
+                c.push(t.type_name);
+                c.push("`: ");
+                c.push(if *is_root {
+                    "every root field"
+                } else {
+                    "the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver"
+                });
+                c.push(". A method missing from the implementation, or with the wrong signature, is a compile error.");
+                c.end_line();
+            }
+            TraitKind::Entity { representation, .. } => {
+                c.begin_line();
+                c.push("/// The reference resolver of entity `");
+                c.push(t.type_name);
+                c.push("`: resolves `_entities` representations of it by key. Return `None` for an entity that does not exist.");
+                if *representation {
+                    c.push(" The type has `@external` fields, so the method also gets the representation: it carries the external fields that `@requires` asks for (`representation.fields()`).");
+                }
+                c.end_line();
+            }
+        }
+        c.begin_line();
+        c.push("pub trait ");
+        c.push(t_rust);
+        c.push(" {");
+        c.end_open();
+        match &t.kind {
+            TraitKind::Fields {
+                parent, methods, ..
+            } => {
+                let methods = self.plan.methods(*methods);
                 for (i, m) in methods.iter().enumerate() {
                     if i > 0 {
                         c.line("");
                     }
-                    c.doc(&m.docs);
-                    Self::deprecated(c, m.deprecated.as_ref());
-                    self.method_signature(c, m, parent.as_ref());
-                    if let Some(e) = &m.event {
+                    self.emit_method_doc(c, t.type_name, m);
+                    Self::deprecated(c, m.deprecated);
+                    self.method_signature(c, m, *parent);
+                    if let Some(e) = m.event {
+                        let m_rust = self.s(m.rust);
                         c.line("");
-                        let with = if m.args.is_some() {
-                            "the field's arguments and "
-                        } else {
-                            ""
-                        };
-                        c.doc(&[format!(
-                            "Maps one event of [`{}`](Self::{}) to the value of `{}`, with {with}this event's dataloaders (an `Err` is a field error of this event's response; the subscription goes on).",
-                            m.rust, m.rust, m.field
-                        )]);
-                        Self::deprecated(c, m.deprecated.as_ref());
+                        c.begin_line();
+                        c.push("/// Maps one event of [`");
+                        c.push(m_rust);
+                        c.push("`](Self::");
+                        c.push(m_rust);
+                        c.push(") to the value of `");
+                        c.push(m.field);
+                        c.push("`, with ");
+                        if m.args.is_some() {
+                            c.push("the field's arguments and ");
+                        }
+                        c.push("this event's dataloaders (an `Err` is a field error of this event's response; the subscription goes on).");
+                        c.end_line();
+                        Self::deprecated(c, m.deprecated);
                         self.event_signature(c, m, e);
                     }
                 }
@@ -1081,68 +2292,177 @@ impl Emitter<'_> {
                 is_async,
                 representation,
             } => {
-                c.doc(&["Resolve the entity with this key."]);
-                let mut params = vec![
-                    "&self".to_owned(),
-                    format!("ctx: &{}<'_>", self.rt(Rt::EntityCtx)),
-                    format!("key: {key}"),
-                ];
-                if *representation {
-                    params.push(format!("representation: {}", self.rt(Rt::Representation)));
+                c.line("/// Resolve the entity with this key.");
+                let entity_ctx = self.rt(Rt::EntityCtx);
+                let key_str = self.s(*key);
+                let ret_str = self.s(*ret);
+                let repr_rt = if *representation {
+                    Some(self.rt(Rt::Representation))
+                } else {
+                    None
+                };
+                let mut ret_buf = std::mem::take(&mut self.scratch);
+                ret_buf.clear();
+                self.write_return_ty(ret_str, *is_async, &mut ret_buf);
+                self.scratch = ret_buf;
+
+                let mut len = "fn resolve_reference(&self, ctx: &".len()
+                    + entity_ctx.len()
+                    + "<'_>, key: ".len()
+                    + key_str.len()
+                    + ") -> ".len()
+                    + self.scratch.len()
+                    + ";".len();
+                if let Some(r) = repr_rt {
+                    len += ", representation: ".len() + r.len();
                 }
-                c.list(
-                    "fn resolve_reference(",
-                    &params,
-                    &format!(") -> {};", self.returns(ret, *is_async)),
-                );
+                if c.fits_len(len) {
+                    c.begin_line();
+                    c.push("fn resolve_reference(&self, ctx: &");
+                    c.push(entity_ctx);
+                    c.push("<'_>, key: ");
+                    c.push(key_str);
+                    if let Some(r) = repr_rt {
+                        c.push(", representation: ");
+                        c.push(r);
+                    }
+                    c.push(") -> ");
+                    c.push(&self.scratch);
+                    c.push_char(';');
+                    c.end_line();
+                } else {
+                    c.open("fn resolve_reference(");
+                    c.line("&self,");
+                    c.begin_line();
+                    c.push("ctx: &");
+                    c.push(entity_ctx);
+                    c.push("<'_>,");
+                    c.end_line();
+                    c.begin_line();
+                    c.push("key: ");
+                    c.push(key_str);
+                    c.push_char(',');
+                    c.end_line();
+                    if let Some(r) = repr_rt {
+                        c.begin_line();
+                        c.push("representation: ");
+                        c.push(r);
+                        c.push_char(',');
+                        c.end_line();
+                    }
+                    c.dedent();
+                    c.begin_line();
+                    c.push(") -> ");
+                    c.push(&self.scratch);
+                    c.push_char(';');
+                    c.end_line();
+                }
             }
         }
         c.close("}");
     }
 
-    fn bounds(&self) -> Vec<String> {
-        let mut bounds: Vec<String> = self.plan.traits.iter().map(|t| t.rust.clone()).collect();
-        bounds.extend([
-            self.rt(Rt::Send).to_owned(),
-            self.rt(Rt::Sync).to_owned(),
-            "'static".to_owned(),
-        ]);
-        bounds
-    }
-
+    #[allow(clippy::too_many_lines)]
     fn umbrella(&self, c: &mut Code) {
-        let bounds = self.bounds();
+        let send = self.rt(Rt::Send);
+        let sync = self.rt(Rt::Sync);
+        let total_bounds = self.plan.traits.len() + 3;
+        let bounds_len: usize = self
+            .plan
+            .traits
+            .iter()
+            .map(|t| self.s(t.rust).len())
+            .sum::<usize>()
+            + send.len()
+            + sync.len()
+            + "'static".len()
+            + (total_bounds - 1) * " + ".len();
+
         c.blank();
-        c.doc(&["Every resolver trait of the schema: [`register`] takes one value implementing all of them. A missing trait implementation is a compile error at the `register` call naming the trait."]);
-        let one_line = format!("pub trait Resolvers: {} {{}}", bounds.join(" + "));
-        if c.fits(&one_line) {
-            c.line(&one_line);
+        c.line(
+            "/// Every resolver trait of the schema: [`register`] takes one value implementing all of them. A missing trait implementation is a compile error at the `register` call naming the trait.",
+        );
+        if c.fits_len("pub trait Resolvers: ".len() + bounds_len + " {}".len()) {
+            c.begin_line();
+            c.push("pub trait Resolvers: ");
+            for t in &self.plan.traits {
+                c.push(self.s(t.rust));
+                c.push(" + ");
+            }
+            c.push(send);
+            c.push(" + ");
+            c.push(sync);
+            c.push(" + 'static {}");
+            c.end_line();
         } else {
             c.line("pub trait Resolvers:");
             c.indent();
-            for (i, b) in bounds.iter().enumerate() {
-                c.line(&if i == 0 { b.clone() } else { format!("+ {b}") });
+            let mut first = true;
+            for t in &self.plan.traits {
+                c.begin_line();
+                if !first {
+                    c.push("+ ");
+                }
+                first = false;
+                c.push(self.s(t.rust));
+                c.end_line();
+            }
+            for tail in [send, sync, "'static"] {
+                c.begin_line();
+                if !first {
+                    c.push("+ ");
+                }
+                first = false;
+                c.push(tail);
+                c.end_line();
             }
             c.dedent();
             c.line("{");
             c.line("}");
         }
         c.blank();
-        let one_line = format!(
-            "impl<T> Resolvers for T where T: {} {{}}",
-            bounds.join(" + ")
-        );
-        if c.fits(&one_line) {
-            c.line(&one_line);
+        if c.fits_len("impl<T> Resolvers for T where T: ".len() + bounds_len + " {}".len()) {
+            c.begin_line();
+            c.push("impl<T> Resolvers for T where T: ");
+            for t in &self.plan.traits {
+                c.push(self.s(t.rust));
+                c.push(" + ");
+            }
+            c.push(send);
+            c.push(" + ");
+            c.push(sync);
+            c.push(" + 'static {}");
+            c.end_line();
         } else {
             c.line("impl<T> Resolvers for T where");
             c.indent();
-            for (i, b) in bounds.iter().enumerate() {
-                if i == 0 {
-                    c.line(&format!("T: {b}"));
+            let mut first = true;
+            for t in &self.plan.traits {
+                c.begin_line();
+                if first {
+                    c.push("T: ");
+                    c.push(self.s(t.rust));
+                    c.end_line();
                     c.indent();
+                    first = false;
                 } else {
-                    c.line(&format!("+ {b}"));
+                    c.push("+ ");
+                    c.push(self.s(t.rust));
+                    c.end_line();
+                }
+            }
+            for tail in [send, sync, "'static"] {
+                c.begin_line();
+                if first {
+                    c.push("T: ");
+                    c.push(tail);
+                    c.end_line();
+                    c.indent();
+                    first = false;
+                } else {
+                    c.push("+ ");
+                    c.push(tail);
+                    c.end_line();
                 }
             }
             c.dedent();
@@ -1155,81 +2475,214 @@ impl Emitter<'_> {
     fn register_schema(&self, c: &mut Code) {
         let builder = self.rt(Rt::ServerBuilder);
         c.blank();
-        c.doc(&["Add the schema to `builder`: its SDL, the coercions of its custom scalars, and the fields with arguments served by the default property resolver (`Config::property`)."]);
-        c.open(&format!(
-            "pub fn register_schema(builder: {builder}) -> {builder} {{"
-        ));
-        let mut calls = Vec::new();
-        for sdl in &self.plan.sdl {
-            calls.push(match sdl {
-                SdlEmbed::File { name, include } => {
-                    format!(".sdl_named({}, include_str!({}))", lit(name), lit(include))
-                }
-                SdlEmbed::Text { name, text } => {
-                    format!(".sdl_named({}, {})", lit(name), raw(text))
-                }
-            });
-        }
-        for (name, ser, parse) in &self.plan.coercions {
-            calls.push(format!(".scalar_fn({}, {ser}, {parse})", lit(name)));
-        }
-        for (t, f) in &self.plan.properties {
-            calls.push(format!(".default_resolver({}, {})", lit(t), lit(f)));
-        }
-        if calls.is_empty() {
+        c.line(
+            "/// Add the schema to `builder`: its SDL, the coercions of its custom scalars, and the fields with arguments served by the default property resolver (`Config::property`).",
+        );
+        c.begin_line();
+        c.push("pub fn register_schema(builder: ");
+        c.push(builder);
+        c.push(") -> ");
+        c.push(builder);
+        c.push(" {");
+        c.end_open();
+
+        let total = self.plan.sdl.len() + self.plan.coercions.len() + self.plan.properties.len();
+        if total == 0 {
             c.line("builder");
-        } else if calls.len() == 1 && c.fits(&format!("builder{}", calls[0])) {
-            c.line(&format!("builder{}", calls[0]));
+        } else if total == 1 && self.single_schema_call_fits(c) {
+            c.begin_line();
+            c.push("builder");
+            self.push_all_schema_calls_inline(c);
+            c.end_line();
         } else {
             c.line("builder");
             c.indent();
-            for call in calls {
-                c.line(&call);
+            for sdl in &self.plan.sdl {
+                c.begin_line();
+                Self::push_sdl_call(c, sdl);
+                c.end_line();
+            }
+            for &(name, ser, parse) in &self.plan.coercions {
+                c.begin_line();
+                c.push(".scalar_fn(");
+                c.push_lit(name);
+                c.push(", ");
+                c.push(ser);
+                c.push(", ");
+                c.push(parse);
+                c.push_char(')');
+                c.end_line();
+            }
+            for &(t, f) in &self.plan.properties {
+                c.begin_line();
+                c.push(".default_resolver(");
+                c.push_lit(t);
+                c.push(", ");
+                c.push_lit(f);
+                c.push_char(')');
+                c.end_line();
             }
             c.dedent();
         }
         c.close("}");
     }
 
-    fn register_trait(&self, c: &mut Code, t: &TraitItem) {
+    fn single_schema_call_fits(&self, c: &Code) -> bool {
+        let len = if let Some(sdl) = self.plan.sdl.first() {
+            match sdl {
+                SdlEmbed::File { name, include } => {
+                    "builder.sdl_named(".len()
+                        + lit_len(name)
+                        + ", include_str!(".len()
+                        + lit_len(include)
+                        + "))".len()
+                }
+                SdlEmbed::Text { name, text } => {
+                    let fixed = "builder.sdl_named(".len() + ", r\"\"".len() + ")".len();
+                    if fixed + text.len() > c.width() {
+                        return false;
+                    }
+                    let hashes = raw_hashes(text);
+                    fixed + lit_len(name) + 2 * hashes + text.len()
+                }
+            }
+        } else if let Some(&(name, ser, parse)) = self.plan.coercions.first() {
+            "builder.scalar_fn(".len()
+                + lit_len(name)
+                + ", ".len()
+                + ser.len()
+                + ", ".len()
+                + parse.len()
+                + ")".len()
+        } else if let Some(&(t, f)) = self.plan.properties.first() {
+            "builder.default_resolver(".len() + lit_len(t) + ", ".len() + lit_len(f) + ")".len()
+        } else {
+            return false;
+        };
+        c.fits_len(len)
+    }
+
+    fn push_all_schema_calls_inline(&self, c: &mut Code) {
+        if let Some(sdl) = self.plan.sdl.first() {
+            Self::push_sdl_call(c, sdl);
+        } else if let Some(&(name, ser, parse)) = self.plan.coercions.first() {
+            c.push(".scalar_fn(");
+            c.push_lit(name);
+            c.push(", ");
+            c.push(ser);
+            c.push(", ");
+            c.push(parse);
+            c.push_char(')');
+        } else if let Some(&(t, f)) = self.plan.properties.first() {
+            c.push(".default_resolver(");
+            c.push_lit(t);
+            c.push(", ");
+            c.push_lit(f);
+            c.push_char(')');
+        }
+    }
+
+    fn push_sdl_call(c: &mut Code, sdl: &SdlEmbed<'_>) {
+        match sdl {
+            SdlEmbed::File { name, include } => {
+                c.push(".sdl_named(");
+                c.push_lit(name);
+                c.push(", include_str!(");
+                c.push_lit(include);
+                c.push("))");
+            }
+            SdlEmbed::Text { name, text } => {
+                c.push(".sdl_named(");
+                c.push_lit(name);
+                c.push(", ");
+                c.push_raw_str(text);
+                c.push_char(')');
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn register_trait(&mut self, c: &mut Code, t: &TraitItem<'_>) {
         let (builder, arc) = (self.rt(Rt::ServerBuilder), self.rt(Rt::Arc));
+        let t_rust = self.s(t.rust);
+        let t_fn = self.s(t.register_fn);
         c.blank();
-        c.doc(&[format!(
-            "Register the resolvers of [`{}`] with `builder`.",
-            t.rust
-        )]);
-        let deprecated = matches!(&t.kind, TraitKind::Fields { methods, .. } if methods.iter().any(|m| m.deprecated.is_some()));
+        c.begin_line();
+        c.push("/// Register the resolvers of [`");
+        c.push(t_rust);
+        c.push("`] with `builder`.");
+        c.end_line();
+        let deprecated = matches!(&t.kind, TraitKind::Fields { methods, .. } if self.plan.methods(*methods).iter().any(|m| m.deprecated.is_some()));
         if deprecated {
             c.line("#[allow(deprecated)]");
         }
-        c.list(
-            &format!("pub fn {}<R>(", t.register_fn),
-            &[
-                format!("resolvers: {arc}<R>"),
-                format!("builder: {builder}"),
-            ],
-            &format!(") -> {builder}"),
-        );
+        let sig_len = "pub fn ".len()
+            + t_fn.len()
+            + "<R>(resolvers: ".len()
+            + arc.len()
+            + "<R>, builder: ".len()
+            + builder.len()
+            + ") -> ".len()
+            + builder.len();
+        if c.fits_len(sig_len) {
+            c.begin_line();
+            c.push("pub fn ");
+            c.push(t_fn);
+            c.push("<R>(resolvers: ");
+            c.push(arc);
+            c.push("<R>, builder: ");
+            c.push(builder);
+            c.push(") -> ");
+            c.push(builder);
+            c.end_line();
+        } else {
+            c.begin_line();
+            c.push("pub fn ");
+            c.push(t_fn);
+            c.push("<R>(");
+            c.end_open();
+            c.begin_line();
+            c.push("resolvers: ");
+            c.push(arc);
+            c.push("<R>,");
+            c.end_line();
+            c.begin_line();
+            c.push("builder: ");
+            c.push(builder);
+            c.push_char(',');
+            c.end_line();
+            c.dedent();
+            c.begin_line();
+            c.push(") -> ");
+            c.push(builder);
+            c.end_line();
+        }
         c.line("where");
         c.indent();
-        c.line(&format!(
-            "R: {} + {} + {} + 'static,",
-            t.rust,
-            self.rt(Rt::Send),
-            self.rt(Rt::Sync)
-        ));
+        c.begin_line();
+        c.push("R: ");
+        c.push(t_rust);
+        c.push(" + ");
+        c.push(self.rt(Rt::Send));
+        c.push(" + ");
+        c.push(self.rt(Rt::Sync));
+        c.push(" + 'static,");
+        c.end_line();
         c.dedent();
         c.open("{");
         match &t.kind {
-            TraitKind::Fields { parent, methods } => {
+            TraitKind::Fields {
+                parent, methods, ..
+            } => {
+                let methods = self.plan.methods(*methods);
                 if methods.len() == 1 && methods[0].event.is_none() {
-                    self.register_method(c, &t.type_name, parent.as_ref(), &methods[0], true, true);
+                    self.register_method(c, t.type_name, *parent, &methods[0], true, true);
                 } else {
                     c.line("builder");
                     c.indent();
                     for (i, m) in methods.iter().enumerate() {
                         let last = i + 1 == methods.len();
-                        self.register_method(c, &t.type_name, parent.as_ref(), m, false, last);
+                        self.register_method(c, t.type_name, *parent, m, false, last);
                     }
                     c.dedent();
                 }
@@ -1240,33 +2693,53 @@ impl Emitter<'_> {
                 representation,
                 ..
             } => {
+                let key_str = self.s(*key);
                 let call = if *is_async {
                     "try_entity_fn_async"
                 } else {
                     "entity_fn"
                 };
-                c.open(&format!(
-                    "builder.{call}({}, move |ctx, representation| {{",
-                    lit(&t.type_name)
-                ));
-                let key_expr = format!("{key}::from_representation(&representation)?");
+                c.begin_line();
+                c.push("builder.");
+                c.push(call);
+                c.push_char('(');
+                c.push_lit(t.type_name);
+                c.push(", move |ctx, representation| {");
+                c.end_open();
                 if *representation {
-                    c.line(&format!("let key = {key_expr};"));
+                    c.begin_line();
+                    c.push("let key = ");
+                    c.push(key_str);
+                    c.push("::from_representation(&representation)?;");
+                    c.end_line();
                     if *is_async {
                         c.line("Ok(resolvers.resolve_reference(&ctx, key, representation))");
                     } else {
                         c.line("resolvers.resolve_reference(&ctx, key, representation)");
                     }
                 } else {
-                    let invoke = if *is_async {
-                        format!("Ok(resolvers.resolve_reference(&ctx, {key_expr}))")
+                    let invoke_len = (if *is_async { "Ok()".len() } else { 0 })
+                        + "resolvers.resolve_reference(&ctx, ".len()
+                        + key_str.len()
+                        + "::from_representation(&representation)?)".len();
+                    if c.fits_len(invoke_len) {
+                        c.begin_line();
+                        if *is_async {
+                            c.push("Ok(");
+                        }
+                        c.push("resolvers.resolve_reference(&ctx, ");
+                        c.push(key_str);
+                        c.push("::from_representation(&representation)?)");
+                        if *is_async {
+                            c.push_char(')');
+                        }
+                        c.end_line();
                     } else {
-                        format!("resolvers.resolve_reference(&ctx, {key_expr})")
-                    };
-                    if c.fits(&invoke) {
-                        c.line(&invoke);
-                    } else {
-                        c.line(&format!("let key = {key_expr};"));
+                        c.begin_line();
+                        c.push("let key = ");
+                        c.push(key_str);
+                        c.push("::from_representation(&representation)?;");
+                        c.end_line();
                         if *is_async {
                             c.line("Ok(resolvers.resolve_reference(&ctx, key))");
                         } else {
@@ -1281,15 +2754,15 @@ impl Emitter<'_> {
     }
 
     fn register_method(
-        &self,
+        &mut self,
         c: &mut Code,
         type_name: &str,
-        parent: Option<&ParentParam>,
-        m: &Method,
+        parent: Option<ParentParam>,
+        m: &Method<'_>,
         sole: bool,
         last: bool,
     ) {
-        if let Some(e) = &m.event {
+        if let Some(e) = m.event {
             self.register_call(c, type_name, parent, m, false, false);
             self.register_event(c, m, e, last);
         } else {
@@ -1298,55 +2771,77 @@ impl Emitter<'_> {
     }
 
     /// `.subscription_event(field, ..)` (or `_async`) for `m`'s event step.
-    fn register_event(&self, c: &mut Code, m: &Method, e: &EventMethod, last: bool) {
+    fn register_event(&self, c: &mut Code, m: &Method<'_>, e: EventMethod<'_>, last: bool) {
         let call = if e.is_async {
             "subscription_event_async"
         } else {
             "subscription_event"
         };
-        let decode = format!(
-            "<{} as {}>::from_value(ctx.parent())",
-            e.ty,
-            self.rt(Rt::FromValue)
-        );
+        let from_value = self.rt(Rt::FromValue);
+        let e_rust = self.s(e.rust);
         let body = |c: &mut Code| {
             if e.is_async {
-                if let Some(args) = &m.args {
-                    c.line(&format!("let args = {args}::from_ctx(&ctx);"));
-                    c.line(&format!("let event = {decode};"));
-                    c.line(&format!(
-                        "let call = event.and_then(|event| Ok(resolvers.{}(&ctx, event, args?)));",
-                        e.rust
+                if let Some(args_sym) = m.args {
+                    c.line_fmt(format_args!(
+                        "let args = {}::from_ctx(&ctx);",
+                        self.s(args_sym)
+                    ));
+                    c.line_fmt(format_args!(
+                        "let event = <{} as {from_value}>::from_value(ctx.parent());",
+                        e.ty
+                    ));
+                    c.line_fmt(format_args!(
+                        "let call = event.and_then(|event| Ok(resolvers.{e_rust}(&ctx, event, args?)));"
                     ));
                 } else {
-                    c.line(&format!("let event = {decode};"));
-                    c.line(&format!(
-                        "let call = event.map(|event| resolvers.{}(&ctx, event));",
-                        e.rust
+                    c.line_fmt(format_args!(
+                        "let event = <{} as {from_value}>::from_value(ctx.parent());",
+                        e.ty
+                    ));
+                    c.line_fmt(format_args!(
+                        "let call = event.map(|event| resolvers.{e_rust}(&ctx, event));"
                     ));
                 }
                 c.line("async move { call?.await }");
             } else {
-                c.line(&format!("let event = {decode}?;"));
-                if let Some(args) = &m.args {
-                    c.line(&format!("let args = {args}::from_ctx(&ctx)?;"));
-                    c.line(&format!("resolvers.{}(&ctx, event, args)", e.rust));
+                c.line_fmt(format_args!(
+                    "let event = <{} as {from_value}>::from_value(ctx.parent())?;",
+                    e.ty
+                ));
+                if let Some(args_sym) = m.args {
+                    c.line_fmt(format_args!(
+                        "let args = {}::from_ctx(&ctx)?;",
+                        self.s(args_sym)
+                    ));
+                    c.line_fmt(format_args!("resolvers.{e_rust}(&ctx, event, args)"));
                 } else {
-                    c.line(&format!("resolvers.{}(&ctx, event)", e.rust));
+                    c.line_fmt(format_args!("resolvers.{e_rust}(&ctx, event)"));
                 }
             }
         };
-        let head = format!(".{call}({}, ", lit(&m.field));
         if last {
-            c.open(&format!("{head}move |ctx| {{"));
+            c.begin_line();
+            c.push_char('.');
+            c.push(call);
+            c.push_char('(');
+            c.push_lit(m.field);
+            c.push(", move |ctx| {");
+            c.end_open();
             body(c);
             c.close("})");
         } else {
-            c.open(&format!("{head}{{"));
-            c.line(&format!(
-                "let resolvers = {}::clone(&resolvers);",
-                self.rt(Rt::Arc)
-            ));
+            c.begin_line();
+            c.push_char('.');
+            c.push(call);
+            c.push_char('(');
+            c.push_lit(m.field);
+            c.push(", {");
+            c.end_open();
+            c.begin_line();
+            c.push("let resolvers = ");
+            c.push(self.rt(Rt::Arc));
+            c.push("::clone(&resolvers);");
+            c.end_line();
             c.open("move |ctx| {");
             body(c);
             c.close("}");
@@ -1354,60 +2849,19 @@ impl Emitter<'_> {
         }
     }
 
-    /// The body of a `list_stream_async` closure with inputs to extract:
-    /// `let a = A::from_ctx(&ctx);` for every input but the first, the
-    /// first's `Result` mapped to the call, and the call's errors raised in
-    /// the setup future (the builder takes the future itself).
-    fn deferred_list_stream(c: &mut Code, m: &Method, inputs: &[(&'static str, String)]) {
-        let mut params = vec!["&ctx".to_owned()];
-        for (name, expr) in &inputs[1..] {
-            c.line(&format!("let {name} = {};", expr.trim_end_matches('?')));
-        }
-        let (first, first_expr) = &inputs[0];
-        params.push((*first).to_owned());
-        params.extend(inputs[1..].iter().map(|(name, _)| format!("{name}?")));
-        let raw = format!("resolvers.{}({})", m.rust, params.join(", "));
-        let first_expr = first_expr.trim_end_matches('?');
-        let then = if inputs.len() == 1 {
-            format!(".map(|{first}| {raw});")
-        } else {
-            format!(".and_then(|{first}| Ok({raw}));")
-        };
-        let one = format!("let call = {first_expr}{then}");
-        if c.fits(&one) {
-            c.line(&one);
-        } else {
-            c.line(&format!("let call = {first_expr}"));
-            c.indent();
-            c.line(&then);
-            c.dedent();
-        }
-        c.line("async move { call?.await }");
-    }
-
+    #[allow(clippy::too_many_lines)]
     fn register_call(
-        &self,
+        &mut self,
         c: &mut Code,
         type_name: &str,
-        parent: Option<&ParentParam>,
-        m: &Method,
+        parent: Option<ParentParam>,
+        m: &Method<'_>,
         sole: bool,
         last: bool,
     ) {
-        let mut inputs: Vec<(&'static str, String)> = Vec::new();
-        if let Some(parent) = parent {
-            let expr = match parent {
-                ParentParam::Borrowed(ref_name) => {
-                    format!("{ref_name}::from_value_ref(ctx.parent())?")
-                }
-                ParentParam::Owned(rust) => format!("{rust}::from_value(ctx.parent())?"),
-            };
-            inputs.push(("parent", expr));
-        }
-        if let Some(args) = &m.args {
-            inputs.push(("args", format!("{args}::from_ctx(&ctx)?")));
-        }
-        let call = match (m.subscription, m.stream, m.is_async, inputs.is_empty()) {
+        let m_rust = self.s(m.rust);
+        let has_inputs = parent.is_some() || m.args.is_some();
+        let call = match (m.subscription, m.stream, m.is_async, !has_inputs) {
             (false, false, false, _) => "resolver",
             (false, false, true, true) => "resolver_async",
             (false, false, true, false) => "try_resolver_async",
@@ -1417,104 +2871,276 @@ impl Emitter<'_> {
             (true, _, true, true) => "subscription_async",
             (true, _, true, false) => "try_subscription_async",
         };
-        // `list_stream_async` takes the setup future itself (no `Result`
-        // around it): with inputs to extract, their errors are raised
-        // inside the future.
-        let deferred = m.stream && m.is_async && !inputs.is_empty();
+        let deferred = m.stream && m.is_async && has_inputs;
         let receiver = if sole { "builder." } else { "." };
-        // Subscribe resolvers name only the field: the builder targets the
-        // schema's subscription root, whatever it is called.
-        let head = if m.subscription {
-            format!("{receiver}{call}({}, ", lit(&m.field))
+
+        // Build `head` into `scratch` and `inline_expr` into `scratch2`.
+        self.scratch.clear();
+        self.scratch.push_str(receiver);
+        self.scratch.push_str(call);
+        self.scratch.push('(');
+        if m.subscription {
+            let _ = write!(self.scratch, "{}, ", Lit(m.field));
         } else {
-            format!("{receiver}{call}({}, {}, ", lit(type_name), lit(&m.field))
-        };
-        let inline_expr = {
-            let mut params = vec!["&ctx".to_owned()];
-            params.extend(inputs.iter().map(|(_, e)| e.clone()));
-            let raw = format!("resolvers.{}({})", m.rust, params.join(", "));
-            if m.is_async && !inputs.is_empty() {
-                format!("Ok({raw})")
-            } else {
-                raw
+            let _ = write!(self.scratch, "{}, {}, ", Lit(type_name), Lit(m.field));
+        }
+
+        self.scratch2.clear();
+        if m.is_async && has_inputs {
+            self.scratch2.push_str("Ok(");
+        }
+        self.scratch2.push_str("resolvers.");
+        self.scratch2.push_str(m_rust);
+        self.scratch2.push_str("(&ctx");
+        if let Some(p) = parent {
+            self.scratch2.push_str(", ");
+            match p {
+                ParentParam::Borrowed(ref_sym) => {
+                    self.scratch2.push_str(self.s(ref_sym));
+                    self.scratch2.push_str("::from_value_ref(ctx.parent())?");
+                }
+                ParentParam::Owned(rust_sym) => {
+                    self.scratch2.push_str(self.s(rust_sym));
+                    self.scratch2.push_str("::from_value(ctx.parent())?");
+                }
             }
-        };
-        let emit_body = |c: &mut Code| {
+        }
+        if let Some(args_sym) = m.args {
+            self.scratch2.push_str(", ");
+            self.scratch2.push_str(self.s(args_sym));
+            self.scratch2.push_str("::from_ctx(&ctx)?");
+        }
+        self.scratch2.push(')');
+        if m.is_async && has_inputs {
+            self.scratch2.push(')');
+        }
+
+        let head_len = self.scratch.len();
+        let inline_len = self.scratch2.len();
+        let plan = self.plan;
+
+        let emit_body = |c: &mut Code, inline_expr: &str| {
             if deferred {
-                Self::deferred_list_stream(c, m, &inputs);
+                Self::deferred_list_stream(plan, c, m, parent);
                 return;
             }
-            if c.fits(&inline_expr) {
-                c.line(&inline_expr);
+            if c.fits(inline_expr) {
+                c.line(inline_expr);
             } else {
-                let mut params = vec!["&ctx".to_owned()];
-                for (name, expr) in &inputs {
-                    c.line(&format!("let {name} = {expr};"));
-                    params.push((*name).to_owned());
+                if let Some(p) = parent {
+                    c.begin_line();
+                    c.push("let parent = ");
+                    match p {
+                        ParentParam::Borrowed(ref_sym) => {
+                            c.push(plan.str(ref_sym));
+                            c.push("::from_value_ref(ctx.parent())?;");
+                        }
+                        ParentParam::Owned(rust_sym) => {
+                            c.push(plan.str(rust_sym));
+                            c.push("::from_value(ctx.parent())?;");
+                        }
+                    }
+                    c.end_line();
                 }
-                let raw = format!("resolvers.{}({})", m.rust, params.join(", "));
-                if m.is_async && !inputs.is_empty() {
-                    c.line(&format!("Ok({raw})"));
-                } else {
-                    c.line(&raw);
+                if let Some(args_sym) = m.args {
+                    c.begin_line();
+                    c.push("let args = ");
+                    c.push(plan.str(args_sym));
+                    c.push("::from_ctx(&ctx)?;");
+                    c.end_line();
                 }
+                c.begin_line();
+                if m.is_async && has_inputs {
+                    c.push("Ok(");
+                }
+                c.push("resolvers.");
+                c.push(m_rust);
+                c.push("(&ctx");
+                if parent.is_some() {
+                    c.push(", parent");
+                }
+                if m.args.is_some() {
+                    c.push(", args");
+                }
+                c.push_char(')');
+                if m.is_async && has_inputs {
+                    c.push_char(')');
+                }
+                c.end_line();
             }
         };
+
         if last {
-            let one = format!("{head}move |ctx| {inline_expr})");
-            if !deferred && c.fits(&one) {
-                c.line(&one);
+            if !deferred && c.fits_len(head_len + "move |ctx| ".len() + inline_len + ")".len()) {
+                c.begin_line();
+                c.push(&self.scratch);
+                c.push("move |ctx| ");
+                c.push(&self.scratch2);
+                c.push_char(')');
+                c.end_line();
             } else {
-                c.open(&format!("{head}move |ctx| {{"));
-                emit_body(c);
+                c.begin_line();
+                c.push(&self.scratch);
+                c.push("move |ctx| {");
+                c.end_open();
+                emit_body(c, &self.scratch2);
                 c.close("})");
             }
         } else {
-            c.open(&format!("{head}{{"));
-            c.line(&format!(
-                "let resolvers = {}::clone(&resolvers);",
-                self.rt(Rt::Arc)
-            ));
-            let one = format!("move |ctx| {inline_expr}");
-            if !deferred && c.fits(&one) {
-                c.line(&one);
+            let arc = self.rt(Rt::Arc);
+            c.begin_line();
+            c.push(&self.scratch);
+            c.push_char('{');
+            c.end_open();
+            c.begin_line();
+            c.push("let resolvers = ");
+            c.push(arc);
+            c.push("::clone(&resolvers);");
+            c.end_line();
+            if !deferred && c.fits_len("move |ctx| ".len() + inline_len) {
+                c.begin_line();
+                c.push("move |ctx| ");
+                c.push(&self.scratch2);
+                c.end_line();
             } else {
                 c.open("move |ctx| {");
-                emit_body(c);
+                emit_body(c, &self.scratch2);
                 c.close("}");
             }
             c.close("})");
         }
     }
 
+    fn deferred_list_stream(
+        plan: &Plan<'_>,
+        c: &mut Code,
+        m: &Method<'_>,
+        parent: Option<ParentParam>,
+    ) {
+        let m_rust = plan.str(m.rust);
+        let both = parent.is_some() && m.args.is_some();
+        if let (Some(_), Some(args_sym)) = (parent, m.args) {
+            c.begin_line();
+            c.push("let args = ");
+            c.push(plan.str(args_sym));
+            c.push("::from_ctx(&ctx);");
+            c.end_line();
+        }
+        let first_len = match parent {
+            Some(ParentParam::Borrowed(ref_sym)) => {
+                plan.str(ref_sym).len() + "::from_value_ref(ctx.parent())".len()
+            }
+            Some(ParentParam::Owned(rust_sym)) => {
+                plan.str(rust_sym).len() + "::from_value(ctx.parent())".len()
+            }
+            None => m.args.map_or(0, |a| plan.str(a).len()) + "::from_ctx(&ctx)".len(),
+        };
+        let then_len = if both {
+            ".and_then(|parent| Ok(resolvers.".len()
+                + m_rust.len()
+                + "(&ctx, parent, args?)));".len()
+        } else if parent.is_some() {
+            ".map(|parent| resolvers.".len() + m_rust.len() + "(&ctx, parent));".len()
+        } else {
+            ".map(|args| resolvers.".len() + m_rust.len() + "(&ctx, args));".len()
+        };
+        let push_first = |c: &mut Code| match parent {
+            Some(ParentParam::Borrowed(ref_sym)) => {
+                c.push(plan.str(ref_sym));
+                c.push("::from_value_ref(ctx.parent())");
+            }
+            Some(ParentParam::Owned(rust_sym)) => {
+                c.push(plan.str(rust_sym));
+                c.push("::from_value(ctx.parent())");
+            }
+            None => {
+                if let Some(args_sym) = m.args {
+                    c.push(plan.str(args_sym));
+                    c.push("::from_ctx(&ctx)");
+                }
+            }
+        };
+        let push_then = |c: &mut Code| {
+            if both {
+                c.push(".and_then(|parent| Ok(resolvers.");
+                c.push(m_rust);
+                c.push("(&ctx, parent, args?)));");
+            } else if parent.is_some() {
+                c.push(".map(|parent| resolvers.");
+                c.push(m_rust);
+                c.push("(&ctx, parent));");
+            } else {
+                c.push(".map(|args| resolvers.");
+                c.push(m_rust);
+                c.push("(&ctx, args));");
+            }
+        };
+        if c.fits_len("let call = ".len() + first_len + then_len) {
+            c.begin_line();
+            c.push("let call = ");
+            push_first(c);
+            push_then(c);
+            c.end_line();
+        } else {
+            c.begin_line();
+            c.push("let call = ");
+            push_first(c);
+            c.end_line();
+            c.indent();
+            c.begin_line();
+            push_then(c);
+            c.end_line();
+            c.dedent();
+        }
+        c.line("async move { call?.await }");
+    }
+
     fn register(&self, c: &mut Code) {
         let (builder, arc) = (self.rt(Rt::ServerBuilder), self.rt(Rt::Arc));
         c.blank();
-        c.doc(&[
-            "Everything as one [`Registration`]: the schema ([`register_schema`]) and every resolver of `resolvers`.".to_owned(),
-            "```text\nlet server = Server::builder().register(schema::register(MyResolvers)).build()?;\n```".to_owned(),
-        ]);
-        c.open(&format!(
-            "pub fn register<R: Resolvers>(resolvers: R) -> impl {} {{",
-            self.rt(Rt::Registration)
-        ));
-        c.open(&format!("move |builder: {builder}| {{"));
+        c.line(
+            "/// Everything as one [`Registration`]: the schema ([`register_schema`]) and every resolver of `resolvers`.",
+        );
+        c.line("///");
+        c.line("/// ```text");
+        c.line(
+            "/// let server = Server::builder().register(schema::register(MyResolvers)).build()?;",
+        );
+        c.line("/// ```");
+        c.begin_line();
+        c.push("pub fn register<R: Resolvers>(resolvers: R) -> impl ");
+        c.push(self.rt(Rt::Registration));
+        c.push(" {");
+        c.end_open();
+        c.begin_line();
+        c.push("move |builder: ");
+        c.push(builder);
+        c.push("| {");
+        c.end_open();
         if self.plan.traits.is_empty() {
             c.line("let _ = &resolvers;");
             c.line("register_schema(builder)");
         } else {
-            c.line(&format!("let resolvers = {arc}::new(resolvers);"));
+            c.begin_line();
+            c.push("let resolvers = ");
+            c.push(arc);
+            c.push("::new(resolvers);");
+            c.end_line();
             c.line("let builder = register_schema(builder);");
             let n = self.plan.traits.len();
             for (i, t) in self.plan.traits.iter().enumerate() {
+                c.begin_line();
                 if i + 1 == n {
-                    c.line(&format!("{}(resolvers, builder)", t.register_fn));
+                    c.push(self.s(t.register_fn));
+                    c.push("(resolvers, builder)");
                 } else {
-                    c.line(&format!(
-                        "let builder = {}({arc}::clone(&resolvers), builder);",
-                        t.register_fn
-                    ));
+                    c.push("let builder = ");
+                    c.push(self.s(t.register_fn));
+                    c.push_char('(');
+                    c.push(arc);
+                    c.push("::clone(&resolvers), builder);");
                 }
+                c.end_line();
             }
         }
         c.close("}");
@@ -1526,8 +3152,6 @@ impl Emitter<'_> {
     // ------------------------------------------------------------------
 
     fn helpers(&self, c: &mut Code) {
-        // Each helper names the runtime items it uses itself: naming one
-        // records it for import, and an unused import is a warning.
         let object = || {
             format!(
                 "&{}<{}, {}>",
@@ -1538,14 +3162,16 @@ impl Emitter<'_> {
         };
         let any_value_default = self.plan.inputs.iter().any(|s| {
             !s.one_of
-                && s.fields
+                && self
+                    .plan
+                    .fields(s.fields)
                     .iter()
                     .any(|f| matches!(f.default, Some(DefaultExpr::Value(_))))
         });
         if any_value_default {
             let (value, error, object) = (self.rt(Rt::Value), self.rt(Rt::Error), object());
             c.blank();
-            c.doc(&["Input field `field`, or `default` when it is absent."]);
+            c.line("/// Input field `field`, or `default` when it is absent.");
             c.list(
                 &format!("fn input_field_or_default<T: {}>(", self.rt(Rt::FromValue)),
                 &[
@@ -1554,11 +3180,11 @@ impl Emitter<'_> {
                     "field: &str".into(),
                     format!("default: fn() -> {value}"),
                 ],
-                &format!(") -> {} {{", self.result("T")),
+                &format!(") -> {}<T, {error}> {{", self.rt(Rt::Result)),
             );
             c.open("match object.get(field) {");
             c.open("Some(v) => T::from_value(v).map_err(|e| {");
-            c.line(&format!(
+            c.line_fmt(format_args!(
                 "{error}::new(format!(\"{{type_name}}.{{field}}: {{e}}\")).with_code({}::BAD_USER_INPUT)",
                 self.rt(Rt::Codes)
             ));
@@ -1570,30 +3196,32 @@ impl Emitter<'_> {
         if !self.plan.abstracts.is_empty() {
             let (value, error) = (self.rt(Rt::Value), self.rt(Rt::Error));
             c.blank();
-            c.doc(&["An object value with `__typename` set (how the executor resolves an interface or union to its concrete type)."]);
-            c.open(&format!(
+            c.line(
+                "/// An object value with `__typename` set (how the executor resolves an interface or union to its concrete type).",
+            );
+            c.open_fmt(format_args!(
                 "fn with_typename(value: {value}, typename: &str) -> {value} {{"
             ));
             c.open("match value {");
-            c.open(&format!("{value}::Object(mut object) => {{"));
-            c.line(&format!(
+            c.open_fmt(format_args!("{value}::Object(mut object) => {{"));
+            c.line_fmt(format_args!(
                 "object.insert(\"__typename\".to_owned(), {value}::from(typename));"
             ));
-            c.line(&format!("{value}::Object(object)"));
+            c.line_fmt(format_args!("{value}::Object(object)"));
             c.close("}");
             c.line("other => other,");
             c.close("}");
             c.close("}");
             c.blank();
-            c.doc(&[
-                "The error for an interface or union value whose `__typename` is not a member.",
-            ]);
+            c.line(
+                "/// The error for an interface or union value whose `__typename` is not a member.",
+            );
             c.line("#[cold]");
-            c.open(&format!(
+            c.open_fmt(format_args!(
                 "fn unknown_abstract_type(type_name: &str, found: {}<&str>) -> {error} {{",
                 self.rt(Rt::Option)
             ));
-            c.line(&format!(
+            c.line_fmt(format_args!(
                 "{error}::internal_message(format!(\"{{found:?}} is not a type of {{type_name}}\"))"
             ));
             c.close("}");
@@ -1604,13 +3232,15 @@ impl Emitter<'_> {
         if self.plan.inputs.iter().any(|s| s.one_of) {
             let error = self.rt(Rt::Error);
             c.blank();
-            c.doc(&["The error for a `@oneOf` input object without exactly one field set."]);
-            c.open(&format!("fn one_of_error(type_name: &str) -> {error} {{"));
-            c.line(&format!(
+            c.line("/// The error for a `@oneOf` input object without exactly one field set.");
+            c.open_fmt(format_args!(
+                "fn one_of_error(type_name: &str) -> {error} {{"
+            ));
+            c.line_fmt(format_args!(
                 "{error}::new(format!(\"exactly one field of {{type_name}} must be set\"))"
             ));
             c.indent();
-            c.line(&format!(
+            c.line_fmt(format_args!(
                 ".with_code({}::BAD_USER_INPUT)",
                 self.rt(Rt::Codes)
             ));
@@ -1623,7 +3253,7 @@ impl Emitter<'_> {
     fn key_helpers(&self, c: &mut Code, object: &str) {
         let error = self.rt(Rt::Error);
         c.blank();
-        c.doc(&["Key field `field`: present (even when nullable) and of the right type."]);
+        c.line("/// Key field `field`: present (even when nullable) and of the right type.");
         c.list(
             &format!("fn key_field<T: {}>(", self.rt(Rt::FromValue)),
             &[
@@ -1631,11 +3261,11 @@ impl Emitter<'_> {
                 "type_name: &str".into(),
                 "field: &str".into(),
             ],
-            &format!(") -> {} {{", self.result("T")),
+            &format!(") -> {}<T, {error}> {{", self.rt(Rt::Result)),
         );
         c.open("match object.get(field) {");
         c.open("Some(v) => T::from_value(v).map_err(|e| {");
-        c.line(&format!(
+        c.line_fmt(format_args!(
             "{error}::new(format!(\"{{type_name}}.{{field}}: {{e}}\")).with_code({}::BAD_USER_INPUT)",
             self.rt(Rt::Codes)
         ));
@@ -1644,18 +3274,62 @@ impl Emitter<'_> {
         c.close("}");
         c.close("}");
         c.blank();
-        c.doc(&["The error for a representation without its key fields (as `artemis-server`'s dataloader-backed entity resolvers report it)."]);
-        c.open(&format!("fn missing_key(type_name: &str) -> {error} {{"));
-        c.line(&format!(
+        c.line(
+            "/// The error for a representation without its key fields (as `artemis-server`'s dataloader-backed entity resolvers report it).",
+        );
+        c.open_fmt(format_args!(
+            "fn missing_key(type_name: &str) -> {error} {{"
+        ));
+        c.line_fmt(format_args!(
             "{error}::new(format!(\"representation of {{type_name}} does not contain its key fields\"))"
         ));
         c.indent();
-        c.line(&format!(
+        c.line_fmt(format_args!(
             ".with_code({}::BAD_USER_INPUT)",
             self.rt(Rt::Codes)
         ));
         c.dedent();
         c.close("}");
+    }
+}
+
+fn push_type_ref(c: &mut Code, ty: &TypeRef, arena: &StrArena) {
+    match ty {
+        TypeRef::Named(n) => c.push(arena.get(*n)),
+        TypeRef::NonNullNamed(n) => {
+            c.push(arena.get(*n));
+            c.push_char('!');
+        }
+        TypeRef::ListNamed(n) => {
+            c.push_char('[');
+            c.push(arena.get(*n));
+            c.push_char(']');
+        }
+        TypeRef::ListNonNullNamed(n) => {
+            c.push_char('[');
+            c.push(arena.get(*n));
+            c.push("!]");
+        }
+        TypeRef::NonNullListNamed(n) => {
+            c.push_char('[');
+            c.push(arena.get(*n));
+            c.push("]!");
+        }
+        TypeRef::NonNullListNonNullNamed(n) => {
+            c.push_char('[');
+            c.push(arena.get(*n));
+            c.push("!]!");
+        }
+        TypeRef::List(inner) => {
+            c.push_char('[');
+            push_type_ref(c, inner, arena);
+            c.push_char(']');
+        }
+        TypeRef::NonNullList(inner) => {
+            c.push_char('[');
+            push_type_ref(c, inner, arena);
+            c.push("]!");
+        }
     }
 }
 
@@ -1670,32 +3344,22 @@ fn use_line(c: &mut Code, line: &str) {
         return;
     };
     let items = rest.trim_end_matches("};");
-    c.open(&format!("{head}{{"));
+    c.open_fmt(format_args!("{head}{{"));
     let mut current = String::new();
     for item in items.split(", ") {
-        let piece = format!("{item},");
-        if !current.is_empty() && !c.fits(&format!("{current} {piece}")) {
+        let piece_len = item.len() + 1;
+        if !current.is_empty() && !c.fits_len(current.len() + 1 + piece_len) {
             c.line(&current);
             current.clear();
         }
         if !current.is_empty() {
             current.push(' ');
         }
-        current.push_str(&piece);
+        current.push_str(item);
+        current.push(',');
     }
     if !current.is_empty() {
         c.line(&current);
     }
     c.close("};");
-}
-
-/// A raw string literal for `text` with the fewest `#`s that delimit it
-/// (none unless it contains `"`).
-fn raw(text: &str) -> String {
-    let mut hashes = 0;
-    while text.contains(&format!("\"{}", "#".repeat(hashes))) {
-        hashes += 1;
-    }
-    let h = "#".repeat(hashes);
-    format!("r{h}\"{text}\"{h}")
 }

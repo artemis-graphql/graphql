@@ -653,24 +653,24 @@ impl Config {
 
     /// The configured mode of `type_name.field`: an exact coordinate wins
     /// over `type_name.*`.
-    pub(crate) fn field_mode(&self, type_name: &str, field: &str) -> Option<FieldMode> {
+    pub(crate) fn field_mode_with_buf(
+        &self,
+        type_name: &str,
+        field: &str,
+        buf: &mut String,
+    ) -> Option<FieldMode> {
         if self.fields.is_empty() {
             return None; // no coordinates to build
         }
-        self.fields
-            .get(&format!("{type_name}.{field}"))
-            .or_else(|| self.fields.get(&format!("{type_name}.*")))
-            .copied()
-    }
-
-    /// Attributes for `graphql_type` (its own, then `"*"`).
-    pub(crate) fn attributes_for<'a>(
-        &'a self,
-        graphql_type: &'a str,
-    ) -> impl Iterator<Item = &'a str> {
-        self.attributes
-            .iter()
-            .filter(move |(t, _)| t == graphql_type || t == "*")
-            .map(|(_, a)| a.as_str())
+        buf.clear();
+        buf.push_str(type_name);
+        buf.push('.');
+        buf.push_str(field);
+        if let Some(&mode) = self.fields.get(buf.as_str()) {
+            return Some(mode);
+        }
+        buf.truncate(type_name.len() + 1);
+        buf.push('*');
+        self.fields.get(buf.as_str()).copied()
     }
 }

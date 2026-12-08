@@ -291,11 +291,13 @@
 //! # Ok::<(), artemis_codegenerator::CodegenError>(())
 //! ```
 
+mod arena;
 mod classify;
 mod config;
 mod emit;
 mod error;
 mod generator;
+mod hash;
 mod model;
 pub mod naming;
 mod output;

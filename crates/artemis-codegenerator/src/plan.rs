@@ -4,141 +4,170 @@
 //! which fields are struct fields and which are resolver methods, entity
 //! keys, argument structs and traits.
 
-use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use artemis_core::Value;
 use artemis_parser::{self as ast, OperationType};
 
+use crate::arena::{IdxRange, StrArena, Sym};
 use crate::classify::{FieldFacts, FieldRole, classify};
 use crate::config::{Config, FieldMode, Layout};
 use crate::error::Diagnostic;
+use crate::hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use crate::model::{self, Kind, Model, Pos, TypeDef, TypeRef};
 use crate::naming::{
-    Namer, RenameConflict, TypeName, decide_type_names, pascal_case, rust_field_ident,
-    rust_type_ident, snake_case,
+    LocalNamer, Namer, RenameConflict, TypeName, decide_type_names, escape_field_ident_in_place,
+    push_pascal_case, push_snake_case,
 };
 use crate::paths::{Paths, Rt};
 use crate::source::Source;
 
 /// How an input field's default value is emitted in `FromValue`.
-#[derive(Debug, Clone)]
-pub(crate) enum DefaultExpr {
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum DefaultExpr<'a> {
     /// Direct Rust expression of the field's type, passed to
     /// `artemis_server::input_field_or_else` with zero `Value` round-trip.
-    Typed(String),
+    Typed(Sym),
     /// Fallback GraphQL `Value` decoded through `FromValue` (for custom
     /// scalars or mapped types whose Rust constructor is unknown).
-    Value(Value),
+    Value(&'a Value),
+}
+
+/// Borrowed return shape for a `{Type}Ref<'a>` accessor when the field can be
+/// read zero-copy via `input_field_ref`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RefKind {
+    Str,
+    OptStr,
+    Value,
+    OptValue,
 }
 
 /// A struct field (or a `oneOf` variant): its GraphQL name, Rust name and
 /// type, docs and default.
-#[derive(Debug, Clone)]
-pub(crate) struct FieldItem {
-    pub(crate) key: String,
-    pub(crate) rust: String,
-    pub(crate) ty: String,
-    /// Borrowed return type for `{Type}Ref<'a>` accessors (e.g. `&'a str` or
-    /// `Option<&'a str>`) when the field can be read via `input_field_ref`
-    /// without allocating.
-    pub(crate) ref_ty: Option<String>,
-    pub(crate) docs: Vec<String>,
-    pub(crate) deprecated: Option<String>,
-    pub(crate) default: Option<DefaultExpr>,
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FieldItem<'a> {
+    pub(crate) key: &'a str,
+    pub(crate) rust: Sym,
+    pub(crate) ty: Sym,
+    /// Borrowed return kind for `{Type}Ref<'a>` accessors when the field can
+    /// be read via `input_field_ref` without allocating.
+    pub(crate) ref_ty: Option<RefKind>,
+    pub(crate) description: Option<&'a str>,
+    pub(crate) default_text: Option<&'a str>,
+    /// `true` for fields added via `Config::extra_field`.
+    pub(crate) extra_doc: bool,
+    pub(crate) deprecated: Option<&'a str>,
+    pub(crate) default: Option<DefaultExpr<'a>>,
 }
 
 #[derive(Debug)]
-pub(crate) struct ScalarItem {
-    pub(crate) rust: String,
-    pub(crate) target: String,
-    pub(crate) docs: Vec<String>,
+pub(crate) struct ScalarItem<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) kind: Kind,
+    pub(crate) mapped: bool,
+    pub(crate) rust: Sym,
+    pub(crate) target: &'a str,
+    pub(crate) description: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EnumValueItem<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) rust: Sym,
+    pub(crate) description: Option<&'a str>,
+    pub(crate) deprecated: Option<&'a str>,
 }
 
 #[derive(Debug)]
-pub(crate) struct EnumValueItem {
-    pub(crate) name: String,
-    pub(crate) rust: String,
-    pub(crate) docs: Vec<String>,
-    pub(crate) deprecated: Option<String>,
-}
-
-#[derive(Debug)]
-pub(crate) struct EnumItem {
-    pub(crate) name: String,
-    pub(crate) rust: String,
-    pub(crate) docs: Vec<String>,
-    pub(crate) attrs: Vec<String>,
-    pub(crate) values: Vec<EnumValueItem>,
+pub(crate) struct EnumItem<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) rust: Sym,
+    pub(crate) description: Option<&'a str>,
+    pub(crate) attrs: Vec<&'a str>,
+    pub(crate) values: IdxRange,
 }
 
 /// An input object (struct) or `@oneOf` input object (enum), or an object
 /// type's struct.
 #[derive(Debug)]
-pub(crate) struct StructItem {
-    pub(crate) name: String,
-    pub(crate) rust: String,
-    pub(crate) docs: Vec<String>,
-    pub(crate) attrs: Vec<String>,
-    pub(crate) fields: Vec<FieldItem>,
+pub(crate) struct StructItem<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) rust: Sym,
+    pub(crate) description: Option<&'a str>,
+    pub(crate) attrs: Vec<&'a str>,
+    pub(crate) fields: IdxRange,
     pub(crate) one_of: bool,
     /// `Box<Self>` appears in a recursive type: implement the conversions
     /// for it.
     pub(crate) boxed: bool,
     /// Name of the borrowed parent view `{Type}Ref<'a>` generated alongside
     /// this struct when it has a `{Type}Resolvers` trait.
-    pub(crate) parent_ref: Option<String>,
+    pub(crate) parent_ref: Option<Sym>,
+    /// For objects with a resolver trait: `(trait_name, range into Plan::resolved_fields)`.
+    pub(crate) resolved_by: Option<(Sym, IdxRange)>,
 }
 
 #[derive(Debug)]
-pub(crate) struct AbstractItem {
-    pub(crate) name: String,
-    pub(crate) rust: String,
-    pub(crate) docs: Vec<String>,
-    pub(crate) attrs: Vec<String>,
-    /// (GraphQL type, variant, Rust type)
-    pub(crate) members: Vec<(String, String, String)>,
+pub(crate) struct AbstractItem<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) rust: Sym,
+    pub(crate) is_union: bool,
+    pub(crate) description: Option<&'a str>,
+    pub(crate) attrs: Vec<&'a str>,
+    /// Range into `Plan::abstract_members`: `(GraphQL type, Rust variant/type)`.
+    pub(crate) members: IdxRange,
     /// `Box<Self>` appears in a recursive type (see [`StructItem::boxed`]).
     pub(crate) boxed: bool,
 }
 
 #[derive(Debug)]
-pub(crate) enum KeyShape {
-    Struct(Vec<FieldItem>),
+pub(crate) enum KeyShape<'a> {
+    Struct(Vec<FieldItem<'a>>),
     /// One variant per resolvable `@key`: (variant, the key's `fields`
     /// selection, its fields).
-    Enum(Vec<(String, String, Vec<FieldItem>)>),
+    Enum(Vec<(Sym, &'a str, Vec<FieldItem<'a>>)>),
 }
 
 #[derive(Debug)]
-pub(crate) struct KeyItem {
+pub(crate) enum KeyDoc<'a> {
+    TopLevel(Vec<&'a str>),
+    Nested { owner: &'a str, field: &'a str },
+}
+
+#[derive(Debug)]
+pub(crate) struct KeyItem<'a> {
     /// The GraphQL type whose fields the key reads (for error messages).
-    pub(crate) type_name: String,
-    pub(crate) rust: String,
-    pub(crate) docs: Vec<String>,
-    pub(crate) derives: Vec<String>,
-    pub(crate) shape: KeyShape,
+    pub(crate) type_name: &'a str,
+    pub(crate) rust: Sym,
+    pub(crate) doc: KeyDoc<'a>,
+    pub(crate) derives: Vec<&'a str>,
+    pub(crate) shape: KeyShape<'a>,
     /// The entity's top-level key (read from a representation), not a
     /// nested selection.
     pub(crate) top_level: bool,
 }
 
 #[derive(Debug)]
-pub(crate) struct ArgsItem {
-    pub(crate) rust: String,
-    pub(crate) docs: Vec<String>,
-    pub(crate) attrs: Vec<String>,
-    pub(crate) fields: Vec<FieldItem>,
+pub(crate) struct ArgsItem<'a> {
+    pub(crate) type_name: &'a str,
+    pub(crate) field_name: &'a str,
+    pub(crate) rust: Sym,
+    pub(crate) description: Option<&'a str>,
+    pub(crate) attrs: Vec<&'a str>,
+    pub(crate) fields: IdxRange,
 }
 
 #[derive(Debug)]
-pub(crate) struct Method {
-    pub(crate) field: String,
-    pub(crate) rust: String,
-    pub(crate) docs: Vec<String>,
-    pub(crate) deprecated: Option<String>,
-    pub(crate) args: Option<String>,
-    pub(crate) ret: String,
+pub(crate) struct Method<'a> {
+    pub(crate) field: &'a str,
+    pub(crate) rust: Sym,
+    pub(crate) description: Option<&'a str>,
+    pub(crate) graphql_ty: &'a TypeRef,
+    pub(crate) item_ty: Option<TypeRef>,
+    pub(crate) deprecated: Option<&'a str>,
+    pub(crate) args: Option<Sym>,
+    pub(crate) ret: Sym,
     pub(crate) is_async: bool,
     /// A field of the subscription root: the method returns the field's
     /// event stream (`EventStream<ret>`) and is registered as a subscribe
@@ -146,7 +175,7 @@ pub(crate) struct Method {
     pub(crate) subscription: bool,
     /// A subscription field's per-event step (`Config::subscription_event`):
     /// the stream carries these events, mapped by a second method.
-    pub(crate) event: Option<EventMethod>,
+    pub(crate) event: Option<EventMethod<'a>>,
     /// An async-list resolver (`Config::list_stream`): the method returns
     /// `EventStream<ret>`, `ret` being the list's item type, and is
     /// registered with `list_stream` (or `list_stream_async`).
@@ -154,35 +183,36 @@ pub(crate) struct Method {
 }
 
 /// The per-event method of a subscription field.
-#[derive(Debug)]
-pub(crate) struct EventMethod {
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EventMethod<'a> {
     /// The method's name (`{field}_event`).
-    pub(crate) rust: String,
+    pub(crate) rust: Sym,
     /// The Rust type of the source events.
-    pub(crate) ty: String,
+    pub(crate) ty: &'a str,
     pub(crate) is_async: bool,
 }
 
 /// How a field-resolver trait receives its parent value.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) enum ParentParam {
     /// Generated borrowed view `{Type}Ref<'_>` over the parent `Value`.
-    Borrowed(String),
+    Borrowed(Sym),
     /// Owned type (for `Config::map_type`) decoded via `FromValue`.
-    Owned(String),
+    Owned(Sym),
 }
 
 #[derive(Debug)]
 pub(crate) enum TraitKind {
     /// Field resolvers; `parent` is `None` for roots.
     Fields {
+        is_root: bool,
         parent: Option<ParentParam>,
-        methods: Vec<Method>,
+        methods: IdxRange,
     },
     /// The reference resolver of an entity.
     Entity {
-        key: String,
-        ret: String,
+        key: Sym,
+        ret: Sym,
         is_async: bool,
         /// The type has `@external` fields: the method also gets the
         /// representation, which carries the ones `@requires` asks for.
@@ -191,41 +221,80 @@ pub(crate) enum TraitKind {
 }
 
 #[derive(Debug)]
-pub(crate) struct TraitItem {
-    pub(crate) type_name: String,
-    pub(crate) rust: String,
-    pub(crate) register_fn: String,
-    pub(crate) docs: Vec<String>,
+pub(crate) struct TraitItem<'a> {
+    pub(crate) type_name: &'a str,
+    pub(crate) rust: Sym,
+    pub(crate) register_fn: Sym,
     pub(crate) kind: TraitKind,
 }
 
 /// An SDL source as the generated registration embeds it.
 #[derive(Debug, Clone)]
-pub(crate) enum SdlEmbed {
+pub(crate) enum SdlEmbed<'a> {
     /// `include_str!(path)`.
-    File { name: String, include: String },
+    File { name: &'a str, include: String },
     /// A string literal.
-    Text { name: String, text: String },
+    Text { name: &'a str, text: &'a str },
 }
 
 /// Everything to emit.
 #[derive(Debug)]
-pub(crate) struct Plan {
+pub(crate) struct Plan<'a> {
+    pub(crate) arena: StrArena,
+    pub(crate) model_arena: &'a StrArena,
     pub(crate) paths: Paths,
     pub(crate) layout: Layout,
-    pub(crate) derives: Vec<String>,
-    pub(crate) enum_derives: Vec<String>,
-    pub(crate) scalars: Vec<ScalarItem>,
-    pub(crate) enums: Vec<EnumItem>,
-    pub(crate) inputs: Vec<StructItem>,
-    pub(crate) objects: Vec<StructItem>,
-    pub(crate) abstracts: Vec<AbstractItem>,
-    pub(crate) keys: Vec<KeyItem>,
-    pub(crate) args: Vec<ArgsItem>,
-    pub(crate) traits: Vec<TraitItem>,
-    pub(crate) coercions: Vec<(String, String, String)>,
-    pub(crate) properties: Vec<(String, String)>,
-    pub(crate) sdl: Vec<SdlEmbed>,
+    pub(crate) derives: &'a [String],
+    pub(crate) enum_derives: &'a [String],
+    pub(crate) scalars: Vec<ScalarItem<'a>>,
+    pub(crate) enums: Vec<EnumItem<'a>>,
+    pub(crate) inputs: Vec<StructItem<'a>>,
+    pub(crate) objects: Vec<StructItem<'a>>,
+    pub(crate) abstracts: Vec<AbstractItem<'a>>,
+    pub(crate) keys: Vec<KeyItem<'a>>,
+    pub(crate) args: Vec<ArgsItem<'a>>,
+    pub(crate) traits: Vec<TraitItem<'a>>,
+    pub(crate) coercions: Vec<(&'a str, &'a str, &'a str)>,
+    pub(crate) properties: Vec<(&'a str, &'a str)>,
+    pub(crate) sdl: Vec<SdlEmbed<'a>>,
+    // Flat arena pools indexed by `IdxRange` on the items above.
+    pub(crate) all_fields: Vec<FieldItem<'a>>,
+    pub(crate) all_enum_values: Vec<EnumValueItem<'a>>,
+    pub(crate) all_methods: Vec<Method<'a>>,
+    pub(crate) all_members: Vec<(&'a str, Sym)>,
+    pub(crate) all_resolved: Vec<&'a str>,
+}
+
+impl<'a> Plan<'a> {
+    #[inline]
+    pub(crate) fn str(&self, sym: Sym) -> &str {
+        self.arena.get(sym)
+    }
+
+    #[inline]
+    pub(crate) fn fields(&self, range: IdxRange) -> &[FieldItem<'a>] {
+        &self.all_fields[range.range()]
+    }
+
+    #[inline]
+    pub(crate) fn enum_values(&self, range: IdxRange) -> &[EnumValueItem<'a>] {
+        &self.all_enum_values[range.range()]
+    }
+
+    #[inline]
+    pub(crate) fn methods(&self, range: IdxRange) -> &[Method<'a>] {
+        &self.all_methods[range.range()]
+    }
+
+    #[inline]
+    pub(crate) fn members(&self, range: IdxRange) -> &[(&'a str, Sym)] {
+        &self.all_members[range.range()]
+    }
+
+    #[inline]
+    pub(crate) fn resolved(&self, range: IdxRange) -> &[&'a str] {
+        &self.all_resolved[range.range()]
+    }
 }
 
 /// Edit distance, for "did you mean" hints.
@@ -256,45 +325,79 @@ pub(crate) fn did_you_mean<'a>(
         .map(|(_, c)| format!("did you mean `{c}`?"))
 }
 
-fn push_description(docs: &mut Vec<String>, description: Option<&String>) {
-    if let Some(d) = description {
-        docs.push(d.clone());
-    }
-}
-
 struct Planner<'a> {
     model: &'a Model,
-    sources: &'a [Source],
+    sources: &'a [Source<'a>],
     config: &'a Config,
+    sorted: Vec<&'a TypeDef>,
+    implementers: FxHashMap<&'a str, Vec<&'a TypeDef>>,
     diags: Vec<Diagnostic>,
+    /// Contiguous string arena moved into `Plan` at the end.
+    arena: StrArena,
     /// GraphQL type name → Rust name of the generated item or alias.
-    names: HashMap<String, String>,
+    names: FxHashMap<&'a str, Sym>,
     types: Namer,
     fns: Namer,
     /// Edges `(type, field)` whose struct field is boxed.
-    boxed_edges: HashSet<(String, String)>,
-    boxed_types: HashSet<String>,
+    boxed_edges: FxHashSet<(&'a str, &'a str)>,
+    boxed_types: FxHashSet<&'a str>,
     paths: Option<Paths>,
+    /// Reusable formatting buffer for type names, identifiers and lookups.
+    scratch: String,
+    /// Secondary scratch buffer so `role()` lookups don't collide with `scratch`.
+    coord_buf: String,
 }
 
 /// Plan the code for `model`, or return every problem found.
-pub(crate) fn plan(
-    model: &Model,
-    sources: &[Source],
-    config: &Config,
-    sdl: Vec<SdlEmbed>,
-) -> Result<Plan, Vec<Diagnostic>> {
+pub(crate) fn plan<'a>(
+    model: &'a Model,
+    sources: &'a [Source<'a>],
+    config: &'a Config,
+    sdl: Vec<SdlEmbed<'a>>,
+) -> Result<Plan<'a>, Vec<Diagnostic>> {
+    let mut sorted: Vec<&'a TypeDef> = model.types.iter().filter(|t| !t.builtin).collect();
+    sorted.sort_unstable_by(|a, b| model.str(a.name).cmp(model.str(b.name)));
+    let n = sorted.len();
+
+    let mut implementers: FxHashMap<&'a str, Vec<&'a TypeDef>> = FxHashMap::default();
+    let mut total_fields = 0usize;
+    let mut total_values = 0usize;
+    let mut total_members = 0usize;
+    for &t in &sorted {
+        match t.kind {
+            Kind::Object => {
+                total_fields += t.fields.len();
+                for f in &t.fields {
+                    total_fields += f.args.len();
+                }
+                for &(iface, _) in &t.implements {
+                    implementers.entry(model.str(iface)).or_default().push(t);
+                    total_members += 1;
+                }
+            }
+            Kind::InputObject => total_fields += t.input_fields.len(),
+            Kind::Enum => total_values += t.values.len(),
+            Kind::Union => total_members += t.members.len(),
+            _ => {}
+        }
+    }
+
     let mut p = Planner {
         model,
         sources,
         config,
+        sorted,
+        implementers,
         diags: Vec::new(),
-        names: HashMap::new(),
-        types: Namer::pascal(),
-        fns: Namer::snake(),
-        boxed_edges: HashSet::new(),
-        boxed_types: HashSet::new(),
+        arena: StrArena::with_capacity((n * 48 + total_fields * 24 + total_values * 16).max(1024)),
+        names: FxHashMap::with_capacity_and_hasher(n, FxBuildHasher::default()),
+        types: Namer::pascal_with_capacity(n * 2 + 8),
+        fns: Namer::snake_with_capacity(n / 2 + 16),
+        boxed_edges: FxHashSet::default(),
+        boxed_types: FxHashSet::default(),
         paths: None,
+        scratch: String::with_capacity(64),
+        coord_buf: String::with_capacity(64),
     };
     p.validate_config();
     p.check_scalars();
@@ -309,10 +412,12 @@ pub(crate) fn plan(
     // Aux names: argument structs, keys and traits, claimed after every
     // schema type so schema names never get suffixes because of them.
     let mut plan = Plan {
+        arena: StrArena::default(),
+        model_arena: &model.arena,
         paths: Paths::new(|_| false),
         layout: config.layout,
-        derives: config.derives.clone(),
-        enum_derives: config.enum_derives.clone(),
+        derives: &config.derives,
+        enum_derives: &config.enum_derives,
         scalars: Vec::new(),
         enums: Vec::new(),
         inputs: Vec::new(),
@@ -324,44 +429,53 @@ pub(crate) fn plan(
         coercions: Vec::new(),
         properties: Vec::new(),
         sdl,
+        all_fields: Vec::with_capacity(total_fields),
+        all_enum_values: Vec::with_capacity(total_values),
+        all_methods: Vec::with_capacity(n),
+        all_members: Vec::with_capacity(total_members),
+        all_resolved: Vec::new(),
     };
-    let aux = p.claim_aux_names();
+    let (aux, aux_args) = p.claim_aux_names();
     let types = &p.types;
     let fns = &p.fns;
     p.paths = Some(Paths::new(|n| types.is_taken(n) || fns.is_taken(n)));
-    p.build(&mut plan, &aux);
+    p.build(&mut plan, &aux, &aux_args);
     p.check_attribute_targets(&plan);
     if !p.diags.is_empty() {
         return Err(p.diags);
     }
     plan.paths = p.paths.take().expect("paths are set");
+    plan.arena = p.arena;
     Ok(plan)
 }
 
-/// Aux names claimed for one type.
+/// Aux names claimed for one type (indexed parallel to `Planner::sorted`).
 #[derive(Default)]
 struct Aux {
-    args: HashMap<String, String>,
-    fields_trait: Option<(String, String)>,
-    parent_ref: Option<String>,
-    entity_trait: Option<(String, String)>,
-    key: Option<String>,
+    args: IdxRange,
+    fields_trait: Option<(Sym, Sym)>,
+    parent_ref: Option<Sym>,
+    entity_trait: Option<(Sym, Sym)>,
+    key: Option<Sym>,
 }
 
 impl<'a> Planner<'a> {
+    #[inline]
+    fn ms(&self, sym: Sym) -> &'a str {
+        self.model.str(sym)
+    }
+
+    #[inline]
+    fn ms_opt(&self, sym: Option<Sym>) -> Option<&'a str> {
+        sym.map(|s| self.model.str(s))
+    }
+
     fn loc(&self, pos: Pos) -> crate::error::Location {
         model::location(self.sources, pos)
     }
 
-    fn sorted_types(&self) -> Vec<&'a TypeDef> {
-        let model: &'a Model = self.model;
-        let mut types: Vec<&'a TypeDef> = model.types.iter().filter(|t| !t.builtin).collect();
-        types.sort_by(|a, b| a.name.cmp(&b.name));
-        types
-    }
-
     fn type_names(&self) -> impl Iterator<Item = &str> {
-        self.model.types.iter().map(|t| t.name.as_str())
+        self.model.types.iter().map(|t| self.model.str(t.name))
     }
 
     // ------------------------------------------------------------------
@@ -467,26 +581,24 @@ impl<'a> Planner<'a> {
                 );
                 continue;
             }
-            if field != "*" && t.field(field).is_none() {
-                let help = did_you_mean(field, t.fields.iter().map(|f| f.name.as_str()));
+            if field != "*" && t.field(field, &self.model.arena).is_none() {
+                let help = did_you_mean(field, t.fields.iter().map(|f| self.model.str(f.name)));
                 self.config_error(
                     format!("{option}: type `{type_name}` has no field `{field}`"),
                     help,
                 );
                 continue;
             }
-            if *mode == FieldMode::Property && self.model.root_operation(type_name).is_some() {
+            if *mode == FieldMode::Property && t.root_op.is_some() {
                 self.config_error(
                     format!("{option}: root fields have no parent value for the property resolver to read"),
                     None,
                 );
             }
             if mode.is_stream()
-                && let Some(f) = t.field(field)
+                && let Some(f) = t.field(field, &self.model.arena)
             {
-                // Located at the field's type in the SDL, where it is
-                // declared not to be a list (or on the subscription root).
-                if self.model.root_operation(type_name) == Some(OperationType::Subscription) {
+                if t.root_op == Some(OperationType::Subscription) {
                     self.diags.push(
                         Diagnostic::new(
                             self.loc(f.pos),
@@ -502,7 +614,7 @@ impl<'a> Planner<'a> {
                             self.loc(f.ty_pos),
                             format!(
                                 "{option}: `{type_name}.{field}` is `{}`, not a list; an async-list resolver streams the items of a list field",
-                                f.ty
+                                f.ty.display(&self.model.arena)
                             ),
                         )
                         .help(format!(
@@ -525,7 +637,7 @@ impl<'a> Planner<'a> {
                 self.unknown_type(&option, type_name);
                 continue;
             };
-            if self.model.root_operation(type_name) != Some(OperationType::Subscription) {
+            if t.root_op != Some(OperationType::Subscription) {
                 self.config_error(
                     format!(
                         "{option}: `{type_name}` is not the subscription root; only subscription fields have a per-event step"
@@ -534,8 +646,8 @@ impl<'a> Planner<'a> {
                 );
                 continue;
             }
-            if t.field(field).is_none() {
-                let help = did_you_mean(field, t.fields.iter().map(|f| f.name.as_str()));
+            if t.field(field, &self.model.arena).is_none() {
+                let help = did_you_mean(field, t.fields.iter().map(|f| self.model.str(f.name)));
                 self.config_error(
                     format!("{option}: type `{type_name}` has no field `{field}`"),
                     help,
@@ -572,7 +684,7 @@ impl<'a> Planner<'a> {
                 Some(t) if t.kind != Kind::Object => self.config_error(
                     format!(
                         "{option}: `{}` is {}, not an object type",
-                        t.name,
+                        self.ms(t.name),
                         t.kind.describe()
                     ),
                     None,
@@ -584,10 +696,11 @@ impl<'a> Planner<'a> {
                     ),
                     Some("add the field to that type instead".into()),
                 ),
-                Some(t) if t.field(&extra.key).is_some() => self.config_error(
+                Some(t) if t.field(&extra.key, &self.model.arena).is_some() => self.config_error(
                     format!(
                         "{option}: `{}` already has a field `{}` in the schema",
-                        t.name, extra.key
+                        self.ms(t.name),
+                        extra.key
                     ),
                     None,
                 ),
@@ -599,18 +712,21 @@ impl<'a> Planner<'a> {
 
     /// Every type named by `type_attribute` has a generated struct or enum
     /// to put the attribute on (spec/Options.tla `NoOptionIgnored`).
-    fn check_attribute_targets(&mut self, plan: &Plan) {
-        let emitted: HashSet<&str> = plan
+    fn check_attribute_targets(&mut self, plan: &Plan<'_>) {
+        if !self.config.attributes.iter().any(|(name, _)| name != "*") {
+            return;
+        }
+        let emitted: FxHashSet<&str> = plan
             .enums
             .iter()
-            .map(|e| e.name.as_str())
-            .chain(plan.inputs.iter().map(|s| s.name.as_str()))
-            .chain(plan.objects.iter().map(|s| s.name.as_str()))
-            .chain(plan.abstracts.iter().map(|a| a.name.as_str()))
+            .map(|e| e.name)
+            .chain(plan.inputs.iter().map(|s| s.name))
+            .chain(plan.objects.iter().map(|s| s.name))
+            .chain(plan.abstracts.iter().map(|a| a.name))
             .collect();
-        let mut reported = HashSet::new();
+        let mut reported = FxHashSet::default();
         for (name, _) in &self.config.attributes {
-            if name == "*" || emitted.contains(name.as_str()) || !reported.insert(name) {
+            if name == "*" || emitted.contains(name.as_str()) || !reported.insert(name.as_str()) {
                 continue;
             }
             let Some(t) = self.model.get(name) else {
@@ -635,35 +751,43 @@ impl<'a> Planner<'a> {
     /// Every custom scalar a field, argument or input field uses must have
     /// a Rust type.
     fn check_scalars(&mut self) {
-        let mut used = HashSet::new();
-        for t in &self.model.types {
-            for f in &t.fields {
-                used.insert(f.ty.base());
-                used.extend(f.args.iter().map(|a| a.ty.base()));
-            }
-            used.extend(t.input_fields.iter().map(|f| f.ty.base()));
-        }
-        let mut missing: Vec<&TypeDef> = self
+        let mut unmapped: Vec<&TypeDef> = self
             .model
             .types
             .iter()
             .filter(|t| {
                 t.kind == Kind::Scalar
                     && !t.builtin
-                    && used.contains(t.name.as_str())
-                    && !self.config.scalars.contains_key(&t.name)
+                    && !self.config.scalars.contains_key(self.model.str(t.name))
             })
             .collect();
-        missing.sort_by_key(|t| (t.pos.source, t.pos.offset));
-        for t in missing {
+        if unmapped.is_empty() {
+            return;
+        }
+        let mut used: FxHashSet<&str> = FxHashSet::default();
+        for t in &self.model.types {
+            for f in &t.fields {
+                used.insert(f.ty.base(&self.model.arena));
+                used.extend(
+                    self.model
+                        .field_args(f)
+                        .iter()
+                        .map(|a| a.ty.base(&self.model.arena)),
+                );
+            }
+            used.extend(t.input_fields.iter().map(|f| f.ty.base(&self.model.arena)));
+        }
+        unmapped.retain(|t| used.contains(self.model.str(t.name)));
+        unmapped.sort_by_key(|t| (t.pos.source, t.pos.offset));
+        for t in unmapped {
+            let name = self.ms(t.name);
             let d = Diagnostic::new(
                 self.loc(t.pos),
-                format!("custom scalar `{}` has no Rust type", t.name),
+                format!("custom scalar `{name}` has no Rust type"),
             )
             .help(format!(
-                "configure one: `Config::scalar(\"{}\", ScalarType::new(\"path::to::Type\"))` \
+                "configure one: `Config::scalar(\"{name}\", ScalarType::new(\"path::to::Type\"))` \
                  (`artemis_server::Value` passes any value through)",
-                t.name
             ));
             self.diags.push(d);
         }
@@ -688,28 +812,43 @@ impl<'a> Planner<'a> {
         ] {
             self.fns.reserve(name);
         }
-        let sorted = self.sorted_types();
-        let generated: Vec<String> = sorted
+        // Build all candidate PascalCase names into a single contiguous string
+        // so we do one allocation instead of `sorted.len()`.
+        let mut gen_buf = String::with_capacity(self.sorted.len() * 20);
+        let mut spans: Vec<(usize, usize)> = Vec::with_capacity(self.sorted.len());
+        for &t in &self.sorted {
+            let start = gen_buf.len();
+            push_pascal_case(self.model.str(t.name), &mut gen_buf);
+            let slice = &gen_buf[start..];
+            if matches!(slice, "self" | "Self" | "super" | "crate")
+                || crate::naming::is_keyword(slice)
+            {
+                gen_buf.push('_');
+            }
+            spans.push((start, gen_buf.len()));
+        }
+        let types: Vec<TypeName<'_>> = self
+            .sorted
             .iter()
-            .map(|t| rust_type_ident(&pascal_case(&t.name)))
-            .collect();
-        let types: Vec<TypeName<'_>> = sorted
-            .iter()
-            .zip(&generated)
-            .map(|(t, generated)| TypeName {
-                generated,
-                rename: self.config.renames.get(&t.name).map(String::as_str),
+            .zip(&spans)
+            .map(|(t, &(s, e))| TypeName {
+                generated: &gen_buf[s..e],
+                rename: self
+                    .config
+                    .renames
+                    .get(self.model.str(t.name))
+                    .map(String::as_str),
             })
             .collect();
-        match decide_type_names(&mut self.types, &types) {
+        match decide_type_names(&mut self.types, &types, &mut self.arena) {
             Ok(names) => {
-                for (t, rust) in sorted.iter().zip(names) {
-                    self.names.insert(t.name.clone(), rust);
+                for (t, rust) in self.sorted.iter().zip(names) {
+                    self.names.insert(self.model.str(t.name), rust);
                 }
             }
             Err(conflicts) => {
                 for (i, conflict) in conflicts {
-                    let name = &sorted[i].name;
+                    let name = self.ms(self.sorted[i].name);
                     let rename = types[i].rename.unwrap_or_default();
                     let option = format!("rename_type(\"{name}\", \"{rename}\")");
                     let d = match conflict {
@@ -722,15 +861,15 @@ impl<'a> Planner<'a> {
                         .help("choose another name"),
                         RenameConflict::Rename(j) => Diagnostic::config(format!(
                             "{option}: `rename_type(\"{}\", \"{rename}\")` gives another type the same name",
-                            sorted[j].name
+                            self.ms(self.sorted[j].name)
                         )),
                         RenameConflict::Generated(j) => Diagnostic::config(format!(
                             "{option}: `{rename}` is the generated name of type `{}`",
-                            sorted[j].name
+                            self.ms(self.sorted[j].name)
                         ))
                         .help(format!(
                             "choose another name, or rename `{}` too",
-                            sorted[j].name
+                            self.ms(self.sorted[j].name)
                         )),
                     };
                     self.diags.push(d);
@@ -744,19 +883,26 @@ impl<'a> Planner<'a> {
     }
 
     /// What `t.field` becomes (see [`classify`]).
-    fn role(&self, t: &TypeDef, field: &model::Field) -> FieldRole {
+    #[inline]
+    fn role(&mut self, t: &TypeDef, field: &model::Field) -> FieldRole {
+        let mode = self.config.field_mode_with_buf(
+            self.model.str(t.name),
+            self.model.str(field.name),
+            &mut self.coord_buf,
+        );
         classify(
             FieldFacts {
-                root: self.model.root_operation(&t.name).is_some(),
+                root: t.root_op.is_some(),
                 args: !field.args.is_empty(),
                 external: field.external,
             },
-            self.config.field_mode(&t.name, &field.name),
+            mode,
         )
     }
 
     /// Is `t.field` a struct field (not a resolver method)?
-    fn is_property(&self, t: &TypeDef, field: &model::Field) -> bool {
+    #[inline]
+    fn is_property(&mut self, t: &TypeDef, field: &model::Field) -> bool {
         self.role(t, field).is_property()
     }
 
@@ -764,7 +910,7 @@ impl<'a> Planner<'a> {
     /// fields and `oneOf` variants that are not lists, and abstract enums'
     /// members); a containment edge inside a component is boxed.
     fn find_boxes(&mut self) {
-        let nodes: Vec<&TypeDef> = self
+        let nodes: Vec<&'a TypeDef> = self
             .model
             .types
             .iter()
@@ -772,101 +918,142 @@ impl<'a> Planner<'a> {
                 matches!(
                     t.kind,
                     Kind::Object | Kind::InputObject | Kind::Interface | Kind::Union
-                ) && !self.mapped(&t.name)
+                ) && !self.mapped(self.model.str(t.name))
             })
             .collect();
-        let index: HashMap<&str, usize> = nodes
-            .iter()
-            .enumerate()
-            .map(|(i, t)| (t.name.as_str(), i))
-            .collect();
-        // (target, boxable field)
-        let mut edges: Vec<Vec<(usize, Option<String>)>> = vec![Vec::new(); nodes.len()];
-        for (i, t) in nodes.iter().enumerate() {
-            let mut add = |ty: &TypeRef, field: Option<&str>| {
-                if !ty.has_list()
-                    && let Some(&j) = index.get(ty.base())
-                {
-                    edges[i].push((j, field.map(str::to_owned)));
-                }
-            };
+        let mut index: FxHashMap<&'a str, usize> =
+            FxHashMap::with_capacity_and_hasher(nodes.len(), FxBuildHasher::default());
+        for (i, &t) in nodes.iter().enumerate() {
+            index.insert(self.model.str(t.name), i);
+        }
+        // Flat CSR-style edge storage: avoids allocating a `Vec` per node.
+        let mut edge_starts: Vec<usize> = Vec::with_capacity(nodes.len() + 1);
+        let mut edge_targets: Vec<(usize, Option<&'a str>)> = Vec::with_capacity(nodes.len() * 3);
+        for &t in &nodes {
+            edge_starts.push(edge_targets.len());
             match t.kind {
                 Kind::Object => {
-                    for f in t.fields.iter().filter(|f| self.is_property(t, f)) {
-                        add(&f.ty, Some(&f.name));
+                    for f in &t.fields {
+                        if self.is_property(t, f)
+                            && !f.ty.has_list()
+                            && let Some(&j) = index.get(f.ty.base(&self.model.arena))
+                        {
+                            edge_targets.push((j, Some(self.model.str(f.name))));
+                        }
                     }
                 }
                 Kind::InputObject => {
                     for f in &t.input_fields {
-                        add(&f.ty, Some(&f.name));
+                        if !f.ty.has_list()
+                            && let Some(&j) = index.get(f.ty.base(&self.model.arena))
+                        {
+                            edge_targets.push((j, Some(self.model.str(f.name))));
+                        }
                     }
                 }
                 Kind::Union => {
-                    for (m, _) in &t.members {
-                        add(&TypeRef::Named(m.clone()), None);
+                    for &(m, _) in &t.members {
+                        if let Some(&j) = index.get(self.model.str(m)) {
+                            edge_targets.push((j, None));
+                        }
                     }
                 }
                 Kind::Interface => {
-                    for m in self.model.implementers(&t.name) {
-                        add(&TypeRef::Named(m.name.clone()), None);
+                    if let Some(impls) = self.implementers.get(self.model.str(t.name)) {
+                        for m in impls {
+                            if let Some(&j) = index.get(self.model.str(m.name)) {
+                                edge_targets.push((j, None));
+                            }
+                        }
                     }
                 }
                 _ => {}
             }
         }
-        let component = tarjan(&edges);
-        for (i, out) in edges.iter().enumerate() {
-            for (j, field) in out {
+        edge_starts.push(edge_targets.len());
+        let component = tarjan(nodes.len(), &edge_starts, &edge_targets);
+        for i in 0..nodes.len() {
+            for &(j, field) in &edge_targets[edge_starts[i]..edge_starts[i + 1]] {
                 if let Some(field) = field
-                    && component[i] == component[*j]
+                    && component[i] == component[j]
                 {
                     self.boxed_edges
-                        .insert((nodes[i].name.clone(), field.clone()));
-                    self.boxed_types.insert(nodes[*j].name.clone());
+                        .insert((self.model.str(nodes[i].name), field));
+                    self.boxed_types.insert(self.model.str(nodes[j].name));
                 }
             }
         }
     }
 
-    fn claim_aux_names(&mut self) -> HashMap<String, Aux> {
-        let mut aux: HashMap<String, Aux> = HashMap::new();
-        let types: Vec<&TypeDef> = self.sorted_types();
-        for t in types {
-            let rust = self.names[&t.name].clone();
-            let entry = aux.entry(t.name.clone()).or_default();
+    fn claim_aux_names(&mut self) -> (Vec<Aux>, Vec<(&'a str, Sym)>) {
+        let mut aux: Vec<Aux> = Vec::with_capacity(self.sorted.len());
+        let mut aux_args: Vec<(&'a str, Sym)> = Vec::new();
+        for idx in 0..self.sorted.len() {
+            let t = self.sorted[idx];
+            let tname = self.ms(t.name);
+            let rust_sym = self.names[tname];
+            let mut entry = Aux::default();
             if t.kind == Kind::Object {
-                let methods: Vec<_> = t
-                    .fields
-                    .iter()
-                    .filter(|f| !self.is_property(t, f))
-                    .collect();
-                for f in &methods {
-                    if !f.args.is_empty() {
-                        let name = self
-                            .types
-                            .claim(&format!("{rust}{}Args", pascal_case(&f.name)));
-                        entry.args.insert(f.name.clone(), name);
+                let args_start = aux_args.len();
+                let mut any_method = false;
+                for f in &t.fields {
+                    if !self.is_property(t, f) {
+                        any_method = true;
+                        if !f.args.is_empty() {
+                            let fname = self.ms(f.name);
+                            self.scratch.clear();
+                            self.scratch.push_str(self.arena.get(rust_sym));
+                            push_pascal_case(fname, &mut self.scratch);
+                            self.scratch.push_str("Args");
+                            let name = self.types.claim_sym(&self.scratch, &mut self.arena);
+                            aux_args.push((fname, name));
+                        }
                     }
                 }
-                if !methods.is_empty() {
-                    let name = self.types.claim(&format!("{rust}Resolvers"));
-                    let func = self.fns.claim(&format!("register_{}", snake_case(&rust)));
+                entry.args = IdxRange::new(args_start, aux_args.len());
+                if any_method {
+                    self.scratch.clear();
+                    self.scratch.push_str(self.arena.get(rust_sym));
+                    self.scratch.push_str("Resolvers");
+                    let name = self.types.claim_sym(&self.scratch, &mut self.arena);
+
+                    self.scratch.clear();
+                    self.scratch.push_str("register_");
+                    push_snake_case(self.arena.get(rust_sym), &mut self.scratch);
+                    let func = self.fns.claim_sym(&self.scratch, &mut self.arena);
+
                     entry.fields_trait = Some((name, func));
-                    if self.model.root_operation(&t.name).is_none() && !self.mapped(&t.name) {
-                        entry.parent_ref = Some(self.types.claim(&format!("{rust}Ref")));
+                    if t.root_op.is_none() && !self.mapped(tname) {
+                        self.scratch.clear();
+                        self.scratch.push_str(self.arena.get(rust_sym));
+                        self.scratch.push_str("Ref");
+                        entry.parent_ref =
+                            Some(self.types.claim_sym(&self.scratch, &mut self.arena));
                     }
                 }
             }
             if matches!(t.kind, Kind::Object | Kind::Interface) && t.is_resolvable_entity() {
-                entry.key = Some(self.types.claim(&format!("{rust}Key")));
-                let name = self.types.claim(&format!("{rust}Entity"));
-                let func = self
-                    .fns
-                    .claim(&format!("register_{}_entity", snake_case(&rust)));
+                self.scratch.clear();
+                self.scratch.push_str(self.arena.get(rust_sym));
+                self.scratch.push_str("Key");
+                entry.key = Some(self.types.claim_sym(&self.scratch, &mut self.arena));
+
+                self.scratch.clear();
+                self.scratch.push_str(self.arena.get(rust_sym));
+                self.scratch.push_str("Entity");
+                let name = self.types.claim_sym(&self.scratch, &mut self.arena);
+
+                self.scratch.clear();
+                self.scratch.push_str("register_");
+                push_snake_case(self.arena.get(rust_sym), &mut self.scratch);
+                self.scratch.push_str("_entity");
+                let func = self.fns.claim_sym(&self.scratch, &mut self.arena);
+
                 entry.entity_trait = Some((name, func));
             }
+            aux.push(entry);
         }
-        aux
+        (aux, aux_args)
     }
 
     // ------------------------------------------------------------------
@@ -880,95 +1067,140 @@ impl<'a> Planner<'a> {
     }
 
     /// The Rust type of named type `name`.
-    fn base(&self, name: &str) -> String {
+    fn base(&self, name: &str) -> &str {
         if let Some(scalar) = self.config.scalars.get(name)
             && self.model.get(name).is_some_and(|t| t.builtin)
         {
-            return scalar.rust_type.clone();
+            return scalar.rust_type.as_str();
         }
         match name {
-            "Int" => "i32".to_owned(),
-            "Float" => "f64".to_owned(),
-            "Boolean" => "bool".to_owned(),
-            "String" | "ID" => self.paths().get(Rt::String).to_owned(),
-            _ => self.names[name].clone(),
+            "Int" => "i32",
+            "Float" => "f64",
+            "Boolean" => "bool",
+            "String" | "ID" => self.paths().get(Rt::String),
+            _ => self.arena.get(self.names[name]),
         }
     }
 
-    fn ty(&self, ty: &TypeRef, boxed: bool) -> String {
-        self.ty_with(ty, boxed, &|n| self.base(n))
-    }
-
-    fn ty_with(&self, ty: &TypeRef, boxed: bool, base: &dyn Fn(&str) -> String) -> String {
+    fn write_ty_inner(
+        &self,
+        ty: &TypeRef,
+        boxed: bool,
+        force_non_null: bool,
+        override_base: Option<&str>,
+        out: &mut String,
+    ) {
+        let non_null = force_non_null || ty.is_non_null();
+        if !non_null {
+            out.push_str(self.paths().get(Rt::Option));
+            out.push('<');
+        }
         match ty {
-            TypeRef::NonNull(inner) => self.non_null(inner, boxed, base),
-            other => format!(
-                "{}<{}>",
-                self.paths().get(Rt::Option),
-                self.non_null(other, boxed, base)
-            ),
+            TypeRef::Named(n) | TypeRef::NonNullNamed(n) => {
+                let base = override_base.unwrap_or_else(|| self.base(self.model.str(*n)));
+                if boxed {
+                    out.push_str(self.paths().get(Rt::Box));
+                    out.push('<');
+                    out.push_str(base);
+                    out.push('>');
+                } else {
+                    out.push_str(base);
+                }
+            }
+            TypeRef::ListNamed(n) | TypeRef::NonNullListNamed(n) => {
+                out.push_str(self.paths().get(Rt::Vec));
+                out.push('<');
+                out.push_str(self.paths().get(Rt::Option));
+                out.push('<');
+                out.push_str(override_base.unwrap_or_else(|| self.base(self.model.str(*n))));
+                out.push_str(">>");
+            }
+            TypeRef::ListNonNullNamed(n) | TypeRef::NonNullListNonNullNamed(n) => {
+                out.push_str(self.paths().get(Rt::Vec));
+                out.push('<');
+                out.push_str(override_base.unwrap_or_else(|| self.base(self.model.str(*n))));
+                out.push('>');
+            }
+            TypeRef::List(inner) | TypeRef::NonNullList(inner) => {
+                out.push_str(self.paths().get(Rt::Vec));
+                out.push('<');
+                self.write_ty_inner(inner, false, false, override_base, out);
+                out.push('>');
+            }
+        }
+        if !non_null {
+            out.push('>');
         }
     }
 
-    fn non_null(&self, ty: &TypeRef, boxed: bool, base: &dyn Fn(&str) -> String) -> String {
-        match ty {
-            TypeRef::Named(n) if boxed => format!("{}<{}>", self.paths().get(Rt::Box), base(n)),
-            TypeRef::Named(n) => base(n),
-            TypeRef::List(inner) => format!(
-                "{}<{}>",
-                self.paths().get(Rt::Vec),
-                self.ty_with(inner, false, base)
-            ),
-            TypeRef::NonNull(inner) => self.non_null(inner, boxed, base),
-        }
+    fn ty(&mut self, ty: &TypeRef, boxed: bool, force_non_null: bool) -> Sym {
+        let mut buf = std::mem::take(&mut self.scratch);
+        buf.clear();
+        self.write_ty_inner(ty, boxed, force_non_null, None, &mut buf);
+        let out = self.arena.push(&buf);
+        self.scratch = buf;
+        out
     }
 
-    /// Borrowed return type for a `{Type}Ref<'a>` accessor when the GraphQL
+    fn ty_override(&mut self, ty: &TypeRef, base: &str) -> Sym {
+        let mut buf = std::mem::take(&mut self.scratch);
+        buf.clear();
+        self.write_ty_inner(ty, false, false, Some(base), &mut buf);
+        let out = self.arena.push(&buf);
+        self.scratch = buf;
+        out
+    }
+
+    /// Borrowed return kind for a `{Type}Ref<'a>` accessor when the GraphQL
     /// field can be read zero-copy via `input_field_ref`.
-    fn ref_ty_for_graphql(&self, ty: &TypeRef) -> Option<String> {
-        let (non_null, inner) = match ty {
-            TypeRef::NonNull(inner) => (true, inner.as_ref()),
-            other => (false, other),
+    fn ref_ty_for_graphql(&self, ty: &TypeRef) -> Option<RefKind> {
+        let (non_null, name) = match ty {
+            TypeRef::NonNullNamed(name) => (true, self.model.str(*name)),
+            TypeRef::Named(name) => (false, self.model.str(*name)),
+            _ => return None,
         };
-        let TypeRef::Named(name) = inner else {
-            return None;
-        };
-        let borrowed = if matches!(name.as_str(), "String" | "ID")
-            && !self.config.scalars.contains_key(name)
+        let is_value = if matches!(name, "String" | "ID") && !self.config.scalars.contains_key(name)
         {
-            "&'a str".to_owned()
+            false
         } else {
             let scalar = self.config.scalars.get(name)?;
             match scalar.rust_type.trim() {
-                "String" | "::std::string::String" => "&'a str".to_owned(),
+                "String" | "::std::string::String" => false,
                 "Value" | "artemis_server::Value" | "::artemis_server::Value" => {
-                    format!("&'a {}", self.paths().get(Rt::Value))
+                    let _ = self.paths().get(Rt::Value);
+                    true
                 }
                 _ => return None,
             }
         };
-        Some(if non_null {
-            borrowed
-        } else {
-            format!("{}<{borrowed}>", self.paths().get(Rt::Option))
+        if !non_null {
+            let _ = self.paths().get(Rt::Option);
+        }
+        Some(match (non_null, is_value) {
+            (true, false) => RefKind::Str,
+            (false, false) => RefKind::OptStr,
+            (true, true) => RefKind::Value,
+            (false, true) => RefKind::OptValue,
         })
     }
 
-    /// Borrowed return type for a `Config::extra_field` on `{Type}Ref<'a>`.
-    fn ref_ty_for_extra(&self, rust_type: &str) -> Option<String> {
+    /// Borrowed return kind for a `Config::extra_field` on `{Type}Ref<'a>`.
+    fn ref_ty_for_extra(&self, rust_type: &str) -> Option<RefKind> {
         match rust_type.trim() {
-            "String" | "::std::string::String" => Some("&'a str".to_owned()),
+            "String" | "::std::string::String" => Some(RefKind::Str),
             "Option<String>" | "Option<::std::string::String>" => {
-                Some(format!("{}<&'a str>", self.paths().get(Rt::Option)))
+                let _ = self.paths().get(Rt::Option);
+                Some(RefKind::OptStr)
             }
             "Value" | "artemis_server::Value" | "::artemis_server::Value" => {
-                Some(format!("&'a {}", self.paths().get(Rt::Value)))
+                let _ = self.paths().get(Rt::Value);
+                Some(RefKind::Value)
             }
-            "Option<Value>" | "Option<artemis_server::Value>" => Some(format!(
-                "{}<&'a {}>",
-                self.paths().get(Rt::Option),
-                self.paths().get(Rt::Value)
-            )),
+            "Option<Value>" | "Option<artemis_server::Value>" => {
+                let _ = self.paths().get(Rt::Option);
+                let _ = self.paths().get(Rt::Value);
+                Some(RefKind::OptValue)
+            }
             _ => None,
         }
     }
@@ -977,18 +1209,16 @@ impl<'a> Planner<'a> {
     // Items
     // ------------------------------------------------------------------
 
-    fn attrs(&self, name: &str) -> Vec<String> {
+    fn attrs(&self, name: &str) -> Vec<&'a str> {
+        if self.config.attributes.is_empty() {
+            return Vec::new();
+        }
         self.config
-            .attributes_for(name)
-            .map(str::to_owned)
+            .attributes
+            .iter()
+            .filter(|(t, _)| t == name || t == "*")
+            .map(|(_, a)| a.as_str())
             .collect()
-    }
-
-    fn type_docs(t: &TypeDef, note: String) -> Vec<String> {
-        let mut docs = Vec::new();
-        push_description(&mut docs, t.description.as_ref());
-        docs.push(note);
-        docs
     }
 
     /// Build a direct Rust expression for `value` of GraphQL type `ty` (for
@@ -997,17 +1227,19 @@ impl<'a> Planner<'a> {
     /// inputs, or deprecated enum variants / fields (which fall back to
     /// `input_field_or_default`).
     #[allow(clippy::too_many_lines)]
-    fn typed_default(&self, ty: &TypeRef, boxed: bool, value: &Value) -> Option<String> {
-        let (non_null, inner) = match ty {
-            TypeRef::NonNull(inner) => (true, inner.as_ref()),
-            other => (false, other),
-        };
+    fn typed_default(
+        &mut self,
+        ty: &TypeRef,
+        boxed: bool,
+        force_non_null: bool,
+        value: &Value,
+    ) -> Option<String> {
+        let non_null = force_non_null || ty.is_non_null();
         if matches!(value, Value::Null) {
             return (!non_null).then(|| "None".to_owned());
         }
-        let expr = match inner {
-            TypeRef::NonNull(_) => unreachable!("nested NonNull"),
-            TypeRef::List(elem) => {
+        let expr = match ty {
+            TypeRef::List(elem) | TypeRef::NonNullList(elem) => {
                 let items: &[Value] = match value {
                     Value::List(items) => items.as_slice(),
                     other => std::slice::from_ref(other),
@@ -1015,15 +1247,42 @@ impl<'a> Planner<'a> {
                 if items.is_empty() {
                     format!("{}::new()", self.paths().get(Rt::Vec))
                 } else {
-                    let rendered: Option<Vec<String>> = items
-                        .iter()
-                        .map(|item| self.typed_default(elem, false, item))
-                        .collect();
-                    format!("vec![{}]", rendered?.join(", "))
+                    let mut rendered = Vec::with_capacity(items.len());
+                    for item in items {
+                        rendered.push(self.typed_default(elem, false, false, item)?);
+                    }
+                    format!("vec![{}]", rendered.join(", "))
                 }
             }
-            TypeRef::Named(name) => {
-                let raw = match name.as_str() {
+            TypeRef::ListNamed(n)
+            | TypeRef::NonNullListNamed(n)
+            | TypeRef::ListNonNullNamed(n)
+            | TypeRef::NonNullListNonNullNamed(n) => {
+                let elem = if matches!(
+                    ty,
+                    TypeRef::ListNonNullNamed(_) | TypeRef::NonNullListNonNullNamed(_)
+                ) {
+                    TypeRef::NonNullNamed(*n)
+                } else {
+                    TypeRef::Named(*n)
+                };
+                let items: &[Value] = match value {
+                    Value::List(items) => items.as_slice(),
+                    other => std::slice::from_ref(other),
+                };
+                if items.is_empty() {
+                    format!("{}::new()", self.paths().get(Rt::Vec))
+                } else {
+                    let mut rendered = Vec::with_capacity(items.len());
+                    for item in items {
+                        rendered.push(self.typed_default(&elem, false, false, item)?);
+                    }
+                    format!("vec![{}]", rendered.join(", "))
+                }
+            }
+            TypeRef::Named(name_sym) | TypeRef::NonNullNamed(name_sym) => {
+                let name = self.model.str(*name_sym);
+                let raw = match name {
                     "Int" if !self.config.scalars.contains_key(name) => {
                         let i = i32::try_from(value.as_i64()?).ok()?;
                         i.to_string()
@@ -1051,11 +1310,15 @@ impl<'a> Planner<'a> {
                                 let Value::Enum(vname) = value else {
                                     return None;
                                 };
-                                let mut namer = Namer::pascal();
+                                let mut namer = LocalNamer::pascal();
+                                let mut scratch = String::new();
+                                let mut tmp_arena = StrArena::with_capacity(def.values.len() * 12);
                                 let mut variant = None;
                                 for v in &def.values {
-                                    let rust = namer.claim(&rust_type_ident(&pascal_case(&v.name)));
-                                    if v.name == *vname {
+                                    let vn = self.model.str(v.name);
+                                    let rust =
+                                        namer.claim_variant(vn, &mut scratch, &mut tmp_arena);
+                                    if vn == vname.as_str() {
                                         if v.deprecated.is_some() {
                                             return None;
                                         }
@@ -1063,38 +1326,47 @@ impl<'a> Planner<'a> {
                                         break;
                                     }
                                 }
-                                format!("{}::{}", self.names[name], variant?)
+                                format!(
+                                    "{}::{}",
+                                    self.arena.get(self.names[name]),
+                                    tmp_arena.get(variant?)
+                                )
                             }
                             Kind::InputObject if !def.one_of => {
                                 let Value::Object(map) = value else {
                                     return None;
                                 };
-                                let mut namer = Namer::snake();
+                                let mut namer = LocalNamer::snake();
+                                let mut scratch = String::new();
+                                let mut tmp_arena =
+                                    StrArena::with_capacity(def.input_fields.len() * 12);
                                 let mut fields = Vec::with_capacity(def.input_fields.len());
+                                let def_name = self.model.str(def.name);
                                 for f in &def.input_fields {
                                     if f.deprecated.is_some() {
                                         return None;
                                     }
-                                    let rust = namer.claim(&rust_field_ident(&snake_case(&f.name)));
+                                    let fn_str = self.model.str(f.name);
+                                    let rust =
+                                        namer.claim_field(fn_str, &mut scratch, &mut tmp_arena);
                                     let f_boxed = !self.boxed_edges.is_empty()
-                                        && self
-                                            .boxed_edges
-                                            .contains(&(def.name.clone(), f.name.clone()));
-                                    let f_expr = if let Some(v) = map.get(&f.name) {
-                                        self.typed_default(&f.ty, f_boxed, v)?
+                                        && self.boxed_edges.contains(&(def_name, fn_str));
+                                    let f_expr = if let Some(v) = map.get(fn_str) {
+                                        self.typed_default(&f.ty, f_boxed, false, v)?
                                     } else if let Some((def_val, _)) = &f.default {
-                                        self.typed_default(&f.ty, f_boxed, def_val)?
-                                    } else if !matches!(f.ty, TypeRef::NonNull(_)) {
+                                        self.typed_default(&f.ty, f_boxed, false, def_val)?
+                                    } else if !f.ty.is_non_null() {
                                         "None".to_owned()
                                     } else {
                                         return None;
                                     };
-                                    fields.push(format!("{rust}: {f_expr}"));
+                                    fields.push(format!("{}: {f_expr}", tmp_arena.get(rust)));
                                 }
+                                let ty_name = self.arena.get(self.names[name]);
                                 if fields.is_empty() {
-                                    format!("{} {{}}", self.names[name])
+                                    format!("{ty_name} {{}}")
                                 } else {
-                                    format!("{} {{ {} }}", self.names[name], fields.join(", "))
+                                    format!("{ty_name} {{ {} }}", fields.join(", "))
                                 }
                             }
                             _ => return None,
@@ -1115,459 +1387,451 @@ impl<'a> Planner<'a> {
         })
     }
 
-    /// The fields of an input object, or (`what` = `"argument"`) the
-    /// arguments of a field.
-    fn input_fields(
-        &self,
-        t: &TypeDef,
-        values: &[model::InputValue],
+    /// Push the fields of an input object (or arguments of a field) into
+    /// `plan.all_fields` and return their range.
+    fn push_input_fields(
+        &mut self,
+        plan: &mut Plan<'a>,
+        t: &'a TypeDef,
+        values: &'a [model::InputValue],
         one_of: bool,
-        what: &str,
-    ) -> Vec<FieldItem> {
+        for_input: bool,
+    ) -> IdxRange {
         let mut namer = if one_of {
-            Namer::pascal()
+            LocalNamer::pascal()
         } else {
-            Namer::snake()
+            LocalNamer::snake()
         };
-        values
-            .iter()
-            .map(|v| {
-                let rust = if one_of {
-                    namer.claim(&rust_type_ident(&pascal_case(&v.name)))
+        let start = plan.all_fields.len();
+        let tname = self.ms(t.name);
+        for v in values {
+            let vname = self.ms(v.name);
+            let rust = if one_of {
+                namer.claim_variant(vname, &mut self.scratch, &mut self.arena)
+            } else {
+                namer.claim_field(vname, &mut self.scratch, &mut self.arena)
+            };
+            let boxed = !self.boxed_edges.is_empty() && self.boxed_edges.contains(&(tname, vname));
+            let default = v.default.as_ref().map(|(value, _)| {
+                if for_input && !one_of {
+                    self.typed_default(&v.ty, boxed, one_of, value)
+                        .map_or(DefaultExpr::Value(value), |s| {
+                            DefaultExpr::Typed(self.arena.push(&s))
+                        })
                 } else {
-                    namer.claim(&rust_field_ident(&snake_case(&v.name)))
-                };
-                let boxed = !self.boxed_edges.is_empty()
-                    && self.boxed_edges.contains(&(t.name.clone(), v.name.clone()));
-                // A `oneOf` variant holds the value of its (nullable) field.
-                let ty = match &v.ty {
-                    TypeRef::NonNull(_) => v.ty.clone(),
-                    other if one_of => TypeRef::NonNull(Box::new(other.clone())),
-                    other => other.clone(),
-                };
-                let mut docs = Vec::new();
-                push_description(&mut docs, v.description.as_ref());
-                if let Some((_, text)) = &v.default {
-                    if docs.is_empty() {
-                        docs.push(format!("The {what} `{}`.", v.name));
-                    }
-                    docs.push(format!("Default: `{text}`."));
+                    DefaultExpr::Value(value)
                 }
-                let default = v.default.as_ref().map(|(value, _)| {
-                    if what == "field" && !one_of {
-                        self.typed_default(&ty, boxed, value)
-                            .map_or_else(|| DefaultExpr::Value(value.clone()), DefaultExpr::Typed)
-                    } else {
-                        DefaultExpr::Value(value.clone())
-                    }
-                });
-                FieldItem {
-                    key: v.name.clone(),
-                    rust,
-                    ty: self.ty(&ty, boxed),
-                    ref_ty: None,
-                    docs,
-                    deprecated: v.deprecated.clone(),
-                    default,
-                }
-            })
-            .collect()
+            });
+            let ty = self.ty(&v.ty, boxed, one_of);
+            plan.all_fields.push(FieldItem {
+                key: vname,
+                rust,
+                ty,
+                ref_ty: None,
+                description: self.ms_opt(v.description),
+                default_text: v.default.as_ref().map(|&(_, text)| self.ms(text)),
+                extra_doc: false,
+                deprecated: self.ms_opt(v.deprecated),
+                default,
+            });
+        }
+        IdxRange::new(start, plan.all_fields.len())
     }
 
     #[allow(clippy::too_many_lines)]
-    fn build(&mut self, plan: &mut Plan, aux: &HashMap<String, Aux>) {
-        let referenced: HashSet<&str> = self
-            .model
-            .types
-            .iter()
-            .flat_map(|t| t.fields.iter().map(|f| f.ty.base()))
-            .collect();
-        for t in self.sorted_types() {
-            let rust = self.names[&t.name].clone();
-            if let Some(target) = self.config.type_map.get(&t.name) {
+    fn build(&mut self, plan: &mut Plan<'a>, aux: &[Aux], aux_args: &[(&'a str, Sym)]) {
+        // Track whether each of the 3 root types (Query/Mutation/Subscription)
+        // is referenced as a field type anywhere in the schema.
+        let mut root_referenced = [false; 3];
+        for t in &self.model.types {
+            for f in &t.fields {
+                if let Some(op) = self.model.root_operation(f.ty.base(&self.model.arena)) {
+                    let idx = match op {
+                        OperationType::Query => 0,
+                        OperationType::Mutation => 1,
+                        OperationType::Subscription => 2,
+                    };
+                    root_referenced[idx] = true;
+                }
+            }
+        }
+        for idx in 0..self.sorted.len() {
+            let t = self.sorted[idx];
+            let tname = self.ms(t.name);
+            let rust = self.names[tname];
+            let entry = &aux[idx];
+            if let Some(target) = self.config.type_map.get(tname) {
                 plan.scalars.push(ScalarItem {
+                    name: tname,
+                    kind: t.kind,
+                    mapped: true,
                     rust,
-                    target: target.clone(),
-                    docs: Self::type_docs(
-                        t,
-                        format!(
-                            "The GraphQL {} `{}`, mapped to `{target}`.",
-                            kind_word(t.kind),
-                            t.name
-                        ),
-                    ),
+                    target: target.as_str(),
+                    description: self.ms_opt(t.description),
                 });
             } else {
                 match t.kind {
                     Kind::Scalar => {
-                        if let Some(scalar) = self.config.scalars.get(&t.name) {
+                        if let Some(scalar) = self.config.scalars.get(tname) {
                             plan.scalars.push(ScalarItem {
+                                name: tname,
+                                kind: t.kind,
+                                mapped: false,
                                 rust,
-                                target: scalar.rust_type.clone(),
-                                docs: Self::type_docs(
-                                    t,
-                                    format!("The GraphQL scalar `{}`.", t.name),
-                                ),
+                                target: scalar.rust_type.as_str(),
+                                description: self.ms_opt(t.description),
                             });
                             if let Some((ser, parse)) = &scalar.coercion {
-                                plan.coercions
-                                    .push((t.name.clone(), ser.clone(), parse.clone()));
+                                plan.coercions.push((tname, ser.as_str(), parse.as_str()));
                             }
                         }
                     }
                     Kind::Enum => {
-                        let mut namer = Namer::pascal();
-                        let values = t
-                            .values
-                            .iter()
-                            .map(|v| {
-                                let mut docs = Vec::new();
-                                push_description(&mut docs, v.description.as_ref());
-                                docs.push(format!("`{}`", v.name));
-                                EnumValueItem {
-                                    name: v.name.clone(),
-                                    rust: namer.claim(&rust_type_ident(&pascal_case(&v.name))),
-                                    docs,
-                                    deprecated: v.deprecated.clone(),
-                                }
-                            })
-                            .collect();
+                        let mut namer = LocalNamer::pascal();
+                        let start = plan.all_enum_values.len();
+                        for v in &t.values {
+                            let vname = self.ms(v.name);
+                            let rust_v =
+                                namer.claim_variant(vname, &mut self.scratch, &mut self.arena);
+                            plan.all_enum_values.push(EnumValueItem {
+                                name: vname,
+                                rust: rust_v,
+                                description: self.ms_opt(v.description),
+                                deprecated: self.ms_opt(v.deprecated),
+                            });
+                        }
                         plan.enums.push(EnumItem {
-                            name: t.name.clone(),
+                            name: tname,
                             rust,
-                            docs: Self::type_docs(t, format!("The GraphQL enum `{}`.", t.name)),
-                            attrs: self.attrs(&t.name),
-                            values,
+                            description: self.ms_opt(t.description),
+                            attrs: self.attrs(tname),
+                            values: IdxRange::new(start, plan.all_enum_values.len()),
                         });
                     }
                     Kind::InputObject => {
-                        let note = if t.one_of {
-                            format!(
-                                "The GraphQL `@oneOf` input object `{}`: exactly one field is set.",
-                                t.name
-                            )
-                        } else {
-                            format!("The GraphQL input object `{}`.", t.name)
-                        };
+                        let fields =
+                            self.push_input_fields(plan, t, &t.input_fields, t.one_of, true);
                         plan.inputs.push(StructItem {
-                            name: t.name.clone(),
+                            name: tname,
                             rust,
-                            docs: Self::type_docs(t, note),
-                            attrs: self.attrs(&t.name),
-                            fields: self.input_fields(t, &t.input_fields, t.one_of, "field"),
+                            description: self.ms_opt(t.description),
+                            attrs: self.attrs(tname),
+                            fields,
                             one_of: t.one_of,
-                            boxed: self.boxed_types.contains(&t.name),
+                            boxed: self.boxed_types.contains(tname),
                             parent_ref: None,
+                            resolved_by: None,
                         });
                     }
                     Kind::Object => {
-                        let is_root = self.model.root_operation(&t.name).is_some();
-                        let has_ref = aux[&t.name].parent_ref.is_some();
-                        let mut namer = Namer::snake();
-                        let mut fields: Vec<FieldItem> = t
-                            .fields
-                            .iter()
-                            .filter(|f| self.is_property(t, f))
-                            .map(|f| {
-                                let mut docs = Vec::new();
-                                push_description(&mut docs, f.description.as_ref());
-                                let boxed = !self.boxed_edges.is_empty()
-                                    && self.boxed_edges.contains(&(t.name.clone(), f.name.clone()));
-                                FieldItem {
-                                    key: f.name.clone(),
-                                    rust: namer.claim(&rust_field_ident(&snake_case(&f.name))),
-                                    ty: self.ty(&f.ty, boxed),
-                                    ref_ty: has_ref
-                                        .then(|| self.ref_ty_for_graphql(&f.ty))
-                                        .flatten(),
-                                    docs,
-                                    deprecated: f.deprecated.clone(),
-                                    default: None,
+                        let root_op = t.root_op;
+                        let is_root = root_op.is_some();
+                        let has_ref = entry.parent_ref.is_some();
+                        let mut namer = LocalNamer::snake();
+                        let fields_start = plan.all_fields.len();
+                        let resolved_start = plan.all_resolved.len();
+                        for f in &t.fields {
+                            let fname = self.ms(f.name);
+                            let role = self.role(t, f);
+                            if role.is_property() {
+                                if role
+                                    == (FieldRole::Property {
+                                        default_resolver: true,
+                                    })
+                                {
+                                    plan.properties.push((tname, fname));
                                 }
-                            })
-                            .collect();
-                        for extra in self
-                            .config
-                            .extra_fields
-                            .iter()
-                            .filter(|e| e.type_name == t.name)
-                        {
-                            fields.push(FieldItem {
-                                key: extra.key.clone(),
-                                rust: namer.claim(&rust_field_ident(&snake_case(&extra.key))),
-                                ty: extra.rust_type.clone(),
-                                ref_ty: has_ref
-                                    .then(|| self.ref_ty_for_extra(&extra.rust_type))
-                                    .flatten(),
-                                docs: vec![format!(
-                                    "Not in the schema: carried in the object value as `{}` for resolvers to read (`Config::extra_field`).",
-                                    extra.key
-                                )],
-                                deprecated: None,
-                                default: None,
-                            });
+                                let boxed = !self.boxed_edges.is_empty()
+                                    && self.boxed_edges.contains(&(tname, fname));
+                                let rust_f =
+                                    namer.claim_field(fname, &mut self.scratch, &mut self.arena);
+                                let ty = self.ty(&f.ty, boxed, false);
+                                let ref_ty =
+                                    has_ref.then(|| self.ref_ty_for_graphql(&f.ty)).flatten();
+                                plan.all_fields.push(FieldItem {
+                                    key: fname,
+                                    rust: rust_f,
+                                    ty,
+                                    ref_ty,
+                                    description: self.ms_opt(f.description),
+                                    default_text: None,
+                                    extra_doc: false,
+                                    deprecated: self.ms_opt(f.deprecated),
+                                    default: None,
+                                });
+                            } else if entry.fields_trait.is_some() {
+                                plan.all_resolved.push(fname);
+                            }
                         }
-                        let mut note = format!("The GraphQL object type `{}`.", t.name);
-                        if let Some((trait_name, _)) = &aux[&t.name].fields_trait {
-                            let resolved: Vec<String> = t
-                                .fields
-                                .iter()
-                                .filter(|f| !self.is_property(t, f))
-                                .map(|f| format!("`{}`", f.name))
-                                .collect();
-                            let _ = write!(
-                                note,
-                                " Resolved by [`{trait_name}`]: {}.",
-                                resolved.join(", ")
-                            );
+                        if !self.config.extra_fields.is_empty() {
+                            for extra in &self.config.extra_fields {
+                                if extra.type_name == tname {
+                                    let rust_f = namer.claim_field(
+                                        &extra.key,
+                                        &mut self.scratch,
+                                        &mut self.arena,
+                                    );
+                                    let ty = self.arena.push(&extra.rust_type);
+                                    plan.all_fields.push(FieldItem {
+                                        key: extra.key.as_str(),
+                                        rust: rust_f,
+                                        ty,
+                                        ref_ty: has_ref
+                                            .then(|| self.ref_ty_for_extra(&extra.rust_type))
+                                            .flatten(),
+                                        description: None,
+                                        default_text: None,
+                                        extra_doc: true,
+                                        deprecated: None,
+                                        default: None,
+                                    });
+                                }
+                            }
                         }
-                        if !(is_root && fields.is_empty() && !referenced.contains(t.name.as_str()))
-                        {
+                        let fields_range = IdxRange::new(fields_start, plan.all_fields.len());
+                        let resolved_range = IdxRange::new(resolved_start, plan.all_resolved.len());
+                        let root_ref = match root_op {
+                            Some(OperationType::Query) => root_referenced[0],
+                            Some(OperationType::Mutation) => root_referenced[1],
+                            Some(OperationType::Subscription) => root_referenced[2],
+                            None => false,
+                        };
+                        if !(is_root && fields_range.is_empty() && !root_ref) {
+                            let resolved_by = entry
+                                .fields_trait
+                                .map(|(trait_name, _)| (trait_name, resolved_range));
                             plan.objects.push(StructItem {
-                                name: t.name.clone(),
+                                name: tname,
                                 rust,
-                                docs: Self::type_docs(t, note),
-                                attrs: self.attrs(&t.name),
-                                fields,
+                                description: self.ms_opt(t.description),
+                                attrs: self.attrs(tname),
+                                fields: fields_range,
                                 one_of: false,
-                                boxed: self.boxed_types.contains(&t.name),
-                                parent_ref: aux[&t.name].parent_ref.clone(),
+                                boxed: self.boxed_types.contains(tname),
+                                parent_ref: entry.parent_ref,
+                                resolved_by,
                             });
                         }
                     }
                     Kind::Interface | Kind::Union => {
-                        let mut members: Vec<&TypeDef> = if t.kind == Kind::Union {
-                            t.members
-                                .iter()
-                                .filter_map(|(m, _)| self.model.get(m))
-                                .collect()
-                        } else {
-                            let mut m: Vec<_> = self.model.implementers(&t.name).collect();
-                            m.sort_by(|a, b| a.name.cmp(&b.name));
-                            m
-                        };
-                        members.dedup_by(|a, b| a.name == b.name);
-                        let members = members
-                            .into_iter()
-                            .map(|m| {
-                                let r = self.names[&m.name].clone();
-                                (m.name.clone(), r.clone(), r)
-                            })
-                            .collect();
-                        let what = if t.kind == Kind::Union {
-                            "union"
-                        } else {
-                            "interface"
-                        };
+                        let is_union = t.kind == Kind::Union;
+                        let members_start = plan.all_members.len();
+                        if is_union {
+                            let mut prev: Option<&str> = None;
+                            for &(name_sym, _) in &t.members {
+                                if let Some(m) = self.model.get(self.ms(name_sym)) {
+                                    let mname = self.ms(m.name);
+                                    if prev != Some(mname) {
+                                        prev = Some(mname);
+                                        plan.all_members.push((mname, self.names[mname]));
+                                    }
+                                }
+                            }
+                        } else if let Some(impls) = self.implementers.get(tname) {
+                            let mut prev: Option<&str> = None;
+                            for &m in impls {
+                                let mname = self.ms(m.name);
+                                if prev != Some(mname) {
+                                    prev = Some(mname);
+                                    plan.all_members.push((mname, self.names[mname]));
+                                }
+                            }
+                        }
                         plan.abstracts.push(AbstractItem {
-                            name: t.name.clone(),
+                            name: tname,
                             rust,
-                            docs: Self::type_docs(
-                                t,
-                                format!(
-                                    "The GraphQL {what} `{}`: one variant per {}. Its value carries `__typename`, which the executor resolves the concrete type from.",
-                                    t.name,
-                                    if t.kind == Kind::Union { "member type" } else { "implementing object type" }
-                                ),
-                            ),
-                            attrs: self.attrs(&t.name),
-                            members,
-                            boxed: self.boxed_types.contains(&t.name),
+                            is_union,
+                            description: self.ms_opt(t.description),
+                            attrs: self.attrs(tname),
+                            members: IdxRange::new(members_start, plan.all_members.len()),
+                            boxed: self.boxed_types.contains(tname),
                         });
                     }
                 }
             }
-            let entry = &aux[&t.name];
             if t.kind == Kind::Object {
-                self.plan_methods(plan, t, entry);
+                self.plan_methods(plan, t, entry, &aux_args[entry.args.range()]);
             }
-            if let (Some(key), Some((trait_name, func))) = (&entry.key, &entry.entity_trait) {
+            if let (Some(key), Some((trait_name, func))) = (entry.key, entry.entity_trait) {
                 self.plan_entity(plan, t, key, trait_name, func);
-            }
-        }
-        for t in self.sorted_types() {
-            if t.kind != Kind::Object {
-                continue;
-            }
-            // Only a field with arguments can need `default_resolver`.
-            for f in t.fields.iter().filter(|f| !f.args.is_empty()) {
-                if self.role(t, f)
-                    == (FieldRole::Property {
-                        default_resolver: true,
-                    })
-                {
-                    plan.properties.push((t.name.clone(), f.name.clone()));
-                }
             }
         }
     }
 
-    fn plan_methods(&mut self, plan: &mut Plan, t: &TypeDef, aux: &Aux) {
-        let Some((trait_name, register_fn)) = &aux.fields_trait else {
+    fn plan_methods(
+        &mut self,
+        plan: &mut Plan<'a>,
+        t: &'a TypeDef,
+        aux: &Aux,
+        arg_names: &[(&'a str, Sym)],
+    ) {
+        let Some((trait_name, register_fn)) = aux.fields_trait else {
             return;
         };
-        let rust = &self.names[&t.name];
-        let root = self.model.root_operation(&t.name);
+        let tname = self.ms(t.name);
+        let rust = self.names[tname];
+        let root = t.root_op;
         let is_root = root.is_some();
         let subscription = root == Some(OperationType::Subscription);
-        let mut namer = Namer::snake();
-        let mut methods = Vec::new();
-        for f in t.fields.iter().filter(|f| !self.is_property(t, f)) {
-            let args = aux.args.get(&f.name).cloned();
-            if let Some(args_name) = &args {
-                let mut docs = vec![format!("The arguments of `{}.{}`.", t.name, f.name)];
-                if let Some(d) = &f.description {
-                    docs.push(d.clone());
-                }
-                let fields = self.input_fields(t, &f.args, false, "argument");
+        let mut namer = LocalNamer::snake();
+        let methods_start = plan.all_methods.len();
+        let mut arg_cursor = 0usize;
+        for f in &t.fields {
+            let role = self.role(t, f);
+            if role.is_property() {
+                continue;
+            }
+            let fname = self.ms(f.name);
+            let args = if f.args.is_empty() {
+                None
+            } else {
+                // `arg_names` was collected in the exact same traversal order.
+                debug_assert_eq!(arg_names[arg_cursor].0, fname);
+                let sym = arg_names[arg_cursor].1;
+                arg_cursor += 1;
+                let fields =
+                    self.push_input_fields(plan, t, self.model.field_args(f), false, false);
                 plan.args.push(ArgsItem {
-                    rust: args_name.clone(),
-                    docs,
+                    type_name: tname,
+                    field_name: fname,
+                    rust: sym,
+                    description: self.ms_opt(f.description),
                     attrs: self.attrs("*"),
                     fields,
                 });
-            }
-            let rust_name = namer.claim(&rust_field_ident(&snake_case(&f.name)));
-            let event = if subscription {
+                Some(sym)
+            };
+            let rust_name = namer.claim_field(fname, &mut self.scratch, &mut self.arena);
+            let event = if subscription && !self.config.subscription_events.is_empty() {
+                self.coord_buf.clear();
+                self.coord_buf.push_str(tname);
+                self.coord_buf.push('.');
+                self.coord_buf.push_str(fname);
                 self.config
                     .subscription_events
-                    .get(&format!("{}.{}", t.name, f.name))
-                    .map(|step| EventMethod {
-                        rust: namer
-                            .claim(&rust_field_ident(&format!("{}_event", snake_case(&f.name)))),
-                        ty: step.rust.clone(),
-                        is_async: step.is_async,
+                    .get(self.coord_buf.as_str())
+                    .map(|step| {
+                        self.scratch.clear();
+                        push_snake_case(fname, &mut self.scratch);
+                        self.scratch.push_str("_event");
+                        escape_field_ident_in_place(&mut self.scratch);
+                        EventMethod {
+                            rust: namer.claim(&self.scratch, &mut self.arena),
+                            ty: step.rust.as_str(),
+                            is_async: step.is_async,
+                        }
                     })
             } else {
                 None
             };
-            let role = self.role(t, f);
             let (is_async, stream) = match role {
                 FieldRole::Method { is_async, stream } => (is_async, stream),
                 FieldRole::Property { .. } => (false, false),
             };
-            // An async list's method returns its items' type; a field that
-            // is not a list never gets here (`validate_config`).
             let item = if stream { f.ty.list_item() } else { None };
-            let mut docs = Vec::new();
-            push_description(&mut docs, f.description.as_ref());
-            docs.push(method_doc(t, f, item, event.as_ref(), subscription));
-            methods.push(Method {
-                field: f.name.clone(),
+            let ret = self.ty(item.as_ref().unwrap_or(&f.ty), false, false);
+            plan.all_methods.push(Method {
+                field: fname,
                 rust: rust_name,
-                docs,
-                deprecated: f.deprecated.clone(),
+                description: self.ms_opt(f.description),
+                graphql_ty: &f.ty,
+                stream: item.is_some(),
+                item_ty: item,
+                deprecated: self.ms_opt(f.deprecated),
                 args,
-                ret: self.ty(item.unwrap_or(&f.ty), false),
+                ret,
                 is_async,
                 subscription,
                 event,
-                stream: item.is_some(),
             });
         }
-        let why = if is_root {
-            "every root field".to_owned()
-        } else {
-            "the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver".to_owned()
-        };
         plan.traits.push(TraitItem {
-            type_name: t.name.clone(),
-            rust: trait_name.clone(),
-            register_fn: register_fn.clone(),
-            docs: vec![format!(
-                "Resolvers of `{}`: {why}. A method missing from the implementation, or with the wrong signature, is a compile error.",
-                t.name
-            )],
+            type_name: tname,
+            rust: trait_name,
+            register_fn,
             kind: TraitKind::Fields {
+                is_root,
                 parent: if is_root {
                     None
-                } else if let Some(ref_name) = &aux.parent_ref {
-                    Some(ParentParam::Borrowed(ref_name.clone()))
+                } else if let Some(ref_name) = aux.parent_ref {
+                    Some(ParentParam::Borrowed(ref_name))
                 } else {
-                    Some(ParentParam::Owned(rust.clone()))
+                    Some(ParentParam::Owned(rust))
                 },
-                methods,
+                methods: IdxRange::new(methods_start, plan.all_methods.len()),
             },
         });
     }
 
     fn plan_entity(
         &mut self,
-        plan: &mut Plan,
-        t: &TypeDef,
-        key: &str,
-        trait_name: &str,
-        func: &str,
+        plan: &mut Plan<'a>,
+        t: &'a TypeDef,
+        key: Sym,
+        trait_name: Sym,
+        func: Sym,
     ) {
-        let keys: Vec<_> = t.keys.iter().filter(|k| k.resolvable).collect();
-        let mut variants = Vec::new();
+        let tname = self.ms(t.name);
+        let keys: Vec<&'a model::Key> = t.keys.iter().filter(|k| k.resolvable).collect();
+        let mut variants = Vec::with_capacity(keys.len());
         let mut hashable = true;
-        let mut variant_names = Namer::pascal();
-        for k in &keys {
+        let mut variant_names = LocalNamer::pascal();
+        for &k in &keys {
             let Some(selection) = self.parse_key(t, k) else {
                 continue;
             };
             let mut fields = Vec::new();
             self.key_fields(plan, t, key, &selection, &mut fields, &mut hashable, k.pos);
-            let variant = variant_names.claim(&rust_type_ident(&pascal_case(
-                &fields
-                    .iter()
-                    .map(|f: &FieldItem| f.key.as_str())
-                    .collect::<Vec<_>>()
-                    .join("_"),
-            )));
-            variants.push((variant, k.fields.clone(), fields));
+            let joined = fields
+                .iter()
+                .map(|f: &FieldItem<'_>| f.key)
+                .collect::<Vec<_>>()
+                .join("_");
+            let variant = variant_names.claim_variant(&joined, &mut self.scratch, &mut self.arena);
+            variants.push((variant, self.ms(k.fields), fields));
         }
-        let selections: Vec<String> = keys
-            .iter()
-            .map(|k| format!("`@key(fields: \"{}\")`", k.fields))
-            .collect();
+        let selections: Vec<&'a str> = keys.iter().map(|k| self.ms(k.fields)).collect();
         let shape = if variants.len() == 1 {
             KeyShape::Struct(variants.pop().expect("one variant").2)
         } else {
             KeyShape::Enum(variants)
         };
         plan.keys.push(KeyItem {
-            type_name: t.name.clone(),
-            rust: key.to_owned(),
-            docs: vec![format!(
-                "The key of entity `{}` ({}): what a representation of it carries.",
-                t.name,
-                selections.join(", ")
-            )],
+            type_name: tname,
+            rust: key,
+            doc: KeyDoc::TopLevel(selections),
             derives: self.key_derives(hashable),
             shape,
             top_level: true,
         });
-        let ret = format!("{}<{}>", self.paths().get(Rt::Option), self.names[&t.name]);
-        let representation = t.fields.iter().any(|f| f.external);
-        let mut doc = format!(
-            "The reference resolver of entity `{}`: resolves `_entities` representations of it by key. Return `None` for an entity that does not exist.",
-            t.name
+        self.scratch.clear();
+        let _ = write!(
+            self.scratch,
+            "{}<{}>",
+            self.paths().get(Rt::Option),
+            self.arena.get(self.names[tname])
         );
-        if representation {
-            doc.push_str(" The type has `@external` fields, so the method also gets the representation: it carries the external fields that `@requires` asks for (`representation.fields()`).");
-        }
+        let ret = self.arena.push(&self.scratch);
+        let representation = t.fields.iter().any(|f| f.external);
         plan.traits.push(TraitItem {
-            type_name: t.name.clone(),
-            rust: trait_name.to_owned(),
-            register_fn: func.to_owned(),
-            docs: vec![doc],
+            type_name: tname,
+            rust: trait_name,
+            register_fn: func,
             kind: TraitKind::Entity {
-                key: key.to_owned(),
+                key,
                 ret,
-                is_async: self.config.async_entities.contains(&t.name),
+                is_async: self.config.async_entities.contains(tname),
                 representation,
             },
         });
     }
 
-    fn key_derives(&self, hashable: bool) -> Vec<String> {
-        let mut derives = self.config.derives.clone();
-        if hashable && derives.iter().any(|d| d == "PartialEq") {
+    fn key_derives(&self, hashable: bool) -> Vec<&'a str> {
+        let mut derives: Vec<&'a str> = self.config.derives.iter().map(String::as_str).collect();
+        if hashable && derives.contains(&"PartialEq") {
             for d in ["Eq", "Hash"] {
-                if !derives.iter().any(|x| x == d) {
-                    derives.push(d.to_owned());
+                if !derives.contains(&d) {
+                    derives.push(d);
                 }
             }
         }
@@ -1575,13 +1839,15 @@ impl<'a> Planner<'a> {
     }
 
     fn parse_key(&mut self, t: &TypeDef, key: &model::Key) -> Option<ast::SelectionSet> {
-        let parsed = ast::parse_executable(&format!("{{{}}}", key.fields));
+        let key_fields = self.ms(key.fields);
+        let parsed = ast::parse_executable(&format!("{{{key_fields}}}"));
         let doc = match parsed.into_result() {
             Ok(doc) => doc,
             Err(errors) => {
                 let message = format!(
-                    "invalid `@key(fields: {:?})` on `{}`: {}",
-                    key.fields, t.name, errors[0].message
+                    "invalid `@key(fields: {key_fields:?})` on `{}`: {}",
+                    self.ms(t.name),
+                    errors[0].message
                 );
                 self.diags.push(Diagnostic::new(self.loc(key.pos), message));
                 return None;
@@ -1596,20 +1862,20 @@ impl<'a> Planner<'a> {
     #[allow(clippy::too_many_arguments)]
     fn key_fields(
         &mut self,
-        plan: &mut Plan,
-        owner: &TypeDef,
-        entity_key: &str,
+        plan: &mut Plan<'a>,
+        owner: &'a TypeDef,
+        entity_key: Sym,
         selection: &ast::SelectionSet,
-        out: &mut Vec<FieldItem>,
+        out: &mut Vec<FieldItem<'a>>,
         hashable: &mut bool,
         pos: Pos,
     ) {
-        let mut namer = Namer::snake();
+        let owner_name = self.ms(owner.name);
+        let mut namer = LocalNamer::snake();
         for s in &selection.selections {
             let ast::Selection::Field(f) = s else {
                 let message = format!(
-                    "`@key` of `{}` uses a fragment, which code generation does not support",
-                    owner.name
+                    "`@key` of `{owner_name}` uses a fragment, which code generation does not support",
                 );
                 self.diags.push(Diagnostic::new(self.loc(pos), message));
                 continue;
@@ -1618,32 +1884,31 @@ impl<'a> Planner<'a> {
             if name == "__typename" {
                 continue;
             }
-            let Some(field) = owner.field(name) else {
-                let help = did_you_mean(name, owner.fields.iter().map(|f| f.name.as_str()));
+            let Some(field) = owner.field(name, &self.model.arena) else {
+                let help = did_you_mean(name, owner.fields.iter().map(|f| self.model.str(f.name)));
                 let mut d = Diagnostic::new(
                     self.loc(pos),
-                    format!(
-                        "`@key` selects `{}.{name}`, which does not exist",
-                        owner.name
-                    ),
+                    format!("`@key` selects `{owner_name}.{name}`, which does not exist"),
                 );
                 d.help = help;
                 self.diags.push(d);
                 continue;
             };
-            let base_name = field.ty.base();
+            let fname = self.ms(field.name);
+            let base_name = field.ty.base(&self.model.arena);
             let base_def = self.model.get(base_name);
             let ty = match (&f.selection_set, base_def.map(|d| d.kind)) {
                 (Some(sub), Some(Kind::Object | Kind::Interface)) => {
-                    let nested_def = base_def.expect("checked").clone();
-                    let nested = self
-                        .types
-                        .claim(&format!("{entity_key}{}", pascal_case(name)));
+                    let nested_def = base_def.expect("checked");
+                    self.scratch.clear();
+                    self.scratch.push_str(self.arena.get(entity_key));
+                    push_pascal_case(name, &mut self.scratch);
+                    let nested = self.types.claim_sym(&self.scratch, &mut self.arena);
                     let mut fields = Vec::new();
                     let mut nested_hashable = true;
                     self.key_fields(
                         plan,
-                        &nested_def,
+                        nested_def,
                         entity_key,
                         sub,
                         &mut fields,
@@ -1651,18 +1916,20 @@ impl<'a> Planner<'a> {
                         pos,
                     );
                     *hashable &= nested_hashable;
+                    let nested_name = self.arena.get(nested).to_owned();
+                    let nested_ty = self.ty_override(&field.ty, &nested_name);
                     plan.keys.push(KeyItem {
-                        type_name: nested_def.name.clone(),
-                        rust: nested.clone(),
-                        docs: vec![format!(
-                            "The `{name}` selection of the key of `{}`.",
-                            owner.name
-                        )],
+                        type_name: self.ms(nested_def.name),
+                        rust: nested,
+                        doc: KeyDoc::Nested {
+                            owner: owner_name,
+                            field: fname,
+                        },
                         derives: self.key_derives(nested_hashable),
                         shape: KeyShape::Struct(fields),
                         top_level: false,
                     });
-                    self.ty_with(&field.ty, false, &|_| nested.clone())
+                    nested_ty
                 }
                 (None, Some(Kind::Scalar | Kind::Enum)) => {
                     let leaf_hashable = matches!(base_name, "Int" | "String" | "ID" | "Boolean")
@@ -1670,23 +1937,25 @@ impl<'a> Planner<'a> {
                         || base_def
                             .is_some_and(|d| d.kind == Kind::Enum && !self.mapped(base_name));
                     *hashable &= leaf_hashable;
-                    self.ty(&field.ty, false)
+                    self.ty(&field.ty, false, false)
                 }
                 _ => {
                     let message = format!(
-                        "`@key` of `{}` selects `{name}` without the subfields its type `{base_name}` needs",
-                        owner.name
+                        "`@key` of `{owner_name}` selects `{name}` without the subfields its type `{base_name}` needs",
                     );
                     self.diags.push(Diagnostic::new(self.loc(pos), message));
                     continue;
                 }
             };
+            let rust = namer.claim_field(fname, &mut self.scratch, &mut self.arena);
             out.push(FieldItem {
-                key: name.to_owned(),
-                rust: namer.claim(&rust_field_ident(&snake_case(name))),
+                key: fname,
+                rust,
                 ty,
                 ref_ty: None,
-                docs: Vec::new(),
+                description: None,
+                default_text: None,
+                extra_doc: false,
                 deprecated: None,
                 default: None,
             });
@@ -1694,7 +1963,7 @@ impl<'a> Planner<'a> {
     }
 }
 
-fn kind_word(kind: Kind) -> &'static str {
+pub(crate) const fn kind_word(kind: Kind) -> &'static str {
     match kind {
         Kind::Scalar => "scalar",
         Kind::Object => "object type",
@@ -1705,11 +1974,12 @@ fn kind_word(kind: Kind) -> &'static str {
     }
 }
 
-/// Tarjan's strongly connected components; returns each node's component
-/// id. Recursive: schema graphs are shallow enough.
-fn tarjan(edges: &[Vec<(usize, Option<String>)>]) -> Vec<usize> {
+/// Tarjan's strongly connected components over a flat CSR adjacency list;
+/// returns each node's component id.
+fn tarjan(n: usize, starts: &[usize], targets: &[(usize, Option<&str>)]) -> Vec<usize> {
     struct State<'a> {
-        edges: &'a [Vec<(usize, Option<String>)>],
+        starts: &'a [usize],
+        targets: &'a [(usize, Option<&'a str>)],
         index: Vec<Option<usize>>,
         low: Vec<usize>,
         on_stack: Vec<bool>,
@@ -1724,7 +1994,7 @@ fn tarjan(edges: &[Vec<(usize, Option<String>)>]) -> Vec<usize> {
         s.next += 1;
         s.stack.push(v);
         s.on_stack[v] = true;
-        for &(w, _) in &s.edges[v] {
+        for &(w, _) in &s.targets[s.starts[v]..s.starts[v + 1]] {
             match s.index[w] {
                 None => {
                     visit(s, w);
@@ -1745,9 +2015,9 @@ fn tarjan(edges: &[Vec<(usize, Option<String>)>]) -> Vec<usize> {
             s.components += 1;
         }
     }
-    let n = edges.len();
     let mut s = State {
-        edges,
+        starts,
+        targets,
         index: vec![None; n],
         low: vec![0; n],
         on_stack: vec![false; n],
@@ -1762,34 +2032,4 @@ fn tarjan(edges: &[Vec<(usize, Option<String>)>]) -> Vec<usize> {
         }
     }
     s.component
-}
-
-/// The paragraph that says what a field's trait method does: stream an
-/// async list's items, subscribe (with or without a per-event step), or
-/// resolve the field.
-fn method_doc(
-    t: &TypeDef,
-    f: &model::Field,
-    item: Option<&TypeRef>,
-    event: Option<&EventMethod>,
-    subscription: bool,
-) -> String {
-    if let Some(item) = item {
-        format!(
-            "Resolves `{}.{}: {}` as an async list: returns the stream of its items (`{item}`). With `@stream` the first `initialCount` items go in the initial result and each later one in its own payload as the stream produces it; otherwise the stream is collected into the list. An `Err` item ends the list with that field error.",
-            t.name, f.name, f.ty
-        )
-    } else if let Some(e) = event {
-        format!(
-            "Subscribes to `{}.{}: {}`: returns the stream of its source events (`{}`), each mapped to the field's value by [`{}`](Self::{}) and executed against the subscription's selection set (an `Err` item ends the subscription with that error).",
-            t.name, f.name, f.ty, e.ty, e.rust, e.rust
-        )
-    } else if subscription {
-        format!(
-            "Subscribes to `{}.{}: {}`: returns the stream of its events, each executed against the subscription's selection set (an `Err` item ends the subscription with that error).",
-            t.name, f.name, f.ty
-        )
-    } else {
-        format!("Resolves `{}.{}: {}`.", t.name, f.name, f.ty)
-    }
 }

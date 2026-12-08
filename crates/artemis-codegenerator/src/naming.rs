@@ -10,7 +10,12 @@
 //! [`rust_type_ident`]), and a [`Namer`] gives names that collide after
 //! conversion distinct, deterministic suffixes.
 
-use std::collections::HashSet;
+use std::fmt::Write as _;
+
+use artemis_parser::CompactStr;
+
+use crate::arena::{StrArena, Sym};
+use crate::hash::{FxBuildHasher, FxHashSet};
 
 /// Keywords that cannot be raw identifiers; they get a trailing `_`.
 const NOT_RAW: &[&str] = &["self", "Self", "super", "crate"];
@@ -141,18 +146,24 @@ fn for_each_word(name: &str, mut emit: impl FnMut(&str)) {
     }
 }
 
-/// `UpperCamelCase` for types and enum variants.
-///
-/// ```
-/// use artemis_codegenerator::naming::pascal_case;
-/// assert_eq!(pascal_case("Product"), "Product");
-/// assert_eq!(pascal_case("user_profile"), "UserProfile");
-/// assert_eq!(pascal_case("IN_STOCK"), "InStock");
-/// assert_eq!(pascal_case("HTTPStatus"), "HttpStatus");
-/// assert_eq!(pascal_case("Domain0Entity"), "Domain0Entity");
-/// ```
-pub fn pascal_case(name: &str) -> String {
-    let mut out = String::with_capacity(name.len());
+/// Write `pascal_case(name)` into `out` (appending to `out`).
+pub(crate) fn push_pascal_case(name: &str, out: &mut String) {
+    let bytes = name.as_bytes();
+    // Fast path: non-empty ASCII alphanumeric starting with an uppercase letter
+    // with no consecutive uppercase letters (e.g. `Product`, `Domain123Entity`)
+    // is already in exact `PascalCase`.
+    if let Some(&first) = bytes.first()
+        && first.is_ascii_uppercase()
+        && bytes[1..].iter().all(u8::is_ascii_alphanumeric)
+        && !bytes
+            .windows(2)
+            .any(|w| w[0].is_ascii_uppercase() && w[1].is_ascii_uppercase())
+    {
+        out.push_str(name);
+        return;
+    }
+    let start = out.len();
+    out.reserve(name.len());
     for_each_word(name, |word| {
         if word.is_ascii() {
             let bytes = word.as_bytes();
@@ -170,12 +181,62 @@ pub fn pascal_case(name: &str) -> String {
             }
         }
     });
-    if out.is_empty() {
+    if out.len() == start {
         out.push_str("Value");
-    } else if out.as_bytes()[0].is_ascii_digit() {
-        out.insert(0, 'N');
+    } else if out.as_bytes()[start].is_ascii_digit() {
+        out.insert(start, 'N');
     }
+}
+
+/// `UpperCamelCase` for types and enum variants.
+///
+/// ```
+/// use artemis_codegenerator::naming::pascal_case;
+/// assert_eq!(pascal_case("Product"), "Product");
+/// assert_eq!(pascal_case("user_profile"), "UserProfile");
+/// assert_eq!(pascal_case("IN_STOCK"), "InStock");
+/// assert_eq!(pascal_case("HTTPStatus"), "HttpStatus");
+/// assert_eq!(pascal_case("Domain0Entity"), "Domain0Entity");
+/// ```
+pub fn pascal_case(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    push_pascal_case(name, &mut out);
     out
+}
+
+/// Write `snake_case(name)` into `out` (appending to `out`).
+pub(crate) fn push_snake_case(name: &str, out: &mut String) {
+    let bytes = name.as_bytes();
+    // Fast path: non-empty single-word lowercase ASCII identifier (e.g. `id`,
+    // `name`, `price`, `field0`) is already in exact `snake_case`.
+    if let Some(&first) = bytes.first()
+        && first.is_ascii_lowercase()
+        && bytes[1..]
+            .iter()
+            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    {
+        out.push_str(name);
+        return;
+    }
+    let start = out.len();
+    out.reserve(name.len() + 4);
+    for_each_word(name, |word| {
+        if out.len() > start {
+            out.push('_');
+        }
+        if word.is_ascii() {
+            for &b in word.as_bytes() {
+                out.push(b.to_ascii_lowercase() as char);
+            }
+        } else {
+            out.extend(word.chars().flat_map(char::to_lowercase));
+        }
+    });
+    if out.len() == start {
+        out.push_str("value");
+    } else if out.as_bytes()[start].is_ascii_digit() {
+        out.insert(start, '_');
+    }
 }
 
 /// `snake_case` for fields, arguments and methods. Leading underscores are
@@ -192,24 +253,24 @@ pub fn pascal_case(name: &str) -> String {
 /// ```
 pub fn snake_case(name: &str) -> String {
     let mut out = String::with_capacity(name.len() + 4);
-    for_each_word(name, |word| {
-        if !out.is_empty() {
-            out.push('_');
-        }
-        if word.is_ascii() {
-            for &b in word.as_bytes() {
-                out.push(b.to_ascii_lowercase() as char);
-            }
-        } else {
-            out.extend(word.chars().flat_map(char::to_lowercase));
-        }
-    });
-    if out.is_empty() {
-        "value".clone_into(&mut out);
-    } else if out.as_bytes()[0].is_ascii_digit() {
-        out.insert(0, '_');
-    }
+    push_snake_case(name, &mut out);
     out
+}
+
+/// Escape `buf` in place as a field, argument or method identifier.
+pub(crate) fn escape_field_ident_in_place(buf: &mut String) {
+    if NOT_RAW.contains(&buf.as_str()) {
+        buf.push('_');
+    } else if is_keyword(buf.as_str()) {
+        buf.insert_str(0, "r#");
+    }
+}
+
+/// Escape `buf` in place as a type or variant identifier.
+pub(crate) fn escape_type_ident_in_place(buf: &mut String) {
+    if NOT_RAW.contains(&buf.as_str()) || is_keyword(buf.as_str()) {
+        buf.push('_');
+    }
 }
 
 /// A snake-case name as a usable field, argument or method identifier:
@@ -264,7 +325,7 @@ pub fn rust_type_ident(pascal: &str) -> String {
 /// ```
 #[derive(Debug, Clone)]
 pub struct Namer {
-    taken: HashSet<String>,
+    taken: FxHashSet<CompactStr>,
     separator: &'static str,
 }
 
@@ -278,7 +339,7 @@ impl Namer {
     /// ```
     pub fn pascal() -> Self {
         Self {
-            taken: HashSet::new(),
+            taken: FxHashSet::default(),
             separator: "",
         }
     }
@@ -292,7 +353,21 @@ impl Namer {
     /// ```
     pub fn snake() -> Self {
         Self {
-            taken: HashSet::new(),
+            taken: FxHashSet::default(),
+            separator: "_",
+        }
+    }
+
+    pub(crate) fn pascal_with_capacity(cap: usize) -> Self {
+        Self {
+            taken: FxHashSet::with_capacity_and_hasher(cap, FxBuildHasher::default()),
+            separator: "",
+        }
+    }
+
+    pub(crate) fn snake_with_capacity(cap: usize) -> Self {
+        Self {
+            taken: FxHashSet::with_capacity_and_hasher(cap, FxBuildHasher::default()),
             separator: "_",
         }
     }
@@ -306,7 +381,7 @@ impl Namer {
     /// assert_eq!(types.claim("Resolvers"), "Resolvers2");
     /// ```
     pub fn reserve(&mut self, name: &str) {
-        self.taken.insert(strip_raw(name).to_owned());
+        self.taken.insert(CompactStr::new(strip_raw(name)));
     }
 
     /// Is `name` taken?
@@ -330,18 +405,180 @@ impl Namer {
     /// assert_eq!(fields.claim("foo_bar"), "foo_bar_3");
     /// ```
     pub fn claim(&mut self, name: &str) -> String {
+        String::from(self.claim_compact(name))
+    }
+
+    /// Like [`claim`](Self::claim), returning a [`Sym`] interned in `arena`.
+    pub(crate) fn claim_sym(&mut self, name: &str, arena: &mut StrArena) -> Sym {
         let base = strip_raw(name);
-        if self.taken.insert(base.to_owned()) {
-            return name.to_owned();
+        if self.taken.insert(CompactStr::new(base)) {
+            return arena.push(name);
         }
         let stem = base.trim_end_matches('_');
-        for n in 2.. {
-            let candidate = format!("{stem}{}{n}", self.separator);
-            if self.taken.insert(candidate.clone()) {
-                return candidate;
+        let mut candidate = String::with_capacity(stem.len() + self.separator.len() + 4);
+        for n in 2u32.. {
+            candidate.clear();
+            candidate.push_str(stem);
+            candidate.push_str(self.separator);
+            let _ = write!(candidate, "{n}");
+            if self.taken.insert(CompactStr::new(&candidate)) {
+                return arena.push(&candidate);
             }
         }
         unreachable!("an unbounded range always yields a free name")
+    }
+
+    /// Like [`claim`](Self::claim), returning a [`CompactStr`] with zero heap
+    /// allocation for identifiers up to 22 bytes.
+    pub(crate) fn claim_compact(&mut self, name: &str) -> CompactStr {
+        let base = strip_raw(name);
+        if self.taken.insert(CompactStr::new(base)) {
+            return CompactStr::new(name);
+        }
+        let stem = base.trim_end_matches('_');
+        let mut candidate = String::with_capacity(stem.len() + self.separator.len() + 4);
+        for n in 2u32.. {
+            candidate.clear();
+            candidate.push_str(stem);
+            candidate.push_str(self.separator);
+            let _ = write!(candidate, "{n}");
+            if self.taken.insert(CompactStr::new(&candidate)) {
+                return CompactStr::new(&candidate);
+            }
+        }
+        unreachable!("an unbounded range always yields a free name")
+    }
+}
+
+/// Inline-first namer for per-item namespaces (struct fields, enum variants,
+/// method lists, argument structs): stores 8-byte [`Sym`]s in a stack array
+/// and writes claimed strings straight into a [`StrArena`], avoiding both
+/// per-struct `HashSet` allocations and `CompactStr` UTF-8 re-validation.
+pub(crate) struct LocalNamer {
+    taken: LocalTaken,
+    separator: &'static str,
+}
+
+const LOCAL_INLINE_CAP: usize = 16;
+
+enum LocalTaken {
+    Inline {
+        items: [Sym; LOCAL_INLINE_CAP],
+        len: usize,
+    },
+    Set(FxHashSet<CompactStr>),
+}
+
+impl LocalTaken {
+    const fn new() -> Self {
+        Self::Inline {
+            items: [Sym::EMPTY; LOCAL_INLINE_CAP],
+            len: 0,
+        }
+    }
+
+    /// Insert `base` (un-rawed) if absent; if inserted, pushes `full` into
+    /// `arena` and returns `Some(full_sym)`.
+    fn try_insert(&mut self, full: &str, base: &str, arena: &mut StrArena) -> Option<Sym> {
+        match self {
+            Self::Inline { items, len } => {
+                if items[..*len].iter().any(|&s| arena.get(s) == base) {
+                    return None;
+                }
+                let full_sym = arena.push(full);
+                let base_sym = if full.len() == base.len() {
+                    full_sym
+                } else {
+                    // `full` is `"r#" + base`
+                    full_sym.strip_prefix_bytes(2)
+                };
+                if *len < LOCAL_INLINE_CAP {
+                    items[*len] = base_sym;
+                    *len += 1;
+                } else {
+                    let mut set = FxHashSet::with_capacity_and_hasher(
+                        LOCAL_INLINE_CAP * 2,
+                        FxBuildHasher::default(),
+                    );
+                    for &sym in &items[..*len] {
+                        set.insert(CompactStr::new(arena.get(sym)));
+                    }
+                    set.insert(CompactStr::new(base));
+                    *self = Self::Set(set);
+                }
+                Some(full_sym)
+            }
+            Self::Set(set) => {
+                if set.contains(base) {
+                    return None;
+                }
+                set.insert(CompactStr::new(base));
+                Some(arena.push(full))
+            }
+        }
+    }
+}
+
+impl LocalNamer {
+    pub(crate) const fn pascal() -> Self {
+        Self {
+            taken: LocalTaken::new(),
+            separator: "",
+        }
+    }
+
+    pub(crate) const fn snake() -> Self {
+        Self {
+            taken: LocalTaken::new(),
+            separator: "_",
+        }
+    }
+
+    pub(crate) fn claim(&mut self, name: &str, arena: &mut StrArena) -> Sym {
+        let base = strip_raw(name);
+        if let Some(sym) = self.taken.try_insert(name, base, arena) {
+            return sym;
+        }
+        let stem = base.trim_end_matches('_');
+        let mut candidate = String::with_capacity(stem.len() + self.separator.len() + 4);
+        for n in 2u32.. {
+            candidate.clear();
+            candidate.push_str(stem);
+            candidate.push_str(self.separator);
+            let _ = write!(candidate, "{n}");
+            if let Some(sym) = self.taken.try_insert(&candidate, &candidate, arena) {
+                return sym;
+            }
+        }
+        unreachable!("an unbounded range always yields a free name")
+    }
+
+    /// Convert a GraphQL field/argument/method name to an escaped, unique
+    /// Rust identifier using `scratch` to avoid temporary `String` allocations.
+    pub(crate) fn claim_field(
+        &mut self,
+        graphql_name: &str,
+        scratch: &mut String,
+        arena: &mut StrArena,
+    ) -> Sym {
+        scratch.clear();
+        push_snake_case(graphql_name, scratch);
+        escape_field_ident_in_place(scratch);
+        self.claim(scratch, arena)
+    }
+
+    /// Convert a GraphQL enum value / `oneOf` variant name to an escaped,
+    /// unique Rust identifier using `scratch`.
+    pub(crate) fn claim_variant(
+        &mut self,
+        graphql_name: &str,
+        scratch: &mut String,
+        arena: &mut StrArena,
+    ) -> Sym {
+        scratch.clear();
+        push_pascal_case(graphql_name, scratch);
+        escape_type_ident_in_place(scratch);
+        self.claim(scratch, arena)
     }
 }
 
@@ -384,7 +621,8 @@ pub(crate) enum RenameConflict {
 pub(crate) fn decide_type_names(
     namer: &mut Namer,
     types: &[TypeName<'_>],
-) -> Result<Vec<String>, Vec<(usize, RenameConflict)>> {
+    arena: &mut StrArena,
+) -> Result<Vec<Sym>, Vec<(usize, RenameConflict)>> {
     let want = |j: usize| types[j].rename.unwrap_or(types[j].generated);
     let mut conflicts = Vec::new();
     for (i, t) in types.iter().enumerate() {
@@ -415,8 +653,8 @@ pub(crate) fn decide_type_names(
     Ok(types
         .iter()
         .map(|t| match t.rename {
-            Some(rename) => rename.to_owned(),
-            None => namer.claim(t.generated),
+            Some(rename) => arena.push(rename),
+            None => namer.claim_sym(t.generated, arena),
         })
         .collect())
 }
