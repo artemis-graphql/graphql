@@ -1063,3 +1063,187 @@ async fn load_prime_overwrite_clear_load_resolves_both_waiters_when_chunked() {
     assert_eq!(f2.await.unwrap().as_deref(), Some("val-5"));
     assert_eq!(f3.await.unwrap().as_deref(), Some("val-6"));
 }
+
+#[tokio::test]
+async fn registry_spills_past_inline_limits_and_dispatches_concurrently() {
+    struct SharedBarrierLoader {
+        id: u64,
+        barrier: Arc<Barrier>,
+    }
+
+    impl BatchLoader<u64> for SharedBarrierLoader {
+        type Value = u64;
+        type Error = ();
+
+        async fn load(&self, keys: &[u64]) -> Result<HashMap<u64, u64>, ()> {
+            self.barrier.wait().await;
+            Ok(keys.iter().map(|&k| (k, k + self.id * 1_000)).collect())
+        }
+    }
+
+    // 10 loaders (exceeds SMALL_REGISTRY_LIMIT = 8) and 6 pending loaders
+    // concurrently (exceeds INLINE_JOIN_CAP = 4).
+    let barrier = Arc::new(Barrier::new(6));
+    let mut registry = LoaderRegistry::new();
+    registry.register(DataLoader::new(RecordingLoader::default()));
+    for i in 0..9u64 {
+        registry.register_named(
+            format!("loader-{i}"),
+            DataLoader::new(SharedBarrierLoader {
+                id: i,
+                barrier: Arc::clone(&barrier),
+            }),
+        );
+    }
+    assert_eq!(registry.len(), 10);
+
+    // Replacing a named loader after crossing SMALL_REGISTRY_LIMIT updates it in place.
+    registry.register_named(
+        "loader-0",
+        DataLoader::new(SharedBarrierLoader {
+            id: 99,
+            barrier: Arc::clone(&barrier),
+        }),
+    );
+    assert_eq!(registry.len(), 10);
+    assert!(registry.get::<u64, RecordingLoader>().is_some());
+
+    let mut futs = Vec::new();
+    for i in 0..6u64 {
+        let loader = registry
+            .get_named::<u64, SharedBarrierLoader>(&format!("loader-{i}"))
+            .unwrap();
+        futs.push((i, loader.load(i + 1)));
+    }
+
+    assert_eq!(registry.dispatch_all().await, 6);
+    for (i, fut) in futs {
+        let expected_id = if i == 0 { 99 } else { i };
+        assert_eq!(fut.await.unwrap(), Some((i + 1) + expected_id * 1_000));
+    }
+}
+
+#[tokio::test]
+async fn chunked_dispatch_multi_group_concurrent_barrier_and_mid_group_pending() {
+    struct MultiGroupBarrierLoader {
+        barrier: Arc<Barrier>,
+    }
+
+    impl BatchLoader<u64> for MultiGroupBarrierLoader {
+        type Value = u64;
+        type Error = &'static str;
+
+        async fn load(&self, keys: &[u64]) -> Result<HashMap<u64, u64>, &'static str> {
+            self.barrier.wait().await;
+            Ok(keys.iter().map(|&k| (k, k * 3)).collect())
+        }
+    }
+
+    struct MixedGroupLoader {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    impl BatchLoader<u64> for MixedGroupLoader {
+        type Value = u64;
+        type Error = &'static str;
+
+        fn load(
+            &self,
+            keys: &[u64],
+        ) -> impl Future<Output = Result<HashMap<u64, u64>, &'static str>> + Send {
+            let map: HashMap<u64, u64> = keys.iter().map(|&k| (k, k * 10)).collect();
+            let is_pending = keys.contains(&10);
+            let is_err = keys.contains(&12);
+            let entered = Arc::clone(&self.entered);
+            let release = Arc::clone(&self.release);
+            async move {
+                if is_err {
+                    return Err("chunk 6 failed");
+                }
+                if is_pending {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+                Ok(map)
+            }
+        }
+    }
+
+    // 10 chunks across 3 groups (4 + 4 + 2) must all run concurrently.
+    let loader = DataLoader::with_config(
+        MultiGroupBarrierLoader {
+            barrier: Arc::new(Barrier::new(10)),
+        },
+        LoaderConfig::new().with_max_batch_size(2),
+    );
+    let futs: Vec<_> = (0..20u64).map(|k| loader.load(k)).collect();
+    assert_eq!(loader.dispatch().await, 20);
+    for (k, fut) in futs.into_iter().enumerate() {
+        assert_eq!(fut.await.unwrap(), Some((k as u64) * 3));
+    }
+
+    // Group 0 (chunks 0..4) finishes synchronously, group 1 chunk 5 yields Pending,
+    // group 1 chunk 6 returns Err: group 0 prefix must flush immediately while chunk 5 waits.
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let loader = DataLoader::with_config(
+        MixedGroupLoader {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        },
+        LoaderConfig::new().with_max_batch_size(2),
+    );
+
+    let futs: Vec<_> = (0..16u64).map(|k| loader.load(k)).collect();
+    let dispatch_task = {
+        let loader = loader.clone();
+        tokio::spawn(async move { loader.dispatch().await })
+    };
+
+    entered.notified().await;
+    // Group 0 (keys 0..8) and chunk 4 (keys 8..10) must already be readable.
+    let mut futs = futs.into_iter();
+    for k in 0..10u64 {
+        assert_eq!(futs.next().unwrap().await.unwrap(), Some(k * 10));
+    }
+
+    release.notify_one();
+    assert_eq!(dispatch_task.await.unwrap(), 16);
+    // Chunk 5 (keys 10..12) succeeds after release, chunk 6 (keys 12..14) errors, chunk 7 succeeds.
+    assert_eq!(futs.next().unwrap().await.unwrap(), Some(100));
+    assert_eq!(futs.next().unwrap().await.unwrap(), Some(110));
+    assert_eq!(futs.next().unwrap().await, Err("chunk 6 failed"));
+    assert_eq!(futs.next().unwrap().await, Err("chunk 6 failed"));
+    assert_eq!(futs.next().unwrap().await.unwrap(), Some(140));
+    assert_eq!(futs.next().unwrap().await.unwrap(), Some(150));
+}
+
+#[tokio::test]
+async fn prime_clear_overwrite_slot_reuse_preserves_values() {
+    let loader = DataLoader::new(RecordingLoader::default());
+    for round in 0..5u64 {
+        assert!(loader.prime(1, format!("v1-{round}")));
+        assert!(loader.prime_none(2));
+        assert_eq!(
+            loader.load(1).await.unwrap().as_deref(),
+            Some(format!("v1-{round}").as_str())
+        );
+        assert_eq!(loader.load(2).await.unwrap(), None);
+
+        loader.prime_overwrite(1, format!("ov1-{round}"));
+        loader.prime_overwrite(2, format!("ov2-{round}"));
+        assert_eq!(
+            loader.load(1).await.unwrap().as_deref(),
+            Some(format!("ov1-{round}").as_str())
+        );
+        assert_eq!(
+            loader.load(2).await.unwrap().as_deref(),
+            Some(format!("ov2-{round}").as_str())
+        );
+
+        loader.clear(&1);
+        loader.clear(&2);
+        assert_eq!(loader.cache_len(), 0);
+    }
+}
