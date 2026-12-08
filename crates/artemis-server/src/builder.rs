@@ -8,7 +8,7 @@ use std::future::Future;
 use std::hash::Hash;
 use std::marker::PhantomData;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use artemis_core::incremental::ListStreamResolver;
 use artemis_core::{
@@ -45,10 +45,10 @@ use crate::pipeline::{
 use crate::registration::Registration;
 use crate::resolver::{AsyncFn, PropertyResolver, SyncFn, TryAsyncFn};
 use crate::scalar::FnScalar;
-use crate::sdl::{Kind, SchemaIndex, SdlSource, read_path};
-use crate::server::{FederationInfo, INST_STRIPES, Server, ServerInner};
+use crate::sdl::{FnvBuildHasher, Kind, SchemaIndex, SdlSource, read_path};
+use crate::server::{BuiltSchema, FederationInfo, INST_STRIPES, Server, ServerInner};
 use crate::subscription::{
-    IntoEvent, ListStreamAsyncFn, ListStreamFn, SubscribeAsyncFn, SubscribeFn,
+    IntoEvent, ListStreamAsyncFn, ListStreamFn, SubscribeAsyncFn, SubscribeFn, TrySubscribeAsyncFn,
 };
 
 /// Whether the server builds a federation subgraph.
@@ -146,15 +146,24 @@ impl Target {
     }
 }
 
+type FastHashMap<K, V> = HashMap<K, V, FnvBuildHasher>;
+type FastHashSet<K> = HashSet<K, FnvBuildHasher>;
+
 type MakeResolver = Box<dyn FnOnce(&Arc<Shared>) -> Arc<dyn FieldResolver>>;
 type MakeListStream = Box<dyn FnOnce(&Arc<Shared>) -> Arc<dyn ListStreamResolver>>;
 
 /// How a field registration's resolver is made.
 enum Make {
     Field(MakeResolver),
+    FieldReady(Arc<dyn FieldResolver>),
     ListStream(MakeListStream),
+    ListStreamReady(Arc<dyn ListStreamResolver>),
 }
 type MakeSubscriber = Box<dyn FnOnce(&Arc<Shared>) -> Arc<dyn SubscriptionResolver>>;
+enum SubscriberMake {
+    Factory(MakeSubscriber),
+    Ready(Arc<dyn SubscriptionResolver>),
+}
 type InstallScalar = Box<dyn FnOnce(&Arc<Shared>, SchemaBuilder) -> SchemaBuilder>;
 type InstallTypeResolver = Box<dyn FnOnce(&mut ResolverRegistry)>;
 
@@ -182,12 +191,33 @@ struct FieldRegistration {
 struct SubscriberRegistration {
     target: Target,
     field: String,
-    make: MakeSubscriber,
+    make: SubscriberMake,
+}
+
+enum EntityMake {
+    Ready(Arc<dyn EntityResolver>),
+    Factory(Box<dyn EntityFactory>),
+}
+
+impl EntityMake {
+    fn loader(&self) -> Option<(LoaderLookup<'_>, LoaderType)> {
+        match self {
+            Self::Ready(_) => None,
+            Self::Factory(f) => f.loader(),
+        }
+    }
+
+    fn make(self, shared: &Arc<Shared>) -> Arc<dyn EntityResolver> {
+        match self {
+            Self::Ready(r) => r,
+            Self::Factory(f) => f.make(shared),
+        }
+    }
 }
 
 struct EntityRegistration {
     type_name: String,
-    make: Box<dyn EntityFactory>,
+    make: EntityMake,
 }
 
 /// Creates an entity resolver once the error policy is known, and says
@@ -332,9 +362,8 @@ impl ServerBuilder {
     /// Add an SDL document. Call it several times for multi-file schemas;
     /// all documents are merged (types may be extended across documents).
     pub fn sdl(mut self, sdl: impl Into<String>) -> Self {
-        let name = format!("sdl #{}", self.sources.len() + 1);
         self.sources.push(SchemaInput::Sdl(SdlSource {
-            name,
+            name: None,
             text: sdl.into(),
         }));
         self
@@ -343,7 +372,7 @@ impl ServerBuilder {
     /// Add an SDL document with a name used in diagnostics.
     pub fn sdl_named(mut self, name: impl Into<String>, sdl: impl Into<String>) -> Self {
         self.sources.push(SchemaInput::Sdl(SdlSource {
-            name: name.into(),
+            name: Some(name.into()),
             text: sdl.into(),
         }));
         self
@@ -581,17 +610,18 @@ impl ServerBuilder {
     /// Register any `artemis-core` [`ListStreamResolver`] for the list
     /// field `type_name.field_name` (the escape hatch).
     pub fn list_stream_resolver(
-        self,
+        mut self,
         type_name: impl Into<String>,
         field_name: impl Into<String>,
         resolver: impl ListStreamResolver + 'static,
     ) -> Self {
-        let resolver: Arc<dyn ListStreamResolver> = Arc::new(resolver);
-        self.push_list_stream(
-            Target::Type(type_name.into()),
-            field_name,
-            Box::new(move |_| resolver),
-        )
+        self.fields.push(FieldRegistration {
+            target: Target::Type(type_name.into()),
+            field: field_name.into(),
+            kind: FieldKind::ListStream,
+            make: Make::ListStreamReady(Arc::new(resolver)),
+        });
+        self
     }
 
     /// Register a synchronous resolver for `type_name.field_name`.
@@ -691,17 +721,18 @@ impl ServerBuilder {
     /// `type_name.field_name` (the escape hatch for resolvers that borrow
     /// from the context across an await).
     pub fn field_resolver(
-        self,
+        mut self,
         type_name: impl Into<String>,
         field_name: impl Into<String>,
         resolver: impl FieldResolver + 'static,
     ) -> Self {
-        let resolver: Arc<dyn FieldResolver> = Arc::new(resolver);
-        self.push_field(
-            Target::Type(type_name.into()),
-            field_name,
-            Box::new(move |_| resolver),
-        )
+        self.fields.push(FieldRegistration {
+            target: Target::Type(type_name.into()),
+            field: field_name.into(),
+            kind: FieldKind::Resolver,
+            make: Make::FieldReady(Arc::new(resolver)),
+        });
+        self
     }
 
     /// Register a synchronous resolver on the query root type (whatever it
@@ -855,7 +886,7 @@ impl ServerBuilder {
         self.subscribers.push(SubscriberRegistration {
             target,
             field: field.into(),
-            make,
+            make: SubscriberMake::Factory(make),
         });
         self
     }
@@ -960,32 +991,34 @@ impl ServerBuilder {
         S::Item: IntoEvent,
         E: Into<Error> + 'static,
     {
-        self.subscription_async(field_name, move |ctx| {
-            let fut = f(ctx);
-            async move {
-                match fut {
-                    Ok(fut) => fut.await.map_err(Into::into),
-                    Err(e) => Err(e),
-                }
-            }
-        })
+        self.push_subscriber(
+            Target::Root(OperationType::Subscription),
+            field_name,
+            Box::new(move |shared| {
+                Arc::new(TrySubscribeAsyncFn {
+                    f,
+                    shared: Arc::clone(shared),
+                    _stream: PhantomData,
+                })
+            }),
+        )
     }
 
     /// Register any `artemis-core` [`SubscriptionResolver`] for
     /// `type_name.field_name`, which must be a root subscription field (the
     /// escape hatch, like [`field_resolver`](Self::field_resolver)).
     pub fn subscription_resolver(
-        self,
+        mut self,
         type_name: impl Into<String>,
         field_name: impl Into<String>,
         resolver: impl SubscriptionResolver + 'static,
     ) -> Self {
-        let resolver: Arc<dyn SubscriptionResolver> = Arc::new(resolver);
-        self.push_subscriber(
-            Target::Type(type_name.into()),
-            field_name,
-            Box::new(move |_| resolver),
-        )
+        self.subscribers.push(SubscriberRegistration {
+            target: Target::Type(type_name.into()),
+            field: field_name.into(),
+            make: SubscriberMake::Ready(Arc::new(resolver)),
+        });
+        self
     }
 
     /// Register the optional per-event step of root subscription field
@@ -1147,7 +1180,7 @@ impl ServerBuilder {
     fn push_entity(mut self, type_name: impl Into<String>, make: Box<dyn EntityFactory>) -> Self {
         self.entities.push(EntityRegistration {
             type_name: type_name.into(),
-            make,
+            make: EntityMake::Factory(make),
         });
         self
     }
@@ -1164,12 +1197,15 @@ impl ServerBuilder {
     /// type `type_name`; it receives every representation of the type in a
     /// request as one batch.
     pub fn entity(
-        self,
+        mut self,
         type_name: impl Into<String>,
         resolver: impl EntityResolver + 'static,
     ) -> Self {
-        let resolver: Arc<dyn EntityResolver> = Arc::new(resolver);
-        self.push_plain_entity(type_name, move |_| resolver)
+        self.entities.push(EntityRegistration {
+            type_name: type_name.into(),
+            make: EntityMake::Ready(Arc::new(resolver)),
+        });
+        self
     }
 
     /// Register a synchronous per-representation entity resolver. Return
@@ -1321,8 +1357,14 @@ impl ServerBuilder {
     /// Resolve entity type `type_name` to its representation itself: for
     /// entities whose fields all come from the representation or from field
     /// resolvers on the type (which receive the representation as parent).
-    pub fn entity_from_representation(self, type_name: impl Into<String>) -> Self {
-        self.entity(type_name, RepresentationEntityResolver)
+    pub fn entity_from_representation(mut self, type_name: impl Into<String>) -> Self {
+        static REP_RESOLVER: OnceLock<Arc<dyn EntityResolver>> = OnceLock::new();
+        let resolver = REP_RESOLVER.get_or_init(|| Arc::new(RepresentationEntityResolver));
+        self.entities.push(EntityRegistration {
+            type_name: type_name.into(),
+            make: EntityMake::Ready(Arc::clone(resolver)),
+        });
+        self
     }
 
     // ------------------------------------------------------------------
@@ -1585,13 +1627,14 @@ impl ServerBuilder {
         // 1. Parse every SDL source (AST sources pass through directly); report every syntax error.
         let mut docs = Vec::with_capacity(self.sources.len());
         let mut syntax_ok = true;
-        for src in self.sources {
+        for (idx, src) in self.sources.into_iter().enumerate() {
             match src {
                 SchemaInput::Ast(doc) => docs.push(doc),
                 SchemaInput::Sdl(src) => match ast::parse_type_system(&src.text).into_result() {
                     Ok(doc) => docs.push(doc),
                     Err(errors) => {
                         syntax_ok = false;
+                        let name = src.name.unwrap_or_else(|| format!("sdl #{}", idx + 1));
                         for e in errors {
                             diags.push(
                                 Diagnostic::new(
@@ -1601,7 +1644,7 @@ impl ServerBuilder {
                                         e.message, e.location.line, e.location.column
                                     ),
                                 )
-                                .at(src.name.clone()),
+                                .at(name.clone()),
                             );
                         }
                     }
@@ -1668,28 +1711,34 @@ impl ServerBuilder {
         // verifying them allocates nothing unless a diagnostic is reported;
         // the ones that pass are moved out below.
         let mut keep = Vec::with_capacity(self.fields.len());
-        let mut seen: HashMap<(&str, &str), usize> = HashMap::with_capacity(self.fields.len());
+        let mut seen: FastHashMap<(&str, &str), bool> =
+            FastHashMap::with_capacity_and_hasher(self.fields.len(), FnvBuildHasher);
         for reg in &self.fields {
             let Some(type_name) = v.resolve_target(&reg.target, &reg.field) else {
                 keep.push(false);
                 continue;
             };
-            let count = {
-                let count = seen.entry((type_name, reg.field.as_str())).or_insert(0);
-                *count += 1;
-                *count
+            let first = match seen.entry((type_name, reg.field.as_str())) {
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(false);
+                    true
+                }
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    if !*e.get() {
+                        *e.get_mut() = true;
+                        v.diags.push(
+                            Diagnostic::new(
+                                DiagnosticCode::DuplicateResolver,
+                                "more than one resolver is registered for this field; register exactly one",
+                            )
+                            .at(format!("{type_name}.{}", reg.field)),
+                        );
+                    }
+                    false
+                }
             };
-            if count == 2 {
-                v.diags.push(
-                    Diagnostic::new(
-                        DiagnosticCode::DuplicateResolver,
-                        "more than one resolver is registered for this field; register exactly one",
-                    )
-                    .at(format!("{type_name}.{}", reg.field)),
-                );
-            }
             keep.push(
-                count == 1
+                first
                     && v.check_field(type_name, &reg.field)
                     && v.check_field_kind(type_name, &reg.field, reg.kind)
                     && (reg.kind != FieldKind::ListStream || v.check_list(type_name, &reg.field)),
@@ -1698,31 +1747,35 @@ impl ServerBuilder {
 
         // Subscribe resolvers: on root subscription fields only, one each.
         let mut keep_subscribers = Vec::with_capacity(self.subscribers.len());
-        let mut subscribed: HashMap<(&str, &str), usize> = HashMap::new();
+        let mut subscribed: FastHashMap<(&str, &str), bool> =
+            FastHashMap::with_capacity_and_hasher(self.subscribers.len(), FnvBuildHasher);
         for reg in &self.subscribers {
             let Some(type_name) = v.resolve_target(&reg.target, &reg.field) else {
                 keep_subscribers.push(false);
                 continue;
             };
-            let count = {
-                let count = subscribed
-                    .entry((type_name, reg.field.as_str()))
-                    .or_insert(0);
-                *count += 1;
-                *count
+            let first = match subscribed.entry((type_name, reg.field.as_str())) {
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(false);
+                    true
+                }
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    if !*e.get() {
+                        *e.get_mut() = true;
+                        v.diags.push(
+                            Diagnostic::new(
+                                DiagnosticCode::DuplicateResolver,
+                                "more than one subscribe resolver is registered for this field; register \
+                                 exactly one",
+                            )
+                            .at(format!("{type_name}.{}", reg.field)),
+                        );
+                    }
+                    false
+                }
             };
-            if count == 2 {
-                v.diags.push(
-                    Diagnostic::new(
-                        DiagnosticCode::DuplicateResolver,
-                        "more than one subscribe resolver is registered for this field; register \
-                         exactly one",
-                    )
-                    .at(format!("{type_name}.{}", reg.field)),
-                );
-            }
             keep_subscribers.push(
-                count == 1
+                first
                     && v.check_field(type_name, &reg.field)
                     && v.check_subscription_root(type_name, &reg.field),
             );
@@ -1750,7 +1803,8 @@ impl ServerBuilder {
             }
         }
 
-        let mut defaulted: HashSet<(&str, &str)> = HashSet::new();
+        let mut defaulted: FastHashSet<(&str, &str)> =
+            FastHashSet::with_capacity_and_hasher(self.defaults.len(), FnvBuildHasher);
         for (target, field) in &self.defaults {
             let Some(type_name) = v.resolve_target(target, field) else {
                 continue;
@@ -1785,90 +1839,64 @@ impl ServerBuilder {
         drop(defaulted);
         drop(seen);
         drop(subscribed);
-        let resolved_subscribers: Vec<_> = self
-            .subscribers
-            .into_iter()
-            .zip(keep_subscribers)
-            .filter(|(_, keep)| *keep)
-            .map(|(reg, _)| {
-                let type_name = match reg.target {
-                    Target::Type(t) => t,
-                    Target::Root(op) => index
-                        .root(op)
-                        .expect("a kept registration's root type exists")
-                        .to_owned(),
-                };
-                (type_name, reg.field, reg.make)
-            })
-            .collect();
-        let resolved_fields: Vec<_> = self
-            .fields
-            .into_iter()
-            .zip(keep)
-            .filter(|(_, keep)| *keep)
-            .map(|(reg, _)| {
-                let type_name = match reg.target {
-                    Target::Type(t) => t,
-                    Target::Root(op) => index
-                        .root(op)
-                        .expect("a kept registration's root type exists")
-                        .to_owned(),
-                };
-                (type_name, reg.field, reg.make)
-            })
-            .collect();
 
-        let mut seen_type_resolvers = HashSet::new();
-        let mut type_resolvers = Vec::new();
-        for (name, install) in self.type_resolvers {
-            if !seen_type_resolvers.insert(name.clone()) {
-                v.diags.push(
-                    Diagnostic::new(
-                        DiagnosticCode::DuplicateTypeResolver,
-                        "more than one type resolver is registered for this type",
-                    )
-                    .at(name),
-                );
-                continue;
-            }
-            if v.check_abstract(&name) {
-                type_resolvers.push(install);
+        let mut keep_type_resolvers = Vec::with_capacity(self.type_resolvers.len());
+        if !self.type_resolvers.is_empty() {
+            let mut seen_type_resolvers: FastHashSet<&str> =
+                FastHashSet::with_capacity_and_hasher(self.type_resolvers.len(), FnvBuildHasher);
+            for (name, _) in &self.type_resolvers {
+                if !seen_type_resolvers.insert(name.as_str()) {
+                    v.diags.push(
+                        Diagnostic::new(
+                            DiagnosticCode::DuplicateTypeResolver,
+                            "more than one type resolver is registered for this type",
+                        )
+                        .at(name.clone()),
+                    );
+                    keep_type_resolvers.push(false);
+                    continue;
+                }
+                keep_type_resolvers.push(v.check_abstract(name));
             }
         }
 
-        let mut seen_scalars = HashSet::new();
-        let mut scalars = Vec::new();
-        for (name, install) in self.scalars {
-            if !seen_scalars.insert(name.clone()) {
-                v.diags.push(
-                    Diagnostic::new(
-                        DiagnosticCode::DuplicateScalar,
-                        "more than one implementation is registered for this scalar",
-                    )
-                    .at(name),
-                );
-                continue;
+        let mut keep_scalars = Vec::with_capacity(self.scalars.len());
+        {
+            let mut seen_scalars: FastHashSet<&str> =
+                FastHashSet::with_capacity_and_hasher(self.scalars.len(), FnvBuildHasher);
+            for (name, _) in &self.scalars {
+                if !seen_scalars.insert(name.as_str()) {
+                    v.diags.push(
+                        Diagnostic::new(
+                            DiagnosticCode::DuplicateScalar,
+                            "more than one implementation is registered for this scalar",
+                        )
+                        .at(name.clone()),
+                    );
+                    keep_scalars.push(false);
+                    continue;
+                }
+                keep_scalars.push(v.check_scalar(name));
             }
-            if v.check_scalar(&name) {
-                scalars.push(install);
-            }
-        }
-        if schema_known && self.requirements.scalar_coercers {
-            v.check_scalars_implemented(&seen_scalars);
-        }
-
-        let mut seen_loaders: HashSet<&LoaderKey> = HashSet::new();
-        for factory in &self.loaders {
-            if !seen_loaders.insert(&factory.key) {
-                v.diags.push(Diagnostic::new(
-                    DiagnosticCode::DuplicateLoader,
-                    format!("dataloader {} is registered more than once", factory.key),
-                ));
+            if schema_known && self.requirements.scalar_coercers {
+                v.check_scalars_implemented(&seen_scalars);
             }
         }
 
-        let mut entities = Vec::new();
-        let mut seen_entities = HashSet::new();
+        if !self.loaders.is_empty() {
+            let mut seen_loaders: FastHashSet<&LoaderKey> =
+                FastHashSet::with_capacity_and_hasher(self.loaders.len(), FnvBuildHasher);
+            for factory in &self.loaders {
+                if !seen_loaders.insert(&factory.key) {
+                    v.diags.push(Diagnostic::new(
+                        DiagnosticCode::DuplicateLoader,
+                        format!("dataloader {} is registered more than once", factory.key),
+                    ));
+                }
+            }
+        }
+
+        let mut keep_entities = Vec::with_capacity(self.entities.len());
         // Entity registrations without federation fail whatever the schema
         // contains; with `Federation::Unknown` (an incomplete schema in
         // `Auto` mode) only their schema-independent checks run.
@@ -1883,15 +1911,18 @@ impl ServerBuilder {
                 ),
             ));
         } else {
-            for reg in self.entities {
-                if !seen_entities.insert(reg.type_name.clone()) {
+            let mut seen_entities: FastHashSet<&str> =
+                FastHashSet::with_capacity_and_hasher(self.entities.len(), FnvBuildHasher);
+            for reg in &self.entities {
+                if !seen_entities.insert(reg.type_name.as_str()) {
                     v.diags.push(
                         Diagnostic::new(
                             DiagnosticCode::DuplicateEntityResolver,
                             "more than one entity resolver is registered for this type",
                         )
-                        .at(reg.type_name),
+                        .at(reg.type_name.clone()),
                     );
+                    keep_entities.push(false);
                     continue;
                 }
                 if let Some((lookup, needed)) = reg.make.loader() {
@@ -1917,102 +1948,153 @@ impl ServerBuilder {
                         );
                     }
                 }
-                if v.check_entity(&reg.type_name) {
-                    entities.push((reg.type_name, reg.make));
-                }
+                keep_entities.push(v.check_entity(&reg.type_name));
             }
             if self.requirements.entity_resolvers {
                 v.check_entities_resolved(&seen_entities);
             }
         }
 
-        let mut seen_wirings = HashSet::new();
-        let mut wirings: Vec<(String, Arc<dyn DirectiveWiring>)> = Vec::new();
-        for (name, wiring) in self.directives {
-            if seen_wirings.insert(name.clone()) {
-                wirings.push((name, wiring));
-            } else {
-                v.diags.push(
-                    Diagnostic::new(
-                        DiagnosticCode::DuplicateDirectiveWiring,
-                        "more than one wiring is registered for this directive",
-                    )
-                    .at(format!("@{name}")),
-                );
+        let mut keep_wirings = Vec::with_capacity(self.directives.len());
+        if !self.directives.is_empty() {
+            let mut seen_wirings: FastHashSet<&str> =
+                FastHashSet::with_capacity_and_hasher(self.directives.len(), FnvBuildHasher);
+            for (name, _) in &self.directives {
+                if seen_wirings.insert(name.as_str()) {
+                    keep_wirings.push(true);
+                } else {
+                    keep_wirings.push(false);
+                    v.diags.push(
+                        Diagnostic::new(
+                            DiagnosticCode::DuplicateDirectiveWiring,
+                            "more than one wiring is registered for this directive",
+                        )
+                        .at(format!("@{name}")),
+                    );
+                }
             }
         }
 
-        let mut seen_app = HashSet::new();
-        for (id, name) in &self.app_types {
-            if !seen_app.insert(*id) {
-                v.diags.push(Diagnostic::new(
-                    DiagnosticCode::DuplicateAppData,
-                    format!("application data of type `{name}` is registered more than once"),
-                ));
+        if !self.app_types.is_empty() {
+            let mut seen_app: FastHashSet<TypeId> =
+                FastHashSet::with_capacity_and_hasher(self.app_types.len(), FnvBuildHasher);
+            for (id, name) in &self.app_types {
+                if !seen_app.insert(*id) {
+                    v.diags.push(Diagnostic::new(
+                        DiagnosticCode::DuplicateAppData,
+                        format!("application data of type `{name}` is registered more than once"),
+                    ));
+                }
             }
         }
-        let mut seen_mappers = HashSet::new();
         let mut mappers = Vec::with_capacity(self.mappers.len());
-        for (name, mapper) in self.mappers {
-            if seen_mappers.insert(mapper.type_id) {
-                mappers.push(mapper);
-            } else {
-                v.diags.push(Diagnostic::new(
-                    DiagnosticCode::DuplicateErrorMapper,
-                    format!("more than one error mapper is registered for `{name}`"),
-                ));
+        if !self.mappers.is_empty() {
+            let mut seen_mappers: FastHashSet<TypeId> =
+                FastHashSet::with_capacity_and_hasher(self.mappers.len(), FnvBuildHasher);
+            for (name, mapper) in self.mappers {
+                if seen_mappers.insert(mapper.type_id) {
+                    mappers.push(mapper);
+                } else {
+                    v.diags.push(Diagnostic::new(
+                        DiagnosticCode::DuplicateErrorMapper,
+                        format!("more than one error mapper is registered for `{name}`"),
+                    ));
+                }
             }
         }
 
         // 4. Build the executable schema with the valid registrations, so
         // schema errors are reported alongside registration errors.
-        let shared = Arc::new(Shared {
-            app: self.app,
-            policy: ErrorPolicy::new(mappers, self.expose_internal, self.internal_hook),
-            loaders: self.loaders,
-        });
+        let shared = Arc::new(Shared::new(
+            self.app,
+            ErrorPolicy::new(mappers, self.expose_internal, self.internal_hook),
+            self.loaders,
+        ));
         let mut registry = ResolverRegistry::new();
-        for (t, f, make) in resolved_fields {
-            match make {
+        for (reg, kept) in self.fields.into_iter().zip(keep) {
+            if !kept {
+                continue;
+            }
+            let type_name = match reg.target {
+                Target::Type(t) => t,
+                Target::Root(op) => index
+                    .root(op)
+                    .expect("a kept registration's root type exists")
+                    .to_owned(),
+            };
+            match reg.make {
                 Make::Field(make) => {
-                    registry.register_field_arc(t, f, make(&shared));
+                    registry.register_field_arc(type_name, reg.field, make(&shared));
+                }
+                Make::FieldReady(r) => {
+                    registry.register_field_arc(type_name, reg.field, r);
                 }
                 Make::ListStream(make) => {
-                    registry.register_list_stream_arc(t, f, make(&shared));
+                    registry.register_list_stream_arc(type_name, reg.field, make(&shared));
+                }
+                Make::ListStreamReady(r) => {
+                    registry.register_list_stream_arc(type_name, reg.field, r);
                 }
             }
         }
-        for (t, f, make) in resolved_subscribers {
-            registry.register_subscription_arc(t, f, make(&shared));
+        for (reg, kept) in self.subscribers.into_iter().zip(keep_subscribers) {
+            if !kept {
+                continue;
+            }
+            let type_name = match reg.target {
+                Target::Type(t) => t,
+                Target::Root(op) => index
+                    .root(op)
+                    .expect("a kept registration's root type exists")
+                    .to_owned(),
+            };
+            let resolver = match reg.make {
+                SubscriberMake::Factory(make) => make(&shared),
+                SubscriberMake::Ready(r) => r,
+            };
+            registry.register_subscription_arc(type_name, reg.field, resolver);
         }
-        for install in type_resolvers {
-            install(&mut registry);
+        for ((_, install), kept) in self.type_resolvers.into_iter().zip(keep_type_resolvers) {
+            if kept {
+                install(&mut registry);
+            }
         }
 
-        let mut built: Option<(Schema, Option<FederationInfo>)> = None;
+        // Release `SchemaIndex` before Step 4 allocates the executable `Schema`,
+        // keeping startup peak live heap lower. Only retain declared directive
+        // names when directive wirings actually need to check against them.
+        let declared_directives: Vec<String> = if self.directives.is_empty() {
+            Vec::new()
+        } else {
+            index.directive_definitions().map(str::to_owned).collect()
+        };
+        drop(index);
+
+        let mut built: Option<BuiltSchema> = None;
         if stage.builds_schema() {
             if stage == Stage::Linked {
                 let mut sb = SubgraphBuilder::new()
                     .add_transformed(transformed.expect("a linked subgraph has its transform"));
                 let scalar_shared = Arc::clone(&shared);
                 let incremental = self.incremental_delivery;
+                let scalars = self.scalars;
                 sb = sb.resolvers(registry).map_schema_builder(move |mut b| {
                     b = b.incremental_delivery(incremental);
-                    for install in scalars {
-                        b = install(&scalar_shared, b);
+                    for ((_, install), kept) in scalars.into_iter().zip(keep_scalars) {
+                        if kept {
+                            b = install(&scalar_shared, b);
+                        }
                     }
                     b
                 });
-                for (t, make) in entities {
-                    sb = sb.entity_resolver_arc(t, make.make(&shared));
+                for (reg, kept) in self.entities.into_iter().zip(keep_entities) {
+                    if kept {
+                        sb = sb.entity_resolver_arc(reg.type_name, reg.make.make(&shared));
+                    }
                 }
                 match sb.build() {
                     Ok(subgraph) => {
-                        let info = FederationInfo {
-                            sdl: subgraph.sdl().to_owned(),
-                            metadata: subgraph.metadata().clone(),
-                        };
-                        built = Some((subgraph.into_schema(), Some(info)));
+                        built = Some(BuiltSchema::Federated(subgraph));
                     }
                     Err(e) => push_federation_diags(&mut diags, e),
                 }
@@ -2021,15 +2103,17 @@ impl ServerBuilder {
                 for doc in docs {
                     sb = sb.add_ast_owned(doc);
                 }
-                for install in scalars {
-                    sb = install(&shared, sb);
+                for ((_, install), kept) in self.scalars.into_iter().zip(keep_scalars) {
+                    if kept {
+                        sb = install(&shared, sb);
+                    }
                 }
                 match sb
                     .resolvers(registry)
                     .incremental_delivery(self.incremental_delivery)
                     .build()
                 {
-                    Ok(schema) => built = Some((schema, None)),
+                    Ok(schema) => built = Some(BuiltSchema::Plain(schema)),
                     Err(e) => diags.extend(
                         e.errors
                             .into_iter()
@@ -2047,41 +2131,72 @@ impl ServerBuilder {
 
         // 5. Directive wiring: a name is only reported unknown when the
         // stage knows every directive the schema declares.
-        let knowledge = stage.directives();
-        let mut known_directives: HashSet<&str> = index
-            .directive_definitions
-            .iter()
-            .map(String::as_str)
-            .collect();
-        match (knowledge, &built) {
-            (DirectiveKnowledge::Schema, Some((schema, _))) => {
-                known_directives.extend(schema.directives().keys().map(String::as_str));
+        if !self.directives.is_empty() {
+            let knowledge = stage.directives();
+            let mut known_directives: FastHashSet<&str> = FastHashSet::with_hasher(FnvBuildHasher);
+            if knowledge != DirectiveKnowledge::Unknown {
+                known_directives.extend(declared_directives.iter().map(String::as_str));
+                match (knowledge, &built) {
+                    (DirectiveKnowledge::Schema, Some(built_schema)) => {
+                        known_directives.extend(
+                            built_schema
+                                .schema()
+                                .directives()
+                                .keys()
+                                .map(String::as_str),
+                        );
+                    }
+                    (DirectiveKnowledge::Declared, _) => {
+                        known_directives.extend(BUILTIN_DIRECTIVES);
+                    }
+                    _ => {}
+                }
             }
-            (DirectiveKnowledge::Declared, _) => known_directives.extend(BUILTIN_DIRECTIVES),
-            _ => {}
-        }
-        let mut valid_wirings = Vec::new();
-        for (name, wiring) in wirings {
-            if knowledge != DirectiveKnowledge::Unknown && !known_directives.contains(name.as_str())
+            let mut valid_wirings = Vec::new();
+            for ((name, wiring), kept) in self.directives.into_iter().zip(keep_wirings) {
+                if !kept {
+                    continue;
+                }
+                if knowledge != DirectiveKnowledge::Unknown
+                    && !known_directives.contains(name.as_str())
+                {
+                    diags.push(
+                        Diagnostic::new(
+                            DiagnosticCode::UnknownDirective,
+                            format!(
+                                "the schema does not declare this directive.{}",
+                                hint(&name, known_directives.iter().copied())
+                            ),
+                        )
+                        .at(format!("@{name}")),
+                    );
+                } else {
+                    valid_wirings.push((name, wiring));
+                }
+            }
+            if !valid_wirings.is_empty()
+                && let Some(built_schema) = built.take()
             {
-                diags.push(
-                    Diagnostic::new(
-                        DiagnosticCode::UnknownDirective,
-                        format!(
-                            "the schema does not declare this directive.{}",
-                            hint(&name, known_directives.iter().copied())
-                        ),
-                    )
-                    .at(format!("@{name}")),
-                );
-            } else {
-                valid_wirings.push((name, wiring));
+                let mut built_schema = match built_schema {
+                    BuiltSchema::Federated(subgraph) => {
+                        let info = FederationInfo {
+                            sdl: subgraph.sdl().to_owned(),
+                            metadata: subgraph.metadata().clone(),
+                        };
+                        BuiltSchema::FederatedWired {
+                            schema: subgraph.into_schema(),
+                            info: Box::new(info),
+                        }
+                    }
+                    other => other,
+                };
+                let schema_mut = match &mut built_schema {
+                    BuiltSchema::Plain(s) | BuiltSchema::FederatedWired { schema: s, .. } => s,
+                    BuiltSchema::Federated(_) => unreachable!(),
+                };
+                apply_wirings(schema_mut, federated, &valid_wirings, &mut diags);
+                built = Some(built_schema);
             }
-        }
-        if let Some((schema, _)) = &mut built
-            && !valid_wirings.is_empty()
-        {
-            apply_wirings(schema, federated, &valid_wirings, &mut diags);
         }
 
         // 6. Persisted operations configuration (`decide_persisted`,
@@ -2141,7 +2256,7 @@ impl ServerBuilder {
         if !diags.is_empty() {
             return Err(BuildError { diagnostics: diags });
         }
-        let (schema, federation) = built.expect("schema built when there are no diagnostics");
+        let built = built.expect("schema built when there are no diagnostics");
         let document_cache = match self.document_cache {
             DocumentCacheSetting::Default => Some(Arc::new(DocumentCache::new())),
             DocumentCacheSetting::Disabled => None,
@@ -2154,36 +2269,89 @@ impl ServerBuilder {
             document_cache.is_some(),
             UserHooks::of(&self.instrumentations),
         );
-        // The list `pipeline` describes, outermost first.
-        let extra = usize::from(self.federated_tracing.is_some())
-            + usize::from(persisted_operations.is_some())
-            + usize::from(document_cache.is_some());
-        let mut insts = Vec::with_capacity(self.instrumentations.len() + extra);
-        if let Some(opts) = self.federated_tracing {
-            // Place federated tracing outermost so its duration covers the
-            // full request and its `on_request_end` runs after inner hooks.
-            // It does not observe PARSE or VALIDATE, so persisted operations
-            // and `document_cache` remain the outermost parse/validation
-            // instrumentations.
-            insts.push(
-                Arc::new(FederatedTracingInstrumentation::with_options(opts))
-                    as Arc<dyn Instrumentation>,
-            );
-        }
-        if let Some(persisted) = &persisted_operations {
-            insts.push(Arc::clone(persisted) as Arc<dyn Instrumentation>);
-        }
-        if let Some(cache) = &document_cache {
-            insts.push(Arc::clone(cache) as Arc<dyn Instrumentation>);
-        }
-        insts.extend(self.instrumentations);
-        let instrumentations = (!insts.is_empty()).then(|| Arc::from(insts));
+        // The list `pipeline` describes, outermost first. Avoid an
+        // intermediate `Vec` + copy in the common built-ins-only configurations.
+        let instrumentations: Option<Arc<[Arc<dyn Instrumentation>]>> =
+            if self.instrumentations.is_empty() {
+                match (
+                    self.federated_tracing,
+                    &persisted_operations,
+                    &document_cache,
+                ) {
+                    (None, None, None) => None,
+                    (None, None, Some(cache)) => {
+                        Some(Arc::new([Arc::clone(cache) as Arc<dyn Instrumentation>]))
+                    }
+                    (None, Some(persisted), None) => {
+                        Some(Arc::new(
+                            [Arc::clone(persisted) as Arc<dyn Instrumentation>],
+                        ))
+                    }
+                    (None, Some(persisted), Some(cache)) => Some(Arc::new([
+                        Arc::clone(persisted) as Arc<dyn Instrumentation>,
+                        Arc::clone(cache) as Arc<dyn Instrumentation>,
+                    ])),
+                    (Some(opts), None, None) => {
+                        Some(Arc::new([
+                            Arc::new(FederatedTracingInstrumentation::with_options(opts))
+                                as Arc<dyn Instrumentation>,
+                        ]))
+                    }
+                    (Some(opts), None, Some(cache)) => Some(Arc::new([
+                        Arc::new(FederatedTracingInstrumentation::with_options(opts))
+                            as Arc<dyn Instrumentation>,
+                        Arc::clone(cache) as Arc<dyn Instrumentation>,
+                    ])),
+                    (Some(opts), Some(persisted), None) => Some(Arc::new([
+                        Arc::new(FederatedTracingInstrumentation::with_options(opts))
+                            as Arc<dyn Instrumentation>,
+                        Arc::clone(persisted) as Arc<dyn Instrumentation>,
+                    ])),
+                    (Some(opts), Some(persisted), Some(cache)) => Some(Arc::new([
+                        Arc::new(FederatedTracingInstrumentation::with_options(opts))
+                            as Arc<dyn Instrumentation>,
+                        Arc::clone(persisted) as Arc<dyn Instrumentation>,
+                        Arc::clone(cache) as Arc<dyn Instrumentation>,
+                    ])),
+                }
+            } else {
+                let extra = usize::from(self.federated_tracing.is_some())
+                    + usize::from(persisted_operations.is_some())
+                    + usize::from(document_cache.is_some());
+                let mut insts = Vec::with_capacity(self.instrumentations.len() + extra);
+                if let Some(opts) = self.federated_tracing {
+                    // Place federated tracing outermost so its duration covers the
+                    // full request and its `on_request_end` runs after inner hooks.
+                    // It does not observe PARSE or VALIDATE, so persisted operations
+                    // and `document_cache` remain the outermost parse/validation
+                    // instrumentations.
+                    insts.push(
+                        Arc::new(FederatedTracingInstrumentation::with_options(opts))
+                            as Arc<dyn Instrumentation>,
+                    );
+                }
+                if let Some(persisted) = &persisted_operations {
+                    insts.push(Arc::clone(persisted) as Arc<dyn Instrumentation>);
+                }
+                if let Some(cache) = &document_cache {
+                    insts.push(Arc::clone(cache) as Arc<dyn Instrumentation>);
+                }
+                insts.extend(self.instrumentations);
+                Some(Arc::from(insts))
+            };
+        let cache_only_inst = if pipeline.execute_route() == crate::pipeline::Route::Resolve {
+            document_cache
+                .as_ref()
+                .map(|c| Arc::new([Arc::clone(c) as Arc<dyn Instrumentation>]) as _)
+        } else {
+            None
+        };
         Ok(Server::from_inner(ServerInner {
-            schema,
+            built,
             shared,
-            federation,
             instrumentations,
             inst_stripes: [const { std::sync::OnceLock::new() }; INST_STRIPES],
+            cache_only_inst,
             document_cache,
             persisted_operations,
             pipeline,
@@ -2299,8 +2467,14 @@ fn apply_wirings(
 struct EventValue;
 
 impl FieldResolver for EventValue {
+    #[inline]
     fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
         ResolveFuture::ready_value(Ok(ctx.parent.clone()))
+    }
+
+    #[inline]
+    fn resolve_detached(&self, ctx: ResolveContext<'_>) -> Option<ResolveFuture<'static>> {
+        Some(ResolveFuture::ready_value(Ok(ctx.parent.clone())))
     }
 }
 
@@ -2389,13 +2563,16 @@ impl<'a> Verifier<'a> {
                 .push(Diagnostic::new(DiagnosticCode::NotAnObjectType, message).at(coordinate()));
             return false;
         }
-        if t.field(field).is_none() {
+        if self.index.field(t, field).is_none() {
             self.diags.push(
                 Diagnostic::new(
                     DiagnosticCode::UnknownField,
                     format!(
                         "type \"{type_name}\" has no field \"{field}\".{}",
-                        hint(field, t.fields.iter().map(|f| f.name.as_str()))
+                        hint(
+                            field,
+                            self.index.type_fields(t).map(|f| self.index.field_name(f))
+                        )
                     ),
                 )
                 .at(coordinate()),
@@ -2439,7 +2616,7 @@ impl<'a> Verifier<'a> {
         let is_list = self
             .index
             .get(type_name)
-            .and_then(|t| t.field(field))
+            .and_then(|t| self.index.field(t, field))
             .is_some_and(|f| f.is_list);
         if !is_list {
             self.diags.push(
@@ -2476,11 +2653,11 @@ impl<'a> Verifier<'a> {
         false
     }
 
-    fn is_external(&self, directives: &[String]) -> bool {
+    fn is_external(&self, f: &crate::sdl::IndexedField) -> bool {
         if !self.federated {
             return false;
         }
-        directives.iter().any(|d| match self.metadata {
+        self.index.field_directives(f).any(|d| match self.metadata {
             Some(m) => m.spec.directive_for_local_name(d) == Some(FederationDirective::External),
             None => d == "external",
         })
@@ -2491,7 +2668,7 @@ impl<'a> Verifier<'a> {
         req: ResolverRequirements,
         has_resolver: &dyn Fn(&str, &str) -> bool,
         has_subscriber: &dyn Fn(&str, &str) -> bool,
-        defaulted: &HashSet<(&str, &str)>,
+        defaulted: &FastHashSet<(&str, &str)>,
     ) {
         let subscription_root = self.index.root(OperationType::Subscription);
         for (type_name, t) in self.index.types() {
@@ -2505,8 +2682,9 @@ impl<'a> Verifier<'a> {
                 if !req.root_fields {
                     continue;
                 }
-                for f in &t.fields {
-                    if !has_subscriber(type_name, &f.name) {
+                for f in self.index.type_fields(t) {
+                    let fname = self.index.field_name(f);
+                    if !has_subscriber(type_name, fname) {
                         self.diags.push(
                             Diagnostic::new(
                                 DiagnosticCode::MissingSubscribeResolver,
@@ -2514,14 +2692,14 @@ impl<'a> Verifier<'a> {
                                  events come from a source stream (register one with \
                                  ServerBuilder::subscription)",
                             )
-                            .at(format!("{type_name}.{}", f.name)),
+                            .at(format!("{type_name}.{fname}")),
                         );
                     }
                 }
                 continue;
             }
             let is_root = self.index.is_root(type_name);
-            for f in &t.fields {
+            for f in self.index.type_fields(t) {
                 // Most fields can never be required: decide that before
                 // looking the field up.
                 let reason = if is_root && req.root_fields {
@@ -2531,9 +2709,10 @@ impl<'a> Verifier<'a> {
                 } else {
                     continue;
                 };
-                if has_resolver(type_name, &f.name)
-                    || defaulted.contains(&(type_name, f.name.as_str()))
-                    || self.is_external(&f.directives)
+                let fname = self.index.field_name(f);
+                if has_resolver(type_name, fname)
+                    || defaulted.contains(&(type_name, fname))
+                    || self.is_external(f)
                 {
                     continue;
                 }
@@ -2545,7 +2724,7 @@ impl<'a> Verifier<'a> {
                              field with ServerBuilder::default_resolver)"
                         ),
                     )
-                    .at(format!("{type_name}.{}", f.name)),
+                    .at(format!("{type_name}.{fname}")),
                 );
             }
         }
@@ -2619,7 +2798,7 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    fn check_scalars_implemented(&mut self, implemented: &HashSet<String>) {
+    fn check_scalars_implemented(&mut self, implemented: &FastHashSet<&str>) {
         for (name, t) in self.index.types() {
             let federation_scalar = self.federated
                 && (name.starts_with('_')
@@ -2680,12 +2859,12 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    fn check_entities_resolved(&mut self, registered: &HashSet<String>) {
+    fn check_entities_resolved(&mut self, registered: &FastHashSet<&str>) {
         let Some(metadata) = self.metadata else {
             return;
         };
         for e in metadata.entities.values() {
-            if e.is_resolvable() && !registered.contains(&e.name) {
+            if e.is_resolvable() && !registered.contains(e.name.as_str()) {
                 self.diags.push(
                     Diagnostic::new(
                         DiagnosticCode::MissingEntityResolver,

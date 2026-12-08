@@ -22,13 +22,13 @@ use std::marker::PhantomData;
 use std::ops::Deref;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 
 use artemis_core::incremental::{ListStreamFuture, ListStreamResolver};
 use artemis_core::{
-    EventContext, EventScope, FieldError, RequestData, ResolveContext, ResolvedValue, Schema,
-    Stream, SubscribeFuture, SubscriptionResolver,
+    EventContext, EventScope, RequestData, ResolveContext, ResolvedValue, Schema, Stream,
+    SubscribeFuture, SubscriptionResolver,
 };
+use futures_util::{FutureExt, StreamExt};
 
 use crate::context::{Ctx, RequestScope, Shared};
 use crate::error::Error;
@@ -73,44 +73,13 @@ impl<T: IntoResolveOutput, E: Into<Error>> IntoEvent for Result<T, E> {
     }
 }
 
-/// A user source stream mapped to `artemis-core`'s event items, with errors
-/// through the server's error policy (mapping and masking).
-struct MapEvents<S> {
-    inner: Pin<Box<S>>,
-    shared: Arc<Shared>,
-}
-
-impl<S> Stream for MapEvents<S>
-where
-    S: Stream,
-    S::Item: IntoEvent,
-{
-    type Item = Result<ResolvedValue, FieldError>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match self.inner.as_mut().poll_next(cx) {
-            Poll::Ready(Some(item)) => Poll::Ready(Some(
-                item.into_event().map_err(|e| self.shared.policy.map(e)),
-            )),
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Pending => Poll::Pending,
-        }
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
-    }
-}
-
 fn map_events<S>(stream: S, shared: &Arc<Shared>) -> artemis_core::EventStream
 where
     S: Stream + Send + 'static,
     S::Item: IntoEvent,
 {
-    Box::pin(MapEvents {
-        inner: Box::pin(stream),
-        shared: Arc::clone(shared),
-    })
+    let shared = Arc::clone(shared);
+    Box::pin(stream.map(move |item| item.into_event().map_err(|e| shared.policy.map(e))))
 }
 
 /// A synchronous subscribe closure: `Fn(Ctx) -> Result<S, Error>`.
@@ -152,12 +121,39 @@ where
     fn subscribe<'a>(&'a self, ctx: ResolveContext<'a>) -> SubscribeFuture<'a> {
         let fut = (self.f)(Ctx::new(ctx, &self.shared));
         let shared = &self.shared;
-        SubscribeFuture::pending(async move {
-            match fut.await {
-                Ok(stream) => Ok(map_events(stream, shared)),
-                Err(e) => Err(shared.policy.map(e)),
-            }
-        })
+        SubscribeFuture::pending(fut.map(move |res| match res {
+            Ok(stream) => Ok(map_events(stream, shared)),
+            Err(e) => Err(shared.policy.map(e)),
+        }))
+    }
+}
+
+/// A fallible-setup async subscribe closure: `Fn(Ctx) -> Result<Fut, Error>`
+/// where `Fut: Future<Output = Result<S, E>> + Send + 'static`.
+pub(crate) struct TrySubscribeAsyncFn<F, S> {
+    pub(crate) f: F,
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) _stream: PhantomData<fn() -> S>,
+}
+
+impl<F, Fut, S, E> SubscriptionResolver for TrySubscribeAsyncFn<F, S>
+where
+    F: Fn(Ctx<'_>) -> Result<Fut, Error> + Send + Sync,
+    Fut: Future<Output = Result<S, E>> + Send + 'static,
+    S: Stream + Send + 'static,
+    S::Item: IntoEvent,
+    E: Into<Error>,
+{
+    fn subscribe<'a>(&'a self, ctx: ResolveContext<'a>) -> SubscribeFuture<'a> {
+        let fut = match (self.f)(Ctx::new(ctx, &self.shared)) {
+            Ok(fut) => fut,
+            Err(e) => return SubscribeFuture::Ready(Err(self.shared.policy.map(e))),
+        };
+        let shared = &self.shared;
+        SubscribeFuture::pending(fut.map(move |res| match res {
+            Ok(stream) => Ok(map_events(stream, shared)),
+            Err(e) => Err(shared.policy.map(e.into())),
+        }))
     }
 }
 
@@ -170,9 +166,8 @@ impl EventScope for EventLoaders {
         let mut data = subscription_data.clone();
         let extensions = data
             .get::<RequestScope>()
-            .map(|s| s.extensions.clone())
-            .unwrap_or_default();
-        let scope = Arc::new(RequestScope::new(extensions));
+            .and_then(|s| s.extensions.as_ref().map(Arc::clone));
+        let scope = Arc::new(RequestScope::with_shared_extensions(extensions));
         data.insert_arc(Arc::clone(&scope));
         EventContext {
             data,
@@ -194,7 +189,7 @@ impl Deref for ServerSchema {
     type Target = Schema;
 
     fn deref(&self) -> &Schema {
-        &self.0.schema
+        self.0.built.schema()
     }
 }
 
@@ -241,12 +236,10 @@ where
 {
     fn resolve_stream<'a>(&'a self, ctx: ResolveContext<'a>) -> ListStreamFuture<'a> {
         let fut = (self.f)(Ctx::new(ctx, &self.shared));
-        let shared = Arc::clone(&self.shared);
-        ListStreamFuture::pending(async move {
-            match fut.await {
-                Ok(stream) => Ok(map_events(stream, &shared)),
-                Err(e) => Err(shared.policy.map(e)),
-            }
-        })
+        let shared = &self.shared;
+        ListStreamFuture::pending(fut.map(move |res| match res {
+            Ok(stream) => Ok(map_events(stream, shared)),
+            Err(e) => Err(shared.policy.map(e)),
+        }))
     }
 }

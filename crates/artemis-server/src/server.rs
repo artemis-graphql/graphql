@@ -8,7 +8,7 @@ use artemis_core::{
     DocumentCache, ExecutionRequest, ExecutionResponse, Instrumentation, LocalContext,
     OperationTypes, OrderedMap, PersistedOperations, RequestData, Schema, Value, execute,
 };
-use artemis_federation::SubgraphMetadata;
+use artemis_federation::{Subgraph, SubgraphMetadata};
 
 use crate::builder::ServerBuilder;
 use crate::context::{RequestExtensions, RequestScope, Shared};
@@ -147,11 +147,58 @@ impl Request {
     }
 }
 
-/// Federation details of a subgraph server.
+/// Federation details of a subgraph server when directive wirings required
+/// mutating the built [`Schema`].
 #[derive(Debug)]
 pub(crate) struct FederationInfo {
     pub(crate) sdl: String,
     pub(crate) metadata: SubgraphMetadata,
+}
+
+/// The server's executable schema and optional federation metadata.
+///
+/// Storing [`Subgraph`] directly avoids cloning its `sdl` and `metadata` at
+/// startup whenever no directive wirings need `&mut Schema`.
+pub(crate) enum BuiltSchema {
+    Plain(Schema),
+    Federated(Subgraph),
+    FederatedWired {
+        schema: Schema,
+        info: Box<FederationInfo>,
+    },
+}
+
+impl BuiltSchema {
+    #[inline]
+    pub(crate) fn schema(&self) -> &Schema {
+        match self {
+            Self::Plain(s) | Self::FederatedWired { schema: s, .. } => s,
+            Self::Federated(sg) => sg.schema(),
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn is_federated(&self) -> bool {
+        !matches!(self, Self::Plain(_))
+    }
+
+    #[inline]
+    pub(crate) fn service_sdl(&self) -> Option<&str> {
+        match self {
+            Self::Plain(_) => None,
+            Self::Federated(sg) => Some(sg.sdl()),
+            Self::FederatedWired { info, .. } => Some(info.sdl.as_str()),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn federation_metadata(&self) -> Option<&SubgraphMetadata> {
+        match self {
+            Self::Plain(_) => None,
+            Self::Federated(sg) => Some(sg.metadata()),
+            Self::FederatedWired { info, .. } => Some(&info.metadata),
+        }
+    }
 }
 
 pub(crate) const INST_STRIPES: usize = 16;
@@ -171,13 +218,15 @@ enum ExecInstrumentations {
     Owned(Vec<Arc<dyn Instrumentation>>),
 }
 pub(crate) struct ServerInner {
-    pub(crate) schema: Schema,
+    pub(crate) built: BuiltSchema,
     pub(crate) shared: Arc<Shared>,
-    pub(crate) federation: Option<FederationInfo>,
     pub(crate) instrumentations: Option<SharedInstrumentations>,
     /// Per-thread lazily cloned `Arc` handles to the shared instrumentation
     /// slice so concurrent requests do not contend on one `Arc` refcount.
     pub(crate) inst_stripes: [OnceLock<SharedInstrumentations>; INST_STRIPES],
+    /// Pre-built single-element `[document_cache]` slice for plain queries on
+    /// `Route::Resolve` (`Pipeline::Persisted`), avoiding a per-request `Vec`.
+    pub(crate) cache_only_inst: Option<SharedInstrumentations>,
     pub(crate) document_cache: Option<Arc<DocumentCache>>,
     pub(crate) persisted_operations: Option<Arc<PersistedOperations>>,
     /// What `instrumentations` is made of (`spec/Pipeline.tla`): the one
@@ -218,7 +267,7 @@ pub struct Server {
 impl std::fmt::Debug for Server {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Server")
-            .field("query_type", &self.inner.schema.query_type_name())
+            .field("query_type", &self.inner.built.schema().query_type_name())
             .field("federated", &self.is_federated())
             .field("loaders", &self.inner.shared.loaders.len())
             .finish_non_exhaustive()
@@ -271,7 +320,7 @@ impl Server {
                         ExecInstrumentations::Shared(shared_insts),
                         false,
                     );
-                    return execute(&self.inner.schema, exec).await;
+                    return execute(self.inner.built.schema(), exec).await;
                 }
                 ServerPersistedResolution::ValidatedHit(parse_hit) => {
                     let exec = self.execution_request_with(
@@ -279,31 +328,27 @@ impl Server {
                         ExecInstrumentations::Owned(vec![parse_hit]),
                         false,
                     );
-                    return execute(&self.inner.schema, exec).await;
+                    return execute(self.inner.built.schema(), exec).await;
                 }
                 ServerPersistedResolution::PlainQuery => {
-                    let insts = self
-                        .inner
-                        .document_cache
-                        .as_ref()
-                        .map(|c| vec![Arc::clone(c) as Arc<dyn Instrumentation>])
-                        .unwrap_or_default();
-                    let exec = self.execution_request_with(
-                        request,
-                        ExecInstrumentations::Owned(insts),
-                        false,
-                    );
-                    return execute(&self.inner.schema, exec).await;
+                    let insts = match &self.inner.cache_only_inst {
+                        Some(shared_cache) => {
+                            ExecInstrumentations::Shared(Arc::clone(shared_cache))
+                        }
+                        None => ExecInstrumentations::Owned(Vec::new()),
+                    };
+                    let exec = self.execution_request_with(request, insts, false);
+                    return execute(self.inner.built.schema(), exec).await;
                 }
                 ServerPersistedResolution::NeedsFullPipeline(decision) => {
                     let mut exec = self.execution_request(request);
                     decision.attach(&mut exec);
-                    return execute(&self.inner.schema, exec).await;
+                    return execute(self.inner.built.schema(), exec).await;
                 }
             }
         }
         let exec = self.execution_request(request);
-        execute(&self.inner.schema, exec).await
+        execute(self.inner.built.schema(), exec).await
     }
 
     /// Run `request` as a stream of responses: the entry point for
@@ -489,22 +534,22 @@ impl Server {
 
     /// The executable schema.
     pub fn schema(&self) -> &Schema {
-        &self.inner.schema
+        self.inner.built.schema()
     }
 
     /// `true` if the server is a federation subgraph.
     pub fn is_federated(&self) -> bool {
-        self.inner.federation.is_some()
+        self.inner.built.is_federated()
     }
 
     /// The subgraph SDL served by `_service { sdl }` (federation only).
     pub fn service_sdl(&self) -> Option<&str> {
-        self.inner.federation.as_ref().map(|f| f.sdl.as_str())
+        self.inner.built.service_sdl()
     }
 
     /// Federation metadata: version, links, entities (federation only).
     pub fn federation_metadata(&self) -> Option<&SubgraphMetadata> {
-        self.inner.federation.as_ref().map(|f| &f.metadata)
+        self.inner.built.federation_metadata()
     }
 
     /// The server's error policy.

@@ -21,6 +21,7 @@ artemis-core = { workspace = true }
 artemis-dataloader = { workspace = true }
 artemis-federation = { workspace = true }
 artemis-parser = { workspace = true }
+futures-util = { workspace = true }
 
 [dev-dependencies]
 artemis-bench = { workspace = true }
