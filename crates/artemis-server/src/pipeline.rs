@@ -102,7 +102,7 @@ impl PersistedHooks {
 }
 
 /// What the instrumentations the caller installed
-/// ([`crate::ServerBuilder::instrumentation`] and `instrumentation_arc`)
+/// ([`crate::ServerBuilder::instrumentation`])
 /// do with a request without `query` text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UserHooks {

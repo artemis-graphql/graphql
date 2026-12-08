@@ -190,7 +190,7 @@ async fn trusted_store_routes_agree() {
                 entries: HashMap::from([(id, op.clone())]),
             });
             let mut b = builder()
-                .trusted_operations(TrustedOperationsConfig::allow_list_store_arc(store.clone()));
+                .trusted_operations(TrustedOperationsConfig::allow_list_store(store.clone()));
             if with_observer {
                 b = b.instrumentation(Observer);
             }

@@ -94,8 +94,8 @@ impl std::future::Future for YieldOnce {
 fn build(rec: &Arc<Recording>) -> Subgraph {
     SubgraphBuilder::new()
         .add_sdl(SDL)
-        .entity_resolver_arc("A", Arc::clone(rec) as Arc<dyn EntityResolver>)
-        .entity_resolver_arc("B", Arc::clone(rec) as Arc<dyn EntityResolver>)
+        .entity_resolver("A", Arc::clone(rec))
+        .entity_resolver("B", Arc::clone(rec) as Arc<dyn EntityResolver>)
         .entity_resolver_fn("Node", |_ctx, rep| {
             let id = rep.get("id").and_then(Value::as_str).unwrap_or_default();
             Ok(if id.starts_with('1') {

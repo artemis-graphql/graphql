@@ -347,8 +347,11 @@ enum SchemaInput {
 /// - **`_impl`** (`resolver_impl`, `list_stream_impl`, `subscription_impl`,
 ///   `subscription_event_impl`, `entity_impl`, `type_resolver_impl`,
 ///   `scalar_impl`): takes a trait implementation instead of a closure.
-/// - **`_arc`** (`app_data_arc`, `document_cache_arc`, `instrumentation_arc`):
-///   takes an already `Arc`-wrapped value.
+/// - **`_arc`** (`app_data_arc`): takes an already `Arc`-wrapped typed data
+///   value (keyed by `TypeId::of::<T>()`, where `T` vs `Arc<T>` cannot be
+///   disambiguated without annotations). Trait-object setters such as
+///   [`instrumentation`](ServerBuilder::instrumentation) accept owned values,
+///   `Arc<T>`, and `Arc<dyn Trait>` directly without a separate `_arc` method.
 /// - **`_factory`** (`loader_factory`, `loader_factory_named`,
 ///   `loader_factory_with_context`): takes a per-request factory closure
 ///   returning [`DataLoader`] instead of a cloneable [`BatchLoader`].
@@ -1289,9 +1292,10 @@ impl ServerBuilder {
         self
     }
 
-    /// Add an `artemis-core` [`Instrumentation`] to every request.
+    /// Add an `artemis-core` [`Instrumentation`] (owned, `Arc<I>`, or
+    /// `Arc<dyn Instrumentation>`) to every request.
     pub fn instrumentation(mut self, instrumentation: impl Instrumentation + 'static) -> Self {
-        self.instrumentations.push(Arc::new(instrumentation));
+        self.instrumentations.push(instrumentation.into_shared());
         self
     }
 
@@ -1308,12 +1312,6 @@ impl ServerBuilder {
     /// `max_depth` as well.
     pub fn max_depth(mut self, max_depth: Option<usize>) -> Self {
         self.max_depth = MaxDepthSetting(max_depth);
-        self
-    }
-
-    /// Add a shared `artemis-core` [`Instrumentation`] to every request.
-    pub fn instrumentation_arc(mut self, instrumentation: Arc<dyn Instrumentation>) -> Self {
-        self.instrumentations.push(instrumentation);
         self
     }
 
@@ -1348,7 +1346,7 @@ impl ServerBuilder {
     /// [`DocumentCache::insert_by_sha256`]) or inspecting
     /// [`DocumentCache::stats`]. Do not share one `DocumentCache` across
     /// servers with different schemas.
-    pub fn document_cache_arc(mut self, cache: Arc<DocumentCache>) -> Self {
+    pub fn shared_document_cache(mut self, cache: Arc<DocumentCache>) -> Self {
         self.document_cache = DocumentCacheSetting::Shared(cache);
         self
     }
@@ -1839,16 +1837,16 @@ impl ServerBuilder {
             };
             match reg.make {
                 Make::Field(make) => {
-                    registry.register_field_arc(type_name, reg.field, make(&shared));
+                    registry.register_field(type_name, reg.field, make(&shared));
                 }
                 Make::FieldReady(r) => {
-                    registry.register_field_arc(type_name, reg.field, r);
+                    registry.register_field(type_name, reg.field, r);
                 }
                 Make::ListStream(make) => {
-                    registry.register_list_stream_arc(type_name, reg.field, make(&shared));
+                    registry.register_list_stream(type_name, reg.field, make(&shared));
                 }
                 Make::ListStreamReady(r) => {
-                    registry.register_list_stream_arc(type_name, reg.field, r);
+                    registry.register_list_stream(type_name, reg.field, r);
                 }
             }
         }
@@ -1867,7 +1865,7 @@ impl ServerBuilder {
                 SubscriberMake::Factory(make) => make(&shared),
                 SubscriberMake::Ready(r) => r,
             };
-            registry.register_subscription_arc(type_name, reg.field, resolver);
+            registry.register_subscription(type_name, reg.field, resolver);
         }
         for ((_, install), kept) in self.type_resolvers.into_iter().zip(keep_type_resolvers) {
             if kept {
@@ -1904,7 +1902,7 @@ impl ServerBuilder {
                 });
                 for (reg, kept) in self.entities.into_iter().zip(keep_entities) {
                     if kept {
-                        sb = sb.entity_resolver_arc(reg.type_name, reg.make.make(&shared));
+                        sb = sb.entity_resolver(reg.type_name, reg.make.make(&shared));
                     }
                 }
                 match sb.build() {
@@ -2272,7 +2270,7 @@ fn apply_wirings(
     }
     let registry = schema.resolvers_mut();
     for (t, f, r) in updates {
-        registry.register_field_arc(t, f, r);
+        registry.register_field(t, f, r);
     }
 }
 

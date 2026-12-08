@@ -223,6 +223,47 @@ impl<'a> SubscribeFuture<'a> {
 pub trait SubscriptionResolver: Send + Sync {
     /// Create the source event stream for one subscription.
     fn subscribe<'a>(&'a self, ctx: ResolveContext<'a>) -> SubscribeFuture<'a>;
+
+    /// Convert into a shared trait object without double-wrapping an existing
+    /// [`Arc`].
+    #[doc(hidden)]
+    #[inline]
+    fn into_shared(self) -> Arc<dyn SubscriptionResolver>
+    where
+        Self: Sized + 'static,
+    {
+        Arc::new(self)
+    }
+}
+
+impl<T: SubscriptionResolver> SubscriptionResolver for Arc<T> {
+    #[inline]
+    fn subscribe<'a>(&'a self, ctx: ResolveContext<'a>) -> SubscribeFuture<'a> {
+        (**self).subscribe(ctx)
+    }
+
+    #[inline]
+    fn into_shared(self) -> Arc<dyn SubscriptionResolver>
+    where
+        Self: Sized + 'static,
+    {
+        self
+    }
+}
+
+impl SubscriptionResolver for Arc<dyn SubscriptionResolver> {
+    #[inline]
+    fn subscribe<'a>(&'a self, ctx: ResolveContext<'a>) -> SubscribeFuture<'a> {
+        (**self).subscribe(ctx)
+    }
+
+    #[inline]
+    fn into_shared(self) -> Arc<dyn SubscriptionResolver>
+    where
+        Self: Sized + 'static,
+    {
+        self
+    }
 }
 
 /// Adapter wrapping a synchronous closure as a [`SubscriptionResolver`].

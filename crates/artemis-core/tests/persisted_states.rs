@@ -301,7 +301,7 @@ fn a_request_needing_the_full_pipeline_looks_up_the_store_once() {
     let schema = schema();
     let store = Arc::new(CountingStore(std::sync::atomic::AtomicUsize::new(0)));
     let persisted = Arc::new(PersistedOperations::trusted(
-        TrustedOperationsConfig::allow_list_store_arc(Arc::clone(&store) as _),
+        TrustedOperationsConfig::allow_list_store(Arc::clone(&store)),
     ));
     let id = Some("op".to_owned());
     let resolution = persisted.__resolve_for_server("", id.as_deref(), &OrderedMap::new());

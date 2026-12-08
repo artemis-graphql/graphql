@@ -185,6 +185,69 @@ pub trait EntityResolver: Send + Sync {
     ) -> Result<EntityBatchResult, Vec<Representation>> {
         Err(representations)
     }
+
+    /// Convert into a shared trait object without double-wrapping an existing
+    /// [`Arc`].
+    #[doc(hidden)]
+    #[inline]
+    fn into_shared(self) -> Arc<dyn EntityResolver>
+    where
+        Self: Sized + 'static,
+    {
+        Arc::new(self)
+    }
+}
+
+macro_rules! forward_entity_resolver_arc {
+    () => {
+        #[inline]
+        fn resolve_entities<'a>(
+            &'a self,
+            ctx: EntityContext<'a>,
+            representations: Vec<Representation>,
+        ) -> BoxFuture<'a, EntityBatchResult> {
+            (**self).resolve_entities(ctx, representations)
+        }
+
+        #[inline]
+        fn is_sync_per_item(&self) -> bool {
+            (**self).is_sync_per_item()
+        }
+
+        #[inline]
+        fn resolve_entity_sync(
+            &self,
+            ctx: EntityContext<'_>,
+            representation: Representation,
+        ) -> Result<Result<ResolvedValue, FieldError>, Representation> {
+            (**self).resolve_entity_sync(ctx, representation)
+        }
+
+        #[inline]
+        fn resolve_entities_sync(
+            &self,
+            ctx: EntityContext<'_>,
+            representations: Vec<Representation>,
+        ) -> Result<EntityBatchResult, Vec<Representation>> {
+            (**self).resolve_entities_sync(ctx, representations)
+        }
+
+        #[inline]
+        fn into_shared(self) -> Arc<dyn EntityResolver>
+        where
+            Self: Sized + 'static,
+        {
+            self
+        }
+    };
+}
+
+impl<T: EntityResolver> EntityResolver for Arc<T> {
+    forward_entity_resolver_arc!();
+}
+
+impl EntityResolver for Arc<dyn EntityResolver> {
+    forward_entity_resolver_arc!();
 }
 
 /// Adapter: a synchronous per-representation closure as an [`EntityResolver`].
@@ -367,22 +430,15 @@ impl EntityResolverRegistry {
         Self::default()
     }
 
-    /// Register `resolver` for entity type `type_name` (replacing any previous one).
+    /// Register `resolver` (owned, `Arc<R>`, or `Arc<dyn EntityResolver>`) for
+    /// entity type `type_name` (replacing any previous one).
     pub fn register(
         &mut self,
         type_name: impl Into<String>,
         resolver: impl EntityResolver + 'static,
     ) -> &mut Self {
-        self.register_arc(type_name, Arc::new(resolver))
-    }
-
-    /// Register a shared resolver.
-    pub fn register_arc(
-        &mut self,
-        type_name: impl Into<String>,
-        resolver: Arc<dyn EntityResolver>,
-    ) -> &mut Self {
-        self.resolvers.insert(type_name.into(), resolver);
+        self.resolvers
+            .insert(type_name.into(), resolver.into_shared());
         self
     }
 
@@ -1471,5 +1527,26 @@ mod tests {
                 Some(&22)
             );
         });
+    }
+
+    #[test]
+    fn register_unwraps_arc_without_double_wrapping() {
+        let mut reg = EntityResolverRegistry::new();
+        let concrete = Arc::new(RepresentationEntityResolver);
+        let dyn_arc: Arc<dyn EntityResolver> = Arc::new(RepresentationEntityResolver);
+        let concrete_ptr = Arc::as_ptr(&concrete).cast::<()>();
+        let dyn_ptr = Arc::as_ptr(&dyn_arc).cast::<()>();
+
+        reg.register("Owned", RepresentationEntityResolver)
+            .register("Concrete", Arc::clone(&concrete))
+            .register("Dyn", Arc::clone(&dyn_arc));
+
+        assert_eq!(
+            Arc::as_ptr(reg.get("Concrete").unwrap()).cast::<()>(),
+            concrete_ptr
+        );
+        assert_eq!(Arc::as_ptr(reg.get("Dyn").unwrap()).cast::<()>(), dyn_ptr);
+        assert_eq!(Arc::strong_count(&concrete), 2);
+        assert_eq!(Arc::strong_count(&dyn_arc), 2);
     }
 }
