@@ -1263,48 +1263,11 @@ fn emit_registration_chain(
     };
     emit::punct(out, '.', Spacing::Alone, cs);
     match target {
-        Target::Root {
-            stream: Some(_), ..
-        }
-        | Target::Field {
-            stream: Some(_), ..
-        } => {
-            let (ty, field) = match target {
-                Target::Root { root, field, .. } => (root_type(*root, cx.schema.as_ref()), field),
-                Target::Field { ty, field, .. } => (ty.as_str(), field),
-                Target::Entity { .. } => unreachable!("matched a field"),
-            };
-            emit::ident(
-                out,
-                if f.is_async {
-                    "list_stream_async"
-                } else {
-                    "list_stream"
-                },
-                cs,
-            );
-            emit::group(out, Delimiter::Parenthesis, cs, |args| {
-                emit::str_lit(args, ty, cs);
-                emit::punct(args, ',', Spacing::Alone, cs);
-                emit::str_lit(args, field, cs);
-                emit::punct(args, ',', Spacing::Alone, cs);
-                emit_closure(args, &|a| {
-                    if f.is_async {
-                        func::emit_list_stream_async_closure(&g, f, a);
-                    } else {
-                        func::emit_resolver_closure(&g, f, a);
-                    }
-                });
-            });
-        }
         Target::Root { root, field, .. } => {
-            let method = match (root, f.is_async) {
-                (Root::Query, false) => "query",
-                (Root::Query, true) => "try_query_async",
-                (Root::Mutation, false) => "mutation",
-                (Root::Mutation, true) => "try_mutation_async",
-                (Root::Subscription, false) => "subscription",
-                (Root::Subscription, true) => "try_subscription_async",
+            let method = match root {
+                Root::Query => "query",
+                Root::Mutation => "mutation",
+                Root::Subscription => "subscription",
             };
             emit::ident(out, method, cs);
             emit::group(out, Delimiter::Parenthesis, cs, |args| {
@@ -1314,15 +1277,7 @@ fn emit_registration_chain(
             });
         }
         Target::Field { ty, field, .. } => {
-            emit::ident(
-                out,
-                if f.is_async {
-                    "try_resolver_async"
-                } else {
-                    "resolver"
-                },
-                cs,
-            );
+            emit::ident(out, "resolver", cs);
             emit::group(out, Delimiter::Parenthesis, cs, |args| {
                 emit::str_lit(args, ty, cs);
                 emit::punct(args, ',', Spacing::Alone, cs);
@@ -1333,15 +1288,7 @@ fn emit_registration_chain(
         }
         Target::Entity { ty, mode, .. } => match (mode, plan) {
             (EntityMode::Single, _) => {
-                emit::ident(
-                    out,
-                    if f.is_async {
-                        "try_entity_fn_async"
-                    } else {
-                        "entity_fn"
-                    },
-                    cs,
-                );
+                emit::ident(out, "entity", cs);
                 emit::group(out, Delimiter::Parenthesis, cs, |args| {
                     emit::str_lit(args, ty, cs);
                     emit::punct(args, ',', Spacing::Alone, cs);

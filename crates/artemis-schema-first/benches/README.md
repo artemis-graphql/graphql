@@ -16,8 +16,8 @@ byte-identical responses without errors for every workload.
 ## Async lists
 
 Three workloads compare `stream` resolvers (`#[query(stream)]`,
-`#[resolver(Product, stream)]`) with hand-written `list_stream` /
-`list_stream_async` registrations: a root list of 100 products with sync
+`#[resolver(Product, stream)]`) with hand-written stream-returning `query` /
+`resolver` registrations: a root list of 100 products with sync
 setup, collected (`productStream(first: 100)`) and under
 `@stream(initialCount: 10)` through `execute_incremental` (every payload
 collected and compared byte for byte), and a per-parent list with an
@@ -31,14 +31,11 @@ criterion median, 3 s measurement):
 | async list (@stream) | 0 | 0 | 102.2 µs | 101.3 µs |
 | async list per parent (async) | 0 | +1,600 | 52.8 µs | 52.8 µs |
 
-The one difference: an `async fn` stream resolver's setup future awaits
-the function's own future, so the boxed setup future is 80 bytes larger
-per call (20 calls) than a hand-written `async move` block that does the
-work inline; there is no `try_list_stream_async` to hand the function's
-future over directly, as `#[query] async fn` does with
-`try_resolver_async`. The other workloads' allocation counts are
-unchanged by the new fields and by `incremental_delivery(true)`; startup
-grows equally on both sides with the larger schema (Δ 0).
+The measurements above were recorded before the unified builder API
+added fallible-setup async streams directly to `query`/`resolver`. The
+other workloads' allocation counts are unchanged by the new fields and
+by `incremental_delivery(true)`; startup grows equally on both sides
+with the larger schema (Δ 0).
 
 ## Compile time: `cargo build --timings`
 

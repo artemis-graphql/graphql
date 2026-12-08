@@ -39,10 +39,10 @@ block_on(async {
   `futures-core`'s trait) whose items implement `IntoEvent` works. That
   includes values and `Result<T, E>`. An `Err` item ends the stream with
   an error response.
-- `subscription_async` and `try_subscription_async` are for subscribe
-  steps that await, for example connecting to a broker.
-  `subscription_event_async` runs async per-event steps, which can use
-  dataloaders. Each event gets its own loader scope.
+- `subscription` and `subscription_event` accept synchronous closures, async
+  closures, or fallible-setup async closures (`Result<Fut, Error>`). Async
+  subscribe steps can await connecting to a broker; per-event steps can use
+  dataloaders, and each event gets its own loader scope.
 - `Server::subscribe` returns `Err(response)` for a request error, or when
   the subscribe step fails.
 - Dropping the stream drops the source stream and any event in progress.

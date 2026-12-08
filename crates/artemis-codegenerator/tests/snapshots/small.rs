@@ -512,7 +512,7 @@ pub fn register_product_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> 
 where
     R: ProductEntity + Send + Sync + 'static,
 {
-    builder.entity_fn("Product", move |ctx, representation| {
+    builder.entity("Product", move |ctx, representation| {
         resolvers.resolve_reference(&ctx, ProductKey::from_representation(&representation)?)
     })
 }

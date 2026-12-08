@@ -169,22 +169,21 @@ fn async_entities_run_concurrently_and_share_one_batch() {
         .sdl(SUBGRAPH)
         .batch_loader(NameLoader(Arc::clone(&batches)))
         .query("ping", |_| Ok(true))
-        .entity_fn_async("User", |ctx, rep| {
-            let loader = ctx.loader::<NameLoader>();
-            let id = input_field::<String>(rep.fields(), "User", "id");
-            async move {
-                let id = id?;
+        .entity("User", |ctx, rep| {
+            let loader = ctx.loader::<NameLoader>()?;
+            let id = input_field::<String>(rep.fields(), "User", "id")?;
+            Ok(async move {
                 if id == "boom" {
                     return Err(Error::new("boom"));
                 }
-                let name = loader?.load(id.clone()).await?;
+                let name = loader.load(id.clone()).await?;
                 Ok(name.map(|name| {
                     Value::object([
                         ("id", Value::from(id.as_str())),
                         ("name", Value::from(name)),
                     ])
                 }))
-            }
+            })
         })
         .build()
         .unwrap();
@@ -244,18 +243,19 @@ fn try_async_resolvers_short_circuit_setup_errors_and_map_future_errors() {
             "#,
         )
         .batch_loader(NameLoader(Arc::clone(&batches)))
-        .try_query_async("user", |ctx| {
+        .query("user", |ctx| {
             Ok(lookup(ctx.arg("id")?, ctx.loader::<NameLoader>()?))
         })
-        .try_query_async("missingData", |ctx| {
+        .query("missingData", |ctx| {
             let _: Arc<u64> = ctx.data_arc()?;
-            Ok(std::future::ready(Ok::<_, Error>("never")))
+            Ok(std::future::ready(Ok("never")))
         })
-        .try_mutation_async("touch", |ctx| Ok(touch(ctx.arg("v")?)))
-        .try_resolver_async("User", "shout", |ctx| {
-            Ok(shout(ctx.parent_as::<String>("name")?))
+        .mutation("touch", |ctx| Ok(touch(ctx.arg("v")?)))
+        .resolver("User", "shout", |ctx| {
+            let name = ctx.parent_as::<String>("name")?;
+            Ok(async move { Ok(shout(name).await?) })
         })
-        .try_entity_fn_async("User", |ctx, rep| {
+        .entity("User", |ctx, rep| {
             let id = input_field::<String>(rep.fields(), "User", "id")?;
             let loader = ctx.loader::<NameLoader>()?;
             Ok(lookup(id, loader))
@@ -466,18 +466,18 @@ fn async_trait_handlers_borrow_self_and_context_across_await() {
     let server = Server::builder()
         .sdl(sdl)
         .app_data(Prefix("app".into()))
-        .async_resolver("Query", "item", RootItem { tag: "q".into() })
-        .detached_async_resolver(
+        .field_resolver("Query", "item", RootItem { tag: "q".into() })
+        .field_resolver(
             "Item",
             "label",
             ItemLabel {
                 suffix: "ok".into(),
             },
         )
-        .async_list_stream("Query", "numbers", NumberStream { offset: 10 })
-        .async_subscription("ticks", NumberStream { offset: 1 })
-        .async_subscription_event("ticks", EventStep { tag: "ev".into() })
-        .async_entity("Item", ItemEntity { tag: "e".into() })
+        .list_stream_resolver("Query", "numbers", NumberStream { offset: 10 })
+        .subscription_resolver("Subscription", "ticks", NumberStream { offset: 1 })
+        .subscription_event_resolver("ticks", EventStep { tag: "ev".into() })
+        .entity_resolver("Item", ItemEntity { tag: "e".into() })
         .build()
         .unwrap();
 
@@ -541,4 +541,157 @@ fn async_trait_handlers_borrow_self_and_context_across_await() {
             r#"{"data":{"ticks":"ev:app:5"}}"#,
         ]
     );
+}
+
+#[test]
+fn unified_closure_inference_fields_and_streams() {
+    use artemis_server::stream;
+
+    let sdl = r#"
+        extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+        type Query {
+            syncVal(x: Int!): Int!
+            asyncVal(x: Int!): Int!
+            tryAsyncVal(x: Int!): Int!
+            syncStream(n: Int!): [Int!]!
+            asyncStream(n: Int!): [Int!]!
+            tryAsyncStream(n: Int!): [Int!]!
+            item: Item!
+        }
+        type Mutation {
+            mSync(x: Int!): Int!
+            mAsync(x: Int!): Int!
+            mTryAsync(x: Int!): Int!
+            mStream(n: Int!): [Int!]!
+        }
+        type Item @key(fields: "id") {
+            id: ID!
+            rSync: String!
+            rAsync: String!
+            rTryAsync: String!
+            rStream: [Int!]!
+        }
+    "#;
+
+    let server = Server::builder()
+        .sdl(sdl)
+        .query("syncVal", |ctx| Ok(ctx.arg::<i64>("x")? + 1))
+        .query("asyncVal", |ctx| {
+            let x = ctx.arg::<i64>("x");
+            async move { Ok(x? + 2) }
+        })
+        .query("tryAsyncVal", |ctx| {
+            let x: i64 = ctx.arg("x")?;
+            Ok(async move { Ok(x + 3) })
+        })
+        .query("syncStream", |ctx| {
+            Ok(stream::iter(1..=ctx.arg::<i64>("n")?))
+        })
+        .query("asyncStream", |ctx| {
+            let n = ctx.arg::<i64>("n");
+            async move { Ok(stream::iter(1..=n?)) }
+        })
+        .query("tryAsyncStream", |ctx| {
+            let n: i64 = ctx.arg("n")?;
+            Ok(async move { Ok(stream::iter(1..=n)) })
+        })
+        .query("item", |_| Ok(Value::object([("id", Value::from("7"))])))
+        .mutation("mSync", |ctx| Ok(ctx.arg::<i64>("x")? * 2))
+        .mutation("mAsync", |ctx| {
+            let x = ctx.arg::<i64>("x");
+            async move { Ok(x? * 3) }
+        })
+        .mutation("mTryAsync", |ctx| {
+            let x: i64 = ctx.arg("x")?;
+            Ok(async move { Ok(x * 4) })
+        })
+        .mutation("mStream", |ctx| Ok(stream::iter(1..=ctx.arg::<i64>("n")?)))
+        .resolver("Item", "rSync", |ctx| {
+            Ok(format!("s:{}", ctx.parent_as::<String>("id")?))
+        })
+        .resolver("Item", "rAsync", |ctx| {
+            let id = ctx.parent_as::<String>("id");
+            async move { Ok(format!("a:{}", id?)) }
+        })
+        .resolver("Item", "rTryAsync", |ctx| {
+            let id: String = ctx.parent_as("id")?;
+            Ok(async move { Ok(format!("t:{id}")) })
+        })
+        .resolver("Item", "rStream", |ctx| {
+            let id: String = ctx.parent_as("id")?;
+            Ok(async move { Ok(stream::iter(vec![i64::try_from(id.len())?])) })
+        })
+        .entity("Item", |_ctx, rep| Ok(rep.into_value()))
+        .build()
+        .unwrap();
+
+    assert_eq!(
+        data(
+            &server,
+            Request::new(
+                "{ syncVal(x: 1) asyncVal(x: 1) tryAsyncVal(x: 1) syncStream(n: 2) asyncStream(n: 2) tryAsyncStream(n: 2) item { id rSync rAsync rTryAsync rStream } }"
+            )
+        ),
+        r#"{"syncVal":2,"asyncVal":3,"tryAsyncVal":4,"syncStream":[1,2],"asyncStream":[1,2],"tryAsyncStream":[1,2],"item":{"id":"7","rSync":"s:7","rAsync":"a:7","rTryAsync":"t:7","rStream":[1]}}"#
+    );
+    assert_eq!(
+        data(
+            &server,
+            Request::new("mutation { mSync(x: 2) mAsync(x: 2) mTryAsync(x: 2) mStream(n: 2) }")
+        ),
+        r#"{"mSync":4,"mAsync":6,"mTryAsync":8,"mStream":[1,2]}"#
+    );
+}
+
+#[test]
+fn unified_closure_inference_subscriptions() {
+    use artemis_server::stream;
+
+    let sdl = "
+        type Query { ok: Boolean! }
+        type Subscription {
+            sSync(n: Int!): String!
+            sAsync(n: Int!): String!
+            sTryAsync(n: Int!): String!
+        }
+    ";
+    let server = Server::builder()
+        .sdl(sdl)
+        .query("ok", |_| Ok(true))
+        .subscription("sSync", |ctx| Ok(stream::iter(0..ctx.arg::<i64>("n")?)))
+        .subscription_event("sSync", |ctx| {
+            Ok(format!("s:{}", ctx.parent().as_i64().unwrap_or(0)))
+        })
+        .subscription("sAsync", |ctx| {
+            let n = ctx.arg::<i64>("n");
+            async move { Ok(stream::iter(0..n?)) }
+        })
+        .subscription_event("sAsync", |ctx| {
+            let n = ctx.parent().as_i64().unwrap_or(0);
+            async move { Ok(format!("a:{n}")) }
+        })
+        .subscription("sTryAsync", |ctx| {
+            let n: i64 = ctx.arg("n")?;
+            Ok(async move { Ok(stream::iter(0..n)) })
+        })
+        .subscription_event("sTryAsync", |ctx| {
+            let n = ctx.parent().as_i64().ok_or_else(|| Error::new("not int"))?;
+            Ok(async move { Ok(format!("t:{n}")) })
+        })
+        .build()
+        .unwrap();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    for (field, expected) in [("sSync", "s:0"), ("sAsync", "a:0"), ("sTryAsync", "t:0")] {
+        let ev = rt.block_on(async {
+            let mut s = server
+                .subscribe(Request::new(format!("subscription {{ {field}(n: 1) }}")))
+                .await
+                .unwrap();
+            s.next().await.unwrap().to_json_string()
+        });
+        assert_eq!(ev, format!(r#"{{"data":{{"{field}":"{expected}"}}}}"#));
+    }
 }

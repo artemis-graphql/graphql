@@ -442,7 +442,7 @@ pub fn register_product<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerB
 where
     R: ProductResolvers + Send + Sync + 'static,
 {
-    builder.detached_async_resolver("Product", "warehouse", {
+    builder.field_resolver("Product", "warehouse", {
         struct __Handler<__R>(Arc<__R>);
         impl<__R: ProductResolvers + Send + Sync + 'static> DetachedAsyncResolver for __Handler<__R> {
             type Output = Warehouse;
@@ -463,7 +463,7 @@ pub fn register_product_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> 
 where
     R: ProductEntity + Send + Sync + 'static,
 {
-    builder.async_entity("Product", {
+    builder.entity_resolver("Product", {
         struct __Handler<__R>(Arc<__R>);
         impl<__R: ProductEntity + Send + Sync + 'static> AsyncEntityResolver for __Handler<__R> {
             type Output = Option<Product>;
@@ -486,7 +486,7 @@ where
     R: QueryResolvers + Send + Sync + 'static,
 {
     builder
-        .async_resolver("Query", "product", {
+        .field_resolver("Query", "product", {
             struct __Handler<__R>(Arc<__R>);
             impl<__R: QueryResolvers + Send + Sync + 'static> AsyncResolver for __Handler<__R> {
                 type Output = Option<Product>;

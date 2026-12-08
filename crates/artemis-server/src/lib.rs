@@ -27,7 +27,7 @@
 //! - **Federation.** When the SDL is a federation subgraph (it links the
 //!   federation spec, or uses `@key`), the schema is built by
 //!   `artemis-federation` and entity resolvers registered with
-//!   [`ServerBuilder::entity_fn`], [`ServerBuilder::entity_batch`] or
+//!   [`ServerBuilder::entity`], [`ServerBuilder::entity_batch`] or
 //!   [`ServerBuilder::entity_loader`] (backed by a dataloader) serve
 //!   `_entities`. Plain schemas work the same way without it.
 //! - **Subscriptions.** A subscription field gets a *subscribe resolver*
@@ -42,8 +42,9 @@
 //!   [`ServerBuilder::incremental_delivery`] (off by default), `@defer` and
 //!   `@stream` exist and [`Server::execute_incremental`] answers with the
 //!   initial result and then one payload per batch of deferred fragments
-//!   and streamed items; list fields registered with
-//!   [`ServerBuilder::list_stream`] produce their items as a stream.
+//!   and streamed items; list fields returning a [`stream::Stream`] from
+//!   [`ServerBuilder::query`], [`ServerBuilder::mutation`], or
+//!   [`ServerBuilder::resolver`] produce their items as a stream.
 //! - **Errors.** Resolvers return [`Result<T, Error>`](Error); internal
 //!   errors are hidden from clients unless mapped ([`ToFieldError`],
 //!   [`ServerBuilder::error_mapper`]) or explicitly exposed.
@@ -89,10 +90,10 @@
 //!             .map(|i| Value::object([("title", Value::from(format!("Book {i}"))), ("authorId", Value::Int(i % 2))]))
 //!             .collect::<Vec<_>>())
 //!     })
-//!     .resolver_async("Book", "author", |ctx| {
-//!         let loader = ctx.loader::<AuthorLoader>();
-//!         let id = ctx.parent_as::<i64>("authorId");
-//!         async move { Ok(loader?.load(id?).await?.unwrap_or(Value::Null)) }
+//!     .resolver("Book", "author", |ctx| {
+//!         let loader = ctx.loader::<AuthorLoader>()?;
+//!         let id = ctx.parent_as::<i64>("authorId")?;
+//!         Ok(async move { Ok(loader.load(id).await?.unwrap_or(Value::Null)) })
 //!     })
 //!     .build()
 //!     .expect("valid server");
@@ -108,6 +109,7 @@ mod diagnostics;
 mod directive;
 mod entity;
 mod error;
+mod handler;
 mod lifecycle;
 mod loaders;
 mod local;
@@ -149,9 +151,16 @@ pub use entity::AsyncEntityResolver;
 pub use error::{
     Error, ErrorPolicy, INTERNAL_ERROR_MESSAGE, InternalErrorHook, Result, ToFieldError, codes,
 };
+pub use handler::{
+    EntityOutput, FieldItem, FieldOutput, IntoEntityResolver, IntoFieldResolver,
+    IntoListStreamResolver, IntoSubscriptionResolver, ResolveOutput, StreamOutput, marker,
+};
 pub use local::{IntoResolveOutput, WithLocal};
 pub use registration::Registration;
-pub use resolver::{AsyncResolver, DetachedAsyncResolver, MapResult, PropertyResolver};
+pub use resolver::{
+    AsyncResolver, DetachedAsyncResolver, MapResult, PropertyResolver, map_future_err,
+    map_future_ok,
+};
 pub use server::{Request, Response, Server};
 pub use subscription::{AsyncStreamResolver, EventStream, IntoEvent, ResponseStream};
 

@@ -676,7 +676,7 @@ where
             let resolvers = Arc::clone(&resolvers);
             move |ctx| resolvers.badge(&ctx, ListingRef::from_value_ref(ctx.parent())?)
         })
-        .detached_async_resolver("Listing", "author", {
+        .field_resolver("Listing", "author", {
             struct __Handler<__R>(Arc<__R>);
             impl<__R: ListingResolvers + Send + Sync + 'static> DetachedAsyncResolver for __Handler<__R> {
                 type Output = Author;
@@ -702,7 +702,7 @@ where
             let resolvers = Arc::clone(&resolvers);
             move |ctx| resolvers.label(&ctx, ProductRef::from_value_ref(ctx.parent())?)
         })
-        .detached_async_resolver("Product", "author", {
+        .field_resolver("Product", "author", {
             struct __Handler<__R>(Arc<__R>);
             impl<__R: ProductResolvers + Send + Sync + 'static> DetachedAsyncResolver for __Handler<__R> {
                 type Output = Author;
@@ -716,7 +716,7 @@ where
             }
             __Handler(Arc::clone(&resolvers))
         })
-        .async_list_stream("Product", "related", {
+        .list_stream_resolver("Product", "related", {
             struct __Handler<__R>(Arc<__R>);
             impl<__R: ProductResolvers + Send + Sync + 'static> AsyncStreamResolver for __Handler<__R> {
                 type Stream = EventStream<Product>;
@@ -735,7 +735,7 @@ pub fn register_product_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> 
 where
     R: ProductEntity + Send + Sync + 'static,
 {
-    builder.async_entity("Product", {
+    builder.entity_resolver("Product", {
         struct __Handler<__R>(Arc<__R>);
         impl<__R: ProductEntity + Send + Sync + 'static> AsyncEntityResolver for __Handler<__R> {
             type Output = Option<Product>;
@@ -758,7 +758,7 @@ where
     R: QueryResolvers + Send + Sync + 'static,
 {
     builder
-        .async_resolver("Query", "product", {
+        .field_resolver("Query", "product", {
             struct __Handler<__R>(Arc<__R>);
             impl<__R: QueryResolvers + Send + Sync + 'static> AsyncResolver for __Handler<__R> {
                 type Output = Option<Product>;
@@ -781,7 +781,7 @@ where
             let resolvers = Arc::clone(&resolvers);
             move |ctx| resolvers.viewer(&ctx)
         })
-        .list_stream("Query", "productStream", move |ctx| {
+        .resolver("Query", "productStream", move |ctx| {
             resolvers.product_stream(&ctx, QueryProductStreamArgs::from_ctx(&ctx)?)
         })
 }

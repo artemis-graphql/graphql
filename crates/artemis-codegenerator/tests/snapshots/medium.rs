@@ -12228,7 +12228,7 @@ pub fn register_domain0_entity_entity<R>(resolvers: Arc<R>, builder: ServerBuild
 where
     R: Domain0EntityEntity + Send + Sync + 'static,
 {
-    builder.entity_fn("Domain0Entity", move |ctx, representation| {
+    builder.entity("Domain0Entity", move |ctx, representation| {
         resolvers.resolve_reference(&ctx, Domain0EntityKey::from_representation(&representation)?)
     })
 }
@@ -12253,7 +12253,7 @@ pub fn register_domain10_entity_entity<R>(
 where
     R: Domain10EntityEntity + Send + Sync + 'static,
 {
-    builder.entity_fn("Domain10Entity", move |ctx, representation| {
+    builder.entity("Domain10Entity", move |ctx, representation| {
         resolvers.resolve_reference(&ctx, Domain10EntityKey::from_representation(&representation)?)
     })
 }
@@ -12278,7 +12278,7 @@ pub fn register_domain11_entity_entity<R>(
 where
     R: Domain11EntityEntity + Send + Sync + 'static,
 {
-    builder.entity_fn("Domain11Entity", move |ctx, representation| {
+    builder.entity("Domain11Entity", move |ctx, representation| {
         resolvers.resolve_reference(&ctx, Domain11EntityKey::from_representation(&representation)?)
     })
 }
@@ -12303,7 +12303,7 @@ pub fn register_domain12_entity_entity<R>(
 where
     R: Domain12EntityEntity + Send + Sync + 'static,
 {
-    builder.entity_fn("Domain12Entity", move |ctx, representation| {
+    builder.entity("Domain12Entity", move |ctx, representation| {
         resolvers.resolve_reference(&ctx, Domain12EntityKey::from_representation(&representation)?)
     })
 }
@@ -12328,7 +12328,7 @@ pub fn register_domain13_entity_entity<R>(
 where
     R: Domain13EntityEntity + Send + Sync + 'static,
 {
-    builder.entity_fn("Domain13Entity", move |ctx, representation| {
+    builder.entity("Domain13Entity", move |ctx, representation| {
         resolvers.resolve_reference(&ctx, Domain13EntityKey::from_representation(&representation)?)
     })
 }
@@ -12353,7 +12353,7 @@ pub fn register_domain14_entity_entity<R>(
 where
     R: Domain14EntityEntity + Send + Sync + 'static,
 {
-    builder.entity_fn("Domain14Entity", move |ctx, representation| {
+    builder.entity("Domain14Entity", move |ctx, representation| {
         resolvers.resolve_reference(&ctx, Domain14EntityKey::from_representation(&representation)?)
     })
 }
@@ -12378,7 +12378,7 @@ pub fn register_domain15_entity_entity<R>(
 where
     R: Domain15EntityEntity + Send + Sync + 'static,
 {
-    builder.entity_fn("Domain15Entity", move |ctx, representation| {
+    builder.entity("Domain15Entity", move |ctx, representation| {
         resolvers.resolve_reference(&ctx, Domain15EntityKey::from_representation(&representation)?)
     })
 }
@@ -12403,7 +12403,7 @@ pub fn register_domain16_entity_entity<R>(
 where
     R: Domain16EntityEntity + Send + Sync + 'static,
 {
-    builder.entity_fn("Domain16Entity", move |ctx, representation| {
+    builder.entity("Domain16Entity", move |ctx, representation| {
         resolvers.resolve_reference(&ctx, Domain16EntityKey::from_representation(&representation)?)
     })
 }
@@ -12428,7 +12428,7 @@ pub fn register_domain17_entity_entity<R>(
 where
     R: Domain17EntityEntity + Send + Sync + 'static,
 {
-    builder.entity_fn("Domain17Entity", move |ctx, representation| {
+    builder.entity("Domain17Entity", move |ctx, representation| {
         resolvers.resolve_reference(&ctx, Domain17EntityKey::from_representation(&representation)?)
     })
 }
@@ -12453,7 +12453,7 @@ pub fn register_domain18_entity_entity<R>(
 where
     R: Domain18EntityEntity + Send + Sync + 'static,
 {
-    builder.entity_fn("Domain18Entity", move |ctx, representation| {
+    builder.entity("Domain18Entity", move |ctx, representation| {
         resolvers.resolve_reference(&ctx, Domain18EntityKey::from_representation(&representation)?)
     })
 }
@@ -12478,7 +12478,7 @@ pub fn register_domain19_entity_entity<R>(
 where
     R: Domain19EntityEntity + Send + Sync + 'static,
 {
-    builder.entity_fn("Domain19Entity", move |ctx, representation| {
+    builder.entity("Domain19Entity", move |ctx, representation| {
         resolvers.resolve_reference(&ctx, Domain19EntityKey::from_representation(&representation)?)
     })
 }
@@ -12500,7 +12500,7 @@ pub fn register_domain1_entity_entity<R>(resolvers: Arc<R>, builder: ServerBuild
 where
     R: Domain1EntityEntity + Send + Sync + 'static,
 {
-    builder.entity_fn("Domain1Entity", move |ctx, representation| {
+    builder.entity("Domain1Entity", move |ctx, representation| {
         resolvers.resolve_reference(&ctx, Domain1EntityKey::from_representation(&representation)?)
     })
 }
@@ -12525,7 +12525,7 @@ pub fn register_domain20_entity_entity<R>(
 where
     R: Domain20EntityEntity + Send + Sync + 'static,
 {
-    builder.entity_fn("Domain20Entity", move |ctx, representation| {
+    builder.entity("Domain20Entity", move |ctx, representation| {
         resolvers.resolve_reference(&ctx, Domain20EntityKey::from_representation(&representation)?)
     })
 }
@@ -12550,7 +12550,7 @@ pub fn register_domain21_entity_entity<R>(
 where
     R: Domain21EntityEntity + Send + Sync + 'static,
 {
-    builder.entity_fn("Domain21Entity", move |ctx, representation| {
+    builder.entity("Domain21Entity", move |ctx, representation| {
         resolvers.resolve_reference(&ctx, Domain21EntityKey::from_representation(&representation)?)
     })
 }
@@ -12575,7 +12575,7 @@ pub fn register_domain22_entity_entity<R>(
 where
     R: Domain22EntityEntity + Send + Sync + 'static,
 {
-    builder.entity_fn("Domain22Entity", move |ctx, representation| {
+    builder.entity("Domain22Entity", move |ctx, representation| {
         resolvers.resolve_reference(&ctx, Domain22EntityKey::from_representation(&representation)?)
     })
 }
@@ -12600,7 +12600,7 @@ pub fn register_domain23_entity_entity<R>(
 where
     R: Domain23EntityEntity + Send + Sync + 'static,
 {
-    builder.entity_fn("Domain23Entity", move |ctx, representation| {
+    builder.entity("Domain23Entity", move |ctx, representation| {
         resolvers.resolve_reference(&ctx, Domain23EntityKey::from_representation(&representation)?)
     })
 }
@@ -12625,7 +12625,7 @@ pub fn register_domain24_entity_entity<R>(
 where
     R: Domain24EntityEntity + Send + Sync + 'static,
 {
-    builder.entity_fn("Domain24Entity", move |ctx, representation| {
+    builder.entity("Domain24Entity", move |ctx, representation| {
         resolvers.resolve_reference(&ctx, Domain24EntityKey::from_representation(&representation)?)
     })
 }
@@ -12647,7 +12647,7 @@ pub fn register_domain2_entity_entity<R>(resolvers: Arc<R>, builder: ServerBuild
 where
     R: Domain2EntityEntity + Send + Sync + 'static,
 {
-    builder.entity_fn("Domain2Entity", move |ctx, representation| {
+    builder.entity("Domain2Entity", move |ctx, representation| {
         resolvers.resolve_reference(&ctx, Domain2EntityKey::from_representation(&representation)?)
     })
 }
@@ -12669,7 +12669,7 @@ pub fn register_domain3_entity_entity<R>(resolvers: Arc<R>, builder: ServerBuild
 where
     R: Domain3EntityEntity + Send + Sync + 'static,
 {
-    builder.entity_fn("Domain3Entity", move |ctx, representation| {
+    builder.entity("Domain3Entity", move |ctx, representation| {
         resolvers.resolve_reference(&ctx, Domain3EntityKey::from_representation(&representation)?)
     })
 }
@@ -12691,7 +12691,7 @@ pub fn register_domain4_entity_entity<R>(resolvers: Arc<R>, builder: ServerBuild
 where
     R: Domain4EntityEntity + Send + Sync + 'static,
 {
-    builder.entity_fn("Domain4Entity", move |ctx, representation| {
+    builder.entity("Domain4Entity", move |ctx, representation| {
         resolvers.resolve_reference(&ctx, Domain4EntityKey::from_representation(&representation)?)
     })
 }
@@ -12713,7 +12713,7 @@ pub fn register_domain5_entity_entity<R>(resolvers: Arc<R>, builder: ServerBuild
 where
     R: Domain5EntityEntity + Send + Sync + 'static,
 {
-    builder.entity_fn("Domain5Entity", move |ctx, representation| {
+    builder.entity("Domain5Entity", move |ctx, representation| {
         resolvers.resolve_reference(&ctx, Domain5EntityKey::from_representation(&representation)?)
     })
 }
@@ -12735,7 +12735,7 @@ pub fn register_domain6_entity_entity<R>(resolvers: Arc<R>, builder: ServerBuild
 where
     R: Domain6EntityEntity + Send + Sync + 'static,
 {
-    builder.entity_fn("Domain6Entity", move |ctx, representation| {
+    builder.entity("Domain6Entity", move |ctx, representation| {
         resolvers.resolve_reference(&ctx, Domain6EntityKey::from_representation(&representation)?)
     })
 }
@@ -12757,7 +12757,7 @@ pub fn register_domain7_entity_entity<R>(resolvers: Arc<R>, builder: ServerBuild
 where
     R: Domain7EntityEntity + Send + Sync + 'static,
 {
-    builder.entity_fn("Domain7Entity", move |ctx, representation| {
+    builder.entity("Domain7Entity", move |ctx, representation| {
         resolvers.resolve_reference(&ctx, Domain7EntityKey::from_representation(&representation)?)
     })
 }
@@ -12779,7 +12779,7 @@ pub fn register_domain8_entity_entity<R>(resolvers: Arc<R>, builder: ServerBuild
 where
     R: Domain8EntityEntity + Send + Sync + 'static,
 {
-    builder.entity_fn("Domain8Entity", move |ctx, representation| {
+    builder.entity("Domain8Entity", move |ctx, representation| {
         resolvers.resolve_reference(&ctx, Domain8EntityKey::from_representation(&representation)?)
     })
 }
@@ -12801,7 +12801,7 @@ pub fn register_domain9_entity_entity<R>(resolvers: Arc<R>, builder: ServerBuild
 where
     R: Domain9EntityEntity + Send + Sync + 'static,
 {
-    builder.entity_fn("Domain9Entity", move |ctx, representation| {
+    builder.entity("Domain9Entity", move |ctx, representation| {
         resolvers.resolve_reference(&ctx, Domain9EntityKey::from_representation(&representation)?)
     })
 }

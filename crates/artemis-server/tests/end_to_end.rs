@@ -242,15 +242,15 @@ fn subgraph(db: &Arc<Db>) -> Server {
             let db = ctx.try_data::<Db>()?;
             Ok(reviews_where(db, |_| true).into_iter().take(first).collect::<Vec<_>>())
         })
-        .query_async("me", |ctx| {
+        .query("me", |ctx| {
             let viewer = ctx.data::<Viewer>().map(|v| v.0);
-            let users = ctx.loader::<UserLoader>();
-            async move {
+            let users = ctx.loader::<UserLoader>()?;
+            Ok(async move {
                 match viewer {
-                    Some(id) => Ok(users?.load(id).await?),
+                    Some(id) => Ok(users.load(id).await?),
                     None => Err(Error::new("Not signed in").with_code(codes::UNAUTHENTICATED)),
                 }
-            }
+            })
         })
         // Mutations
         .mutation("addReview", |ctx| {
@@ -286,10 +286,10 @@ fn subgraph(db: &Arc<Db>) -> Server {
             Ok(true)
         })
         // Fields
-        .resolver_async("Review", "author", |ctx| {
-            let users = ctx.loader::<UserLoader>();
-            let author = ctx.parent_as::<i64>("authorId");
-            async move { Ok(users?.load(author?).await?) }
+        .resolver("Review", "author", |ctx| {
+            let users = ctx.loader::<UserLoader>()?;
+            let author = ctx.parent_as::<i64>("authorId")?;
+            Ok(async move { Ok(users.load(author).await?) })
         })
         .resolver("Review", "product", |ctx| {
             Ok(Value::object([("upc", ctx.parent_field("productUpc").cloned().unwrap_or(Value::Null))]))
@@ -313,7 +313,7 @@ fn subgraph(db: &Arc<Db>) -> Server {
             Ok((!ratings.is_empty()).then(|| ratings.iter().sum::<i64>() as f64 / ratings.len() as f64))
         })
         // Entities
-        .entity_fn("Review", |ctx, rep| {
+        .entity("Review", |ctx, rep| {
             let id = rep.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
             let db = ctx.try_data::<Db>()?;
             Ok(reviews_where(db, |r| r.id.to_string() == id).pop())

@@ -119,17 +119,14 @@ fn server() -> (Server, Logs) {
                 .map(|id| Value::object([("id", Value::Int(id))]))
                 .collect::<Vec<_>>())
         })
-        .resolver_async("Post", "author", |ctx| {
-            let posts = ctx.loader::<PostAuthor>();
-            let authors = ctx.loader::<Authors>();
-            let id = ctx.parent_as::<i64>("id");
-            async move {
-                let author_id = posts?
-                    .load(id?)
-                    .await?
-                    .ok_or_else(|| Error::new("no post"))?;
-                Ok(authors?.load(author_id).await?.unwrap_or(Value::Null))
-            }
+        .resolver("Post", "author", |ctx| {
+            let posts = ctx.loader::<PostAuthor>()?;
+            let authors = ctx.loader::<Authors>()?;
+            let id = ctx.parent_as::<i64>("id")?;
+            Ok(async move {
+                let author_id = posts.load(id).await?.ok_or_else(|| Error::new("no post"))?;
+                Ok(authors.load(author_id).await?.unwrap_or(Value::Null))
+            })
         })
         .resolver("Author", "posts", |ctx| {
             let id: i64 = ctx.parent_as("id")?;
@@ -262,12 +259,11 @@ fn loader_configuration_and_named_loaders() {
             LoaderConfig::new().with_max_batch_size(2),
         )
         .loader_named("other", move || DataLoader::new(Authors(recorder.clone())))
-        .query_async("authors", |ctx| {
-            let main = ctx.loader::<Authors>();
-            let other = ctx.loader_named::<Authors>("other");
-            let ids = ctx.arg::<Vec<i64>>("ids");
-            async move {
-                let (main, other, ids) = (main?, other?, ids?);
+        .query("authors", |ctx| {
+            let main = ctx.loader::<Authors>()?;
+            let other = ctx.loader_named::<Authors>("other")?;
+            let ids = ctx.arg::<Vec<i64>>("ids")?;
+            Ok(async move {
                 let values = main.load_many_ordered(ids.clone()).await?;
                 let again = other.load_many_ordered(ids).await?;
                 assert_eq!(values, again);
@@ -275,7 +271,7 @@ fn loader_configuration_and_named_loaders() {
                     .into_iter()
                     .map(|v| v.and_then(|v| v.as_object()?.get("name").cloned()))
                     .collect::<Vec<_>>())
-            }
+            })
         })
         .build()
         .unwrap();
@@ -295,9 +291,9 @@ fn unregistered_loaders_are_internal_errors() {
     let server = Server::builder()
         .sdl("type Query { a: Int }")
         .expose_internal_errors(true)
-        .query_async("a", |ctx| {
-            let loader = ctx.loader::<PostAuthor>();
-            async move { Ok(loader?.load(1).await?) }
+        .query("a", |ctx| {
+            let loader = ctx.loader::<PostAuthor>()?;
+            Ok(async move { Ok(loader.load(1).await?) })
         })
         .build()
         .unwrap();

@@ -26,11 +26,11 @@
 //!   `ServerBuilder`.
 //!
 //! The generated code uses only the public API of `artemis-server`: it
-//! makes the builder calls (`sdl_named`, `resolver`, `async_resolver`,
-//! `detached_async_resolver`, `subscription`, `async_subscription`,
-//! `subscription_event`, `async_subscription_event`, `list_stream`,
-//! `async_list_stream`, `entity_fn`, `async_entity`, `scalar_fn`,
-//! `default_resolver`) a hand-written server would.
+//! makes the builder calls (`sdl_named`, `resolver`, `field_resolver`,
+//! `subscription`, `subscription_resolver`, `subscription_event`,
+//! `subscription_event_resolver`, `list_stream_resolver`, `entity`,
+//! `entity_resolver`, `scalar_fn`, `default_resolver`) a hand-written server
+//! would.
 //!
 //! # Use
 //!
@@ -181,7 +181,7 @@
 //! when async), where `T` is the field's type and
 //! `artemis_server::EventStream<T>` is a boxed `Stream` of `Result<T,
 //! Error>` events. It is registered with `ServerBuilder::subscription`
-//! (or `async_subscription`), and each event is executed against the
+//! (or `subscription_resolver`), and each event is executed against the
 //! subscription's selection set as the field's value.
 //!
 //! [`Config::subscription_event`] adds the optional per-event step: the
@@ -190,7 +190,7 @@
 //! second method, `{field}_event(&self, ctx, event, args) -> Result<T,
 //! Error>`, maps each event to the field's value with the field's
 //! arguments and the event's own dataloaders. It is registered with
-//! `ServerBuilder::subscription_event` (or `async_subscription_event` with
+//! `ServerBuilder::subscription_event` (or `subscription_event_resolver` with
 //! [`Config::subscription_event_async`]); an `Err` there is a field error of
 //! that event's response, and the subscription goes on.
 //!
@@ -212,7 +212,7 @@
 //! Result<EventStream<Item>, Error>> + Send`, implemented as `async fn`),
 //! where `Item` is the item type (`[Product!]!` streams `Product`,
 //! `[String]` streams `Option<String>`). It is registered with
-//! `ServerBuilder::list_stream` (`async_list_stream`): with `@stream` the
+//! `ServerBuilder::resolver` (or `list_stream_resolver` when async): with `@stream` the
 //! server sends each item as the stream produces it, and otherwise
 //! collects the stream into the list. An `Err` item ends the list with
 //! that field error. The option on a field that is not a list, or on a

@@ -1612,12 +1612,11 @@ fn emit_post_collapsed(f: &Func<'_>, out: &mut TokenStream) {
     emit::punct(out, ';', Spacing::Alone, cs);
 }
 
-/// Emit the body of a resolver or single-entity closure (sync or `try_*_async`).
+/// Emit the body of a resolver or single-entity closure (sync or async).
 fn emit_closure_body(g: &Gen<'_>, f: &Func<'_>, ctx: &str, rep: &str, body: &mut TokenStream) {
     let cs = Span::call_site();
-    let direct_try_async =
-        f.is_async && !f.receiver && !f.parent_receiver && matches!(f.output, Output::Result(_));
-    let inline = (!f.is_async || direct_try_async) && !f.moves_ctx_or_rep() && !f.parent_receiver;
+    let direct_async = f.is_async && !f.receiver && !f.parent_receiver;
+    let inline = (!f.is_async || direct_async) && !f.moves_ctx_or_rep() && !f.parent_receiver;
     if !inline {
         emit_pre(g, f, ctx, rep, false, body);
     }
@@ -1628,10 +1627,23 @@ fn emit_closure_body(g: &Gen<'_>, f: &Func<'_>, ctx: &str, rep: &str, body: &mut
     emit_this_clone(f, body);
     emit::path(body, &["core", "result", "Result", "Ok"], cs);
     emit::group(body, Delimiter::Parenthesis, cs, |ok| {
-        if direct_try_async {
-            // Return the async fn's future directly — no outer `async move`
-            // state machine and no nested future allocation overhead.
-            emit_call(g, f, ctx, rep, inline, ok);
+        if direct_async {
+            // Return the async fn's future directly (through a zero-state-machine
+            // map combinator) — no outer `async move` wrapper.
+            g.krate.emit(ok, cs);
+            emit::colon2(ok, cs);
+            emit::ident(
+                ok,
+                if matches!(f.output, Output::Result(_)) {
+                    "map_future_err"
+                } else {
+                    "map_future_ok"
+                },
+                cs,
+            );
+            emit::group(ok, Delimiter::Parenthesis, cs, |inner| {
+                emit_call(g, f, ctx, rep, inline, inner);
+            });
         } else {
             emit::ident(ok, "async", cs);
             emit::ident(ok, "move", cs);
@@ -1640,16 +1652,24 @@ fn emit_closure_body(g: &Gen<'_>, f: &Func<'_>, ctx: &str, rep: &str, body: &mut
                     emit_call(g, f, ctx, rep, false, fut);
                     emit::punct(fut, '.', Spacing::Alone, cs);
                     emit::ident(fut, "await", cs);
+                    emit::punct(fut, '.', Spacing::Alone, cs);
+                    emit::ident(fut, "map_err", cs);
+                    emit::group(fut, Delimiter::Parenthesis, cs, |a| {
+                        g.krate.emit(a, cs);
+                        emit::colon2(a, cs);
+                        emit::ident(a, "Error", cs);
+                        emit::colon2(a, cs);
+                        emit::ident(a, "from", cs);
+                    });
                 } else {
-                    // Use `Infallible` (which implements `Into<Error>`) so
-                    // `Result<T, Infallible>` has zero tag overhead and LLVM
-                    // drops the `Err` mapping branch in `TryAsyncFn`.
                     emit::path(fut, &["core", "result", "Result"], cs);
                     emit::colon2(fut, cs);
                     emit::punct(fut, '<', Spacing::Alone, cs);
                     emit::ident(fut, "_", cs);
                     emit::punct(fut, ',', Spacing::Alone, cs);
-                    emit::path(fut, &["core", "convert", "Infallible"], cs);
+                    g.krate.emit(fut, cs);
+                    emit::colon2(fut, cs);
+                    emit::ident(fut, "Error", cs);
                     emit::punct(fut, '>', Spacing::Alone, cs);
                     emit::colon2(fut, cs);
                     emit::ident(fut, "Ok", cs);
@@ -1664,8 +1684,8 @@ fn emit_closure_body(g: &Gen<'_>, f: &Func<'_>, ctx: &str, rep: &str, body: &mut
     });
 }
 
-/// Emit the resolver closure for `ServerBuilder::{resolver, query, mutation}`
-/// (sync) or their `try_*_async` variants directly into `out`.
+/// Emit the resolver closure for `ServerBuilder::{resolver, query, mutation,
+/// subscription}` (sync or async, single value or list stream).
 pub(crate) fn emit_resolver_closure(g: &Gen<'_>, f: &Func<'_>, out: &mut TokenStream) {
     let cs = Span::call_site();
     let ctx = "__artemis_ctx";
@@ -1687,78 +1707,7 @@ pub(crate) fn emit_resolver_closure(g: &Gen<'_>, f: &Func<'_>, out: &mut TokenSt
     });
 }
 
-/// Emit the closure for `ServerBuilder::list_stream_async`, which takes the
-/// setup future itself (no `Result` around it): extraction errors are
-/// raised inside the future, before the function is awaited.
-pub(crate) fn emit_list_stream_async_closure(g: &Gen<'_>, f: &Func<'_>, out: &mut TokenStream) {
-    let cs = Span::call_site();
-    let krate = g.krate;
-    let ctx = "__artemis_ctx";
-    let rep = "__artemis_none";
-    let collapse = f.fallible_count() >= 2;
-    emit::ident(out, "move", cs);
-    emit::punct(out, '|', Spacing::Alone, cs);
-    emit::ident(out, ctx, cs);
-    emit::punct(out, ':', Spacing::Alone, cs);
-    krate.emit(out, cs);
-    emit::colon2(out, cs);
-    emit::ident(out, "Ctx", cs);
-    emit::punct(out, '<', Spacing::Alone, cs);
-    emit::punct(out, '\'', Spacing::Joint, cs);
-    emit::ident(out, "_", cs);
-    emit::punct(out, '>', Spacing::Alone, cs);
-    emit::punct(out, '|', Spacing::Alone, cs);
-    emit::group(out, Delimiter::Brace, cs, |body| {
-        if collapse {
-            emit_pre_collapsed(g, f, ctx, rep, body);
-        } else {
-            emit_pre(g, f, ctx, rep, true, body);
-        }
-        emit_this_clone(f, body);
-        emit::ident(body, "async", cs);
-        emit::ident(body, "move", cs);
-        emit::group(body, Delimiter::Brace, cs, |fut| {
-            if collapse {
-                emit_post_collapsed(f, fut);
-            } else {
-                emit_post(f, fut);
-            }
-            if matches!(f.output, Output::Result(_)) {
-                emit_call(g, f, ctx, rep, false, fut);
-                emit::punct(fut, '.', Spacing::Alone, cs);
-                emit::ident(fut, "await", cs);
-                emit::punct(fut, '.', Spacing::Alone, cs);
-                emit::ident(fut, "map_err", cs);
-                emit::group(fut, Delimiter::Parenthesis, cs, |a| {
-                    krate.emit(a, cs);
-                    emit::colon2(a, cs);
-                    emit::ident(a, "Error", cs);
-                    emit::colon2(a, cs);
-                    emit::ident(a, "from", cs);
-                });
-            } else {
-                emit::path(fut, &["core", "result", "Result"], cs);
-                emit::colon2(fut, cs);
-                emit::punct(fut, '<', Spacing::Alone, cs);
-                emit::ident(fut, "_", cs);
-                emit::punct(fut, ',', Spacing::Alone, cs);
-                krate.emit(fut, cs);
-                emit::colon2(fut, cs);
-                emit::ident(fut, "Error", cs);
-                emit::punct(fut, '>', Spacing::Alone, cs);
-                emit::colon2(fut, cs);
-                emit::ident(fut, "Ok", cs);
-                emit::group(fut, Delimiter::Parenthesis, cs, |a| {
-                    emit_call(g, f, ctx, rep, false, a);
-                    emit::punct(a, '.', Spacing::Alone, cs);
-                    emit::ident(a, "await", cs);
-                });
-            }
-        });
-    });
-}
-
-/// Emit the closure for `ServerBuilder::entity_fn` / `try_entity_fn_async`.
+/// Emit the closure for `ServerBuilder::entity` (sync or async).
 pub(crate) fn emit_entity_single_closure(g: &Gen<'_>, f: &Func<'_>, out: &mut TokenStream) {
     let cs = Span::call_site();
     let ctx = "__artemis_ctx";

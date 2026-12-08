@@ -13,8 +13,8 @@ use artemis_core::incremental::ListStreamResolver;
 use artemis_core::{
     ApqConfig, DEFAULT_MAX_DEPTH, DocumentCache, DocumentCacheConfig, FieldResolver,
     FnTypeResolver, Instrumentation, PersistedOperations, RequestData, ResolveContext,
-    ResolveFuture, ResolverRegistry, ScalarCoercer, Schema, SchemaBuilder, Stream,
-    SubscriptionResolver, TrustedOperationsConfig, TypeDef, TypeResolver, Value, is_builtin_scalar,
+    ResolveFuture, ResolverRegistry, ScalarCoercer, Schema, SchemaBuilder, SubscriptionResolver,
+    TrustedOperationsConfig, TypeDef, TypeResolver, Value, is_builtin_scalar,
     is_introspection_type,
 };
 use artemis_dataloader::{BatchLoader, DataLoader, LoaderConfig};
@@ -28,12 +28,13 @@ use artemis_parser::{self as ast, OperationType};
 use crate::context::{Ctx, EntityCtx, Shared};
 use crate::diagnostics::{BuildError, Diagnostic, DiagnosticCode, hint};
 use crate::directive::{DirectiveLocation, DirectiveSite, DirectiveWiring};
-use crate::entity::{
-    AsyncEntityResolver, BorrowingEntityAsyncFn, EntityAsyncFn, EntityBatchFn, EntityFn,
-    EntityTryAsyncFn, LoaderEntity,
-};
+use crate::entity::{EntityBatchFn, LoaderEntity};
 use crate::error::{
     Error, ErrorPolicy, InternalErrorHook, RegisteredMapper, ToFieldError, mapper_for,
+};
+use crate::handler::{
+    EntityOutput, FieldOutput, IntoEntityResolver, IntoFieldResolver, IntoListStreamResolver,
+    IntoSubscriptionResolver, ResolveOutput, StreamOutput, marker,
 };
 use crate::lifecycle::{
     BUILTIN_DIRECTIVES, BuildEvent, Detection, DirectiveKnowledge, Federation, Stage,
@@ -45,17 +46,10 @@ use crate::pipeline::{
     PersistedDecision, PersistedHooks, TrustedSetting, UserHooks, assemble, decide_persisted,
 };
 use crate::registration::Registration;
-use crate::resolver::{
-    AsyncFn, AsyncResolver, BorrowingAsyncFn, DetachedAsyncFn, DetachedAsyncResolver,
-    PropertyResolver, SyncFn, TryAsyncFn,
-};
+use crate::resolver::PropertyResolver;
 use crate::scalar::FnScalar;
 use crate::sdl::{FnvBuildHasher, Kind, SchemaIndex, SdlSource, read_path};
 use crate::server::{BuiltSchema, FederationInfo, INST_STRIPES, Server, ServerInner};
-use crate::subscription::{
-    AsyncStreamResolver, BorrowingListStreamAsyncFn, BorrowingSubscribeAsyncFn, IntoEvent,
-    ListStreamAsyncFn, ListStreamFn, SubscribeAsyncFn, SubscribeFn, TrySubscribeAsyncFn,
-};
 
 /// Whether the server builds a federation subgraph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -159,14 +153,14 @@ type MakeResolver = Box<dyn FnOnce(&Arc<Shared>) -> Arc<dyn FieldResolver>>;
 type MakeListStream = Box<dyn FnOnce(&Arc<Shared>) -> Arc<dyn ListStreamResolver>>;
 
 /// How a field registration's resolver is made.
-enum Make {
+pub(crate) enum Make {
     Field(MakeResolver),
     FieldReady(Arc<dyn FieldResolver>),
     ListStream(MakeListStream),
     ListStreamReady(Arc<dyn ListStreamResolver>),
 }
 type MakeSubscriber = Box<dyn FnOnce(&Arc<Shared>) -> Arc<dyn SubscriptionResolver>>;
-enum SubscriberMake {
+pub(crate) enum SubscriberMake {
     Factory(MakeSubscriber),
     Ready(Arc<dyn SubscriptionResolver>),
 }
@@ -175,14 +169,15 @@ type InstallTypeResolver = Box<dyn FnOnce(&mut ResolverRegistry)>;
 
 /// What a field registration is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FieldKind {
+pub(crate) enum FieldKind {
     /// A field resolver (not allowed on root subscription fields).
     Resolver,
     /// The per-event step of a root subscription field
     /// ([`ServerBuilder::subscription_event`]).
     SubscriptionEvent,
-    /// An async-list resolver ([`ServerBuilder::list_stream`]): on a list
-    /// field that is not a root subscription field.
+    /// An async-list resolver (a field returning a `Stream` or registered with
+    /// [`ServerBuilder::list_stream_resolver`]): on a list field that is not a
+    /// root subscription field.
     ListStream,
 }
 
@@ -200,7 +195,7 @@ struct SubscriberRegistration {
     make: SubscriberMake,
 }
 
-enum EntityMake {
+pub(crate) enum EntityMake {
     Ready(Arc<dyn EntityResolver>),
     Factory(Box<dyn EntityFactory>),
 }
@@ -229,14 +224,14 @@ struct EntityRegistration {
 /// Creates an entity resolver once the error policy is known, and says
 /// which dataloader it uses (a trait object, so the loader check costs no
 /// field on registrations that use none).
-trait EntityFactory {
+pub(crate) trait EntityFactory {
     /// The dataloader the resolver looks up, and its type.
     fn loader(&self) -> Option<(LoaderLookup<'_>, LoaderType)>;
     fn make(self: Box<Self>, shared: &Arc<Shared>) -> Arc<dyn EntityResolver>;
 }
 
 /// An entity resolver that uses no dataloader.
-struct PlainEntity<F>(F);
+pub(crate) struct PlainEntity<F>(pub(crate) F);
 
 impl<F> EntityFactory for PlainEntity<F>
 where
@@ -452,22 +447,17 @@ impl ServerBuilder {
     // Field resolvers
     // ------------------------------------------------------------------
 
-    fn push_field(self, target: Target, field: impl Into<String>, make: MakeResolver) -> Self {
-        self.push_field_kind(target, field, FieldKind::Resolver, make)
-    }
-
-    fn push_field_kind(
+    fn push_built_field(
         mut self,
         target: Target,
         field: impl Into<String>,
-        kind: FieldKind,
-        make: MakeResolver,
+        built: marker::BuiltField,
     ) -> Self {
         self.fields.push(FieldRegistration {
             target,
             field: field.into(),
-            kind,
-            make: Make::Field(make),
+            kind: built.kind,
+            make: built.make,
         });
         self
     }
@@ -516,144 +506,20 @@ impl ServerBuilder {
         self
     }
 
-    fn push_list_stream(
-        mut self,
-        target: Target,
-        field: impl Into<String>,
-        make: MakeListStream,
-    ) -> Self {
-        self.fields.push(FieldRegistration {
-            target,
-            field: field.into(),
-            kind: FieldKind::ListStream,
-            make: Make::ListStream(make),
-        });
-        self
-    }
-
-    /// Register an async-list resolver for the list field
-    /// `type_name.field_name`: it returns a stream of the list's items
-    /// instead of the whole list (the graphql-js async iterable).
+    /// Register a resolver for `type_name.field_name`: synchronous, async,
+    /// fallible-setup async (`Result<Fut, Error>`), or (for list fields) a
+    /// [`Stream`](crate::stream::Stream) of items for `@stream` and list
+    /// collection.
     ///
-    /// With an active `@stream` on the field, the first `initialCount`
-    /// items go in the initial result and every later item in its own
-    /// payload as the stream produces it; the stream is dropped as soon as
-    /// the client goes away or the list's place in the response disappears.
-    /// Everywhere else the stream is collected into the list.
-    ///
-    /// Items are values ([`IntoResolveOutput`], including any
-    /// [`crate::IntoValue`] or [`crate::WithLocal`]) or `Result<T, E>` with
-    /// `E: Into<Error>`; an `Err` item ends the list with a field error at
-    /// the list field, mapped and masked by the error policy. The stream is
-    /// `'static`: take what it needs (a dataloader, application data) from
-    /// the [`Ctx`] first. Counts as the field's resolver for
-    /// [`ResolverRequirements`] and duplicate checks.
-    ///
-    /// ```
-    /// use artemis_server::{Server, stream};
-    ///
-    /// let server = Server::builder()
-    ///     .sdl("type Query { numbers(to: Int!): [Int!]! }")
-    ///     .list_stream("Query", "numbers", |ctx| {
-    ///         let to: i64 = ctx.arg("to")?;
-    ///         Ok(stream::iter(1..=to))
-    ///     })
-    ///     .build()
-    ///     .unwrap();
-    /// ```
-    pub fn list_stream<F, S>(
-        self,
-        type_name: impl Into<String>,
-        field_name: impl Into<String>,
-        f: F,
-    ) -> Self
-    where
-        F: Fn(Ctx<'_>) -> Result<S, Error> + Send + Sync + 'static,
-        S: Stream + Send + 'static,
-        S::Item: IntoEvent,
-    {
-        self.push_list_stream(
-            Target::Type(type_name.into()),
-            field_name,
-            Box::new(move |shared| {
-                Arc::new(ListStreamFn {
-                    f,
-                    shared: Arc::clone(shared),
-                    _stream: PhantomData,
-                })
-            }),
-        )
-    }
-
-    /// Register an async-list resolver whose setup awaits (see
-    /// [`list_stream`](Self::list_stream)).
-    pub fn list_stream_async<F, Fut, S>(
-        self,
-        type_name: impl Into<String>,
-        field_name: impl Into<String>,
-        f: F,
-    ) -> Self
-    where
-        F: Fn(Ctx<'_>) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<S, Error>> + Send + 'static,
-        S: Stream + Send + 'static,
-        S::Item: IntoEvent,
-    {
-        self.push_list_stream(
-            Target::Type(type_name.into()),
-            field_name,
-            Box::new(move |shared| {
-                Arc::new(ListStreamAsyncFn {
-                    f,
-                    shared: Arc::clone(shared),
-                    _stream: PhantomData,
-                })
-            }),
-        )
-    }
-
-    /// Register an [`AsyncStreamResolver`] for the list field
-    /// `type_name.field_name` whose async setup may borrow `&self` and [`Ctx`].
-    pub fn async_list_stream<R>(
-        self,
-        type_name: impl Into<String>,
-        field_name: impl Into<String>,
-        resolver: R,
-    ) -> Self
-    where
-        R: AsyncStreamResolver,
-        <R::Stream as Stream>::Item: IntoEvent,
-    {
-        self.push_list_stream(
-            Target::Type(type_name.into()),
-            field_name,
-            Box::new(move |shared| {
-                Arc::new(BorrowingListStreamAsyncFn {
-                    resolver,
-                    shared: Arc::clone(shared),
-                })
-            }),
-        )
-    }
-
-    /// Register any `artemis-core` [`ListStreamResolver`] for the list
-    /// field `type_name.field_name` (the escape hatch).
-    pub fn list_stream_resolver(
-        mut self,
-        type_name: impl Into<String>,
-        field_name: impl Into<String>,
-        resolver: impl ListStreamResolver + 'static,
-    ) -> Self {
-        self.fields.push(FieldRegistration {
-            target: Target::Type(type_name.into()),
-            field: field_name.into(),
-            kind: FieldKind::ListStream,
-            make: Make::ListStreamReady(Arc::new(resolver)),
-        });
-        self
-    }
-
-    /// Register a synchronous resolver for `type_name.field_name`.
+    /// - **Synchronous** (`|ctx| Ok(value)`): runs with zero future boxing.
+    /// - **Async** (`|ctx| async move { Ok(value) }`): runs on the executor's
+    ///   zero-clone detached fast path.
+    /// - **Fallible-setup async** (`|ctx| { let x = ctx.arg("x")?; Ok(async move { ... }) }`):
+    ///   `?` works at the lookup site, setup errors short-circuit without
+    ///   boxing, and valid calls stay on the detached fast path.
+    /// - **Async list** (`|ctx| Ok(stream::iter(...))` or async setup
+    ///   returning a stream): with `@stream` items are sent as the stream
+    ///   produces them; everywhere else the stream is collected into the list.
     ///
     /// ```
     /// # use artemis_server::{Server, Value};
@@ -666,286 +532,110 @@ impl ServerBuilder {
     ///     .build()
     ///     .unwrap();
     /// ```
-    pub fn resolver<F, T>(
+    pub fn resolver<F, Out, M>(
         self,
         type_name: impl Into<String>,
         field_name: impl Into<String>,
         f: F,
     ) -> Self
     where
-        F: Fn(Ctx<'_>) -> Result<T, Error> + Send + Sync + 'static,
-        T: IntoResolveOutput + 'static,
+        F: Fn(Ctx<'_>) -> Out + Send + Sync + 'static,
+        M: marker::Sealed,
+        Out: FieldOutput<M>,
     {
-        self.push_field(
+        self.push_built_field(
             Target::Type(type_name.into()),
             field_name,
-            Box::new(move |shared| {
-                Arc::new(SyncFn {
-                    f,
-                    shared: Arc::clone(shared),
-                })
-            }),
+            Out::into_built(f, marker::Token(())),
         )
     }
 
-    /// Register an async resolver for `type_name.field_name`. Take what the
-    /// future needs from the [`Ctx`] (arguments, [`Ctx::data_arc`],
-    /// [`Ctx::loader`]) before the `async move` block.
-    pub fn resolver_async<F, Fut, T>(
-        self,
-        type_name: impl Into<String>,
-        field_name: impl Into<String>,
-        f: F,
-    ) -> Self
-    where
-        F: Fn(Ctx<'_>) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<T, Error>> + Send + 'static,
-        T: IntoResolveOutput + 'static,
-    {
-        self.push_field(
-            Target::Type(type_name.into()),
-            field_name,
-            Box::new(move |shared| {
-                Arc::new(AsyncFn {
-                    f,
-                    shared: Arc::clone(shared),
-                })
-            }),
-        )
-    }
-
-    /// Register an async resolver for `type_name.field_name` whose synchronous
-    /// setup (reading arguments, data and loaders from [`Ctx`]) may fail
-    /// before creating the future.
-    ///
-    /// Compared to [`resolver_async`](Self::resolver_async), `?` works
-    /// directly in the setup closure so setup errors short-circuit without
-    /// boxing a future and the returned future can be an `async fn` directly
-    /// without an outer `async move` wrapper.
-    pub fn try_resolver_async<F, Fut, T, E>(
-        self,
-        type_name: impl Into<String>,
-        field_name: impl Into<String>,
-        f: F,
-    ) -> Self
-    where
-        F: Fn(Ctx<'_>) -> Result<Fut, Error> + Send + Sync + 'static,
-        Fut: Future<Output = Result<T, E>> + Send + 'static,
-        T: IntoResolveOutput + 'static,
-        E: Into<Error> + 'static,
-    {
-        self.push_field(
-            Target::Type(type_name.into()),
-            field_name,
-            Box::new(move |shared| {
-                Arc::new(TryAsyncFn {
-                    f,
-                    shared: Arc::clone(shared),
-                })
-            }),
-        )
-    }
-
-    /// Register an [`AsyncResolver`] for `type_name.field_name` whose future
-    /// may borrow `&self` and [`Ctx`].
-    pub fn async_resolver<R>(
+    /// Register a trait-based field resolver for `type_name.field_name`: any
+    /// `artemis-core` [`FieldResolver`], [`crate::AsyncResolver`] (whose
+    /// future may borrow `&self` and `&Ctx<'_>` across `.await`), or
+    /// [`crate::DetachedAsyncResolver`] (zero-clone detached fast path).
+    pub fn field_resolver<R, M>(
         self,
         type_name: impl Into<String>,
         field_name: impl Into<String>,
         resolver: R,
     ) -> Self
     where
-        R: AsyncResolver,
+        M: marker::Sealed,
+        R: IntoFieldResolver<M>,
     {
-        self.push_field(
+        self.push_built_field(
             Target::Type(type_name.into()),
             field_name,
-            Box::new(move |shared| {
-                Arc::new(BorrowingAsyncFn {
-                    resolver,
-                    shared: Arc::clone(shared),
-                })
-            }),
+            resolver.into_built(false, marker::Token(())),
         )
     }
 
-    /// Register a [`DetachedAsyncResolver`] for `type_name.field_name` whose
-    /// future may borrow `&self` while staying on the executor's zero-clone
-    /// detached fast path.
-    pub fn detached_async_resolver<R>(
+    /// Register a trait-based async-list resolver for the list field
+    /// `type_name.field_name`: any `artemis-core` [`ListStreamResolver`] or
+    /// [`crate::AsyncStreamResolver`].
+    pub fn list_stream_resolver<R, M>(
         self,
         type_name: impl Into<String>,
         field_name: impl Into<String>,
         resolver: R,
     ) -> Self
     where
-        R: DetachedAsyncResolver,
+        M: marker::Sealed,
+        R: IntoListStreamResolver<M>,
     {
-        self.push_field(
+        self.push_built_field(
             Target::Type(type_name.into()),
             field_name,
-            Box::new(move |shared| {
-                Arc::new(DetachedAsyncFn {
-                    resolver,
-                    shared: Arc::clone(shared),
-                })
-            }),
+            resolver.into_built(marker::Token(())),
         )
     }
 
-    /// Register any `artemis-core` [`FieldResolver`] for
-    /// `type_name.field_name` (the escape hatch for resolvers that borrow
-    /// from the context across an await).
-    pub fn field_resolver(
-        mut self,
-        type_name: impl Into<String>,
-        field_name: impl Into<String>,
-        resolver: impl FieldResolver + 'static,
-    ) -> Self {
-        self.fields.push(FieldRegistration {
-            target: Target::Type(type_name.into()),
-            field: field_name.into(),
-            kind: FieldKind::Resolver,
-            make: Make::FieldReady(Arc::new(resolver)),
-        });
-        self
-    }
-
-    /// Register a synchronous resolver on the query root type (whatever it
-    /// is named).
-    pub fn query<F, T>(self, field_name: impl Into<String>, f: F) -> Self
-    where
-        F: Fn(Ctx<'_>) -> Result<T, Error> + Send + Sync + 'static,
-        T: IntoResolveOutput + 'static,
-    {
-        self.root_sync(OperationType::Query, field_name, f)
-    }
-
-    /// Register an async resolver on the query root type.
-    pub fn query_async<F, Fut, T>(self, field_name: impl Into<String>, f: F) -> Self
-    where
-        F: Fn(Ctx<'_>) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<T, Error>> + Send + 'static,
-        T: IntoResolveOutput + 'static,
-    {
-        self.root_async(OperationType::Query, field_name, f)
-    }
-
-    /// Register an async resolver on the query root type whose synchronous
-    /// setup may fail before creating the future (see
-    /// [`try_resolver_async`](Self::try_resolver_async)).
+    /// Register a resolver on the query root type (whatever it is named):
+    /// synchronous, async, fallible-setup async, or a stream for a list field
+    /// (see [`resolver`](Self::resolver)).
     ///
     /// ```
-    /// # use artemis_server::{Error, Server};
+    /// # use artemis_server::{Error, Server, stream};
     /// async fn double(n: i32) -> Result<i32, Error> {
     ///     Ok(n * 2)
     /// }
     ///
     /// let server = Server::builder()
-    ///     .sdl("type Query { double(n: Int!): Int! }")
-    ///     .try_query_async("double", |ctx| Ok(double(ctx.arg::<i32>("n")?)))
+    ///     .sdl("type Query { ok: Boolean! double(n: Int!): Int! numbers(to: Int!): [Int!]! }")
+    ///     .query("ok", |_| Ok(true))
+    ///     .query("double", |ctx| Ok(double(ctx.arg::<i32>("n")?)))
+    ///     .query("numbers", |ctx| Ok(stream::iter(1..=ctx.arg::<i64>("to")?)))
     ///     .build()
     ///     .unwrap();
     /// ```
-    pub fn try_query_async<F, Fut, T, E>(self, field_name: impl Into<String>, f: F) -> Self
+    pub fn query<F, Out, M>(self, field_name: impl Into<String>, f: F) -> Self
     where
-        F: Fn(Ctx<'_>) -> Result<Fut, Error> + Send + Sync + 'static,
-        Fut: Future<Output = Result<T, E>> + Send + 'static,
-        T: IntoResolveOutput + 'static,
-        E: Into<Error> + 'static,
+        F: Fn(Ctx<'_>) -> Out + Send + Sync + 'static,
+        M: marker::Sealed,
+        Out: FieldOutput<M>,
     {
-        self.root_try_async(OperationType::Query, field_name, f)
-    }
-
-    /// Register a synchronous resolver on the mutation root type. Mutation
-    /// root fields run one after another, in document order.
-    pub fn mutation<F, T>(self, field_name: impl Into<String>, f: F) -> Self
-    where
-        F: Fn(Ctx<'_>) -> Result<T, Error> + Send + Sync + 'static,
-        T: IntoResolveOutput + 'static,
-    {
-        self.root_sync(OperationType::Mutation, field_name, f)
-    }
-
-    /// Register an async resolver on the mutation root type.
-    pub fn mutation_async<F, Fut, T>(self, field_name: impl Into<String>, f: F) -> Self
-    where
-        F: Fn(Ctx<'_>) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<T, Error>> + Send + 'static,
-        T: IntoResolveOutput + 'static,
-    {
-        self.root_async(OperationType::Mutation, field_name, f)
-    }
-
-    /// Register an async resolver on the mutation root type whose synchronous
-    /// setup may fail before creating the future (see
-    /// [`try_resolver_async`](Self::try_resolver_async)).
-    pub fn try_mutation_async<F, Fut, T, E>(self, field_name: impl Into<String>, f: F) -> Self
-    where
-        F: Fn(Ctx<'_>) -> Result<Fut, Error> + Send + Sync + 'static,
-        Fut: Future<Output = Result<T, E>> + Send + 'static,
-        T: IntoResolveOutput + 'static,
-        E: Into<Error> + 'static,
-    {
-        self.root_try_async(OperationType::Mutation, field_name, f)
-    }
-
-    fn root_sync<F, T>(self, op: OperationType, field_name: impl Into<String>, f: F) -> Self
-    where
-        F: Fn(Ctx<'_>) -> Result<T, Error> + Send + Sync + 'static,
-        T: IntoResolveOutput + 'static,
-    {
-        self.push_field(
-            Target::Root(op),
+        self.push_built_field(
+            Target::Root(OperationType::Query),
             field_name,
-            Box::new(move |shared| {
-                Arc::new(SyncFn {
-                    f,
-                    shared: Arc::clone(shared),
-                })
-            }),
+            Out::into_built(f, marker::Token(())),
         )
     }
 
-    fn root_async<F, Fut, T>(self, op: OperationType, field_name: impl Into<String>, f: F) -> Self
+    /// Register a resolver on the mutation root type: synchronous, async,
+    /// fallible-setup async, or a stream for a list field (see
+    /// [`resolver`](Self::resolver)). Mutation root fields run one after
+    /// another, in document order.
+    pub fn mutation<F, Out, M>(self, field_name: impl Into<String>, f: F) -> Self
     where
-        F: Fn(Ctx<'_>) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<T, Error>> + Send + 'static,
-        T: IntoResolveOutput + 'static,
+        F: Fn(Ctx<'_>) -> Out + Send + Sync + 'static,
+        M: marker::Sealed,
+        Out: FieldOutput<M>,
     {
-        self.push_field(
-            Target::Root(op),
+        self.push_built_field(
+            Target::Root(OperationType::Mutation),
             field_name,
-            Box::new(move |shared| {
-                Arc::new(AsyncFn {
-                    f,
-                    shared: Arc::clone(shared),
-                })
-            }),
-        )
-    }
-
-    fn root_try_async<F, Fut, T, E>(
-        self,
-        op: OperationType,
-        field_name: impl Into<String>,
-        f: F,
-    ) -> Self
-    where
-        F: Fn(Ctx<'_>) -> Result<Fut, Error> + Send + Sync + 'static,
-        Fut: Future<Output = Result<T, E>> + Send + 'static,
-        T: IntoResolveOutput + 'static,
-        E: Into<Error> + 'static,
-    {
-        self.push_field(
-            Target::Root(op),
-            field_name,
-            Box::new(move |shared| {
-                Arc::new(TryAsyncFn {
-                    f,
-                    shared: Arc::clone(shared),
-                })
-            }),
+            Out::into_built(f, marker::Token(())),
         )
     }
 
@@ -953,26 +643,26 @@ impl ServerBuilder {
     // Subscriptions
     // ------------------------------------------------------------------
 
-    fn push_subscriber(
+    fn push_built_subscriber(
         mut self,
         target: Target,
         field: impl Into<String>,
-        make: MakeSubscriber,
+        built: marker::BuiltSubscriber,
     ) -> Self {
         self.subscribers.push(SubscriberRegistration {
             target,
             field: field.into(),
-            make: SubscriberMake::Factory(make),
+            make: built.make,
         });
         self
     }
 
     /// Register the subscribe resolver of root subscription field
-    /// `field_name`: it creates the field's source stream for each
-    /// subscription (the graphql-java `DataFetcher` returning a
-    /// `Publisher`). Every item the stream yields is one event: by default
-    /// the event is the field's value, executed with the operation's
-    /// selection set like a query result (register
+    /// `field_name` (synchronous, async, or fallible-setup async): it creates
+    /// the field's source stream for each subscription (the graphql-java
+    /// `DataFetcher` returning a `Publisher`). Every item the stream yields is
+    /// one event: by default the event is the field's value, executed with the
+    /// operation's selection set like a query result (register
     /// [`subscription_event`](Self::subscription_event) to map it first).
     ///
     /// The stream is any `Stream` whose items are values ([`IntoResolveOutput`],
@@ -1013,114 +703,45 @@ impl ServerBuilder {
     ///     .build()
     ///     .unwrap();
     /// ```
-    pub fn subscription<F, S>(self, field_name: impl Into<String>, f: F) -> Self
+    pub fn subscription<F, Out, M>(self, field_name: impl Into<String>, f: F) -> Self
     where
-        F: Fn(Ctx<'_>) -> Result<S, Error> + Send + Sync + 'static,
-        S: Stream + Send + 'static,
-        S::Item: IntoEvent,
+        F: Fn(Ctx<'_>) -> Out + Send + Sync + 'static,
+        M: marker::Sealed,
+        Out: StreamOutput<M>,
     {
-        self.push_subscriber(
+        self.push_built_subscriber(
             Target::Root(OperationType::Subscription),
             field_name,
-            Box::new(move |shared| {
-                Arc::new(SubscribeFn {
-                    f,
-                    shared: Arc::clone(shared),
-                    _stream: PhantomData,
-                })
-            }),
+            Out::into_built(f, marker::Token(())),
         )
     }
 
-    /// Register an async subscribe resolver for root subscription field
-    /// `field_name` (a setup that awaits, such as connecting to a message
-    /// broker). Take what the future needs from the [`Ctx`] before the
-    /// `async move` block. See [`subscription`](Self::subscription).
-    pub fn subscription_async<F, Fut, S>(self, field_name: impl Into<String>, f: F) -> Self
-    where
-        F: Fn(Ctx<'_>) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<S, Error>> + Send + 'static,
-        S: Stream + Send + 'static,
-        S::Item: IntoEvent,
-    {
-        self.push_subscriber(
-            Target::Root(OperationType::Subscription),
-            field_name,
-            Box::new(move |shared| {
-                Arc::new(SubscribeAsyncFn {
-                    f,
-                    shared: Arc::clone(shared),
-                    _stream: PhantomData,
-                })
-            }),
-        )
-    }
-
-    /// Register an async subscribe resolver whose synchronous setup (reading
-    /// arguments, data and loaders from [`Ctx`]) may fail before creating
-    /// the future (see [`try_resolver_async`](Self::try_resolver_async)).
-    pub fn try_subscription_async<F, Fut, S, E>(self, field_name: impl Into<String>, f: F) -> Self
-    where
-        F: Fn(Ctx<'_>) -> Result<Fut, Error> + Send + Sync + 'static,
-        Fut: Future<Output = Result<S, E>> + Send + 'static,
-        S: Stream + Send + 'static,
-        S::Item: IntoEvent,
-        E: Into<Error> + 'static,
-    {
-        self.push_subscriber(
-            Target::Root(OperationType::Subscription),
-            field_name,
-            Box::new(move |shared| {
-                Arc::new(TrySubscribeAsyncFn {
-                    f,
-                    shared: Arc::clone(shared),
-                    _stream: PhantomData,
-                })
-            }),
-        )
-    }
-
-    /// Register an [`AsyncStreamResolver`] for root subscription field
-    /// `field_name` whose async setup may borrow `&self` and [`Ctx`].
-    pub fn async_subscription<R>(self, field_name: impl Into<String>, resolver: R) -> Self
-    where
-        R: AsyncStreamResolver,
-        <R::Stream as Stream>::Item: IntoEvent,
-    {
-        self.push_subscriber(
-            Target::Root(OperationType::Subscription),
-            field_name,
-            Box::new(move |shared| {
-                Arc::new(BorrowingSubscribeAsyncFn {
-                    resolver,
-                    shared: Arc::clone(shared),
-                })
-            }),
-        )
-    }
-
-    /// Register any `artemis-core` [`SubscriptionResolver`] for
-    /// `type_name.field_name`, which must be a root subscription field (the
-    /// escape hatch, like [`field_resolver`](Self::field_resolver)).
-    pub fn subscription_resolver(
-        mut self,
+    /// Register a trait-based subscribe resolver for `type_name.field_name`,
+    /// which must be a root subscription field: any `artemis-core`
+    /// [`SubscriptionResolver`] or [`crate::AsyncStreamResolver`].
+    pub fn subscription_resolver<R, M>(
+        self,
         type_name: impl Into<String>,
         field_name: impl Into<String>,
-        resolver: impl SubscriptionResolver + 'static,
-    ) -> Self {
-        self.subscribers.push(SubscriberRegistration {
-            target: Target::Type(type_name.into()),
-            field: field_name.into(),
-            make: SubscriberMake::Ready(Arc::new(resolver)),
-        });
-        self
+        resolver: R,
+    ) -> Self
+    where
+        M: marker::Sealed,
+        R: IntoSubscriptionResolver<M>,
+    {
+        self.push_built_subscriber(
+            Target::Type(type_name.into()),
+            field_name,
+            resolver.into_built(marker::Token(())),
+        )
     }
 
     /// Register the optional per-event step of root subscription field
-    /// `field_name`: it maps each source event (its [`Ctx::parent`]) to the
-    /// field's value, with the field's arguments and the event's
-    /// dataloaders. Errors are field errors of that event's response (the
-    /// subscription goes on). Requires a subscribe resolver for the field
+    /// `field_name` (synchronous, async, or fallible-setup async): it maps
+    /// each source event (its [`Ctx::parent`]) to the field's value, with the
+    /// field's arguments and the event's dataloaders. Errors are field errors
+    /// of that event's response (the subscription goes on). Requires a
+    /// subscribe resolver for the field
     /// ([`subscription`](Self::subscription)).
     ///
     /// ```
@@ -1137,62 +758,35 @@ impl ServerBuilder {
     ///     .build()
     ///     .unwrap();
     /// ```
-    pub fn subscription_event<F, T>(self, field_name: impl Into<String>, f: F) -> Self
+    pub fn subscription_event<F, Out, M>(self, field_name: impl Into<String>, f: F) -> Self
     where
-        F: Fn(Ctx<'_>) -> Result<T, Error> + Send + Sync + 'static,
-        T: IntoResolveOutput + 'static,
+        F: Fn(Ctx<'_>) -> Out + Send + Sync + 'static,
+        M: marker::Sealed,
+        Out: ResolveOutput<M>,
     {
-        self.push_field_kind(
+        self.push_built_field(
             Target::Root(OperationType::Subscription),
             field_name,
-            FieldKind::SubscriptionEvent,
-            Box::new(move |shared| {
-                Arc::new(SyncFn {
-                    f,
-                    shared: Arc::clone(shared),
-                })
-            }),
+            Out::into_built(f, marker::Token(())),
         )
     }
 
-    /// Register an async per-event step for root subscription field
-    /// `field_name` (see [`subscription_event`](Self::subscription_event)).
-    pub fn subscription_event_async<F, Fut, T>(self, field_name: impl Into<String>, f: F) -> Self
+    /// Register a trait-based per-event step for root subscription field
+    /// `field_name`: any `artemis-core` [`FieldResolver`],
+    /// [`crate::AsyncResolver`], or [`crate::DetachedAsyncResolver`].
+    pub fn subscription_event_resolver<R, M>(
+        self,
+        field_name: impl Into<String>,
+        resolver: R,
+    ) -> Self
     where
-        F: Fn(Ctx<'_>) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<T, Error>> + Send + 'static,
-        T: IntoResolveOutput + 'static,
+        M: marker::Sealed,
+        R: IntoFieldResolver<M>,
     {
-        self.push_field_kind(
+        self.push_built_field(
             Target::Root(OperationType::Subscription),
             field_name,
-            FieldKind::SubscriptionEvent,
-            Box::new(move |shared| {
-                Arc::new(AsyncFn {
-                    f,
-                    shared: Arc::clone(shared),
-                })
-            }),
-        )
-    }
-
-    /// Register an [`AsyncResolver`] as the per-event step for root
-    /// subscription field `field_name` whose future may borrow `&self` and
-    /// [`Ctx`].
-    pub fn async_subscription_event<R>(self, field_name: impl Into<String>, resolver: R) -> Self
-    where
-        R: AsyncResolver,
-    {
-        self.push_field_kind(
-            Target::Root(OperationType::Subscription),
-            field_name,
-            FieldKind::SubscriptionEvent,
-            Box::new(move |shared| {
-                Arc::new(BorrowingAsyncFn {
-                    resolver,
-                    shared: Arc::clone(shared),
-                })
-            }),
+            resolver.into_built(true, marker::Token(())),
         )
     }
 
@@ -1308,40 +902,26 @@ impl ServerBuilder {
         self.push_entity(type_name, Box::new(PlainEntity(make)))
     }
 
-    /// Register any `artemis-federation` [`EntityResolver`] for entity
-    /// type `type_name`; it receives every representation of the type in a
-    /// request as one batch.
-    pub fn entity(
+    fn push_built_entity(
         mut self,
         type_name: impl Into<String>,
-        resolver: impl EntityResolver + 'static,
+        built: marker::BuiltEntity,
     ) -> Self {
         self.entities.push(EntityRegistration {
             type_name: type_name.into(),
-            make: EntityMake::Ready(Arc::new(resolver)),
+            make: built.make,
         });
         self
     }
 
-    /// Register a synchronous per-representation entity resolver. Return
-    /// `Ok(Value::Null)` (or `Ok(None)`) for an entity that does not exist.
-    pub fn entity_fn<F, T>(self, type_name: impl Into<String>, f: F) -> Self
-    where
-        F: Fn(EntityCtx<'_>, Representation) -> Result<T, Error> + Send + Sync + 'static,
-        T: IntoResolveOutput + 'static,
-    {
-        self.push_plain_entity(type_name, move |shared| {
-            Arc::new(EntityFn {
-                f,
-                shared: Arc::clone(shared),
-            })
-        })
-    }
-
-    /// Register an async per-representation entity resolver. The futures of
-    /// one batch run concurrently, so dataloader loads they make are
-    /// dispatched together. Take what the future needs from the
-    /// [`EntityCtx`] before the `async move` block.
+    /// Register a per-representation entity resolver for entity type
+    /// `type_name`: synchronous, async, or fallible-setup async
+    /// (`Result<Fut, Error>`). Return `Ok(Value::Null)` (or `Ok(None)`) for an
+    /// entity that does not exist.
+    ///
+    /// For async resolvers, the futures of one batch run concurrently so
+    /// dataloader loads they make are dispatched together, and fallible-setup
+    /// errors short-circuit without boxing a future.
     ///
     /// ```
     /// # use artemis_server::{Server, Value};
@@ -1352,7 +932,7 @@ impl ServerBuilder {
     ///         type User @key(fields: "id") { id: ID! name: String! }
     ///     "#)
     ///     .query("ping", |_ctx| Ok(true))
-    ///     .entity_fn_async("User", |_ctx, rep| {
+    ///     .entity("User", |_ctx, rep| {
     ///         let id = rep.get("id").and_then(Value::as_str).map(str::to_owned);
     ///         async move {
     ///             Ok(id.map(|id| Value::object([("id", Value::from(id.as_str())), ("name", Value::from("Ada"))])))
@@ -1361,52 +941,25 @@ impl ServerBuilder {
     ///     .build()
     ///     .unwrap();
     /// ```
-    pub fn entity_fn_async<F, Fut, T>(self, type_name: impl Into<String>, f: F) -> Self
+    pub fn entity<F, Out, M>(self, type_name: impl Into<String>, f: F) -> Self
     where
-        F: Fn(EntityCtx<'_>, Representation) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<T, Error>> + Send + 'static,
-        T: IntoResolveOutput + Send + 'static,
+        F: Fn(EntityCtx<'_>, Representation) -> Out + Send + Sync + 'static,
+        M: marker::Sealed,
+        Out: EntityOutput<M>,
     {
-        self.push_plain_entity(type_name, move |shared| {
-            Arc::new(EntityAsyncFn {
-                f,
-                shared: Arc::clone(shared),
-            })
-        })
+        self.push_built_entity(type_name, Out::into_built(f, marker::Token(())))
     }
 
-    /// Register an async per-representation entity resolver whose synchronous
-    /// setup (reading key fields, data and loaders from [`EntityCtx`] /
-    /// [`Representation`]) may fail before creating the future. Setup errors
-    /// resolve immediately without boxing a future, while valid
-    /// representations still run concurrently in one batch wave.
-    pub fn try_entity_fn_async<F, Fut, T, E>(self, type_name: impl Into<String>, f: F) -> Self
+    /// Register a trait-based entity resolver for entity type `type_name`: any
+    /// `artemis-federation` [`EntityResolver`] (receiving every representation
+    /// of the type in a request as one batch) or [`crate::AsyncEntityResolver`]
+    /// (per-representation `async fn` borrowing `&self` and `&EntityCtx<'_>`).
+    pub fn entity_resolver<R, M>(self, type_name: impl Into<String>, resolver: R) -> Self
     where
-        F: Fn(EntityCtx<'_>, Representation) -> Result<Fut, Error> + Send + Sync + 'static,
-        Fut: Future<Output = Result<T, E>> + Send + 'static,
-        T: IntoResolveOutput + Send + 'static,
-        E: Into<Error> + 'static,
+        M: marker::Sealed,
+        R: IntoEntityResolver<M>,
     {
-        self.push_plain_entity(type_name, move |shared| {
-            Arc::new(EntityTryAsyncFn {
-                f,
-                shared: Arc::clone(shared),
-            })
-        })
-    }
-
-    /// Register an [`AsyncEntityResolver`] for entity `type_name` whose
-    /// per-representation futures may borrow `&self` and [`EntityCtx`].
-    pub fn async_entity<R>(self, type_name: impl Into<String>, resolver: R) -> Self
-    where
-        R: AsyncEntityResolver,
-    {
-        self.push_plain_entity(type_name, move |shared| {
-            Arc::new(BorrowingEntityAsyncFn {
-                resolver,
-                shared: Arc::clone(shared),
-            })
-        })
+        self.push_built_entity(type_name, resolver.into_built(marker::Token(())))
     }
 
     /// Register an async batch entity resolver: one call per request with
@@ -2991,7 +2544,7 @@ impl<'a> Verifier<'a> {
                     Diagnostic::new(
                         DiagnosticCode::MissingEntityResolver,
                         "this entity type has a resolvable @key but no entity resolver (register \
-                         one with ServerBuilder::entity_fn / entity_batch / entity_loader, or \
+                         one with ServerBuilder::entity / entity_batch / entity_loader, or \
                          entity_from_representation if its fields come from the representation)",
                     )
                     .at(e.name.clone()),

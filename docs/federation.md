@@ -32,7 +32,7 @@ const SDL: &str = r#"
 let server = Server::builder()
     .sdl(SDL)
     .query("topProduct", |_| Ok(Value::Null))
-    .entity_fn("Product", |_ctx, rep| {
+    .entity("Product", |_ctx, rep| {
         // `@requires(fields: "weight")`: the router sends `weight` in the
         // representation.
         let weight = rep.get("weight").and_then(Value::as_i64).unwrap_or(0);
@@ -64,7 +64,7 @@ routed by `__typename` and batched per type:
 
 | Builder call | Schema-first macro | Called |
 |---|---|---|
-| `entity_fn` / `entity_fn_async` / `try_entity_fn_async` | `#[entity(Type)]` on a function | once per representation |
+| `entity` | `#[entity(Type)]` on a function | once per representation (sync or async) |
 | `entity_batch` | `#[entity(Type, batch)]` on a function | once per type per request, with every representation |
 | `entity_loader::<L>(type, key)` | `#[entity(Type, key = "sku", loader = L)]` (or `key = ["a", "b"]`) on `#[resolvers]` / unit struct, or `#[entity_key(Type, loader = L)]` on a key-projection function | through this request's `DataLoader<L>`: `key` projects a representation to `L::Key` |
 | `entity_from_representation` | `#[entity(Type, from_representation)]` on `#[resolvers]` / unit struct | the representation itself is the entity (no lookup) |
@@ -100,7 +100,7 @@ const SDL: &str = r#"
 let server = Server::builder()
     .sdl(SDL)
     .query("ping", |_| Ok("pong"))
-    .entity_fn("Product", |_ctx, rep| {
+    .entity("Product", |_ctx, rep| {
         let upc = rep.get("upc").and_then(Value::as_str).unwrap_or("");
         Ok(Value::object([
             ("upc", Value::from(upc)),

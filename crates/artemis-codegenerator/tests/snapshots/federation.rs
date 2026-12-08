@@ -564,7 +564,7 @@ pub fn register_account_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> 
 where
     R: AccountEntity + Send + Sync + 'static,
 {
-    builder.entity_fn("Account", move |ctx, representation| {
+    builder.entity("Account", move |ctx, representation| {
         let key = AccountKey::from_representation(&representation)?;
         resolvers.resolve_reference(&ctx, key, representation)
     })
@@ -575,7 +575,7 @@ pub fn register_book_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> Ser
 where
     R: BookEntity + Send + Sync + 'static,
 {
-    builder.async_entity("Book", {
+    builder.entity_resolver("Book", {
         struct __Handler<__R>(Arc<__R>);
         impl<__R: BookEntity + Send + Sync + 'static> AsyncEntityResolver for __Handler<__R> {
             type Output = Option<Book>;
@@ -597,7 +597,7 @@ pub fn register_media_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> Se
 where
     R: MediaEntity + Send + Sync + 'static,
 {
-    builder.entity_fn("Media", move |ctx, representation| {
+    builder.entity("Media", move |ctx, representation| {
         resolvers.resolve_reference(&ctx, MediaKey::from_representation(&representation)?)
     })
 }
@@ -622,7 +622,7 @@ pub fn register_user_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> Ser
 where
     R: UserEntity + Send + Sync + 'static,
 {
-    builder.entity_fn("User", move |ctx, representation| {
+    builder.entity("User", move |ctx, representation| {
         resolvers.resolve_reference(&ctx, UserKey::from_representation(&representation)?)
     })
 }

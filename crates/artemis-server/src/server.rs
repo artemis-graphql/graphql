@@ -437,7 +437,10 @@ impl Server {
     ///
     /// Dropping (or [closing](artemis_core::ResponseStream::close)) the
     /// stream cancels all pending work at once, including async-list item
-    /// streams (see [`ServerBuilder::list_stream`](crate::ServerBuilder::list_stream)).
+    /// streams (registered by returning a [`stream::Stream`](crate::stream::Stream)
+    /// from [`ServerBuilder::query`](crate::ServerBuilder::query),
+    /// [`ServerBuilder::mutation`](crate::ServerBuilder::mutation), or
+    /// [`ServerBuilder::resolver`](crate::ServerBuilder::resolver)).
     /// The stream is `'static` and `Send` and keeps the server alive.
     #[allow(clippy::result_large_err)] // the request error is the response itself
     pub async fn execute_incremental(&self, request: Request) -> Result<ResponseStream, Response> {

@@ -393,7 +393,7 @@ impl Config {
     /// its trait method returns a stream of the list's items
     /// (`EventStream<Item>`, `artemis_server`'s boxed `Stream` of
     /// `Result<Item, Error>`) instead of the whole list, registered with
-    /// `ServerBuilder::list_stream`. With `@stream` (incremental delivery)
+    /// `ServerBuilder::resolver`. With `@stream` (incremental delivery)
     /// the first `initialCount` items go in the initial result and every
     /// later item in its own payload as the stream produces it; everywhere
     /// else the stream is collected into the list. An `Err` item ends the
@@ -409,7 +409,7 @@ impl Config {
     ///     .config(Config::new().list_stream("Query.numbers"))
     ///     .render()?;
     /// assert!(code.contains("args: QueryNumbersArgs) -> Result<EventStream<i32>, Error>;"));
-    /// assert!(code.contains(r#".list_stream("Query", "numbers", "#));
+    /// assert!(code.contains(r#".resolver("Query", "numbers", "#));
     /// # Ok::<(), artemis_codegenerator::CodegenError>(())
     /// ```
     pub fn list_stream(mut self, coordinate: impl Into<String>) -> Self {
@@ -421,7 +421,7 @@ impl Config {
     /// method setting the stream up (returning
     /// `impl Future<Output = Result<EventStream<Item>, Error>> + Send`,
     /// implemented as `async fn`), registered with
-    /// `ServerBuilder::async_list_stream`.
+    /// `ServerBuilder::list_stream_resolver`.
     ///
     /// ```
     /// use artemis_codegenerator::{Config, Generator};
@@ -433,7 +433,7 @@ impl Config {
     /// assert!(code.contains(
     ///     "-> impl Future<Output = Result<EventStream<Option<String>>, Error>> + Send;"
     /// ));
-    /// assert!(code.contains(r#".async_list_stream("User", "posts", "#));
+    /// assert!(code.contains(r#".list_stream_resolver("User", "posts", "#));
     /// # Ok::<(), artemis_codegenerator::CodegenError>(())
     /// ```
     pub fn list_stream_async(mut self, coordinate: impl Into<String>) -> Self {
@@ -483,7 +483,7 @@ impl Config {
 
     /// Like [`subscription_event`](Config::subscription_event), with an
     /// async event method (implemented as `async fn`, registered with
-    /// `ServerBuilder::async_subscription_event`).
+    /// `ServerBuilder::subscription_event_resolver`).
     pub fn subscription_event_async(
         mut self,
         coordinate: impl Into<String>,
@@ -500,7 +500,7 @@ impl Config {
     }
 
     /// Make the reference resolver of entity `type_name` async (implemented as
-    /// `async fn`, registered with `ServerBuilder::async_entity`).
+    /// `async fn`, registered with `ServerBuilder::entity_resolver`).
     ///
     /// ```
     /// use artemis_codegenerator::{Config, Generator};

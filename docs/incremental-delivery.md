@@ -13,10 +13,11 @@ format (`pending` ids and `subPath`, as implemented by graphql-js 17), not
 the older `path`/`label` one. `Server::execute` still returns the complete,
 merged result for the same document.
 
-A list field registered with `list_stream` returns a `Stream` of items
-instead of a whole list. Under `@stream`, the first `initialCount` items go
-in the initial result and each later item is sent as the stream produces
-it. Without `@stream`, the stream is collected into the list.
+A list field returning a `Stream` of items (from `query`, `mutation`, or
+`resolver`) streams its items instead of returning a whole list. Under
+`@stream`, the first `initialCount` items go in the initial result and each
+later item is sent as the stream produces it. Without `@stream`, the stream is
+collected into the list.
 
 ```rust
 use artemis_server::{Server, stream};
@@ -27,7 +28,7 @@ let server = Server::builder()
     .incremental_delivery(true)
     .query("fast", |_| Ok("now"))
     .query("slow", |_| Ok("later"))
-    .list_stream("Query", "items", |ctx| Ok(stream::iter(1..=ctx.arg::<i64>("n")?)))
+    .query("items", |ctx| Ok(stream::iter(1..=ctx.arg::<i64>("n")?)))
     .build()
     .unwrap();
 let tester = Tester::new(server);
@@ -105,7 +106,7 @@ The `artemis_core::incremental` module docs have the full model. In short:
   item that errors ends the stream the same way.
 - Work whose place in the response disappeared is dropped as soon as that
   is known. Dropping the stream drops everything still pending, including
-  `list_stream` streams.
+  async-list item streams.
 - `Server::execute` and subscriptions ignore the directives. On a
   subscription, validation allows them only with an `if` that can be
   `false`, as graphql-js 17 does.

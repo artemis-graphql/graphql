@@ -250,10 +250,10 @@ fn author_value(a: AuthorRecord) -> Value {
 pub fn dynamic(store: &Arc<Store>) -> Server {
     base(store)
         .sdl(SDL)
-        .query_async("product", |ctx| {
-            let loader = ctx.loader::<ProductLoader>();
-            let id = ctx.arg::<String>("id");
-            async move { Ok(loader?.load(id?).await?.as_ref().map(record_value)) }
+        .query("product", |ctx| {
+            let loader = ctx.loader::<ProductLoader>()?;
+            let id = ctx.arg::<String>("id")?;
+            Ok(async move { Ok(loader.load(id).await?.as_ref().map(record_value)) })
         })
         .query("products", |ctx| {
             let first = ctx.arg::<Option<i64>>("first")?.unwrap_or(10);
@@ -314,16 +314,15 @@ pub fn dynamic(store: &Arc<Store>) -> Server {
             let price = ctx.parent_as::<i64>("price")?;
             Ok(label(&name, price))
         })
-        .resolver_async("Product", "author", |ctx| {
-            let loader = ctx.loader::<AuthorLoader>();
-            let id = ctx.parent_as::<String>("authorId");
-            async move {
-                let id = id?;
-                let author = loader?.load(id.clone()).await?;
+        .resolver("Product", "author", |ctx| {
+            let loader = ctx.loader::<AuthorLoader>()?;
+            let id = ctx.parent_as::<String>("authorId")?;
+            Ok(async move {
+                let author = loader.load(id.clone()).await?;
                 author
                     .map(author_value)
                     .ok_or_else(|| Error::internal_message(format!("no author {id}")))
-            }
+            })
         })
         .resolver("Listing", "summary", |ctx| {
             let title = ctx.parent_as::<String>("title")?;
@@ -335,18 +334,17 @@ pub fn dynamic(store: &Arc<Store>) -> Server {
             let price = ctx.parent_as::<i64>("price")?;
             Ok(badge(&currency, price))
         })
-        .resolver_async("Listing", "author", |ctx| {
-            let loader = ctx.loader::<AuthorLoader>();
-            let id = ctx.parent_as::<String>("authorId");
-            async move {
-                let id = id?;
-                let author = loader?.load(id.clone()).await?;
+        .resolver("Listing", "author", |ctx| {
+            let loader = ctx.loader::<AuthorLoader>()?;
+            let id = ctx.parent_as::<String>("authorId")?;
+            Ok(async move {
+                let author = loader.load(id.clone()).await?;
                 author
                     .map(author_value)
                     .ok_or_else(|| Error::internal_message(format!("no author {id}")))
-            }
+            })
         })
-        .list_stream("Query", "productStream", |ctx| {
+        .query("productStream", |ctx| {
             let first = ctx.arg::<Option<i64>>("first")?.unwrap_or(10);
             let store = ctx.try_data::<Store>()?;
             let first = usize::try_from(first).unwrap_or(0);
@@ -357,34 +355,30 @@ pub fn dynamic(store: &Arc<Store>) -> Server {
                 .collect();
             Ok(iter(items))
         })
-        .list_stream_async("Product", "related", |ctx| {
-            let first = ctx.arg::<Option<i64>>("first");
-            let price = ctx.parent_as::<i64>("price");
-            let store = ctx.data_arc::<Store>();
-            async move {
-                let first = usize::try_from(first?.unwrap_or(3)).unwrap_or(0);
-                let items: Vec<Value> = store?
-                    .list(first, Some(price?), None)
+        .resolver("Product", "related", |ctx| {
+            let first = ctx.arg::<Option<i64>>("first")?;
+            let price = ctx.parent_as::<i64>("price")?;
+            let store = ctx.data_arc::<Store>()?;
+            Ok(async move {
+                let first = usize::try_from(first.unwrap_or(3)).unwrap_or(0);
+                let items: Vec<Value> = store
+                    .list(first, Some(price), None)
                     .into_iter()
                     .map(record_value)
                     .collect();
                 Ok(iter(items))
-            }
+            })
         })
-        .entity_fn_async("Product", |ctx, representation| {
-            let loader = ctx.loader::<ProductLoader>();
+        .entity("Product", |ctx, representation| {
+            let loader = ctx.loader::<ProductLoader>()?;
             let id = representation
                 .get("id")
                 .and_then(Value::as_str)
-                .map(str::to_owned);
-            async move {
-                let Some(id) = id else {
-                    return Err(Error::new(
-                        "representation of Product does not contain its key fields",
-                    ));
-                };
-                Ok(loader?.load(id).await?.as_ref().map(record_value))
-            }
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    Error::new("representation of Product does not contain its key fields")
+                })?;
+            Ok(async move { Ok(loader.load(id).await?.as_ref().map(record_value)) })
         })
         .build()
         .expect("dynamic server")

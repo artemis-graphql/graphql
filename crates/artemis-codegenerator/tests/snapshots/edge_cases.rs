@@ -1476,7 +1476,7 @@ pub fn register_tree<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuil
 where
     R: TreeResolvers + Send + Sync + 'static,
 {
-    builder.detached_async_resolver("Tree", "children", {
+    builder.field_resolver("Tree", "children", {
         struct __Handler<__R>(Arc<__R>);
         impl<__R: TreeResolvers + Send + Sync + 'static> DetachedAsyncResolver for __Handler<__R> {
             type Output = Vec<Tree>;

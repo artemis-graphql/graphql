@@ -177,7 +177,7 @@ fn subscription_streams_one_response_per_event() {
 #[test]
 fn async_and_typed_subscribe_resolvers() {
     let server = base()
-        .subscription_async("postAdded", |ctx| {
+        .subscription("postAdded", |ctx| {
             let prefix: Result<String, Error> = ctx.arg("prefix");
             let prefix = prefix.unwrap_or_default();
             async move {
@@ -191,9 +191,9 @@ fn async_and_typed_subscribe_resolvers() {
                 Ok(events)
             }
         })
-        .try_subscription_async("ticks", |ctx| {
+        .subscription("ticks", |ctx| {
             let count: i64 = ctx.arg("count")?;
-            Ok(async move { Ok::<_, Error>(stream::iter(0..count)) })
+            Ok(async move { Ok(stream::iter(0..count)) })
         })
         .build()
         .unwrap();
@@ -235,7 +235,7 @@ fn event_resolver_maps_each_event() {
                 ("title", Value::from(format!("{prefix}#{id}"))),
             ]))
         })
-        .subscription_event_async("ticks", |ctx| {
+        .subscription_event("ticks", |ctx| {
             let n = ctx.parent().as_i64().unwrap_or_default();
             async move { Ok(n * 10) }
         })
@@ -532,10 +532,10 @@ fn loader_server(feed: &Feed, authors: &Authors) -> Server {
             Ok(feed.subscribe())
         })
         .subscription("ticks", |_| Ok(stream::iter(0..1_i64)))
-        .resolver_async("Post", "author", |ctx| {
-            let loader = ctx.loader::<Authors>();
-            let id = ctx.parent_as::<i64>("id");
-            async move { Ok(loader?.load(id? % 2).await?.unwrap_or(Value::Null)) }
+        .resolver("Post", "author", |ctx| {
+            let loader = ctx.loader::<Authors>()?;
+            let id = ctx.parent_as::<i64>("id")?;
+            Ok(async move { Ok(loader.load(id % 2).await?.unwrap_or(Value::Null)) })
         })
         .build()
         .unwrap()
@@ -564,10 +564,10 @@ fn every_event_gets_fresh_dataloaders() {
             let feed = feed.clone();
             move |_| Ok(feed.subscribe())
         })
-        .resolver_async("Post", "author", |ctx| {
-            let loader = ctx.loader::<Authors>();
-            let id = ctx.parent_as::<i64>("id");
-            async move { Ok(loader?.load(id? % 2).await?.unwrap_or(Value::Null)) }
+        .resolver("Post", "author", |ctx| {
+            let loader = ctx.loader::<Authors>()?;
+            let id = ctx.parent_as::<i64>("id")?;
+            Ok(async move { Ok(loader.load(id % 2).await?.unwrap_or(Value::Null)) })
         })
         .build()
         .unwrap();
@@ -825,7 +825,7 @@ fn subscriptions_on_a_federation_subgraph() {
             "#,
         )
         .query("post", |ctx| Ok(post(ctx.arg("id")?)))
-        .entity_fn("Post", |_ctx, representation| {
+        .entity("Post", |_ctx, representation| {
             let id = representation
                 .get("id")
                 .and_then(Value::as_i64)

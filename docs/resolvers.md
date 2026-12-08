@@ -51,10 +51,13 @@ Tester::new(server)
     .assert_data(r#"{"product":{"price":"19.99 EUR","taxed":"23.98 EUR"}}"#);
 ```
 
-- `query`, `mutation` and `resolver` take synchronous closures.
-  `query_async`, `resolver_async` and the other `_async` variants take
-  closures that return a future. `try_*_async` closures can fail before
-  returning the future.
+- `query`, `mutation` and `resolver` each accept a synchronous closure
+  (`|ctx| Ok(value)`), an async closure (`|ctx| async move { ... }`), a
+  fallible-setup async closure (`|ctx| { let x = ctx.arg("x")?; Ok(async move { ... }) }`),
+  or (on a list field) a `Stream` of items for `@stream` and list collection.
+  For trait-based resolvers whose futures borrow `&self` and `&Ctx<'_>` across
+  `.await`, use `field_resolver` (`AsyncResolver`, `DetachedAsyncResolver`, or
+  `artemis_core::FieldResolver`).
 - Values convert through `IntoValue` (results) and `FromValue` /
   `FromValueRef` (arguments and parents). These are implemented for the
   scalars, `Option`, `Vec`, `Value` and `OrderedMap`, and derived by the

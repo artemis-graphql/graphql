@@ -97,12 +97,11 @@ pub(crate) struct EntityTryAsyncFn<F> {
     pub(crate) shared: Arc<Shared>,
 }
 
-impl<F, Fut, T, E> EntityResolver for EntityTryAsyncFn<F>
+impl<F, Fut, T> EntityResolver for EntityTryAsyncFn<F>
 where
     F: Fn(EntityCtx<'_>, Representation) -> Result<Fut, Error> + Send + Sync,
-    Fut: Future<Output = Result<T, E>> + Send + 'static,
+    Fut: Future<Output = Result<T, Error>> + Send + 'static,
     T: IntoResolveOutput + Send + 'static,
-    E: Into<Error>,
 {
     fn resolve_entities<'a>(
         &'a self,
@@ -119,7 +118,7 @@ where
                 Ok(fut) => Box::pin(fut.map(move |res| {
                     let item = match res {
                         Ok(v) => Ok(v.into_resolve_output()),
-                        Err(e) => Err(policy.map(e.into())),
+                        Err(e) => Err(policy.map(e)),
                     };
                     Ok(vec![item])
                 })),
@@ -195,7 +194,7 @@ where
 /// An async per-representation entity resolver whose future may borrow `&self`
 /// and [`EntityCtx`].
 ///
-/// Register with [`crate::ServerBuilder::async_entity`]. All representations
+/// Register with [`crate::ServerBuilder::entity_resolver`]. All representations
 /// in a batch run concurrently inside one batch wave so their dataloader loads
 /// share a single dispatch, and implementations can be written as `async fn`
 /// without boxing or hoisting context lookups.

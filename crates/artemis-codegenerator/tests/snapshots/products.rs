@@ -665,7 +665,7 @@ pub fn register_deprecated_product_entity<R>(
 where
     R: DeprecatedProductEntity + Send + Sync + 'static,
 {
-    builder.entity_fn("DeprecatedProduct", move |ctx, representation| {
+    builder.entity("DeprecatedProduct", move |ctx, representation| {
         let key = DeprecatedProductKey::from_representation(&representation)?;
         resolvers.resolve_reference(&ctx, key)
     })
@@ -676,7 +676,7 @@ pub fn register_inventory_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -
 where
     R: InventoryEntity + Send + Sync + 'static,
 {
-    builder.entity_fn("Inventory", move |ctx, representation| {
+    builder.entity("Inventory", move |ctx, representation| {
         resolvers.resolve_reference(&ctx, InventoryKey::from_representation(&representation)?)
     })
 }
@@ -686,7 +686,7 @@ pub fn register_product_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> 
 where
     R: ProductEntity + Send + Sync + 'static,
 {
-    builder.entity_fn("Product", move |ctx, representation| {
+    builder.entity("Product", move |ctx, representation| {
         resolvers.resolve_reference(&ctx, ProductKey::from_representation(&representation)?)
     })
 }
@@ -699,7 +699,7 @@ pub fn register_product_research_entity<R>(
 where
     R: ProductResearchEntity + Send + Sync + 'static,
 {
-    builder.entity_fn("ProductResearch", move |ctx, representation| {
+    builder.entity("ProductResearch", move |ctx, representation| {
         resolvers.resolve_reference(&ctx, ProductResearchKey::from_representation(&representation)?)
     })
 }
@@ -725,7 +725,7 @@ pub fn register_user_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> Ser
 where
     R: UserEntity + Send + Sync + 'static,
 {
-    builder.entity_fn("User", move |ctx, representation| {
+    builder.entity("User", move |ctx, representation| {
         let key = UserKey::from_representation(&representation)?;
         resolvers.resolve_reference(&ctx, key, representation)
     })

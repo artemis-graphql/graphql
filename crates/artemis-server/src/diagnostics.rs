@@ -80,8 +80,9 @@ pub enum DiagnosticCode {
     /// with [`crate::ResolverRequirements::root_fields`], and always when an
     /// event resolver is registered for it).
     MissingSubscribeResolver,
-    /// An async-list resolver ([`crate::ServerBuilder::list_stream`]) is
-    /// registered on a field whose type is not a list.
+    /// An async-list resolver (a field returning a `Stream` or registered via
+    /// [`crate::ServerBuilder::list_stream_resolver`]) is registered on a
+    /// field whose type is not a list.
     NotAListField,
     /// Invalid or conflicting persisted operations configuration (for example
     /// enabling both allow-list mode and Automatic Persisted Queries).

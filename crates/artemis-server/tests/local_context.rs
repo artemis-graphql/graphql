@@ -283,7 +283,7 @@ fn federation_entities_propagate_per_entity_local_context() {
         .sdl(sdl)
         .query("ok", |_| Ok(true))
         .batch_loader(ItemLoader)
-        .entity_fn("Single", |ctx, rep| {
+        .entity("Single", |ctx, rep| {
             let id = rep
                 .fields()
                 .get("id")
@@ -412,7 +412,7 @@ fn subscription_and_list_stream_with_local() {
             ",
         )
         .incremental_delivery(true)
-        .list_stream("Query", "items", |ctx| {
+        .query("items", |ctx| {
             let org = ctx
                 .local::<Org>()
                 .map_or_else(|| "none".to_owned(), |o| o.0.clone());

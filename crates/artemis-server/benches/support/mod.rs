@@ -496,15 +496,15 @@ fn server_loaders(builder: ServerBuilder) -> ServerBuilder {
     builder
         .batch_loader(AuthorLoader)
         .batch_loader(OrgLoader)
-        .resolver_async("Post", "author", |ctx| {
-            let loader = ctx.loader::<AuthorLoader>();
-            let id = ctx.parent_as::<i64>("id");
-            async move { Ok(loader?.load(id? % 20).await?) }
+        .resolver("Post", "author", |ctx| {
+            let loader = ctx.loader::<AuthorLoader>()?;
+            let id = ctx.parent_as::<i64>("id")?;
+            Ok(async move { Ok(loader.load(id % 20).await?) })
         })
-        .resolver_async("Author", "org", |ctx| {
-            let loader = ctx.loader::<OrgLoader>();
-            let id = ctx.parent_as::<i64>("id");
-            async move { Ok(loader?.load(id? % 5).await?) }
+        .resolver("Author", "org", |ctx| {
+            let loader = ctx.loader::<OrgLoader>()?;
+            let id = ctx.parent_as::<i64>("id")?;
+            Ok(async move { Ok(loader.load(id % 5).await?) })
         })
 }
 
@@ -743,11 +743,11 @@ fn products_builder() -> ServerBuilder {
                 _ => None,
             })
         })
-        .entity_fn("Product", |_ctx, rep| Ok(product(rep)))
-        .entity_fn("ProductResearch", |_ctx, rep| Ok(rep.into_value()))
-        .entity_fn("User", |_ctx, rep| Ok(rep.into_value()))
-        .entity_fn("DeprecatedProduct", |_ctx, rep| Ok(rep.into_value()))
-        .entity_fn("Inventory", |_ctx, rep| Ok(rep.into_value()))
+        .entity("Product", |_ctx, rep| Ok(product(rep)))
+        .entity("ProductResearch", |_ctx, rep| Ok(rep.into_value()))
+        .entity("User", |_ctx, rep| Ok(rep.into_value()))
+        .entity("DeprecatedProduct", |_ctx, rep| Ok(rep.into_value()))
+        .entity("Inventory", |_ctx, rep| Ok(rep.into_value()))
 }
 
 fn products_core() -> Schema {

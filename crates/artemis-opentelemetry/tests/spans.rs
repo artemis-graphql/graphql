@@ -353,7 +353,7 @@ async fn cancelled_query_and_subscription_close_all_open_spans() {
 
     let server = Server::builder()
         .sdl("type Query { hang: String! } type Subscription { forever: Int! }")
-        .query_async("hang", move |_| {
+        .query("hang", move |_| {
             let entered = Arc::clone(&entered_clone);
             let gate = Arc::clone(&gate_clone);
             async move {
@@ -408,7 +408,7 @@ async fn incoming_traceparent_and_resolver_outbound_span_propagation_through_axu
 
     let server = Server::builder()
         .sdl("type Query { callDownstream: String! }")
-        .query_async("callDownstream", move |ctx| {
+        .query("callDownstream", move |ctx| {
             let tracer = outbound_tracer.clone();
             let req_trace_id = ctx
                 .data::<RequestTraceContext>()

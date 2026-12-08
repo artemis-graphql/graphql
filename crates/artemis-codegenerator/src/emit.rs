@@ -2722,7 +2722,7 @@ impl Emitter<'_> {
                     let sync = self.rt(Rt::Sync);
                     let handler_trait = self.rt(Rt::AsyncEntityResolver);
                     c.begin_line();
-                    c.push("builder.async_entity(");
+                    c.push("builder.entity_resolver(");
                     c.push_lit(t.type_name);
                     c.push(", {");
                     c.end_open();
@@ -2752,7 +2752,7 @@ impl Emitter<'_> {
                     c.close("})");
                 } else {
                     c.begin_line();
-                    c.push("builder.entity_fn(");
+                    c.push("builder.entity(");
                     c.push_lit(t.type_name);
                     c.push(", move |ctx, representation| {");
                     c.end_open();
@@ -2808,7 +2808,7 @@ impl Emitter<'_> {
         }
     }
 
-    /// `.subscription_event(field, ..)` or `.async_subscription_event(field, ..)` for `m`'s event step.
+    /// `.subscription_event(field, ..)` or `.subscription_event_resolver(field, ..)` for `m`'s event step.
     fn register_event(
         &self,
         c: &mut Code,
@@ -2829,7 +2829,7 @@ impl Emitter<'_> {
             let sync = self.rt(Rt::Sync);
             let handler_trait = self.rt(Rt::AsyncResolver);
             c.begin_line();
-            c.push(".async_subscription_event(");
+            c.push(".subscription_event_resolver(");
             c.push_lit(m.field);
             c.push(", {");
             c.end_open();
@@ -2925,10 +2925,10 @@ impl Emitter<'_> {
             return;
         }
 
-        let call = match (m.subscription, m.stream) {
-            (false, false) => "resolver",
-            (false, true) => "list_stream",
-            (true, _) => "subscription",
+        let call = if m.subscription {
+            "subscription"
+        } else {
+            "resolver"
         };
 
         // Build `head` into `scratch` and `inline_expr` into `scratch2`.
@@ -3075,16 +3075,13 @@ impl Emitter<'_> {
         let is_stream = m.subscription || m.stream;
         let is_detached = !is_stream && parent.is_some();
         let (call, handler_trait) = if m.subscription {
-            ("async_subscription", self.rt(Rt::AsyncStreamResolver))
+            ("subscription_resolver", self.rt(Rt::AsyncStreamResolver))
         } else if m.stream {
-            ("async_list_stream", self.rt(Rt::AsyncStreamResolver))
+            ("list_stream_resolver", self.rt(Rt::AsyncStreamResolver))
         } else if is_detached {
-            (
-                "detached_async_resolver",
-                self.rt(Rt::DetachedAsyncResolver),
-            )
+            ("field_resolver", self.rt(Rt::DetachedAsyncResolver))
         } else {
-            ("async_resolver", self.rt(Rt::AsyncResolver))
+            ("field_resolver", self.rt(Rt::AsyncResolver))
         };
 
         self.scratch.clear();
@@ -3107,15 +3104,10 @@ impl Emitter<'_> {
         c.push(receiver);
         c.push(call);
         c.push_char('(');
-        if m.subscription {
-            c.push_lit(m.field);
-            c.push(", {");
-        } else {
-            c.push_lit(type_name);
-            c.push(", ");
-            c.push_lit(m.field);
-            c.push(", {");
-        }
+        c.push_lit(type_name);
+        c.push(", ");
+        c.push_lit(m.field);
+        c.push(", {");
         c.end_open();
 
         c.line_fmt(format_args!("struct __Handler<__R>({arc}<__R>);"));
