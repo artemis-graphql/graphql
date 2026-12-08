@@ -56,8 +56,8 @@ use artemis_core::{
 
 use self::lifecycle::{TraceAction, TraceEvent, TracePhase, transition};
 use self::proto::{
-    NONE, NodeId, StrSpan, StringTable, Timestamp, TraceError, TraceErrorEntry, TraceLocation,
-    TraceNode, encode_trace,
+    NONE, NodeId, StrId, StringTable, Timestamp, TraceError, TraceErrorEntry, TraceLocation,
+    TraceNode, encode_trace, str_eq,
 };
 
 /// HTTP header name sent by Apollo Router / Gateway to request an inline trace.
@@ -303,12 +303,13 @@ impl FederatedTracingInstrumentation {
 struct CachedFieldMeta {
     parent_ptr: usize,
     field_ptr: usize,
-    parent_type: StrSpan,
-    field_name: StrSpan,
-    return_type: StrSpan,
+    parent_type: StrId,
+    field_name: StrId,
+    return_type: StrId,
 }
 
-const FIELD_CACHE_SIZE: usize = 32;
+const FIELD_CACHE_BITS: u32 = 6;
+const FIELD_CACHE_SIZE: usize = 1 << FIELD_CACHE_BITS;
 
 /// Arena-backed `Trace.Node` tree accumulated during a single traced request.
 struct TraceTree {
@@ -349,14 +350,22 @@ impl TraceTree {
         field_name: &str,
         return_type: &TypeRef,
     ) -> CachedFieldMeta {
-        // Mix field and parent pointers into a 6-bit direct-mapped slot.
-        let slot_idx = ((field_ptr >> 5) ^ (parent_ptr >> 5)) & (FIELD_CACHE_SIZE - 1);
+        // Fibonacci multiplicative mix spreads aligned `FieldDef`/`ObjectType`
+        // pointers uniformly across all 64 direct-mapped slots.
+        #[allow(clippy::cast_possible_truncation)]
+        const FIB_MUL: usize = if usize::BITS == 64 {
+            0x9E37_79B9_7F4A_7C15_u64 as usize
+        } else {
+            0x9E37_79B9_u32 as usize
+        };
+        let slot_idx = (field_ptr ^ parent_ptr.rotate_left(17)).wrapping_mul(FIB_MUL)
+            >> (usize::BITS - FIELD_CACHE_BITS);
         let entry = self.field_cache[slot_idx];
         if entry.field_ptr == field_ptr
             && entry.parent_ptr == parent_ptr
             && !entry.field_name.is_empty()
-            && self.strings.get(entry.parent_type) == parent_type
-            && self.strings.get(entry.field_name) == field_name
+            && str_eq(self.strings.get(entry.parent_type), parent_type)
+            && str_eq(self.strings.get(entry.field_name), field_name)
         {
             return entry;
         }
@@ -383,17 +392,17 @@ impl TraceTree {
 
     /// Find or create a child node for an already-interned field response name.
     #[inline]
-    fn ensure_field_child_span(&mut self, parent_idx: u32, span: StrSpan) -> u32 {
+    fn ensure_field_child_id(&mut self, parent_idx: u32, name_id: StrId) -> u32 {
         const INDEX_THRESHOLD: u32 = 16;
 
-        let id = NodeId::ResponseName(span);
+        let id = NodeId::ResponseName(name_id);
         let parent = &self.nodes[parent_idx as usize];
         let last_child = parent.last_child;
         if last_child != NONE && self.nodes[last_child as usize].id == id {
             return last_child;
         }
-        if parent.indexed || parent.child_count >= INDEX_THRESHOLD {
-            if !parent.indexed {
+        if parent.is_indexed() || parent.child_count() >= INDEX_THRESHOLD {
+            if !parent.is_indexed() {
                 self.index_children(parent_idx);
             }
             if let Some(&child_idx) = self
@@ -433,11 +442,11 @@ impl TraceTree {
                 }
                 // Fast path B: advancing sequentially through list items `0, 1, 2, ...`
                 // cannot collide with any existing child.
-                if parent.sequential_indices && idx_u32 == parent.child_count {
+                if parent.sequential_indices() && idx_u32 == parent.child_count() {
                     return self.push_child(parent_idx, NodeId::Index(idx_u32));
                 }
-                if parent.indexed || parent.child_count >= INDEX_THRESHOLD {
-                    if !parent.indexed {
+                if parent.is_indexed() || parent.child_count() >= INDEX_THRESHOLD {
+                    if !parent.is_indexed() {
                         self.index_children(parent_idx);
                     }
                     if let Some(&child_idx) = self
@@ -462,17 +471,17 @@ impl TraceTree {
             PathSegment::Field(name) => {
                 // Fast path A: descending into the most recently created/visited field child.
                 if last_child != NONE
-                    && let NodeId::ResponseName(span) = self.nodes[last_child as usize].id
-                    && self.strings.get(span) == name.as_str()
+                    && let NodeId::ResponseName(name_id) = self.nodes[last_child as usize].id
+                    && str_eq(self.strings.get(name_id), name.as_str())
                 {
                     return last_child;
                 }
-                if parent.indexed || parent.child_count >= INDEX_THRESHOLD {
-                    if !parent.indexed {
+                if parent.is_indexed() || parent.child_count() >= INDEX_THRESHOLD {
+                    if !parent.is_indexed() {
                         self.index_children(parent_idx);
                     }
-                    let span = self.strings.intern(name);
-                    let id = NodeId::ResponseName(span);
+                    let name_id = self.strings.intern(name);
+                    let id = NodeId::ResponseName(name_id);
                     if let Some(&child_idx) = self
                         .child_index
                         .as_ref()
@@ -485,15 +494,15 @@ impl TraceTree {
                 let mut cur = parent.first_child;
                 while cur != NONE {
                     let node = &self.nodes[cur as usize];
-                    if let NodeId::ResponseName(span) = node.id
-                        && self.strings.get(span) == name.as_str()
+                    if let NodeId::ResponseName(name_id) = node.id
+                        && str_eq(self.strings.get(name_id), name.as_str())
                     {
                         return cur;
                     }
                     cur = node.next_sibling;
                 }
-                let span = self.strings.intern(name);
-                self.push_child(parent_idx, NodeId::ResponseName(span))
+                let name_id = self.strings.intern(name);
+                self.push_child(parent_idx, NodeId::ResponseName(name_id))
             }
         }
     }
@@ -511,11 +520,11 @@ impl TraceTree {
         }
         let parent = &mut self.nodes[parent_idx as usize];
         parent.last_child = new_idx;
-        if parent.sequential_indices && id != NodeId::Index(parent.child_count) {
-            parent.sequential_indices = false;
+        if parent.sequential_indices() && id != NodeId::Index(parent.child_count()) {
+            parent.clear_sequential_indices();
         }
-        parent.child_count += 1;
-        let is_indexed = parent.indexed;
+        parent.inc_child_count();
+        let is_indexed = parent.is_indexed();
         if is_indexed && let Some(map) = &mut self.child_index {
             map.insert((parent_idx, id), new_idx);
         }
@@ -525,12 +534,12 @@ impl TraceTree {
     #[cold]
     fn index_children(&mut self, parent_idx: u32) {
         let parent = &mut self.nodes[parent_idx as usize];
-        if parent.indexed {
+        if parent.is_indexed() {
             return;
         }
-        parent.indexed = true;
+        parent.mark_indexed();
         let first = parent.first_child;
-        let count = parent.child_count as usize;
+        let count = parent.child_count() as usize;
         let map = self
             .child_index
             .get_or_insert_with(|| HashMap::with_capacity(count * 2));
@@ -550,8 +559,8 @@ impl TraceTree {
             }
             let node = &self.nodes[idx as usize];
             let ok = match (seg, node.id) {
-                (PathSegment::Field(name), NodeId::ResponseName(span)) => {
-                    self.strings.get(span) == name.as_str()
+                (PathSegment::Field(name), NodeId::ResponseName(name_id)) => {
+                    str_eq(self.strings.get(name_id), name.as_str())
                 }
                 (PathSegment::Index(i), NodeId::Index(existing)) => {
                     u32::try_from(*i).unwrap_or(u32::MAX) == existing
@@ -585,22 +594,22 @@ impl TraceTree {
             original_field_name,
             return_type,
         );
-        let (response_span, orig_span) = if original_field_name == response_name {
-            (meta.field_name, StrSpan::EMPTY)
+        let (response_id, orig_id) = if str_eq(original_field_name, response_name) {
+            (meta.field_name, StrId::EMPTY)
         } else {
             (self.strings.intern(response_name), meta.field_name)
         };
         let idx = if let Some((PathSegment::Field(_), parent_path)) = path.split_last() {
             let parent_idx = self.ensure_node(parent_path);
-            self.ensure_field_child_span(parent_idx, response_span)
+            self.ensure_field_child_id(parent_idx, response_id)
         } else {
             self.ensure_node(path)
         };
         let node = &mut self.nodes[idx as usize];
         node.parent_type = meta.parent_type;
         node.return_type = meta.return_type;
-        if !orig_span.is_empty() {
-            node.original_field_name = orig_span;
+        if !orig_id.is_empty() {
+            node.original_field_name = orig_id;
         }
         node.start_time = start_time;
         node.end_time = start_time;
@@ -678,6 +687,27 @@ impl TraceState {
         transition(seen, event) == (seen, TraceAction::Ignore)
     }
 
+    /// Lock the tree and step `event` through the lifecycle, returning the tree
+    /// when the action needs it ([`TraceAction::Record`] or
+    /// [`TraceAction::Emit`]). Callers that already checked [`Self::ignores`]
+    /// before reading the clock use this directly to avoid re-checking.
+    #[inline]
+    fn step_locked(&self, event: TraceEvent) -> Option<(TraceAction, MutexGuard<'_, TraceTree>)> {
+        let tree = self
+            .tree
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev = self.phase();
+        let (next, action) = transition(prev, event);
+        if next != prev {
+            self.phase.store(next as u8, Ordering::Relaxed);
+        }
+        match action {
+            TraceAction::Record | TraceAction::Emit => Some((action, tree)),
+            TraceAction::Ignore | TraceAction::Discard => None,
+        }
+    }
+
     /// Send `event` through the lifecycle and return the tree when the
     /// action needs it ([`TraceAction::Record`] or [`TraceAction::Emit`]).
     ///
@@ -690,16 +720,7 @@ impl TraceState {
         if self.ignores(event) {
             return None;
         }
-        let tree = self
-            .tree
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (next, action) = transition(self.phase(), event);
-        self.phase.store(next as u8, Ordering::Relaxed);
-        match action {
-            TraceAction::Record | TraceAction::Emit => Some((action, tree)),
-            TraceAction::Ignore | TraceAction::Discard => None,
-        }
+        self.step_locked(event)
     }
 }
 
@@ -757,7 +778,7 @@ impl Instrumentation for FederatedTracingInstrumentation {
             return None;
         }
         let start_ns = state.elapsed_ns();
-        if let Some((_, mut tree)) = state.step(event) {
+        if let Some((_, mut tree)) = state.step_locked(event) {
             tree.start_field(
                 ctx.path,
                 ctx.response_name,
@@ -785,7 +806,7 @@ impl Instrumentation for FederatedTracingInstrumentation {
             return;
         }
         let end_ns = state.elapsed_ns();
-        if let Some((_, mut tree)) = state.step(TraceEvent::FieldEnd) {
+        if let Some((_, mut tree)) = state.step_locked(TraceEvent::FieldEnd) {
             tree.end_field(ctx.path, end_ns);
         }
     }

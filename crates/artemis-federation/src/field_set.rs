@@ -144,6 +144,58 @@ impl FieldSet {
         out
     }
 
+    /// Validate a flat whitespace-separated field set directly from `source`
+    /// without allocating a [`FieldSet`] AST. Returns `true` if `source` was a
+    /// flat field set and has been validated; returns `false` if the caller
+    /// should fall back to [`FieldSet::parse`] + [`FieldSet::validate_into`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_validate_flat_str_into(
+        source: &str,
+        schema: &Schema,
+        parent_type: &str,
+        usage: FieldSetUsage,
+        require_external: bool,
+        is_external: &dyn Fn(&TypeDef, &FieldDef) -> bool,
+        context: &dyn fmt::Display,
+        out: &mut Vec<Diagnostic>,
+    ) -> bool {
+        if count_flat_field_names(source) == 0 {
+            return false;
+        }
+        let Some(parent) = schema.get_type(parent_type) else {
+            out.push(Diagnostic::new(
+                usage.invalid_code(),
+                format!("{context}: unknown type \"{parent_type}\""),
+            ));
+            return true;
+        };
+        let v = Validator {
+            schema,
+            usage,
+            require_external,
+            is_external,
+            context,
+            source,
+        };
+        let bytes = source.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r') {
+                i += 1;
+            }
+            if i == bytes.len() {
+                break;
+            }
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i] == b'_' || bytes[i].is_ascii_alphanumeric()) {
+                i += 1;
+            }
+            v.field(parent, &source[start..i], false, &[], 0, out);
+        }
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn validate_into(
         &self,
@@ -196,12 +248,10 @@ impl fmt::Display for FieldSet {
     }
 }
 
-/// Fast path for flat whitespace-separated GraphQL field names (e.g. `"id"`,
-/// `"sku package"`), avoiding allocating a `{source}` wrapper string and
-/// invoking the full executable document parser. Any punctuation, comments,
-/// sub-selections, fragments, directives, or syntax errors return `None` to
-/// fall back to `ast::parse_executable`.
-fn try_parse_flat_field_set(source: &str) -> Option<Vec<FieldSetSelection>> {
+/// Return the number of whitespace-separated GraphQL field names in `source`
+/// if it is a flat field set (no punctuation, comments, sub-selections,
+/// fragments, directives, or syntax errors), or `0` otherwise.
+fn count_flat_field_names(source: &str) -> usize {
     let bytes = source.as_bytes();
     let mut i = 0;
     let mut count = 0usize;
@@ -213,20 +263,31 @@ fn try_parse_flat_field_set(source: &str) -> Option<Vec<FieldSetSelection>> {
             break;
         }
         if !matches!(bytes[i], b'_' | b'a'..=b'z' | b'A'..=b'Z') {
-            return None;
+            return 0;
         }
         i += 1;
         while i < bytes.len() && (bytes[i] == b'_' || bytes[i].is_ascii_alphanumeric()) {
             i += 1;
         }
         if i < bytes.len() && !matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r') {
-            return None;
+            return 0;
         }
         count += 1;
     }
+    count
+}
+
+/// Fast path for flat whitespace-separated GraphQL field names (e.g. `"id"`,
+/// `"sku package"`), avoiding allocating a `{source}` wrapper string and
+/// invoking the full executable document parser. Any punctuation, comments,
+/// sub-selections, fragments, directives, or syntax errors return `None` to
+/// fall back to `ast::parse_executable`.
+fn try_parse_flat_field_set(source: &str) -> Option<Vec<FieldSetSelection>> {
+    let count = count_flat_field_names(source);
     if count == 0 {
         return None;
     }
+    let bytes = source.as_bytes();
     let mut selections = Vec::with_capacity(count);
     let mut i = 0;
     while i < bytes.len() {

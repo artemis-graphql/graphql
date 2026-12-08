@@ -398,19 +398,32 @@ impl Links {
             })
         };
 
-        // Bootstrap: the first link-spec application names the link
-        // directive after its own `as:` (default `link`).
+        // Single pass over the AST: cache up to 8 schema-level directives on
+        // the stack alongside their `UrlKind` while bootstrapping the link
+        // directive name, so the common case avoids scanning every definition
+        // and parsing `@link` URLs twice.
+        let mut cached: [Option<(&ast::Directive, UrlKind, Option<&str>)>; 8] = [None; 8];
+        let mut cached_len = 0usize;
+        let mut overflowed = false;
+        let mut bootstrapped = false;
         let mut directive_name = "link".to_owned();
+
         for dir in schema_directives() {
-            if UrlKind::of(dir).0 == UrlKind::LinkSpec {
+            let (url_kind, url) = UrlKind::of(dir);
+            if !bootstrapped && url_kind == UrlKind::LinkSpec {
                 bootstrap_name(dir).clone_into(&mut directive_name);
-                break;
+                bootstrapped = true;
+            }
+            if cached_len < cached.len() {
+                cached[cached_len] = Some((dir, url_kind, url));
+                cached_len += 1;
+            } else {
+                overflowed = true;
             }
         }
 
         let mut links = Vec::new();
-        for dir in schema_directives() {
-            let (url_kind, url) = UrlKind::of(dir);
+        let mut process = |dir: &ast::Directive, url_kind: UrlKind, url: Option<&str>| {
             match classify_application(dir.name.as_str() == directive_name, url_kind) {
                 ApplicationRole::Link => match Link::from_directive(dir) {
                     Ok(link) => links.push(link),
@@ -424,7 +437,19 @@ impl Links {
                 )),
                 ApplicationRole::Other => {}
             }
+        };
+
+        if overflowed {
+            for dir in schema_directives() {
+                let (url_kind, url) = UrlKind::of(dir);
+                process(dir, url_kind, url);
+            }
+        } else {
+            for (dir, url_kind, url) in cached[..cached_len].iter().flatten() {
+                process(dir, *url_kind, *url);
+            }
         }
+
         Self {
             directive_name,
             links,

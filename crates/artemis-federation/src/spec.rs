@@ -263,6 +263,18 @@ enum Linkage {
     V2 { version: Version, link: Link },
 }
 
+/// Precomputed presence flags for federation/link definitions already declared
+/// by the user schema, so `transform` can drop borrowed lookup tables before
+/// mutating and extending `definitions` in place.
+#[derive(Clone, Copy)]
+pub(crate) struct ExistingSpecDefs {
+    link_import: bool,
+    link_purpose: bool,
+    link_directive: bool,
+    types: [bool; FederationType::ALL.len()],
+    directives: [bool; FederationDirective::ALL.len()],
+}
+
 /// How this subgraph uses federation: its version and the local names of
 /// every federation element.
 #[derive(Debug, Clone)]
@@ -664,18 +676,74 @@ impl FederationSpec {
         }
     }
 
+    /// Precompute which federation and link-spec definitions are already
+    /// defined by the user schema, plus the exact number of AST definitions
+    /// [`Self::push_definitions_ast`] will append.
+    pub(crate) fn check_existing_defs(
+        &self,
+        mut has_type: impl FnMut(&str) -> bool,
+        mut has_directive: impl FnMut(&str) -> bool,
+    ) -> (ExistingSpecDefs, usize) {
+        let mut existing = ExistingSpecDefs {
+            link_import: false,
+            link_purpose: false,
+            link_directive: false,
+            types: [false; FederationType::ALL.len()],
+            directives: [false; FederationDirective::ALL.len()],
+        };
+        let mut count = 0usize;
+
+        if self.is_fed2() {
+            let ns = &self.link_directive;
+            let (import_name, purpose_name) = if ns == "link" {
+                (
+                    Cow::Borrowed("link__Import"),
+                    Cow::Borrowed("link__Purpose"),
+                )
+            } else {
+                (
+                    Cow::Owned(format!("{ns}__Import")),
+                    Cow::Owned(format!("{ns}__Purpose")),
+                )
+            };
+            existing.link_import = has_type(&import_name);
+            existing.link_purpose = has_type(&purpose_name);
+            existing.link_directive = has_directive(ns);
+            count += usize::from(!existing.link_import)
+                + usize::from(!existing.link_purpose)
+                + usize::from(!existing.link_directive);
+        }
+
+        for t in FederationType::ALL {
+            if let Some(n) = self.type_name(t) {
+                let present = has_type(n);
+                existing.types[t.index()] = present;
+                count += usize::from(!present);
+            }
+        }
+
+        for d in FederationDirective::ALL {
+            if let Some(n) = self.directive_name(d) {
+                let present = has_directive(n);
+                existing.directives[d.index()] = present;
+                count += usize::from(!present);
+            }
+        }
+
+        (existing, count)
+    }
+
     /// Append AST definitions for the link spec (fed v2 only) and every
     /// federation directive and type of this version directly into `out`,
-    /// skipping any user-defined elements.
+    /// skipping any user-defined elements recorded in `existing`.
     ///
     /// Equivalent to parsing [`Self::definitions_sdl`], without formatting or
-    /// re-parsing SDL text (pinned by `definitions_ast_matches_definitions_sdl`).
+    /// re-parsing SDL text.
     #[allow(clippy::too_many_lines)]
     pub(crate) fn push_definitions_ast(
         &self,
         out: &mut Vec<ast::Definition>,
-        mut has_type: impl FnMut(&str) -> bool,
-        mut has_directive: impl FnMut(&str) -> bool,
+        existing: &ExistingSpecDefs,
     ) {
         use ast::DirectiveLocationKind as Loc;
 
@@ -787,10 +855,10 @@ impl FederationSpec {
                     Cow::Owned(format!("{ns}__Purpose")),
                 )
             };
-            if !has_type(&import_name) {
+            if !existing.link_import {
                 out.push(scalar(&import_name));
             }
-            if !has_type(&purpose_name) {
+            if !existing.link_purpose {
                 out.push(ast::Definition::Type(ast::TypeDefinition::Enum(
                     ast::EnumTypeDefinition {
                         description: None,
@@ -822,7 +890,7 @@ impl FederationSpec {
                     },
                 )));
             }
-            if !has_directive(ns) {
+            if !existing.link_directive {
                 out.push(directive(
                     ns,
                     vec![
@@ -839,7 +907,7 @@ impl FederationSpec {
 
         for t in FederationType::ALL {
             if let Some(n) = self.type_name(t)
-                && !has_type(n)
+                && !existing.types[t.index()]
             {
                 out.push(scalar(n));
             }
@@ -856,7 +924,7 @@ impl FederationSpec {
             let Some(n) = self.directive_name(d) else {
                 continue;
             };
-            if has_directive(n) {
+            if existing.directives[d.index()] {
                 continue;
             }
             let def = match d {

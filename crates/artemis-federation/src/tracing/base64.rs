@@ -9,11 +9,23 @@ pub(crate) const fn encoded_len(input_len: usize) -> usize {
     input_len.div_ceil(3) * 4
 }
 
+#[inline]
+fn encode_chunks(src: &[u8], dst: &mut [u8]) {
+    let (in_chunks, _) = src.as_chunks::<3>();
+    let (out_chunks, _) = dst.as_chunks_mut::<4>();
+    for (&[a, b, c], out) in in_chunks.iter().zip(out_chunks.iter_mut()) {
+        let n = (u32::from(a) << 16) | (u32::from(b) << 8) | u32::from(c);
+        out[0] = ALPHABET[((n >> 18) & 0x3F) as usize];
+        out[1] = ALPHABET[((n >> 12) & 0x3F) as usize];
+        out[2] = ALPHABET[((n >> 6) & 0x3F) as usize];
+        out[3] = ALPHABET[(n & 0x3F) as usize];
+    }
+}
+
 /// Encode the first `input_len` bytes of `buf` as standard base64 with `=`
 /// padding (RFC 4648 §4) **in place**, avoiding a second output buffer
 /// allocation. `buf.len()` must equal `encoded_len(input_len)`.
 pub(crate) fn encode_in_place(mut buf: Vec<u8>, input_len: usize) -> String {
-    const BLOCK_CHUNKS: usize = 64;
     if input_len == 0 {
         return String::new();
     }
@@ -49,30 +61,29 @@ pub(crate) fn encode_in_place(mut buf: Vec<u8>, input_len: usize) -> String {
         _ => unreachable!(),
     }
 
-    // Encode full 3-byte chunks backwards in non-aliasing stack blocks so the
-    // inner loop uses `as_chunks` / `as_chunks_mut` with zero bounds checks
-    // and no store-to-load aliasing hazard on `buf`.
-    let mut tmp = [0u8; BLOCK_CHUNKS * 3];
+    // Encode full 3-byte chunks backwards directly in place without copying to
+    // a scratch buffer: choosing `take = remaining_chunks / 4` guarantees
+    // `dst_start = (remaining_chunks - take) * 4 >= remaining_chunks * 3 = src_end`,
+    // so `split_at_mut(dst_start)` gives strictly non-overlapping slices.
     let mut remaining_chunks = full_chunks;
-    while remaining_chunks > 0 {
-        let take = remaining_chunks.min(BLOCK_CHUNKS);
+    while remaining_chunks >= 4 {
+        let take = remaining_chunks / 4;
         let start_chunk = remaining_chunks - take;
         let src_start = start_chunk * 3;
-        let src_len = take * 3;
-        tmp[..src_len].copy_from_slice(&buf[src_start..src_start + src_len]);
-
+        let src_end = remaining_chunks * 3;
         let dst_start = start_chunk * 4;
         let dst_len = take * 4;
-        let (in_chunks, _) = tmp[..src_len].as_chunks::<3>();
-        let (out_chunks, _) = buf[dst_start..dst_start + dst_len].as_chunks_mut::<4>();
-        for (&[a, b, c], dst) in in_chunks.iter().zip(out_chunks.iter_mut()) {
-            let n = (u32::from(a) << 16) | (u32::from(b) << 8) | u32::from(c);
-            dst[0] = ALPHABET[((n >> 18) & 0x3F) as usize];
-            dst[1] = ALPHABET[((n >> 12) & 0x3F) as usize];
-            dst[2] = ALPHABET[((n >> 6) & 0x3F) as usize];
-            dst[3] = ALPHABET[(n & 0x3F) as usize];
-        }
+        let (left, right) = buf.split_at_mut(dst_start);
+        encode_chunks(&left[src_start..src_end], &mut right[..dst_len]);
         remaining_chunks = start_chunk;
+    }
+
+    // At most 3 overlapping chunks (9 bytes) remain at the start of `buf`.
+    if remaining_chunks > 0 {
+        let mut tmp = [0u8; 9];
+        let src_len = remaining_chunks * 3;
+        tmp[..src_len].copy_from_slice(&buf[..src_len]);
+        encode_chunks(&tmp[..src_len], &mut buf[..remaining_chunks * 4]);
     }
 
     // Every byte written is ASCII from ALPHABET or '='.
