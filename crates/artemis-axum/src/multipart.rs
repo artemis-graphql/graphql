@@ -56,7 +56,7 @@ use axum::body::Body;
 use axum::response::Response;
 use bytes::{Bytes, BytesMut};
 use http::header::CONTENT_TYPE;
-use http::{HeaderValue, StatusCode};
+use http::{HeaderMap, HeaderValue, StatusCode};
 use http_body::Frame;
 
 /// `Content-Type` of a multipart response.
@@ -160,7 +160,7 @@ struct MultipartBody {
     stage: PartStage,
     parts_emitted: u8,
     frame_hint: u32,
-    stream: Option<ResponseStream>,
+    stream: ResponseStream,
     #[cfg(feature = "sse")]
     shutdown: Option<Box<crate::shutdown::ShutdownWait>>,
     buf: BytesMut,
@@ -183,7 +183,7 @@ impl MultipartBody {
                 )
             }),
             PartWrite::Close => {
-                self.stream = None;
+                self.stream = ResponseStream::finished();
                 #[cfg(feature = "sse")]
                 {
                     self.shutdown = None;
@@ -197,15 +197,15 @@ impl MultipartBody {
     /// Poll the response stream, turning a panic into a last payload
     /// carrying an error (the stream is finished after a panic).
     fn poll_payload(&mut self, cx: &mut Context<'_>) -> Poll<Option<GraphQLResponseBody>> {
-        let Some(stream) = self.stream.as_mut() else {
+        if self.stream.is_finished() {
             return Poll::Ready(None);
-        };
-        if let Ok(poll) =
-            std::panic::catch_unwind(AssertUnwindSafe(|| Pin::new(&mut *stream).poll_next(cx)))
-        {
+        }
+        if let Ok(poll) = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            Pin::new(&mut self.stream).poll_next(cx)
+        })) {
             return poll;
         }
-        self.stream = None;
+        self.stream = ResponseStream::finished();
         Poll::Ready(Some(GraphQLResponseBody::from_errors(vec![
             GraphQLError::new("Internal server error"),
         ])))
@@ -266,16 +266,18 @@ pub(crate) fn response(
         stage: PartStage::Streaming,
         parts_emitted: 0,
         frame_hint: 0,
-        stream: Some(stream),
+        stream,
         #[cfg(feature = "sse")]
         shutdown: shutdown.map(|s| Box::new(s.wait())),
         buf: BytesMut::new(),
     };
     let mut response = Response::new(Body::new(body));
     *response.status_mut() = StatusCode::OK;
-    response.headers_mut().insert(
+    let mut headers = HeaderMap::with_capacity(1);
+    headers.insert(
         CONTENT_TYPE,
         HeaderValue::from_static(MULTIPART_CONTENT_TYPE),
     );
+    *response.headers_mut() = headers;
     response
 }

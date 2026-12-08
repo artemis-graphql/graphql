@@ -1,17 +1,17 @@
 //! [`GraphQLRejection`]: a GraphQL-over-HTTP request that could not be
 //! turned into a GraphQL request.
 
+use std::borrow::Cow;
 use std::fmt;
 
-use artemis_core::GraphQLError;
-use artemis_server::Response as GraphQLResponseBody;
 use axum::response::{IntoResponse, Response};
+use bytes::Bytes;
 use http::header::ALLOW;
 use http::{HeaderValue, StatusCode};
 
 use crate::format::ResponseFormat;
 use crate::lifecycle::{Failure, Reply};
-use crate::response::json_response;
+use crate::response::json_response_bytes;
 
 /// A request rejected before execution: not a well-formed GraphQL-over-HTTP
 /// request (`400`), a mutation over GET or an unsupported method (`405`),
@@ -27,23 +27,25 @@ use crate::response::json_response;
 #[derive(Debug, Clone)]
 pub struct GraphQLRejection {
     failure: Failure,
-    message: String,
+    message: Cow<'static, str>,
 }
 
 impl GraphQLRejection {
-    pub(crate) fn new(failure: Failure, message: impl Into<String>) -> Self {
+    pub(crate) fn new(failure: Failure, message: impl Into<Cow<'static, str>>) -> Self {
         Self {
             failure,
             message: message.into(),
         }
     }
 
-    pub(crate) fn not_acceptable() -> Self {
-        Self::new(
-            Failure::NotAcceptable,
-            "none of the media types in the Accept header is supported; accept \
-             application/graphql-response+json or application/json",
-        )
+    pub(crate) const fn not_acceptable() -> Self {
+        Self {
+            failure: Failure::NotAcceptable,
+            message: Cow::Borrowed(
+                "none of the media types in the Accept header is supported; accept \
+                 application/graphql-response+json or application/json",
+            ),
+        }
     }
 
     pub(crate) fn payload_too_large(limit: usize) -> Self {
@@ -74,9 +76,68 @@ impl GraphQLRejection {
 
     /// The GraphQL response body.
     pub fn body(&self) -> String {
-        GraphQLResponseBody::from_errors(vec![GraphQLError::new(self.message.clone())])
-            .to_json_string()
+        encode_error_body(&self.message)
     }
+}
+
+/// Encode `{"errors":[{"message":"<escaped>"}]}` into an exact-capacity
+/// `String` matching `artemis_core`'s JSON string escaping rules byte for
+/// byte, so converting to `Bytes` needs neither a `realloc` nor a shared
+/// header allocation.
+fn encode_error_body(message: &str) -> String {
+    const PREFIX: &str = r#"{"errors":[{"message":""#;
+    const SUFFIX: &str = r#""}]}"#;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+
+    let mut extra = 0usize;
+    for &b in message.as_bytes() {
+        match b {
+            b'"' | b'\\' | 0x08 | 0x0C | b'\n' | b'\r' | b'\t' => extra += 1,
+            0x00..=0x1F => extra += 5,
+            _ => {}
+        }
+    }
+
+    let mut out = String::with_capacity(PREFIX.len() + message.len() + extra + SUFFIX.len());
+    out.push_str(PREFIX);
+    if extra == 0 {
+        out.push_str(message);
+    } else {
+        let bytes = message.as_bytes();
+        let mut last = 0usize;
+        for (idx, &b) in bytes.iter().enumerate() {
+            let esc = match b {
+                b'"' => Some(b'"'),
+                b'\\' => Some(b'\\'),
+                0x08 => Some(b'b'),
+                0x0C => Some(b'f'),
+                b'\n' => Some(b'n'),
+                b'\r' => Some(b'r'),
+                b'\t' => Some(b't'),
+                0x00..=0x1F => Some(1),
+                _ => None,
+            };
+            let Some(esc) = esc else { continue };
+            if idx > last {
+                out.push_str(&message[last..idx]);
+            }
+            if esc == 1 {
+                out.push_str("\\u00");
+                out.push(char::from(HEX[usize::from(b >> 4)]));
+                out.push(char::from(HEX[usize::from(b & 0x0f)]));
+            } else {
+                out.push('\\');
+                out.push(char::from(esc));
+            }
+            last = idx + 1;
+        }
+        if last < bytes.len() {
+            out.push_str(&message[last..]);
+        }
+    }
+    out.push_str(SUFFIX);
+    debug_assert_eq!(out.len(), out.capacity());
+    out
 }
 
 impl fmt::Display for GraphQLRejection {
@@ -89,12 +150,44 @@ impl std::error::Error for GraphQLRejection {}
 
 impl IntoResponse for GraphQLRejection {
     fn into_response(self) -> Response {
-        let mut response = json_response(self.status(), self.format(), self.body());
-        if let Some(allow) = Reply::Rejected(self.failure).allow() {
+        let allow = Reply::Rejected(self.failure).allow();
+        let header_cap = 1 + usize::from(allow.is_some());
+        let body = Bytes::from(encode_error_body(&self.message).into_bytes());
+        let mut response = json_response_bytes(self.status(), self.format(), body, header_cap);
+        if let Some(allow) = allow {
             response
                 .headers_mut()
                 .insert(ALLOW, HeaderValue::from_static(allow));
         }
         response
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use artemis_core::GraphQLError;
+    use artemis_server::Response as GraphQLResponseBody;
+
+    use super::encode_error_body;
+
+    #[test]
+    fn encode_error_body_matches_core_serializer() {
+        let mut all_ascii = String::new();
+        for b in 0u8..=0x7f {
+            all_ascii.push(char::from(b));
+        }
+        for msg in [
+            "",
+            "missing \"query\"",
+            "plain ascii message",
+            "line1\nline2\t\"quoted\"\\slash\r\x08\x0c\x00\x1f",
+            "unicode: café 🚀 日本語",
+            &all_ascii,
+        ] {
+            let expected =
+                GraphQLResponseBody::from_errors(vec![GraphQLError::new(msg.to_owned())])
+                    .to_json_string();
+            assert_eq!(encode_error_body(msg), expected, "mismatch for {msg:?}");
+        }
     }
 }

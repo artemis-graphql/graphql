@@ -44,7 +44,7 @@ use axum::body::Body;
 use axum::response::Response;
 use bytes::{Bytes, BytesMut};
 use http::header::{CACHE_CONTROL, CONTENT_TYPE};
-use http::{HeaderValue, StatusCode};
+use http::{HeaderMap, HeaderValue, StatusCode};
 use http_body::Frame;
 use tokio::time::{Instant, Interval, MissedTickBehavior};
 
@@ -173,7 +173,7 @@ struct EventStreamBody {
     /// Largest frame written so far; packs into `stage`'s padding and avoids
     /// re-walking `json_size_hint` per frame.
     frame_hint: u32,
-    stream: Option<ResponseStream>,
+    stream: ResponseStream,
     keep_alive: KeepAlive,
     shutdown: Option<Box<crate::shutdown::ShutdownWait>>,
     /// Reusable framing buffer; starts empty so idle streams allocate nothing.
@@ -191,7 +191,7 @@ impl EventStreamBody {
                 response.map(|r| next_event_into(&mut self.buf, &mut self.frame_hint, r))
             }
             SseWrite::Complete => {
-                self.stream = None;
+                self.stream = ResponseStream::finished();
                 self.keep_alive = KeepAlive::Off;
                 self.shutdown = None;
                 self.buf = BytesMut::new();
@@ -203,15 +203,15 @@ impl EventStreamBody {
     /// Poll the response stream, turning a panic into a last response
     /// carrying an error (the stream is finished after a panic).
     fn poll_response(&mut self, cx: &mut Context<'_>) -> Poll<Option<GraphQLResponseBody>> {
-        let Some(stream) = self.stream.as_mut() else {
+        if self.stream.is_finished() {
             return Poll::Ready(None);
-        };
-        if let Ok(poll) =
-            std::panic::catch_unwind(AssertUnwindSafe(|| Pin::new(&mut *stream).poll_next(cx)))
-        {
+        }
+        if let Ok(poll) = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            Pin::new(&mut self.stream).poll_next(cx)
+        })) {
             return poll;
         }
-        self.stream = None;
+        self.stream = ResponseStream::finished();
         Poll::Ready(Some(GraphQLResponseBody::from_errors(vec![
             GraphQLError::new("Internal server error"),
         ])))
@@ -287,7 +287,7 @@ pub(crate) fn response(
 ) -> Response {
     let body = EventStreamBody {
         stage: SseStage::Opening,
-        stream: Some(stream),
+        stream,
         keep_alive: keep_alive.map_or(KeepAlive::Off, KeepAlive::Pending),
         shutdown: shutdown.map(|s| Box::new(s.wait())),
         buf: BytesMut::new(),
@@ -295,11 +295,12 @@ pub(crate) fn response(
     };
     let mut response = Response::new(Body::new(body));
     *response.status_mut() = StatusCode::OK;
-    let headers = response.headers_mut();
+    let mut headers = HeaderMap::with_capacity(2);
     headers.insert(
         CONTENT_TYPE,
         HeaderValue::from_static(EVENT_STREAM_CONTENT_TYPE),
     );
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    *response.headers_mut() = headers;
     response
 }
