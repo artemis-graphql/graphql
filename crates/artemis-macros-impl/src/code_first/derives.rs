@@ -5,12 +5,13 @@
 
 use proc_macro2::{Delimiter, Spacing, Span, TokenStream};
 use quote::{ToTokens, quote};
+use syn::spanned::Spanned;
 use syn::{Expr, Fields, ItemEnum, LitStr, Type};
 
 use crate::diag::Errors;
 use crate::emit::{self, CratePath, lazy};
 use crate::meta::{
-    Directives, emit_default_expr_to_ast, emit_implements_calls, emit_opt_desc, emit_type_fn,
+    ArgDefault, DirectiveMask, Directives, emit_implements_calls, emit_opt_desc, emit_type_fn,
     extract_doc_comment, ident_name, push_syn_err,
 };
 
@@ -87,6 +88,37 @@ fn emit_member_into_arms(
     }
 }
 
+/// Placeholder `IntoValue`, `GraphQLType`, and `OutputType` impls emitted
+/// alongside compile errors so uses of a broken `Union` or `Interface` do not
+/// cascade into secondary trait-bound errors (`spec/Expansion.tla::ImplEmitted`).
+fn emit_fallback_output_impls(
+    item: &ItemEnum,
+    cf: &CfCrate,
+    server: CratePath<'_>,
+    gql_name: &str,
+    errors: &Errors,
+) -> TokenStream {
+    let ident = &item.ident;
+    let (impl_generics, ty_generics, where_clause) = item.generics.split_for_impl();
+    let errs = lazy(|out| errors.emit(out));
+    quote! {
+        #errs
+        #[automatically_derived]
+        impl #impl_generics #server::IntoValue for #ident #ty_generics #where_clause {
+            fn into_value(self) -> #server::Value {
+                ::core::unreachable!()
+            }
+        }
+        impl #impl_generics #cf::GraphQLType for #ident #ty_generics #where_clause {
+            fn type_name() -> ::std::borrow::Cow<'static, str> {
+                ::std::borrow::Cow::Borrowed(#gql_name)
+            }
+            fn register(_: &mut #cf::TypeRegistry) {}
+        }
+        impl #impl_generics #cf::OutputType for #ident #ty_generics #where_clause {}
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Union
 // ---------------------------------------------------------------------------
@@ -101,6 +133,7 @@ pub(super) fn union(input: TokenStream) -> TokenStream {
 
     let mut name_override: Option<String> = None;
     let mut cf = CfCrate::default_path();
+    let mut has_crate = false;
     let mut server_override: Option<Type> = None;
     let mut directives = Directives::default();
 
@@ -108,15 +141,27 @@ pub(super) fn union(input: TokenStream) -> TokenStream {
         if let Err(e) = attr.parse_nested_meta(|meta| {
             if meta.path.is_ident("name") {
                 let s: LitStr = meta.value()?.parse()?;
+                if name_override.is_some() {
+                    return Err(meta.error("`name` cannot be specified more than once"));
+                }
                 name_override = Some(s.value());
                 Ok(())
             } else if meta.path.is_ident("crate") {
-                cf.set(parse_crate_type(&meta)?);
+                let ty = parse_crate_type(&meta)?;
+                if has_crate {
+                    return Err(meta.error("`crate` cannot be specified more than once"));
+                }
+                has_crate = true;
+                cf.set(ty);
                 Ok(())
             } else if meta.path.is_ident("server_crate") {
-                server_override = Some(parse_crate_type(&meta)?);
+                let ty = parse_crate_type(&meta)?;
+                if server_override.is_some() {
+                    return Err(meta.error("`server_crate` cannot be specified more than once"));
+                }
+                server_override = Some(ty);
                 Ok(())
-            } else if directives.try_parse_meta(&meta)? {
+            } else if directives.try_parse_meta_masked(&meta, DirectiveMask::UNION)? {
                 Ok(())
             } else {
                 Err(meta.error("unknown attribute on `Union`"))
@@ -130,13 +175,13 @@ pub(super) fn union(input: TokenStream) -> TokenStream {
     let container_desc = extract_doc_comment(&item.attrs);
     let members = parse_member_variants(&item, "Union", &mut errors);
 
+    let server = cf.server(server_override.as_ref());
     if !errors.is_empty() {
-        return errors.to_compile_errors();
+        return emit_fallback_output_impls(&item, &cf, server, &gql_name, &errors);
     }
 
     let ident = &item.ident;
     let (impl_generics, ty_generics, where_clause) = item.generics.split_for_impl();
-    let server = cf.server(server_override.as_ref());
     let meta = cf.meta_path();
 
     let into_value_body = if members.is_empty() {
@@ -233,8 +278,7 @@ struct InterfaceArg {
     name: String,
     ty: Type,
     desc: Option<String>,
-    default: Option<Expr>,
-    default_sdl: Option<LitStr>,
+    default: Option<ArgDefault>,
     directives: Directives,
 }
 
@@ -256,6 +300,7 @@ pub(super) fn interface(input: TokenStream) -> TokenStream {
 
     let mut name_override: Option<String> = None;
     let mut cf = CfCrate::default_path();
+    let mut has_crate = false;
     let mut server_override: Option<Type> = None;
     let mut directives = Directives::default();
     let mut implements: Vec<LitStr> = Vec::new();
@@ -265,6 +310,9 @@ pub(super) fn interface(input: TokenStream) -> TokenStream {
         if let Err(e) = attr.parse_nested_meta(|meta| {
             if meta.path.is_ident("name") {
                 let s: LitStr = meta.value()?.parse()?;
+                if name_override.is_some() {
+                    return Err(meta.error("`name` cannot be specified more than once"));
+                }
                 name_override = Some(s.value());
                 Ok(())
             } else if meta.path.is_ident("implements") {
@@ -272,10 +320,19 @@ pub(super) fn interface(input: TokenStream) -> TokenStream {
                 implements.push(s);
                 Ok(())
             } else if meta.path.is_ident("crate") {
-                cf.set(parse_crate_type(&meta)?);
+                let ty = parse_crate_type(&meta)?;
+                if has_crate {
+                    return Err(meta.error("`crate` cannot be specified more than once"));
+                }
+                has_crate = true;
+                cf.set(ty);
                 Ok(())
             } else if meta.path.is_ident("server_crate") {
-                server_override = Some(parse_crate_type(&meta)?);
+                let ty = parse_crate_type(&meta)?;
+                if server_override.is_some() {
+                    return Err(meta.error("`server_crate` cannot be specified more than once"));
+                }
+                server_override = Some(ty);
                 Ok(())
             } else if meta.path.is_ident("field") {
                 let mut f_name: Option<LitStr> = None;
@@ -286,43 +343,68 @@ pub(super) fn interface(input: TokenStream) -> TokenStream {
 
                 meta.parse_nested_meta(|nested| {
                     if nested.path.is_ident("name") {
-                        f_name = Some(nested.value()?.parse()?);
+                        let s: LitStr = nested.value()?.parse()?;
+                        if f_name.is_some() {
+                            return Err(nested.error("`name` cannot be specified more than once"));
+                        }
+                        f_name = Some(s);
                         Ok(())
                     } else if nested.path.is_ident("ty") {
                         let s: LitStr = nested.value()?.parse()?;
+                        if f_ty.is_some() {
+                            return Err(nested.error("`ty` cannot be specified more than once"));
+                        }
                         f_ty = Some(s.parse()?);
                         Ok(())
                     } else if nested.path.is_ident("desc") {
                         let s: LitStr = nested.value()?.parse()?;
+                        if f_desc.is_some() {
+                            return Err(nested.error("`desc` cannot be specified more than once"));
+                        }
                         f_desc = Some(s.value());
                         Ok(())
                     } else if nested.path.is_ident("arg") {
                         let mut a_name: Option<LitStr> = None;
                         let mut a_ty: Option<Type> = None;
                         let mut a_desc: Option<String> = None;
-                        let mut a_default: Option<Expr> = None;
-                        let mut a_default_sdl: Option<LitStr> = None;
+                        let mut a_default: Option<ArgDefault> = None;
                         let mut a_dirs = Directives::default();
 
                         nested.parse_nested_meta(|am| {
                             if am.path.is_ident("name") {
-                                a_name = Some(am.value()?.parse()?);
+                                let s: LitStr = am.value()?.parse()?;
+                                if a_name.is_some() {
+                                    return Err(
+                                        am.error("`name` cannot be specified more than once")
+                                    );
+                                }
+                                a_name = Some(s);
                                 Ok(())
                             } else if am.path.is_ident("ty") {
                                 let s: LitStr = am.value()?.parse()?;
+                                if a_ty.is_some() {
+                                    return Err(am.error("`ty` cannot be specified more than once"));
+                                }
                                 a_ty = Some(s.parse()?);
                                 Ok(())
                             } else if am.path.is_ident("desc") {
                                 let s: LitStr = am.value()?.parse()?;
+                                if a_desc.is_some() {
+                                    return Err(
+                                        am.error("`desc` cannot be specified more than once")
+                                    );
+                                }
                                 a_desc = Some(s.value());
                                 Ok(())
                             } else if am.path.is_ident("default") {
-                                a_default = Some(am.value()?.parse()?);
-                                Ok(())
+                                let expr: Expr = am.value()?.parse()?;
+                                ArgDefault::set_expr(&mut a_default, expr, am.path.span())
                             } else if am.path.is_ident("default_sdl") {
-                                a_default_sdl = Some(am.value()?.parse()?);
-                                Ok(())
-                            } else if a_dirs.try_parse_meta(&am)? {
+                                let lit: LitStr = am.value()?.parse()?;
+                                ArgDefault::set_sdl(&mut a_default, lit, am.path.span())
+                            } else if a_dirs
+                                .try_parse_meta_masked(&am, DirectiveMask::INPUT_VALUE)?
+                            {
                                 Ok(())
                             } else {
                                 Err(am.error("unknown attribute inside `arg(...)`"))
@@ -338,11 +420,10 @@ pub(super) fn interface(input: TokenStream) -> TokenStream {
                             ty: a_ty,
                             desc: a_desc,
                             default: a_default,
-                            default_sdl: a_default_sdl,
                             directives: a_dirs,
                         });
                         Ok(())
-                    } else if f_dirs.try_parse_meta(&nested)? {
+                    } else if f_dirs.try_parse_meta_masked(&nested, DirectiveMask::FIELD)? {
                         Ok(())
                     } else {
                         Err(nested.error("unknown attribute inside `field(...)`"))
@@ -361,7 +442,7 @@ pub(super) fn interface(input: TokenStream) -> TokenStream {
                     directives: f_dirs,
                 });
                 Ok(())
-            } else if directives.try_parse_meta(&meta)? {
+            } else if directives.try_parse_meta_masked(&meta, DirectiveMask::INTERFACE)? {
                 Ok(())
             } else {
                 Err(meta.error("unknown attribute on `Interface`"))
@@ -375,13 +456,13 @@ pub(super) fn interface(input: TokenStream) -> TokenStream {
     let container_desc = extract_doc_comment(&item.attrs);
     let members = parse_member_variants(&item, "Interface", &mut errors);
 
+    let server = cf.server(server_override.as_ref());
     if !errors.is_empty() {
-        return errors.to_compile_errors();
+        return emit_fallback_output_impls(&item, &cf, server, &gql_name, &errors);
     }
 
     let ident = &item.ident;
     let (impl_generics, ty_generics, where_clause) = item.generics.split_for_impl();
-    let server = cf.server(server_override.as_ref());
     let meta = cf.meta_path();
 
     let into_value_body = if members.is_empty() {
@@ -482,21 +563,8 @@ pub(super) fn interface(input: TokenStream) -> TokenStream {
                             emit_type_fn(meta, "input_type_ref", &arg.ty, None, false, an);
                         });
                         emit_opt_desc(arg.desc.as_deref(), aa);
-                        if let Some(sdl) = &arg.default_sdl {
-                            emit::punct(aa, '.', Spacing::Alone, cs);
-                            emit::ident(aa, "default_value", cs);
-                            emit::group(aa, Delimiter::Parenthesis, cs, |d| {
-                                cf.emit(d, cs);
-                                emit::colon2(d, cs);
-                                emit::ident(d, "parse_const_value", cs);
-                                emit::group(d, Delimiter::Parenthesis, cs, |s| sdl.to_tokens(s));
-                            });
-                        } else if let Some(expr) = &arg.default {
-                            emit::punct(aa, '.', Spacing::Alone, cs);
-                            emit::ident(aa, "default_value", cs);
-                            emit::group(aa, Delimiter::Parenthesis, cs, |d| {
-                                emit_default_expr_to_ast(expr, meta, server, d);
-                            });
+                        if let Some(def) = &arg.default {
+                            def.emit_call(meta, server, aa);
                         }
                         arg.directives.emit_calls(meta, aa);
                     });

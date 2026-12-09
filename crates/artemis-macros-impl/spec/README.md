@@ -8,11 +8,15 @@ and parameters, the per-process schema caches, the error accumulator
 that decides what an expansion emits, and the join of async entity
 lookups.
 
-- [`AttrArgs.tla`](AttrArgs.tla): attribute-argument parsing, three
+- [`AttrArgs.tla`](AttrArgs.tla): attribute-argument parsing, five
   decision tables over every argument list of a bounded alphabet.
-  `#[entity(..)]` (`decide_entity` in `src/forms.rs`: `T`, `T, batch`,
-  `T, loader = L`, with a default type from `#[resolvers(T)]` also nothing
-  or `batch`); naming (`decide_stream`, then `decide_naming`: `#[query]` /
+  `entity_fn` (`decide_entity_fn` in `src/forms.rs`: `#[entity]` on a
+  function/method: `T`, `T, batch`, or empty / `batch` with a default type;
+  rejects `from_representation`, `loader`, `loader_name`, `key`),
+  `entity_item` (`decide_entity_item`: declarative `#[entity]` on an impl
+  block or unit struct: `T, key = ..., loader = L` or `T, from_representation`;
+  rejects `batch`), `entity_key` (`decide_entity_key`: `#[entity_key(T, loader = L)]`),
+  naming (`decide_stream`, then `decide_naming`: `#[query]` /
   `#[mutation]` / `#[subscription]` (one rule: `RootField`),
   `#[resolver(T)]` / `(T.field)` / `(T, name = ..)` and the helpers
   `#[arg]` / `#[key]` / `#[loader]` / `#[parent]`, over every positional
@@ -21,52 +25,70 @@ lookups.
   async-list resolver, split off first); and the derive options
   (`default` / `default = e` / `skip` / `name` on an input field, two enum
   variants with one GraphQL name). Keys given twice are rejected by
-  `Args::check` (`src/args.rs`). Rules: `batch` and `stream` are never type
-  names (`StreamIsNeverAType`: `#[resolver(stream)]` in
-  `#[resolvers(Product)]` streams a field of `Product`), every option given
-  is honoured or the attribute rejected (`StreamHonoured`), only the
-  markers that take `stream` stream (`StreamOnlyWhereItStreams`), no key is
-  given twice, no name given two ways, no two variants share a name.
-  Pinned by `forms::tests::entity_agrees_with_the_model` (13 positional
-  lists x 8), `forms::tests::naming_agrees_with_the_model`,
-  `forms::tests::stream_agrees_with_the_model` (21 positional lists),
-  `item::tests::naming_rows_agree_with_the_model` (all 504 naming rows of
-  the markers through the real `target`) and the derive tests in
-  `tests/implicit_states.rs`.
+  `Args::check` (`src/args.rs`). Rules: `batch`, `from_representation`, and
+  `stream` are never type names (`BatchIsNeverAType`, `FromRepIsNeverAType`,
+  `StreamIsNeverAType`), every option given is honoured or the attribute
+  rejected (`BatchHonoured`, `FromRepHonoured`, `ItemLoaderRequiresKey`,
+  `LoaderNameHonoured`, `FnRejectsLoaderAndKey`, `KeyRequiresLoader`,
+  `StreamHonoured`), only the markers that take `stream` stream
+  (`StreamOnlyWhereItStreams`), no key is given twice, no name given two
+  ways, no two variants share a name.
+  Pinned by `forms::tests::entity_fn_decision_table`,
+  `forms::tests::entity_item_decision_table`,
+  `forms::tests::entity_key_decision_table`.
 - [`Params.tla`](Params.tla): parameter classification (`role` in
-  `src/func.rs`), site admission (`Site::admits`), move/borrow tracking
-  (`Uses::take`), and registration constraints (`plan_registration` in
-  `src/item.rs`), one row per site (resolver, subscribe resolver,
+  `src/func.rs`), site admission (`Site::admits`, including `&Representation`
+  on `Site::EntityLoader`), move/borrow tracking (`Uses::take`), registration
+  constraints (`plan_registration` in `src/item.rs`), and receiver
+  classification (`decide_receiver` in `src/func.rs`, replacing dual
+  `receiver` + `parent_receiver` booleans with the 3-way `Receiver` enum:
+  `None | SelfArc | Parent`), one row per site (resolver, subscribe resolver,
   async-list resolver, single, batch and dataloader-backed entity) x
-  sync/async x two parameters, each a helper attribute (or none,
-  including `#[local]`) x a type form (including `Option<&T>`,
-  `LocalContext`, `&LocalContext`, and wrapped `LocalContext` forms). A
-  parameter is kept only if the site's call passes it (`Site::admits`)
-  and it does not use the context or representation another parameter
-  moves (`Uses::take`). Rules: every parameter of an accepted function
-  gets an argument (`EveryParamSupplied`), a moved `Ctx` /
-  `Representation` is used by no other parameter (`MovedAtMostOnce`), no
-  accepted parameter of an `async fn` borrows from the request context
-  (`NoBorrowInAsync`), wrapped `LocalContext` forms under `#[local]`
-  (`Option<&LocalContext>`, `Option<LocalContext>`, `Arc<LocalContext>`,
-  `Option<Arc<LocalContext>>`) are never silently treated as a nested
-  `Role::Local` lookup (`LocalContextNotNestedInLocal`), and
-  `LocalContext` / `&LocalContext` behave identically with or without
-  `#[local]` at every site (`LocalContextHelperMatchesBare`). The
-  subscribe resolver site (`#[subscription]`) classifies like a resolver
-  and admits every role but `#[parent]` (probe
-  `ProbeRejectedSubscriptionParent`); it admits `#[local]` and
-  `LocalContext` (probe `ProbeSubscriptionLocal`). The async-list
-  resolver site (`stream`) admits every resolver role, `#[parent]`
-  included (probe `ProbeStreamParent`). Extractions of `#[local]` and
-  `LocalContext` bind locals before any by-value `Ctx` move, so they
-  compose with `ctx: Ctx<'_>` (probes `ProbeCtxMoveAndLocalRef`,
-  `ProbeCtxMoveAndLCtxRef`). Pinned by
+  sync/async x two parameters, plus a receiver table over site x
+  `ReceiverMode` (`free_fn | self_arc | parent`) x `has_receiver` x
+  `is_shared_ref`. Rules: every parameter of an accepted function gets an
+  argument (`EveryParamSupplied`), every accepted receiver is supplied by its
+  container and site (`EveryReceiverSupplied`: `#[object(complex)]` entity
+  methods and `#[entity_key]` reject `&self`, complex field/stream resolvers
+  use `Receiver::Parent`), a moved `Ctx` / `Representation` is used by no
+  other parameter (`MovedAtMostOnce`), no accepted parameter of an `async fn`
+  borrows from the request context (`NoBorrowInAsync`), wrapped `LocalContext`
+  forms under `#[local]` are never silently treated as a nested `Role::Local`
+  lookup (`LocalContextNotNestedInLocal`), and `LocalContext` /
+  `&LocalContext` behave identically with or without `#[local]` at every site
+  (`LocalContextHelperMatchesBare`). Pinned by
   `func::tests::classification_agrees_with_the_model` (6 x 2 x 8 x 15),
-  `func::tests::uses_agree_with_the_model` (every state x use) and
-  `func::tests::pairs_agree_with_the_model` (all 172,800 rows through
-  the real `parse`; the `plan_registration` part, `SiteOk`, is not
-  covered by these tests).
+  `func::tests::uses_agree_with_the_model` (every state x use),
+  `func::tests::pairs_agree_with_the_model` (all 172,800 rows through the
+  real `parse`), and `func::tests::receiver_decision_table_agrees_with_the_model`
+  (all 72 receiver rows through both `decide_receiver` and `func::parse`).
+- [`ObjectAttrs.tla`](ObjectAttrs.tla): `#[object]` container & method
+  attribute classification (`decide_container`, `decide_method`,
+  `prepare_method` in `src/code_first/object.rs`), 3-way `Receiver`
+  consistency (`needs_arc_this` vs `emit_closure_arg`), mutually exclusive
+  `ArgDefault` (`default` vs `default_sdl` in `src/meta.rs`,
+  `src/code_first/object.rs`, `src/code_first/derives.rs`), and internal
+  deprecation tracking in `Directives::add_rust_deprecated` + site-specific
+  `DirectiveMask` (`OBJECT`, `SUBSCRIPTION`, `FIELD`, `INPUT_VALUE`, `UNION`,
+  `INTERFACE`). Rules: `desc` is never silently dropped on `complex`/`extends`
+  (`DescNotSilentlyDropped`), `#[object(subscription)]` rejects `implements`,
+  `#[entity]`, and federation entity directives (`SubscriptionRejectsEntity`,
+  `SubscriptionRejectsImplements`, `SubscriptionRejectsDisallowedDir`),
+  duplicate keys and invalid directives are rejected
+  (`NoDuplicateContainerKey`, `NoInvalidContainerDirective`), every helper
+  attribute is stripped on all paths (`AllHelpersStripped`), `local_errors`
+  are never dropped on `skip` (`LocalErrorsNotDropped`), `stream` on a
+  subscription is rejected rather than silently dropped
+  (`StreamNotSilentlyDropped`), `Arc::clone(&__artemis_this)` is never emitted
+  without a binding (`ArcCloneHasBinding`, `ComplexNeverSelfArc`,
+  `ComplexEntityNoSelf`, `ParentOnlyOnComplexField`), `default` and
+  `default_sdl` are mutually exclusive (`DefaultAndDefaultSdlMutuallyExclusive`),
+  and at most one `@deprecated` directive is added (`AtMostOneDeprecation`).
+  Pinned by `code_first::object::tests::container_decision_table_agrees_with_model`
+  (192 rows), `code_first::object::tests::method_decision_table_agrees_with_model`
+  (192 rows), `func::tests::receiver_decision_table_agrees_with_the_model` (72
+  rows), `meta::tests`, `crates/artemis-macros-impl/tests/code_first.rs`, and
+  `crates/artemis-code-first/tests/ui/implicit_states.rs`.
 - [`SchemaSource.tla`](SchemaSource.tla): where a macro gets its schema
   and how long it believes it. `decide_source` (`src/sdl.rs`) over the
   origin (`schema = ..` or `[package.metadata.artemis]`),
@@ -84,9 +106,10 @@ lookups.
   read exactly when the model reads it).
 - [`Expansion.tla`](Expansion.tla): what one invocation reports and emits
   when something is wrong, per kind (free function, `#[resolvers]` method,
-  derive) and set of problems (arguments that do not parse, an unknown
-  key, a wrong target, a wrong parameter or field, a schema that cannot
-  load, a mismatch with the SDL, a stream-returning function returning
+  unified derive, code-first `#[object]` method, code-first `Union` /
+  `Interface` derive) and set of problems (arguments that do not parse, an
+  unknown key, a wrong target, a wrong parameter or field, a schema that
+  cannot load, a mismatch with the SDL, a stream-returning function returning
   nothing), for each marker (field, subscribe and async-list resolver).
   Rules: every independent problem is
   reported in the same build, nothing is invented from arguments that did
@@ -168,7 +191,22 @@ The as-is models in [`asis/`](asis/) are the code before this pass (PR
   arguments became empty ones, from which "name the field's type" was
   invented).
 
-Every violation is reproduced by a test that fails on PR #24's code:
+- `asis/ObjectAttrsAsIs.tla` violates `ArcCloneHasBinding` (`#[object(complex)]`
+  `#[entity]` taking `&self` left `receiver = true` with `needs_arc_this = false`,
+  emitting dangling `Arc::clone(&__artemis_this)`), `DescNotSilentlyDropped`
+  (`desc` silently ignored on `complex`/`extends`),
+  `SubscriptionRejectsEntity` and `SubscriptionRejectsImplements`,
+  `NoDuplicateContainerKey`, `NoInvalidContainerDirective` (unmasked
+  `try_parse_meta`), `AllHelpersStripped` (`prepare_entity_method`'s 12 early
+  returns, `#[entity]` + `#[graphql(skip)]`, multiple `#[entity]`,
+  `#[subscription]` + `#[graphql(skip)]`), `LocalErrorsNotDropped` (`is_skip`
+  returning before flushing `local_errors`), `StreamNotSilentlyDropped`
+  (`is_subscription && is_stream`), `DefaultAndDefaultSdlMutuallyExclusive`
+  (dual `default` + `default_sdl` silently dropping `default`), and
+  `AtMostOneDeprecation` (`Directives::add_rust_deprecated` not checking for
+  an existing `Directive::Deprecated`).
+
+Every violation is reproduced by a test that fails on the pre-fix code:
 `tests/implicit_states.rs` (11 tests), `sdl::tests::
 an_explicit_schema_without_a_manifest_dir_is_an_error`,
 `an_edited_crate_config_is_seen_by_the_same_process` and
@@ -182,8 +220,8 @@ Needs Node only; the checker (`tla`, a TLC reimplementation) is fetched
 by `npx`.
 
 ```bash
-for spec in AttrArgs Params SchemaSource Expansion InputFields EntityJoin; do
-  npx --yes tla@0.0.11 -continue crates/artemis-macros-impl/spec/$spec.tla \
+for spec in AttrArgs Params ObjectAttrs SchemaSource Expansion InputFields EntityJoin; do
+  npx --yes tla@0.0.15 -continue crates/artemis-macros-impl/spec/$spec.tla \
     | grep -E "is violated|was violated" | sort | uniq -c
 done
 ```
@@ -194,20 +232,27 @@ each `.cfg` must appear). Any other name is a bug in the code or in the
 model; drop the `grep` to see its shortest counterexample. A temporal
 violation prints `Temporal property ... was violated`. The as-is models
 (`asis/*AsIs.tla`) are expected to list the rules above. Sizes: AttrArgs
-3,386 rows, Params 172,800, SchemaSource 6,611 states (3 edits), Expansion
-988, InputFields 16, EntityJoin 416; each runs in seconds.
+3,224 rows, Params 172,872, ObjectAttrs 3,097, SchemaSource 6,611 states
+(3 edits), Expansion 1,114, InputFields 16, EntityJoin 416; each runs in
+seconds.
 
 ## Rerun when
 
-- `AttrArgs.tla`: `decide_entity` / `decide_stream` / `decide_naming`
-  (`src/forms.rs`), `split_stream` / `target` (`src/item.rs`) or
-  `Args::check` / `Args::name` (`src/args.rs`) change; a marker or helper
-  attribute gains an argument; a derive gains a field or variant option.
+- `AttrArgs.tla`: `decide_entity_fn` / `decide_entity_item` /
+  `decide_entity_key` / `decide_stream` / `decide_naming` (`src/forms.rs`),
+  `split_stream` / `target` (`src/item.rs`) or `Args::check` / `Args::name`
+  (`src/args.rs`) change; a marker or helper attribute gains an argument; a
+  derive gains a field or variant option.
 - `Params.tla`: `role`, `context`, `loader`, `batch_input`,
-  `Site::admits`, `Use` / `Uses` (`src/func.rs`) change; a site or role
-  is added; a generated closure (`body`, `entity_loader_closure`) changes
-  which roles it passes or how it passes the context or representation;
-  `Ctx` or `Representation` become `Copy` (or `EntityCtx` stops being).
+  `Site::admits`, `Use` / `Uses`, `Receiver` / `ReceiverMode` /
+  `decide_receiver` (`src/func.rs`) change; a site or role is added; a
+  generated closure (`body`, `entity_loader_closure`) changes which roles it
+  passes or how it passes the context or representation; `Ctx` or
+  `Representation` become `Copy` (or `EntityCtx` stops being).
+- `ObjectAttrs.tla`: `decide_container`, `decide_method`, `prepare_method`
+  (`src/code_first/object.rs`), `ArgDefault`, `DirectiveMask`, or
+  `Directives::add_rust_deprecated` (`src/meta.rs`), or `Union` / `Interface`
+  (`src/code_first/derives.rs`) change.
 - `SchemaSource.tla`: `decide_source`, `crate_schema`, `load_cached` or
   `Loaded::tracking` (`src/sdl.rs`) change; a new schema origin is
   added; Cargo starts or stops fingerprinting `[package.metadata]`.
