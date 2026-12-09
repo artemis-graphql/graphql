@@ -12,11 +12,13 @@ use artemis_core::{TimeoutBudget, TimeoutFuture, Timer, resolve_timeout};
 use artemis_server::{
     Request, Server, persisted_query_not_supported_response, request_timeout_response,
 };
-use axum::response::{IntoResponse, Response};
+#[cfg(feature = "graphiql")]
+use axum::response::IntoResponse;
+use axum::response::Response;
 use bytes::Bytes;
 use http::header::CONTENT_LENGTH;
 use http::request::Parts;
-use http::{HeaderValue, Method};
+use http::{HeaderMap, HeaderValue, Method};
 use http_body_util::{BodyExt, LengthLimitError, Limited};
 
 use crate::extract::{
@@ -27,6 +29,7 @@ use crate::hook::{ContextOutput, marker};
 use crate::lifecycle::{Delivery, Event, Failure, MethodKind, Outcome, Reply, Stage, negotiate};
 use crate::params;
 use crate::rejection::GraphQLRejection;
+use crate::response::reclaim_headers;
 
 /// The default request body limit: 2 MiB (axum's default as well).
 pub const DEFAULT_BODY_LIMIT: usize = 2 * 1024 * 1024;
@@ -410,12 +413,108 @@ impl GraphQL {
     {
         let (parts, body) = request.into_parts();
         let is_head = parts.method == Method::HEAD;
-        let response = self.respond(parts, body).await;
+        let response = run_prepared(&self.config, self.prepare_request(parts, body)).await;
         if is_head {
             // RFC 9110 §9.3.2: the response GET would get, without content.
             without_body(response)
         } else {
             response
+        }
+    }
+
+    /// Synchronous prefix of [`GraphQL::handle`]: negotiation, method dispatch,
+    /// GET decoding, and POST `Content-Type` + declared `Content-Length` checks.
+    ///
+    /// Running this before creating any async state machine avoids boxing the
+    /// full execution future on early rejections, keeps `Parts` out of the
+    /// async state when no context hook or federated tracing needs it, and
+    /// eliminates redundant future wrappers in [`tower::Service::call`].
+    fn prepare_request<B>(&self, parts: Parts, body: B) -> Prepared<B>
+    where
+        B: http_body::Body<Data = Bytes> + Send + 'static,
+        B::Error: Into<BoxError>,
+    {
+        let budget = self
+            .config
+            .timeout
+            .or_else(|| self.config.server.timeout())
+            .and_then(|t| resolve_timeout(None, Some(t)));
+        let method = MethodKind::of(&parts.method);
+        let negotiation = negotiate(
+            &parts.headers,
+            self.page_candidate(method, parts.uri.query()),
+            self.event_streams(),
+            self.config.multipart,
+        );
+        let stage = Stage::Received(method).on(Event::Negotiated(negotiation));
+        match stage {
+            Stage::DecodingQuery(_) => {
+                let decoded = decode_get(parts.uri.query(), Some(&self.config.server));
+                let Some(event) = query_event(&decoded) else {
+                    unreachable!("the check is never pending with a server")
+                };
+                let stage = stage.on(event);
+                match finish_decoding(stage, decoded) {
+                    Ok((delivery, params)) => Prepared::Decoded {
+                        method,
+                        stage: Stage::Decoded(delivery),
+                        parts: self.capture_parts(parts),
+                        params,
+                        budget,
+                    },
+                    Err(rejection) => Prepared::Ready(
+                        rejection.into_response_with_headers(reclaim_headers(parts.headers)),
+                    ),
+                }
+            }
+            Stage::CheckingContentType(_) => {
+                let checked = params::check_content_type(&parts.headers);
+                let stage = stage.on(Event::ContentType(checked.is_ok()));
+                if let Err(rejection) = checked {
+                    return Prepared::Ready(
+                        finish_decoding(stage, Err(rejection))
+                            .unwrap_err()
+                            .into_response_with_headers(reclaim_headers(parts.headers)),
+                    );
+                }
+                let limit = self.config.body_limit;
+                let declared = parse_content_length(&parts.headers);
+                if declared.is_some_and(|len| len > limit as u64) {
+                    let rejection = GraphQLRejection::payload_too_large(limit);
+                    let stage = stage.on(Event::BodyDecoded(Err(rejection.failure())));
+                    return Prepared::Ready(
+                        finish_decoding(stage, Err(rejection))
+                            .unwrap_err()
+                            .into_response_with_headers(reclaim_headers(parts.headers)),
+                    );
+                }
+                let parts = self.capture_parts(parts);
+                Prepared::Post(PreparedPost {
+                    stage,
+                    declared,
+                    parts,
+                    body,
+                    budget,
+                })
+            }
+            #[cfg(feature = "graphiql")]
+            Stage::Done(Reply::Page) => {
+                Prepared::Ready(crate::graphiql::page(None).into_response())
+            }
+            Stage::Done(reply) => Prepared::Ready(
+                early_rejection(reply, &parts.method)
+                    .into_response_with_headers(reclaim_headers(parts.headers)),
+            ),
+            stage => unreachable!("after negotiation: {stage:?}"),
+        }
+    }
+
+    #[inline]
+    fn capture_parts(&self, parts: Parts) -> RequestParts {
+        if self.config.context.is_some() || self.config.server.has_federated_tracing() {
+            RequestParts::Full(Box::new(parts))
+        } else {
+            RequestParts::RecycledHeaders(reclaim_headers(parts.headers))
         }
     }
 
@@ -436,299 +535,324 @@ impl GraphQL {
             false
         }
     }
+}
 
-    async fn respond<B>(&self, parts: Parts, body: B) -> Response
-    where
-        B: http_body::Body<Data = Bytes> + Send + 'static,
-        B::Error: Into<BoxError>,
-    {
-        let effective_timeout = self.config.timeout.or_else(|| self.config.server.timeout());
-        let budget = effective_timeout.and_then(|t| resolve_timeout(None, Some(t)));
-        let timer = if budget.is_some() {
-            self.config
-                .server
-                .timer()
-                .cloned()
-                .or_else(crate::timer::transport_timer)
-        } else {
-            None
-        };
-
-        let method = MethodKind::of(&parts.method);
-        let negotiation = negotiate(
-            &parts.headers,
-            self.page_candidate(method, parts.uri.query()),
-            self.event_streams(),
-            self.config.multipart,
-        );
-        let stage = Stage::Received(method).on(Event::Negotiated(negotiation));
-        let (stage, decoded) = match stage {
-            Stage::DecodingQuery(_) => {
-                let decoded = decode_get(parts.uri.query(), Some(&self.config.server));
-                let Some(event) = query_event(&decoded) else {
-                    unreachable!("the check is never pending with a server")
+/// Execute a prepared request in a single flat async state machine so
+/// intermediate `Parts`, `Params`, and `Request` values are not duplicated
+/// across nested `async fn` frames, and only `stage` + `Server::execute` stay
+/// live across the execution `.await`.
+async fn run_prepared<B>(config: &Arc<GraphQLConfig>, prepared: Prepared<B>) -> Response
+where
+    B: http_body::Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<BoxError>,
+{
+    let (stage, mut request, headers) = {
+        let (method, stage, parts, params, budget) = match prepared {
+            Prepared::Ready(response) => return response,
+            Prepared::Post(post) => {
+                let PreparedPost {
+                    stage,
+                    declared,
+                    parts,
+                    body,
+                    budget,
+                } = post;
+                let body_res = match budget {
+                    None => read_body(config.body_limit, declared, body).await,
+                    Some(b) => read_body_with_timeout_boxed(config, declared, body, b).await,
                 };
-                (stage.on(event), decoded)
-            }
-            Stage::CheckingContentType(_) => {
-                let checked = params::check_content_type(&parts.headers);
-                let stage = stage.on(Event::ContentType(checked.is_ok()));
-                if let Err(rejection) = checked {
-                    (stage, Err(rejection))
-                } else {
-                    let read_result = self
-                        .read_body_timed(&parts, body, budget, timer.clone())
-                        .await;
-                    let decoded = match read_result {
-                        Ok(body) => params::from_json_body(&body),
-                        Err(rejection) => Err(rejection),
-                    };
-                    (
-                        stage.on(body_event(&decoded)),
-                        decoded.map(GetParams::Checked),
-                    )
-                }
-            }
-            #[cfg(feature = "graphiql")]
-            Stage::Done(Reply::Page) => return crate::graphiql::page(None).into_response(),
-            Stage::Done(reply) => return early_rejection(reply, &parts.method).into_response(),
-            stage => unreachable!("after negotiation: {stage:?}"),
-        };
-        let (delivery, params) = match finish_decoding(stage, decoded) {
-            Ok(decoded) => decoded,
-            Err(rejection) => return rejection.into_response(),
-        };
-        let stage = Stage::Decoded(delivery);
-        let mut request = self.attach_federated_trace(&parts.headers, params.into_request());
-        // GET and HEAD may not run a mutation: the server refuses one it
-        // resolves after the check above could see it (a persisted
-        // operation registered since, a custom resolver).
-        method.restrict(&mut request);
-        if let Some(b) = budget {
-            request.deadline = Some(b.deadline);
-            if self.config.timeout.is_some() {
-                request.timeout = self.config.timeout;
-            }
-        }
-        // Drop `parts` before execution so the incoming `HeaderMap` / `Uri`
-        // do not stay live across `execute_stage().await` (nor bloat the
-        // future's state machine across execution).
-        let hooked = self
-            .run_context_hook(parts, request, budget, effective_timeout, timer)
-            .await;
-        let stage = stage.on(Event::Context(hooked.is_ok()));
-        match hooked {
-            Ok(r) => request = r,
-            Err(response) => return response,
-        }
-        // Again after the hook, which may have replaced the request.
-        method.restrict(&mut request);
-        self.execute_stage(stage, request).await
-    }
-
-    async fn read_body_timed<B>(
-        &self,
-        parts: &Parts,
-        body: B,
-        budget: Option<TimeoutBudget>,
-        timer: Option<Arc<dyn Timer>>,
-    ) -> Result<Bytes, GraphQLRejection>
-    where
-        B: http_body::Body<Data = Bytes> + Send + 'static,
-        B::Error: Into<BoxError>,
-    {
-        if let Some(b) = budget {
-            if b.is_expired() {
-                return Err(GraphQLRejection::request_timeout());
-            }
-            match TimeoutFuture::new(self.read_body(parts, body), b, timer).await {
-                Ok(res) => res,
-                Err(_) => Err(GraphQLRejection::request_timeout()),
-            }
-        } else {
-            self.read_body(parts, body).await
-        }
-    }
-
-    async fn run_context_hook(
-        &self,
-        parts: Parts,
-        request: Request,
-        budget: Option<TimeoutBudget>,
-        effective_timeout: Option<Duration>,
-        timer: Option<Arc<dyn Timer>>,
-    ) -> Result<Request, Response> {
-        match &self.config.context {
-            None => {
-                drop(parts);
-                Ok(request)
-            }
-            Some(ContextHook::Sync(hook)) => hook(parts, request),
-            Some(ContextHook::Async(hook)) => {
-                if let Some(b) = budget {
-                    let rem = resolve_timeout(Some(b.deadline), effective_timeout).unwrap_or(b);
-                    if rem.is_expired() {
-                        Err(timeout_http_response())
-                    } else {
-                        match TimeoutFuture::new(hook(parts, request), rem, timer).await {
-                            Ok(res) => res,
-                            Err(_) => Err(timeout_http_response()),
-                        }
-                    }
-                } else {
-                    hook(parts, request).await
-                }
-            }
-        }
-    }
-
-    async fn execute_stage(&self, stage: Stage, mut request: Request) -> Response {
-        if request.timer.is_none()
-            && self.config.server.timer().is_none()
-            && (request.timeout.is_some()
-                || request.deadline.is_some()
-                || self.config.server.timeout().is_some())
-        {
-            request.timer = crate::timer::transport_timer();
-        }
-        // A persisted request (no `query`; `extensions.persistedQuery` or
-        // `documentId`) to a server that resolves none is answered with
-        // `PersistedQueryNotSupported` so Apollo Client / Apollo Router can
-        // fall back cleanly to full queries.
-        let unsupported = params::unsupported_persisted(&request, &self.config.server);
-        match stage {
-            Stage::Executing(Delivery::Single(_)) => {
-                let response = if unsupported {
-                    persisted_query_not_supported_response()
-                } else {
-                    self.config.server.execute(request).await
-                };
-                finish_executed(stage.on(Event::of_response(&response)), &response)
-            }
-            #[cfg(feature = "sse")]
-            Stage::Executing(Delivery::EventStream) => {
-                // Any operation streams; a request error is the stream's
-                // only response (GraphQL over SSE, distinct connections).
-                let stream = if unsupported {
-                    artemis_server::ResponseStream::once(persisted_query_not_supported_response())
-                } else {
-                    match self.config.server.subscribe(request).await {
-                        Ok(stream) => stream,
-                        // A GET's mutation, refused by the server: `405`, as
-                        // the decode-time check answers it, not an event.
-                        Err(response) if Event::of_response(&response) == Event::Refused => {
-                            return finish_executed(stage.on(Event::Refused), &response);
-                        }
-                        Err(response) => artemis_server::ResponseStream::once(response),
-                    }
-                };
-                match stage.on(Event::Streamed) {
-                    Stage::Done(Reply::EventStream) => crate::sse::response(
-                        stream,
-                        self.config.sse_keep_alive,
-                        self.config.shutdown.as_ref(),
+                match decode_post_body(stage, body_res) {
+                    Ok((delivery, params)) => (
+                        MethodKind::Post,
+                        Stage::Decoded(delivery),
+                        parts,
+                        params,
+                        budget,
                     ),
-                    stage => unreachable!("after subscribing: {stage:?}"),
-                }
-            }
-            Stage::Executing(Delivery::Multipart) => {
-                let result = if unsupported {
-                    Err(persisted_query_not_supported_response())
-                } else {
-                    self.config.server.execute_incremental(request).await
-                };
-                match result {
-                    Ok(stream) => match stage.on(Event::Streamed) {
-                        Stage::Done(Reply::Multipart) => {
-                            crate::multipart::response(stream, self.config.shutdown.as_ref())
-                        }
-                        stage => unreachable!("after executing: {stage:?}"),
-                    },
-                    // A request error has no payloads: one GraphQL response.
-                    Err(response) => {
-                        let event = match Event::of_response(&response) {
-                            Event::Executed(Outcome::Data) => {
-                                Event::Executed(Outcome::RequestError)
-                            }
-                            event => event,
-                        };
-                        finish_executed(stage.on(event), &response)
+                    Err(rejection) => {
+                        return rejection.into_response_with_headers(parts.into_headers());
                     }
                 }
             }
-            stage => unreachable!("after the context hook: {stage:?}"),
+            Prepared::Decoded {
+                method,
+                stage,
+                parts,
+                params,
+                budget,
+            } => (method, stage, parts, params, budget),
+        };
+        match apply_context_start(config, method, stage, parts, params, budget) {
+            ContextStep::Done(res, headers) => match res {
+                Ok((stage, request)) => (stage, request, headers),
+                Err(response) => return response,
+            },
+            ContextStep::Async { method, stage, fut } => {
+                let hooked = fut.await;
+                match finish_context(method, stage, hooked) {
+                    Ok((stage, request)) => (stage, request, HeaderMap::new()),
+                    Err(response) => return response,
+                }
+            }
         }
+    };
+    attach_transport_timer(config, &mut request);
+    let unsupported = params::unsupported_persisted(&request, &config.server);
+    match stage {
+        Stage::Executing(Delivery::Single(_)) => {
+            if unsupported {
+                let response = persisted_query_not_supported_response();
+                return finish_executed(
+                    stage.on(Event::of_response(&response)),
+                    &response,
+                    headers,
+                );
+            }
+            let response = config.server.execute(request).await;
+            finish_executed(stage.on(Event::of_response(&response)), &response, headers)
+        }
+        #[cfg(feature = "sse")]
+        Stage::Executing(Delivery::EventStream) => {
+            drop(headers);
+            execute_sse_boxed(config, stage, request, unsupported).await
+        }
+        Stage::Executing(Delivery::Multipart) => {
+            drop(headers);
+            execute_multipart_boxed(config, stage, request, unsupported).await
+        }
+        stage => unreachable!("after the context hook: {stage:?}"),
     }
+}
 
-    fn attach_federated_trace(&self, headers: &http::HeaderMap, request: Request) -> Request {
-        if self.config.server.has_federated_tracing()
-            && let Some(trace) = federated_trace_request(headers)
-        {
-            return request.data(trace);
-        }
-        request
-    }
-
-    async fn read_body<B>(&self, parts: &Parts, body: B) -> Result<Bytes, GraphQLRejection>
-    where
-        B: http_body::Body<Data = Bytes> + Send + 'static,
-        B::Error: Into<BoxError>,
-    {
-        let limit = self.config.body_limit;
-        let declared = parts
-            .headers
-            .get(CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<u64>().ok());
-        if declared.is_some_and(|len| len > limit as u64) {
-            return Err(GraphQLRejection::payload_too_large(limit));
-        }
-        let limit_error = |e: BoxError| {
-            if e.is::<LengthLimitError>() {
-                GraphQLRejection::payload_too_large(limit)
-            } else {
-                GraphQLRejection::new(
-                    Failure::BadRequest,
-                    format!("failed to read the request body: {e}"),
-                )
+/// Service-level POST future: owns `Arc<GraphQLConfig>` directly in a single
+/// flat async state machine with no outer wrapper, no `MethodKind`/`is_head`,
+/// and every decode/hook temporary dropped before `Server::execute`.
+async fn run_post_service<B>(
+    config: Arc<GraphQLConfig>,
+    post: PreparedPost<B>,
+) -> Result<Response, Infallible>
+where
+    B: http_body::Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<BoxError>,
+{
+    let (stage, mut request, headers) = {
+        let PreparedPost {
+            stage,
+            declared,
+            parts,
+            body,
+            budget,
+        } = post;
+        let body_res = match budget {
+            None => read_body(config.body_limit, declared, body).await,
+            Some(b) => read_body_with_timeout_boxed(&config, declared, body, b).await,
+        };
+        let (delivery, params) = match decode_post_body(stage, body_res) {
+            Ok(v) => v,
+            Err(rejection) => {
+                return Ok(rejection.into_response_with_headers(parts.into_headers()));
             }
         };
-        // Collect the data frames: a body that arrives in one chunk (the
-        // common case in process and for small bodies) is returned as is,
-        // without a copy; several are concatenated once into a buffer sized
-        // from `Content-Length`.
-        let mut body = std::pin::pin!(Limited::new(body, limit));
-        let mut first = Bytes::new();
-        let mut joined: Option<Vec<u8>> = None;
-        while let Some(frame) = body.frame().await {
-            let Ok(data) = frame.map_err(limit_error)?.into_data() else {
-                continue; // trailers
-            };
-            if data.is_empty() {
-                continue;
-            }
-            if let Some(buf) = &mut joined {
-                buf.extend_from_slice(&data);
-            } else if first.is_empty() {
-                first = data;
-                if http_body::Body::is_end_stream(&*body) {
-                    break;
+        match apply_context_start(
+            &config,
+            MethodKind::Post,
+            Stage::Decoded(delivery),
+            parts,
+            params,
+            budget,
+        ) {
+            ContextStep::Done(res, headers) => match res {
+                Ok((stage, request)) => (stage, request, headers),
+                Err(response) => return Ok(response),
+            },
+            ContextStep::Async { method, stage, fut } => {
+                let hooked = fut.await;
+                match finish_context(method, stage, hooked) {
+                    Ok((stage, request)) => (stage, request, HeaderMap::new()),
+                    Err(response) => return Ok(response),
                 }
-            } else {
-                let hint = declared.and_then(|len| usize::try_from(len).ok());
-                let mut buf =
-                    Vec::with_capacity(hint.unwrap_or(0).max(first.len() + data.len()).min(limit));
-                buf.extend_from_slice(&first);
-                buf.extend_from_slice(&data);
-                joined = Some(buf);
             }
         }
-        Ok(joined.map_or(first, Bytes::from))
+    };
+    attach_transport_timer(&config, &mut request);
+    let unsupported = params::unsupported_persisted(&request, &config.server);
+    let response = match stage {
+        Stage::Executing(Delivery::Single(_)) => {
+            if unsupported {
+                let response = persisted_query_not_supported_response();
+                finish_executed(stage.on(Event::of_response(&response)), &response, headers)
+            } else {
+                let response = config.server.execute(request).await;
+                finish_executed(stage.on(Event::of_response(&response)), &response, headers)
+            }
+        }
+        #[cfg(feature = "sse")]
+        Stage::Executing(Delivery::EventStream) => {
+            drop(headers);
+            execute_sse_boxed(&config, stage, request, unsupported).await
+        }
+        Stage::Executing(Delivery::Multipart) => {
+            drop(headers);
+            execute_multipart_boxed(&config, stage, request, unsupported).await
+        }
+        stage => unreachable!("after the context hook: {stage:?}"),
+    };
+    Ok(response)
+}
+
+#[inline]
+fn decode_post_body(
+    stage: Stage,
+    body_res: Result<Bytes, GraphQLRejection>,
+) -> Result<(Delivery, params::Params), GraphQLRejection> {
+    let decoded = match body_res {
+        Ok(body) => params::from_json_body(&body),
+        Err(rejection) => Err(rejection),
+    };
+    let stage = stage.on(body_event(&decoded));
+    finish_decoding(stage, decoded.map(GetParams::Checked))
+}
+
+// `Done` is the common synchronous path and is unpacked immediately before any
+// `.await`, so boxing it would add an unnecessary allocation on every request.
+#[allow(clippy::large_enum_variant)]
+enum ContextStep {
+    Done(Result<(Stage, Request), Response>, HeaderMap),
+    Async {
+        method: MethodKind,
+        stage: Stage,
+        fut: BoxFuture<Result<Request, Response>>,
+    },
+}
+
+#[inline]
+fn apply_context_start(
+    config: &GraphQLConfig,
+    method: MethodKind,
+    stage: Stage,
+    parts: RequestParts,
+    params: params::Params,
+    budget: Option<TimeoutBudget>,
+) -> ContextStep {
+    let mut request = match &parts {
+        RequestParts::Full(parts) => {
+            attach_federated_trace(config, &parts.headers, params.into_request())
+        }
+        RequestParts::RecycledHeaders(_) => params.into_request(),
+    };
+    // GET and HEAD may not run a mutation: the server refuses one it
+    // resolves after the check above could see it (a persisted
+    // operation registered since, a custom resolver).
+    method.restrict(&mut request);
+    if let Some(b) = budget {
+        request.deadline = Some(b.deadline);
+        if config.timeout.is_some() {
+            request.timeout = config.timeout;
+        }
     }
+    match (&config.context, parts) {
+        (None, parts) => ContextStep::Done(
+            finish_context(method, stage, Ok(request)),
+            parts.into_headers(),
+        ),
+        (Some(ContextHook::Sync(hook)), RequestParts::Full(parts)) => {
+            let hooked = hook(*parts, request);
+            ContextStep::Done(finish_context(method, stage, hooked), HeaderMap::new())
+        }
+        (Some(ContextHook::Async(hook)), RequestParts::Full(parts)) => {
+            if let Some(b) = budget {
+                let effective = config.timeout.or_else(|| config.server.timeout());
+                let rem = resolve_timeout(Some(b.deadline), effective).unwrap_or(b);
+                if rem.is_expired() {
+                    return ContextStep::Done(
+                        finish_context(method, stage, Err(timeout_http_response())),
+                        HeaderMap::new(),
+                    );
+                }
+                let timer = resolve_timer(config);
+                let inner = hook(*parts, request);
+                ContextStep::Async {
+                    method,
+                    stage,
+                    fut: timeout_context_hook_boxed(inner, rem, timer),
+                }
+            } else {
+                ContextStep::Async {
+                    method,
+                    stage,
+                    fut: hook(*parts, request),
+                }
+            }
+        }
+        (Some(_), RequestParts::RecycledHeaders(_)) => {
+            unreachable!("parts retained whenever a context hook is set")
+        }
+    }
+}
+
+#[inline]
+fn attach_transport_timer(config: &GraphQLConfig, request: &mut Request) {
+    if request.timer.is_none()
+        && config.server.timer().is_none()
+        && (request.timeout.is_some()
+            || request.deadline.is_some()
+            || config.server.timeout().is_some())
+    {
+        request.timer = crate::timer::transport_timer();
+    }
+}
+
+fn resolve_timer(config: &GraphQLConfig) -> Option<Arc<dyn Timer>> {
+    config
+        .server
+        .timer()
+        .cloned()
+        .or_else(crate::timer::transport_timer)
+}
+
+/// Outlined and boxed so `TimeoutFuture` does not bloat untimed requests'
+/// futures.
+#[cold]
+fn read_body_with_timeout_boxed<B>(
+    config: &Arc<GraphQLConfig>,
+    declared: Option<u64>,
+    body: B,
+    budget: TimeoutBudget,
+) -> BoxFuture<Result<Bytes, GraphQLRejection>>
+where
+    B: http_body::Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<BoxError>,
+{
+    let limit = config.body_limit;
+    let timer = resolve_timer(config);
+    Box::pin(async move {
+        if budget.is_expired() {
+            return Err(GraphQLRejection::request_timeout());
+        }
+        match TimeoutFuture::new(read_body(limit, declared, body), budget, timer).await {
+            Ok(res) => res,
+            Err(_) => Err(GraphQLRejection::request_timeout()),
+        }
+    })
+}
+
+#[cold]
+fn timeout_context_hook_boxed(
+    inner: BoxFuture<Result<Request, Response>>,
+    budget: TimeoutBudget,
+    timer: Option<Arc<dyn Timer>>,
+) -> BoxFuture<Result<Request, Response>> {
+    Box::pin(async move {
+        match TimeoutFuture::new(inner, budget, timer).await {
+            Ok(res) => res,
+            Err(_) => Err(timeout_http_response()),
+        }
+    })
 }
 
 /// A `504 Gateway Timeout` GraphQL error response for an aborted async context
 /// hook.
+#[cold]
 fn timeout_http_response() -> Response {
     crate::response::reply_response(
         Reply::Executed {
@@ -739,17 +863,240 @@ fn timeout_http_response() -> Response {
     )
 }
 
+#[inline]
+fn finish_context(
+    method: MethodKind,
+    stage: Stage,
+    hooked: Result<Request, Response>,
+) -> Result<(Stage, Request), Response> {
+    let stage = stage.on(Event::Context(hooked.is_ok()));
+    let mut request = hooked?;
+    // Again after the hook, which may have replaced the request.
+    method.restrict(&mut request);
+    Ok((stage, request))
+}
+
+async fn run_decoded_service(
+    config: Arc<GraphQLConfig>,
+    method: MethodKind,
+    stage: Stage,
+    parts: RequestParts,
+    params: params::Params,
+    budget: Option<TimeoutBudget>,
+    is_head: bool,
+) -> Result<Response, Infallible> {
+    let response = run_prepared(
+        &config,
+        Prepared::<axum::body::Body>::Decoded {
+            method,
+            stage,
+            parts,
+            params,
+            budget,
+        },
+    )
+    .await;
+    Ok(if is_head {
+        without_body(response)
+    } else {
+        response
+    })
+}
+
+/// Outlined and boxed so `Server::subscribe`'s state machine does not bloat
+/// every single-response HTTP request's future.
+#[cfg(feature = "sse")]
+#[cold]
+fn execute_sse_boxed(
+    config: &Arc<GraphQLConfig>,
+    stage: Stage,
+    request: Request,
+    unsupported: bool,
+) -> BoxFuture<Response> {
+    let config = Arc::clone(config);
+    Box::pin(async move {
+        // Any operation streams; a request error is the stream's
+        // only response (GraphQL over SSE, distinct connections).
+        let stream = if unsupported {
+            artemis_server::ResponseStream::once(persisted_query_not_supported_response())
+        } else {
+            match config.server.subscribe(request).await {
+                Ok(stream) => stream,
+                // A GET's mutation, refused by the server: `405`, as
+                // the decode-time check answers it, not an event.
+                Err(response) if Event::of_response(&response) == Event::Refused => {
+                    return finish_executed(stage.on(Event::Refused), &response, HeaderMap::new());
+                }
+                Err(response) => artemis_server::ResponseStream::once(response),
+            }
+        };
+        match stage.on(Event::Streamed) {
+            Stage::Done(Reply::EventStream) => {
+                crate::sse::response(stream, config.sse_keep_alive, config.shutdown.as_ref())
+            }
+            stage => unreachable!("after subscribing: {stage:?}"),
+        }
+    })
+}
+
+/// Outlined and boxed so `Server::execute_incremental`'s state machine does
+/// not bloat every single-response HTTP request's future.
+#[cold]
+fn execute_multipart_boxed(
+    config: &Arc<GraphQLConfig>,
+    stage: Stage,
+    request: Request,
+    unsupported: bool,
+) -> BoxFuture<Response> {
+    let config = Arc::clone(config);
+    Box::pin(async move {
+        let result = if unsupported {
+            Err(persisted_query_not_supported_response())
+        } else {
+            config.server.execute_incremental(request).await
+        };
+        match result {
+            Ok(stream) => match stage.on(Event::Streamed) {
+                Stage::Done(Reply::Multipart) => {
+                    crate::multipart::response(stream, config.shutdown.as_ref())
+                }
+                stage => unreachable!("after executing: {stage:?}"),
+            },
+            // A request error has no payloads: one GraphQL response.
+            Err(response) => {
+                let event = match Event::of_response(&response) {
+                    Event::Executed(Outcome::Data) => Event::Executed(Outcome::RequestError),
+                    event => event,
+                };
+                finish_executed(stage.on(event), &response, HeaderMap::new())
+            }
+        }
+    })
+}
+
+fn attach_federated_trace(
+    config: &GraphQLConfig,
+    headers: &http::HeaderMap,
+    request: Request,
+) -> Request {
+    if config.server.has_federated_tracing()
+        && let Some(trace) = federated_trace_request(headers)
+    {
+        return request.data(trace);
+    }
+    request
+}
+
+async fn read_body<B>(
+    limit: usize,
+    declared: Option<u64>,
+    body: B,
+) -> Result<Bytes, GraphQLRejection>
+where
+    B: http_body::Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<BoxError>,
+{
+    let limit_error = |e: BoxError| {
+        if e.is::<LengthLimitError>() {
+            GraphQLRejection::payload_too_large(limit)
+        } else {
+            GraphQLRejection::new(
+                Failure::BadRequest,
+                format!("failed to read the request body: {e}"),
+            )
+        }
+    };
+    // Collect the data frames: a body that arrives in one chunk (the
+    // common case in process and for small bodies) is returned as is,
+    // without a copy; several are concatenated once into a buffer sized
+    // from `Content-Length`.
+    let mut body = std::pin::pin!(Limited::new(body, limit));
+    let mut first = Bytes::new();
+    let mut joined: Option<Vec<u8>> = None;
+    while let Some(frame) = body.frame().await {
+        let Ok(data) = frame.map_err(limit_error)?.into_data() else {
+            continue; // trailers
+        };
+        if data.is_empty() {
+            continue;
+        }
+        if let Some(buf) = &mut joined {
+            buf.extend_from_slice(&data);
+        } else if first.is_empty() {
+            first = data;
+            if http_body::Body::is_end_stream(&*body) {
+                break;
+            }
+        } else {
+            let hint = declared.and_then(|len| usize::try_from(len).ok());
+            let mut buf =
+                Vec::with_capacity(hint.unwrap_or(0).max(first.len() + data.len()).min(limit));
+            buf.extend_from_slice(&first);
+            buf.extend_from_slice(&data);
+            joined = Some(buf);
+        }
+    }
+    Ok(joined.map_or(first, Bytes::from))
+}
+
+enum RequestParts {
+    Full(Box<Parts>),
+    RecycledHeaders(HeaderMap),
+}
+
+impl RequestParts {
+    #[inline]
+    fn into_headers(self) -> HeaderMap {
+        match self {
+            Self::Full(parts) => reclaim_headers(parts.headers),
+            Self::RecycledHeaders(headers) => headers,
+        }
+    }
+}
+
+struct PreparedPost<B> {
+    stage: Stage,
+    declared: Option<u64>,
+    parts: RequestParts,
+    body: B,
+    budget: Option<TimeoutBudget>,
+}
+
+enum Prepared<B> {
+    Ready(Response),
+    Post(PreparedPost<B>),
+    Decoded {
+        method: MethodKind,
+        stage: Stage,
+        parts: RequestParts,
+        params: params::Params,
+        budget: Option<TimeoutBudget>,
+    },
+}
+
+#[inline]
+fn parse_content_length(headers: &http::HeaderMap) -> Option<u64> {
+    headers
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+}
+
 /// The response for the stage an executed (or refused) request finished
 /// in: the GraphQL response as its reply says, or, for the server's refusal
 /// of a GET's mutation, the decode-time check's `405` (the same status,
 /// `Allow`, media type and body).
-fn finish_executed(stage: Stage, response: &artemis_server::Response) -> Response {
+fn finish_executed(
+    stage: Stage,
+    response: &artemis_server::Response,
+    headers: HeaderMap,
+) -> Response {
     match stage {
         Stage::Done(reply @ Reply::Executed { .. }) => {
-            crate::response::reply_response(reply, response)
+            crate::response::reply_response_with_headers(reply, response, headers)
         }
         Stage::Done(Reply::Rejected(Failure::MutationOverGet)) => {
-            crate::extract::mutation_over_get().into_response()
+            crate::extract::mutation_over_get().into_response_with_headers(headers)
         }
         stage => unreachable!("after execution: {stage:?}"),
     }
@@ -779,8 +1126,34 @@ where
     }
 
     fn call(&mut self, request: http::Request<B>) -> Self::Future {
-        let this = self.clone();
-        Box::pin(async move { Ok(this.handle(request).await) })
+        let (parts, body) = request.into_parts();
+        let is_head = parts.method == Method::HEAD;
+        match self.prepare_request(parts, body) {
+            Prepared::Ready(response) => {
+                let response = if is_head {
+                    without_body(response)
+                } else {
+                    response
+                };
+                Box::pin(std::future::ready(Ok(response)))
+            }
+            Prepared::Post(post) => Box::pin(run_post_service(Arc::clone(&self.config), post)),
+            Prepared::Decoded {
+                method,
+                stage,
+                parts,
+                params,
+                budget,
+            } => Box::pin(run_decoded_service(
+                Arc::clone(&self.config),
+                method,
+                stage,
+                parts,
+                params,
+                budget,
+                is_head,
+            )),
+        }
     }
 }
 

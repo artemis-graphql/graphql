@@ -48,6 +48,7 @@ impl MethodKind {
     /// GET and HEAD, so the server refuses one whatever resolves the
     /// document (persisted operations, an instrumentation), after the
     /// transport's last look at it. Narrows, never widens.
+    #[inline]
     pub(crate) fn restrict(self, request: &mut artemis_server::Request) {
         if self == Self::Safe {
             request.allowed_operations = request
@@ -56,6 +57,7 @@ impl MethodKind {
         }
     }
 
+    #[inline]
     pub(crate) fn of(method: &http::Method) -> Self {
         if *method == http::Method::GET || *method == http::Method::HEAD {
             Self::Safe
@@ -396,6 +398,7 @@ impl Event {
 /// then the parameters (for GET the mutation check needs well-formed
 /// parameters; for POST `Content-Type` before the body is read, the size
 /// limit while it is read, the JSON after), then the hook, then execution.
+#[inline]
 pub(crate) const fn transition(stage: Stage, event: Event) -> Option<Stage> {
     use Event as E;
     use Stage as S;
@@ -462,6 +465,7 @@ const fn accepted(method: MethodKind, delivery: Delivery) -> Stage {
 
 impl Stage {
     /// Apply `event`; a pair outside the table is a bug in the driver.
+    #[inline]
     #[track_caller]
     pub(crate) fn on(self, event: Event) -> Self {
         match transition(self, event) {

@@ -11,7 +11,7 @@ use http::{HeaderValue, StatusCode};
 
 use crate::format::ResponseFormat;
 use crate::lifecycle::{Failure, Reply};
-use crate::response::json_response_bytes;
+use crate::response::json_response_bytes_with_headers;
 
 /// A request rejected before execution: not a well-formed GraphQL-over-HTTP
 /// request (`400`), a mutation over GET or an unsupported method (`405`),
@@ -167,18 +167,32 @@ impl fmt::Display for GraphQLRejection {
 
 impl std::error::Error for GraphQLRejection {}
 
-impl IntoResponse for GraphQLRejection {
-    fn into_response(self) -> Response {
+impl GraphQLRejection {
+    /// Convert this rejection into a response, reusing an already-cleared
+    /// `HeaderMap` from the incoming request when available.
+    pub(crate) fn into_response_with_headers(self, headers: http::HeaderMap) -> Response {
         let allow = Reply::Rejected(self.failure).allow();
         let header_cap = 1 + usize::from(allow.is_some());
         let body = Bytes::from(self.body().into_bytes());
-        let mut response = json_response_bytes(self.status(), self.format(), body, header_cap);
+        let mut response = json_response_bytes_with_headers(
+            self.status(),
+            self.format(),
+            body,
+            header_cap,
+            headers,
+        );
         if let Some(allow) = allow {
             response
                 .headers_mut()
                 .insert(ALLOW, HeaderValue::from_static(allow));
         }
         response
+    }
+}
+
+impl IntoResponse for GraphQLRejection {
+    fn into_response(self) -> Response {
+        self.into_response_with_headers(http::HeaderMap::new())
     }
 }
 

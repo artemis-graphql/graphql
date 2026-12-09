@@ -100,16 +100,18 @@ pub(crate) fn check_content_type(headers: &HeaderMap) -> Result<(), GraphQLRejec
 ///
 /// The body is read member by member ([`json::parse_object_members`]):
 /// only the five parameters are kept, the last occurrence of a repeated
-/// one winning, and they are checked in the order they first appear —
-/// exactly as if the body were decoded into an object first (which keeps
-/// a repeated key's first position and last value) and its members read
-/// in order.
+/// one winning, and type errors are reported in the order keys first
+/// appeared — matching decoding into an object first and validating
+/// members in order, without staging values in a separate `[Option<Value>; 5]`.
 pub(crate) fn from_json_body(body: &[u8]) -> Result<Params, GraphQLRejection> {
-    let mut slots: [Option<Value>; 5] = Default::default();
-    let mut order = [0usize; 5];
-    let mut seen = 0;
+    let mut params = Params::default();
+    let mut order = [0u8; 5];
+    let mut seen = 0usize;
+    let mut seen_mask = 0u8;
+    let mut bad_mask = 0u8;
+    let mut has_query = false;
     let top = json::parse_object_members(body, |key, value| {
-        let i = match key {
+        let idx: u8 = match key {
             "query" => 0,
             "operationName" => 1,
             "variables" => 2,
@@ -117,11 +119,46 @@ pub(crate) fn from_json_body(body: &[u8]) -> Result<Params, GraphQLRejection> {
             "documentId" => 4,
             _ => return,
         };
-        if slots[i].is_none() {
-            order[seen] = i;
+        let bit = 1u8 << idx;
+        if seen_mask & bit == 0 {
+            seen_mask |= bit;
+            order[seen] = idx;
             seen += 1;
         }
-        slots[i] = Some(value);
+        bad_mask &= !bit;
+        match idx {
+            0 => match value {
+                Value::String(q) => {
+                    params.query = q;
+                    has_query = true;
+                }
+                Value::Null => {
+                    params.query.clear();
+                    has_query = false;
+                }
+                _ => bad_mask |= bit,
+            },
+            1 => match value {
+                Value::String(name) => params.operation_name = Some(name),
+                Value::Null => params.operation_name = None,
+                _ => bad_mask |= bit,
+            },
+            2 => match value {
+                Value::Object(map) => params.variables = map,
+                Value::Null => params.variables = OrderedMap::new(),
+                _ => bad_mask |= bit,
+            },
+            3 => match value {
+                Value::Object(map) => params.extensions = map,
+                Value::Null => params.extensions = OrderedMap::new(),
+                _ => bad_mask |= bit,
+            },
+            _ => match value {
+                Value::String(id) => params.document_id = (!id.is_empty()).then_some(id),
+                Value::Null => params.document_id = None,
+                _ => bad_mask |= bit,
+            },
+        }
     })
     .map_err(|e| bad_request(format!("request body is not valid JSON: {e}")))?;
     match top {
@@ -133,40 +170,29 @@ pub(crate) fn from_json_body(body: &[u8]) -> Result<Params, GraphQLRejection> {
         }
         TopLevel::Other(_) => return Err(bad_request("request body must be a JSON object")),
     }
-    let mut query = None;
-    let mut params = Params::default();
-    for &i in &order[..seen] {
-        let value = slots[i].take().unwrap_or(Value::Null);
-        match i {
-            0 => match value {
-                Value::String(q) => query = Some(q),
-                Value::Null => {}
-                _ => return Err(bad_request("\"query\" must be a string")),
-            },
-            1 => {
-                params.operation_name = match value {
-                    Value::String(name) => Some(name),
-                    Value::Null => None,
-                    _ => return Err(bad_request("\"operationName\" must be a string or null")),
-                };
-            }
-            2 => params.variables = map_or_null(value, "variables")?,
-            3 => params.extensions = map_or_null(value, "extensions")?,
-            _ => {
-                params.document_id = match value {
-                    Value::String(id) => (!id.is_empty()).then_some(id),
-                    Value::Null => None,
-                    _ => return Err(bad_request("\"documentId\" must be a string or null")),
-                };
-            }
-        }
+    if bad_mask != 0 {
+        return Err(first_type_error(&order[..seen], bad_mask));
     }
-    if let Some(q) = query {
-        params.query = q;
-    } else if !has_persisted_identifier(params.document_id.as_deref(), &params.extensions) {
+    if !has_query && !has_persisted_identifier(params.document_id.as_deref(), &params.extensions) {
         return Err(bad_request("missing \"query\""));
     }
     Ok(params)
+}
+
+#[cold]
+fn first_type_error(order: &[u8], bad_mask: u8) -> GraphQLRejection {
+    for &idx in order {
+        if bad_mask & (1u8 << idx) != 0 {
+            return match idx {
+                0 => bad_request("\"query\" must be a string"),
+                1 => bad_request("\"operationName\" must be a string or null"),
+                2 => bad_request("\"variables\" must be a JSON object or null"),
+                3 => bad_request("\"extensions\" must be a JSON object or null"),
+                _ => bad_request("\"documentId\" must be a string or null"),
+            };
+        }
+    }
+    unreachable!("bad_mask is non-zero so at least one seen key is bad")
 }
 
 fn map_or_null(value: Value, name: &str) -> Result<OrderedMap<String, Value>, GraphQLRejection> {
@@ -264,28 +290,33 @@ pub(crate) fn from_query_string(query_string: &str) -> Result<Params, GraphQLRej
             _ => {}
         }
     }
-    // Reuse a stack buffer for short percent-encoded JSON parameters (the
-    // common case for GET variables and APQ extensions), falling back to one
-    // heap scratch buffer only for larger payloads.
-    let mut stack = [0u8; STACK_DECODE_CAP];
-    let mut scratch = Vec::new();
-    let max_json_len = raw_variables
-        .map_or(0, str::len)
-        .max(raw_extensions.map_or(0, str::len));
-    let variables = decode_percent_json_map(
-        raw_variables,
-        "variables",
-        &mut stack,
-        &mut scratch,
-        max_json_len,
-    )?;
-    let extensions = decode_percent_json_map(
-        raw_extensions,
-        "extensions",
-        &mut stack,
-        &mut scratch,
-        max_json_len,
-    )?;
+    let (variables, extensions) = if raw_variables.is_some() || raw_extensions.is_some() {
+        // Reuse a stack buffer for short percent-encoded JSON parameters (the
+        // common case for GET variables and APQ extensions), falling back to one
+        // heap scratch buffer only for larger payloads.
+        let mut stack = [0u8; STACK_DECODE_CAP];
+        let mut scratch = Vec::new();
+        let max_json_len = raw_variables
+            .map_or(0, str::len)
+            .max(raw_extensions.map_or(0, str::len));
+        let variables = decode_percent_json_map(
+            raw_variables,
+            "variables",
+            &mut stack,
+            &mut scratch,
+            max_json_len,
+        )?;
+        let extensions = decode_percent_json_map(
+            raw_extensions,
+            "extensions",
+            &mut stack,
+            &mut scratch,
+            max_json_len,
+        )?;
+        (variables, extensions)
+    } else {
+        (OrderedMap::new(), OrderedMap::new())
+    };
     let document_id = document_id.filter(|id| !id.is_empty()).map(Cow::into_owned);
     let query = match query {
         Some(q) => q.into_owned(),
@@ -570,5 +601,25 @@ fn may_define_mutation(query: &str) -> bool {
             TokenKind::Name if depth == 0 && token.text == "mutation" => return true,
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::from_json_body;
+
+    #[test]
+    fn repeated_keys_keep_first_order_and_last_value() {
+        // Later valid value clears an earlier type error on the same key.
+        let ok = from_json_body(br#"{"query":123,"query":"{ hello }"}"#).unwrap();
+        assert_eq!(ok.query, "{ hello }");
+
+        // Later type error on an earlier key still reports in first-appearance order.
+        let err = from_json_body(br#"{"query":"{ a }","variables":123,"query":456}"#).unwrap_err();
+        assert_eq!(err.message(), "\"query\" must be a string");
+
+        // Null clears a previous valid query.
+        let err = from_json_body(br#"{"query":"{ a }","query":null}"#).unwrap_err();
+        assert_eq!(err.message(), "missing \"query\"");
     }
 }
