@@ -168,7 +168,7 @@ fn request(query: &str, instrumented: bool) -> ExecutionRequest {
     };
     let mut req = ExecutionRequest::new(query).variables(vars);
     if instrumented {
-        req = req.with_instrumentation(Arc::new(Noop));
+        req = req.instrumentation(Arc::new(Noop));
     }
     req
 }

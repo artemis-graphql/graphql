@@ -829,6 +829,6 @@ fn internal_and_skipped_fields_never_leak_through_typed_object_api() {
 
     let v = p.into_value();
     assert_eq!(v.downcast_ref::<Product>().unwrap().warehouse_code, "W-k1");
-    assert!(v.get_field("warehouseCode").is_none());
-    assert!(v.get_field("internalRank").is_none());
+    assert!(v.field("warehouseCode").is_none());
+    assert!(v.field("internalRank").is_none());
 }

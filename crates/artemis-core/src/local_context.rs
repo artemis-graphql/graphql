@@ -83,12 +83,6 @@ impl LocalContext {
         Self { head: None }
     }
 
-    /// Alias for [`LocalContext::new`] emphasizing replacement/clearing intent.
-    #[inline]
-    pub const fn empty() -> Self {
-        Self { head: None }
-    }
-
     /// Return `true` if no local context entries are present.
     #[inline]
     pub const fn is_empty(&self) -> bool {
@@ -110,25 +104,6 @@ impl LocalContext {
                 type_id: TypeId::of::<T>(),
                 value,
                 parent: self.head,
-            })),
-        }
-    }
-
-    /// Non-consuming variant of [`LocalContext::with`]: returns a new
-    /// `LocalContext` sharing `self`'s chain with `value` layered on top.
-    #[inline]
-    pub fn extended<T: Send + Sync + 'static>(&self, value: T) -> Self {
-        self.extended_arc(Arc::new(value))
-    }
-
-    /// Non-consuming variant of [`LocalContext::with_arc`].
-    #[inline]
-    pub fn extended_arc<T: Send + Sync + 'static>(&self, value: Arc<T>) -> Self {
-        Self {
-            head: Some(Arc::new(LocalNode::Single {
-                type_id: TypeId::of::<T>(),
-                value,
-                parent: self.head.clone(),
             })),
         }
     }
@@ -274,7 +249,7 @@ pub enum LocalContextUpdate {
     /// Layer multiple typed values on top of the inherited [`LocalContext`].
     ExtendMany(OrderedMap<TypeId, Arc<dyn Any + Send + Sync>>),
     /// Replace the inherited [`LocalContext`] completely (use
-    /// [`LocalContext::empty`] to clear all inherited entries).
+    /// [`LocalContext::new`] to clear all inherited entries).
     Replace(LocalContext),
 }
 
@@ -316,7 +291,7 @@ impl LocalContextUpdate {
     /// Clear all inherited [`LocalContext`] entries for this subtree.
     #[inline]
     pub const fn clear() -> Self {
-        Self::Replace(LocalContext::empty())
+        Self::Replace(LocalContext::new())
     }
 
     /// Return `true` if applying this update leaves any [`LocalContext`]
@@ -851,7 +826,7 @@ pub struct ResolvedValue {
     /// The resolved GraphQL runtime value.
     pub value: Value,
     /// Optional local-context update(s) for this value's subtree.
-    pub local_context: Option<Box<LocalContextTree>>,
+    pub local_updates: Option<Box<LocalContextTree>>,
 }
 
 impl Default for ResolvedValue {
@@ -874,16 +849,19 @@ impl ResolvedValue {
     pub const fn new(value: Value) -> Self {
         Self {
             value,
-            local_context: None,
+            local_updates: None,
         }
     }
 
     /// Construct a `ResolvedValue` with an explicit [`LocalContextTree`].
     #[inline]
-    pub const fn with_tree(value: Value, local_context: Option<Box<LocalContextTree>>) -> Self {
+    pub const fn with_local_updates(
+        value: Value,
+        local_updates: Option<Box<LocalContextTree>>,
+    ) -> Self {
         Self {
             value,
-            local_context,
+            local_updates,
         }
     }
 
@@ -919,7 +897,7 @@ impl ResolvedValue {
     pub fn with_update(self, update: LocalContextUpdate) -> Self {
         Self {
             value: self.value,
-            local_context: LocalContextTree::apply_update(self.local_context, update),
+            local_updates: LocalContextTree::apply_update(self.local_updates, update),
         }
     }
 
@@ -930,7 +908,7 @@ impl ResolvedValue {
     pub fn wrap_update(self, outer: LocalContextUpdate) -> Self {
         Self {
             value: self.value,
-            local_context: LocalContextTree::compose_outer(outer, self.local_context),
+            local_updates: LocalContextTree::compose_outer(outer, self.local_updates),
         }
     }
 
@@ -940,7 +918,7 @@ impl ResolvedValue {
     pub fn map_value(self, f: impl FnOnce(Value) -> Value) -> Self {
         Self {
             value: f(self.value),
-            local_context: self.local_context,
+            local_updates: self.local_updates,
         }
     }
 }
@@ -1048,13 +1026,13 @@ impl ResolvedListBuilder {
     /// local-context tree if present.
     #[inline]
     pub fn push(&mut self, item: ResolvedValue) {
-        self.push_parts(item.value, item.local_context);
+        self.push_parts(item.value, item.local_updates);
     }
 
     /// Append a `(Value, Option<Box<LocalContextTree>>)` pair to the end of
-    /// the list, canonicalizing `local_context` if present.
-    pub fn push_parts(&mut self, value: Value, local_context: Option<Box<LocalContextTree>>) {
-        let canonical = local_context.and_then(|tree| (*tree).canonicalize());
+    /// the list, canonicalizing `local_updates` if present.
+    pub fn push_parts(&mut self, value: Value, local_updates: Option<Box<LocalContextTree>>) {
+        let canonical = local_updates.and_then(|tree| (*tree).canonicalize());
         match (&mut self.state, canonical) {
             (ListBuilderState::Plain(values), None) => {
                 values.push(value);
@@ -1090,13 +1068,18 @@ impl ResolvedListBuilder {
         }
     }
 
-    /// Set the element at `idx` to `(value, local_context)`, canonicalizing
-    /// `local_context` if present and clearing any prior local-context entry at
-    /// `idx` when `local_context` is `None` or a no-op.
+    /// Set the element at `idx` to `(value, local_updates)`, canonicalizing
+    /// `local_updates` if present and clearing any prior local-context entry at
+    /// `idx` when `local_updates` is `None` or a no-op.
     ///
     /// Panics if `idx >= self.len()`.
-    pub fn set(&mut self, idx: usize, value: Value, local_context: Option<Box<LocalContextTree>>) {
-        let canonical = local_context.and_then(|tree| (*tree).canonicalize());
+    pub fn set_parts(
+        &mut self,
+        idx: usize,
+        value: Value,
+        local_updates: Option<Box<LocalContextTree>>,
+    ) {
+        let canonical = local_updates.and_then(|tree| (*tree).canonicalize());
         match (&mut self.state, canonical) {
             (ListBuilderState::Plain(values), None) => {
                 values[idx] = value;
@@ -1149,8 +1132,8 @@ impl ResolvedListBuilder {
     ///
     /// Panics if `idx >= self.len()`.
     #[inline]
-    pub fn set_resolved(&mut self, idx: usize, item: ResolvedValue) {
-        self.set(idx, item.value, item.local_context);
+    pub fn set(&mut self, idx: usize, item: ResolvedValue) {
+        self.set_parts(idx, item.value, item.local_updates);
     }
 
     /// Consume the builder into its raw `(values, locals)` parts.
@@ -1171,7 +1154,7 @@ impl ResolvedListBuilder {
     pub fn into_resolved(self) -> ResolvedValue {
         match self.state {
             ListBuilderState::Plain(values) => ResolvedValue::new(Value::List(values)),
-            ListBuilderState::Scoped { values, locals, .. } => ResolvedValue::with_tree(
+            ListBuilderState::Scoped { values, locals, .. } => ResolvedValue::with_local_updates(
                 Value::List(values),
                 Some(Box::new(LocalContextTree::List(locals.into_boxed_slice()))),
             ),
@@ -1467,11 +1450,11 @@ mod tests {
         assert_builder_invariants(&b);
 
         b.push(super::ResolvedValue::new(crate::value::Value::Int(1)));
-        b.push(super::ResolvedValue::with_tree(
+        b.push(super::ResolvedValue::with_local_updates(
             crate::value::Value::Int(2),
             Some(Box::new(noop_scoped())),
         ));
-        b.push(super::ResolvedValue::with_tree(
+        b.push(super::ResolvedValue::with_local_updates(
             crate::value::Value::Int(3),
             Some(Box::new(super::LocalContextTree::List(Box::new([
                 None,
@@ -1487,7 +1470,7 @@ mod tests {
         assert!(locals.is_none());
 
         let rv = b.into_resolved();
-        assert!(rv.local_context.is_none());
+        assert!(rv.local_updates.is_none());
         assert_eq!(
             rv.value,
             crate::value::Value::List(vec![
@@ -1502,14 +1485,14 @@ mod tests {
     fn resolved_list_builder_push_aligns_and_canonicalizes() {
         let mut b = super::ResolvedListBuilder::new();
         b.push(super::ResolvedValue::new(crate::value::Value::Int(0)));
-        b.push(super::ResolvedValue::with_tree(
+        b.push(super::ResolvedValue::with_local_updates(
             crate::value::Value::Int(1),
             Some(Box::new(noop_scoped())),
         ));
         assert!(!b.has_locals());
 
         // First real (non-canonical 1-entry ExtendMany) triggers Plain -> Scoped and canonicalizes.
-        b.push(super::ResolvedValue::with_tree(
+        b.push(super::ResolvedValue::with_local_updates(
             crate::value::Value::Int(2),
             Some(Box::new(single_entry_extend_many(20))),
         ));
@@ -1535,7 +1518,7 @@ mod tests {
         assert!(locals[4].is_some());
 
         let rv = b.into_resolved();
-        let Some(tree) = rv.local_context else {
+        let Some(tree) = rv.local_updates else {
             panic!("expected List tree");
         };
         let (_, items) = tree.split_for_value(&super::LocalContext::new());
@@ -1569,7 +1552,7 @@ mod tests {
         assert_builder_invariants(&b);
 
         // No-op tree at slot 2 keeps Plain.
-        b.set(
+        b.set_parts(
             2,
             crate::value::Value::Int(2),
             Some(Box::new(noop_scoped())),
@@ -1578,14 +1561,14 @@ mod tests {
         assert_builder_invariants(&b);
 
         // Set slot 2 scoped -> Plain -> Scoped (active = 1).
-        b.set_resolved(
+        b.set(
             2,
             super::ResolvedValue::new(crate::value::Value::Int(20)).with_local(200u32),
         );
         assert_builder_invariants(&b);
 
         // Set slot 0 scoped out of order -> Scoped (active = 2).
-        b.set(
+        b.set_parts(
             0,
             crate::value::Value::Int(10),
             Some(Box::new(single_entry_extend_many(100))),
@@ -1593,19 +1576,19 @@ mod tests {
         assert_builder_invariants(&b);
 
         // Overwrite slot 0 with another scoped value -> active stays 2.
-        b.set_resolved(
+        b.set(
             0,
             super::ResolvedValue::new(crate::value::Value::Int(11)).with_local(101u32),
         );
         assert_builder_invariants(&b);
 
         // Overwrite slot 0 with plain value -> clears slot 0, active = 1.
-        b.set(0, crate::value::Value::Int(12), None);
+        b.set_parts(0, crate::value::Value::Int(12), None);
         assert!(b.has_locals());
         assert_builder_invariants(&b);
 
         // Overwrite slot 2 (last active) with no-op -> clears slot 2, transitions Scoped -> Plain!
-        b.set(
+        b.set_parts(
             2,
             crate::value::Value::Int(22),
             Some(Box::new(noop_scoped())),
@@ -1633,7 +1616,7 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        b.extend([super::ResolvedValue::with_tree(
+        b.extend([super::ResolvedValue::with_local_updates(
             crate::value::Value::Int(3),
             Some(Box::new(noop_scoped())),
         )]);

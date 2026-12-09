@@ -1,7 +1,7 @@
 //! Tests for the resolver-facing hooks added for schema transformers such as
 //! `artemis-federation`: per-item error reporting through
 //! [`ResolveContext::add_error_at`] and owned-AST schema building through
-//! [`SchemaBuilder::add_ast_owned`].
+//! [`SchemaBuilder::add_ast`].
 
 use artemis_core::{
     ErrorSink, ExecutionRequest, FieldError, FieldResolver, GraphQLError, PathSegment,
@@ -21,7 +21,7 @@ struct PartialList;
 impl FieldResolver for PartialList {
     fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
         ResolveFuture::pending_value(async move {
-            ctx.add_error_at(
+            ctx.report_error_at(
                 &[PathSegment::Index(1)],
                 FieldError::new("item 1 failed").with_extension("code", Value::from("BOOM")),
             );
@@ -34,7 +34,7 @@ impl FieldResolver for PartialList {
 fn add_error_at_reports_item_errors_with_path_and_location() {
     let schema = SchemaBuilder::new()
         .add_sdl("type Query { items: [Int]! }")
-        .field_resolver("Query", "items", PartialList)
+        .resolver_impl("Query", "items", PartialList)
         .build()
         .expect("schema");
     let response = block_on(execute(&schema, ExecutionRequest::new("{\n  items\n}")));
@@ -61,7 +61,7 @@ fn sync_resolver_can_report_side_errors() {
     let schema = SchemaBuilder::new()
         .add_sdl("type Query { a: Int }")
         .sync_resolver("Query", "a", |ctx| {
-            ctx.add_error_at(&[], FieldError::new("warning-ish"));
+            ctx.report_error_at(&[], FieldError::new("warning-ish"));
             Ok(Value::Int(7))
         })
         .build()
@@ -103,9 +103,6 @@ fn add_ast_owned_builds_without_cloning() {
     let doc = artemis_parser::parse_type_system("type Query { a: Int }")
         .into_result()
         .expect("sdl");
-    let schema = SchemaBuilder::new()
-        .add_ast_owned(doc)
-        .build()
-        .expect("schema");
+    let schema = SchemaBuilder::new().add_ast(doc).build().expect("schema");
     assert!(schema.query_type().fields.contains_key("a"));
 }

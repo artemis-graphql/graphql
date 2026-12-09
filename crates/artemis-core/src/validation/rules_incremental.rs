@@ -80,7 +80,7 @@ pub(crate) fn check_incremental_directives(ctx: &mut ValidationContext<'_>) {
                     .map_or_else(
                         || {
                             schema
-                                .get_type(frag.type_condition.as_str())
+                                .type_def(frag.type_condition.as_str())
                                 .filter(|t| t.is_composite_type())
                         },
                         |entry| entry.composite_type,
@@ -213,7 +213,7 @@ impl<'a> Walker<'a> {
                     if let Some(sub) = &field.selection_set {
                         let child = resolve_field_def().and_then(|fd| {
                             self.ctx_schema
-                                .get_type(fd.ty.named_type())
+                                .type_def(fd.ty.type_name())
                                 .filter(|t| t.is_composite_type())
                         });
                         self.walk(child, sub, in_sub);
@@ -228,7 +228,7 @@ impl<'a> Walker<'a> {
                     let next = match &inline.type_condition {
                         Some(tc) => self
                             .ctx_schema
-                            .get_type(tc.as_str())
+                            .type_def(tc.as_str())
                             .filter(|t| t.is_composite_type()),
                         None => parent,
                     };

@@ -197,14 +197,14 @@ async fn uses_the_request_resolver_registry_for_subscribe() {
         .build()
         .unwrap();
     let mut overrides = ResolverRegistry::new();
-    overrides.register_subscription_sync("Subscription", "foo", |_| {
+    overrides.register_sync_subscription("Subscription", "foo", |_| {
         Ok(subscription::event_stream(subscription::iter([Ok(
             Value::from("request"),
         )])))
     });
     let mut stream = subscribe(
         &schema,
-        ExecutionRequest::new("subscription { foo }").with_resolvers(Arc::new(overrides)),
+        ExecutionRequest::new("subscription { foo }").resolvers(Arc::new(overrides)),
     )
     .await
     .unwrap();
@@ -620,7 +620,7 @@ async fn should_produce_a_unique_context_per_event_via_event_scope() {
         .add_sdl("type Query { dummy: String } type Subscription { newMessage: String }")
         .sync_subscription("Subscription", "newMessage", |ctx| {
             assert!(
-                ctx.data::<EventNumber>().is_none(),
+                ctx.data_opt::<EventNumber>().is_none(),
                 "subscribe sees the request data"
             );
             Ok(subscription::event_stream(subscription::iter(
@@ -628,7 +628,7 @@ async fn should_produce_a_unique_context_per_event_via_event_scope() {
             )))
         })
         .sync_resolver("Subscription", "newMessage", |ctx| {
-            let n = ctx.data::<EventNumber>().expect("per-event data").0;
+            let n = ctx.data_opt::<EventNumber>().expect("per-event data").0;
             Ok(Value::from(format!("{}{n}", ctx.parent.as_str().unwrap())))
         })
         .build()
@@ -636,7 +636,7 @@ async fn should_produce_a_unique_context_per_event_via_event_scope() {
     let mut stream = subscribe(
         &schema,
         ExecutionRequest::new("subscription { newMessage }")
-            .with_event_scope(Arc::new(Counter(AtomicUsize::new(0)))),
+            .event_scope(Arc::new(Counter(AtomicUsize::new(0)))),
     )
     .await
     .unwrap();

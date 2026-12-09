@@ -37,6 +37,7 @@ use artemis_core::{FieldError, GraphQLError, OrderedMap, Value};
 
 /// Well-known values for `extensions.code`.
 pub mod codes {
+    pub use artemis_core::codes::*;
     /// An unexpected server-side failure (the default for internal errors).
     pub const INTERNAL_SERVER_ERROR: &str = "INTERNAL_SERVER_ERROR";
     /// The request's input (arguments, representations) is invalid.
@@ -47,8 +48,6 @@ pub mod codes {
     pub const UNAUTHENTICATED: &str = "UNAUTHENTICATED";
     /// The caller may not perform this operation.
     pub const FORBIDDEN: &str = "FORBIDDEN";
-    /// The request exceeded its configured timeout and was aborted.
-    pub const REQUEST_TIMEOUT: &str = artemis_core::REQUEST_TIMEOUT_CODE;
 }
 
 /// The message clients see for an unmapped internal error.

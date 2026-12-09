@@ -23,7 +23,7 @@
 //! | Aliases, merged duplicates, `__typename`  | yes       |
 //! | Fragments, `@skip` / `@include`           | yes (resolved at subscribe time) |
 //! | `@defer` / `@stream` (validation allows them only when disableable or under a skippable selection) | yes: never active in a subscription, so ignored like any other directive (merged result, as on the executor) |
-//! | Custom field resolvers (incl. async-list resolvers), field arguments | no |
+//! | Custom field resolvers (incl. list-stream resolvers), field arguments | no |
 //! | Abstract types, introspection, nested lists | no      |
 //! | Active instrumentation                    | no        |
 

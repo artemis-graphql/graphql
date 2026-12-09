@@ -80,8 +80,8 @@ impl GraphQLRejection {
 
     /// The GraphQL response body.
     pub fn body(&self) -> String {
-        let code =
-            (self.failure == Failure::RequestTimeout).then_some(artemis_core::REQUEST_TIMEOUT_CODE);
+        let code = (self.failure == Failure::RequestTimeout)
+            .then_some(artemis_core::codes::REQUEST_TIMEOUT);
         encode_error_body(&self.message, code)
     }
 }
@@ -228,12 +228,12 @@ mod tests {
             let expected_coded = GraphQLResponseBody::from_errors(vec![
                 GraphQLError::new(msg.to_owned()).with_extension(
                     "code",
-                    artemis_core::Value::from(artemis_core::REQUEST_TIMEOUT_CODE),
+                    artemis_core::Value::from(artemis_core::codes::REQUEST_TIMEOUT),
                 ),
             ])
             .to_json_string();
             assert_eq!(
-                encode_error_body(msg, Some(artemis_core::REQUEST_TIMEOUT_CODE)),
+                encode_error_body(msg, Some(artemis_core::codes::REQUEST_TIMEOUT)),
                 expected_coded,
                 "coded mismatch for {msg:?}"
             );

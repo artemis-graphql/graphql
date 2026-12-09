@@ -49,7 +49,7 @@ block_on(async {
   the subscribe step fails.
 - Dropping the stream drops the source stream and any event in progress.
 - `Server::execute` answers a subscription operation with a request error
-  (`artemis_core::SUBSCRIPTION_NEEDS_STREAM`). Use `subscribe`.
+  (`artemis_core::executor::SUBSCRIPTION_NEEDS_STREAM_MESSAGE`). Use `subscribe`.
 
 ## Over WebSocket
 

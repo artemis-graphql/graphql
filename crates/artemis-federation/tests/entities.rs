@@ -440,7 +440,7 @@ fn entity_context_exposes_request_data() {
         .entity_resolver_fn("A", |ctx, rep| {
             let tenant = ctx.data::<Tenant>().map_or("none", |t| t.0);
             assert_eq!(ctx.type_name, "A");
-            assert!(ctx.schema.get_type("A").is_some());
+            assert!(ctx.schema.type_def("A").is_some());
             let mut fields = rep.into_fields();
             fields.insert("name".to_owned(), Value::from(tenant));
             Ok(Value::Object(fields))
@@ -450,7 +450,7 @@ fn entity_context_exposes_request_data() {
     let req = artemis_core::ExecutionRequest::new(
         r#"{ _entities(representations: [{ __typename: "A", id: "1" }]) { ... on A { name } } }"#,
     )
-    .with_data(Tenant("acme"));
+    .data(Tenant("acme"));
     let response = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap()
@@ -468,7 +468,7 @@ fn async_batch_resolver_with_dataloader_style_keys() {
         .entity_batch_resolver_fn("A", |ctx, reps| {
             let key = ctx
                 .schema
-                .get_type("A")
+                .type_def("A")
                 .map(|_| artemis_federation::FieldSet::parse("id").unwrap())
                 .unwrap();
             let keys: Vec<Value> = reps.iter().map(|r| r.key(&key).unwrap()).collect();

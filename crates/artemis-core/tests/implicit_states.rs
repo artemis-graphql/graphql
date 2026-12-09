@@ -490,7 +490,7 @@ async fn dispatch_driver_completes_sibling_external_io_during_async_dispatch() {
     let driver_task = tokio::spawn(async move {
         execute(
             &schema,
-            ExecutionRequest::new("{ batched external }").with_dispatcher(dispatcher),
+            ExecutionRequest::new("{ batched external }").dispatcher(dispatcher),
         )
         .await
     });
@@ -571,13 +571,13 @@ mod field_timing_sessions {
 
         let a = execute(
             &schema,
-            ExecutionRequest::new("{ slow }").with_instrumentation(timing.clone()),
+            ExecutionRequest::new("{ slow }").instrumentation(timing.clone()),
         );
         let b = async {
             tokio::task::yield_now().await;
             let r = execute(
                 &schema,
-                ExecutionRequest::new("{ fast }").with_instrumentation(timing.clone()),
+                ExecutionRequest::new("{ fast }").instrumentation(timing.clone()),
             )
             .await;
             gate.notify_one();
@@ -598,13 +598,13 @@ mod field_timing_sessions {
 
         let b = execute(
             &schema,
-            ExecutionRequest::new("{ fast slow }").with_instrumentation(timing.clone()),
+            ExecutionRequest::new("{ fast slow }").instrumentation(timing.clone()),
         );
         let a = async {
             tokio::task::yield_now().await;
             let r = execute(
                 &schema,
-                ExecutionRequest::new("{ __typename }").with_instrumentation(timing.clone()),
+                ExecutionRequest::new("{ __typename }").instrumentation(timing.clone()),
             )
             .await;
             gate.notify_one();
@@ -651,8 +651,8 @@ mod field_timing_sessions {
 
         let request = || {
             ExecutionRequest::new("{ fast slow }")
-                .with_instrumentation(lifecycle.clone())
-                .with_instrumentation(timing.clone())
+                .instrumentation(lifecycle.clone())
+                .instrumentation(timing.clone())
         };
 
         // Cancelled mid-flight: `slow` never resolves before the timeout.
@@ -775,7 +775,7 @@ async fn instrumented_and_uninstrumented_execution_agree() {
                 .variables(vars.clone())
         };
         let plain = execute(&schema, request()).await;
-        let instrumented = execute(&schema, request().with_instrumentation(Arc::new(Noop))).await;
+        let instrumented = execute(&schema, request().instrumentation(Arc::new(Noop))).await;
         assert_eq!(
             plain.to_json_string(),
             instrumented.to_json_string(),
@@ -793,7 +793,7 @@ mod request_instrumentations {
     use std::sync::{Arc, Mutex};
 
     use artemis_core::{
-        ExecuteContext, ExecuteControl, ExecutionInfo, ExecutionRequest, ExecutionResponse,
+        ExecuteAction, ExecuteContext, ExecutionInfo, ExecutionRequest, ExecutionResponse,
         Instrumentation, InstrumentationPhases, MaxDepthInstrumentation, NextExecute,
         RequestAction, RequestContext, RequestEndContext, Schema, SchemaBuilder, Value, execute,
         execute_document, execute_incremental, subscribe, subscription,
@@ -952,11 +952,11 @@ mod request_instrumentations {
             &'a self,
             ctx: ExecuteContext<'a>,
             next: NextExecute<'a>,
-        ) -> ExecuteControl<'a> {
+        ) -> ExecuteAction<'a> {
             if ctx.state::<OwnedMarker>() == Some(&OwnedMarker(42)) {
                 self.saw_own_state_in_execute.fetch_add(1, Ordering::SeqCst);
             }
-            ExecuteControl::future(next.run(ctx))
+            ExecuteAction::future(next.run(ctx))
         }
 
         fn on_execute_end(&self, _info: &ExecutionInfo<'_>, _response: &mut ExecutionResponse) {
@@ -975,8 +975,7 @@ mod request_instrumentations {
         let noop_owned: Arc<dyn Instrumentation> = Arc::new(SharedValidateOnly::new("O", None));
 
         let make_req = |query: &str| {
-            let mut req =
-                ExecutionRequest::new(query).with_shared_instrumentations(Arc::clone(&shared));
+            let mut req = ExecutionRequest::new(query).shared_instrumentations(Arc::clone(&shared));
             req.instrumentations.push(Arc::clone(&noop_owned));
             req
         };
@@ -1035,7 +1034,7 @@ mod request_instrumentations {
                 "incremental" => "{ a ... @defer { nested { leaf } } }",
                 _ => "{ a }",
             };
-            let mut req = ExecutionRequest::new(query).with_shared_instrumentations(shared);
+            let mut req = ExecutionRequest::new(query).shared_instrumentations(shared);
             req.instrumentations.push(owned_hook.clone());
 
             match mode {
@@ -1146,7 +1145,7 @@ mod request_instrumentations {
             } else {
                 "{ a ... @defer { nested { leaf } } }"
             };
-            let mut req = ExecutionRequest::new(query).with_shared_instrumentations(shared);
+            let mut req = ExecutionRequest::new(query).shared_instrumentations(shared);
             req.instrumentations.push(owned_hook.clone());
 
             let mut stream = if mode == "subscribe" {
@@ -1191,9 +1190,9 @@ mod request_instrumentations {
         let o: Arc<dyn Instrumentation> = Arc::new(SharedValidateOnly::new("O", Some(log.clone())));
         let x: Arc<dyn Instrumentation> = Arc::new(SharedValidateOnly::new("X", Some(log.clone())));
 
-        let mut req = ExecutionRequest::new("{ a }").with_shared_instrumentations(Arc::from([s]));
+        let mut req = ExecutionRequest::new("{ a }").shared_instrumentations(Arc::from([s]));
         req.instrumentations.push(o);
-        let req = req.with_instrumentation(x);
+        let req = req.instrumentation(x);
 
         let resp = execute(&schema, req).await;
         assert!(resp.errors.is_empty(), "{:?}", resp.errors);
@@ -1208,9 +1207,9 @@ mod request_instrumentations {
         let x2: Arc<dyn Instrumentation> =
             Arc::new(SharedValidateOnly::new("X", Some(log2.clone())));
 
-        let mut req2 = ExecutionRequest::new("{ a }").with_shared_instrumentations(Arc::from([s2]));
+        let mut req2 = ExecutionRequest::new("{ a }").shared_instrumentations(Arc::from([s2]));
         req2.instrumentations.push(o2);
-        let req2 = req2.with_shared_instrumentations(Arc::from([x2]));
+        let req2 = req2.shared_instrumentations(Arc::from([x2]));
 
         let resp2 = execute(&schema, req2).await;
         assert!(resp2.errors.is_empty(), "{:?}", resp2.errors);
@@ -1261,7 +1260,7 @@ mod request_instrumentations {
                 cancels: AtomicUsize::new(0),
             });
             let mut req = ExecutionRequest::new("{ a ... @defer { nested { leaf } } }")
-                .with_instrumentation(skip.clone());
+                .instrumentation(skip.clone());
             for _ in 0..extra_count {
                 req.instrumentations
                     .push(Arc::new(SharedValidateOnly::new("E", None)));
@@ -1370,10 +1369,10 @@ mod parse_validation {
 
         // Case 1: outer replaces inner's validated doc with an unvalidated invalid doc.
         let req = ExecutionRequest::new("{ a }")
-            .with_instrumentation(Arc::new(OuterDowngrade {
+            .instrumentation(Arc::new(OuterDowngrade {
                 replacement: Some(Arc::clone(&invalid_doc)),
             }))
-            .with_instrumentation(Arc::new(InnerValidated(Arc::clone(&valid_doc))));
+            .instrumentation(Arc::new(InnerValidated(Arc::clone(&valid_doc))));
         let resp = execute(&schema, req).await;
         assert!(
             !resp.errors.is_empty() && resp.data.is_none(),
@@ -1382,8 +1381,8 @@ mod parse_validation {
 
         // Case 2: outer mutates `res.validated = false` on the same Arc returned by inner.
         let req_same = ExecutionRequest::new("{ doesNotExist }")
-            .with_instrumentation(Arc::new(OuterDowngrade { replacement: None }))
-            .with_instrumentation(Arc::new(InnerValidated(Arc::clone(&invalid_doc))));
+            .instrumentation(Arc::new(OuterDowngrade { replacement: None }))
+            .instrumentation(Arc::new(InnerValidated(Arc::clone(&invalid_doc))));
         let resp_same = execute(&schema, req_same).await;
         assert!(
             !resp_same.errors.is_empty() && resp_same.data.is_none(),
@@ -1392,10 +1391,10 @@ mod parse_validation {
 
         // Also check `execute_incremental` and `subscribe` entry points.
         let req_inc = ExecutionRequest::new("{ a }")
-            .with_instrumentation(Arc::new(OuterDowngrade {
+            .instrumentation(Arc::new(OuterDowngrade {
                 replacement: Some(Arc::clone(&invalid_doc)),
             }))
-            .with_instrumentation(Arc::new(InnerValidated(Arc::clone(&valid_doc))));
+            .instrumentation(Arc::new(InnerValidated(Arc::clone(&valid_doc))));
         let inc_res = execute_incremental(&schema, req_inc).await;
         assert!(
             inc_res.is_err(),
@@ -1403,10 +1402,10 @@ mod parse_validation {
         );
 
         let req_sub = ExecutionRequest::new("{ a }")
-            .with_instrumentation(Arc::new(OuterDowngrade {
+            .instrumentation(Arc::new(OuterDowngrade {
                 replacement: Some(Arc::clone(&invalid_doc)),
             }))
-            .with_instrumentation(Arc::new(InnerValidated(Arc::clone(&valid_doc))));
+            .instrumentation(Arc::new(InnerValidated(Arc::clone(&valid_doc))));
         let sub_res = subscribe(&schema, req_sub).await;
         assert!(
             sub_res.is_err(),
@@ -1451,8 +1450,8 @@ mod parse_validation {
 
         let req = ExecutionRequest::new("{ a }")
             .validate(false)
-            .with_instrumentation(Arc::new(OuterDowngrade(cyclic_doc)))
-            .with_instrumentation(Arc::new(InnerValidated(valid_doc)));
+            .instrumentation(Arc::new(OuterDowngrade(cyclic_doc)))
+            .instrumentation(Arc::new(InnerValidated(valid_doc)));
         let resp = execute(&schema, req).await;
         assert!(
             !resp.errors.is_empty() && resp.data.is_none(),
@@ -1530,8 +1529,8 @@ mod parse_validation {
         });
 
         let req = ExecutionRequest::new("{ a }")
-            .with_instrumentation(outer.clone())
-            .with_instrumentation(inner.clone());
+            .instrumentation(outer.clone())
+            .instrumentation(inner.clone());
         let resp = execute(&schema, req).await;
         assert!(resp.errors.is_empty(), "{:?}", resp.errors);
         assert_eq!(
@@ -1624,9 +1623,9 @@ mod parse_validation {
         });
 
         let req = ExecutionRequest::new("{ a }")
-            .with_instrumentation(outer.clone())
-            .with_instrumentation(Arc::new(MiddleDowngrade))
-            .with_instrumentation(inner.clone());
+            .instrumentation(outer.clone())
+            .instrumentation(Arc::new(MiddleDowngrade))
+            .instrumentation(inner.clone());
         let resp = execute(&schema, req).await;
         assert!(resp.errors.is_empty(), "{:?}", resp.errors);
         assert_eq!(
@@ -1744,8 +1743,8 @@ mod parse_validation {
         let resp1 = execute(
             &schema,
             ExecutionRequest::new("{ a }")
-                .with_instrumentation(outer1.clone())
-                .with_instrumentation(inner1.clone()),
+                .instrumentation(outer1.clone())
+                .instrumentation(inner1.clone()),
         )
         .await;
         assert!(
@@ -1765,8 +1764,8 @@ mod parse_validation {
         let resp2 = execute(
             &schema,
             ExecutionRequest::new("{ a }")
-                .with_instrumentation(outer2.clone())
-                .with_instrumentation(inner2.clone()),
+                .instrumentation(outer2.clone())
+                .instrumentation(inner2.clone()),
         )
         .await;
         assert!(resp2.errors.is_empty(), "{:?}", resp2.errors);
@@ -1837,9 +1836,9 @@ mod parse_validation {
             calls: AtomicUsize::new(0),
         });
         let req = ExecutionRequest::new("{ a }")
-            .with_instrumentation(Arc::new(PassThroughParse))
-            .with_instrumentation(middle.clone())
-            .with_instrumentation(Arc::new(InnerValidated(parse_doc("{ a }"))));
+            .instrumentation(Arc::new(PassThroughParse))
+            .instrumentation(middle.clone())
+            .instrumentation(Arc::new(InnerValidated(parse_doc("{ a }"))));
         let resp = execute(&schema, req).await;
         assert!(resp.errors.is_empty(), "{:?}", resp.errors);
         assert_eq!(
@@ -1883,9 +1882,9 @@ mod parse_validation {
         let resp1 = execute(
             &schema,
             ExecutionRequest::new("{ a }")
-                .with_instrumentation(outer1.clone())
-                .with_instrumentation(Arc::new(MiddleErr))
-                .with_instrumentation(inner1.clone()),
+                .instrumentation(outer1.clone())
+                .instrumentation(Arc::new(MiddleErr))
+                .instrumentation(inner1.clone()),
         )
         .await;
         assert!(
@@ -1906,9 +1905,9 @@ mod parse_validation {
         let resp2 = execute(
             &schema,
             ExecutionRequest::new("{ a }")
-                .with_instrumentation(outer2.clone())
-                .with_instrumentation(Arc::new(MiddleErr))
-                .with_instrumentation(inner2.clone()),
+                .instrumentation(outer2.clone())
+                .instrumentation(Arc::new(MiddleErr))
+                .instrumentation(inner2.clone()),
         )
         .await;
         assert!(resp2.errors.is_empty(), "{:?}", resp2.errors);
@@ -1984,8 +1983,8 @@ mod parse_validation {
         let resp = execute(
             &schema,
             ExecutionRequest::new("{ a }")
-                .with_instrumentation(outer.clone())
-                .with_instrumentation(inner.clone()),
+                .instrumentation(outer.clone())
+                .instrumentation(inner.clone()),
         )
         .await;
         assert!(resp.errors.is_empty(), "{:?}", resp.errors);
@@ -2071,14 +2070,14 @@ mod resolver_registry {
         let sc = Arc::clone(&stream_calls);
         let fc = Arc::clone(&field_calls);
         let mut reg = ResolverRegistry::new();
-        reg.register_list_stream_sync("Query", "items", move |_| {
+        reg.register_sync_list_stream("Query", "items", move |_| {
             sc.fetch_add(1, Ordering::SeqCst);
             Ok(item_stream(subscription::iter(vec![
                 Ok(Value::from("stale_stream_1")),
                 Ok(Value::from("stale_stream_2")),
             ])))
         })
-        .register_sync("Query", "items", move |_| {
+        .register_sync_resolver("Query", "items", move |_| {
             fc.fetch_add(1, Ordering::SeqCst);
             Ok(Value::List(vec![
                 Value::from("new_field_1"),
@@ -2087,7 +2086,7 @@ mod resolver_registry {
         });
 
         assert!(
-            reg.get_list_stream("Query", "items").is_none(),
+            reg.list_stream_resolver("Query", "items").is_none(),
             "overwriting a list_stream with register_field must clear get_list_stream"
         );
         assert_eq!(
@@ -2130,7 +2129,7 @@ mod resolver_registry {
     /// Bug 2 (`RequestOverridePrecedence`): when a schema registers a
     /// `ListStreamResolver` for `(T, f)` and a per-request `with_resolvers`
     /// overrides `(T, f)` with a plain `FieldResolver`, `@stream` used to fall
-    /// through `req.get_list_stream().or_else(|| schema.get_list_stream())` to
+    /// through `req.list_stream_resolver().or_else(|| schema.list_stream_resolver())` to
     /// the schema's stream resolver, silently ignoring the per-request
     /// override (and skipping `FieldWrapper` hooks).
     #[tokio::test]
@@ -2176,7 +2175,7 @@ mod resolver_registry {
 
         let rc = Arc::clone(&req_field_calls);
         let mut req_reg = ResolverRegistry::new();
-        req_reg.register_sync("Query", "items", move |_| {
+        req_reg.register_sync_resolver("Query", "items", move |_| {
             rc.fetch_add(1, Ordering::SeqCst);
             Ok(Value::List(vec![
                 Value::from("req_field_1"),
@@ -2188,8 +2187,8 @@ mod resolver_registry {
         let payloads = collect_incremental(
             &schema,
             ExecutionRequest::new("{ items @stream(initialCount: 1) }")
-                .with_resolvers(Arc::new(req_reg))
-                .with_instrumentation(inst),
+                .resolvers(Arc::new(req_reg))
+                .instrumentation(inst),
         )
         .await;
 
@@ -2208,11 +2207,11 @@ mod resolver_registry {
 
         // Overriding an unrelated field leaves the schema's list stream active.
         let mut unrelated_reg = ResolverRegistry::new();
-        unrelated_reg.register_sync("Query", "other", |_| Ok(Value::from("override")));
+        unrelated_reg.register_sync_resolver("Query", "other", |_| Ok(Value::from("override")));
         let payloads2 = collect_incremental(
             &schema,
             ExecutionRequest::new("{ items @stream(initialCount: 1) }")
-                .with_resolvers(Arc::new(unrelated_reg)),
+                .resolvers(Arc::new(unrelated_reg)),
         )
         .await;
         assert_eq!(
@@ -2223,7 +2222,7 @@ mod resolver_registry {
 
         // Per-request ListStream override wins over schema ListStream.
         let mut stream_override_reg = ResolverRegistry::new();
-        stream_override_reg.register_list_stream_sync(
+        stream_override_reg.register_sync_list_stream(
             "Query",
             "items",
             |_| -> Result<_, FieldError> {
@@ -2236,7 +2235,7 @@ mod resolver_registry {
         let payloads3 = collect_incremental(
             &schema,
             ExecutionRequest::new("{ items @stream(initialCount: 1) }")
-                .with_resolvers(Arc::new(stream_override_reg)),
+                .resolvers(Arc::new(stream_override_reg)),
         )
         .await;
         assert_eq!(

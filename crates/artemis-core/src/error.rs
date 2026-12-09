@@ -9,6 +9,30 @@ use artemis_parser::{ParseError, Span};
 use crate::map::OrderedMap;
 use crate::value::Value;
 
+/// Well-known values for `extensions.code` produced by `artemis-core`.
+pub mod codes {
+    /// The request is malformed or specifies conflicting parameters (for
+    /// example both `documentId` and `extensions.persistedQuery`).
+    pub const BAD_REQUEST: &str = "BAD_REQUEST";
+    /// The selected operation type is not allowed for this request
+    /// ([`crate::ExecutionRequest::allowed_operations`]).
+    pub const OPERATION_NOT_ALLOWED: &str = "OPERATION_NOT_ALLOWED";
+    /// The request exceeded its configured timeout and was aborted.
+    pub const REQUEST_TIMEOUT: &str = "REQUEST_TIMEOUT";
+    /// An APQ cache miss (triggers client retry with query text).
+    pub const PERSISTED_QUERY_NOT_FOUND: &str = "PERSISTED_QUERY_NOT_FOUND";
+    /// Persisted queries / APQ are not supported by the server.
+    pub const PERSISTED_QUERY_NOT_SUPPORTED: &str = "PERSISTED_QUERY_NOT_SUPPORTED";
+    /// A client-supplied `sha256Hash` does not match `query`.
+    pub const PERSISTED_QUERY_HASH_MISMATCH: &str = "PERSISTED_QUERY_HASH_MISMATCH";
+    /// An allow-list server rejected an arbitrary query document.
+    pub const PERSISTED_QUERY_ONLY: &str = "PERSISTED_QUERY_ONLY";
+    /// An operation ID was not found in a trusted store (and APQ is disabled).
+    pub const PERSISTED_QUERY_NOT_IN_LIST: &str = "PERSISTED_QUERY_NOT_IN_LIST";
+    /// Both an operation ID and a query body were sent while APQ is disabled.
+    pub const CANNOT_SEND_PQ_ID_AND_BODY: &str = "CANNOT_SEND_PQ_ID_AND_BODY";
+}
+
 /// A single segment in a GraphQL execution error `path`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum PathSegment {

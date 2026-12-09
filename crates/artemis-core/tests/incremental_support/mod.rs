@@ -10,7 +10,7 @@
 use std::ops::Deref;
 
 use artemis_core::incremental::__private::IncrementalPathProbe;
-use artemis_core::{ExecutionRequest, Schema, SubscribeResult};
+use artemis_core::{ExecutionRequest, Schema, StreamResult};
 
 fn prepare(request: &mut ExecutionRequest) {
     if crate::FORCE_GENERAL {
@@ -24,7 +24,7 @@ fn prepare(request: &mut ExecutionRequest) {
 pub async fn execute_incremental<'s, S>(
     schema: S,
     mut request: ExecutionRequest,
-) -> SubscribeResult<'s>
+) -> StreamResult<'s>
 where
     S: Deref<Target = Schema> + Send + Sync + 's,
 {
@@ -35,7 +35,7 @@ where
 /// [`artemis_core::subscribe`], forced onto the general path when
 /// `crate::FORCE_GENERAL`.
 #[allow(clippy::result_large_err)]
-pub async fn subscribe<'s, S>(schema: S, mut request: ExecutionRequest) -> SubscribeResult<'s>
+pub async fn subscribe<'s, S>(schema: S, mut request: ExecutionRequest) -> StreamResult<'s>
 where
     S: Deref<Target = Schema> + Send + Sync + 's,
 {

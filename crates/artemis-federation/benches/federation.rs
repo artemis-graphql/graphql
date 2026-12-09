@@ -120,9 +120,9 @@ fn bench_ftv1(c: &mut Criterion) {
     let mut group = c.benchmark_group("ftv1/entities_mixed_100");
     group.throughput(Throughput::Elements(100));
 
-    let req_absent = support::entities_request(100, EntityMix::MixedTypes)
-        .with_shared_instrumentations(Arc::from([
-            tracer.clone() as Arc<dyn artemis_core::Instrumentation>
+    let req_absent =
+        support::entities_request(100, EntityMix::MixedTypes).shared_instrumentations(Arc::from([
+            tracer.clone() as Arc<dyn artemis_core::Instrumentation>,
         ]));
     group.bench_function("header_absent", |b| {
         b.iter(|| {
@@ -135,8 +135,8 @@ fn bench_ftv1(c: &mut Criterion) {
     });
 
     let req_present = support::entities_request(100, EntityMix::MixedTypes)
-        .with_data(FederatedTraceRequest::Ftv1)
-        .with_shared_instrumentations(Arc::from(
+        .data(FederatedTraceRequest::Ftv1)
+        .shared_instrumentations(Arc::from(
             [tracer as Arc<dyn artemis_core::Instrumentation>],
         ));
     group.bench_function("header_present", |b| {

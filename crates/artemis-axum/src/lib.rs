@@ -154,7 +154,7 @@
 //! Without a streaming transport (`sse(false)`, or an `Accept` without
 //! `text/event-stream`) a subscription sent over `POST` or `GET` is answered
 //! at once with a request error (`400`, `application/graphql-response+json`,
-//! message `artemis_core::SUBSCRIPTION_NEEDS_STREAM`): `Server::execute`
+//! message `artemis_core::executor::SUBSCRIPTION_NEEDS_STREAM_MESSAGE`): `Server::execute`
 //! refuses it before any subscribe resolver runs.
 //!
 //! # Incremental delivery

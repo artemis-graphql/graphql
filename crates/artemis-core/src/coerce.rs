@@ -86,7 +86,7 @@ pub fn coerce_variable_values(
             CoercePath::Var(var_name),
             &mut |tname, fname| {
                 Ok(schema
-                    .get_type(tname)
+                    .type_def(tname)
                     .and_then(TypeDef::as_input_object)
                     .and_then(|io| io.fields.get(fname))
                     .and_then(|f| f.default_value.clone()))
@@ -216,7 +216,7 @@ pub fn coerce_input_value(
 ) -> Result<Value, Vec<String>> {
     coerce_input_value_with_default_resolver(schema, value, ty, path, &mut |tname, fname| {
         Ok(schema
-            .get_type(tname)
+            .type_def(tname)
             .and_then(TypeDef::as_input_object)
             .and_then(|io| io.fields.get(fname))
             .and_then(|f| f.default_value.clone()))
@@ -289,7 +289,7 @@ where
                     // resolve the scalar type definition once before the loop instead of per item.
                     let item_non_null = inner.is_non_null();
                     if let TypeRef::Named(scalar_name) = inner.nullable_type()
-                        && let Some(TypeDef::Scalar(scalar)) = schema.get_type(scalar_name)
+                        && let Some(TypeDef::Scalar(scalar)) = schema.type_def(scalar_name)
                     {
                         let mut out = Vec::with_capacity(items.len());
                         let mut errors = Vec::new();
@@ -352,7 +352,7 @@ where
             if value.is_null() {
                 return Ok(Value::Null);
             }
-            let Some(type_def) = schema.get_type(name) else {
+            let Some(type_def) = schema.type_def(name) else {
                 return Err(vec![format!("Unknown input type \"{name}\" at {path}.")]);
             };
             match type_def {
@@ -459,7 +459,7 @@ pub fn coerce_ast_value(
 ) -> Result<Value, String> {
     coerce_ast_value_with_default_resolver(schema, node, ty, variables, &mut |tname, fname| {
         Ok(schema
-            .get_type(tname)
+            .type_def(tname)
             .and_then(TypeDef::as_input_object)
             .and_then(|io| io.fields.get(fname))
             .and_then(|f| f.default_value.clone()))
@@ -554,7 +554,7 @@ where
             if matches!(node.kind, ast::ValueKind::Null) {
                 return Ok(Value::Null);
             }
-            let Some(type_def) = schema.get_type(name) else {
+            let Some(type_def) = schema.type_def(name) else {
                 return Err(format!("Unknown input type \"{name}\"."));
             };
             match type_def {

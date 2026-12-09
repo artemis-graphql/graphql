@@ -94,9 +94,9 @@ fn run(with_wrapper: bool) -> Vec<(String, Duration)> {
     let schema = schema();
     let timer = Arc::new(Timer::default());
     let mut req = ExecutionRequest::new("{ fast slow }")
-        .with_instrumentation(Arc::clone(&timer) as Arc<dyn Instrumentation>);
+        .instrumentation(Arc::clone(&timer) as Arc<dyn Instrumentation>);
     if with_wrapper {
-        req = req.with_instrumentation(Arc::new(PassThrough));
+        req = req.instrumentation(Arc::new(PassThrough));
     }
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_time()

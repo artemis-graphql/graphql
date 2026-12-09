@@ -370,7 +370,7 @@ fn default_max_depth_boundary_is_safe_on_2mib_stack() {
         // incremental spine with `@defer` / `@stream` and field timing enabled.
         let at_limit_defer = plain_nested("", "list", DEFAULT_MAX_DEPTH, "... @defer { a }");
         let req = ExecutionRequest::new(at_limit_defer)
-            .with_instrumentation(Arc::new(FieldTimingInstrumentation::new(false)));
+            .instrumentation(Arc::new(FieldTimingInstrumentation::new(false)));
         block_on(async {
             let mut stream = execute_incremental(&schema, req).await.expect("at limit");
             let mut count = 0;
@@ -388,7 +388,7 @@ fn default_max_depth_boundary_is_safe_on_2mib_stack() {
             "list @stream(initialCount: 0) { a }",
         );
         let req = ExecutionRequest::new(at_limit_stream)
-            .with_instrumentation(Arc::new(FieldTimingInstrumentation::new(false)));
+            .instrumentation(Arc::new(FieldTimingInstrumentation::new(false)));
         block_on(async {
             let mut stream = execute_incremental(&schema, req).await.expect("at limit");
             let mut count = 0;
@@ -481,11 +481,10 @@ fn default_max_depth_boundary_is_safe_on_the_field_wrapped_route() {
                 let query = nested_with_sibling(field, DEFAULT_MAX_DEPTH - 1);
                 let mut req = ExecutionRequest::new(query);
                 if wrap {
-                    req = req.with_instrumentation(Arc::new(PassThrough));
+                    req = req.instrumentation(Arc::new(PassThrough));
                 }
                 if time {
-                    req =
-                        req.with_instrumentation(Arc::new(FieldTimingInstrumentation::new(false)));
+                    req = req.instrumentation(Arc::new(FieldTimingInstrumentation::new(false)));
                 }
                 let resp = block_on(execute(&schema, req));
                 assert!(
@@ -556,7 +555,7 @@ fn max_depth_configuration_opt_out_and_instrumentation_coexistence() {
         let inst_strict: Arc<dyn Instrumentation> = Arc::new(MaxDepthInstrumentation::new(3));
         let resp = block_on(execute(
             &schema,
-            ExecutionRequest::new(q60.clone()).with_instrumentation(inst_strict),
+            ExecutionRequest::new(q60.clone()).instrumentation(inst_strict),
         ));
         assert!(resp.data.is_none());
         assert_eq!(resp.errors.len(), 1);
@@ -570,7 +569,7 @@ fn max_depth_configuration_opt_out_and_instrumentation_coexistence() {
         let inst_loose: Arc<dyn Instrumentation> = Arc::new(MaxDepthInstrumentation::new(80));
         let resp = block_on(execute(
             &schema,
-            ExecutionRequest::new(q60.clone()).with_instrumentation(Arc::clone(&inst_loose)),
+            ExecutionRequest::new(q60.clone()).instrumentation(Arc::clone(&inst_loose)),
         ));
         assert!(resp.data.is_none());
         assert_eq!(
@@ -581,7 +580,7 @@ fn max_depth_configuration_opt_out_and_instrumentation_coexistence() {
             &schema,
             ExecutionRequest::new(q60)
                 .max_depth(None)
-                .with_instrumentation(inst_loose),
+                .instrumentation(inst_loose),
         ));
         assert!(resp.is_ok(), "{:?}", resp.errors);
     });

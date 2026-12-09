@@ -20,7 +20,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 
-use artemis_core::json::DEFAULT_MAX_DEPTH;
+use artemis_core::json::DEFAULT_MAX_NESTING;
 use axum::extract::ws::Message;
 
 /// The connection, as far as the server's frames are concerned.
@@ -378,7 +378,7 @@ impl<'a> JsonScanner<'a> {
             bytes: src.as_bytes(),
             src,
             pos: 0,
-            depth_left: DEFAULT_MAX_DEPTH,
+            depth_left: DEFAULT_MAX_NESTING,
         }
     }
 

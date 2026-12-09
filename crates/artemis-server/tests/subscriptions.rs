@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
-use artemis_core::SUBSCRIPTION_NEEDS_STREAM;
+use artemis_core::executor::SUBSCRIPTION_NEEDS_STREAM_MESSAGE;
 use artemis_dataloader::BatchLoader;
 use artemis_server::stream::{self, Stream};
 use artemis_server::{
@@ -743,7 +743,7 @@ fn execute_and_subscribe_for_each_operation_type() {
     assert_eq!(r.to_json_string(), r#"{"data":{"bump":1}}"#);
     let r = runtime.block_on(server.execute(Request::new("subscription { postAdded { id } }")));
     assert!(r.data.is_none());
-    assert_eq!(r.errors[0].message, SUBSCRIPTION_NEEDS_STREAM);
+    assert_eq!(r.errors[0].message, SUBSCRIPTION_NEEDS_STREAM_MESSAGE);
     assert_eq!(feed.live(), 0, "execute never subscribes");
 
     // subscribe: queries and mutations yield their one response.

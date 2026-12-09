@@ -360,28 +360,24 @@ pub(crate) enum Event {
 impl Event {
     /// What an executed (or refused) request's response is: [`Event::Refused`]
     /// for the server's refusal by the request's operation types
-    /// ([`artemis_server::OPERATION_NOT_ALLOWED_CODE`] on a response without
+    /// ([`artemis_server::codes::OPERATION_NOT_ALLOWED`] on a response without
     /// `data`), else [`Event::Executed`] with the classified [`Outcome`].
     pub(crate) fn of_response(response: &artemis_server::Response) -> Self {
-        use artemis_core::{
-            OPERATION_NOT_ALLOWED_CODE, PERSISTED_QUERY_NOT_FOUND_CODE,
-            PERSISTED_QUERY_NOT_IN_LIST_CODE, PERSISTED_QUERY_NOT_SUPPORTED_CODE,
-            REQUEST_TIMEOUT_CODE, Value,
-        };
+        use artemis_core::{Value, codes};
         if response.data.is_some() {
             return Self::Executed(Outcome::Data);
         }
         let mut outcome = Outcome::RequestError;
         for error in &response.errors {
             match error.extensions.get("code").and_then(Value::as_str) {
-                Some(OPERATION_NOT_ALLOWED_CODE) => return Self::Refused,
-                Some(PERSISTED_QUERY_NOT_FOUND_CODE | PERSISTED_QUERY_NOT_SUPPORTED_CODE) => {
+                Some(codes::OPERATION_NOT_ALLOWED) => return Self::Refused,
+                Some(codes::PERSISTED_QUERY_NOT_FOUND | codes::PERSISTED_QUERY_NOT_SUPPORTED) => {
                     outcome = Outcome::PersistedRetry;
                 }
-                Some(REQUEST_TIMEOUT_CODE) if outcome != Outcome::PersistedRetry => {
+                Some(codes::REQUEST_TIMEOUT) if outcome != Outcome::PersistedRetry => {
                     outcome = Outcome::Timeout;
                 }
-                Some(PERSISTED_QUERY_NOT_IN_LIST_CODE) if outcome == Outcome::RequestError => {
+                Some(codes::PERSISTED_QUERY_NOT_IN_LIST) if outcome == Outcome::RequestError => {
                     outcome = Outcome::PersistedNotInList;
                 }
                 _ => {}
@@ -849,11 +845,7 @@ pub(crate) fn parse_q(value: &str) -> Option<u16> {
 
 #[cfg(test)]
 mod tests {
-    use artemis_core::{
-        GraphQLError, OPERATION_NOT_ALLOWED_CODE, PERSISTED_QUERY_NOT_FOUND_CODE,
-        PERSISTED_QUERY_NOT_IN_LIST_CODE, PERSISTED_QUERY_NOT_SUPPORTED_CODE, REQUEST_TIMEOUT_CODE,
-        Value,
-    };
+    use artemis_core::{GraphQLError, Value, codes};
     use http::{HeaderMap, HeaderValue, header::ACCEPT};
 
     use super::{Event, Outcome, common_accept, scan_accept, scan_ranges};
@@ -889,15 +881,15 @@ mod tests {
             |code: &str| GraphQLError::new("err").with_extension("code", Value::from(code));
         // Refused beats PersistedRetry even when listed after it.
         let resp = artemis_server::Response::from_errors(vec![
-            err_with_code(PERSISTED_QUERY_NOT_FOUND_CODE),
-            err_with_code(OPERATION_NOT_ALLOWED_CODE),
+            err_with_code(codes::PERSISTED_QUERY_NOT_FOUND),
+            err_with_code(codes::OPERATION_NOT_ALLOWED),
         ]);
         assert_eq!(Event::of_response(&resp), Event::Refused);
 
         // PersistedRetry beats PersistedNotInList regardless of order.
         let resp = artemis_server::Response::from_errors(vec![
-            err_with_code(PERSISTED_QUERY_NOT_IN_LIST_CODE),
-            err_with_code(PERSISTED_QUERY_NOT_SUPPORTED_CODE),
+            err_with_code(codes::PERSISTED_QUERY_NOT_IN_LIST),
+            err_with_code(codes::PERSISTED_QUERY_NOT_SUPPORTED),
         ]);
         assert_eq!(
             Event::of_response(&resp),
@@ -905,8 +897,8 @@ mod tests {
         );
 
         let resp = artemis_server::Response::from_errors(vec![
-            err_with_code(PERSISTED_QUERY_NOT_SUPPORTED_CODE),
-            err_with_code(PERSISTED_QUERY_NOT_IN_LIST_CODE),
+            err_with_code(codes::PERSISTED_QUERY_NOT_SUPPORTED),
+            err_with_code(codes::PERSISTED_QUERY_NOT_IN_LIST),
         ]);
         assert_eq!(
             Event::of_response(&resp),
@@ -915,14 +907,14 @@ mod tests {
 
         // Timeout beats PersistedNotInList, and PersistedRetry beats Timeout.
         let resp = artemis_server::Response::from_errors(vec![
-            err_with_code(PERSISTED_QUERY_NOT_IN_LIST_CODE),
-            err_with_code(REQUEST_TIMEOUT_CODE),
+            err_with_code(codes::PERSISTED_QUERY_NOT_IN_LIST),
+            err_with_code(codes::REQUEST_TIMEOUT),
         ]);
         assert_eq!(Event::of_response(&resp), Event::Executed(Outcome::Timeout));
 
         let resp = artemis_server::Response::from_errors(vec![
-            err_with_code(REQUEST_TIMEOUT_CODE),
-            err_with_code(PERSISTED_QUERY_NOT_FOUND_CODE),
+            err_with_code(codes::REQUEST_TIMEOUT),
+            err_with_code(codes::PERSISTED_QUERY_NOT_FOUND),
         ]);
         assert_eq!(
             Event::of_response(&resp),
@@ -930,8 +922,9 @@ mod tests {
         );
 
         // Data wins over any error code.
-        let mut resp =
-            artemis_server::Response::from_errors(vec![err_with_code(OPERATION_NOT_ALLOWED_CODE)]);
+        let mut resp = artemis_server::Response::from_errors(vec![err_with_code(
+            codes::OPERATION_NOT_ALLOWED,
+        )]);
         resp.data = Some(Value::Null);
         assert_eq!(Event::of_response(&resp), Event::Executed(Outcome::Data));
     }

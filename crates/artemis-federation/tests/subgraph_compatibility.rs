@@ -209,7 +209,10 @@ fn products_subgraph(batches: &Arc<AtomicUsize>) -> Subgraph {
     SubgraphBuilder::new()
         .add_sdl(PRODUCTS_SDL)
         .sync_resolver("Query", "product", |ctx| {
-            let id = ctx.arg("id").and_then(Value::as_str).unwrap_or_default();
+            let id = ctx
+                .arg_value("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             Ok(products()
                 .into_iter()
                 .find(|p| str_field(p, "id") == Some(id))
@@ -217,8 +220,8 @@ fn products_subgraph(batches: &Arc<AtomicUsize>) -> Subgraph {
         })
         .sync_resolver("Query", "deprecatedProduct", |ctx| {
             let dp = deprecated_product();
-            let sku = ctx.arg("sku").and_then(Value::as_str);
-            let package = ctx.arg("package").and_then(Value::as_str);
+            let sku = ctx.arg_value("sku").and_then(Value::as_str);
+            let package = ctx.arg_value("package").and_then(Value::as_str);
             Ok(
                 if sku == str_field(&dp, "sku") && package == str_field(&dp, "package") {
                     dp
@@ -403,7 +406,7 @@ fn link() {
         "interfaceObject",
     ] {
         assert!(
-            subgraph.schema().get_directive(name).is_some(),
+            subgraph.schema().directive(name).is_some(),
             "@{name} should be defined"
         );
     }
@@ -411,17 +414,17 @@ fn link() {
     assert!(
         subgraph
             .schema()
-            .get_directive("federation__authenticated")
+            .directive("federation__authenticated")
             .is_none()
     );
     assert!(
         subgraph
             .schema()
-            .get_directive("federation__requiresScopes")
+            .directive("federation__requiresScopes")
             .is_none()
     );
-    assert!(subgraph.schema().get_type("federation__FieldSet").is_some());
-    assert!(subgraph.schema().get_directive("link").is_some());
+    assert!(subgraph.schema().type_def("federation__FieldSet").is_some());
+    assert!(subgraph.schema().directive("link").is_some());
 }
 
 // ---------------------------------------------------------------------------

@@ -267,7 +267,7 @@ fn federation_v1_subgraph() {
         .unwrap();
     let meta = subgraph.metadata();
     assert!(!meta.spec.is_fed2());
-    assert!(subgraph.schema().get_type("_FieldSet").is_some());
+    assert!(subgraph.schema().type_def("_FieldSet").is_some());
     assert!(
         subgraph
             .sdl()
@@ -304,12 +304,12 @@ fn namespaced_and_renamed_imports_end_to_end() {
         .build()
         .unwrap_or_else(|e| panic!("{e}"));
     let schema = subgraph.schema();
-    assert!(schema.get_directive("id").is_some());
-    assert!(schema.get_directive("fed__external").is_some());
-    assert!(schema.get_directive("key").is_none());
-    assert!(schema.get_type("Scope").is_some());
-    assert!(schema.get_type("fed__FieldSet").is_some());
-    assert!(schema.get_type("fed__Policy").is_none());
+    assert!(schema.directive("id").is_some());
+    assert!(schema.directive("fed__external").is_some());
+    assert!(schema.directive("key").is_none());
+    assert!(schema.type_def("Scope").is_some());
+    assert!(schema.type_def("fed__FieldSet").is_some());
+    assert!(schema.type_def("fed__Policy").is_none());
     assert!(subgraph.metadata().has_entities());
 }
 

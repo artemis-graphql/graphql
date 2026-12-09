@@ -3,14 +3,13 @@
 
 use artemis_axum::GraphQL;
 use artemis_core::json;
+use artemis_core::persisted::{
+    PERSISTED_QUERY_HASH_MISMATCH_MESSAGE, PERSISTED_QUERY_NOT_FOUND_MESSAGE,
+    PERSISTED_QUERY_NOT_SUPPORTED_MESSAGE, PERSISTED_QUERY_ONLY_MESSAGE,
+    PERSISTED_QUERY_UNSUPPORTED_VERSION_MESSAGE,
+};
 use artemis_server::{
-    ApqConfig, OperationManifest, PERSISTED_QUERY_HASH_MISMATCH_CODE,
-    PERSISTED_QUERY_HASH_MISMATCH_MESSAGE, PERSISTED_QUERY_NOT_FOUND_CODE,
-    PERSISTED_QUERY_NOT_FOUND_MESSAGE, PERSISTED_QUERY_NOT_IN_LIST_CODE,
-    PERSISTED_QUERY_NOT_SUPPORTED_CODE, PERSISTED_QUERY_NOT_SUPPORTED_MESSAGE,
-    PERSISTED_QUERY_ONLY_CODE, PERSISTED_QUERY_ONLY_MESSAGE,
-    PERSISTED_QUERY_UNSUPPORTED_VERSION_MESSAGE, Server, TrustedOperationsConfig, Value,
-    sha256_hex, stream,
+    ApqConfig, OperationManifest, Server, TrustedOperationsConfig, Value, codes, sha256_hex, stream,
 };
 use axum::body::Body;
 use http::header::{ACCEPT, ALLOW, CACHE_CONTROL, CONTENT_TYPE};
@@ -136,7 +135,7 @@ async fn apq_post_and_get_exchange_status_codes_and_cache_control() {
             .as_object()
             .unwrap()
             .get("code"),
-        Some(&Value::from(PERSISTED_QUERY_NOT_FOUND_CODE))
+        Some(&Value::from(codes::PERSISTED_QUERY_NOT_FOUND))
     );
 
     // 2. GET hash-only miss -> 200 OK + Cache-Control: private, no-cache, must-revalidate.
@@ -171,7 +170,7 @@ async fn apq_post_and_get_exchange_status_codes_and_cache_control() {
             .as_object()
             .unwrap()
             .get("code"),
-        Some(&Value::from(PERSISTED_QUERY_HASH_MISMATCH_CODE))
+        Some(&Value::from(codes::PERSISTED_QUERY_HASH_MISMATCH))
     );
 
     // 4. POST unsupported version -> 400 Bad Request.
@@ -257,7 +256,7 @@ async fn persisted_mutation_over_get_is_rejected_with_405() {
     assert_eq!(headers.get(ALLOW).unwrap(), "POST");
 
     // B) Trusted store allow-list (cold manifest entry!): GET with documentId -> 405 Method Not Allowed.
-    let manifest = OperationManifest::new().with_operation("bump-op", mut_query);
+    let manifest = OperationManifest::new().operation("bump-op", mut_query);
     let trusted_server = test_server_builder()
         .trusted_operations(TrustedOperationsConfig::allow_list(manifest))
         .build()
@@ -308,7 +307,7 @@ async fn trusted_store_allow_list_over_post_and_get() {
             .as_object()
             .unwrap()
             .get("code"),
-        Some(&Value::from(PERSISTED_QUERY_ONLY_CODE))
+        Some(&Value::from(codes::PERSISTED_QUERY_ONLY))
     );
 
     // Unknown documentId -> 400 PERSISTED_QUERY_NOT_IN_LIST + Cache-Control: private, no-cache, must-revalidate.
@@ -333,7 +332,7 @@ async fn trusted_store_allow_list_over_post_and_get() {
             .as_object()
             .unwrap()
             .get("code"),
-        Some(&Value::from(PERSISTED_QUERY_NOT_IN_LIST_CODE))
+        Some(&Value::from(codes::PERSISTED_QUERY_NOT_IN_LIST))
     );
 
     // GraphQL-over-HTTP Appendix A GET with `documentId=sha256:<hex>` and variables -> 200 OK.
@@ -397,7 +396,7 @@ async fn default_off_server_answers_apq_probe_with_persisted_query_not_supported
             .as_object()
             .unwrap()
             .get("code"),
-        Some(&Value::from(PERSISTED_QUERY_NOT_SUPPORTED_CODE))
+        Some(&Value::from(codes::PERSISTED_QUERY_NOT_SUPPORTED))
     );
 }
 
@@ -409,7 +408,7 @@ async fn default_off_server_answers_apq_probe_with_persisted_query_not_supported
 #[tokio::test]
 async fn sse_subscription_works_with_trusted_allow_list_and_apq() {
     let manifest =
-        OperationManifest::new().with_operation("ticks-sub", "subscription { ticks(count: 2) }");
+        OperationManifest::new().operation("ticks-sub", "subscription { ticks(count: 2) }");
     let server = test_server_builder()
         .trusted_operations(TrustedOperationsConfig::allow_list(manifest))
         .build()
@@ -451,7 +450,7 @@ async fn sse_subscription_works_with_trusted_allow_list_and_apq() {
     assert!(
         std::str::from_utf8(&miss_bytes)
             .unwrap()
-            .contains(PERSISTED_QUERY_NOT_FOUND_CODE)
+            .contains(codes::PERSISTED_QUERY_NOT_FOUND)
     );
 
     let reg_req = Request::post("/graphql")
@@ -487,7 +486,7 @@ async fn sse_subscription_works_with_trusted_allow_list_and_apq() {
 #[cfg(feature = "graphiql")]
 #[tokio::test]
 async fn graphiql_does_not_intercept_persisted_get_requests() {
-    let manifest = OperationManifest::new().with_operation("hi", "{ hello }");
+    let manifest = OperationManifest::new().operation("hi", "{ hello }");
     let server = test_server_builder()
         .trusted_operations(TrustedOperationsConfig::allow_list(manifest))
         .build()
@@ -525,8 +524,7 @@ mod ws_persisted {
 
     use artemis_axum::ws::GraphQLWs;
     use artemis_server::{
-        ApqConfig, OperationManifest, PERSISTED_QUERY_NOT_FOUND_CODE, PERSISTED_QUERY_ONLY_CODE,
-        TrustedOperationsConfig, sha256_hex,
+        ApqConfig, OperationManifest, TrustedOperationsConfig, codes, sha256_hex,
     };
     use axum::extract::ws::Message;
     use futures_core::Stream;
@@ -636,7 +634,7 @@ mod ws_persisted {
         .unwrap();
         let err_frame = recv_text(&mut rx).await;
         assert!(
-            err_frame.contains(PERSISTED_QUERY_NOT_FOUND_CODE),
+            err_frame.contains(codes::PERSISTED_QUERY_NOT_FOUND),
             "unexpected frame: {err_frame}"
         );
 
@@ -680,7 +678,7 @@ mod ws_persisted {
     #[tokio::test]
     async fn ws_trusted_allow_list_subscription_with_document_id_and_rejection() {
         let manifest =
-            OperationManifest::new().with_operation("ticks-2", "subscription { ticks(count: 2) }");
+            OperationManifest::new().operation("ticks-2", "subscription { ticks(count: 2) }");
         let server = test_server_builder()
             .trusted_operations(TrustedOperationsConfig::allow_list(manifest))
             .build()
@@ -699,7 +697,7 @@ mod ws_persisted {
         .unwrap();
         let err_frame = recv_text(&mut rx).await;
         assert!(
-            err_frame.contains(PERSISTED_QUERY_ONLY_CODE),
+            err_frame.contains(codes::PERSISTED_QUERY_ONLY),
             "unexpected frame: {err_frame}"
         );
 

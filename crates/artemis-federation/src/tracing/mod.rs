@@ -271,7 +271,7 @@ impl FederatedTracingOptions {
 /// (`extensions.ftv1`).
 ///
 /// Enable on a server with `ServerBuilder::federated_tracing(true)` (or attach
-/// directly via `ExecutionRequest::with_instrumentation`). When the
+/// directly via `ExecutionRequest::instrumentation`). When the
 /// `apollo-federation-include-trace: ftv1` header is absent, the
 /// instrumentation returns [`RequestAction::Skip`] from
 /// [`Instrumentation::on_request_start`], incurring zero per-request

@@ -152,7 +152,7 @@ fn own_value(ctx: &ResolveContext<'_>) -> Value {
 }
 
 fn world(ctx: &ResolveContext<'_>) -> World {
-    ctx.data::<World>()
+    ctx.data_opt::<World>()
         .cloned()
         .expect("every request has a World")
 }

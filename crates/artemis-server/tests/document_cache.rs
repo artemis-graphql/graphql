@@ -14,11 +14,12 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use artemis_core::sha256::decode_hex;
 use artemis_core::{
     DocumentCache, DocumentCacheConfig, DocumentKey, ExecutionRequest, GraphQLError,
     Instrumentation, MaxComplexityInstrumentation, MaxDepthInstrumentation, NextParse,
     NextValidate, ParseContext, ParseResult, Schema, SchemaBuilder, ValidateContext,
-    ValidateResult, ValidationCacheability, Value, execute, parse_sha256_hex,
+    ValidateResult, ValidationCacheability, Value, execute,
 };
 use artemis_parser as ast;
 use artemis_server::{Request, Server, stream};
@@ -250,7 +251,7 @@ async fn invalid_documents_are_not_cached() {
     let server = base_server_builder()
         .instrumentation(counter.clone())
         .instrumentation(MaxDepthInstrumentation::new(2))
-        .instrumentation(MaxComplexityInstrumentation::new(5).with_list_multiplier(10))
+        .instrumentation(MaxComplexityInstrumentation::new(5).list_multiplier(10))
         .build()
         .expect("valid server");
     let cache = server.document_cache().unwrap();
@@ -316,17 +317,13 @@ async fn unvalidated_execution_request_does_not_poison_cache() {
         &schema,
         ExecutionRequest::new(bad)
             .validate(false)
-            .with_instrumentation(cache.clone()),
+            .instrumentation(cache.clone()),
     )
     .await;
     assert!(cache.is_empty());
 
     // Subsequent validated request must still reject it.
-    let resp = execute(
-        &schema,
-        ExecutionRequest::new(bad).with_instrumentation(cache),
-    )
-    .await;
+    let resp = execute(&schema, ExecutionRequest::new(bad).instrumentation(cache)).await;
     assert!(resp.data.is_none());
     assert!(
         !resp.errors.is_empty(),
@@ -598,8 +595,8 @@ async fn outer_document_only_validator_still_runs_when_cache_is_inner() {
     let deep = "{ node { child { value } } }";
     let make_req = || {
         ExecutionRequest::new(deep)
-            .with_instrumentation(depth.clone())
-            .with_instrumentation(cache.clone())
+            .instrumentation(depth.clone())
+            .instrumentation(cache.clone())
     };
 
     let r1 = execute(&schema, make_req()).await;
@@ -890,7 +887,7 @@ impl Instrumentation for PersistedByHash {
                 .and_then(Value::as_object)
                 .and_then(|o| o.get("sha256Hash"))
                 .and_then(Value::as_str)
-            && let Some(digest) = parse_sha256_hex(hex)
+            && let Some(digest) = decode_hex(hex)
             && let Some(doc) = self.cache.get_by_sha256(&digest)
         {
             return ParseResult::validated(doc);
@@ -921,7 +918,7 @@ async fn sha256_key_api_supports_persisted_operations_with_guards_and_bounds() {
         .unwrap();
 
     let hex_intro = "a".repeat(64);
-    let digest_intro = parse_sha256_hex(&hex_intro).unwrap();
+    let digest_intro = decode_hex(&hex_intro).unwrap();
     let intro_src = "{ __schema { queryType { name } } }";
     let intro_doc = Arc::new(ast::parse(intro_src).into_result().unwrap());
     assert!(cache.insert_by_sha256(digest_intro, intro_src.len(), Arc::clone(&intro_doc)));

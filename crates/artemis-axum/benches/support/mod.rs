@@ -373,7 +373,7 @@ impl PersistedHttpWorkload {
         assert_eq!(reg_resp.status(), StatusCode::OK);
 
         // Build and warm trusted allow-list server.
-        let manifest = artemis_server::OperationManifest::new().with_operation(&hash, query);
+        let manifest = artemis_server::OperationManifest::new().operation(&hash, query);
         let trusted_server = server_builder()
             .trusted_operations(artemis_server::TrustedOperationsConfig::allow_list(
                 manifest,

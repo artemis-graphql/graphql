@@ -486,7 +486,7 @@ impl<F: Future + Unpin> Future for CatchUnwindFuture<F> {
 #[tokio::test]
 async fn wrap_execute_cancelling_pending_async_stream_batch_does_not_panic() {
     use artemis_core::{
-        ExecuteContext, ExecuteControl, ExecutionResponse, Instrumentation, NextExecute,
+        ExecuteAction, ExecuteContext, ExecutionResponse, Instrumentation, NextExecute,
     };
     use std::sync::atomic::AtomicUsize;
 
@@ -500,13 +500,13 @@ async fn wrap_execute_cancelling_pending_async_stream_batch_does_not_panic() {
             &'a self,
             ctx: ExecuteContext<'a>,
             next: NextExecute<'a>,
-        ) -> ExecuteControl<'a> {
+        ) -> ExecuteAction<'a> {
             let call = self.calls.fetch_add(1, Ordering::SeqCst);
             if call == 0 {
                 // Pass through the initial execution.
-                return ExecuteControl::Continue(ctx, next);
+                return ExecuteAction::Continue(ctx, next);
             }
-            ExecuteControl::future(async move {
+            ExecuteAction::future(async move {
                 let inner = next.run(ctx);
                 if let Some(resp) = PollOnceOrCancel(Some(inner)).await {
                     resp
@@ -572,7 +572,7 @@ async fn wrap_execute_cancelling_pending_async_stream_batch_does_not_panic() {
 #[tokio::test]
 async fn wrap_execute_cancelling_pending_sync_stream_batch_does_not_panic() {
     use artemis_core::{
-        ExecuteContext, ExecuteControl, ExecutionResponse, Instrumentation, LocalContextTree,
+        ExecuteAction, ExecuteContext, ExecutionResponse, Instrumentation, LocalContextTree,
         LocalContextUpdate, NextExecute, ResolvedValue,
     };
     use std::sync::atomic::AtomicUsize;
@@ -594,12 +594,12 @@ async fn wrap_execute_cancelling_pending_sync_stream_batch_does_not_panic() {
             &'a self,
             ctx: ExecuteContext<'a>,
             next: NextExecute<'a>,
-        ) -> ExecuteControl<'a> {
+        ) -> ExecuteAction<'a> {
             let call = self.calls.fetch_add(1, Ordering::SeqCst);
             if call == 0 {
-                return ExecuteControl::Continue(ctx, next);
+                return ExecuteAction::Continue(ctx, next);
             }
-            ExecuteControl::future(async move {
+            ExecuteAction::future(async move {
                 let inner = next.run(ctx);
                 if let Some(resp) = PollOnceOrCancel(Some(inner)).await {
                     resp
@@ -623,7 +623,7 @@ async fn wrap_execute_cancelling_pending_sync_stream_batch_does_not_panic() {
                     let tree = LocalContextTree::List(Box::new([Some(LocalContextTree::scoped(
                         LocalContextUpdate::extend(7u32),
                     ))]));
-                    Ok(ResolvedValue::with_tree(val, Some(Box::new(tree))))
+                    Ok(ResolvedValue::with_local_updates(val, Some(Box::new(tree))))
                 } else {
                     Ok(ResolvedValue::new(val))
                 }
@@ -674,7 +674,7 @@ async fn wrap_execute_cancelling_pending_sync_stream_batch_does_not_panic() {
 #[tokio::test]
 async fn wrap_execute_catching_panic_in_stream_batch_does_not_panic() {
     use artemis_core::{
-        ExecuteContext, ExecuteControl, ExecutionResponse, Instrumentation, NextExecute,
+        ExecuteAction, ExecuteContext, ExecutionResponse, Instrumentation, NextExecute,
     };
     use std::sync::atomic::AtomicUsize;
 
@@ -688,12 +688,12 @@ async fn wrap_execute_catching_panic_in_stream_batch_does_not_panic() {
             &'a self,
             ctx: ExecuteContext<'a>,
             next: NextExecute<'a>,
-        ) -> ExecuteControl<'a> {
+        ) -> ExecuteAction<'a> {
             let call = self.calls.fetch_add(1, Ordering::SeqCst);
             if call == 0 {
-                return ExecuteControl::Continue(ctx, next);
+                return ExecuteAction::Continue(ctx, next);
             }
-            ExecuteControl::future(async move {
+            ExecuteAction::future(async move {
                 if let Ok(resp) = CatchUnwindFuture(next.run(ctx)).await {
                     resp
                 } else {
@@ -744,13 +744,13 @@ async fn wrap_execute_catching_panic_in_stream_batch_does_not_panic() {
     );
 }
 
-/// Verifies both sync `ExecuteControl::Respond` short-circuit and calling
+/// Verifies both sync `ExecuteAction::Respond` short-circuit and calling
 /// `next.run(ctx)` without polling it: the `Pending` `StreamRecord` and its
 /// `ItemStream` are dropped cleanly and the stream completes as exhausted.
 #[tokio::test]
 async fn wrap_execute_short_circuit_and_unpolled_future_drop_stream_record_cleanly() {
     use artemis_core::{
-        ExecuteContext, ExecuteControl, ExecutionResponse, Instrumentation, NextExecute,
+        ExecuteAction, ExecuteContext, ExecutionResponse, Instrumentation, NextExecute,
     };
     use std::sync::atomic::AtomicUsize;
 
@@ -764,19 +764,19 @@ async fn wrap_execute_short_circuit_and_unpolled_future_drop_stream_record_clean
             &'a self,
             ctx: ExecuteContext<'a>,
             next: NextExecute<'a>,
-        ) -> ExecuteControl<'a> {
+        ) -> ExecuteAction<'a> {
             let call = self.calls.fetch_add(1, Ordering::SeqCst);
             if call == 0 {
-                return ExecuteControl::Continue(ctx, next);
+                return ExecuteAction::Continue(ctx, next);
             }
             if self.call_next_without_polling {
-                ExecuteControl::future(async move {
+                ExecuteAction::future(async move {
                     let unpolled = next.run(ctx);
                     drop(unpolled);
                     ExecutionResponse::new(Some(Value::List(vec![Value::Int(7)])), Vec::new())
                 })
             } else {
-                ExecuteControl::Respond(ExecutionResponse::new(
+                ExecuteAction::Respond(ExecutionResponse::new(
                     Some(Value::List(vec![Value::Int(5)])),
                     Vec::new(),
                 ))
@@ -832,9 +832,7 @@ async fn wrap_execute_short_circuit_and_unpolled_future_drop_stream_record_clean
 /// streamed items are preserved accurately.
 #[tokio::test]
 async fn wrap_execute_async_stream_completion_preserves_continuation_and_records() {
-    use artemis_core::{
-        ExecuteContext, ExecuteControl, Instrumentation, NextExecute, subscription,
-    };
+    use artemis_core::{ExecuteAction, ExecuteContext, Instrumentation, NextExecute, subscription};
     use std::sync::atomic::AtomicUsize;
 
     struct PassThroughAndTag {
@@ -846,12 +844,12 @@ async fn wrap_execute_async_stream_completion_preserves_continuation_and_records
             &'a self,
             ctx: ExecuteContext<'a>,
             next: NextExecute<'a>,
-        ) -> ExecuteControl<'a> {
+        ) -> ExecuteAction<'a> {
             let n = self.batch_calls.fetch_add(1, Ordering::SeqCst);
             if n == 0 {
-                return ExecuteControl::Continue(ctx, next);
+                return ExecuteAction::Continue(ctx, next);
             }
-            ExecuteControl::future(async move {
+            ExecuteAction::future(async move {
                 let mut resp = next.run(ctx).await;
                 resp.extensions
                     .insert(format!("batch{n}"), Value::Boolean(true));
@@ -915,7 +913,7 @@ async fn wrap_execute_async_stream_completion_preserves_continuation_and_records
 /// held `StreamRecord` and its `ItemStream` are dropped cleanly.
 #[tokio::test]
 async fn dropping_stream_while_wrap_execute_awaits_after_body_drops_item_stream() {
-    use artemis_core::{ExecuteContext, ExecuteControl, Instrumentation, NextExecute};
+    use artemis_core::{ExecuteAction, ExecuteContext, Instrumentation, NextExecute};
     use std::sync::atomic::AtomicUsize;
 
     struct OneThenPending {
@@ -948,12 +946,12 @@ async fn dropping_stream_while_wrap_execute_awaits_after_body_drops_item_stream(
             &'a self,
             ctx: ExecuteContext<'a>,
             next: NextExecute<'a>,
-        ) -> ExecuteControl<'a> {
+        ) -> ExecuteAction<'a> {
             let call = self.calls.fetch_add(1, Ordering::SeqCst);
             if call == 0 {
-                return ExecuteControl::Continue(ctx, next);
+                return ExecuteAction::Continue(ctx, next);
             }
-            ExecuteControl::future(async move {
+            ExecuteAction::future(async move {
                 let resp = next.run(ctx).await;
                 // Body has now written `Completed { end: BatchEnd::More(rec), .. }`.
                 self.reached_after_body.store(true, Ordering::SeqCst);
@@ -1133,7 +1131,7 @@ async fn dropping_stream_after_initial_complete_runs_on_request_end() {
         ),
     ] {
         let rec = RequestHookRecorder::new();
-        let req = ExecutionRequest::new(query).with_instrumentation(rec.clone());
+        let req = ExecutionRequest::new(query).instrumentation(rec.clone());
         let mut stream = execute_incremental(&schema, req).await.unwrap();
         let first = stream.next().await.expect("initial complete payload");
         assert!(first.is_last(), "{label}: single payload must be is_last()");
@@ -1182,7 +1180,7 @@ async fn dropping_stream_after_last_payload_runs_on_request_end() {
         ("stream", "{ items @stream(initialCount: 0) }"),
     ] {
         let rec = RequestHookRecorder::new();
-        let req = ExecutionRequest::new(query).with_instrumentation(rec.clone());
+        let req = ExecutionRequest::new(query).instrumentation(rec.clone());
         let mut stream = execute_incremental(&schema, req).await.unwrap();
 
         let mut out = Vec::new();
@@ -1242,7 +1240,7 @@ async fn early_drop_cancels_and_extra_poll_after_last_payload_is_none() {
     let rec = RequestHookRecorder::new();
     let stream = execute_incremental(
         &schema,
-        ExecutionRequest::new(query).with_instrumentation(rec.clone()),
+        ExecutionRequest::new(query).instrumentation(rec.clone()),
     )
     .await
     .unwrap();
@@ -1253,7 +1251,7 @@ async fn early_drop_cancels_and_extra_poll_after_last_payload_is_none() {
     let rec = RequestHookRecorder::new();
     let mut stream = execute_incremental(
         &schema,
-        ExecutionRequest::new(query).with_instrumentation(rec.clone()),
+        ExecutionRequest::new(query).instrumentation(rec.clone()),
     )
     .await
     .unwrap();
@@ -1269,7 +1267,7 @@ async fn early_drop_cancels_and_extra_poll_after_last_payload_is_none() {
     let rec = RequestHookRecorder::new();
     let mut stream = execute_incremental(
         &schema,
-        ExecutionRequest::new(query).with_instrumentation(rec.clone()),
+        ExecutionRequest::new(query).instrumentation(rec.clone()),
     )
     .await
     .unwrap();
@@ -1324,7 +1322,7 @@ async fn panic_during_deferred_execution_cancels_hooks_and_fuses_stream() {
     let rec = RequestHookRecorder::new();
     let mut stream = execute_incremental(
         &schema,
-        ExecutionRequest::new("{ fast ... @defer { boom } }").with_instrumentation(rec.clone()),
+        ExecutionRequest::new("{ fast ... @defer { boom } }").instrumentation(rec.clone()),
     )
     .await
     .unwrap();
@@ -1376,8 +1374,7 @@ fn consumer_panic_after_last_payload_does_not_abort_or_cancel_hooks() {
         rt.block_on(async move {
             let mut stream = execute_incremental(
                 &schema,
-                ExecutionRequest::new("{ fast ... @defer { slow } }")
-                    .with_instrumentation(rec_clone),
+                ExecutionRequest::new("{ fast ... @defer { slow } }").instrumentation(rec_clone),
             )
             .await
             .unwrap();

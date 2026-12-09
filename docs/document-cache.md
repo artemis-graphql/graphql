@@ -182,7 +182,7 @@ memory bounds and eviction policy:
 - `DocumentCache::get_by_sha256(&[u8; 32])` and `peek_by_sha256(&[u8; 32])`
 - `DocumentCache::insert_by_sha256([u8; 32], source_bytes, Arc<Document>)`
 - `DocumentCache::remove_by_sha256(&[u8; 32])`
-- `DocumentKey::from_sha256_hex(&str)` / `parse_sha256_hex(&str)` and
+- `DocumentKey::from_sha256_hex(&str)` / `sha256::decode_hex(&str)` and
   `get_by_key` / `insert_by_key`
 
 Persisted-operations and APQ extensions can obtain the server's cache via

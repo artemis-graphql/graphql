@@ -53,8 +53,8 @@ fn apq_registers_when_an_outer_document_cache_serves_the_registration() {
     let run = |req: ExecutionRequest| {
         rt().block_on(execute(
             &schema,
-            req.with_instrumentation(Arc::clone(&cache))
-                .with_instrumentation(Arc::clone(&persisted)),
+            req.instrumentation(Arc::clone(&cache))
+                .instrumentation(Arc::clone(&persisted)),
         ))
     };
 
@@ -77,8 +77,8 @@ fn apq_registers_when_an_inner_document_cache_serves_the_registration() {
     let run = |req: ExecutionRequest| {
         rt().block_on(execute(
             &schema,
-            req.with_instrumentation(Arc::clone(&persisted))
-                .with_instrumentation(Arc::clone(&cache)),
+            req.instrumentation(Arc::clone(&persisted))
+                .instrumentation(Arc::clone(&cache)),
         ))
     };
     assert!(has_data(&run(ExecutionRequest::new(query))));
@@ -103,11 +103,11 @@ fn apq_never_registers_a_document_over_the_depth_limit() {
             Arc::new(PersistedOperations::apq(ApqConfig::new()));
         let run = |req: ExecutionRequest, max_depth| {
             let req = if cache_outer {
-                req.with_instrumentation(Arc::clone(&cache))
-                    .with_instrumentation(Arc::clone(&persisted))
+                req.instrumentation(Arc::clone(&cache))
+                    .instrumentation(Arc::clone(&persisted))
             } else {
-                req.with_instrumentation(Arc::clone(&persisted))
-                    .with_instrumentation(Arc::clone(&cache))
+                req.instrumentation(Arc::clone(&persisted))
+                    .instrumentation(Arc::clone(&cache))
             };
             rt().block_on(execute(&schema, req.max_depth(max_depth)))
         };
@@ -219,18 +219,18 @@ fn run_server_route(
         ServerPersistedResolution::Respond(resp) => resp,
         ServerPersistedResolution::ValidatedSharedHit(insts) => rt().block_on(execute(
             schema,
-            ExecutionRequest::new(q).with_shared_instrumentations(insts),
+            ExecutionRequest::new(q).shared_instrumentations(insts),
         )),
         ServerPersistedResolution::ValidatedHit(inst) => rt().block_on(execute(
             schema,
-            ExecutionRequest::new(q).with_instrumentation(inst),
+            ExecutionRequest::new(q).instrumentation(inst),
         )),
         ServerPersistedResolution::PlainQuery => {
             rt().block_on(execute(schema, ExecutionRequest::new(q)))
         }
         ServerPersistedResolution::NeedsFullPipeline(decision) => {
             let mut req = request(q, id, ext)
-                .with_instrumentation(Arc::clone(persisted) as Arc<dyn Instrumentation>);
+                .instrumentation(Arc::clone(persisted) as Arc<dyn Instrumentation>);
             decision.attach(&mut req);
             rt().block_on(execute(schema, req))
         }
@@ -257,7 +257,7 @@ fn server_route_and_hook_route_agree_on_every_request_shape() {
                     ] {
                         let _ = rt().block_on(execute(
                             &schema,
-                            req.with_instrumentation(Arc::clone(p) as Arc<dyn Instrumentation>),
+                            req.instrumentation(Arc::clone(p) as Arc<dyn Instrumentation>),
                         ));
                     }
                 }
@@ -266,7 +266,7 @@ fn server_route_and_hook_route_agree_on_every_request_shape() {
                 let hooks = rt().block_on(execute(
                     &schema,
                     request(q, id.as_ref(), ext)
-                        .with_instrumentation(Arc::clone(&a) as Arc<dyn Instrumentation>),
+                        .instrumentation(Arc::clone(&a) as Arc<dyn Instrumentation>),
                 ));
                 let server = run_server_route(&schema, &b, q, id.as_ref(), ext);
                 assert_eq!(
@@ -321,7 +321,7 @@ fn a_request_needing_the_full_pipeline_looks_up_the_store_once() {
     let resp = rt().block_on(execute(
         &schema,
         request("", id.as_ref(), &OrderedMap::new())
-            .with_instrumentation(Arc::clone(&persisted) as Arc<dyn Instrumentation>),
+            .instrumentation(Arc::clone(&persisted) as Arc<dyn Instrumentation>),
     ));
     assert!(has_data(&resp));
     assert_eq!(store.0.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -343,7 +343,7 @@ fn a_carried_decision_is_only_used_by_the_instance_that_made_it() {
         panic!("a cold manifest entry needs the full pipeline");
     };
     let mut req = request("", Some(&"op".to_owned()), &OrderedMap::new())
-        .with_instrumentation(b as Arc<dyn Instrumentation>);
+        .instrumentation(b as Arc<dyn Instrumentation>);
     decision.attach(&mut req);
     let resp = rt().block_on(execute(&schema, req));
     assert!(!has_data(&resp), "b's own allow-list rejects the id");

@@ -203,7 +203,7 @@ struct Authorized {
 impl FieldResolver for Authorized {
     fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
         let allowed = ctx
-            .data::<Roles>()
+            .data_opt::<Roles>()
             .is_some_and(|r| r.0.contains(&self.role.as_str()));
         if allowed {
             self.next.resolve(ctx)
