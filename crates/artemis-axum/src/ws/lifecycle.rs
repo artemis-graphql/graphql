@@ -108,6 +108,8 @@ impl Phase {
 /// What the driver observed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Event {
+    /// The client did not offer the `graphql-transport-ws` subprotocol (`4406`).
+    SubprotocolNotAcceptable,
     /// A `connection_init` message.
     Init,
     /// The connection init hook accepted the connection.
@@ -210,6 +212,9 @@ pub(crate) const fn transition(phase: Phase, event: Event) -> Option<(Phase, Act
         (p, E::PeerClosed) if p.is_open() => (P::Closed, A::Release),
         (p, E::CloseReceived) if p.is_open() => (P::Answering, A::Answer),
         // Awaiting `connection_init`.
+        (P::AwaitingInit, E::SubprotocolNotAcceptable) => {
+            close(CloseKind::SubprotocolNotAcceptable)
+        }
         (P::AwaitingInit, E::Init) => (P::Initialising, A::RunHook),
         (P::AwaitingInit | P::Initialising, E::Subscribe { .. }) => close(CloseKind::Unauthorized),
         (P::AwaitingInit | P::Initialising, E::Complete) => (phase, A::None),
@@ -341,5 +346,229 @@ impl Phase {
             Some(next) => next,
             None => unreachable!("no connection transition from {self:?} on {event:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL_CLOSE_KINDS: [CloseKind; 10] = [
+        CloseKind::GoingAway,
+        CloseKind::TooBig,
+        CloseKind::BadRequest,
+        CloseKind::Unauthorized,
+        CloseKind::Forbidden,
+        CloseKind::SubprotocolNotAcceptable,
+        CloseKind::InitTimeout,
+        CloseKind::SubscriberExists,
+        CloseKind::TooManyInits,
+        CloseKind::Internal,
+    ];
+
+    fn all_phases() -> Vec<Phase> {
+        let mut phases = vec![
+            Phase::AwaitingInit,
+            Phase::Initialising,
+            Phase::Ready,
+            Phase::Answering,
+            Phase::Closed,
+        ];
+        phases.extend(ALL_CLOSE_KINDS.into_iter().map(Phase::Closing));
+        phases
+    }
+
+    const ALL_EVENTS: [Event; 21] = [
+        Event::SubprotocolNotAcceptable,
+        Event::Init,
+        Event::HookAccepted,
+        Event::HookRejected,
+        Event::HookPanicked,
+        Event::Ping,
+        Event::Pong,
+        Event::Subscribe {
+            duplicate: false,
+            at_limit: false,
+        },
+        Event::Subscribe {
+            duplicate: false,
+            at_limit: true,
+        },
+        Event::Subscribe {
+            duplicate: true,
+            at_limit: false,
+        },
+        Event::Subscribe {
+            duplicate: true,
+            at_limit: true,
+        },
+        Event::Complete,
+        Event::Invalid,
+        Event::TooLarge,
+        Event::InitTimeout,
+        Event::KeepAlive { ping_unsent: false },
+        Event::KeepAlive { ping_unsent: true },
+        Event::Shutdown,
+        Event::CloseReceived,
+        Event::PeerClosed,
+        Event::CloseSent,
+    ];
+
+    /// Expected result from `spec/WsConnection.tla` for every `(Phase, Event)`.
+    #[allow(clippy::match_same_arms)]
+    fn model_transition(phase: Phase, event: Event) -> Option<(Phase, Action)> {
+        use Action as A;
+        use CloseKind as K;
+        use Event as E;
+        use Phase as P;
+
+        let close = |k: K| Some((P::Closing(k), A::Close(k)));
+
+        match phase {
+            P::AwaitingInit => match event {
+                E::SubprotocolNotAcceptable => close(K::SubprotocolNotAcceptable),
+                E::Init => Some((P::Initialising, A::RunHook)),
+                E::Ping => Some((P::AwaitingInit, A::Pong)),
+                E::Pong | E::Complete => Some((P::AwaitingInit, A::None)),
+                E::Subscribe { .. } => close(K::Unauthorized),
+                E::Invalid => close(K::BadRequest),
+                E::TooLarge => close(K::TooBig),
+                E::InitTimeout => close(K::InitTimeout),
+                E::Shutdown => close(K::GoingAway),
+                E::CloseReceived => Some((P::Answering, A::Answer)),
+                E::PeerClosed => Some((P::Closed, A::Release)),
+                E::HookAccepted
+                | E::HookRejected
+                | E::HookPanicked
+                | E::KeepAlive { .. }
+                | E::CloseSent => None,
+            },
+            P::Initialising => match event {
+                E::Init => close(K::TooManyInits),
+                E::HookAccepted => Some((P::Ready, A::Ack)),
+                E::HookRejected => close(K::Forbidden),
+                E::HookPanicked => close(K::Internal),
+                E::Ping => Some((P::Initialising, A::Pong)),
+                E::Pong | E::Complete => Some((P::Initialising, A::None)),
+                E::Subscribe { .. } => close(K::Unauthorized),
+                E::Invalid => close(K::BadRequest),
+                E::TooLarge => close(K::TooBig),
+                E::Shutdown => close(K::GoingAway),
+                E::CloseReceived => Some((P::Answering, A::Answer)),
+                E::PeerClosed => Some((P::Closed, A::Release)),
+                E::SubprotocolNotAcceptable
+                | E::InitTimeout
+                | E::KeepAlive { .. }
+                | E::CloseSent => None,
+            },
+            P::Ready => match event {
+                E::Init => close(K::TooManyInits),
+                E::Ping => Some((P::Ready, A::Pong)),
+                E::Pong => Some((P::Ready, A::None)),
+                E::Subscribe {
+                    duplicate: true, ..
+                } => close(K::SubscriberExists),
+                E::Subscribe {
+                    duplicate: false,
+                    at_limit: true,
+                } => Some((P::Ready, A::Refuse)),
+                E::Subscribe {
+                    duplicate: false,
+                    at_limit: false,
+                } => Some((P::Ready, A::Start)),
+                E::Complete => Some((P::Ready, A::Cancel)),
+                E::Invalid => close(K::BadRequest),
+                E::TooLarge => close(K::TooBig),
+                E::KeepAlive { ping_unsent: false } => Some((P::Ready, A::Ping)),
+                E::KeepAlive { ping_unsent: true } => Some((P::Ready, A::None)),
+                E::Shutdown => close(K::GoingAway),
+                E::CloseReceived => Some((P::Answering, A::Answer)),
+                E::PeerClosed => Some((P::Closed, A::Release)),
+                E::SubprotocolNotAcceptable
+                | E::HookAccepted
+                | E::HookRejected
+                | E::HookPanicked
+                | E::InitTimeout
+                | E::CloseSent => None,
+            },
+            P::Closing(_) | P::Answering => match event {
+                E::Init
+                | E::Ping
+                | E::Pong
+                | E::Subscribe { .. }
+                | E::Complete
+                | E::Invalid
+                | E::TooLarge
+                | E::Shutdown
+                | E::CloseReceived => Some((phase, A::None)),
+                E::CloseSent | E::PeerClosed => Some((P::Closed, A::Release)),
+                E::SubprotocolNotAcceptable
+                | E::HookAccepted
+                | E::HookRejected
+                | E::HookPanicked
+                | E::InitTimeout
+                | E::KeepAlive { .. } => None,
+            },
+            P::Closed => None,
+        }
+    }
+
+    #[test]
+    fn transition_agrees_with_the_model_on_every_pair() {
+        let phases = all_phases();
+        assert_eq!(phases.len(), 15);
+        assert_eq!(ALL_EVENTS.len(), 21);
+
+        let mut defined = 0usize;
+        for phase in phases {
+            for event in ALL_EVENTS {
+                let actual = transition(phase, event);
+                let expected = model_transition(phase, event);
+                assert_eq!(actual, expected, "mismatch for ({phase:?}, {event:?})");
+                if actual.is_some() {
+                    defined += 1;
+                }
+            }
+        }
+        // 199 previous + 1 (AwaitingInit, SubprotocolNotAcceptable)
+        assert_eq!(defined, 200);
+    }
+
+    #[test]
+    fn op_transition_agrees_with_the_model_on_every_pair() {
+        use OpEvent as E;
+        use OpStage as S;
+
+        let stages = [S::Registered, S::Streaming, S::Done, S::Cancelled];
+        let events = [
+            E::Next,
+            E::Error,
+            E::Complete,
+            E::ClientComplete,
+            E::ConnectionClosed,
+        ];
+
+        let mut defined = 0usize;
+        for stage in stages {
+            for event in events {
+                let expected = match (stage, event) {
+                    (S::Registered | S::Streaming, E::Next) => Some(S::Streaming),
+                    (S::Registered | S::Streaming, E::Error | E::Complete) => Some(S::Done),
+                    (S::Registered | S::Streaming, E::ClientComplete | E::ConnectionClosed) => {
+                        Some(S::Cancelled)
+                    }
+                    _ => None,
+                };
+                assert_eq!(
+                    op_transition(stage, event),
+                    expected,
+                    "mismatch for ({stage:?}, {event:?})"
+                );
+                if expected.is_some() {
+                    defined += 1;
+                }
+            }
+        }
+        assert_eq!(defined, 10);
     }
 }

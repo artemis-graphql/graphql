@@ -36,7 +36,7 @@ CONSTANTS Ids, MaxSerial, MaxEvents, MaxOps
 Serials == 1..MaxSerial
 OpStages == {"none", "registered", "streaming"}
 OpStates == {"idle", "setup", "streaming", "finished", "cancelled"}
-Codes == {0, 1001, 1009, 4400, 4401, 4403, 4408, 4409, 4429, 4500}
+Codes == {0, 1001, 1009, 4400, 4401, 4403, 4406, 4408, 4409, 4429, 4500}
 Phases == {"awaitingInit", "initialising", "ready", "closing", "answering", "closed"}
 
 VARIABLES
@@ -143,6 +143,7 @@ ClientComplete(id) ==
 Invalid == \/ (Open /\ Close(4400)) \/ (~Open /\ Stay)
 TooLarge == \/ (Open /\ Close(1009)) \/ (~Open /\ Stay)
 Shutdown == \/ (Open /\ Close(1001)) \/ (~Open /\ Stay)
+SubprotocolNotAcceptable == phase = "awaitingInit" /\ Close(4406)
 InitTimeout == phase = "awaitingInit" /\ Close(4408)
 
 \* The peer goes away (end of stream, error): Action::Release.
@@ -207,7 +208,7 @@ PollOp(id) ==
 Next ==
     \/ Init_ \/ HookAccepts \/ HookRejects \/ HookPanics
     \/ \E id \in Ids : Subscribe(id) \/ ClientComplete(id) \/ PollOp(id)
-    \/ Invalid \/ TooLarge \/ Shutdown \/ InitTimeout \/ PeerCloses \/ PeerCloseFrame \/ CloseSent
+    \/ Invalid \/ TooLarge \/ Shutdown \/ SubprotocolNotAcceptable \/ InitTimeout \/ PeerCloses \/ PeerCloseFrame \/ CloseSent
 
 Spec == Init /\ [][Next]_vars
 
@@ -225,6 +226,7 @@ CloseCodeMatches ==
     /\ (code = 4401) => ~acked
     /\ (code = 4409) => acked
     /\ (code = 4403 \/ code = 4500) => ~acked
+    /\ (code = 4406) => ~acked
     /\ (code = 4408) => ~acked
     /\ (phase \in {"awaitingInit", "initialising", "ready"}) => code = 0
 
@@ -235,6 +237,7 @@ ProbeStreaming == ~(\E i \in Ids : ops[i].stage = "streaming")
 ProbeAnswering == ~(phase = "answering" /\ cancelled /= {})
 Probe4401 == code /= 4401
 Probe4403 == code /= 4403
+Probe4406 == code /= 4406
 Probe4408 == code /= 4408
 Probe4409 == code /= 4409
 Probe4429 == code /= 4429

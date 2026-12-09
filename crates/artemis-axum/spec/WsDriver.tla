@@ -30,17 +30,22 @@
 \* Probe ProbeCancelledWhileBlocked shows that a client `complete` is read
 \* and honoured while the sink is blocked (reading only stops on a full
 \* control queue, never on operations).
+\* The unified `ConnState` (`CloseFrameState::Queued | Flushing`, per-phase
+\* timers/hooks/keep-alive/ops) is checked by `StateConsistent`. The
+\* lower-level poll-loop budget/signal-arming/yield coupling is modelled
+\* separately in `WsDriverPoll.tla` (`asis/WsDriverBudgetAsIs.cfg`).
 EXTENDS Naturals, Sequences
 
 CONSTANTS Limit, MaxMsgs, MaxTicks
 
 Msgs == {"init", "ping", "pong", "subscribe", "complete", "invalid", "close"}
 Phases == {"awaitingInit", "initialising", "ready", "closing", "answering", "closed"}
+CloseFrames == {"none", "queued", "flushing"}
 
 VARIABLES
-    phase,       \* Phase
+    phase,       \* ConnState::phase()
     control,     \* the control queue (pong, ack, ping)
-    closeQueued, \* our close frame is queued, not handed to the socket
+    closeFrame,  \* CloseFrameState in Closing ("queued" | "flushing"), else "none"
     closes,      \* close frames of ours handed to the socket
     afterClose,  \* something was handed to the socket after our close
     flushed,     \* everything handed to the socket was flushed
@@ -58,17 +63,17 @@ VARIABLES
     timer,       \* the init timer is armed (and polled)
     ka,          \* the keep-alive interval is armed
     ticks,       \* keep-alive ticks so far (bound)
-    pingUnsent,  \* a keep-alive ping is queued, unsent
+    pingUnsent,  \* a keep-alive ping is queued, unsent (held inside Ready's KeepAliveState)
     op           \* "none" | "running" | "cancelled" | "done"
 
-vars == <<phase, control, closeQueued, closes, afterClose, flushed, closeOut, sinkReady, gone,
+vars == <<phase, control, closeFrame, closes, afterClose, flushed, closeOut, sinkReady, gone,
           inbound, sent, clientClosed, peerClosed, owed, replyOut, gaveUp, hook, timer, ka,
           ticks, pingUnsent, op>>
 
 TypeOK ==
     /\ phase \in Phases
     /\ control \in Seq({"pong", "ack", "ping"})
-    /\ closeQueued \in BOOLEAN /\ closes \in 0..2 /\ afterClose \in BOOLEAN
+    /\ closeFrame \in CloseFrames /\ closes \in 0..2 /\ afterClose \in BOOLEAN
     /\ flushed \in BOOLEAN /\ closeOut \in BOOLEAN /\ sinkReady \in BOOLEAN /\ gone \in BOOLEAN
     /\ inbound \in Seq(Msgs) /\ sent \in 0..MaxMsgs /\ clientClosed \in BOOLEAN
     /\ peerClosed \in BOOLEAN /\ owed \in BOOLEAN /\ replyOut \in BOOLEAN /\ gaveUp \in BOOLEAN
@@ -77,7 +82,7 @@ TypeOK ==
     /\ op \in {"none", "running", "cancelled", "done"}
 
 Init ==
-    /\ phase = "awaitingInit" /\ control = << >> /\ closeQueued = FALSE /\ closes = 0
+    /\ phase = "awaitingInit" /\ control = << >> /\ closeFrame = "none" /\ closes = 0
     /\ afterClose = FALSE /\ flushed = TRUE /\ closeOut = FALSE /\ sinkReady = TRUE
     /\ gone = FALSE /\ inbound = << >> /\ sent = 0 /\ clientClosed = FALSE
     /\ peerClosed = FALSE /\ owed = FALSE /\ replyOut = FALSE /\ gaveUp = FALSE
@@ -86,15 +91,15 @@ Init ==
 
 Open == phase \in {"awaitingInit", "initialising", "ready"}
 
-\* cancel_all: operations cancelled (their streams dropped), timers and the
-\* hook dropped.
+\* teardown_state: operations cancelled (their streams dropped), timers,
+\* keep-alive (with ping_unsent), and the hook dropped with the old ConnState.
 CancelAll ==
     /\ op' = IF op = "running" THEN "cancelled" ELSE op
-    /\ hook' = "none" /\ timer' = FALSE /\ ka' = FALSE
+    /\ hook' = "none" /\ timer' = FALSE /\ ka' = FALSE /\ pingUnsent' = FALSE
 
 \* Action::Close: what is queued in `control` still goes first.
 BeginClose ==
-    /\ phase' = "closing" /\ closeQueued' = TRUE
+    /\ phase' = "closing" /\ closeFrame' = "queued"
     /\ CancelAll
 
 Env == <<sinkReady, gone, sent, clientClosed>>
@@ -106,23 +111,23 @@ ClientSend(m) ==
     /\ sent < MaxMsgs /\ ~clientClosed /\ ~gone
     /\ inbound' = Append(inbound, m) /\ sent' = sent + 1
     /\ clientClosed' = (m = "close")
-    /\ UNCHANGED <<phase, control, closeQueued, closes, afterClose, flushed, closeOut, sinkReady,
+    /\ UNCHANGED <<phase, control, closeFrame, closes, afterClose, flushed, closeOut, sinkReady,
                    gone, peerClosed, owed, replyOut, gaveUp, hook, timer, ka, ticks, pingUnsent,
                    op>>
 
 StopReading_ ==
     /\ sinkReady /\ sinkReady' = FALSE
-    /\ UNCHANGED <<phase, control, closeQueued, closes, afterClose, flushed, closeOut, gone,
+    /\ UNCHANGED <<phase, control, closeFrame, closes, afterClose, flushed, closeOut, gone,
                    inbound, sent, clientClosed, peerClosed, owed, replyOut, gaveUp, hook, timer,
                    ka, ticks, pingUnsent, op>>
 StartReading ==
     /\ ~sinkReady /\ sinkReady' = TRUE
-    /\ UNCHANGED <<phase, control, closeQueued, closes, afterClose, flushed, closeOut, gone,
+    /\ UNCHANGED <<phase, control, closeFrame, closes, afterClose, flushed, closeOut, gone,
                    inbound, sent, clientClosed, peerClosed, owed, replyOut, gaveUp, hook, timer,
                    ka, ticks, pingUnsent, op>>
 Vanish ==
     /\ ~gone /\ gone' = TRUE
-    /\ UNCHANGED <<phase, control, closeQueued, closes, afterClose, flushed, closeOut, sinkReady,
+    /\ UNCHANGED <<phase, control, closeFrame, closes, afterClose, flushed, closeOut, sinkReady,
                    inbound, sent, clientClosed, peerClosed, owed, replyOut, gaveUp, hook, timer,
                    ka, ticks, pingUnsent, op>>
 
@@ -137,62 +142,62 @@ Read ==
        /\ CASE m = "close" ->
                 \* Event::CloseReceived -> Answering (Action::Answer):
                 \* nothing more is written, the socket's reply is flushed.
-                /\ phase' = "answering" /\ control' = << >> /\ flushed' = FALSE
-                /\ peerClosed' = TRUE /\ owed' = TRUE /\ pingUnsent' = FALSE
+                /\ phase' = "answering" /\ closeFrame' = "none" /\ control' = << >> /\ flushed' = FALSE
+                /\ peerClosed' = TRUE /\ owed' = TRUE
                 /\ CancelAll
-                /\ UNCHANGED <<closeQueued, closes, afterClose, closeOut, replyOut, gaveUp, ticks>>
+                /\ UNCHANGED <<closes, afterClose, closeOut, replyOut, gaveUp, ticks>>
             [] m = "init" /\ phase = "awaitingInit" ->
                 \* RunHook; the init timer is dropped (PROTOCOL.md).
                 /\ phase' = "initialising" /\ hook' = "pending" /\ timer' = FALSE
-                /\ UNCHANGED <<control, closeQueued, closes, afterClose, flushed, closeOut,
+                /\ UNCHANGED <<control, closeFrame, closes, afterClose, flushed, closeOut,
                                peerClosed, owed, replyOut, gaveUp, ka, ticks, pingUnsent, op>>
             [] m = "ping" ->
                 /\ control' = Append(control, "pong")
-                /\ UNCHANGED <<phase, closeQueued, closes, afterClose, flushed, closeOut, peerClosed,
+                /\ UNCHANGED <<phase, closeFrame, closes, afterClose, flushed, closeOut, peerClosed,
                                owed, replyOut, gaveUp, hook, timer, ka, ticks, pingUnsent, op>>
             [] m = "subscribe" /\ phase = "ready" /\ op /= "running" ->
                 /\ op' = "running"
-                /\ UNCHANGED <<phase, control, closeQueued, closes, afterClose, flushed, closeOut,
+                /\ UNCHANGED <<phase, control, closeFrame, closes, afterClose, flushed, closeOut,
                                peerClosed, owed, replyOut, gaveUp, hook, timer, ka, ticks, pingUnsent>>
             [] m = "complete" /\ phase = "ready" /\ op = "running" ->
                 \* Action::Cancel: removed and dropped synchronously.
                 /\ op' = "cancelled"
-                /\ UNCHANGED <<phase, control, closeQueued, closes, afterClose, flushed, closeOut,
+                /\ UNCHANGED <<phase, control, closeFrame, closes, afterClose, flushed, closeOut,
                                peerClosed, owed, replyOut, gaveUp, hook, timer, ka, ticks, pingUnsent>>
             [] m \in {"pong", "complete"} ->
-                UNCHANGED <<phase, control, closeQueued, closes, afterClose, flushed, closeOut,
+                UNCHANGED <<phase, control, closeFrame, closes, afterClose, flushed, closeOut,
                             peerClosed, owed, replyOut, gaveUp, hook, timer, ka, ticks, pingUnsent, op>>
             [] OTHER ->
                 \* invalid (4400), init again (4429), subscribe before the
                 \* ack (4401) or with an active id (4409).
                 /\ BeginClose
                 /\ UNCHANGED <<control, closes, afterClose, flushed, closeOut, peerClosed, owed,
-                               replyOut, gaveUp, ticks, pingUnsent>>
+                               replyOut, gaveUp, ticks>>
     /\ UNCHANGED Env
 
 \* End of stream (or a read error): Event::PeerClosed, Action::Release.
 ReadEnd ==
     /\ Open /\ Len(control) < Limit /\ inbound = << >> /\ gone
-    /\ phase' = "closed" /\ CancelAll
-    /\ UNCHANGED <<control, closeQueued, closes, afterClose, flushed, closeOut, inbound, peerClosed,
-                   owed, replyOut, gaveUp, ticks, pingUnsent>>
+    /\ phase' = "closed" /\ closeFrame' = "none" /\ CancelAll
+    /\ UNCHANGED <<control, closes, afterClose, flushed, closeOut, inbound, peerClosed,
+                   owed, replyOut, gaveUp, ticks>>
     /\ UNCHANGED Env
 
 InitTimeout ==
     /\ phase = "awaitingInit" /\ timer
     /\ BeginClose
     /\ UNCHANGED <<control, closes, afterClose, flushed, closeOut, inbound, peerClosed, owed,
-                   replyOut, gaveUp, ticks, pingUnsent>>
+                   replyOut, gaveUp, ticks>>
     /\ UNCHANGED Env
 
 HookDone(accepted) ==
     /\ phase = "initialising" /\ hook = "pending"
     /\ IF accepted
        THEN /\ phase' = "ready" /\ control' = Append(control, "ack") /\ ka' = TRUE /\ hook' = "none"
-            /\ UNCHANGED <<closeQueued, timer, op>>
+            /\ UNCHANGED <<closeFrame, timer, pingUnsent, op>>
        ELSE /\ BeginClose /\ UNCHANGED control
     /\ UNCHANGED <<closes, afterClose, flushed, closeOut, inbound, peerClosed, owed, replyOut,
-                   gaveUp, ticks, pingUnsent>>
+                   gaveUp, ticks>>
     /\ UNCHANGED Env
 
 \* Event::KeepAlive { ping_unsent }: no second ping while one is unsent.
@@ -201,7 +206,7 @@ KeepAlive ==
     /\ ticks' = ticks + 1
     /\ IF pingUnsent THEN UNCHANGED <<control, pingUnsent>>
        ELSE /\ control' = Append(control, "ping") /\ pingUnsent' = TRUE
-    /\ UNCHANGED <<phase, closeQueued, closes, afterClose, flushed, closeOut, inbound, peerClosed,
+    /\ UNCHANGED <<phase, closeFrame, closes, afterClose, flushed, closeOut, inbound, peerClosed,
                    owed, replyOut, gaveUp, hook, timer, ka, op>>
     /\ UNCHANGED Env
 
@@ -212,17 +217,17 @@ Write ==
     /\ sinkReady /\ ~gone
     /\ \/ /\ control /= << >>
           /\ control' = Tail(control)
-          /\ pingUnsent' = IF Head(control) = "ping" THEN FALSE ELSE pingUnsent
+          /\ pingUnsent' = IF phase = "ready" /\ Head(control) = "ping" THEN FALSE ELSE pingUnsent
           /\ afterClose' = (afterClose \/ closes > 0)
           /\ flushed' = FALSE
-          /\ UNCHANGED <<closeQueued, closes, op>>
+          /\ UNCHANGED <<closeFrame, closes, op>>
        \/ /\ control = << >> /\ phase = "ready" /\ op = "running"
           /\ \E f \in {"next", "last"} :
                op' = IF f = "last" THEN "done" ELSE "running"
           /\ afterClose' = (afterClose \/ closes > 0) /\ flushed' = FALSE
-          /\ UNCHANGED <<control, pingUnsent, closeQueued, closes>>
-       \/ /\ control = << >> /\ phase = "closing" /\ closeQueued
-          /\ closeQueued' = FALSE /\ closes' = closes + 1 /\ flushed' = FALSE
+          /\ UNCHANGED <<control, pingUnsent, closeFrame, closes>>
+       \/ /\ control = << >> /\ phase = "closing" /\ closeFrame = "queued"
+          /\ closeFrame' = "flushing" /\ closes' = closes + 1 /\ flushed' = FALSE
           /\ afterClose' = (afterClose \/ closes > 0)
           /\ UNCHANGED <<control, pingUnsent, op>>
     /\ UNCHANGED <<phase, closeOut, inbound, peerClosed, owed, replyOut, gaveUp, hook, timer, ka, ticks>>
@@ -235,9 +240,11 @@ Flush ==
     /\ ~flushed /\ sinkReady /\ ~gone /\ phase \in {"awaitingInit", "initialising", "ready", "closing", "answering"}
     /\ flushed' = TRUE
     /\ replyOut' = (replyOut \/ owed) /\ owed' = FALSE
-    /\ closeOut' = (closeOut \/ closes > 0)
-    /\ phase' = IF phase = "answering" \/ (phase = "closing" /\ closes > 0) THEN "closed" ELSE phase
-    /\ UNCHANGED <<control, closeQueued, closes, afterClose, inbound, peerClosed, gaveUp, hook,
+    /\ closeOut' = (closeOut \/ (phase = "closing" /\ closeFrame = "flushing"))
+    /\ IF phase = "answering" \/ (phase = "closing" /\ closeFrame = "flushing")
+       THEN /\ phase' = "closed" /\ closeFrame' = "none"
+       ELSE UNCHANGED <<phase, closeFrame>>
+    /\ UNCHANGED <<control, closes, afterClose, inbound, peerClosed, gaveUp, hook,
                    timer, ka, ticks, pingUnsent, op>>
     /\ UNCHANGED Env
 
@@ -249,16 +256,16 @@ WriteFails ==
     /\ gone
     /\ \/ phase \in {"closing", "answering"}
        \/ Open /\ (control /= << >> \/ (phase = "ready" /\ op = "running") \/ ~flushed)
-    /\ phase' = "closed"
-    /\ IF Open THEN CancelAll ELSE UNCHANGED <<op, hook, timer, ka>>
-    /\ UNCHANGED <<control, closeQueued, closes, afterClose, flushed, closeOut, inbound, peerClosed,
-                   owed, replyOut, gaveUp, ticks, pingUnsent>>
+    /\ phase' = "closed" /\ closeFrame' = "none"
+    /\ IF Open THEN CancelAll ELSE UNCHANGED <<op, hook, timer, ka, pingUnsent>>
+    /\ UNCHANGED <<control, closes, afterClose, flushed, closeOut, inbound, peerClosed,
+                   owed, replyOut, gaveUp, ticks>>
     /\ UNCHANGED Env
 
 CloseTimeout ==
     /\ phase \in {"closing", "answering"}
-    /\ phase' = "closed" /\ gaveUp' = TRUE
-    /\ UNCHANGED <<control, closeQueued, closes, afterClose, flushed, closeOut, inbound, peerClosed,
+    /\ phase' = "closed" /\ closeFrame' = "none" /\ gaveUp' = TRUE
+    /\ UNCHANGED <<control, closes, afterClose, flushed, closeOut, inbound, peerClosed,
                    owed, replyOut, hook, timer, ka, ticks, pingUnsent, op>>
     /\ UNCHANGED Env
 
@@ -277,6 +284,13 @@ Spec == Init /\ [][Next]_vars
 -----------------------------------------------------------------------------
 CloseOnce == closes <= 1 /\ ~afterClose
 ControlBounded == Len(control) <= Limit + 2
+StateConsistent ==
+    /\ (closeFrame /= "none") <=> (phase = "closing")
+    /\ (hook = "pending") => (phase = "initialising")
+    /\ timer => (phase = "awaitingInit")
+    /\ ka => (phase = "ready")
+    /\ pingUnsent => (phase = "ready" /\ ka)
+    /\ (op = "running") => (phase = "ready")
 PeerCloseAnswered ==
     (phase = "closed" /\ peerClosed /\ ~gone /\ ~gaveUp) => (replyOut \/ closeOut)
 ClosingEnds == phase \in {"closing", "answering"} ~> phase = "closed"
