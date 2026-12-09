@@ -186,7 +186,6 @@ struct GraphQLConfig {
     sse: bool,
     #[cfg(feature = "sse")]
     sse_keep_alive: Option<std::time::Duration>,
-    #[cfg(feature = "sse")]
     shutdown: Option<crate::Shutdown>,
 }
 
@@ -203,13 +202,13 @@ impl fmt::Debug for GraphQL {
         s.field("server", &c.server)
             .field("body_limit", &c.body_limit)
             .field("context", &c.context.is_some())
-            .field("multipart", &c.multipart);
+            .field("multipart", &c.multipart)
+            .field("shutdown", &c.shutdown.is_some());
         #[cfg(feature = "graphiql")]
         s.field("graphiql", &c.graphiql);
         #[cfg(feature = "sse")]
         s.field("sse", &c.sse)
-            .field("sse_keep_alive", &c.sse_keep_alive)
-            .field("shutdown", &c.shutdown.is_some());
+            .field("sse_keep_alive", &c.sse_keep_alive);
         s.finish()
     }
 }
@@ -230,7 +229,6 @@ impl GraphQL {
                 sse: true,
                 #[cfg(feature = "sse")]
                 sse_keep_alive: Some(DEFAULT_SSE_KEEP_ALIVE),
-                #[cfg(feature = "sse")]
                 shutdown: None,
             }),
         }
@@ -353,12 +351,11 @@ impl GraphQL {
         self.with(|c| c.sse_keep_alive = interval.filter(|d| !d.is_zero()))
     }
 
-    /// End every event stream with a `complete` event, and every
-    /// `multipart/mixed` response with its close delimiter, when `shutdown`
-    /// is triggered (one opened afterwards ends at once), so that
+    /// End every event stream (feature `sse`) with a `complete` event, and
+    /// every `multipart/mixed` response with its close delimiter, when
+    /// `shutdown` is triggered (one opened afterwards ends at once), so that
     /// `axum::serve`'s graceful shutdown, which waits for in-flight
     /// responses, finishes; see [`crate::Shutdown`].
-    #[cfg(feature = "sse")]
     #[must_use]
     pub fn shutdown(self, shutdown: crate::Shutdown) -> Self {
         self.with(|c| c.shutdown = Some(shutdown))
@@ -539,11 +536,9 @@ impl GraphQL {
                 };
                 match result {
                     Ok(stream) => match stage.on(Event::Streamed) {
-                        Stage::Done(Reply::Multipart) => crate::multipart::response(
-                            stream,
-                            #[cfg(feature = "sse")]
-                            self.config.shutdown.as_ref(),
-                        ),
+                        Stage::Done(Reply::Multipart) => {
+                            crate::multipart::response(stream, self.config.shutdown.as_ref())
+                        }
                         stage => unreachable!("after executing: {stage:?}"),
                     },
                     // A request error has no payloads: one GraphQL response.

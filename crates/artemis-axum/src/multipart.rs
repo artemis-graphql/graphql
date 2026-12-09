@@ -31,7 +31,7 @@
 //! `CRLF` is sent". The RFC defines no keep-alive part and no `Accept`
 //! parameter (`deferSpec=20220824` is Apollo Client's).
 //!
-//! A `Shutdown` given to the service (feature `sse`) closes an open
+//! A [`crate::Shutdown`] given to the service closes an open
 //! multipart response like its stream ending would (the close delimiter),
 //! dropping its pending work, so that a graceful shutdown waiting for
 //! in-flight responses finishes (`spec/MultipartBody.tla`, `ShutdownEnds`).
@@ -43,7 +43,6 @@
 //! work at once.
 
 use std::convert::Infallible;
-#[cfg(feature = "sse")]
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
@@ -90,8 +89,7 @@ pub(crate) enum PartEvent {
     Ended,
     /// The body was dropped.
     Dropped,
-    /// The server's `Shutdown` was triggered (feature `sse`).
-    #[cfg_attr(not(feature = "sse"), allow(dead_code))]
+    /// The server's [`crate::Shutdown`] was triggered.
     Shutdown,
 }
 
@@ -161,7 +159,6 @@ struct MultipartBody {
     parts_emitted: u8,
     frame_hint: u32,
     stream: ResponseStream,
-    #[cfg(feature = "sse")]
     shutdown: Option<Box<crate::shutdown::ShutdownWait>>,
     buf: BytesMut,
 }
@@ -184,10 +181,7 @@ impl MultipartBody {
             }),
             PartWrite::Close => {
                 self.stream = ResponseStream::finished();
-                #[cfg(feature = "sse")]
-                {
-                    self.shutdown = None;
-                }
+                self.shutdown = None;
                 self.buf = BytesMut::new();
                 Some(Bytes::from_static(CLOSE))
             }
@@ -226,7 +220,6 @@ impl http_body::Body for MultipartBody {
         }
         // The shutdown signal first, as the event stream does: a response
         // whose work never finishes still ends.
-        #[cfg(feature = "sse")]
         if this
             .shutdown
             .as_mut()
@@ -258,16 +251,12 @@ impl Drop for MultipartBody {
 
 /// The `200 multipart/mixed` response for `stream`, closed early by
 /// `shutdown`.
-pub(crate) fn response(
-    stream: ResponseStream,
-    #[cfg(feature = "sse")] shutdown: Option<&crate::Shutdown>,
-) -> Response {
+pub(crate) fn response(stream: ResponseStream, shutdown: Option<&crate::Shutdown>) -> Response {
     let body = MultipartBody {
         stage: PartStage::Streaming,
         parts_emitted: 0,
         frame_hint: 0,
         stream,
-        #[cfg(feature = "sse")]
         shutdown: shutdown.map(|s| Box::new(s.wait())),
         buf: BytesMut::new(),
     };
@@ -280,4 +269,46 @@ pub(crate) fn response(
     );
     *response.headers_mut() = headers;
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Pins every pair of the 3 × 4 `(PartStage, PartEvent)` transition table
+    /// to `spec/MultipartBody.tla`.
+    #[test]
+    fn transition_table_is_pinned() {
+        let stages = [PartStage::Streaming, PartStage::Done, PartStage::Aborted];
+        let events = [
+            PartEvent::Payload,
+            PartEvent::Ended,
+            PartEvent::Shutdown,
+            PartEvent::Dropped,
+        ];
+        for stage in stages {
+            for event in events {
+                let expected = match (stage, event) {
+                    (PartStage::Streaming, PartEvent::Payload) => {
+                        Some((PartStage::Streaming, PartWrite::Part))
+                    }
+                    (PartStage::Streaming, PartEvent::Ended | PartEvent::Shutdown) => {
+                        Some((PartStage::Done, PartWrite::Close))
+                    }
+                    (PartStage::Streaming, PartEvent::Dropped) => {
+                        Some((PartStage::Aborted, PartWrite::Nothing))
+                    }
+                    (PartStage::Done, PartEvent::Dropped) => {
+                        Some((PartStage::Done, PartWrite::Nothing))
+                    }
+                    _ => None,
+                };
+                assert_eq!(
+                    part_transition(stage, event),
+                    expected,
+                    "mismatch for ({stage:?}, {event:?})"
+                );
+            }
+        }
+    }
 }
