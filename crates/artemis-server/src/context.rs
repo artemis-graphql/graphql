@@ -966,7 +966,7 @@ impl<'a> Ctx<'a> {
     /// an async block). Loads it queues are dispatched by the executor once
     /// the current level of resolvers has yielded.
     ///
-    /// Only the loaders of the request's own registry are dispatched: a
+    /// Only the loaders of the request's own scope are dispatched: a
     /// `DataLoader` reached any other way (injected as application or
     /// request data, kept from another request, or used by a spawned task
     /// after this request finished) is not, and its loads wait until

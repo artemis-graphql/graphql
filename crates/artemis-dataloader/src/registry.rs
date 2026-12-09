@@ -1,12 +1,10 @@
-//! Request-scoped [`LoaderRegistry`] for managing heterogeneous [`DataLoader`]s.
+//! Standalone request-scoped [`LoaderRegistry`] for managing heterogeneous [`DataLoader`]s.
 
 use std::any::{Any, TypeId};
-use std::future::Future;
-use std::pin::Pin;
 
 use crate::hash::FastHashMap;
-use crate::join::{BoxedDispatchFuture, INLINE_JOIN_CAP, JoinAllSum};
-use crate::loader::{BatchLoader, DataLoader, Dispatchable};
+use crate::join::{INLINE_JOIN_CAP, JoinAllSum};
+use crate::loader::{BatchLoader, DataLoader, DispatchFuture, Dispatchable};
 
 /// Registries with at most this many loaders scan `loaders` linearly instead of
 /// allocating hash maps for `by_type` / `by_name`.
@@ -14,6 +12,7 @@ const SMALL_REGISTRY_LIMIT: usize = 8;
 
 trait RegisteredLoader: Dispatchable + Any + Send + Sync {
     fn as_any(&self) -> &dyn Any;
+    fn clear_all(&self);
 }
 
 impl<L> RegisteredLoader for DataLoader<L>
@@ -22,6 +21,10 @@ where
 {
     fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    fn clear_all(&self) {
+        DataLoader::clear_all(self);
     }
 }
 
@@ -38,12 +41,12 @@ struct RegistryEntry {
     loader: Box<dyn RegisteredLoader>,
 }
 
-/// A request-scoped registry of heterogeneous [`DataLoader`] instances.
+/// A standalone request-scoped registry of heterogeneous [`DataLoader`] instances.
 ///
 /// Loaders are registered once when constructing the request context (either by
-/// their concrete loader type `L` or by a string name) and then looked up lock-free
-/// via `&self` during execution. Calling [`LoaderRegistry::dispatch_all`] dispatches
-/// every loader with pending keys concurrently.
+/// their concrete [`BatchLoader`] type `L` or by a string name) and then looked
+/// up lock-free via `&self` during execution. Calling [`LoaderRegistry::dispatch_all`]
+/// dispatches every loader with pending keys concurrently.
 #[derive(Default)]
 pub struct LoaderRegistry {
     loaders: Vec<RegistryEntry>,
@@ -57,8 +60,8 @@ pub struct LoaderRegistry {
 impl std::fmt::Debug for LoaderRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LoaderRegistry")
-            .field("loader_count", &self.loaders.len())
-            .field("pending_count", &self.pending_count())
+            .field("len", &self.loaders.len())
+            .field("pending_len", &self.pending_len())
             .finish_non_exhaustive()
     }
 }
@@ -86,10 +89,10 @@ impl LoaderRegistry {
         }
     }
 
-    /// Register a [`DataLoader`] keyed by its concrete loader type `L`.
+    /// Register a [`DataLoader`] keyed by its concrete [`BatchLoader`] type `L`.
     ///
-    /// If a loader of the same type `L` was previously registered by type, it is
-    /// replaced.
+    /// If a loader for the same [`BatchLoader`] type `L` was previously registered
+    /// by type, it is replaced.
     /// If the replaced loader was its last handle, keys still queued on it are
     /// aborted (see [`DataLoader`]).
     pub fn register<L>(&mut self, loader: DataLoader<L>) -> &mut Self
@@ -128,7 +131,7 @@ impl LoaderRegistry {
     }
 
     /// Builder-style variant of [`LoaderRegistry::register`].
-    pub fn with<L>(mut self, loader: DataLoader<L>) -> Self
+    pub fn loader<L>(mut self, loader: DataLoader<L>) -> Self
     where
         L: BatchLoader + 'static,
     {
@@ -137,7 +140,7 @@ impl LoaderRegistry {
     }
 
     /// Register a [`DataLoader`] under a string name (useful when registering
-    /// multiple loaders sharing the same loader type `L`).
+    /// multiple loaders sharing the same [`BatchLoader`] type `L`).
     ///
     /// If a loader with the same name was previously registered, it is replaced.
     /// If the replaced loader was its last handle, keys still queued on it are
@@ -178,7 +181,7 @@ impl LoaderRegistry {
     }
 
     /// Builder-style variant of [`LoaderRegistry::register_named`].
-    pub fn with_named<L>(mut self, name: impl Into<String>, loader: DataLoader<L>) -> Self
+    pub fn loader_named<L>(mut self, name: impl Into<String>, loader: DataLoader<L>) -> Self
     where
         L: BatchLoader + 'static,
     {
@@ -186,7 +189,7 @@ impl LoaderRegistry {
         self
     }
 
-    /// Look up a loader registered by type `L`.
+    /// Look up a loader registered by [`BatchLoader`] type `L`.
     #[inline]
     pub fn get<L>(&self) -> Option<&DataLoader<L>>
     where
@@ -208,7 +211,8 @@ impl LoaderRegistry {
 
     /// Look up a loader registered by name, downcasting to `DataLoader<L>`.
     ///
-    /// Returns `None` if no loader is registered under `name` or if the loader type does not match.
+    /// Returns `None` if no loader is registered under `name` or if the
+    /// [`BatchLoader`] type does not match.
     #[inline]
     pub fn get_named<L>(&self, name: &str) -> Option<&DataLoader<L>>
     where
@@ -243,15 +247,16 @@ impl LoaderRegistry {
     }
 
     /// Total number of queued keys across all registered loaders.
-    pub fn pending_count(&self) -> usize {
+    pub fn pending_len(&self) -> usize {
         self.loaders
             .iter()
-            .map(|entry| entry.loader.pending_count())
+            .map(|entry| entry.loader.pending_len())
             .sum()
     }
 
-    /// Clear caches on all registered loaders.
-    pub fn clear_all(&self) {
+    /// Clear caches on all registered loaders without removing any loaders from
+    /// the registry.
+    pub fn clear_caches(&self) {
         for entry in &self.loaders {
             entry.loader.clear_all();
         }
@@ -262,10 +267,10 @@ impl LoaderRegistry {
     /// Pending loaders are dispatched concurrently. Returns the total number of queued keys
     /// dispatched across all loaders in this wave (`0` if nothing was pending).
     pub async fn dispatch_all(&self) -> usize {
-        let mut inline: [Option<BoxedDispatchFuture<'_>>; INLINE_JOIN_CAP] =
+        let mut inline: [Option<DispatchFuture<'_>>; INLINE_JOIN_CAP] =
             [const { None }; INLINE_JOIN_CAP];
         let mut inline_count = 0usize;
-        let mut spilled: Option<Vec<BoxedDispatchFuture<'_>>> = None;
+        let mut spilled: Option<Vec<DispatchFuture<'_>>> = None;
 
         for entry in &self.loaders {
             if entry.loader.has_pending() {
@@ -322,15 +327,11 @@ impl Dispatchable for LoaderRegistry {
         LoaderRegistry::has_pending(self)
     }
 
-    fn pending_count(&self) -> usize {
-        LoaderRegistry::pending_count(self)
+    fn pending_len(&self) -> usize {
+        LoaderRegistry::pending_len(self)
     }
 
-    fn dispatch_boxed(&self) -> Pin<Box<dyn Future<Output = usize> + Send + '_>> {
+    fn dispatch_boxed(&self) -> DispatchFuture<'_> {
         Box::pin(self.dispatch_all())
-    }
-
-    fn clear_all(&self) {
-        LoaderRegistry::clear_all(self);
     }
 }

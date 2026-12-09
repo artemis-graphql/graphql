@@ -339,7 +339,7 @@ impl Server {
 
     /// Execute `request`: a query or a mutation, answered with one response.
     ///
-    /// Each call gets its own request scope: a fresh dataloader registry
+    /// Each call gets its own request scope: fresh per-request [`DataLoader`](artemis_dataloader::DataLoader)s
     /// (so concurrent requests never share caches or batches), the
     /// request's data and extensions, and — when loaders are registered —
     /// the executor's batch dispatcher, which fires one wave of batches
