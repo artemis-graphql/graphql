@@ -656,14 +656,10 @@ impl SseDecoder {
         }
     }
 
-    /// The next complete item, if the buffer holds one.
-    fn next_item(&mut self) -> Result<Option<SseItem>, String> {
-        Ok(self.next_block()?.map(parse_block))
-    }
-
     /// The body ended: nothing may be left (E-1: an event cut off by the
     /// end of the body).
     fn finish(&self) -> Result<(), String> {
+        debug_assert!(self.pos <= self.scanned && self.scanned <= self.buf.len());
         finish_sse(&self.buf[self.pos..])
     }
 }
@@ -719,6 +715,76 @@ pub(crate) fn sse_transition(state: SseState, input: SseInput) -> Result<SseStat
     }
 }
 
+/// Explicit lifecycle of [`SseStream`] across both `next_event()` / `rest()`
+/// and `next_response()` (spec/SseReader.tla).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SseStreamState {
+    /// Body is still open and everything seen so far is valid GraphQL-over-SSE.
+    Open,
+    /// `complete` was read; only the end of the body may follow.
+    Completed,
+    /// Body is still open, and a raw `next_event()` read an item that violates
+    /// GraphQL-over-SSE; retained so a later `next_response()` reports it.
+    ProtocolError(&'static str),
+    /// Body ended cleanly after `complete`: both `next_response` and
+    /// `next_event` are fused and return `None`.
+    Ended,
+    /// Body ended cleanly at an event boundary without a valid GraphQL-over-SSE
+    /// sequence: `next_event` is fused (`None`); `next_response` panics with
+    /// the recorded error.
+    EndedInvalid(&'static str),
+    /// A framing error occurred (non-UTF-8 block or a truncated trailing event).
+    FramingError,
+}
+
+/// One event fed into [`sse_stream_transition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SseStreamEvent {
+    Input(SseInput),
+    FramingError,
+}
+
+/// The only place [`SseStream`]'s state changes.
+#[allow(clippy::match_same_arms)] // one row per transition rule
+pub(crate) fn sse_stream_transition(
+    state: SseStreamState,
+    event: SseStreamEvent,
+) -> SseStreamState {
+    match (state, event) {
+        (_, SseStreamEvent::FramingError) | (SseStreamState::FramingError, _) => {
+            SseStreamState::FramingError
+        }
+        (SseStreamState::Open, SseStreamEvent::Input(input)) => {
+            match sse_transition(SseState::Open, input) {
+                Ok(SseState::Open) => SseStreamState::Open,
+                Ok(SseState::Completed) => SseStreamState::Completed,
+                Ok(SseState::Ended) => SseStreamState::Ended,
+                Err(e) if input == SseInput::End => SseStreamState::EndedInvalid(e),
+                Err(e) => SseStreamState::ProtocolError(e),
+            }
+        }
+        (SseStreamState::Completed, SseStreamEvent::Input(input)) => {
+            match sse_transition(SseState::Completed, input) {
+                Ok(SseState::Ended) => SseStreamState::Ended,
+                Ok(SseState::Open) => SseStreamState::Open,
+                Ok(SseState::Completed) => SseStreamState::Completed,
+                Err(e) if input == SseInput::End => SseStreamState::EndedInvalid(e),
+                Err(e) => SseStreamState::ProtocolError(e),
+            }
+        }
+        (SseStreamState::ProtocolError(e), SseStreamEvent::Input(SseInput::End)) => {
+            SseStreamState::EndedInvalid(e)
+        }
+        (SseStreamState::ProtocolError(e), SseStreamEvent::Input(_)) => {
+            SseStreamState::ProtocolError(e)
+        }
+        (SseStreamState::Ended, SseStreamEvent::Input(_)) => SseStreamState::Ended,
+        (SseStreamState::EndedInvalid(e), SseStreamEvent::Input(_)) => {
+            SseStreamState::EndedInvalid(e)
+        }
+    }
+}
+
 /// Parse one block (up to and including its blank line) without allocating
 /// when there is at most one `data:` line.
 fn parse_block_ref(raw: &str) -> SseItemRef<'_> {
@@ -763,14 +829,15 @@ pub struct SseStream {
     headers: HeaderMap,
     body: Body,
     decoder: SseDecoder,
-    /// The GraphQL-over-SSE state, for `next_response`.
-    state: SseState,
+    /// The explicit stream lifecycle shared by `next_event` and `next_response`.
+    state: SseStreamState,
 }
 
 impl fmt::Debug for SseStream {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SseStream")
             .field("status", &self.status)
+            .field("state", &self.state)
             .finish_non_exhaustive()
     }
 }
@@ -783,7 +850,7 @@ impl SseStream {
             headers: parts.headers,
             body,
             decoder: SseDecoder::default(),
-            state: SseState::Open,
+            state: SseStreamState::Open,
         }
     }
 
@@ -799,16 +866,38 @@ impl SseStream {
 
     /// The next item, or `None` once the body ends.
     async fn next_item(&mut self) -> Option<SseItem> {
+        match self.state {
+            SseStreamState::Ended | SseStreamState::EndedInvalid(_) => return None,
+            SseStreamState::FramingError => {
+                panic!(
+                    "event stream already failed framing ({} event stream)",
+                    self.status
+                );
+            }
+            SseStreamState::Open | SseStreamState::Completed | SseStreamState::ProtocolError(_) => {
+            }
+        }
         loop {
-            match self.decoder.next_item() {
-                Ok(Some(item)) => return Some(item),
+            match self.decoder.next_block() {
+                Ok(Some(block)) => {
+                    let item = parse_block_ref(block);
+                    let input = SseInput::of_ref(&item);
+                    self.state = sse_stream_transition(self.state, SseStreamEvent::Input(input));
+                    return Some(item.into_owned());
+                }
                 Ok(None) => {}
-                Err(e) => panic!("{e} ({} event stream)", self.status),
+                Err(e) => {
+                    self.state = sse_stream_transition(self.state, SseStreamEvent::FramingError);
+                    panic!("{e} ({} event stream)", self.status);
+                }
             }
             let Some(frame) = self.body.frame().await else {
                 if let Err(e) = self.decoder.finish() {
+                    self.state = sse_stream_transition(self.state, SseStreamEvent::FramingError);
                     panic!("{e} ({} event stream)", self.status);
                 }
+                self.state =
+                    sse_stream_transition(self.state, SseStreamEvent::Input(SseInput::End));
                 return None;
             };
             if let Ok(data) = frame.expect("reading the event stream").into_data() {
@@ -832,8 +921,8 @@ impl SseStream {
         }
     }
 
-    /// The next GraphQL response (`next` event), or `None` at `complete`
-    /// (and at the end of the body after it).
+    /// The next GraphQL response (`next` event), or `None` once `complete`
+    /// and the end of the body have been read (fused thereafter).
     ///
     /// # Panics
     ///
@@ -841,51 +930,87 @@ impl SseStream {
     /// response is not an event stream), on anything after `complete`, on
     /// another event, or on data that is not a GraphQL response.
     pub async fn next_response(&mut self) -> Option<TestResponse> {
+        match self.state {
+            SseStreamState::Ended => return None,
+            SseStreamState::ProtocolError(e) | SseStreamState::EndedInvalid(e) => {
+                panic!("{e}: {} event stream", self.status);
+            }
+            SseStreamState::FramingError => {
+                panic!(
+                    "event stream already failed framing ({} event stream)",
+                    self.status
+                );
+            }
+            SseStreamState::Open | SseStreamState::Completed => {}
+        }
         loop {
             match self.decoder.next_block() {
                 Ok(Some(block)) => {
                     let item = parse_block_ref(block);
                     let input = SseInput::of_ref(&item);
-                    self.state = match sse_transition(self.state, input) {
-                        Ok(state) => state,
-                        Err(e) => {
-                            let owned = Some(item.into_owned());
-                            panic!("{e}: {} event stream, got {owned:?}", self.status);
-                        }
-                    };
-                    match (input, item) {
-                        (SseInput::Next, SseItemRef::Event { event, data }) => {
-                            match response_from_json(&data) {
-                                Ok(r) => return Some(TestResponse::new(r)),
-                                Err(e) => {
-                                    let ev = SseEvent {
-                                        event: event.map(str::to_owned),
-                                        data: data.into_owned(),
-                                    };
-                                    panic!("event data is not a GraphQL response ({e}): {ev:?}");
+                    self.state = sse_stream_transition(self.state, SseStreamEvent::Input(input));
+                    match self.state {
+                        SseStreamState::Open => {
+                            if let (SseInput::Next, SseItemRef::Event { event, data }) =
+                                (input, item)
+                            {
+                                match response_from_json(&data) {
+                                    Ok(r) => return Some(TestResponse::new(r)),
+                                    Err(e) => {
+                                        let ev = SseEvent {
+                                            event: event.map(str::to_owned),
+                                            data: data.into_owned(),
+                                        };
+                                        panic!(
+                                            "event data is not a GraphQL response ({e}): {ev:?}"
+                                        );
+                                    }
                                 }
                             }
                         }
-                        (SseInput::Complete, _) => return None,
-                        _ => {}
+                        // Drain to EOF after `complete` so trailing events,
+                        // comments, or truncated frames are reported instead
+                        // of silently accepted (spec/SseReader.tla).
+                        SseStreamState::Completed => {}
+                        SseStreamState::ProtocolError(e) | SseStreamState::EndedInvalid(e) => {
+                            let owned = Some(item.into_owned());
+                            panic!("{e}: {} event stream, got {owned:?}", self.status);
+                        }
+                        SseStreamState::Ended => return None,
+                        SseStreamState::FramingError => {
+                            panic!(
+                                "event stream already failed framing ({} event stream)",
+                                self.status
+                            );
+                        }
                     }
                     continue;
                 }
                 Ok(None) => {}
-                Err(e) => panic!("{e} ({} event stream)", self.status),
+                Err(e) => {
+                    self.state = sse_stream_transition(self.state, SseStreamEvent::FramingError);
+                    panic!("{e} ({} event stream)", self.status);
+                }
             }
             let Some(frame) = self.body.frame().await else {
                 if let Err(e) = self.decoder.finish() {
+                    self.state = sse_stream_transition(self.state, SseStreamEvent::FramingError);
                     panic!("{e} ({} event stream)", self.status);
                 }
-                self.state = match sse_transition(self.state, SseInput::End) {
-                    Ok(state) => state,
-                    Err(e) => {
+                self.state =
+                    sse_stream_transition(self.state, SseStreamEvent::Input(SseInput::End));
+                match self.state {
+                    SseStreamState::Ended => return None,
+                    SseStreamState::EndedInvalid(e) | SseStreamState::ProtocolError(e) => {
                         let none: Option<SseItem> = None;
                         panic!("{e}: {} event stream, got {none:?}", self.status);
                     }
-                };
-                return None;
+                    SseStreamState::Open
+                    | SseStreamState::Completed
+                    | SseStreamState::FramingError => {
+                        unreachable!("End always leaves Open/Completed in Ended or EndedInvalid")
+                    }
+                }
             };
             if let Ok(data) = frame.expect("reading the event stream").into_data() {
                 self.decoder.push(&data);
@@ -977,4 +1102,158 @@ fn percent_encode(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Table-driven conformance test pinning `sse_transition` to `spec/SseReader.tla`
+    /// (`Step` with `Fixes = TRUE`) across every `(SseState, SseInput)` pair (3 x 5 = 15).
+    #[test]
+    fn sse_transition_agrees_with_the_model_on_every_pair() {
+        use SseInput::{Comment, Complete, End, Next, Other};
+        use SseState::{Completed, Ended, Open};
+
+        let cases: &[(SseState, SseInput, Option<SseState>)] = &[
+            (Open, Comment, Some(Open)),
+            (Open, Next, Some(Open)),
+            (Open, Complete, Some(Completed)),
+            (Open, Other, None),
+            (Open, End, None),
+            (Completed, Comment, None),
+            (Completed, Next, None),
+            (Completed, Complete, None),
+            (Completed, Other, None),
+            (Completed, End, Some(Ended)),
+            (Ended, Comment, None),
+            (Ended, Next, None),
+            (Ended, Complete, None),
+            (Ended, Other, None),
+            (Ended, End, None),
+        ];
+
+        assert_eq!(cases.len(), 15);
+        for &(state, input, expected) in cases {
+            assert_eq!(
+                sse_transition(state, input).ok(),
+                expected,
+                "sse_transition({state:?}, {input:?})"
+            );
+        }
+    }
+
+    /// Table-driven conformance test pinning `sse_stream_transition` to
+    /// `spec/SseStream.tla` (`Transition`) across every `(SseStreamState, SseStreamEvent)`
+    /// pair (6 x 6 = 36).
+    #[test]
+    #[allow(clippy::match_same_arms)] // mirrors spec/SseStream.tla row for row
+    fn sse_stream_transition_agrees_with_the_model_on_every_pair() {
+        use SseInput::{Comment, Complete, End, Next, Other};
+        use SseStreamEvent::{FramingError as EvFraming, Input};
+        use SseStreamState::{Completed, Ended, EndedInvalid, FramingError, Open, ProtocolError};
+
+        let states = [
+            Open,
+            Completed,
+            ProtocolError("prior"),
+            Ended,
+            EndedInvalid("prior"),
+            FramingError,
+        ];
+        let events = [
+            Input(Comment),
+            Input(Next),
+            Input(Complete),
+            Input(Other),
+            Input(End),
+            EvFraming,
+        ];
+
+        let mut checked = 0usize;
+        for state in states {
+            for event in events {
+                let got = sse_stream_transition(state, event);
+                let expected = match (state, event) {
+                    (_, EvFraming) | (FramingError, _) => FramingError,
+                    (Open, Input(Comment | Next)) => Open,
+                    (Open, Input(Complete)) => Completed,
+                    (Open, Input(Other)) => {
+                        ProtocolError("an event that is neither `next` nor `complete`")
+                    }
+                    (Open, Input(End)) => EndedInvalid("the body ended without `complete`"),
+                    (Completed, Input(End)) => Ended,
+                    (Completed, Input(Comment | Next | Complete | Other)) => {
+                        ProtocolError("something after `complete`")
+                    }
+                    (ProtocolError(e), Input(End)) => EndedInvalid(e),
+                    (ProtocolError(e), Input(Comment | Next | Complete | Other)) => {
+                        ProtocolError(e)
+                    }
+                    (Ended, Input(_)) => Ended,
+                    (EndedInvalid(e), Input(_)) => EndedInvalid(e),
+                };
+                assert_eq!(got, expected, "sse_stream_transition({state:?}, {event:?})");
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 36);
+    }
+
+    /// Verify `SseDecoder` maintains `0 <= pos <= scanned <= buf.len()` across
+    /// split delimiters, compaction at >= 4096 bytes, and non-UTF-8 block errors.
+    #[test]
+    fn sse_decoder_cursor_invariants() {
+        let mut dec = SseDecoder::default();
+        let assert_invariants = |d: &SseDecoder| {
+            assert!(
+                d.pos <= d.scanned && d.scanned <= d.buf.len(),
+                "cursor invariant violated: pos={}, scanned={}, len={}",
+                d.pos,
+                d.scanned,
+                d.buf.len()
+            );
+        };
+        assert_invariants(&dec);
+
+        // Split `\n\n` across two pushes.
+        dec.push(b"event: next\ndata: 1\n");
+        assert_eq!(dec.next_block().unwrap(), None);
+        assert_invariants(&dec);
+        dec.push(b"\n");
+        assert_eq!(dec.next_block().unwrap(), Some("event: next\ndata: 1\n\n"));
+        assert_invariants(&dec);
+
+        // Push a large payload plus trailing partial bytes to trigger the
+        // `pos >= 4096 && pos * 2 >= buf.len()` compaction branch.
+        let big = format!(
+            "event: next\ndata: {}\n\nevent: next\ndata: ",
+            "x".repeat(4100)
+        );
+        dec.push(big.as_bytes());
+        assert!(dec.next_block().unwrap().is_some());
+        assert_invariants(&dec);
+        assert_eq!(dec.next_block().unwrap(), None);
+        assert_invariants(&dec);
+        assert!(dec.pos >= 4096);
+        dec.push(b"tail\n\n");
+        assert_invariants(&dec);
+        assert_eq!(dec.pos, 0, "buffer should have compacted");
+        assert_eq!(
+            dec.next_block().unwrap(),
+            Some("event: next\ndata: tail\n\n")
+        );
+        assert_invariants(&dec);
+
+        // Invalid UTF-8 block advances `pos` and keeps `scanned == pos`.
+        dec.push(b"data: \xFF\xFE\n\nevent: complete\ndata:\n\n");
+        assert!(dec.next_block().is_err());
+        assert_invariants(&dec);
+        assert_eq!(
+            dec.next_block().unwrap(),
+            Some("event: complete\ndata:\n\n")
+        );
+        assert_invariants(&dec);
+        assert!(dec.finish().is_ok());
+    }
 }
