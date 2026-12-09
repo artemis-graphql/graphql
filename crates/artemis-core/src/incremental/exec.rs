@@ -45,6 +45,7 @@ use crate::instrumentation::{
 use crate::local_context::{LocalContext, LocalContextTree, ResolvedListBuilder, ResolvedValue};
 use crate::map::OrderedMap;
 use crate::resolver::{BoxFuture, RequestData, ResolveContext, ResolveFuture, ResolverRegistry};
+use crate::timeout::Cancellation;
 use crate::types::{FieldDef, ObjectType, Schema, TypeDef, TypeRef};
 use crate::value::Value;
 
@@ -592,6 +593,7 @@ impl<'a> Unit<'a> {
                     ExecutionId::next()
                 },
                 errors: ErrorSink::new(op.source),
+                cancellation: op.data.get::<Cancellation>(),
             },
             records: Mutex::new(Vec::new()),
         }
@@ -850,6 +852,7 @@ pub(crate) fn start_group_step<'a>(
             has_field_wrappers: false,
             execution_id: ExecutionId::NONE,
             errors: ErrorSink::new(op.source),
+            cancellation: op.data.get::<Cancellation>(),
         };
         let mut entries: Vec<(String, Value)> = Vec::with_capacity(record.fields.len());
         let mut bubbled = false;
@@ -1599,6 +1602,7 @@ pub(crate) fn start_stream_batch<'a>(
             has_field_wrappers: false,
             execution_id: ExecutionId::NONE,
             errors: ErrorSink::new(op.source),
+            cancellation: op.data.get::<Cancellation>(),
         };
         let done = match complete_stream_items_step(
             &ctx,
@@ -1721,6 +1725,7 @@ async fn run_stream_batch_compiled_uninstrumented<'a>(
         has_field_wrappers: false,
         execution_id: ExecutionId::NONE,
         errors: ErrorSink::new(op.source),
+        cancellation: op.data.get::<Cancellation>(),
     };
     let plan = record
         .item_plan

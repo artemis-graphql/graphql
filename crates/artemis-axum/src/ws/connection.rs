@@ -1392,13 +1392,21 @@ where
 /// Subscribe `request` (after the context hook): a persisted request the
 /// server cannot resolve is answered with `PERSISTED_QUERY_NOT_SUPPORTED`, as
 /// over HTTP (`params::unsupported_persisted`).
-fn subscribe(config: &Config, request: Request) -> OpState {
+fn subscribe(config: &Config, mut request: Request) -> OpState {
     if crate::params::unsupported_persisted(&request, &config.server) {
         return OpState::ImmediateError(
             persisted_query_not_supported_response()
                 .errors
                 .into_boxed_slice(),
         );
+    }
+    if request.timer.is_none()
+        && config.server.timer().is_none()
+        && (request.timeout.is_some()
+            || request.deadline.is_some()
+            || config.server.timeout().is_some())
+    {
+        request.timer = crate::timer::transport_timer();
     }
     let server = config.server.clone();
     OpState::Subscribing(Box::pin(async move { server.subscribe(request).await }))

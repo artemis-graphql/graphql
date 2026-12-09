@@ -724,3 +724,45 @@ async fn noop_tracer_skips_field_work_and_exposes_request_trace_context() {
     assert!(noop_resp.is_ok());
     assert!(saw_req_ctx.load(Ordering::SeqCst));
 }
+
+#[tokio::test]
+async fn timeout_marks_request_and_execute_spans_cancelled() {
+    use std::time::Duration;
+
+    let (provider, exporter) = test_tracer();
+    let server = Server::builder()
+        .sdl("type Query { slow: String! }")
+        .timeout(Some(Duration::from_millis(25)))
+        .query("slow", |_| async {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            Ok("never")
+        })
+        .instrumentation(
+            OpenTelemetryInstrumentation::new(provider.tracer("test"))
+                .field_spans(FieldSpans::NonTrivial),
+        )
+        .build()
+        .unwrap();
+
+    let resp = server.execute(Request::new("{ slow }")).await;
+    assert!(artemis_server::is_timeout_response(&resp));
+    provider.force_flush().unwrap();
+
+    let spans = exporter.get_finished_spans().unwrap();
+    let root = spans
+        .iter()
+        .find(|s| s.span_kind == SpanKind::Server)
+        .expect("root request span");
+    let exec = spans
+        .iter()
+        .find(|s| s.name == "graphql.execute")
+        .expect("execute span");
+    let field = spans
+        .iter()
+        .find(|s| s.name == "Query.slow")
+        .expect("field span");
+
+    assert_eq!(attr_bool(root, semconv::GRAPHQL_CANCELLED), Some(true));
+    assert_eq!(attr_bool(exec, semconv::GRAPHQL_CANCELLED), Some(true));
+    assert_eq!(attr_bool(field, semconv::GRAPHQL_CANCELLED), Some(true));
+}

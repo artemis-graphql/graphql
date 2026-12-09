@@ -7,6 +7,7 @@ use std::any::Any;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use artemis_parser as ast;
 
@@ -36,6 +37,9 @@ use crate::resolver::{
     ResolverRegistry, SavedPath, default_type_resolver, resolve_stream_lookup,
 };
 use crate::subscription::EventScope;
+use crate::timeout::{
+    CancelGuard, Cancellation, TimeoutFuture, Timer, request_timeout_response, resolve_timeout,
+};
 use crate::types::{
     EnumType, FieldDef, ObjectType, ScalarType, Schema, TypeDef, TypeRef, is_introspection_type,
 };
@@ -117,6 +121,20 @@ pub struct ExecutionRequest {
     /// batch dispatcher (see [`EventScope`]). Without one, every event
     /// execution shares the request's `data` and `dispatcher`.
     pub event_scope: Option<Arc<dyn EventScope>>,
+    /// Optional execution timeout duration (default `None`).
+    ///
+    /// When set, Artemis aborts in-flight async resolvers, dataloaders, and
+    /// incremental units once the timeout elapses, stops starting new
+    /// synchronous resolvers/mutation fields/list items, runs
+    /// `on_execute_cancelled` / `on_request_cancelled`, and returns
+    /// [`crate::request_timeout_response`].
+    pub timeout: Option<Duration>,
+    /// Optional absolute deadline (default `None`). When both `deadline` and
+    /// `timeout` are set, the earlier (stricter) deadline wins.
+    pub deadline: Option<Instant>,
+    /// Optional custom [`Timer`] driving async timeouts (default `None`: uses
+    /// the built-in lazy `std` timer thread).
+    pub timer: Option<Arc<dyn Timer>>,
 }
 
 /// A set of operation types: the ones a request may run
@@ -408,6 +426,9 @@ impl ExecutionRequest {
             max_depth: Some(crate::depth::DEFAULT_MAX_DEPTH),
             allowed_operations: OperationTypes::ALL,
             event_scope: None,
+            timeout: None,
+            deadline: None,
+            timer: None,
         }
     }
 
@@ -762,6 +783,27 @@ impl ExecutionRequest {
     /// [`ExecutionRequest::allowed_operations`]).
     pub fn allowed_operations(mut self, allowed: OperationTypes) -> Self {
         self.allowed_operations = allowed;
+        self
+    }
+
+    /// Set a timeout for this request (default `None`).
+    pub fn timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Set an absolute deadline for this request (default `None`). When both
+    /// `deadline` and `timeout` are set, the stricter (earlier) deadline wins.
+    pub fn deadline(mut self, deadline: Option<Instant>) -> Self {
+        self.deadline = deadline;
+        self
+    }
+
+    /// Attach a custom [`Timer`] (owned, `Arc<T>`, or `Arc<dyn Timer>`) to
+    /// drive async timeout expiration (e.g. tokio's timer wheel). Without one,
+    /// the built-in lazy `std` timer is used.
+    pub fn with_timer(mut self, timer: impl Timer + 'static) -> Self {
+        self.timer = Some(timer.into_shared());
         self
     }
 }
@@ -1915,6 +1957,14 @@ pub(crate) struct ExecCtx<'a> {
     pub(crate) has_field_wrappers: bool,
     pub(crate) execution_id: ExecutionId,
     pub(crate) errors: ErrorSink<'a>,
+    pub(crate) cancellation: Option<&'a Cancellation>,
+}
+
+impl ExecCtx<'_> {
+    #[inline]
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancellation.is_some_and(Cancellation::is_cancelled)
+    }
 }
 
 /// Return `true` if any active instrumentation implements `on_field_start` /
@@ -2142,6 +2192,26 @@ fn start_execute_instrumented(
 
 /// Parse, validate, and execute a GraphQL [`ExecutionRequest`] against a [`Schema`].
 pub async fn execute(schema: &Schema, mut request: ExecutionRequest) -> ExecutionResponse {
+    if let Some(budget) = resolve_timeout(request.deadline, request.timeout) {
+        if budget.is_expired() {
+            return request_timeout_response();
+        }
+        let timer = request.timer.take();
+        let (cancel_guard, cancellation) = CancelGuard::new(Some(budget.deadline));
+        request.data.insert(cancellation);
+        return TimeoutFuture::with_cancel_guard(
+            execute_inner(schema, request),
+            budget,
+            timer,
+            cancel_guard,
+        )
+        .await
+        .unwrap_or_else(|_| request_timeout_response());
+    }
+    execute_inner(schema, request).await
+}
+
+async fn execute_inner(schema: &Schema, mut request: ExecutionRequest) -> ExecutionResponse {
     let (states, masks) = if request.has_instrumentations() {
         let masks = PhaseMasks::from_slice(request.normalize_instrumentations());
         if masks.active.intersects(
@@ -2173,6 +2243,12 @@ pub async fn execute(schema: &Schema, mut request: ExecutionRequest) -> Executio
         Ok(ok) => ok,
         Err(response) => return response,
     };
+    if let Some(cancel) = request.data.get::<Cancellation>()
+        && cancel.is_cancelled()
+    {
+        cancel.trigger();
+        return request_timeout_response();
+    }
     let has_validate = masks.active.contains(InstrumentationPhases::VALIDATE);
     let insts = if has_validate {
         request.effective_instrumentations()
@@ -2251,6 +2327,13 @@ async fn execute_instrumented(
     });
     let mut response = match parse_request(schema, &request, &states, masks) {
         Ok((doc, validated_by)) => {
+            if let Some(cancel) = request.data.get::<Cancellation>()
+                && cancel.is_cancelled()
+            {
+                cancel.trigger();
+                drop(request_hooks);
+                return request_timeout_response();
+            }
             execute_document_parts(
                 schema,
                 &doc,
@@ -2276,6 +2359,13 @@ async fn execute_instrumented(
         }
         Err(response) => response,
     };
+    if let Some(cancel) = request.data.get::<Cancellation>()
+        && cancel.is_cancelled()
+    {
+        cancel.trigger();
+        drop(request_hooks);
+        return request_timeout_response();
+    }
     if let Some(h) = request_hooks {
         h.finish(Some(&mut response));
     }
@@ -2403,6 +2493,50 @@ fn start_execute_document_instrumented<'a>(
 /// Useful when the caller caches parsed ASTs (or in benchmarks measuring
 /// validation and execution separately from parsing).
 pub async fn execute_document(
+    schema: &Schema,
+    document: &ast::Document,
+    request: &ExecutionRequest,
+) -> ExecutionResponse {
+    if let Some(budget) = resolve_timeout(request.deadline, request.timeout) {
+        if budget.is_expired() {
+            return request_timeout_response();
+        }
+        let (cancel_guard, cancellation) = CancelGuard::new(Some(budget.deadline));
+        let mut timed_req = ExecutionRequest {
+            query: String::new(),
+            document_id: request.document_id.clone(),
+            operation_name: request.operation_name.clone(),
+            variables: request.variables.clone(),
+            extensions: request.extensions.clone(),
+            root_value: request.root_value.clone(),
+            data: request.data.clone(),
+            local_context: request.local_context.clone(),
+            resolvers: request.resolvers.clone(),
+            dispatcher: request.dispatcher.clone(),
+            instrumentations: request.instrumentations.clone(),
+            shared_instrumentations: request.shared_instrumentations.clone(),
+            validate: request.validate,
+            max_depth: request.max_depth,
+            allowed_operations: request.allowed_operations,
+            event_scope: request.event_scope.clone(),
+            timeout: None,
+            deadline: None,
+            timer: None,
+        };
+        timed_req.data.insert(cancellation);
+        return TimeoutFuture::with_cancel_guard(
+            async move { execute_document_inner(schema, document, &timed_req).await },
+            budget,
+            request.timer.clone(),
+            cancel_guard,
+        )
+        .await
+        .unwrap_or_else(|_| request_timeout_response());
+    }
+    execute_document_inner(schema, document, request).await
+}
+
+async fn execute_document_inner(
     schema: &Schema,
     document: &ast::Document,
     request: &ExecutionRequest,
@@ -2542,6 +2676,13 @@ async fn execute_document_instrumented<'a>(
         masks,
     )
     .await;
+    if let Some(cancel) = data.get::<Cancellation>()
+        && cancel.is_cancelled()
+    {
+        cancel.trigger();
+        drop(request_hooks);
+        return request_timeout_response();
+    }
     if let Some(h) = request_hooks {
         h.finish(Some(&mut response));
     }
@@ -3117,6 +3258,13 @@ pub(crate) async fn execute_operation_with_phases<'a>(
             };
             if let Some(fut) = wrapped_fut {
                 let mut resp = fut.await;
+                if let Some(cancel) = env.data.get::<Cancellation>()
+                    && cancel.is_cancelled()
+                {
+                    cancel.trigger();
+                    drop(guard);
+                    return request_timeout_response();
+                }
                 guard.finish(&mut resp);
                 return resp;
             }
@@ -3144,6 +3292,13 @@ pub(crate) async fn execute_operation_with_phases<'a>(
         field_cb_mask,
     )
     .await;
+    if let Some(cancel) = env.data.get::<Cancellation>()
+        && cancel.is_cancelled()
+    {
+        cancel.trigger();
+        drop(guard);
+        return request_timeout_response();
+    }
     guard.finish(&mut resp);
     resp
 }
@@ -3184,7 +3339,15 @@ pub(crate) async fn execute_operation_body<'a>(
         has_field_wrappers,
         execution_id,
         errors: ErrorSink::new(source),
+        cancellation: env.data.get::<Cancellation>(),
     };
+
+    if let Some(cancel) = ctx.cancellation
+        && cancel.is_cancelled()
+    {
+        cancel.trigger();
+        return request_timeout_response();
+    }
 
     // Execute the root selection set (serial for mutations, concurrent otherwise).
     let serial = operation.operation_type == ast::OperationType::Mutation;
@@ -3218,13 +3381,22 @@ pub(crate) async fn execute_operation_body<'a>(
             StepResult::Ready(res) => res,
             StepResult::Pending(exec_fut) => {
                 if let Some(dispatcher) = env.dispatcher {
-                    DispatchDriver::new(exec_fut, Arc::clone(dispatcher)).await
+                    DispatchDriver::new(exec_fut, Arc::clone(dispatcher))
+                        .with_cancellation(ctx.cancellation.cloned())
+                        .await
                 } else {
                     exec_fut.await
                 }
             }
         }
     };
+
+    if let Some(cancel) = ctx.cancellation
+        && cancel.is_cancelled()
+    {
+        cancel.trigger();
+        return request_timeout_response();
+    }
 
     let data = match data_result {
         Ok(val) => Some(val),
@@ -4463,6 +4635,9 @@ fn execute_compiled_fields_borrowed<'a>(
         let mut result_map = OrderedMap::with_capacity(collected.len());
         let mut detached_slot: Option<PendingDetachedField<'a>> = None;
         for (idx, cf) in collected.iter().enumerate() {
+            if ctx.is_cancelled() {
+                return StepResult::Ready(Err(NullBubble));
+            }
             let step = path.with_field(cf.response_name, |field_path| {
                 execute_field_step(
                     ctx,
@@ -4572,6 +4747,9 @@ fn execute_compiled_fields_borrowed<'a>(
     let mut detached_holder: Option<PendingDetachedField<'a>> = None;
 
     for cf in collected {
+        if ctx.is_cancelled() {
+            return StepResult::Ready(Err(NullBubble));
+        }
         let mut step_detached: Option<PendingDetachedField<'a>> = None;
         let step = path.with_field(cf.response_name, |field_path| {
             let slot = if detached_holder.is_none() {
@@ -4727,6 +4905,9 @@ fn continue_serial_pending<'a>(
             FieldOutcome::NullBubble => return Err(NullBubble),
         }
         for rem in remaining {
+            if ctx.is_cancelled() {
+                return Err(NullBubble);
+            }
             let rem_cf = rem.as_collected();
             let mut detached_slot: Option<PendingDetachedField<'a>> = None;
             let next_step = {
@@ -5705,6 +5886,9 @@ fn execute_compiled_fields_hybrid_owned_raw<'a>(
         let Some(resolver) = cf.resolver else {
             continue;
         };
+        if ctx.is_cancelled() {
+            return HybridStep::Ready(Err(NullBubble));
+        }
         let field_def = cf
             .field_def
             .expect("HybridCustomAndDefault guarantees field_def");
@@ -7141,6 +7325,9 @@ fn execute_compiled_fields_wrapped<'a>(
             > = Vec::new();
 
             for (idx, entry) in entries.iter_mut().enumerate() {
+                if ctx.is_cancelled() {
+                    return Err(NullBubble);
+                }
                 let Some(field_def) = entry.field_def else {
                     continue;
                 };
@@ -8803,6 +8990,9 @@ fn complete_list_step<'a>(
             {
                 let mut bubbled = false;
                 for (idx, slot) in items.iter_mut().enumerate() {
+                    if idx.trailing_zeros() >= 6 && ctx.is_cancelled() {
+                        return StepResult::Ready(Err(NullBubble));
+                    }
                     if let Value::Typed(parent_arc) = slot {
                         let res = loop_path.with_index(idx, |item_path| {
                             execute_all_leaf_fields_typed(
@@ -8896,6 +9086,9 @@ fn complete_list_step<'a>(
                 let mut pending_futs: Vec<BoxFuture<'a, Result<Value, NullBubble>>> = Vec::new();
 
                 for (idx, slot) in items.iter_mut().enumerate() {
+                    if ctx.is_cancelled() {
+                        return StepResult::Ready(Err(NullBubble));
+                    }
                     let item = std::mem::replace(slot, Value::Null);
                     let item_local_owned = item_locals
                         .as_mut()
@@ -8998,6 +9191,9 @@ fn complete_list_step<'a>(
                 ValueInput::Owned(Value::List(mut items)) => {
                     // Reuse the owned `Vec<Value>` in place (zero list buffer allocation).
                     for (idx, slot) in items.iter_mut().enumerate() {
+                        if ctx.is_cancelled() {
+                            return StepResult::Ready(Err(NullBubble));
+                        }
                         let item = std::mem::replace(slot, Value::Null);
                         let item_local_owned = item_locals
                             .as_mut()
@@ -9065,6 +9261,9 @@ fn complete_list_step<'a>(
                     > = Vec::new();
                     let mut detached_meta: Vec<PendingListDetached<'a>> = Vec::new();
                     for (idx, item) in items_slice.iter().enumerate() {
+                        if ctx.is_cancelled() {
+                            return StepResult::Ready(Err(NullBubble));
+                        }
                         let item_local_owned = item_locals
                             .as_mut()
                             .and_then(|arr| arr.get_mut(idx))
@@ -9214,6 +9413,9 @@ fn complete_list_step<'a>(
     match result {
         ValueInput::Owned(Value::List(items)) => {
             for (idx, item) in items.into_iter().enumerate() {
+                if ctx.is_cancelled() {
+                    return StepResult::Ready(Err(NullBubble));
+                }
                 let item_tree = item_locals
                     .as_mut()
                     .and_then(|arr| arr.get_mut(idx))
@@ -9250,6 +9452,9 @@ fn complete_list_step<'a>(
         }
         ValueInput::Borrowed(Value::List(items)) => {
             for (idx, item) in items.iter().enumerate() {
+                if ctx.is_cancelled() {
+                    return StepResult::Ready(Err(NullBubble));
+                }
                 let item_tree = item_locals
                     .as_mut()
                     .and_then(|arr| arr.get_mut(idx))

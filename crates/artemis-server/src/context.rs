@@ -24,10 +24,11 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use artemis_core::{
-    BatchDispatcher, BoxFuture, FieldDef, LocalContext, ObjectField, ObjectType, OrderedMap,
-    OwnedResolveContext, PathSegment, RequestData, ResolveContext, Schema, Value,
+    BatchDispatcher, BoxFuture, Cancellation, FieldDef, LocalContext, ObjectField, ObjectType,
+    OrderedMap, OwnedResolveContext, PathSegment, RequestData, ResolveContext, Schema, Value,
 };
 use artemis_dataloader::{BatchLoader, DataLoader};
 use artemis_federation::EntityContext;
@@ -803,6 +804,36 @@ impl<'a> Ctx<'a> {
             CtxInner::Owned(c) => c.as_resolve_context(),
         }
     }
+
+    /// Cooperative cancellation and deadline handle for this request, if a
+    /// timeout or deadline is active.
+    #[inline]
+    pub fn cancellation(&self) -> Option<&'a Cancellation> {
+        self.inner.data().get::<Cancellation>()
+    }
+
+    /// Absolute deadline for this request, if a timeout is configured.
+    #[inline]
+    pub fn deadline(&self) -> Option<Instant> {
+        self.cancellation().and_then(Cancellation::deadline)
+    }
+
+    /// Remaining time until this request's deadline (`Some(Duration::ZERO)`
+    /// once cancelled or expired, `None` if no timeout is configured).
+    ///
+    /// Pass this to downstream SQL queries, HTTP clients, or gRPC calls so
+    /// downstream services abort work on the same budget.
+    #[inline]
+    pub fn remaining_timeout(&self) -> Option<Duration> {
+        self.cancellation().and_then(Cancellation::remaining)
+    }
+
+    /// Return `true` if this request has been cancelled or its deadline has
+    /// elapsed.
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancellation().is_some_and(Cancellation::is_cancelled)
+    }
 }
 
 /// The context an entity resolver registered on [`crate::ServerBuilder`]
@@ -897,5 +928,32 @@ impl<'a> EntityCtx<'a> {
     #[inline]
     pub const fn entity_context(&self) -> &EntityContext<'a> {
         &self.inner
+    }
+
+    /// Cooperative cancellation and deadline handle for this request, if a
+    /// timeout or deadline is active.
+    #[inline]
+    pub fn cancellation(&self) -> Option<&'a Cancellation> {
+        self.inner.data.get::<Cancellation>()
+    }
+
+    /// Absolute deadline for this request, if a timeout is configured.
+    #[inline]
+    pub fn deadline(&self) -> Option<Instant> {
+        self.cancellation().and_then(Cancellation::deadline)
+    }
+
+    /// Remaining time until this request's deadline (`Some(Duration::ZERO)`
+    /// once cancelled or expired, `None` if no timeout is configured).
+    #[inline]
+    pub fn remaining_timeout(&self) -> Option<Duration> {
+        self.cancellation().and_then(Cancellation::remaining)
+    }
+
+    /// Return `true` if this request has been cancelled or its deadline has
+    /// elapsed.
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancellation().is_some_and(Cancellation::is_cancelled)
     }
 }

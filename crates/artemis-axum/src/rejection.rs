@@ -55,6 +55,10 @@ impl GraphQLRejection {
         )
     }
 
+    pub(crate) fn request_timeout() -> Self {
+        Self::new(Failure::RequestTimeout, "request body timed out")
+    }
+
     pub(crate) const fn failure(&self) -> Failure {
         self.failure
     }
@@ -76,16 +80,21 @@ impl GraphQLRejection {
 
     /// The GraphQL response body.
     pub fn body(&self) -> String {
-        encode_error_body(&self.message)
+        let code =
+            (self.failure == Failure::RequestTimeout).then_some(artemis_core::REQUEST_TIMEOUT_CODE);
+        encode_error_body(&self.message, code)
     }
 }
 
-/// Encode `{"errors":[{"message":"<escaped>"}]}` into an exact-capacity
-/// `String` matching `artemis_core`'s JSON string escaping rules byte for
-/// byte, so converting to `Bytes` needs neither a `realloc` nor a shared
-/// header allocation.
-fn encode_error_body(message: &str) -> String {
+/// Encode `{"errors":[{"message":"<escaped>"}]}` (or with
+/// `,"extensions":{"code":"<code>"}` when `code` is `Some`) into an
+/// exact-capacity `String` matching `artemis_core`'s JSON string escaping
+/// rules byte for byte, so converting to `Bytes` needs neither a `realloc`
+/// nor a shared header allocation.
+fn encode_error_body(message: &str, code: Option<&str>) -> String {
     const PREFIX: &str = r#"{"errors":[{"message":""#;
+    const EXT_PREFIX: &str = r#"","extensions":{"code":""#;
+    const EXT_SUFFIX: &str = r#""}}]}"#;
     const SUFFIX: &str = r#""}]}"#;
     const HEX: &[u8; 16] = b"0123456789abcdef";
 
@@ -98,7 +107,11 @@ fn encode_error_body(message: &str) -> String {
         }
     }
 
-    let mut out = String::with_capacity(PREFIX.len() + message.len() + extra + SUFFIX.len());
+    let suffix_len = match code {
+        Some(c) => EXT_PREFIX.len() + c.len() + EXT_SUFFIX.len(),
+        None => SUFFIX.len(),
+    };
+    let mut out = String::with_capacity(PREFIX.len() + message.len() + extra + suffix_len);
     out.push_str(PREFIX);
     if extra == 0 {
         out.push_str(message);
@@ -135,7 +148,13 @@ fn encode_error_body(message: &str) -> String {
             out.push_str(&message[last..]);
         }
     }
-    out.push_str(SUFFIX);
+    if let Some(c) = code {
+        out.push_str(EXT_PREFIX);
+        out.push_str(c);
+        out.push_str(EXT_SUFFIX);
+    } else {
+        out.push_str(SUFFIX);
+    }
     debug_assert_eq!(out.len(), out.capacity());
     out
 }
@@ -152,7 +171,7 @@ impl IntoResponse for GraphQLRejection {
     fn into_response(self) -> Response {
         let allow = Reply::Rejected(self.failure).allow();
         let header_cap = 1 + usize::from(allow.is_some());
-        let body = Bytes::from(encode_error_body(&self.message).into_bytes());
+        let body = Bytes::from(self.body().into_bytes());
         let mut response = json_response_bytes(self.status(), self.format(), body, header_cap);
         if let Some(allow) = allow {
             response
@@ -187,7 +206,23 @@ mod tests {
             let expected =
                 GraphQLResponseBody::from_errors(vec![GraphQLError::new(msg.to_owned())])
                     .to_json_string();
-            assert_eq!(encode_error_body(msg), expected, "mismatch for {msg:?}");
+            assert_eq!(
+                encode_error_body(msg, None),
+                expected,
+                "mismatch for {msg:?}"
+            );
+            let expected_coded = GraphQLResponseBody::from_errors(vec![
+                GraphQLError::new(msg.to_owned()).with_extension(
+                    "code",
+                    artemis_core::Value::from(artemis_core::REQUEST_TIMEOUT_CODE),
+                ),
+            ])
+            .to_json_string();
+            assert_eq!(
+                encode_error_body(msg, Some(artemis_core::REQUEST_TIMEOUT_CODE)),
+                expected_coded,
+                "coded mismatch for {msg:?}"
+            );
         }
     }
 }

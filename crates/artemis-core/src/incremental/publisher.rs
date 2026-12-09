@@ -51,6 +51,10 @@ use crate::incremental::lifecycle::{
 use crate::incremental::wire::PayloadBuilder;
 use crate::map::OrderedMap;
 use crate::resolver::BoxFuture;
+use crate::timeout::{
+    CancelGuard, Cancellation, TimeoutBudget, Timer, incremental_timeout_response,
+    request_timeout_response, sleep,
+};
 use crate::value::Value;
 
 fn step(phase: &mut RecordPhase, event: RecordEvent) {
@@ -840,9 +844,14 @@ impl<'a> Future for NextCompletions<'a> {
 async fn drive<F: Future + Unpin>(
     fut: F,
     dispatcher: Option<&Arc<dyn BatchDispatcher>>,
+    cancellation: Option<&Cancellation>,
 ) -> F::Output {
     match dispatcher {
-        Some(d) => DispatchDriver::new(fut, Arc::clone(d)).await,
+        Some(d) => {
+            DispatchDriver::new(fut, Arc::clone(d))
+                .with_cancellation(cancellation.cloned())
+                .await
+        }
         None => fut.await,
     }
 }
@@ -867,9 +876,11 @@ pub(crate) async fn publish<'a>(
     dispatcher: Option<Arc<dyn BatchDispatcher>>,
     out: &Emitter,
 ) -> FinalPayload {
+    let cancellation = op.data.get::<Cancellation>();
     let initial = drive(
         std::pin::pin!(run_initial(op, root_value)),
         dispatcher.as_ref(),
+        cancellation,
     )
     .await;
     let mut graph = Graph::default();
@@ -963,6 +974,7 @@ pub(crate) async fn publish<'a>(
                 done: std::mem::take(&mut done_buf),
             },
             dispatcher.as_ref(),
+            cancellation,
         )
         .await;
         running = rest;
@@ -1064,19 +1076,58 @@ impl Future for YieldOnce {
     }
 }
 
+/// Optional timeout state owned by [`IncrementalStream`] across all payloads
+/// of an incremental `@defer` / `@stream` response.
+pub(crate) struct StreamTimeout {
+    pub(crate) budget: TimeoutBudget,
+    pub(crate) timer: Option<Arc<dyn Timer>>,
+    pub(crate) sleep: Option<BoxFuture<'static, ()>>,
+    pub(crate) cancel: CancelGuard,
+    pub(crate) emitted_any: bool,
+}
+
 /// The response stream of an incremental execution: polls the publisher and
 /// returns each payload it emits.
 pub(crate) struct IncrementalStream<'s> {
     publisher: Option<BoxFuture<'s, ()>>,
     emitter: Emitter,
+    timeout: Option<Box<StreamTimeout>>,
 }
 
 impl<'s> IncrementalStream<'s> {
-    pub(crate) fn new(publisher: BoxFuture<'s, ()>, emitter: Emitter) -> Self {
+    pub(crate) fn new(
+        publisher: BoxFuture<'s, ()>,
+        emitter: Emitter,
+        timeout: Option<StreamTimeout>,
+    ) -> Self {
         Self {
             publisher: Some(publisher),
             emitter,
+            timeout: timeout.map(Box::new),
         }
+    }
+
+    fn abort_timed_out(&mut self) -> Poll<Option<ExecutionResponse>> {
+        let emitted_any = if let Some(mut t) = self.timeout.take() {
+            t.cancel.cancel();
+            t.emitted_any
+        } else {
+            false
+        };
+        {
+            let mut shared = self.emitter.lock();
+            if let Some(next) = publisher_transition(shared.phase, PublisherEvent::Cancel) {
+                shared.phase = next;
+            }
+            shared.payload = None;
+        }
+        self.publisher = None;
+        let resp = if emitted_any {
+            incremental_timeout_response()
+        } else {
+            request_timeout_response()
+        };
+        Poll::Ready(Some(resp))
     }
 }
 
@@ -1087,24 +1138,76 @@ impl Stream for IncrementalStream<'_> {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<ExecutionResponse>> {
-        let Some(publisher) = self.publisher.as_mut() else {
+        let this = &mut *self;
+        if this.publisher.is_none() {
             return Poll::Ready(None);
-        };
-        match publisher.as_mut().poll(cx) {
+        }
+        if let Some(t) = this.timeout.as_mut()
+            && (t.budget.is_expired()
+                || t.sleep
+                    .as_mut()
+                    .is_some_and(|s| s.as_mut().poll(cx).is_ready()))
+        {
+            return this.abort_timed_out();
+        }
+        let poll_res = this
+            .publisher
+            .as_mut()
+            .expect("checked above")
+            .as_mut()
+            .poll(cx);
+        match poll_res {
             Poll::Ready(()) => {
-                self.publisher = None;
-                Poll::Ready(self.emitter.lock().payload.take())
+                if this
+                    .timeout
+                    .as_ref()
+                    .is_some_and(|t| t.cancel.is_cancelled())
+                {
+                    return this.abort_timed_out();
+                }
+                if let Some(mut t) = this.timeout.take() {
+                    t.cancel.disarm();
+                }
+                this.publisher = None;
+                Poll::Ready(this.emitter.lock().payload.take())
             }
-            Poll::Pending => match self.emitter.lock().payload.take() {
-                Some(payload) => Poll::Ready(Some(payload)),
-                None => Poll::Pending,
-            },
+            Poll::Pending => {
+                let payload = this.emitter.lock().payload.take();
+                if let Some(payload) = payload {
+                    if let Some(t) = this.timeout.as_mut() {
+                        t.emitted_any = true;
+                    }
+                    Poll::Ready(Some(payload))
+                } else {
+                    if let Some(t) = this.timeout.as_mut() {
+                        if t.budget.is_expired() {
+                            return this.abort_timed_out();
+                        }
+                        if t.sleep.is_none() {
+                            let rem = if t.timer.is_some() {
+                                t.budget.remaining().min(t.budget.duration)
+                            } else {
+                                t.budget.remaining()
+                            };
+                            let mut sleep_fut = sleep(t.timer.as_ref(), rem);
+                            if sleep_fut.as_mut().poll(cx).is_ready() {
+                                return this.abort_timed_out();
+                            }
+                            t.sleep = Some(sleep_fut);
+                        }
+                    }
+                    Poll::Pending
+                }
+            }
         }
     }
 }
 
 impl Drop for IncrementalStream<'_> {
     fn drop(&mut self) {
+        // Trigger cooperative cancellation before dropping the publisher so
+        // any spawned tasks or Drop impls immediately observe cancellation.
+        drop(self.timeout.take());
         // Record the terminal transition before dropping `self.publisher` so
         // `shared.phase` is updated even if an `on_request_cancelled` hook
         // panics, and no mutex guard is held across user hooks.

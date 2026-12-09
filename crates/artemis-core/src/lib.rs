@@ -55,6 +55,7 @@ pub mod schema_builder;
 pub mod sha256;
 mod sub_plan;
 pub mod subscription;
+pub mod timeout;
 pub mod types;
 pub mod validation;
 pub mod value;
@@ -107,6 +108,11 @@ pub use sha256::{Sha256, encode_sha256_hex, sha256, sha256_hex};
 pub use subscription::{
     AsyncSubscriber, EventContext, EventScope, EventStream, ResponseStream, Stream,
     SubscribeFuture, SubscribeResult, SubscriptionResolver, SyncSubscriber, subscribe,
+};
+pub use timeout::{
+    Cancellation, CancelledFuture, REQUEST_TIMEOUT_CODE, REQUEST_TIMEOUT_MESSAGE, TimedOut,
+    TimeoutBudget, TimeoutFuture, Timer, is_timeout_response, request_timeout_error,
+    request_timeout_response, resolve_timeout,
 };
 pub use types::{
     AppliedDirective, BUILTIN_SCALARS, Deprecation, DirectiveDef, EnumType, EnumValueDef, FieldDef,

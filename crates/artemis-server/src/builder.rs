@@ -8,13 +8,14 @@ use std::future::Future;
 use std::marker::PhantomData;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use artemis_core::incremental::ListStreamResolver;
 use artemis_core::{
     ApqConfig, DEFAULT_MAX_DEPTH, DocumentCache, DocumentCacheConfig, FieldResolver,
     FnTypeResolver, Instrumentation, PersistedOperations, RequestData, ResolveContext,
     ResolveFuture, ResolverRegistry, ScalarCoercer, Schema, SchemaBuilder, SubscriptionResolver,
-    TrustedOperationsConfig, TypeDef, TypeResolver, Value, is_builtin_scalar,
+    Timer, TrustedOperationsConfig, TypeDef, TypeResolver, Value, is_builtin_scalar,
     is_introspection_type,
 };
 use artemis_dataloader::{BatchLoader, DataLoader, LoaderConfig};
@@ -390,6 +391,8 @@ pub struct ServerBuilder {
     persisted_operations: Option<Arc<PersistedOperations>>,
     max_depth: MaxDepthSetting,
     incremental_delivery: bool,
+    timeout: Option<Duration>,
+    timer: Option<Arc<dyn Timer>>,
 }
 
 impl ServerBuilder {
@@ -1315,6 +1318,46 @@ impl ServerBuilder {
         self
     }
 
+    /// Set a server-wide execution timeout (default `None`: no timeout).
+    ///
+    /// When a request exceeds this duration, Artemis aborts in-flight work as
+    /// promptly as possible:
+    ///
+    /// - pending async resolvers, entity resolvers, dataloaders, and
+    ///   `@defer`/`@stream` units are dropped immediately;
+    /// - synchronous loops (remaining fields, serial mutation fields, list
+    ///   items, and new dataloader dispatch waves) stop before starting more
+    ///   work;
+    /// - any [`Cancellation`](crate::Cancellation) handle taken from
+    ///   [`Ctx::cancellation`] / [`EntityCtx::cancellation`] is signalled;
+    /// - `on_execute_cancelled` and `on_request_cancelled` instrumentation
+    ///   hooks run in inner-to-outer order; and
+    /// - the request returns [`crate::request_timeout_response`] (`504 Gateway
+    ///   Timeout` over `artemis-axum`).
+    ///
+    /// For **subscriptions**, the timeout bounds initial setup
+    /// (`CreateSourceEventStream`) and each individual event execution
+    /// (`ExecuteSubscriptionEvent`) independently, without terminating idle
+    /// subscriptions waiting between events.
+    ///
+    /// Pass `None` to remove a previously configured timeout.
+    pub fn timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Supply a custom [`Timer`] implementation (owned, `Arc<T>`, or
+    /// `Arc<dyn Timer>`) to drive async timeouts (for example
+    /// `artemis_axum::TokioTimer`).
+    ///
+    /// `artemis-axum` automatically installs its tokio timer when none is
+    /// configured here; when calling `Server::execute` directly without one,
+    /// Artemis uses its built-in lazily-started `std` timer thread.
+    pub fn timer(mut self, timer: impl Timer + 'static) -> Self {
+        self.timer = Some(timer.into_shared());
+        self
+    }
+
     /// Configure or disable the built-in parse & validation [`DocumentCache`]
     /// (enabled by default with [`DocumentCacheConfig::default()`]).
     ///
@@ -2176,6 +2219,8 @@ impl ServerBuilder {
             persisted_operations,
             pipeline,
             max_depth: self.max_depth.0,
+            timeout: self.timeout,
+            timer: self.timer,
         }))
     }
 }
