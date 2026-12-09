@@ -18,17 +18,19 @@
 //! Nothing here knows about HTTP: a transport turns its request into a
 //! [`crate::Request`] and puts whatever it extracted into request data.
 
-use std::any::{TypeId, type_name};
+use std::any::{Any, TypeId, type_name};
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use artemis_core::{
-    BatchDispatcher, BoxFuture, Cancellation, FieldDef, LocalContext, ObjectField, ObjectType,
-    OrderedMap, OwnedResolveContext, PathSegment, RequestData, ResolveContext, Schema, Value,
+    BatchDispatcher, BoxFuture, Cancellation, FieldDef, LocalContext, ObjectType, OrderedMap,
+    OwnedResolveContext, PathSegment, RequestData, ResolveContext, Schema, Value,
 };
 use artemis_dataloader::{BatchLoader, DataLoader};
 use artemis_federation::EntityContext;
@@ -41,11 +43,101 @@ use crate::value::{FromValue, FromValueRef};
 /// Small-table linear scan threshold for loader index lookup on [`Shared`].
 const LOADER_HASH_THRESHOLD: usize = 8;
 
+/// Immutable application-level DI storage on [`Shared`].
+///
+/// The common cases (zero or one `app_data` value) avoid `OrderedMap`'s heap
+/// `Vec` allocation at startup and avoid a pointer chase + redundant `TypeId`
+/// comparison on every [`Ctx::data`] call.
+#[derive(Default)]
+pub(crate) enum AppData {
+    #[default]
+    Empty,
+    One(TypeId, Arc<dyn Any + Send + Sync>),
+    Many(OrderedMap<TypeId, Arc<dyn Any + Send + Sync>>),
+}
+
+impl AppData {
+    pub(crate) fn insert_arc<T: Send + Sync + 'static>(&mut self, value: Arc<T>) {
+        let id = TypeId::of::<T>();
+        match self {
+            Self::Empty => *self = Self::One(id, value),
+            Self::One(prev_id, prev) if *prev_id == id => *prev = value,
+            Self::One(_, _) => {
+                let Self::One(prev_id, prev) = std::mem::replace(self, Self::Empty) else {
+                    unreachable!();
+                };
+                let mut entries = OrderedMap::with_capacity(2);
+                entries.insert(prev_id, prev);
+                entries.insert(id, value);
+                *self = Self::Many(entries);
+            }
+            Self::Many(entries) => {
+                entries.insert(id, value);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get<T: Send + Sync + 'static>(&self) -> Option<&T> {
+        match self {
+            Self::Empty => None,
+            Self::One(_, arc) => arc.downcast_ref::<T>(),
+            Self::Many(entries) => entries
+                .get(&TypeId::of::<T>())
+                .and_then(|arc| arc.downcast_ref::<T>()),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get_arc<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        match self {
+            Self::Empty => None,
+            Self::One(id, arc) => {
+                if *id == TypeId::of::<T>() {
+                    Arc::clone(arc).downcast::<T>().ok()
+                } else {
+                    None
+                }
+            }
+            Self::Many(entries) => entries
+                .get(&TypeId::of::<T>())
+                .and_then(|arc| Arc::clone(arc).downcast::<T>().ok()),
+        }
+    }
+}
+
+/// Per-request instantiated loaders: stores a single loader inline without an
+/// outer `Box<[Box<dyn ScopedLoader>]>` slice allocation.
+pub(crate) enum ScopedLoaders {
+    Single(Box<dyn ScopedLoader>),
+    Many(Box<[Box<dyn ScopedLoader>]>),
+}
+
+impl ScopedLoaders {
+    #[inline]
+    fn get_typed<L: BatchLoader + 'static>(&self, idx: usize) -> Option<DataLoader<L>> {
+        let loader: &dyn ScopedLoader = match self {
+            Self::Single(l) => {
+                debug_assert_eq!(idx, 0);
+                l.as_ref()
+            }
+            Self::Many(ls) => ls[idx].as_ref(),
+        };
+        (loader as &dyn Any)
+            .downcast_ref::<DataLoader<L>>()
+            .cloned()
+    }
+}
+
 /// State shared by all requests of a server.
 pub(crate) struct Shared {
-    pub(crate) app: RequestData,
+    pub(crate) app: AppData,
     pub(crate) policy: ErrorPolicy,
     pub(crate) loaders: Box<[LoaderFactory]>,
+    /// `Some(TypeId::of::<DataLoader<L>>())` when the server registered
+    /// exactly one loader and it is typed (not named), letting [`loader_of`]
+    /// skip the `typed_loaders` heap slice and hash map check.
+    single_typed_loader: Option<TypeId>,
     /// Precomputed `(TypeId, slot_idx)` entries for typed loaders (built once
     /// at startup so requests never allocate a `TypeId` map or hash per lookup
     /// when a server has <= 8 typed loaders).
@@ -58,7 +150,14 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    pub(crate) fn new(app: RequestData, policy: ErrorPolicy, loaders: Vec<LoaderFactory>) -> Self {
+    pub(crate) fn new(app: AppData, policy: ErrorPolicy, loaders: Vec<LoaderFactory>) -> Self {
+        let single_typed_loader = match loaders.as_slice() {
+            [only] => match only.key {
+                LoaderKey::Type(id, _) => Some(id),
+                LoaderKey::Named(_) => None,
+            },
+            _ => None,
+        };
         let mut typed = Vec::new();
         let mut named = Vec::new();
         for (idx, factory) in loaders.iter().enumerate() {
@@ -85,6 +184,7 @@ impl Shared {
             app,
             policy,
             loaders: loaders.into_boxed_slice(),
+            single_typed_loader,
             typed_loaders: typed.into_boxed_slice(),
             typed_loader_map,
             named_loaders: named.into_boxed_slice(),
@@ -123,58 +223,153 @@ impl Shared {
     }
 
     /// Fresh per-request loader instances in registration order.
-    pub(crate) fn new_scoped_loaders(&self, data: &RequestData) -> Box<[Box<dyn ScopedLoader>]> {
+    pub(crate) fn new_scoped_loaders(&self, data: &RequestData) -> ScopedLoaders {
+        if let [only] = &*self.loaders {
+            return ScopedLoaders::Single(only.create(data));
+        }
         let mut out = Vec::with_capacity(self.loaders.len());
         for factory in &self.loaders {
             out.push(factory.create(data));
         }
-        out.into_boxed_slice()
+        ScopedLoaders::Many(out.into_boxed_slice())
     }
 }
 
 /// Lightweight per-request extensions storage inserted into [`RequestData`]
-/// when the server has no dataloaders (avoids allocating `OnceLock<...>`
-/// inside [`RequestScope`]).
+/// whenever a request carries non-empty `extensions`.
 pub(crate) struct RequestExtensions(pub(crate) OrderedMap<String, Value>);
 
-/// Per-request state the server injects into [`RequestData`] when the server
-/// has dataloaders.
+/// Per-request dataloader scope and [`BatchDispatcher`].
 ///
 /// The loader instances are instantiated lazily on the first [`Ctx::loader`]
 /// or [`EntityCtx::loader`] call so requests and subscription events that touch
 /// no dataloader pay zero loader allocations, and idle subscriptions whose
 /// subscribe resolver uses no loader retain none.
 ///
+/// For [`crate::Server::execute`], unused scopes are recycled per thread and
+/// bound via a poll-scoped thread-local guard instead of being inserted into
+/// [`RequestData`], so requests that touch no dataloader pay zero scope and
+/// zero `RequestData` allocations. Subscriptions and incremental streams keep
+/// storing the scope in [`RequestData`] because their streams are polled
+/// directly by callers.
+///
 /// It is also the request's [`BatchDispatcher`]: `artemis-core`'s executor
 /// calls it whenever the frontier of resolvers has yielded with loads
 /// queued, so each level of the query becomes one batch per loader.
 pub(crate) struct RequestScope {
-    loaders: OnceLock<Box<[Box<dyn ScopedLoader>]>>,
-    pub(crate) extensions: Option<Arc<OrderedMap<String, Value>>>,
+    loaders: OnceLock<ScopedLoaders>,
 }
 
 impl RequestScope {
     #[inline]
-    pub(crate) fn new(extensions: OrderedMap<String, Value>) -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             loaders: OnceLock::new(),
-            extensions: (!extensions.is_empty()).then(|| Arc::new(extensions)),
         }
     }
 
     #[inline]
-    pub(crate) const fn with_shared_extensions(
-        extensions: Option<Arc<OrderedMap<String, Value>>>,
-    ) -> Self {
-        Self {
-            loaders: OnceLock::new(),
-            extensions,
-        }
+    pub(crate) fn is_unused(&self) -> bool {
+        self.loaders.get().is_none()
     }
 
     #[inline]
-    fn loaders(&self, shared: &Shared, data: &RequestData) -> &[Box<dyn ScopedLoader>] {
+    fn loaders_if_init(&self) -> Option<&ScopedLoaders> {
+        self.loaders.get()
+    }
+
+    #[inline]
+    fn loaders(&self, shared: &Shared, data: &RequestData) -> &ScopedLoaders {
         self.loaders.get_or_init(|| shared.new_scoped_loaders(data))
+    }
+}
+
+pub(crate) const INST_STRIPES: usize = 16;
+
+static NEXT_INST_STRIPE: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static THREAD_INST_STRIPE: usize =
+        NEXT_INST_STRIPE.fetch_add(1, Ordering::Relaxed) & (INST_STRIPES - 1);
+    static ACTIVE_SCOPE: RefCell<Option<Arc<RequestScope>>> = const { RefCell::new(None) };
+    static SPARE_SCOPE: Cell<Option<Arc<RequestScope>>> = const { Cell::new(None) };
+}
+
+/// Per-thread stripe index for [`crate::server::ServerInner::inst_stripes`].
+#[inline]
+pub(crate) fn thread_inst_stripe() -> usize {
+    THREAD_INST_STRIPE.with(|&i| i)
+}
+
+/// Take a pristine [`RequestScope`] from the current thread's spare slot (or
+/// allocate a fresh one).
+#[inline]
+pub(crate) fn take_spare_scope() -> Arc<RequestScope> {
+    SPARE_SCOPE.with(|slot| slot.take().unwrap_or_else(|| Arc::new(RequestScope::new())))
+}
+
+/// Return an unused [`RequestScope`] to the current thread's spare slot when
+/// execution has released all other references.
+#[inline]
+fn recycle_scope(scope: Arc<RequestScope>) {
+    if scope.is_unused() && Arc::strong_count(&scope) == 1 {
+        let _ = SPARE_SCOPE.try_with(|slot| {
+            slot.set(Some(scope));
+        });
+    }
+}
+
+/// Owns a [`Server::execute`](crate::Server::execute) request's scope handle
+/// and recycles it on drop if no loader was initialized.
+pub(crate) struct RecycleScope(pub(crate) Option<Arc<RequestScope>>);
+
+impl Drop for RecycleScope {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(scope) = self.0.take() {
+            recycle_scope(scope);
+        }
+    }
+}
+
+/// Poll-scoped RAII guard binding the executing request's [`RequestScope`] to
+/// the current thread without `Arc` refcount traffic.
+pub(crate) struct ScopeGuard<'a> {
+    slot: &'a mut Option<Arc<RequestScope>>,
+    prev: Option<Arc<RequestScope>>,
+    active: bool,
+}
+
+impl<'a> ScopeGuard<'a> {
+    #[inline]
+    pub(crate) fn enter(slot: &'a mut Option<Arc<RequestScope>>) -> Self {
+        let Some(current) = slot.take() else {
+            return Self {
+                slot,
+                prev: None,
+                active: false,
+            };
+        };
+        let prev = ACTIVE_SCOPE.with(|cell| cell.borrow_mut().replace(current));
+        Self {
+            slot,
+            prev,
+            active: true,
+        }
+    }
+}
+
+impl Drop for ScopeGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if self.active {
+            let prev = self.prev.take();
+            let current = ACTIVE_SCOPE
+                .try_with(|cell| std::mem::replace(&mut *cell.borrow_mut(), prev))
+                .ok()
+                .flatten();
+            *self.slot = current;
+        }
     }
 }
 
@@ -215,14 +410,24 @@ impl Future for JoinAllSum<'_> {
 impl BatchDispatcher for RequestScope {
     #[inline]
     fn has_pending(&self) -> bool {
-        self.loaders
-            .get()
-            .is_some_and(|loaders| loaders.iter().any(|l| l.has_pending()))
+        match self.loaders.get() {
+            None => false,
+            Some(ScopedLoaders::Single(l)) => l.has_pending(),
+            Some(ScopedLoaders::Many(loaders)) => loaders.iter().any(|l| l.has_pending()),
+        }
     }
 
     fn dispatch(&self) -> BoxFuture<'_, usize> {
-        let Some(loaders) = self.loaders.get() else {
-            return Box::pin(std::future::ready(0));
+        let loaders = match self.loaders.get() {
+            None => return Box::pin(std::future::ready(0)),
+            Some(ScopedLoaders::Single(loader)) => {
+                return if loader.has_pending() {
+                    loader.dispatch_boxed()
+                } else {
+                    Box::pin(std::future::ready(0))
+                };
+            }
+            Some(ScopedLoaders::Many(loaders)) => loaders,
         };
         let mut first: Option<&dyn ScopedLoader> = None;
         let mut futs: Option<Vec<Option<BoxFuture<'_, usize>>>> = None;
@@ -263,15 +468,12 @@ fn scope(data: &RequestData) -> Option<&RequestScope> {
 }
 
 #[inline]
-fn lookup<'a, T: Send + Sync + 'static>(
-    data: &'a RequestData,
-    app: &'a RequestData,
-) -> Option<&'a T> {
+fn lookup<'a, T: Send + Sync + 'static>(data: &'a RequestData, app: &'a AppData) -> Option<&'a T> {
     data.get::<T>().or_else(|| app.get::<T>())
 }
 
 #[inline]
-fn lookup_arc<T: Send + Sync + 'static>(data: &RequestData, app: &RequestData) -> Option<Arc<T>> {
+fn lookup_arc<T: Send + Sync + 'static>(data: &RequestData, app: &AppData) -> Option<Arc<T>> {
     data.get_arc::<T>().or_else(|| app.get_arc::<T>())
 }
 
@@ -349,20 +551,76 @@ fn missing_arg(name: &str) -> Error {
         .with_code(crate::error::codes::BAD_USER_INPUT)
 }
 
+enum ActiveLookup<T> {
+    None,
+    Ready(Option<T>),
+    NeedsInit(Arc<RequestScope>),
+}
+
+#[inline]
+fn loader_from_scope<L>(
+    s: &RequestScope,
+    idx: usize,
+    shared: &Shared,
+    data: &RequestData,
+) -> Option<DataLoader<L>>
+where
+    L: BatchLoader + 'static,
+{
+    s.loaders(shared, data).get_typed(idx)
+}
+
+#[inline]
+fn loader_at<L>(data: &RequestData, shared: &Shared, idx: usize) -> Option<DataLoader<L>>
+where
+    L: BatchLoader + 'static,
+{
+    // Subscriptions and incremental streams store their scope in `RequestData`
+    // (checked first so a subscription event polled inside `Server::execute`
+    // always sees its own event scope). When `data` is empty (the common case
+    // for `Server::execute`), `data.get` returns `None` without touching the
+    // heap, and we read the poll-scoped active scope directly.
+    if let Some(s) = scope(data) {
+        return loader_from_scope(s, idx, shared, data);
+    }
+    let lookup = ACTIVE_SCOPE.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(s) = borrow.as_ref() else {
+            return ActiveLookup::None;
+        };
+        if let Some(loaders) = s.loaders_if_init() {
+            // Hot path: loaders already initialized — borrow directly without
+            // cloning `Arc<RequestScope>` or holding a RefCell borrow across
+            // any user factory closure.
+            ActiveLookup::Ready(loaders.get_typed(idx))
+        } else {
+            ActiveLookup::NeedsInit(Arc::clone(s))
+        }
+    });
+    match lookup {
+        ActiveLookup::None => None,
+        ActiveLookup::Ready(loader) => loader,
+        ActiveLookup::NeedsInit(s) => loader_from_scope(&s, idx, shared, data),
+    }
+}
+
 #[inline]
 fn loader_of<L>(data: &RequestData, shared: &Shared) -> Result<DataLoader<L>, Error>
 where
     L: BatchLoader + 'static,
 {
-    let idx = shared
-        .typed_loader_idx::<L>()
-        .ok_or_else(missing_loader::<L>)?;
-    let s = scope(data).ok_or_else(missing_loader::<L>)?;
-    s.loaders(shared, data)[idx]
-        .as_any()
-        .downcast_ref::<DataLoader<L>>()
-        .cloned()
-        .ok_or_else(missing_loader::<L>)
+    let idx = if let Some(only_id) = shared.single_typed_loader {
+        if only_id == TypeId::of::<DataLoader<L>>() {
+            0
+        } else {
+            return Err(missing_loader::<L>());
+        }
+    } else {
+        shared
+            .typed_loader_idx::<L>()
+            .ok_or_else(missing_loader::<L>)?
+    };
+    loader_at(data, shared, idx).ok_or_else(missing_loader::<L>)
 }
 
 #[inline]
@@ -377,12 +635,7 @@ where
     let idx = shared
         .named_loader_idx(name)
         .ok_or_else(|| missing_named_loader::<L>(name))?;
-    let s = scope(data).ok_or_else(|| missing_named_loader::<L>(name))?;
-    s.loaders(shared, data)[idx]
-        .as_any()
-        .downcast_ref::<DataLoader<L>>()
-        .cloned()
-        .ok_or_else(|| missing_named_loader::<L>(name))
+    loader_at(data, shared, idx).ok_or_else(|| missing_named_loader::<L>(name))
 }
 
 enum CtxInner<'a> {
@@ -543,8 +796,7 @@ impl<'a> Ctx<'a> {
                 }),
             },
             Value::Typed(obj) => match obj.field(name) {
-                Some(ObjectField::Value(v)) => T::from_value(v),
-                Some(other) => T::from_value(&other.into_value()),
+                Some(field) => T::from_object_field(field),
                 None => T::absent().ok_or_else(|| {
                     missing_parent_field(
                         &self.inner.parent_type().name,
@@ -739,14 +991,11 @@ impl<'a> Ctx<'a> {
     /// The request's `extensions` map (from the GraphQL-over-HTTP body).
     #[inline]
     pub fn request_extensions(&self) -> Option<&'a OrderedMap<String, Value>> {
-        let data = self.inner.data();
-        if let Some(ext) = data.get::<RequestExtensions>() {
-            return Some(&ext.0);
-        }
         Some(
-            scope(data)
-                .and_then(|s| s.extensions.as_deref())
-                .unwrap_or(&EMPTY_EXTENSIONS),
+            self.inner
+                .data()
+                .get::<RequestExtensions>()
+                .map_or(&EMPTY_EXTENSIONS, |ext| &ext.0),
         )
     }
 

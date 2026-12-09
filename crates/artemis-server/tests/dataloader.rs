@@ -304,3 +304,103 @@ fn unregistered_loaders_are_internal_errors() {
         response.errors
     );
 }
+
+#[test]
+fn single_loader_rejects_wrong_type_without_invoking_factory() {
+    let created = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let created_in_factory = Arc::clone(&created);
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let recorder = Recorder {
+        tenant: "single",
+        log: Arc::clone(&log),
+    };
+    let server = Server::builder()
+        .sdl("type Query { wrong: Int ok: String noop: Boolean! }")
+        .expose_internal_errors(true)
+        .loader_factory(move || {
+            created_in_factory.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            DataLoader::new(Authors(recorder.clone()))
+        })
+        .query("wrong", |ctx| {
+            let loader = ctx.loader::<PostAuthor>()?;
+            Ok(async move { Ok(loader.load(1).await?) })
+        })
+        .query("ok", |ctx| {
+            let loader = ctx.loader::<Authors>()?;
+            Ok(async move {
+                Ok(loader
+                    .load(1)
+                    .await?
+                    .and_then(|v| v.as_object()?.get("name").cloned()))
+            })
+        })
+        .query("noop", |_| Ok(true))
+        .build()
+        .unwrap();
+
+    // Non-loader requests recycle the untouched scope without invoking the factory.
+    assert_eq!(data(&server, Request::new("{ noop }")), r#"{"noop":true}"#);
+    assert_eq!(data(&server, Request::new("{ noop }")), r#"{"noop":true}"#);
+    assert_eq!(created.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // Requesting an unregistered loader on a single-loader server fails without
+    // initializing the registered loader.
+    let resp = run(&server, Request::new("{ wrong }"));
+    assert!(resp.errors[0].message.contains("PostAuthor"));
+    assert_eq!(created.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // Requesting the registered loader initializes it once per request.
+    assert_eq!(
+        data(&server, Request::new("{ ok }")),
+        r#"{"ok":"single-author-1"}"#
+    );
+    assert_eq!(created.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[test]
+fn nested_execute_and_interleaved_unused_scopes_stay_isolated() {
+    let (inner_server, inner_logs) = server();
+    let (outer_server, outer_logs) = server();
+    let inner = Arc::new(inner_server);
+    let outer = Arc::new(outer_server);
+
+    let wrapper = Server::builder()
+        .sdl("type Query { nested: String! }")
+        .query("nested", move |_| {
+            let outer = Arc::clone(&outer);
+            let inner = Arc::clone(&inner);
+            async move {
+                let (a, b) = tokio::join!(
+                    outer.execute(
+                        Request::new("{ posts(count: 2) { author { name } } }").data(Tenant("out"))
+                    ),
+                    inner.execute(
+                        Request::new("{ posts(count: 2) { author { name } } }").data(Tenant("in"))
+                    ),
+                );
+                assert!(a.errors.is_empty(), "{:?}", a.errors);
+                assert!(b.errors.is_empty(), "{:?}", b.errors);
+                Ok(format!(
+                    "{}|{}",
+                    a.data.unwrap().to_json_string(),
+                    b.data.unwrap().to_json_string()
+                ))
+            }
+        })
+        .build()
+        .unwrap();
+
+    let out = data(&wrapper, Request::new("{ nested }"));
+    assert!(
+        out.contains("out-author-0") && out.contains("in-author-0"),
+        "{out}"
+    );
+    assert_eq!(
+        outer_logs.authors.lock().unwrap().as_slice(),
+        &[("out", vec![0, 1])]
+    );
+    assert_eq!(
+        inner_logs.authors.lock().unwrap().as_slice(),
+        &[("in", vec![0, 1])]
+    );
+}

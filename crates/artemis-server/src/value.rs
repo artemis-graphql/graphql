@@ -24,11 +24,36 @@ pub trait FromValue: Sized {
     /// Convert `value` (possibly `Value::Null`).
     fn from_value(value: &Value) -> Result<Self, Error>;
 
+    /// Convert an [`ObjectField`] read off a [`TypedObject`] directly without
+    /// materializing and re-cloning an intermediate [`Value`].
+    fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
+        match field {
+            ObjectField::Value(v) => Self::from_value(v),
+            other => Self::from_value(&other.into_value()),
+        }
+    }
+
     /// The value used when the argument or field is absent entirely
     /// (`None` means "absent is an error").
     fn absent() -> Option<Self> {
         None
     }
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn mismatch_field(expected: &str, field: &ObjectField<'_>) -> Error {
+    let got = match field {
+        ObjectField::Null => "null",
+        ObjectField::Boolean(_) => "Boolean",
+        ObjectField::Int(_) => "Int",
+        ObjectField::Float(_) => "Float",
+        ObjectField::Str(_) => "String",
+        ObjectField::Enum(_) => "enum value",
+        ObjectField::Value(v) => return mismatch(expected, v),
+        ObjectField::Owned(v) => return mismatch(expected, v),
+    };
+    Error::new(format!("expected {expected}, found {got}")).with_code(codes::BAD_USER_INPUT)
 }
 
 #[cold]
@@ -53,6 +78,10 @@ impl FromValue for Value {
         Ok(value.clone())
     }
 
+    fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
+        Ok(field.into_value())
+    }
+
     #[inline]
     fn absent() -> Option<Self> {
         Some(Self::Null)
@@ -64,12 +93,30 @@ impl FromValue for bool {
     fn from_value(value: &Value) -> Result<Self, Error> {
         value.as_bool().ok_or_else(|| mismatch("Boolean", value))
     }
+
+    fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
+        match field {
+            ObjectField::Boolean(b) => Ok(b),
+            ObjectField::Value(v) => Self::from_value(v),
+            ObjectField::Owned(v) => Self::from_value(&v),
+            other => Err(mismatch_field("Boolean", &other)),
+        }
+    }
 }
 
 impl FromValue for i64 {
     #[inline]
     fn from_value(value: &Value) -> Result<Self, Error> {
         value.as_i64().ok_or_else(|| mismatch("Int", value))
+    }
+
+    fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
+        match field {
+            ObjectField::Int(i) => Ok(i),
+            ObjectField::Value(v) => Self::from_value(v),
+            ObjectField::Owned(v) => Self::from_value(&v),
+            other => Err(mismatch_field("Int", &other)),
+        }
     }
 }
 
@@ -79,6 +126,17 @@ impl FromValue for i32 {
         value
             .as_i32()
             .ok_or_else(|| mismatch("Int (32-bit)", value))
+    }
+
+    fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
+        match field {
+            ObjectField::Int(i) => {
+                Self::try_from(i).map_err(|_| mismatch_field("Int (32-bit)", &ObjectField::Int(i)))
+            }
+            ObjectField::Value(v) => Self::from_value(v),
+            ObjectField::Owned(v) => Self::from_value(&v),
+            other => Err(mismatch_field("Int (32-bit)", &other)),
+        }
     }
 }
 
@@ -90,6 +148,16 @@ impl FromValue for u32 {
             .and_then(|i| u32::try_from(i).ok())
             .ok_or_else(|| mismatch("non-negative Int", value))
     }
+
+    fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
+        match field {
+            ObjectField::Int(i) => Self::try_from(i)
+                .map_err(|_| mismatch_field("non-negative Int", &ObjectField::Int(i))),
+            ObjectField::Value(v) => Self::from_value(v),
+            ObjectField::Owned(v) => Self::from_value(&v),
+            other => Err(mismatch_field("non-negative Int", &other)),
+        }
+    }
 }
 
 impl FromValue for u64 {
@@ -99,6 +167,16 @@ impl FromValue for u64 {
             .as_i64()
             .and_then(|i| u64::try_from(i).ok())
             .ok_or_else(|| mismatch("non-negative Int", value))
+    }
+
+    fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
+        match field {
+            ObjectField::Int(i) => Self::try_from(i)
+                .map_err(|_| mismatch_field("non-negative Int", &ObjectField::Int(i))),
+            ObjectField::Value(v) => Self::from_value(v),
+            ObjectField::Owned(v) => Self::from_value(&v),
+            other => Err(mismatch_field("non-negative Int", &other)),
+        }
     }
 }
 
@@ -110,12 +188,34 @@ impl FromValue for usize {
             .and_then(|i| usize::try_from(i).ok())
             .ok_or_else(|| mismatch("non-negative Int", value))
     }
+
+    fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
+        match field {
+            ObjectField::Int(i) => Self::try_from(i)
+                .map_err(|_| mismatch_field("non-negative Int", &ObjectField::Int(i))),
+            ObjectField::Value(v) => Self::from_value(v),
+            ObjectField::Owned(v) => Self::from_value(&v),
+            other => Err(mismatch_field("non-negative Int", &other)),
+        }
+    }
 }
 
 impl FromValue for f64 {
     #[inline]
     fn from_value(value: &Value) -> Result<Self, Error> {
         value.as_f64().ok_or_else(|| mismatch("Float", value))
+    }
+
+    #[inline]
+    #[allow(clippy::cast_precision_loss)]
+    fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
+        match field {
+            ObjectField::Float(f) => Ok(f),
+            ObjectField::Int(i) => Ok(i as Self),
+            ObjectField::Value(v) => Self::from_value(v),
+            ObjectField::Owned(v) => Self::from_value(&v),
+            other => Err(mismatch_field("Float", &other)),
+        }
     }
 }
 
@@ -127,6 +227,16 @@ impl FromValue for String {
             _ => Err(mismatch("String", value)),
         }
     }
+
+    fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
+        match field {
+            ObjectField::Str(s) | ObjectField::Enum(s) => Ok(s.to_owned()),
+            ObjectField::Owned(Value::String(s) | Value::Enum(s)) => Ok(s),
+            ObjectField::Value(v) => Self::from_value(v),
+            ObjectField::Owned(ref v) => Err(mismatch("String", v)),
+            other => Err(mismatch_field("String", &other)),
+        }
+    }
 }
 
 impl<T: FromValue> FromValue for Option<T> {
@@ -136,6 +246,14 @@ impl<T: FromValue> FromValue for Option<T> {
             Ok(None)
         } else {
             T::from_value(value).map(Some)
+        }
+    }
+
+    fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
+        match field {
+            ObjectField::Null | ObjectField::Owned(Value::Null) => Ok(None),
+            ObjectField::Value(v) if v.is_null() => Ok(None),
+            other => T::from_object_field(other).map(Some),
         }
     }
 
@@ -165,6 +283,15 @@ impl FromValue for OrderedMap<String, Value> {
             .as_object()
             .cloned()
             .ok_or_else(|| mismatch("input object", value))
+    }
+
+    fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
+        match field {
+            ObjectField::Owned(Value::Object(map)) => Ok(map),
+            ObjectField::Value(v) => Self::from_value(v),
+            ObjectField::Owned(ref v) => Err(mismatch("input object", v)),
+            other => Err(mismatch_field("input object", &other)),
+        }
     }
 }
 
@@ -350,12 +477,7 @@ pub fn input_field<T: FromValue>(
 #[inline]
 pub fn object_field<T: FromValue>(value: &Value, type_name: &str, field: &str) -> Result<T, Error> {
     match value.get_field(field) {
-        Some(ObjectField::Value(v)) => {
-            T::from_value(v).map_err(|e| field_error(type_name, field, &e))
-        }
-        Some(other) => {
-            T::from_value(&other.into_value()).map_err(|e| field_error(type_name, field, &e))
-        }
+        Some(f) => T::from_object_field(f).map_err(|e| field_error(type_name, field, &e)),
         None => T::absent().ok_or_else(|| missing_field(type_name, field)),
     }
 }

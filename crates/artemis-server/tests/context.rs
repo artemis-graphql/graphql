@@ -266,3 +266,91 @@ fn concurrent_requests_see_their_own_data() {
         );
     }
 }
+
+#[test]
+fn from_object_field_matches_from_value_on_typed_parents() {
+    use artemis_server::{Id, ObjectField, OrderedMap, TypedObject, object_field};
+
+    #[derive(Debug)]
+    struct Item {
+        id: Id,
+        name: String,
+        count: i64,
+        score: f64,
+        active: bool,
+        note: Option<String>,
+    }
+
+    impl TypedObject for Item {
+        fn type_name(&self) -> &'static str {
+            "Item"
+        }
+
+        fn field(&self, name: &str) -> Option<ObjectField<'_>> {
+            match name {
+                "id" => Some(ObjectField::Str(self.id.as_str())),
+                "name" => Some(ObjectField::Str(&self.name)),
+                "count" => Some(ObjectField::Int(self.count)),
+                "score" => Some(ObjectField::Float(self.score)),
+                "active" => Some(ObjectField::Boolean(self.active)),
+                "note" => Some(
+                    self.note
+                        .as_deref()
+                        .map_or(ObjectField::Null, ObjectField::Str),
+                ),
+                "ownedMap" => Some(ObjectField::Owned(Value::Object(OrderedMap::new()))),
+                _ => None,
+            }
+        }
+
+        fn to_value_object(&self) -> OrderedMap<String, Value> {
+            OrderedMap::new()
+        }
+
+        fn as_any(&self) -> &(dyn std::any::Any + Send + Sync + 'static) {
+            self
+        }
+
+        fn into_any_arc(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync + 'static> {
+            self
+        }
+    }
+
+    let val = Value::Typed(Arc::new(Item {
+        id: Id::from("abc"),
+        name: "widget".to_owned(),
+        count: 7,
+        score: 2.5,
+        active: true,
+        note: None,
+    }));
+
+    assert_eq!(
+        object_field::<Id>(&val, "Item", "id").unwrap(),
+        Id::from("abc")
+    );
+    assert_eq!(
+        object_field::<String>(&val, "Item", "name").unwrap(),
+        "widget"
+    );
+    assert_eq!(object_field::<i64>(&val, "Item", "count").unwrap(), 7);
+    assert_eq!(object_field::<i32>(&val, "Item", "count").unwrap(), 7);
+    assert_eq!(object_field::<u32>(&val, "Item", "count").unwrap(), 7);
+    assert_eq!(object_field::<u64>(&val, "Item", "count").unwrap(), 7);
+    assert_eq!(object_field::<usize>(&val, "Item", "count").unwrap(), 7);
+    assert!((object_field::<f64>(&val, "Item", "score").unwrap() - 2.5).abs() < f64::EPSILON);
+    assert!((object_field::<f64>(&val, "Item", "count").unwrap() - 7.0).abs() < f64::EPSILON);
+    assert!(object_field::<bool>(&val, "Item", "active").unwrap());
+    assert_eq!(
+        object_field::<Option<String>>(&val, "Item", "note").unwrap(),
+        None
+    );
+    assert_eq!(
+        object_field::<OrderedMap<String, Value>>(&val, "Item", "ownedMap")
+            .unwrap()
+            .len(),
+        0
+    );
+    assert!(object_field::<i64>(&val, "Item", "name").is_err());
+    assert!(object_field::<String>(&val, "Item", "count").is_err());
+}

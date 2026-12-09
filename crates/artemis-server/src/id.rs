@@ -7,7 +7,7 @@ use std::ops::Deref;
 use artemis_core::{ObjectField, Value};
 
 use crate::error::Error;
-use crate::value::{AsFieldValue, FromValue, IntoValue, TakeFieldValue, mismatch};
+use crate::value::{AsFieldValue, FromValue, IntoValue, TakeFieldValue, mismatch, mismatch_field};
 
 /// A GraphQL `ID` scalar value.
 ///
@@ -174,6 +174,17 @@ impl FromValue for Id {
             Value::String(s) => Ok(Self(s.clone())),
             Value::Int(i) => Ok(Self(i.to_string())),
             _ => Err(mismatch("ID", value)),
+        }
+    }
+
+    fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
+        match field {
+            ObjectField::Str(s) => Ok(Self(s.to_owned())),
+            ObjectField::Int(i) => Ok(Self(i.to_string())),
+            ObjectField::Owned(Value::String(s)) => Ok(Self(s)),
+            ObjectField::Value(v) => Self::from_value(v),
+            ObjectField::Owned(v) => Self::from_value(&v),
+            other => Err(mismatch_field("ID", &other)),
         }
     }
 }

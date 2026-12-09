@@ -26,7 +26,7 @@ use artemis_federation::{
 };
 use artemis_parser::{self as ast, OperationType};
 
-use crate::context::{Ctx, EntityCtx, Shared};
+use crate::context::{AppData, Ctx, EntityCtx, Shared};
 use crate::diagnostics::{BuildError, Diagnostic, DiagnosticCode, hint};
 use crate::directive::{DirectiveLocation, DirectiveSite, DirectiveWiring};
 use crate::entity::{
@@ -391,7 +391,7 @@ pub struct ServerBuilder {
     directives: Vec<(String, Arc<dyn DirectiveWiring>)>,
     entities: Vec<EntityRegistration>,
     loaders: Vec<LoaderFactory>,
-    app: RequestData,
+    app: AppData,
     app_types: Vec<(TypeId, &'static str)>,
     mappers: Vec<(&'static str, RegisteredMapper)>,
     expose_internal: bool,
