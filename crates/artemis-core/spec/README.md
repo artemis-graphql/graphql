@@ -283,6 +283,50 @@ This directory holds TLA+ specifications for the explicit state machines in
   `start_request_mut` borrows disjoint fields in place via
   `split_for_request_start` (removing `restore_owned_instrumentations`), and
   `subscribe_instrumented` gates `started` on `has_active_request`.
+- [`ParseValidation.tla`](ParseValidation.tla) models parse-chain validation
+  attribution (`ParseValidationState`, `ParseValidationPhase`,
+  `ParseValidationEvent`, `ParseValidationAction`,
+  `parse_validation_transition`, `NextParse::run`, and `run_parse_chain` in
+  `src/instrumentation.rs`; `parse_request` and `prepare_operation_parts` in
+  `src/executor.rs`). `ValidationTransition(p, ev)` is the exact 12-row
+  transition table of `parse_validation_transition`, pinned across all 12
+  `(ParseValidationPhase, ParseValidationEvent)` pairs by
+  `instrumentation::tests::parse_validation_transition_agrees_with_spec_on_every_pair`.
+  `ParseValidationState` carries `(by, Weak<ast::Document>)` only in its
+  `Validated` variant (eliminating address-reuse ABA and detecting
+  `Arc::make_mut` mutations on unique `Arc`s). It checks representation
+  alignment (`StateMatchesPhase`, `FinalFlagAgreesWithState`), built-in
+  validation and fragment-cycle guard execution on unvalidated documents
+  (`UnvalidatedRunsBuiltInValidation`, `UnvalidatedRunsCycleGuard`), absence of
+  latched validation on `Err` (`ErrorNeverLatchesValidated`), exact validator
+  attribution across pass-through, swaps, downgrades, and error recovery
+  (`AttributedValidatorExact`), and exact `needs_cached_validate` dispatch
+  (`ValidationHookDispatchExact`). 438 distinct states, depth 9, all 9 probes
+  reached. [`asis/ParseValidationAsIs.tla`](asis/ParseValidationAsIs.tla)
+  (378 distinct states) models the old `Cell<Option<usize>>` one-way latch,
+  kept as evidence; it violates:
+  - `UnvalidatedRunsBuiltInValidation` and `UnvalidatedRunsCycleGuard` (PV-1):
+    an outer `wrap_parse` hook delegating to an inner `ParseResult::validated`
+    hook and then downgrading/replacing the result with `ParseResult::parsed`
+    (`validated: false`) left `validated_by = Some(inner)` latched, skipping
+    both built-in GraphQL validation (under `validate: true`) and
+    `fragment_cycles::cycle_through_field` (under `validate: false`).
+  - `AttributedValidatorExact` and `ValidationHookDispatchExact` (PV-2):
+    an outer `wrap_parse` swapping inner's `validated(doc_a)` for
+    `validated(doc_b)` (or a 3-layer downgrade/error followed by outer
+    re-validation) kept `validated_by` pinned to `inner`, causing the outer
+    supplier to run its own `wrap_validate` and skipping the inner hook's
+    `PerRequest` `wrap_validate`.
+  - `ErrorNeverLatchesValidated` (PV-3): returning
+    `ParseResult { result: Err(...), validated: true }` latched `validated_by`
+    to the failing hook without checking `result.is_ok()`, bypassing validation
+    or mis-attributing `validated_by` when an enclosing hook recovered from the
+    error.
+  Reproduced by `tests/implicit_states.rs::parse_validation::*`. Fixed:
+  `NextParse` threads `Cell<ParseValidationState>` driven exclusively by
+  `parse_validation_transition`, clearing attribution on `Unvalidated`/`Error`,
+  preserving inner attribution on same-`Arc` pass-through, and re-attributing
+  to the returning hook on new or replaced validated documents.
 - [`PersistedApq.tla`](PersistedApq.tla) models automatic persisted
   queries across requests: the APQ registry for one document, a
   `DocumentCache`, a caller's `DocumentOnly` validator, any instrumentation
@@ -625,6 +669,22 @@ Expected: `RequestInstrumentations.tla` passes with all 12 probes reached;
 `StoragePreservedOnUnwind` (masking `ProbeUnwound`), `NoWrongSlotInvocation`,
 `NoStaleStartedWhenInactive`, and `NoDroppedHooks`.
 
+The `ParseValidation` models run the same way:
+
+```bash
+node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-core/spec/ParseValidation.tla"
+
+node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-core/spec/asis/ParseValidationAsIs.tla"
+```
+
+Expected: `ParseValidation.tla` passes with all 9 probes reached;
+`asis/ParseValidationAsIs.tla` violates `ErrorNeverLatchesValidated`,
+`UnvalidatedRunsCycleGuard`, `AttributedValidatorExact` (masking
+`ValidationHookDispatchExact`), and `UnvalidatedRunsBuiltInValidation` with
+all 5 probes reached.
+
 Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that situation (all 5 probes in
 `DispatchDriver.cfg`, all 4 probes in `DefaultCoercion.cfg`, all 4 probes
@@ -673,6 +733,13 @@ Any other name in the list is a bug in the code or in the model; drop the
   `RequestInstrumentations.tla`,
   `executor::tests::storage_transition_agrees_with_spec_on_every_pair`, and
   `tests/implicit_states.rs::request_instrumentations`);
+- `ParseValidationPhase`, `ParseValidationEvent`, `ParseValidationAction`,
+  `parse_validation_transition`, `ParseValidationState`, `NextParse::run`,
+  `run_parse_chain`, `needs_cached_validate`, or `parse_request` /
+  `prepare_operation_parts` in `src/instrumentation.rs` or `src/executor.rs`
+  change (rerun `ParseValidation.tla`, `PersistedApq.tla`,
+  `instrumentation::tests::parse_validation_transition_agrees_with_spec_on_every_pair`,
+  and `tests/implicit_states.rs::parse_validation`);
 - `PersistedOperations`' hooks, `validation_cacheability`,
   `needs_cached_validate` or `validated_by` change, or the server's
   instrumentation order changes (rerun `PersistedApq.tla`);
@@ -744,6 +811,12 @@ Any other name in the list is a bug in the code or in the model; drop the
   outcomes on `"O"`; `> 64`-hook bitmask fallback (`slot_has_phase`) and
   `RequestAction::Respond` hook closing are covered by `HookClose.tla`,
   `tests/wrapping_hooks.rs`, and `tests/implicit_states.rs`.
+- `ParseValidation.tla` models three parse-hook slots (`0..2`) plus the default
+  parser and two distinct `Arc<ast::Document>` identities (`"docA"`, `"docB"`),
+  and abstracts `Arc::as_ptr` / `Weak::as_ptr` identity equality (ABA
+  prevention and `Arc::make_mut` re-allocation are covered by
+  `instrumentation::tests::parse_validation_state_detects_drop_realloc_and_make_mut`
+  and `tests/implicit_states.rs::parse_validation::outer_arc_make_mut_on_unique_validated_doc_reattributes_to_outer`).
 - `PersistedApq.tla` models one document, one validator and three hook
   positions, not trusted-document manifests (covered by
   `tests/persisted_states.rs`) or concurrent registrations (each is one
