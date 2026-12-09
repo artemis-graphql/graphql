@@ -142,7 +142,7 @@ pub fn cf_simple_object_item() -> TokenStream {
             price_cents: i64,
             in_stock: bool,
             tags: Vec<String>,
-            #[graphql(internal)]
+            #[graphql(skip)]
             author_id: i64,
         }
     }

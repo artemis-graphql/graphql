@@ -1,17 +1,18 @@
 //! [`TypeRegistry`] and metadata descriptors for building GraphQL type-system
-//! ASTs and [`artemis_server::ServerBuilder`] registrations.
+//! ASTs and [`ServerBuilder`] registrations.
 
 use std::collections::{HashMap, HashSet};
 
 use artemis_parser::{self as ast, OperationType, Span};
-use artemis_server::{Registration, ServerBuilder};
 
-use crate::ast_util::{
+use crate::{Registration, ServerBuilder};
+
+use super::ast_util::{
     DirectiveMeta, FederationVersion, TypeRef, ast_description, ast_name, ast_string,
 };
 
 /// A boxed [`ServerBuilder`] registration callback collected during schema traversal.
-pub(crate) type BuilderStep = Box<dyn FnOnce(ServerBuilder) -> ServerBuilder>;
+pub type BuilderStep = Box<dyn FnOnce(ServerBuilder) -> ServerBuilder>;
 
 /// Metadata for a GraphQL argument or input-object field.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -844,7 +845,7 @@ impl TypeRegistry {
     /// Returns `true` the first time `type_name` is seen and `false` on
     /// subsequent calls (or once `type_name` has already been registered via
     /// any `register_*` or `add_definition` call). Call this at the top of
-    /// [`crate::GraphQLType::register`] before registering field types so
+    /// [`super::GraphQLType::register`] before registering field types so
     /// recursive types terminate cleanly.
     pub fn begin_type(&mut self, type_name: &str) -> bool {
         let phase = self.type_phase(type_name);
@@ -1289,7 +1290,7 @@ impl TypeRegistry {
 
     /// Finalize the registry into a type-system [`ast::Document`] and its
     /// queued [`ServerBuilder`] registrations.
-    pub(crate) fn into_parts(mut self) -> (ast::Document, Vec<BuilderStep>) {
+    pub fn into_parts(mut self) -> (ast::Document, Vec<BuilderStep>) {
         // Check default root presence before draining `self.types`.
         let has_default_query = self.has_object("Query");
         let has_default_mutation = self.has_object("Mutation");

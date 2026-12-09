@@ -33,7 +33,7 @@ fn main() -> Result<(), CodegenError> {
                 .list_stream("Query.products")
                 .entity_async("Product")
                 // A field resolver receiving `parent: &Product` (including its
-                // `#[graphql(internal)] warehouse` field).
+                // `#[graphql(skip)] warehouse` field).
                 .resolve_async("Product.warehouse"),
         )
         .generate()?;

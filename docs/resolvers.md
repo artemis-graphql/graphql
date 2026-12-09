@@ -16,7 +16,7 @@ three answer every request identically.
 ## The runtime API
 
 A resolver is a closure over a `Ctx`. Return domain structs deriving
-`SimpleObject` (with `#[graphql(internal)]` for Rust-only fields that child
+`SimpleObject` (with `#[graphql(skip)]` for Rust-only fields that child
 resolvers need without exposing them in the schema) and read the typed parent
 with `ctx.parent::<T>()` (or `ctx.parent_arc::<T>()` to carry it into an
 `async move` block). Dynamic `Value::object` and `ctx.parent_field` remain
@@ -32,7 +32,7 @@ struct Catalog { currency: &'static str }
 #[derive(SimpleObject)]
 struct Product {
     sku: String,
-    #[graphql(internal)]
+    #[graphql(skip)]
     cents: i64,
 }
 
@@ -112,7 +112,7 @@ struct Org {
 
 #[derive(SimpleObject, Clone)]
 struct Invoice {
-    #[graphql(internal)]
+    #[graphql(skip)]
     cents: i64,
 }
 
@@ -176,7 +176,7 @@ use artemis_test::Tester;
 struct Book {
     id: String,
     title: String,
-    #[graphql(internal)]
+    #[graphql(skip)]
     author: String,
 }
 
@@ -223,8 +223,15 @@ the `#[resolvers]` impl block when no function body is needed
 (`#[entity(Product, key = "sku", loader = ProductLoader)]` or
 `#[entity(Product, from_representation)]`), or on methods for custom logic
 (`#[entity(Product)]`, `#[entity(Product, batch)]`, or
-`#[entity_key(Product, loader = ProductLoader)]`). The derives `SimpleObject`,
-`InputObject`, `Enum` and `Scalar` implement the value conversions.
+`#[entity_key(Product, loader = ProductLoader)]`). The four data-type derives (`SimpleObject`, `InputObject`, `Enum` and `Scalar`)
+are shared across every Artemis tier — `artemis-code-first` re-exports the exact
+same macros. Each derive emits both the `artemis-server` value conversions and
+`artemis_server::schema` metadata, so a type derived once works in runtime
+closures, `#[resolvers]`, `artemis-codegenerator`'s `Config::map_type`, and
+`CodeFirstSchema` (without needing to depend on `artemis-code-first`).
+Parameter role attributes (`#[arg]`, `#[key]`, `#[data]`, `#[local]`,
+`#[loader]`, `#[parent]`, `#[ctx]`) and `#[entity]` / `#[entity_key]` syntax
+are identical between `#[resolvers]` and `artemis-code-first`'s `#[object]`.
 
 ## Code generation
 

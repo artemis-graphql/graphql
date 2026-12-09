@@ -15,22 +15,23 @@ use quote::{ToTokens, quote};
 use syn::spanned::Spanned;
 use syn::{Expr, FnArg, LitStr, Type};
 
-use crate::args::Args;
+use crate::args::{Args, Positional};
 use crate::diag::Errors;
 use crate::emit::{self, Callee, CratePath, lazy};
 use crate::forms::{
     EntityFlags, EntityFnError, EntityFnKind, EntityItemError, EntityItemKind, EntityKeyError,
     EntitySym, decide_entity_fn, decide_entity_item, decide_entity_key,
 };
-use crate::func::{self, Func, Gen, HelperAttr, Output, Role, Site, StrippedHelper};
+use crate::func::{self, Func, Gen, Output, Role, Site, StrippedHelper};
 use crate::item::{RawImplFn, RawImplItem, RawItemImpl};
+use crate::meta::{
+    Directives, emit_default_expr_to_ast, emit_opt_desc, extract_doc_comment, parse_rename_rule,
+    push_syn_err,
+};
 use crate::names::{RenameRule, strip_raw_owned};
 use crate::types::{last_path_segment, unwrap_first_arg, unwrap_named};
 
-use super::{
-    CfCrate, Directives, emit_default_expr_to_ast, emit_opt_desc, extract_doc_comment,
-    parse_crate_type, parse_rename_rule, push_syn_err,
-};
+use super::{CfCrate, parse_crate_type};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ObjectMode {
@@ -42,6 +43,7 @@ enum ObjectMode {
 
 #[derive(Default)]
 struct ParamMeta {
+    attr_span: Option<Span>,
     desc: Option<String>,
     default: Option<Expr>,
     default_sdl: Option<LitStr>,
@@ -136,12 +138,18 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
                 let s: LitStr = meta.value()?.parse()?;
                 desc_override = Some(s.value());
                 Ok(())
-            } else if meta.path.is_ident("rename_fields") || meta.path.is_ident("rename_all") {
+            } else if meta.path.is_ident("rename_all") {
                 let s: LitStr = meta.value()?.parse()?;
                 if let Some(r) = parse_rename_rule(&s, &mut errors) {
                     rename_fields = r;
                 }
                 Ok(())
+            } else if meta.path.is_ident("rename_fields") || meta.path.is_ident("rename_items") {
+                let bad = meta
+                    .path
+                    .get_ident()
+                    .map_or_else(String::new, ToString::to_string);
+                Err(meta.error(format!("use `rename_all` instead of `{bad}`")))
             } else if meta.path.is_ident("complex") {
                 mode = ObjectMode::Complex;
                 mode_count += 1;
@@ -285,24 +293,47 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
                     );
                 }
                 let parsed = func::parse(&method.sig, &helpers, site, &mut errors);
-                if matches!(ent_mode, EntityMode::LoaderKey { .. }) {
-                    if parsed.is_async {
-                        errors.at(
-                            method.sig.ident.span(),
-                            "an #[entity_key] function projects key fields to a loader key \
-                             synchronously; remove `async`",
-                        );
+                let ret_span = match &method.sig.output {
+                    syn::ReturnType::Default => method.sig.ident.span(),
+                    syn::ReturnType::Type(_, t) => t.span(),
+                };
+                match &ent_mode {
+                    EntityMode::Single => {}
+                    EntityMode::Batch => {
+                        let inputs = parsed
+                            .params
+                            .iter()
+                            .filter(|p| {
+                                matches!(p.role, Role::Input { .. } | Role::Representations)
+                            })
+                            .count();
+                        if inputs != 1 {
+                            errors.at(
+                                method.sig.ident.span(),
+                                "a batch #[entity] function takes exactly one keys parameter (`Vec<K>` or `Vec<Representation>`)",
+                            );
+                        } else if func::batch_output(&parsed).is_none() {
+                            errors.at(
+                                ret_span,
+                                "a batch #[entity] function returns one value per key, in order: `Vec<T>` or `Result<Vec<T>, E>`",
+                            );
+                        }
                     }
-                    if !matches!(parsed.output, Output::Plain(_)) {
-                        let span = match &method.sig.output {
-                            syn::ReturnType::Default => method.sig.ident.span(),
-                            syn::ReturnType::Type(_, t) => t.span(),
-                        };
-                        errors.at(
-                            span,
-                            "an #[entity_key] function returns the loader key `K` (or `Option<K>` \
-                             to reject a representation with `BAD_USER_INPUT`)",
-                        );
+                    EntityMode::LoaderKey { .. } => {
+                        if parsed.is_async {
+                            errors.at(
+                                method.sig.ident.span(),
+                                "an #[entity_key] function projects key fields to a loader key \
+                                 synchronously; remove `async`",
+                            );
+                        }
+                        if !matches!(parsed.output, Output::Plain(_)) {
+                            errors.at(
+                                ret_span,
+                                "an #[entity_key] function returns the loader key `K` (or `Option<K>` \
+                                 to reject a representation with `BAD_USER_INPUT`)",
+                            );
+                        }
                     }
                 }
                 entities.push(EntityEntry {
@@ -327,6 +358,48 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
                 if mode == ObjectMode::Complex && parsed.receiver {
                     parsed.receiver = false;
                     parsed.parent_receiver = true;
+                }
+                let ret_span = match &method.sig.output {
+                    syn::ReturnType::Default => method.sig.ident.span(),
+                    syn::ReturnType::Type(_, t) => t.span(),
+                };
+                match site {
+                    Site::Subscription if matches!(parsed.output, Output::Unit) => {
+                        errors.at(
+                            ret_span,
+                            "a subscription method returns the subscription's source stream: \
+                             `impl Stream<Item = T>` (or `Result<impl Stream<Item = T>, E>`), \
+                             whose items are the events (`T`, or `Result<T, E>` to end with an error)",
+                        );
+                    }
+                    Site::ListStream if matches!(parsed.output, Output::Unit) => {
+                        errors.at(
+                            ret_span,
+                            "an async-list resolver (`#[graphql(stream)]`) returns a stream of \
+                             the list's items: `impl Stream<Item = T>` (or `Result<impl Stream<Item = T>, E>`)",
+                        );
+                    }
+                    Site::Resolver => {
+                        if let Some(stream_ty) = parsed.misplaced_stream() {
+                            errors.spanned(
+                                stream_ty,
+                                "a field resolver returns one value, not a stream: add \
+                                 `#[graphql(stream)]` for an async list, or use \
+                                 `#[object(subscription)]` for a subscription root",
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+                for (param_idx, p) in parsed.params.iter().enumerate() {
+                    if !matches!(p.role, Role::Input { .. })
+                        && let Some(span) = param_metas.get(param_idx).and_then(|m| m.attr_span)
+                    {
+                        errors.at(
+                            span,
+                            "`#[graphql(...)]` on a parameter only applies to GraphQL arguments",
+                        );
+                    }
                 }
                 fields.push(FieldEntry {
                     gql_name,
@@ -390,8 +463,9 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
     });
 
     let container_desc_call = lazy(|out| emit_opt_desc(container_desc.as_deref(), out));
-    let container_dir_calls = lazy(|out| directives.emit_calls(&cf, out));
-    let container_dir_vec = lazy(|out| directives.emit_vec_items(&cf, out));
+    let meta = cf.meta_path();
+    let container_dir_calls = lazy(|out| directives.emit_calls(meta, out));
+    let container_dir_vec = lazy(|out| directives.emit_vec_items(meta, out));
     let implements_lits = &implements;
 
     let reg_step = lazy(|out| {
@@ -515,11 +589,11 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
                     #[allow(unused_variables, deprecated)]
                     fn register_extension(self, __registry: &mut #cf::TypeRegistry) {
                         #register_type_stmts
-                        __registry.register_object_extension(
-                            #cf::ObjectExtensionMeta::new(#gql_name)
-                                #(.implements(#implements_lits))*
-                                #container_dir_calls
-                                #field_meta_calls
+                        __registry.augment_object(
+                            #gql_name,
+                            ::std::vec![#field_meta_vec_items],
+                            ::std::vec![#container_dir_vec],
+                            ::std::vec![#(::std::string::String::from(#implements_lits)),*],
                         );
                         #reg_step
                     }
@@ -630,12 +704,13 @@ fn parse_item_entity_attr(
         *slot = EntitySym::of(p);
     }
     let syms = &sym_buf[..sym_len];
-    if syms.contains(&EntitySym::Ident) {
+    if let Some(Positional::Ident(ty_ident)) = args.positional.first()
+        && EntitySym::of(&args.positional[0]) == EntitySym::Ident
+        && *ty_ident != gql_name
+    {
         errors.spanned(
-            entity_attr,
-            format!(
-                "`#[entity]` on `#[object]` always applies to `{gql_name}`: omit the type name"
-            ),
+            ty_ident,
+            format!("`#[entity]` on `#[object]` for `{gql_name}` cannot target `{ty_ident}`"),
         );
         return None;
     }
@@ -729,11 +804,14 @@ fn prepare_entity_method(
             *slot = EntitySym::of(p);
         }
         let syms = &sym_buf[..sym_len];
-        if syms.contains(&EntitySym::Ident) {
+        if let Some(Positional::Ident(ty_ident)) = args.positional.first()
+            && EntitySym::of(&args.positional[0]) == EntitySym::Ident
+            && *ty_ident != gql_name
+        {
             errors.spanned(
-                entity_attr,
+                ty_ident,
                 format!(
-                    "`#[entity_key]` on `#[object]` always applies to `{gql_name}`: omit the type name"
+                    "`#[entity_key]` on `#[object]` for `{gql_name}` cannot target `{ty_ident}`"
                 ),
             );
             return None;
@@ -769,12 +847,13 @@ fn prepare_entity_method(
             *slot = EntitySym::of(p);
         }
         let syms = &sym_buf[..sym_len];
-        if syms.contains(&EntitySym::Ident) {
+        if let Some(Positional::Ident(ty_ident)) = args.positional.first()
+            && EntitySym::of(&args.positional[0]) == EntitySym::Ident
+            && *ty_ident != gql_name
+        {
             errors.spanned(
-                entity_attr,
-                format!(
-                    "`#[entity]` on `#[object]` always applies to `{gql_name}`: omit the type name"
-                ),
+                ty_ident,
+                format!("`#[entity]` on `#[object]` for `{gql_name}` cannot target `{ty_ident}`"),
             );
             return None;
         }
@@ -861,6 +940,11 @@ fn prepare_field_method(
 
     for attr in &method.attrs {
         if attr.path().is_ident("subscription") {
+            local_errors.spanned(
+                attr,
+                "use `#[object(subscription)]` on the impl block instead of `#[subscription]` on a method",
+            );
+            // Treat as subscription so we do not emit a secondary `misplaced_stream` error.
             is_subscription = true;
             continue;
         }
@@ -934,30 +1018,24 @@ fn prepare_field_method(
 
     // Extract and strip `#[graphql(...)]` from method parameters before `func::parse`.
     let mut param_metas = Vec::with_capacity(method.sig.inputs.len());
-    let mut param_renames: Vec<(usize, LitStr)> = Vec::new();
-    for (input_idx, input) in method.sig.inputs.iter_mut().enumerate() {
+    for input in &mut method.sig.inputs {
         let FnArg::Typed(pt) = input else {
             continue;
         };
         let mut pm = ParamMeta::default();
         if !pt.attrs.is_empty() {
-            let mut rename_arg: Option<LitStr> = None;
-            let mut has_arg_attr = false;
             let mut has_param_dep = false;
 
             for attr in &pt.attrs {
-                let p = attr.path();
-                if p.is_ident("arg") {
-                    has_arg_attr = true;
+                if !attr.path().is_ident("graphql") {
                     continue;
                 }
-                if !p.is_ident("graphql") {
-                    continue;
-                }
+                pm.attr_span.get_or_insert_with(|| attr.span());
                 if let Err(e) = attr.parse_nested_meta(|meta| {
                     if meta.path.is_ident("name") {
-                        rename_arg = Some(meta.value()?.parse()?);
-                        Ok(())
+                        Err(meta.error(
+                            "use `#[arg(\"...\")]` instead of `#[graphql(name = \"...\")]` to rename a parameter",
+                        ))
                     } else if meta.path.is_ident("desc") {
                         let s: LitStr = meta.value()?.parse()?;
                         pm.desc = Some(s.value());
@@ -986,11 +1064,6 @@ fn prepare_field_method(
                 pm.directives.add_rust_deprecated(&pt.attrs);
             }
             strip_attr_in_place(&mut pt.attrs, "graphql");
-            if let Some(name_lit) = rename_arg
-                && !has_arg_attr
-            {
-                param_renames.push((input_idx, name_lit));
-            }
         }
         param_metas.push(pm);
     }
@@ -1003,23 +1076,7 @@ fn prepare_field_method(
         Site::Resolver
     };
 
-    let mut helpers = func::strip_helpers(&mut method.sig, errors);
-    for (input_idx, name_lit) in param_renames {
-        match helpers.binary_search_by_key(&input_idx, |h| h.input_idx) {
-            Ok(_) => {
-                errors.spanned(&name_lit, "`#[arg]`: a parameter takes one role attribute");
-            }
-            Err(pos) => {
-                helpers.insert(
-                    pos,
-                    StrippedHelper {
-                        input_idx,
-                        kind: HelperAttr::ArgName(name_lit),
-                    },
-                );
-            }
-        }
-    }
+    let helpers = func::strip_helpers(&mut method.sig, errors);
 
     Some(PreparedMethod::Field {
         item_idx,
@@ -1212,6 +1269,7 @@ fn emit_field_output_type_ref(
 }
 
 fn emit_field_meta(f: &FieldEntry<'_>, cf: &CfCrate, server: CratePath<'_>, out: &mut TokenStream) {
+    let meta = cf.meta_path();
     let cs = Span::call_site();
     cf.emit(out, cs);
     emit::colon2(out, cs);
@@ -1257,14 +1315,14 @@ fn emit_field_meta(f: &FieldEntry<'_>, cf: &CfCrate, server: CratePath<'_>, out:
                     emit::punct(a, '.', Spacing::Alone, cs);
                     emit::ident(a, "default_value", cs);
                     emit::group(a, Delimiter::Parenthesis, cs, |d| {
-                        emit_default_expr_to_ast(expr, cf, server, d);
+                        emit_default_expr_to_ast(expr, meta, server, d);
                     });
                 }
-                m.directives.emit_calls(cf, a);
+                m.directives.emit_calls(meta, a);
             }
         });
     }
-    f.directives.emit_calls(cf, out);
+    f.directives.emit_calls(meta, out);
 }
 
 fn emit_closure_arg(

@@ -5,41 +5,40 @@
 //! them into [`artemis_server::ServerBuilder`] — standalone or combined with
 //! `.graphql` SDL files and `artemis-schema-first` in a hybrid subgraph.
 //!
-//! Every macro expands strictly to implementations of this crate's public
-//! runtime traits ([`GraphQLType`], [`OutputType`], [`InputType`],
-//! [`ObjectType`], [`ComplexObject`], [`ObjectExtension`],
-//! [`SubscriptionType`]) and [`artemis_server::ServerBuilder`] calls.
+//! Every macro expands strictly to implementations of the shared schema
+//! metadata traits in [`artemis_server::schema`] ([`GraphQLType`],
+//! [`OutputType`], [`InputType`], [`ObjectType`], [`ComplexObject`],
+//! [`ObjectExtension`], [`SubscriptionType`]) and
+//! [`artemis_server::ServerBuilder`] calls. The four data-type derives
+//! (`SimpleObject`, `InputObject`, `Enum`, `Scalar`) are re-exported directly
+//! from `artemis-schema-first`, so a type derived once works in every tier.
 //! Built-in scalar conversions (including [`Id`], re-exported from
 //! `artemis-server`) follow
 //! [`artemis_server`'s built-in scalar mapping](artemis_server#built-in-scalar-mapping).
 
-mod ast_util;
-mod registry;
 mod schema;
 mod types;
 
+pub use artemis_server::schema::{
+    ComplexObject, DirectiveMeta, EnumMeta, EnumValueMeta, FederationVersion, FieldMeta,
+    GraphQLType, InputObjectMeta, InputType, InputValueMeta, InterfaceMeta, ObjectExtension,
+    ObjectExtensionMeta, ObjectMeta, ObjectType, OutputType, ResolverOutput, ScalarMeta,
+    StreamItemOutput, SubscriptionType, TypeRef, TypeRegistry, UnionMeta, ast_string,
+    input_type_ref, output_type_ref, parse_const_value, register_input, register_output,
+    register_resolver_output, resolver_output_type_ref, value_to_ast,
+};
 pub use artemis_server::{Id, LocalContext, LocalContextUpdate, WithLocal};
-pub use ast_util::{
-    DirectiveMeta, FederationVersion, TypeRef, ast_string, parse_const_value, value_to_ast,
-};
-pub use registry::{
-    EnumMeta, EnumValueMeta, FieldMeta, InputObjectMeta, InputValueMeta, InterfaceMeta,
-    ObjectExtensionMeta, ObjectMeta, ScalarMeta, TypeRegistry, UnionMeta,
-};
 pub use schema::{CodeFirstSchema, CodeFirstSchemaBuilder};
-pub use types::{
-    ComplexObject, External, ExternalType, GraphQLType, InputType, ObjectExtension, ObjectType,
-    OutputType, ResolverOutput, StreamItemOutput, SubscriptionType, input_type_ref,
-    output_type_ref, register_input, register_output, register_resolver_output,
-    resolver_output_type_ref,
-};
+pub use types::{External, ExternalType};
 
-/// Code-first proc macros (`#[object]`, `SimpleObject`, `InputObject`, `Enum`,
-/// `Union`, `Interface`, `Scalar`). Enabled by the default `macros` feature.
+/// Code-first proc macros (`#[object]`, `Union`, `Interface`) and the unified
+/// data-type derives (`SimpleObject`, `InputObject`, `Enum`, `Scalar`,
+/// re-exported from `artemis-schema-first`). Enabled by the default `macros`
+/// feature.
 #[cfg(feature = "macros")]
-pub use artemis_code_first_macros::{
-    Enum, InputObject, Interface, Scalar, SimpleObject, Union, object,
-};
+pub use artemis_code_first_macros::{Interface, Union, object};
+#[cfg(feature = "macros")]
+pub use artemis_schema_first::{Enum, InputObject, Scalar, SimpleObject};
 
 /// Re-exports used by macro expansions so callers do not need extra imports.
 #[doc(hidden)]

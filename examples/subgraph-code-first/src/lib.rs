@@ -1,135 +1,49 @@
 //! The example inventory subgraph of `artemis-example-subgraph`, defined
 //! completely code-first with `artemis-code-first` (no `.graphql` file).
 //!
-//! Everything except the schema definition and registrations — the store,
-//! the dataloaders, the domain error, the `DateTime` coercion and the HTTP/WS
-//! routes — is shared with `artemis-example-subgraph`. `tests/equivalence.rs`
+//! Everything except the root schema objects and resolvers — the domain types
+//! (`Product`, `Warehouse`, `Viewer`, `DateTime`), the store, the dataloaders,
+//! the domain error, the `DateTime` coercion and the HTTP/WS routes — is
+//! shared directly with `artemis-example-subgraph` because the unified derives
+//! emit both value conversions and schema metadata. `tests/equivalence.rs`
 //! checks that both servers answer every request identically (data, errors,
 //! federation `_entities`, dataloader batches, SSE and WebSocket transcripts).
 //!
 //! Run it with `cargo run -p artemis-example-subgraph-code-first`.
 
-use std::collections::HashMap;
-use std::convert::Infallible;
 use std::sync::Arc;
 
 use artemis_axum::Shutdown;
-use artemis_code_first::{CodeFirstSchema, Id, Scalar, SimpleObject, object};
-use artemis_dataloader::{BatchLoader, DataLoader};
-use artemis_example_subgraph::datetime;
+use artemis_code_first::{CodeFirstSchema, Id, object};
+use artemis_dataloader::DataLoader;
 use artemis_server::stream::{Iter, Stream, iter};
-use artemis_server::{Error, Server, Value, codes};
+use artemis_server::{Error, Server, codes};
 use axum::Router;
 
 pub use artemis_example_subgraph::{
-    DateTime as StoreDateTime, Inventory, InventoryError, Product as StoreProduct, ProductLoader,
-    USER_HEADER, Viewer as RequestViewer, Warehouse as StoreWarehouse, WarehouseLoader, routes,
-    serve_with,
+    DateTime, Inventory, InventoryError, Product, ProductLoader, USER_HEADER, Viewer, Warehouse,
+    WarehouseLoader, routes, serve_with,
 };
 
-/// An instant in UTC, as an RFC 3339 string: `2024-01-31T12:00:00Z`.
-#[derive(Scalar, Debug, Clone, Copy, PartialEq, Eq)]
-#[graphql(serialize = datetime::serialize, parse = datetime::parse_value)]
-pub struct DateTime(pub i64);
+/// Computed fields and federation entity resolver for the shared [`Product`]
+/// domain type.
+struct ProductResolvers;
 
-/// A product stocked by this subgraph; other subgraphs extend it by SKU.
-#[derive(SimpleObject, Debug, Clone)]
-#[graphql(key = "sku", complex)]
-pub struct Product {
-    /// Stock keeping unit.
-    pub sku: Id,
-    /// Product display name.
-    pub name: String,
-    /// Units currently in stock.
-    pub stock: i64,
-    /// Last modification timestamp.
-    pub updated_at: DateTime,
-    /// Hidden warehouse code used by the `warehouse` field resolver.
-    #[graphql(internal)]
-    pub warehouse_code: String,
-}
-
-impl From<&StoreProduct> for Product {
-    fn from(p: &StoreProduct) -> Self {
-        Self {
-            sku: p.sku.clone(),
-            name: p.name.clone(),
-            stock: p.stock,
-            updated_at: DateTime(p.updated_at.0),
-            warehouse_code: p.warehouse.clone(),
-        }
-    }
-}
-
-impl From<StoreProduct> for Product {
-    fn from(p: StoreProduct) -> Self {
-        Self {
-            sku: p.sku,
-            name: p.name,
-            stock: p.stock,
-            updated_at: DateTime(p.updated_at.0),
-            warehouse_code: p.warehouse,
-        }
-    }
-}
-
-/// Batch-loads code-first [`Product`]s by delegating to the shared
-/// [`ProductLoader`], so `Query.product` and `_entities` share one batch and
-/// cache while returning the code-first `Product` type directly.
-#[derive(Clone)]
-struct CodeFirstProductLoader(ProductLoader);
-
-impl BatchLoader for CodeFirstProductLoader {
-    type Key = String;
-    type Value = Product;
-    type Error = Infallible;
-
-    async fn load(&self, skus: &[String]) -> Result<HashMap<String, Product>, Infallible> {
-        let loaded = self.0.load(skus).await?;
-        Ok(loaded
-            .into_iter()
-            .map(|(k, v)| (k, Product::from(v)))
-            .collect())
-    }
-}
-
-#[object(complex)]
-#[entity(key = "sku", loader = CodeFirstProductLoader)]
-impl Product {
+#[object(extends, name = "Product")]
+#[entity(key = "sku", loader = ProductLoader)]
+impl ProductResolvers {
     /// The warehouse holding this product, batched per level by the warehouse loader.
-    async fn warehouse(&self, warehouses: DataLoader<WarehouseLoader>) -> Result<Warehouse, Error> {
-        let code = self.warehouse_code.clone();
-        let loaded = warehouses
-            .load(code.clone())
+    async fn warehouse(
+        #[parent] product: &Product,
+        warehouses: DataLoader<WarehouseLoader>,
+    ) -> Result<Warehouse, Error> {
+        warehouses
+            .load(product.warehouse.clone())
             .await?
-            .ok_or_else(|| Error::internal_message(format!("warehouse {code} is missing")))?;
-        Ok(Warehouse::from(loaded))
+            .ok_or_else(|| {
+                Error::internal_message(format!("warehouse {} is missing", product.warehouse))
+            })
     }
-}
-
-/// A warehouse holding inventory.
-#[derive(SimpleObject, Debug, Clone)]
-pub struct Warehouse {
-    /// Short warehouse code.
-    pub code: Id,
-    /// City where the warehouse is located.
-    pub city: String,
-}
-
-impl From<StoreWarehouse> for Warehouse {
-    fn from(w: StoreWarehouse) -> Self {
-        Self {
-            code: w.code,
-            city: w.city,
-        }
-    }
-}
-
-/// The authenticated caller identified by `x-user-id`.
-#[derive(SimpleObject, Debug, Clone)]
-pub struct Viewer {
-    /// Caller identifier.
-    pub id: Id,
 }
 
 /// Root query operations.
@@ -140,7 +54,7 @@ impl Query {
     /// A product by SKU, or null if there is none.
     async fn product(
         sku: Id,
-        products: DataLoader<CodeFirstProductLoader>,
+        products: DataLoader<ProductLoader>,
     ) -> Result<Option<Product>, Error> {
         Ok(products.load(sku.into_inner()).await?)
     }
@@ -152,16 +66,12 @@ impl Query {
         updated_since: Option<DateTime>,
         #[data] inventory: &Inventory,
     ) -> Iter<std::vec::IntoIter<Product>> {
-        let products = inventory.list(
-            first.unwrap_or(10),
-            updated_since.map(|d| StoreDateTime(d.0)),
-        );
-        iter(products.into_iter().map(Product::from).collect::<Vec<_>>())
+        iter(inventory.list(first.unwrap_or(10), updated_since))
     }
 
     /// The caller identified by the `x-user-id` header.
-    fn me(#[data] viewer: Option<&RequestViewer>) -> Option<Viewer> {
-        viewer.map(|v| Viewer { id: v.id.clone() })
+    fn me(#[data] viewer: Option<&Viewer>) -> Option<Viewer> {
+        viewer.cloned()
     }
 }
 
@@ -174,7 +84,7 @@ impl Mutation {
     fn restock(
         sku: Id,
         quantity: i64,
-        #[data] viewer: Option<&RequestViewer>,
+        #[data] viewer: Option<&Viewer>,
         #[data] inventory: &Inventory,
     ) -> Result<Product, Error> {
         if viewer.is_none() {
@@ -183,7 +93,7 @@ impl Mutation {
                     .with_code(codes::UNAUTHENTICATED),
             );
         }
-        Ok(Product::from(inventory.restock(&sku, quantity)?))
+        Ok(inventory.restock(&sku, quantity)?)
     }
 }
 
@@ -197,7 +107,7 @@ impl Subscription {
         sku: Option<Id>,
         #[data] inventory: &Inventory,
     ) -> impl Stream<Item = Product> + Send + use<> {
-        inventory.stock_changes(sku.map(Id::into_inner), |p| Product::from(p))
+        inventory.stock_changes(sku.map(Id::into_inner), Product::clone)
     }
 }
 
@@ -207,6 +117,7 @@ pub fn schema() -> CodeFirstSchema {
         .query(Query)
         .mutation(Mutation)
         .subscription(Subscription)
+        .extend_object(ProductResolvers)
         .build()
 }
 
@@ -215,7 +126,7 @@ pub fn server(inventory: &Arc<Inventory>) -> Result<Server, artemis_server::Buil
     Server::builder()
         .incremental_delivery(true)
         .app_data_arc(Arc::clone(inventory))
-        .loader(CodeFirstProductLoader(ProductLoader(Arc::clone(inventory))))
+        .loader(ProductLoader(Arc::clone(inventory)))
         .loader(WarehouseLoader(Arc::clone(inventory)))
         .map_error::<InventoryError>()
         .register(schema())
@@ -237,7 +148,3 @@ pub async fn serve(
     let server = server(&inventory).map_err(std::io::Error::other)?;
     serve_with(listener, server, shutdown).await
 }
-
-// Keep `Value` import used in doc examples/tests if needed.
-#[allow(dead_code)]
-fn _value_check(_: Value) {}

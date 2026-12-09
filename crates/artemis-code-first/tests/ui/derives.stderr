@@ -1,0 +1,83 @@
+error: use `rename_all` instead of `rename_fields`
+  --> tests/ui/derives.rs:15:11
+   |
+15 | #[graphql(rename_fields = "snake_case")]
+   |           ^^^^^^^^^^^^^
+
+error: use `skip` instead of `internal`
+  --> tests/ui/derives.rs:17:15
+   |
+17 |     #[graphql(internal)]
+   |               ^^^^^^^^
+
+error: `skip` fields are hidden from GraphQL; remove `name`
+  --> tests/ui/derives.rs:19:21
+   |
+19 |     #[graphql(skip, name = "x")]
+   |                     ^^^^
+
+error: `skip` fields are hidden from GraphQL; remove field directives
+  --> tests/ui/derives.rs:22:5
+   |
+22 |     skipped_dir: String,
+   |     ^^^^^^^^^^^
+
+error: use `crate` instead of `server_crate`
+  --> tests/ui/derives.rs:26:11
+   |
+26 | #[graphql(server_crate = ::artemis_server)]
+   |           ^^^^^^^^^^^^
+
+error: `skip` fields always use `Default::default()`; remove `default`
+  --> tests/ui/derives.rs:29:5
+   |
+29 |     skipped_default: i64,
+   |     ^^^^^^^^^^^^^^^
+
+error: `skip` fields are not read from the input; remove `default_sdl`
+  --> tests/ui/derives.rs:30:21
+   |
+30 |     #[graphql(skip, default_sdl = "1")]
+   |                     ^^^^^^^^^^^
+
+error: use `rename_all` instead of `rename_items`
+  --> tests/ui/derives.rs:35:11
+   |
+35 | #[graphql(rename_items = "camelCase")]
+   |           ^^^^^^^^^^^^
+
+error: `key(...)` requires `fields = "..."`
+  --> tests/ui/derives.rs:42:11
+   |
+42 | #[graphql(key(resolvable = false))]
+   |           ^^^
+
+error: `override_from(...)` requires `from = "..."`
+  --> tests/ui/derives.rs:45:15
+   |
+45 |     #[graphql(override_from(label = "percent(10)"))]
+   |               ^^^^^^^^^^^^^
+
+error: `serialize` needs `parse` too (both or neither)
+  --> tests/ui/derives.rs:51:11
+   |
+51 | #[graphql(serialize = ser)]
+   |           ^^^^^^^^^
+
+error: `Scalar` wraps exactly one value: `struct Sku(String);` converts through `String`
+  --> tests/ui/derives.rs:55:8
+   |
+55 | struct UnitScalar;
+   |        ^^^^^^^^^^
+
+error: `Union` variants must be single-field tuple variants like `Variant(Type)`
+  --> tests/ui/derives.rs:60:5
+   |
+60 |     Unit,
+   |     ^^^^
+
+error: `Interface` variants must be single-field tuple variants like `Variant(Type)`
+  --> tests/ui/derives.rs:65:5
+   |
+65 |     Named { id: String },
+   |     ^^^^^^^^^^^^^^^^^^^^

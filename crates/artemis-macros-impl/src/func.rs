@@ -349,21 +349,12 @@ fn helper_name(attr: &syn::Attribute) -> Option<&'static str> {
     }
 }
 
-/// A parameter role attribute stripped from a `Signature` prior to borrowed
-/// analysis (`func::parse`), or an explicit GraphQL argument rename from
-/// code-first `#[graphql(name = "...")]`.
-// Almost every entry is `Attr`; keep it inline to avoid a Box allocation per helper.
-#[allow(clippy::large_enum_variant)]
-pub(crate) enum HelperAttr {
-    Attr(&'static str, syn::Attribute),
-    ArgName(LitStr),
-}
-
 /// A parameter role attribute stripped from `sig.inputs[input_idx]` prior to
 /// borrowed analysis (`func::parse`).
 pub(crate) struct StrippedHelper {
     pub(crate) input_idx: usize,
-    pub(crate) kind: HelperAttr,
+    pub(crate) name: &'static str,
+    pub(crate) attr: syn::Attribute,
 }
 
 /// Remove helper role attributes (`#[arg]`, `#[key]`, `#[data]`, `#[local]`,
@@ -392,7 +383,8 @@ pub(crate) fn strip_helpers(sig: &mut Signature, errors: &mut Errors) -> Vec<Str
                     found = true;
                     helpers.push(StrippedHelper {
                         input_idx,
-                        kind: HelperAttr::Attr(name, attr),
+                        name,
+                        attr,
                     });
                 }
             } else {
@@ -453,7 +445,7 @@ pub(crate) fn parse<'a>(
                 let helper = if helpers.get(h_pos).is_some_and(|h| h.input_idx == input_idx) {
                     let h = &helpers[h_pos];
                     h_pos += 1;
-                    Some(&h.kind)
+                    Some((h.name, &h.attr))
                 } else {
                     None
                 };
@@ -639,7 +631,7 @@ fn admit(site: Site, role: &Role<'_>, ty: &Type, uses: &mut Uses, errors: &mut E
 fn role<'a>(
     ident: Option<&Ident>,
     ty: &'a Type,
-    helper: Option<&HelperAttr>,
+    helper: Option<(&'static str, &syn::Attribute)>,
     site: Site,
     is_async: bool,
     errors: &mut Errors,
@@ -652,22 +644,14 @@ fn role<'a>(
     }
     if site == Site::EntityLoader {
         match helper {
-            None | Some(HelperAttr::Attr("key", _)) => {}
-            Some(HelperAttr::Attr(name, attr)) => {
+            None | Some(("key", _)) => {}
+            Some((name, attr)) => {
                 errors.spanned(
                     attr,
                     format!(
                         "`#[{name}]` is not available here: an #[entity_key] function only takes \
                          key fields (or `&Representation`)"
                     ),
-                );
-                return None;
-            }
-            Some(HelperAttr::ArgName(lit)) => {
-                errors.spanned(
-                    lit,
-                    "`#[arg]` is not available here: an #[entity_key] function only takes key \
-                     fields (or `&Representation`)",
                 );
                 return None;
             }
@@ -708,21 +692,11 @@ fn role<'a>(
         })
     };
     match helper {
-        Some(HelperAttr::ArgName(lit)) => {
-            if site.is_entity() {
-                errors.spanned(
-                    lit,
-                    "#[entity] functions take representation fields: use `#[key]`",
-                );
-                return None;
-            }
-            input(Some(lit), errors)
-        }
-        Some(HelperAttr::Attr(kind, attr)) => {
+        Some((kind, attr)) => {
             let args = errors.take(Args::from_attr(attr))?;
-            match *kind {
+            match kind {
                 "arg" | "key" => {
-                    let wrong = match (*kind, site.is_entity()) {
+                    let wrong = match (kind, site.is_entity()) {
                         ("arg", true) => {
                             Some("#[entity] functions take representation fields: use `#[key]`")
                         }
@@ -735,7 +709,7 @@ fn role<'a>(
                         errors.spanned(attr, msg);
                         return None;
                     }
-                    let what = if *kind == "arg" { "#[arg]" } else { "#[key]" };
+                    let what = if kind == "arg" { "#[arg]" } else { "#[key]" };
                     let name = errors.take(args.name(what))?;
                     if site == Site::EntityBatch {
                         return batch_input(ident, ty, name, true, errors);

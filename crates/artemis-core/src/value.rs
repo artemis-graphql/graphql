@@ -54,8 +54,8 @@ impl ObjectField<'_> {
 /// Carrying the domain struct directly in an `Arc<dyn TypedObject>` lets the
 /// executor resolve default GraphQL fields without allocating an intermediate
 /// `OrderedMap<String, Value>`, lets child resolvers borrow `&T` or `Arc<T>`
-/// in O(1) via downcasting, and guarantees `#[graphql(internal)]` /
-/// `#[graphql(skip)]` fields never reach a response.
+/// in O(1) via downcasting, and guarantees `#[graphql(skip)]` fields never
+/// reach a response.
 pub trait TypedObject: Any + Send + Sync {
     /// Concrete GraphQL object type name (used for `__typename`, federation
     /// `_entities`, and default abstract type resolution).

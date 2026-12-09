@@ -5,13 +5,13 @@ use quote::quote;
 
 #[test]
 fn simple_object_expands_typed_object_into_value_and_graphql_type() {
-    let out = code_first::derive_simple_object(quote! {
+    let out = artemis_macros_impl::derive_simple_object(quote! {
         /// A book.
         #[graphql(key = "id", complex)]
         struct Book {
             id: Id,
             title: String,
-            #[graphql(internal)]
+            #[graphql(skip)]
             author_id: i64,
         }
     })
@@ -24,14 +24,14 @@ fn simple_object_expands_typed_object_into_value_and_graphql_type() {
     assert!(out.contains("OutputType"), "{out}");
     assert!(out.contains("ComplexObject"), "{out}");
     assert!(out.contains("DirectiveMeta :: key"), "{out}");
-    // Internal fields stay on the Rust struct (reachable via `&self` / `ctx.parent`)
+    // Skipped fields stay on the Rust struct (reachable via `&self` / `ctx.parent`)
     // and are never exposed as GraphQL fields.
     assert!(!out.contains("\"authorId\""), "{out}");
 }
 
 #[test]
 fn simple_object_with_skip_still_implements_typed_object() {
-    let out = code_first::derive_simple_object(quote! {
+    let out = artemis_macros_impl::derive_simple_object(quote! {
         struct Holder {
             id: Id,
             #[graphql(skip)]
@@ -71,7 +71,7 @@ fn object_modes_expand_expected_traits() {
     )
     .to_string();
     assert!(ext.contains("ObjectExtension"), "{ext}");
-    assert!(ext.contains("register_object_extension"), "{ext}");
+    assert!(ext.contains("augment_object"), "{ext}");
 
     let sub = code_first::object(
         quote!(subscription),
@@ -90,19 +90,19 @@ fn object_modes_expand_expected_traits() {
 
 #[test]
 fn invalid_inputs_produce_compile_errors() {
-    let err = code_first::derive_simple_object(quote! {
+    let err = artemis_macros_impl::derive_simple_object(quote! {
         struct Tuple(i64);
     })
     .to_string();
     assert!(err.contains("compile_error"), "{err}");
 
-    let err = code_first::derive_enum(quote! {
+    let err = artemis_macros_impl::derive_enum(quote! {
         enum Bad { WithData(i64) }
     })
     .to_string();
     assert!(err.contains("compile_error"), "{err}");
 
-    let err = code_first::derive_scalar(quote! {
+    let err = artemis_macros_impl::derive_scalar(quote! {
         #[graphql(serialize = ser)]
         struct BadScalar(i64);
     })

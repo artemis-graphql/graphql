@@ -16,92 +16,98 @@ error: `SimpleObject` does not support generic types
 17 | struct Generic<T> {
    |               ^^^
 
-error: `internal` fields are hidden from GraphQL; remove `name`
-  --> tests/ui/simple_object.rs:24:25
+error: `skip` fields are hidden from GraphQL; remove `name`
+  --> tests/ui/simple_object.rs:24:21
    |
-24 |     #[graphql(internal, name = "x")]
-   |                         ^^^^
+24 |     #[graphql(skip, name = "x")]
+   |                     ^^^^
 
-error: choose either `internal` or `skip`, not both
-  --> tests/ui/simple_object.rs:30:25
+error: use `rename_all` instead of `rename_fields`
+  --> tests/ui/simple_object.rs:29:11
    |
-30 |     #[graphql(internal, skip)]
-   |                         ^^^^
+29 | #[graphql(rename_fields = "snake_case")]
+   |           ^^^^^^^^^^^^^
+
+error: use `skip` instead of `internal`
+  --> tests/ui/simple_object.rs:31:15
+   |
+31 |     #[graphql(internal)]
+   |               ^^^^^^^^
 
 error: `same` is already the GraphQL name of field `first`
-  --> tests/ui/simple_object.rs:38:22
+  --> tests/ui/simple_object.rs:39:22
    |
-38 |     #[graphql(name = "same")]
+39 |     #[graphql(name = "same")]
    |                      ^^^^^^
 
 error: the schema has no type `Prodct` (did you mean `Product`?); name the GraphQL type with #[graphql(name = "...")]
-  --> tests/ui/simple_object.rs:45:8
+  --> tests/ui/simple_object.rs:46:8
    |
-45 | struct Prodct {
+46 | struct Prodct {
    |        ^^^^^^
 
 error: `ProductInput` is an input object type in the schema, not an object type (`SimpleObject`)
-  --> tests/ui/simple_object.rs:52:12
+  --> tests/ui/simple_object.rs:53:12
    |
-52 |     name = "ProductInput"
+53 |     name = "ProductInput"
    |            ^^^^^^^^^^^^^^
 
-error: field `name` is both a visible field on the struct (`name`) and listed in `resolvers`; mark the struct field `#[graphql(internal)]` or remove `name` from `resolvers`
-  --> tests/ui/simple_object.rs:62:18
+error: field `name` is both a visible field on the struct (`name`) and listed in `resolvers`; mark the struct field `#[graphql(skip)]` or remove `name` from `resolvers`
+  --> tests/ui/simple_object.rs:63:18
    |
-62 |     resolvers = ["name", "ghost"]
+63 |     resolvers = ["name", "ghost"]
    |                  ^^^^^^
 
 error: object type `Product` has no field `ghost`
-  --> tests/ui/simple_object.rs:62:26
+  --> tests/ui/simple_object.rs:63:26
    |
-62 |     resolvers = ["name", "ghost"]
+63 |     resolvers = ["name", "ghost"]
    |                          ^^^^^^^
 
 error: field `Product.name`: the field is non-null (`String!`) and the Rust type is an `Option`: return the value itself, or make the field nullable in the SDL
-  --> tests/ui/simple_object.rs:67:11
+  --> tests/ui/simple_object.rs:68:11
    |
-67 |     name: Option<String>,
+68 |     name: Option<String>,
    |           ^^^^^^^^^^^^^^
 
 error: field `Product.stock`: `Int` is a built-in scalar and the Rust type is a string; use `i32`, `i64`, `u32`, `u64`, or `usize`
-  --> tests/ui/simple_object.rs:69:12
+  --> tests/ui/simple_object.rs:70:12
    |
-69 |     stock: String,
+70 |     stock: String,
    |            ^^^^^^
 
 error: field `Product.tags`: the SDL type `[String!]` is a list and the Rust type is not a `Vec`
-  --> tests/ui/simple_object.rs:71:11
+  --> tests/ui/simple_object.rs:72:11
    |
-71 |     tags: String,
+72 |     tags: String,
    |           ^^^^^^
 
-error: object type `Product` has no field `notee` (did you mean `note`?); mark Rust-only fields with `#[graphql(internal)]` or `#[graphql(skip)]`
-  --> tests/ui/simple_object.rs:73:5
+error: object type `Product` has no field `notee` (did you mean `note`?); mark Rust-only fields with `#[graphql(skip)]`
+  --> tests/ui/simple_object.rs:74:5
    |
-73 |     notee: Option<String>,
+74 |     notee: Option<String>,
    |     ^^^^^
 
-error: field `Product.reviews` takes arguments in the schema, so a struct field cannot serve it; mark it `#[graphql(internal)]` and register a field resolver
-  --> tests/ui/simple_object.rs:75:5
+error: field `Product.reviews` takes arguments in the schema, so a struct field cannot serve it; mark it `#[graphql(skip)]` and register a field resolver
+  --> tests/ui/simple_object.rs:76:5
    |
-75 |     reviews: Vec<String>,
+76 |     reviews: Vec<String>,
    |     ^^^^^^^
 
 error: object type `Product` has field `note: String` and the struct has no field for it; add the field, or declare it as resolved with `#[graphql(resolvers = "note")]`
-  --> tests/ui/simple_object.rs:64:8
+  --> tests/ui/simple_object.rs:65:8
    |
-64 | struct BadProduct {
+65 | struct BadProduct {
    |        ^^^^^^^^^^
 
 error: object type `Product` has field `warehouse: Warehouse!` and the struct has no field for it; add the field, or declare it as resolved with `#[graphql(resolvers = "warehouse")]`
-  --> tests/ui/simple_object.rs:64:8
+  --> tests/ui/simple_object.rs:65:8
    |
-64 | struct BadProduct {
+65 | struct BadProduct {
    |        ^^^^^^^^^^
 
 error: async functions return a `'static` future, so they cannot borrow from the request context: take an owned value
-  --> tests/ui/simple_object.rs:82:46
+  --> tests/ui/simple_object.rs:83:46
    |
-82 | async fn async_raw_parent_ref(#[parent] raw: &Value) -> String {
+83 | async fn async_raw_parent_ref(#[parent] raw: &Value) -> String {
    |                                              ^^^^^^
