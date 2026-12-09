@@ -574,20 +574,70 @@ impl ControlQueue {
     }
 }
 
-/// Cold state held only while closing or answering a peer's close frame.
-struct CloseState {
-    frame: Option<CloseFrame>,
-    timer: Option<Pin<Box<Sleep>>>,
-    written: bool,
+/// Keep-alive state held only in [`ConnState::Ready`] when configured.
+struct KeepAliveState {
+    interval: Interval,
+    /// A keep-alive `ping` is in `control`, not written yet.
+    ping_unsent: bool,
 }
 
-/// Mutually exclusive per-phase state (keeps cold init/hook/close fields out
-/// of an idle `Phase::Ready` connection).
-enum PhaseState {
-    AwaitingInit(Option<Pin<Box<Sleep>>>),
-    Initialising(Option<HookFuture>),
-    Ready,
-    Closing(Box<CloseState>),
+/// Active connection state held only while [`Phase::Ready`].
+struct ReadyState {
+    /// Upgrade request parts kept only when a per-operation context hook is configured.
+    parts: Option<Arc<Parts>>,
+    /// The data the init hook attached to every operation.
+    data: RequestData,
+    ops: OpTable,
+    keep_alive: Option<Box<KeepAliveState>>,
+}
+
+/// Where our server-initiated close frame sits while [`Phase::Closing`].
+enum CloseFrameState {
+    /// Close frame built, not yet handed to `Sink::start_send`.
+    Queued(CloseFrame),
+    /// Handed to `Sink::start_send`; waiting for `Sink::poll_flush`.
+    Flushing,
+}
+
+/// Cold state held only while closing ([`Phase::Closing`]).
+struct ClosingState {
+    kind: CloseKind,
+    frame: CloseFrameState,
+    timer: Pin<Box<Sleep>>,
+}
+
+/// Unified, mutually exclusive connection phase and per-phase payload.
+///
+/// [`Phase`] is derived directly from this enum via [`ConnState::phase`], so
+/// phase tags and per-phase resources (`init_timer`, `hook`, `ops`, `data`,
+/// `parts`, `keep_alive`, `ping_unsent`, `CloseFrameState`, `close_timer`)
+/// cannot disagree and illegal combinations are unrepresentable.
+enum ConnState {
+    AwaitingInit {
+        timer: Pin<Box<Sleep>>,
+        parts: Option<Arc<Parts>>,
+    },
+    Initialising {
+        hook: HookFuture,
+        parts: Option<Arc<Parts>>,
+    },
+    Ready(ReadyState),
+    Closing(Box<ClosingState>),
+    Answering(Pin<Box<Sleep>>),
+    Closed,
+}
+
+impl ConnState {
+    const fn phase(&self) -> Phase {
+        match self {
+            Self::AwaitingInit { .. } => Phase::AwaitingInit,
+            Self::Initialising { .. } => Phase::Initialising,
+            Self::Ready(_) => Phase::Ready,
+            Self::Closing(state) => Phase::Closing(state.kind),
+            Self::Answering(_) => Phase::Answering,
+            Self::Closed => Phase::Closed,
+        }
+    }
 }
 
 /// Run one connection until the socket closes. `negotiated`: whether the
@@ -604,7 +654,7 @@ where
 {
     let mut connection = Connection::new(config, parts, socket);
     if !negotiated {
-        connection.close(CloseKind::SubprotocolNotAcceptable, None);
+        connection.on(Event::SubprotocolNotAcceptable);
     } else if connection
         .config
         .shutdown
@@ -623,14 +673,8 @@ pub(super) struct Connection<S, E> {
     read_waker: Waker,
     last_waker: Option<Waker>,
     config: Arc<Config>,
-    parts: Option<Arc<Parts>>,
-    phase: Phase,
-    phase_state: PhaseState,
-    keep_alive: Option<Box<Interval>>,
+    state: ConnState,
     shutdown: Option<Box<crate::shutdown::ShutdownWait>>,
-    /// The data the init hook attached to every operation.
-    data: RequestData,
-    ops: OpTable,
     /// Control replies, written before operation frames.
     control: ControlQueue,
     /// Reusable slab for encoding operation frames without per-frame heap
@@ -643,8 +687,6 @@ pub(super) struct Connection<S, E> {
     /// once all prior frames from the slab have been dropped.
     frame_slab_cap: u32,
     needs_flush: bool,
-    /// A keep-alive `ping` is in `control`, not written yet.
-    ping_unsent: bool,
     _error: PhantomData<fn() -> E>,
 }
 
@@ -674,19 +716,16 @@ where
             read_waker,
             last_waker: None,
             config,
-            parts,
-            phase: Phase::AwaitingInit,
-            phase_state: PhaseState::AwaitingInit(Some(init_timer)),
-            keep_alive: None,
+            state: ConnState::AwaitingInit {
+                timer: init_timer,
+                parts,
+            },
             shutdown,
-            data: RequestData::new(),
-            ops: OpTable::Empty,
             control: ControlQueue::Empty,
             frame_buf: BytesMut::new(),
             frame_hint: 0,
             frame_slab_cap: 0,
             needs_flush: false,
-            ping_unsent: false,
             _error: PhantomData,
         }
     }
@@ -694,75 +733,90 @@ where
     // -----------------------------------------------------------------------
     // The state machine.
 
-    /// Apply `event` and carry out the actions that need nothing but the
-    /// connection; return the action for the caller to finish the rest.
+    #[inline]
+    const fn phase(&self) -> Phase {
+        self.state.phase()
+    }
+
+    /// Apply `event` through [`lifecycle::transition`] and carry out the state
+    /// transition; return the action for the caller to finish the rest.
     fn on(&mut self, event: Event) -> Action {
-        let (phase, action) = self.phase.on(event);
-        self.phase = phase;
+        self.on_with_reason(event, None)
+    }
+
+    fn on_with_reason(&mut self, event: Event, reason: Option<String>) -> Action {
+        let (next_phase, action) = self.phase().on(event);
         match action {
-            Action::Close(kind) => self.begin_close(kind, None),
+            Action::Close(kind) => {
+                debug_assert_eq!(next_phase, Phase::Closing(kind));
+                self.enter_closing(kind, reason);
+            }
             Action::Release => {
-                self.cancel_all();
-                self.phase_state = PhaseState::Ready;
+                debug_assert_eq!(next_phase, Phase::Closed);
+                self.enter_closed();
             }
             Action::Answer => {
-                // Nothing more is written (axum's WebSocket refuses writes
-                // once it read a close frame); flushing sends the reply it
-                // queued.
-                self.cancel_all();
-                self.control.clear();
-                self.needs_flush = true;
-                self.phase_state = PhaseState::Closing(Box::new(CloseState {
-                    frame: None,
-                    timer: Some(Box::pin(tokio::time::sleep(CLOSE_TIMEOUT))),
-                    written: false,
-                }));
+                debug_assert_eq!(next_phase, Phase::Answering);
+                self.enter_answering();
             }
-            _ => {}
+            Action::RunHook | Action::Ack => {
+                unreachable!("hook transitions go through on_init / complete_hook");
+            }
+            Action::None
+            | Action::Pong
+            | Action::Ping
+            | Action::Start
+            | Action::Refuse
+            | Action::Cancel => {
+                debug_assert_eq!(next_phase, self.phase());
+            }
         }
         action
     }
 
-    /// Close with `kind` outside the table (`4406` before the connection
-    /// started), or with a reason the table leaves to the driver.
-    fn close(&mut self, kind: CloseKind, reason: Option<String>) {
-        if kind == CloseKind::SubprotocolNotAcceptable {
-            self.phase = Phase::Closing(kind);
-        }
-        self.begin_close(kind, reason);
-    }
-
-    fn begin_close(&mut self, kind: CloseKind, reason: Option<String>) {
-        self.cancel_all();
+    fn enter_closing(&mut self, kind: CloseKind, reason: Option<String>) {
         let reason = reason
             .or_else(|| kind.reason().map(str::to_owned))
             .unwrap_or_default();
-        self.phase_state = PhaseState::Closing(Box::new(CloseState {
-            frame: Some(CloseFrame {
+        let closing = ConnState::Closing(Box::new(ClosingState {
+            kind,
+            frame: CloseFrameState::Queued(CloseFrame {
                 code: kind.code(),
                 reason: Utf8Bytes::from(truncate_reason(reason)),
             }),
-            timer: Some(Box::pin(tokio::time::sleep(CLOSE_TIMEOUT))),
-            written: false,
+            timer: Box::pin(tokio::time::sleep(CLOSE_TIMEOUT)),
         }));
+        let old = std::mem::replace(&mut self.state, closing);
+        self.teardown_state(old);
     }
 
-    fn set_close_frame(&mut self, code: u16, reason: String) {
-        if let PhaseState::Closing(state) = &mut self.phase_state {
-            state.frame = Some(CloseFrame {
-                code,
-                reason: Utf8Bytes::from(truncate_reason(reason)),
-            });
-        }
+    fn enter_answering(&mut self) {
+        // Nothing more is written (axum's WebSocket refuses writes once it
+        // read a close frame); flushing sends the reply it queued.
+        let answering = ConnState::Answering(Box::pin(tokio::time::sleep(CLOSE_TIMEOUT)));
+        let old = std::mem::replace(&mut self.state, answering);
+        self.teardown_state(old);
+        self.control.clear();
+        self.needs_flush = true;
     }
 
-    /// Cancel every operation (dropping its response stream) and every
-    /// timer and hook.
-    fn cancel_all(&mut self) {
-        self.ops.clear(&self.wake);
-        self.keep_alive = None;
+    fn enter_closed(&mut self) {
+        let old = std::mem::replace(&mut self.state, ConnState::Closed);
+        self.teardown_state(old);
+    }
+
+    /// Release every active operation, timer, hook, and shutdown wait owned by
+    /// the state being left.
+    fn teardown_state(&mut self, old: ConnState) {
         self.shutdown = None;
-        self.parts = None;
+        match old {
+            ConnState::Ready(mut ready) => ready.ops.clear(&self.wake),
+            ConnState::Initialising { hook, .. } => drop_isolated(hook),
+            ConnState::AwaitingInit { .. }
+            | ConnState::Closing(_)
+            | ConnState::Answering(_)
+            | ConnState::Closed => {}
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -781,12 +835,12 @@ where
         let mut budget = BUDGET;
         let mut hit_budget = false;
         while budget > 0 {
-            if self.phase == Phase::Closed {
+            if self.phase() == Phase::Closed {
                 return Poll::Ready(());
             }
             let mut progress = self.poll_signals(cx);
             while budget > 0
-                && self.phase.is_open()
+                && self.phase().is_open()
                 && self.control.len() < CONTROL_LIMIT
                 && self.wake.readable.swap(false, Ordering::AcqRel)
             {
@@ -806,7 +860,7 @@ where
                     Poll::Pending => break,
                 }
             }
-            if self.phase != Phase::Closed {
+            if self.phase() != Phase::Closed {
                 let (wrote, yielded) = self.poll_write(cx, &mut budget);
                 progress |= wrote;
                 if yielded {
@@ -818,81 +872,103 @@ where
                 return Poll::Pending;
             }
         }
-        if self.phase == Phase::Closed {
+        if self.phase() == Phase::Closed {
             return Poll::Ready(());
         }
         if hit_budget || budget == 0 {
+            // Poll signals once before parking/yielding so any future or timer
+            // created during the final iteration (close timer, async init hook,
+            // keep-alive interval) is polled and registered with `cx.waker()`
+            // even if `poll_flush` is backpressured and we do not self-wake.
+            self.poll_signals(cx);
+            if self.phase() == Phase::Closed {
+                return Poll::Ready(());
+            }
             // Yield to other tasks; there is more work to do (unless the
             // socket's write side is backpressured and no reads are waiting).
-            let read_pending = self.phase.is_open()
-                && self.control.len() < CONTROL_LIMIT
-                && self.wake.readable.load(Ordering::Acquire);
-            if !self.needs_flush || read_pending {
+            if should_self_wake(
+                self.phase(),
+                self.control.len(),
+                self.wake.readable.load(Ordering::Acquire),
+                self.needs_flush,
+            ) {
                 cx.waker().wake_by_ref();
             }
         }
         Poll::Pending
     }
 
-    /// Shutdown, timers and the init hook.
+    /// Shutdown, timers and the init hook, polled in strict phase-DAG order:
+    /// `shutdown` -> `AwaitingInit` -> `Initialising` -> `Ready` -> `Closing` /
+    /// `Answering`. Any phase transition caused by one signal immediately polls
+    /// and registers the resulting phase's signal future in the same call.
     fn poll_signals(&mut self, cx: &mut Context<'_>) -> bool {
         let mut progress = false;
+
+        // 1. Graceful shutdown (only while open -> may move to Closing).
         if let Some(shutdown) = &mut self.shutdown
             && Pin::new(&mut **shutdown).poll(cx).is_ready()
         {
             self.shutdown = None;
-            if self.phase.is_open() {
+            if self.phase().is_open() {
                 self.on(Event::Shutdown);
             }
             progress = true;
         }
-        match (&self.phase, &mut self.phase_state) {
-            (Phase::AwaitingInit, PhaseState::AwaitingInit(timer)) => {
-                if timer
-                    .as_mut()
-                    .is_some_and(|t| t.as_mut().poll(cx).is_ready())
-                {
-                    *timer = None;
-                    self.on(Event::InitTimeout);
-                    progress = true;
-                }
-            }
-            (Phase::Initialising, PhaseState::Initialising(hook)) => {
-                if let Some(fut) = hook.as_mut()
-                    && let Poll::Ready(outcome) = fut.as_mut().poll(cx)
-                {
-                    *hook = None;
-                    self.on_hook(outcome);
-                    progress = true;
-                }
-            }
-            (Phase::Closing(_) | Phase::Answering, PhaseState::Closing(state)) => {
-                if state
-                    .timer
-                    .as_mut()
-                    .is_some_and(|t| t.as_mut().poll(cx).is_ready())
-                {
-                    // The peer does not take our close frame: give up on it.
-                    state.timer = None;
-                    self.on(Event::CloseSent);
-                    progress = true;
-                }
-            }
-            _ => {}
+
+        // 2. Init timeout (AwaitingInit -> may move to Closing).
+        if let ConnState::AwaitingInit { timer, .. } = &mut self.state
+            && timer.as_mut().poll(cx).is_ready()
+        {
+            self.on(Event::InitTimeout);
+            progress = true;
         }
-        if self.phase == Phase::Ready
-            && let Some(keep_alive) = &mut self.keep_alive
-            && keep_alive.poll_tick(cx).is_ready()
+
+        // 3. Async init hook (Initialising -> may move to Ready or Closing).
+        if let ConnState::Initialising { hook, .. } = &mut self.state
+            && let Poll::Ready(outcome) = hook.as_mut().poll(cx)
+        {
+            let ConnState::Initialising { hook, parts } =
+                std::mem::replace(&mut self.state, ConnState::Closed)
+            else {
+                unreachable!();
+            };
+            drop_isolated(hook);
+            self.complete_hook(parts, outcome);
+            progress = true;
+        }
+
+        // 4. Keep-alive interval (Ready -> stays Ready, may queue a ping).
+        if let ConnState::Ready(ready) = &mut self.state
+            && let Some(keep_alive) = &mut ready.keep_alive
+            && keep_alive.interval.poll_tick(cx).is_ready()
         {
             let event = Event::KeepAlive {
-                ping_unsent: self.ping_unsent,
+                ping_unsent: keep_alive.ping_unsent,
             };
             if self.on(event) == Action::Ping {
                 self.control.push_back(message::ping());
-                self.ping_unsent = true;
+                if let ConnState::Ready(ready) = &mut self.state
+                    && let Some(keep_alive) = &mut ready.keep_alive
+                {
+                    keep_alive.ping_unsent = true;
+                }
             }
             progress = true;
         }
+
+        // 5. Close timeout (Closing or Answering -> may move to Closed).
+        let close_timed_out = match &mut self.state {
+            ConnState::Closing(state) => state.timer.as_mut().poll(cx).is_ready(),
+            ConnState::Answering(timer) => timer.as_mut().poll(cx).is_ready(),
+            _ => false,
+        };
+        if close_timed_out {
+            // The peer does not take our close frame: give up on it.
+            self.on(Event::CloseSent);
+            progress = true;
+        }
+
         progress
     }
 
@@ -926,10 +1002,11 @@ where
     /// frame; flush when idle or when `budget` is exhausted. Returns
     /// `(made_progress, hit_budget)`.
     fn poll_write(&mut self, cx: &mut Context<'_>, budget: &mut usize) -> (bool, bool) {
-        if self.phase == Phase::Answering {
+        if matches!(self.state, ConnState::Answering(_)) {
             // Only the socket's reply to the peer's close frame goes out.
             return match Pin::new(&mut self.socket).poll_flush(cx) {
                 Poll::Ready(_) => {
+                    self.needs_flush = false;
                     self.on(Event::CloseSent);
                     (true, false)
                 }
@@ -942,7 +1019,10 @@ where
         // Rewind the reusable frame slab once per write batch if the client
         // has already dropped all frames from the previous batch, so the tail
         // of the slab does not get partially written and force a fresh slab.
-        if self.phase == Phase::Ready && !self.ops.is_empty() && self.frame_slab_cap > 0 {
+        if let ConnState::Ready(ready) = &self.state
+            && !ready.ops.is_empty()
+            && self.frame_slab_cap > 0
+        {
             let slab = self.frame_slab_cap as usize;
             if self.frame_buf.capacity() < slab {
                 let _ = self.frame_buf.try_reclaim(slab);
@@ -951,13 +1031,7 @@ where
 
         while *budget > 0 {
             if !self.control.is_empty() {
-                match self.try_send(cx, |this| {
-                    let text = this.control.pop_front().expect("checked non-empty");
-                    if this.ping_unsent && text.as_str() == message::PING {
-                        this.ping_unsent = false;
-                    }
-                    Message::Text(text)
-                }) {
+                match self.send_next_control(cx) {
                     Poll::Pending => break,
                     Poll::Ready(Err(())) => return (true, false),
                     Poll::Ready(Ok(())) => {
@@ -967,33 +1041,23 @@ where
                     }
                 }
             }
-            if matches!(self.phase, Phase::Closing(_)) {
-                let has_close = matches!(
-                    &self.phase_state,
-                    PhaseState::Closing(s) if s.frame.is_some() && !s.written
-                );
-                if has_close {
-                    match self.try_send(cx, |this| {
-                        let PhaseState::Closing(state) = &mut this.phase_state else {
-                            unreachable!();
-                        };
-                        state.written = true;
-                        Message::Close(state.frame.take())
-                    }) {
-                        Poll::Pending => break,
-                        Poll::Ready(Err(())) => return (true, false),
-                        Poll::Ready(Ok(())) => {
-                            *budget -= 1;
-                            progress = true;
-                        }
+            if matches!(self.state, ConnState::Closing(_)) {
+                if let Poll::Ready(res) = self.send_queued_close(cx) {
+                    if res.is_err() {
+                        return (true, false);
                     }
+                    *budget -= 1;
+                    progress = true;
                 }
                 break;
             }
-            if self.phase != Phase::Ready || self.ops.is_empty() {
+            let ConnState::Ready(ready) = &mut self.state else {
+                break;
+            };
+            if ready.ops.is_empty() {
                 break;
             }
-            if let OpTable::Many(multi) = &mut self.ops {
+            if let OpTable::Many(multi) = &mut ready.ops {
                 self.wake.drain_ready(&mut multi.local_ready);
                 if multi.local_ready.is_empty() {
                     break;
@@ -1004,7 +1068,17 @@ where
                 Poll::Ready(Err(_)) => return (self.socket_failed(), false),
                 Poll::Ready(Ok(())) => {}
             }
-            let Some(text) = self.poll_next_op(cx) else {
+            let ConnState::Ready(ready) = &mut self.state else {
+                unreachable!("state is Ready");
+            };
+            let Some(text) = poll_next_op(
+                &mut ready.ops,
+                &self.wake,
+                cx,
+                &mut self.frame_buf,
+                &mut self.frame_hint,
+                &mut self.frame_slab_cap,
+            ) else {
                 break;
             };
             if Pin::new(&mut self.socket)
@@ -1033,13 +1107,49 @@ where
         (progress, hit_budget)
     }
 
+    fn send_next_control(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), ()>> {
+        self.try_send(cx, |this| {
+            let text = this.control.pop_front().expect("checked non-empty");
+            if let ConnState::Ready(ready) = &mut this.state
+                && let Some(keep_alive) = &mut ready.keep_alive
+                && keep_alive.ping_unsent
+                && text.as_str() == message::PING
+            {
+                keep_alive.ping_unsent = false;
+            }
+            Message::Text(text)
+        })
+    }
+
+    fn send_queued_close(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), ()>> {
+        let has_close = matches!(
+            &self.state,
+            ConnState::Closing(s) if matches!(s.frame, CloseFrameState::Queued(_))
+        );
+        if !has_close {
+            return Poll::Pending;
+        }
+        self.try_send(cx, |this| {
+            let ConnState::Closing(state) = &mut this.state else {
+                unreachable!();
+            };
+            let CloseFrameState::Queued(frame) =
+                std::mem::replace(&mut state.frame, CloseFrameState::Flushing)
+            else {
+                unreachable!();
+            };
+            Message::Close(Some(frame))
+        })
+    }
+
     fn flush_socket(&mut self, cx: &mut Context<'_>) -> bool {
         match Pin::new(&mut self.socket).poll_flush(cx) {
             Poll::Ready(Ok(())) => {
                 self.needs_flush = false;
-                let close_written =
-                    matches!(&self.phase_state, PhaseState::Closing(s) if s.written);
-                if close_written && matches!(self.phase, Phase::Closing(_)) {
+                if matches!(
+                    &self.state,
+                    ConnState::Closing(s) if matches!(s.frame, CloseFrameState::Flushing)
+                ) {
                     self.on(Event::CloseSent);
                 }
                 true
@@ -1049,104 +1159,16 @@ where
         }
     }
 
-    /// Poll ready operations until one yields a frame or none are ready.
-    /// Applies `op_transition` at the moment the frame is produced.
-    fn poll_next_op(&mut self, cx: &mut Context<'_>) -> Option<Utf8Bytes> {
-        match &mut self.ops {
-            OpTable::Empty => None,
-            OpTable::One(op) => {
-                debug_assert!(op.stage.may_send());
-                match op.poll(
-                    cx,
-                    &mut self.frame_buf,
-                    &mut self.frame_hint,
-                    &mut self.frame_slab_cap,
-                ) {
-                    OpOutput::Next(text) => {
-                        op.stage = op.stage.on(OpEvent::Next);
-                        Some(text)
-                    }
-                    OpOutput::Complete(text) => {
-                        op.stage = op.stage.on(OpEvent::Complete);
-                        self.ops = OpTable::Empty;
-                        Some(text)
-                    }
-                    OpOutput::Error(text) => {
-                        op.stage = op.stage.on(OpEvent::Error);
-                        self.ops = OpTable::Empty;
-                        Some(text)
-                    }
-                    OpOutput::Pending => None,
-                }
-            }
-            OpTable::Many(multi) => {
-                let mut finished = false;
-                let out = loop {
-                    let Some(slot) = multi.local_ready.pop_front() else {
-                        self.wake.drain_ready(&mut multi.local_ready);
-                        if multi.local_ready.is_empty() {
-                            break None;
-                        }
-                        continue;
-                    };
-                    let Some(op) = multi.slots.get_mut(slot).and_then(Option::as_mut) else {
-                        continue;
-                    };
-                    debug_assert!(op.stage.may_send());
-                    let waker_arc = op.waker.as_ref().expect("multi-op slot has waker");
-                    // Clear `queued` BEFORE polling so any wakeup arriving
-                    // during `op.poll` re-enqueues this slot.
-                    waker_arc.queued.store(false, Ordering::SeqCst);
-                    let op_waker = Waker::from(Arc::clone(waker_arc));
-                    let mut op_cx = Context::from_waker(&op_waker);
-                    let output = poll_op_parts(
-                        &mut op.state,
-                        &op.frames,
-                        &mut op_cx,
-                        &mut self.frame_buf,
-                        &mut self.frame_hint,
-                        &mut self.frame_slab_cap,
-                    );
-                    match output {
-                        OpOutput::Next(text) => {
-                            op.stage = op.stage.on(OpEvent::Next);
-                            // Round-robin: move this slot to the back of the
-                            // ready queue so other ready operations get a turn.
-                            waker_arc.enqueue_local(&mut multi.local_ready);
-                            break Some(text);
-                        }
-                        OpOutput::Complete(text) => {
-                            op.stage = op.stage.on(OpEvent::Complete);
-                            multi.remove_slot(slot);
-                            finished = true;
-                            break Some(text);
-                        }
-                        OpOutput::Error(text) => {
-                            op.stage = op.stage.on(OpEvent::Error);
-                            multi.remove_slot(slot);
-                            finished = true;
-                            break Some(text);
-                        }
-                        OpOutput::Pending => {}
-                    }
-                };
-                if finished {
-                    self.ops.collapse_if_small(&self.wake);
-                }
-                out
-            }
-        }
-    }
-
     /// The socket failed while writing: the peer is gone (or, when
     /// closing, our close frame cannot go out).
     fn socket_failed(&mut self) -> bool {
-        let event = if self.phase.is_open() {
+        let phase = self.phase();
+        let event = if phase.is_open() {
             Event::PeerClosed
         } else {
             Event::CloseSent
         };
-        if self.phase != Phase::Closed {
+        if phase != Phase::Closed {
             self.on(event);
         }
         true
@@ -1172,16 +1194,10 @@ where
         }
         match message::decode(bytes) {
             Err(Invalid(reason)) => {
-                if self.on(Event::Invalid) == Action::Close(CloseKind::BadRequest) {
-                    self.set_close_frame(CloseKind::BadRequest.code(), reason);
-                }
+                self.on_with_reason(Event::Invalid, Some(reason));
             }
             Ok(ClientMessage::ConnectionInit(payload)) => {
-                if self.on(Event::Init) == Action::RunHook {
-                    // The init timeout is over (PROTOCOL.md "ConnectionInit").
-                    self.phase_state = PhaseState::Initialising(None);
-                    self.run_hook(payload);
-                }
+                self.on_init(payload);
             }
             Ok(ClientMessage::Ping(payload)) => {
                 if self.on(Event::Ping) == Action::Pong {
@@ -1194,7 +1210,8 @@ where
             Ok(ClientMessage::Subscribe { id, params }) => self.on_subscribe(id.as_ref(), params),
             Ok(ClientMessage::Complete { id }) => {
                 if self.on(Event::Complete) == Action::Cancel
-                    && let Some(operation) = self.ops.remove_by_id(id.as_ref(), &self.wake)
+                    && let ConnState::Ready(ready) = &mut self.state
+                    && let Some(operation) = ready.ops.remove_by_id(id.as_ref(), &self.wake)
                 {
                     let _ = operation.stage.on(OpEvent::ClientComplete);
                 }
@@ -1202,12 +1219,82 @@ where
         }
     }
 
+    fn on_init(&mut self, payload: Option<OrderedMap<String, Value>>) {
+        let (next_phase, action) = self.phase().on(Event::Init);
+        match action {
+            Action::Close(kind) => {
+                debug_assert_eq!(next_phase, Phase::Closing(kind));
+                self.enter_closing(kind, None);
+            }
+            Action::RunHook => {
+                debug_assert_eq!(next_phase, Phase::Initialising);
+                // The init timeout is over (PROTOCOL.md "ConnectionInit").
+                let ConnState::AwaitingInit { parts, .. } =
+                    std::mem::replace(&mut self.state, ConnState::Closed)
+                else {
+                    unreachable!("RunHook only happens from AwaitingInit");
+                };
+                match &self.config.init {
+                    None => {
+                        self.complete_hook(parts, HookOutcome::Accepted(ConnectionData::default()));
+                    }
+                    Some(InitHook::Sync(hook)) => {
+                        let init = ConnectionInit {
+                            parts: Arc::clone(parts.as_ref().expect("parts kept for init hook")),
+                            payload,
+                        };
+                        let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| hook(init)))
+                            .map_or(HookOutcome::Panicked, outcome_of);
+                        self.complete_hook(parts, outcome);
+                    }
+                    Some(InitHook::Async(hook)) => {
+                        let init = ConnectionInit {
+                            parts: Arc::clone(parts.as_ref().expect("parts kept for init hook")),
+                            payload,
+                        };
+                        let hook = Arc::clone(hook);
+                        let fut: HookFuture = Box::pin(async move {
+                            // The hook itself may panic before returning its future.
+                            let Ok(future) =
+                                std::panic::catch_unwind(AssertUnwindSafe(|| hook(init)))
+                            else {
+                                return HookOutcome::Panicked;
+                            };
+                            CatchUnwind(future)
+                                .await
+                                .map_or(HookOutcome::Panicked, outcome_of)
+                        });
+                        self.state = ConnState::Initialising { hook: fut, parts };
+                    }
+                }
+            }
+            Action::None => {
+                debug_assert_eq!(next_phase, self.phase());
+            }
+            _ => unreachable!("unexpected action {action:?} for Event::Init"),
+        }
+    }
+
     fn on_subscribe(&mut self, id: &str, params: Params) {
-        let event = Event::Subscribe {
-            duplicate: self.ops.contains_id(id),
-            at_limit: self.ops.len() >= self.config.max_operations,
+        let event = match &self.state {
+            ConnState::Ready(ready) => Event::Subscribe {
+                duplicate: ready.ops.contains_id(id),
+                at_limit: ready.ops.len() >= self.config.max_operations,
+            },
+            _ => Event::Subscribe {
+                duplicate: false,
+                at_limit: false,
+            },
         };
-        match self.on(event) {
+        let reason = matches!(
+            event,
+            Event::Subscribe {
+                duplicate: true,
+                ..
+            }
+        )
+        .then(|| format!("Subscriber for {id} already exists"));
+        match self.on_with_reason(event, reason) {
             Action::Start => self.start(id, params),
             Action::Refuse => {
                 let error = GraphQLError::new(format!(
@@ -1217,87 +1304,74 @@ where
                 self.control
                     .push_back(OperationFrames::new(id).error(&[error]));
             }
-            Action::Close(CloseKind::SubscriberExists) => {
-                self.set_close_frame(
-                    CloseKind::SubscriberExists.code(),
-                    format!("Subscriber for {id} already exists"),
-                );
-            }
             _ => {}
         }
     }
 
-    fn run_hook(&mut self, payload: Option<OrderedMap<String, Value>>) {
-        match &self.config.init {
-            None => self.on_hook(HookOutcome::Accepted(ConnectionData::default())),
-            Some(InitHook::Sync(hook)) => {
-                let init = ConnectionInit {
-                    parts: Arc::clone(self.parts.as_ref().expect("parts kept for init hook")),
-                    payload,
-                };
-                let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| hook(init)))
-                    .map_or(HookOutcome::Panicked, outcome_of);
-                self.on_hook(outcome);
-            }
-            Some(InitHook::Async(hook)) => {
-                let init = ConnectionInit {
-                    parts: Arc::clone(self.parts.as_ref().expect("parts kept for init hook")),
-                    payload,
-                };
-                let hook = Arc::clone(hook);
-                self.phase_state = PhaseState::Initialising(Some(Box::pin(async move {
-                    // The hook itself may panic before returning its future.
-                    let Ok(future) = std::panic::catch_unwind(AssertUnwindSafe(|| hook(init)))
-                    else {
-                        return HookOutcome::Panicked;
-                    };
-                    CatchUnwind(future)
-                        .await
-                        .map_or(HookOutcome::Panicked, outcome_of)
-                })));
-            }
-        }
-    }
-
-    fn on_hook(&mut self, outcome: HookOutcome) {
+    fn complete_hook(&mut self, parts: Option<Arc<Parts>>, outcome: HookOutcome) {
         match outcome {
             HookOutcome::Accepted(ConnectionData { data, ack }) => {
-                if self.on(Event::HookAccepted) == Action::Ack {
-                    self.phase_state = PhaseState::Ready;
-                    if self.config.context.is_none() {
-                        // No per-operation context hook: release upgrade parts now.
-                        self.parts = None;
-                    }
-                    self.data = data;
-                    self.control
-                        .push_back(message::connection_ack(ack.as_ref()));
-                    if let Some(period) = self.config.keep_alive {
-                        let mut interval =
-                            tokio::time::interval_at(Instant::now() + period, period);
-                        interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
-                        self.keep_alive = Some(Box::new(interval));
-                    }
-                }
+                let (next_phase, action) = Phase::Initialising.on(Event::HookAccepted);
+                debug_assert_eq!((next_phase, action), (Phase::Ready, Action::Ack));
+                // Release upgrade parts now if there is no per-operation context hook.
+                let parts = if self.config.context.is_some() {
+                    parts
+                } else {
+                    None
+                };
+                let keep_alive = self.config.keep_alive.map(|period| {
+                    let mut interval = tokio::time::interval_at(Instant::now() + period, period);
+                    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+                    Box::new(KeepAliveState {
+                        interval,
+                        ping_unsent: false,
+                    })
+                });
+                self.control
+                    .push_back(message::connection_ack(ack.as_ref()));
+                self.state = ConnState::Ready(ReadyState {
+                    parts,
+                    data,
+                    ops: OpTable::Empty,
+                    keep_alive,
+                });
             }
             HookOutcome::Rejected(rejected) => {
-                if self.on(Event::HookRejected) == Action::Close(CloseKind::Forbidden) {
-                    self.set_close_frame(CloseKind::Forbidden.code(), rejected.reason);
-                }
+                let (next_phase, action) = Phase::Initialising.on(Event::HookRejected);
+                debug_assert_eq!(
+                    (next_phase, action),
+                    (
+                        Phase::Closing(CloseKind::Forbidden),
+                        Action::Close(CloseKind::Forbidden)
+                    )
+                );
+                self.enter_closing(CloseKind::Forbidden, Some(rejected.reason));
             }
             HookOutcome::Panicked => {
-                self.on(Event::HookPanicked);
+                let (next_phase, action) = Phase::Initialising.on(Event::HookPanicked);
+                debug_assert_eq!(
+                    (next_phase, action),
+                    (
+                        Phase::Closing(CloseKind::Internal),
+                        Action::Close(CloseKind::Internal)
+                    )
+                );
+                self.enter_closing(CloseKind::Internal, None);
             }
         }
     }
 
     /// Register the operation in this connection's slot table.
     fn start(&mut self, id: &str, params: Params) {
+        let ConnState::Ready(ready) = &mut self.state else {
+            unreachable!("Action::Start only happens in Ready");
+        };
         let mut request = params.into_request();
-        request.data = self.data.clone();
+        request.data = ready.data.clone();
         let state = if let Some(hook) = &self.config.context {
-            let parts = self.parts.as_ref().expect("parts kept for context hook");
+            let parts = ready.parts.as_ref().expect("parts kept for context hook");
             match std::panic::catch_unwind(AssertUnwindSafe(|| hook(parts, request))) {
-                Ok(Ok(hooked)) => self.subscribe(hooked),
+                Ok(Ok(hooked)) => subscribe(&self.config, hooked),
                 Ok(Err(mut errors)) => {
                     if errors.is_empty() {
                         errors.push(GraphQLError::new("The operation was refused"));
@@ -1309,26 +1383,132 @@ where
                 }
             }
         } else {
-            self.subscribe(request)
+            subscribe(&self.config, request)
         };
-        self.ops.insert(id, state, &self.wake);
+        ready.ops.insert(id, state, &self.wake);
     }
+}
 
-    /// Subscribe `request` (after the context hook): a persisted request
-    /// the server cannot resolve is answered with
-    /// `PERSISTED_QUERY_NOT_SUPPORTED`, as over HTTP
-    /// (`params::unsupported_persisted`).
-    fn subscribe(&self, request: Request) -> OpState {
-        if crate::params::unsupported_persisted(&request, &self.config.server) {
-            return OpState::ImmediateError(
-                persisted_query_not_supported_response()
-                    .errors
-                    .into_boxed_slice(),
-            );
-        }
-        let server = self.config.server.clone();
-        OpState::Subscribing(Box::pin(async move { server.subscribe(request).await }))
+/// Subscribe `request` (after the context hook): a persisted request the
+/// server cannot resolve is answered with `PERSISTED_QUERY_NOT_SUPPORTED`, as
+/// over HTTP (`params::unsupported_persisted`).
+fn subscribe(config: &Config, request: Request) -> OpState {
+    if crate::params::unsupported_persisted(&request, &config.server) {
+        return OpState::ImmediateError(
+            persisted_query_not_supported_response()
+                .errors
+                .into_boxed_slice(),
+        );
     }
+    let server = config.server.clone();
+    OpState::Subscribing(Box::pin(async move { server.subscribe(request).await }))
+}
+
+/// Poll ready operations until one yields a frame or none are ready.
+/// Applies `op_transition` at the moment the frame is produced.
+fn poll_next_op(
+    ops: &mut OpTable,
+    wake: &ConnWake,
+    cx: &mut Context<'_>,
+    frame_buf: &mut BytesMut,
+    frame_hint: &mut u32,
+    frame_slab_cap: &mut u32,
+) -> Option<Utf8Bytes> {
+    match ops {
+        OpTable::Empty => None,
+        OpTable::One(op) => {
+            debug_assert!(op.stage.may_send());
+            match op.poll(cx, frame_buf, frame_hint, frame_slab_cap) {
+                OpOutput::Next(text) => {
+                    op.stage = op.stage.on(OpEvent::Next);
+                    Some(text)
+                }
+                OpOutput::Complete(text) => {
+                    op.stage = op.stage.on(OpEvent::Complete);
+                    *ops = OpTable::Empty;
+                    Some(text)
+                }
+                OpOutput::Error(text) => {
+                    op.stage = op.stage.on(OpEvent::Error);
+                    *ops = OpTable::Empty;
+                    Some(text)
+                }
+                OpOutput::Pending => None,
+            }
+        }
+        OpTable::Many(multi) => {
+            let mut finished = false;
+            let out = loop {
+                let Some(slot) = multi.local_ready.pop_front() else {
+                    wake.drain_ready(&mut multi.local_ready);
+                    if multi.local_ready.is_empty() {
+                        break None;
+                    }
+                    continue;
+                };
+                let Some(op) = multi.slots.get_mut(slot).and_then(Option::as_mut) else {
+                    continue;
+                };
+                debug_assert!(op.stage.may_send());
+                let waker_arc = op.waker.as_ref().expect("multi-op slot has waker");
+                // Clear `queued` BEFORE polling so any wakeup arriving
+                // during `op.poll` re-enqueues this slot.
+                waker_arc.queued.store(false, Ordering::SeqCst);
+                let op_waker = Waker::from(Arc::clone(waker_arc));
+                let mut op_cx = Context::from_waker(&op_waker);
+                let output = poll_op_parts(
+                    &mut op.state,
+                    &op.frames,
+                    &mut op_cx,
+                    frame_buf,
+                    frame_hint,
+                    frame_slab_cap,
+                );
+                match output {
+                    OpOutput::Next(text) => {
+                        op.stage = op.stage.on(OpEvent::Next);
+                        // Round-robin: move this slot to the back of the
+                        // ready queue so other ready operations get a turn.
+                        waker_arc.enqueue_local(&mut multi.local_ready);
+                        break Some(text);
+                    }
+                    OpOutput::Complete(text) => {
+                        op.stage = op.stage.on(OpEvent::Complete);
+                        multi.remove_slot(slot);
+                        finished = true;
+                        break Some(text);
+                    }
+                    OpOutput::Error(text) => {
+                        op.stage = op.stage.on(OpEvent::Error);
+                        multi.remove_slot(slot);
+                        finished = true;
+                        break Some(text);
+                    }
+                    OpOutput::Pending => {}
+                }
+            };
+            if finished {
+                ops.collapse_if_small(wake);
+            }
+            out
+        }
+    }
+}
+
+/// Whether `poll_conn` should self-wake after exhausting `BUDGET` (after
+/// `poll_signals` has already armed the active phase's signal futures).
+///
+/// Mirrors `spec/WsDriver.tla`'s budget-exhaustion yield rule: self-wake unless
+/// `poll_flush` is backpressured (`needs_flush == true`) and no readable
+/// client messages can be accepted.
+const fn should_self_wake(
+    phase: Phase,
+    control_len: usize,
+    readable: bool,
+    needs_flush: bool,
+) -> bool {
+    let read_pending = phase.is_open() && control_len < CONTROL_LIMIT && readable;
+    !needs_flush || read_pending
 }
 
 fn outcome_of(result: Result<ConnectionData, ConnectionRejected>) -> HookOutcome {
@@ -1365,6 +1545,38 @@ impl<F: Future + ?Sized> Future for CatchUnwind<F> {
             Ok(Poll::Ready(output)) => Poll::Ready(Ok(output)),
             Ok(Poll::Pending) => Poll::Pending,
             Err(_) => Poll::Ready(Err(())),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_self_wake_matches_driver_model() {
+        let phases = [
+            Phase::AwaitingInit,
+            Phase::Initialising,
+            Phase::Ready,
+            Phase::Closing(CloseKind::BadRequest),
+            Phase::Answering,
+            Phase::Closed,
+        ];
+        for phase in phases {
+            for control_len in [0, CONTROL_LIMIT - 1, CONTROL_LIMIT, CONTROL_LIMIT + 1] {
+                for readable in [false, true] {
+                    for needs_flush in [false, true] {
+                        let expected = !needs_flush
+                            || (phase.is_open() && control_len < CONTROL_LIMIT && readable);
+                        assert_eq!(
+                            should_self_wake(phase, control_len, readable, needs_flush),
+                            expected,
+                            "({phase:?}, control_len={control_len}, readable={readable}, needs_flush={needs_flush})"
+                        );
+                    }
+                }
+            }
         }
     }
 }

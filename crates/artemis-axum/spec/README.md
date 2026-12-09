@@ -376,12 +376,12 @@ streaming transports. "§" is the
   "Complete": once the server handled the client's `complete`, no frame of
   that operation is written), `NoFrameAfterLast`, `OpsOnlyWhenReady`
   (4401), `ClosingReleasesAll`, `NextOnlyAfterAck`, `CancelledStaysDead`
-  and `CloseCodeMatches`; 13 probes reach every close code, cancelling a
-  streaming operation, answering a peer close frame (`PeerCloseFrame`,
-  `ProbeAnswering`), and id reuse after complete. Pinned by
-  `ws::lifecycle::tests` (15 × 20 connection pairs, 199 defined; 4 × 5
-  operation pairs, 10 defined); `tests/ws.rs` and `tests/ws_loopback.rs`
-  run the protocol.
+  and `CloseCodeMatches`; 14 probes reach every close code (including `4406`
+  via `Event::SubprotocolNotAcceptable`), cancelling a streaming operation,
+  answering a peer close frame (`PeerCloseFrame`, `ProbeAnswering`), and id
+  reuse after complete. Pinned by `ws::lifecycle::tests` (15 × 21 connection
+  pairs, 200 defined; 4 × 5 operation pairs, 10 defined); `tests/ws.rs` and
+  `tests/ws_loopback.rs` run the protocol.
 - [`WsDriver.tla`](WsDriver.tla) is an independent model of the same
   connection one level down, written from `connection.rs` rather than from
   the tables: the state `WsConnection.tla` abstracts to "the socket takes a
@@ -396,7 +396,11 @@ streaming transports. "§" is the
   operation polled directly when the sink is ready. It checks `CloseOnce`
   (one close frame of ours, nothing after it), `ControlBounded` (the
   control queue never exceeds `CONTROL_LIMIT` + the ack + one keep-alive
-  `ping`, whatever the client does), `PeerCloseAnswered` (RFC 6455 §5.5.1:
+  `ping`, whatever the client does), `StateConsistent` (the unified
+  `ConnState` / `CloseFrameState` invariant: close frames exist only in
+  `Closing`, hooks in `Initialising`, init timers in `AwaitingInit`,
+  keep-alive / `ping_unsent` / active operations in `Ready`),
+  `PeerCloseAnswered` (RFC 6455 §5.5.1:
   "If an endpoint receives a Close frame and did not previously send a
   Close frame, the endpoint MUST send a Close frame in response"), and two
   temporal properties under fairness for timers and the socket (and strong
@@ -422,6 +426,64 @@ streaming transports. "§" is the
     grew the queue by one `ping` per interval, without bound (100 queued
     after 100 one-second intervals). Reproduced by `tests/ws.rs`
     `keep_alive_queues_one_ping_for_a_client_that_does_not_read`.
+- [`WsDriverPoll.tla`](WsDriverPoll.tla) (`WsDriverPoll.cfg`, `Fixed = TRUE`)
+  models `Connection::poll_conn`, `poll_signals`, `poll_write`, and
+  `should_self_wake` (`src/ws/connection.rs`) one level below `WsDriver.tla`:
+  the per-poll `BUDGET` loop (`Budget = 2` in the model for `BUDGET`'s 64),
+  Tokio's waker/timer registration (each `Sleep`, `Interval`, and async
+  `HookFuture` can fire only after `poll_signals` has polled it at least
+  once), task scheduling (`taskWoken`, `readWait`, `writeWait`), the
+  unified `ConnState` / `CloseFrameState` (`StateConsistent`), and a peer
+  that may stop reading permanently (deliberately no `WF(StartReading)`).
+  It checks `CloseOnce`, `ControlBounded`, `StateConsistent`,
+  `ParkedInitTimerArmed`, `ParkedHookArmed`, `ParkedKeepAliveArmed`,
+  `ParkedCloseTimerArmed`, and the temporal properties `ClosingEnds`,
+  `HookStarts`, and `KeepAliveArmed`; all 5 probes (`ProbeAnswered`,
+  `ProbeCloseOut`, `ProbeClosedByTimeout`, `ProbeReadySync`,
+  `ProbeReadyAsync`) are reached (81,840 distinct states, depth 41).
+  `should_self_wake` is pinned on all `Phase × control_len × readable ×
+  needs_flush` combinations by
+  `ws::connection::tests::should_self_wake_matches_driver_model`.
+- [`asis/WsDriverBudgetAsIs.cfg`](asis/WsDriverBudgetAsIs.cfg)
+  (`Fixed = FALSE`): `WsDriverPoll.tla` for the driver before `ConnState`
+  was unified and before `poll_signals` ran in DAG order / after the budget
+  loop. It reports `ParkedCloseTimerArmed`, `ParkedHookArmed`,
+  `ParkedKeepAliveArmed`, and the temporal `ClosingEnds` (37,465 distinct
+  states, depth 21):
+  - W-3 (`ClosingEnds` / `ParkedCloseTimerArmed`): when `budget` hits 0 on
+    entering `Answering` (e.g. 63 benign frames + `Message::Close`) or
+    entering/writing in `Closing` (e.g. 62 benign frames + invalid message ->
+    close frame written at budget 1 -> 0, or 63 benign frames + invalid with
+    prior `needs_flush == true`) while `poll_flush` returns `Poll::Pending`,
+    `CloseState.timer` was never polled (never registered in Tokio's timer
+    wheel) and `!needs_flush || read_pending` skipped self-waking — the
+    connection hung forever instead of timing out after `CLOSE_TIMEOUT` (5 s).
+    Reproduced by `tests/ws.rs`
+    `budget_and_signals::answering_close_timeout_fires_at_budget_zero_with_pending_flush`
+    and
+    `budget_and_signals::closing_close_timeout_fires_at_budget_zero_with_pending_flush`.
+  - W-4 (`ParkedHookArmed` / `HookStarts`): when `budget` hits 0 after
+    reading `connection_init` with an async init hook while `needs_flush == true`
+    and `read_pending == false` (either `wake.readable == false` after
+    draining the read buffer or `control.len() >= CONTROL_LIMIT`), the async
+    `HookFuture` was never polled while flush remained backpressured; and
+    even if polled once, a mutually-exclusive `match` in `poll_signals`
+    left a rejecting hook's new `Closing` timer unpolled. Reproduced by
+    `tests/ws.rs`
+    `budget_and_signals::async_init_hook_runs_at_budget_zero_with_pending_flush`.
+  - W-5 (`ParkedKeepAliveArmed` / `KeepAliveArmed`): when `budget` hits 0
+    after sync `connection_init` + writing `connection_ack` while
+    `needs_flush == true` and `read_pending == false`, the newly created
+    `keep_alive` `Interval` was never polled/armed. Reproduced by
+    `tests/ws.rs`
+    `budget_and_signals::keep_alive_is_armed_at_budget_zero_with_pending_flush`.
+  Fixed by unifying `phase`, `phase_state`, `CloseState`, `parts`, `data`,
+  `ops`, `keep_alive`, and `ping_unsent` into `ConnState` (`phase()` derived,
+  `CloseFrameState::Queued | Flushing`, non-optional per-phase timers/hooks,
+  `Event::SubprotocolNotAcceptable` in `lifecycle::transition`), polling
+  signals in strict phase-DAG order in `poll_signals`, and calling
+  `poll_signals(cx)` once after exiting `while budget > 0` before checking
+  `Phase::Closed` and `should_self_wake`.
 
 - [`WsOpTable.tla`](WsOpTable.tla) is an independent model of how PR #38's
   connection task finds and polls its operations, written from
@@ -511,6 +573,8 @@ npx --yes tla@0.0.11 -continue Negotiation.tla | grep "is violated" | sort | uni
 npx --yes tla@0.0.11 -continue SseResponse.tla | grep "is violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue WsConnection.tla | grep "is violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue WsDriver.tla | grep "violated" | sort | uniq -c
+npx --yes tla@0.0.11 -continue WsDriverPoll.tla | grep "violated" | sort | uniq -c
+npx --yes tla@0.0.11 -continue -config "$PWD/asis/WsDriverBudgetAsIs.cfg" WsDriverPoll.tla | grep "violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue asis/WsDriverAsIs.tla | grep "violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue asis/SseResponseAsIs.tla | grep "violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue asis/HttpRequestAsIs.tla | grep "is violated" | sort | uniq -c
@@ -600,11 +664,12 @@ probe. The others take seconds.
 - `ShutdownWait.tla`: `Shutdown::trigger` or `ShutdownWait::poll` change,
   or tokio's `Notify` changes how `notify_waiters` treats a `Notified`
   created before it (the counter snapshot).
-- `WsDriver.tla`: anything in `connection.rs`'s `poll`, `poll_signals`,
-  `poll_write` or `on_message` that changes when it reads (the control
+- `WsDriver.tla` / `WsDriverPoll.tla`: anything in `connection.rs`'s
+  `ConnState`, `CloseFrameState`, `poll_conn`, `poll_signals`, `poll_write`,
+  `should_self_wake` or `on_message` that changes when it reads (the control
   limit), what it queues (`control`, keep-alive), how it closes, flushes or
-  answers a close frame, or which timers run in which phase; a new socket
-  type whose close handshake differs from axum's.
+  answers a close frame, how `BUDGET` yields/parks, or which timers/hooks run
+  in which phase; a new socket type whose close handshake differs from axum's.
 
 ## Decisions recorded here
 
