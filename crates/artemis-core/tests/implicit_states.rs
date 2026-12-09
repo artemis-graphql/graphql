@@ -783,3 +783,1466 @@ async fn instrumented_and_uninstrumented_execution_agree() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// ExecutionRequest dual instrumentation storage + PhaseMasks bit-index alignment
+// ---------------------------------------------------------------------------
+
+mod request_instrumentations {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use artemis_core::{
+        ExecuteContext, ExecuteControl, ExecutionInfo, ExecutionRequest, ExecutionResponse,
+        Instrumentation, InstrumentationPhases, MaxDepthInstrumentation, NextExecute,
+        RequestAction, RequestContext, RequestEndContext, Schema, SchemaBuilder, Value, execute,
+        execute_document, execute_incremental, subscribe, subscription,
+    };
+
+    fn test_schema() -> Schema {
+        SchemaBuilder::new()
+            .add_sdl(
+                r"
+                type Query {
+                    a: String
+                    nested: Nested
+                }
+                type Nested {
+                    leaf: String
+                }
+                type Subscription {
+                    ticks: String
+                }
+                ",
+            )
+            .incremental_delivery(true)
+            .sync_resolver("Query", "a", |_| Ok(Value::from("ok")))
+            .sync_resolver("Query", "nested", |_| {
+                Ok(Value::object([("leaf", Value::from("deep"))]))
+            })
+            .sync_subscription("Subscription", "ticks", |_| {
+                Ok(subscription::event_stream(subscription::iter([Ok(
+                    Value::from("t1"),
+                )])))
+            })
+            .sync_resolver("Subscription", "ticks", |ctx| Ok(ctx.parent.clone()))
+            .build()
+            .unwrap()
+    }
+
+    /// Hook declaring ONLY `VALIDATE`, recording every phase invocation to catch
+    /// both silent bypasses and shifted-bitmask invocations of undeclared phases.
+    struct SharedValidateOnly {
+        validate_starts: AtomicUsize,
+        unexpected_request_starts: AtomicUsize,
+        unexpected_request_ends: AtomicUsize,
+        unexpected_execute_starts: AtomicUsize,
+        unexpected_execute_ends: AtomicUsize,
+        order_log: Option<Arc<Mutex<Vec<&'static str>>>>,
+        label: &'static str,
+    }
+
+    impl SharedValidateOnly {
+        fn new(label: &'static str, order_log: Option<Arc<Mutex<Vec<&'static str>>>>) -> Self {
+            Self {
+                validate_starts: AtomicUsize::new(0),
+                unexpected_request_starts: AtomicUsize::new(0),
+                unexpected_request_ends: AtomicUsize::new(0),
+                unexpected_execute_starts: AtomicUsize::new(0),
+                unexpected_execute_ends: AtomicUsize::new(0),
+                order_log,
+                label,
+            }
+        }
+    }
+
+    impl Instrumentation for SharedValidateOnly {
+        fn phases(&self) -> InstrumentationPhases {
+            InstrumentationPhases::VALIDATE
+        }
+
+        fn on_request_start(&self, _ctx: &mut RequestContext<'_>) -> RequestAction {
+            self.unexpected_request_starts
+                .fetch_add(1, Ordering::SeqCst);
+            RequestAction::Continue
+        }
+
+        fn on_request_end(
+            &self,
+            _ctx: &RequestEndContext<'_>,
+            _response: Option<&mut ExecutionResponse>,
+        ) {
+            self.unexpected_request_ends.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn on_validate_start(&self, _schema: &Schema, _document: &artemis_parser::Document) {
+            self.validate_starts.fetch_add(1, Ordering::SeqCst);
+            if let Some(log) = &self.order_log {
+                log.lock().unwrap().push(self.label);
+            }
+        }
+
+        fn on_execute_start(&self, _info: &ExecutionInfo<'_>) {
+            self.unexpected_execute_starts
+                .fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn on_execute_end(&self, _info: &ExecutionInfo<'_>, _response: &mut ExecutionResponse) {
+            self.unexpected_execute_ends.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Hook declaring `REQUEST | EXECUTE` (or `EXECUTE` only) that verifies its
+    /// own `RequestStates` slot and phase callbacks run properly.
+    struct OwnedReqExecHook {
+        phases: InstrumentationPhases,
+        request_starts: AtomicUsize,
+        request_ends: AtomicUsize,
+        execute_starts: AtomicUsize,
+        execute_ends: AtomicUsize,
+        saw_own_state_in_execute: AtomicUsize,
+        saw_own_state_in_request_end: AtomicUsize,
+    }
+
+    impl OwnedReqExecHook {
+        fn new(phases: InstrumentationPhases) -> Self {
+            Self {
+                phases,
+                request_starts: AtomicUsize::new(0),
+                request_ends: AtomicUsize::new(0),
+                execute_starts: AtomicUsize::new(0),
+                execute_ends: AtomicUsize::new(0),
+                saw_own_state_in_execute: AtomicUsize::new(0),
+                saw_own_state_in_request_end: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct OwnedMarker(u32);
+
+    impl Instrumentation for OwnedReqExecHook {
+        fn phases(&self) -> InstrumentationPhases {
+            self.phases
+        }
+
+        fn on_request_start(&self, ctx: &mut RequestContext<'_>) -> RequestAction {
+            self.request_starts.fetch_add(1, Ordering::SeqCst);
+            ctx.set_state(OwnedMarker(42));
+            RequestAction::Continue
+        }
+
+        fn on_request_end(
+            &self,
+            ctx: &RequestEndContext<'_>,
+            _response: Option<&mut ExecutionResponse>,
+        ) {
+            self.request_ends.fetch_add(1, Ordering::SeqCst);
+            if ctx.state::<OwnedMarker>() == Some(&OwnedMarker(42)) {
+                self.saw_own_state_in_request_end
+                    .fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        fn on_execute_start(&self, _info: &ExecutionInfo<'_>) {
+            self.execute_starts.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn wrap_execute<'a>(
+            &'a self,
+            ctx: ExecuteContext<'a>,
+            next: NextExecute<'a>,
+        ) -> ExecuteControl<'a> {
+            if ctx.state::<OwnedMarker>() == Some(&OwnedMarker(42)) {
+                self.saw_own_state_in_execute.fetch_add(1, Ordering::SeqCst);
+            }
+            ExecuteControl::future(next.run(ctx))
+        }
+
+        fn on_execute_end(&self, _info: &ExecutionInfo<'_>, _response: &mut ExecutionResponse) {
+            self.execute_ends.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Bug 1: pushing directly to `req.instrumentations` after
+    /// `with_shared_instrumentations` must NEVER drop the shared hooks
+    /// (e.g. `MaxDepthInstrumentation`) on any entry point.
+    #[tokio::test]
+    async fn shared_security_hook_is_not_dropped_after_direct_push_on_all_entries() {
+        let schema = test_schema();
+        let depth_guard: Arc<dyn Instrumentation> = Arc::new(MaxDepthInstrumentation::new(1));
+        let shared: Arc<[Arc<dyn Instrumentation>]> = Arc::from([depth_guard]);
+        let noop_owned: Arc<dyn Instrumentation> = Arc::new(SharedValidateOnly::new("O", None));
+
+        let make_req = |query: &str| {
+            let mut req =
+                ExecutionRequest::new(query).with_shared_instrumentations(Arc::clone(&shared));
+            req.instrumentations.push(Arc::clone(&noop_owned));
+            req
+        };
+
+        // 1. execute
+        let resp = execute(&schema, make_req("{ nested { leaf } }")).await;
+        assert!(
+            !resp.errors.is_empty(),
+            "execute must not bypass shared MaxDepthInstrumentation when req.instrumentations is pushed"
+        );
+
+        // 2. execute_document (borrows &ExecutionRequest)
+        let doc = super::parse("{ nested { leaf } }");
+        let req_doc = make_req("{ nested { leaf } }");
+        let resp_doc = execute_document(&schema, &doc, &req_doc).await;
+        assert!(
+            !resp_doc.errors.is_empty(),
+            "execute_document must not bypass shared MaxDepthInstrumentation when req.instrumentations is pushed"
+        );
+
+        // 3. subscribe
+        let sub_res = subscribe(&schema, make_req("{ nested { leaf } }")).await;
+        assert!(
+            sub_res.is_err(),
+            "subscribe must not bypass shared MaxDepthInstrumentation when req.instrumentations is pushed"
+        );
+
+        // 4. execute_incremental
+        let inc_res =
+            execute_incremental(&schema, make_req("{ ... @defer { nested { leaf } } }")).await;
+        assert!(
+            inc_res.is_err(),
+            "execute_incremental must not bypass shared MaxDepthInstrumentation when req.instrumentations is pushed"
+        );
+    }
+
+    /// Bug 2: pushing a `REQUEST | EXECUTE` hook onto `req.instrumentations`
+    /// after `with_shared_instrumentations` must NOT shift `PhaseMasks` bit
+    /// indices onto the shared hook or corrupt `RequestStates`.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn split_storage_does_not_shift_phase_masks_or_corrupt_request_states() {
+        let schema = test_schema();
+
+        // Test across execute, execute_document, subscribe, and execute_incremental.
+        for mode in ["execute", "execute_document", "subscribe", "incremental"] {
+            let shared_hook = Arc::new(SharedValidateOnly::new("S", None));
+            let owned_hook = Arc::new(OwnedReqExecHook::new(
+                InstrumentationPhases::REQUEST.union(InstrumentationPhases::EXECUTE),
+            ));
+            let shared: Arc<[Arc<dyn Instrumentation>]> =
+                Arc::from([shared_hook.clone() as Arc<dyn Instrumentation>]);
+
+            let query = match mode {
+                "subscribe" => "subscription { ticks }",
+                "incremental" => "{ a ... @defer { nested { leaf } } }",
+                _ => "{ a }",
+            };
+            let mut req = ExecutionRequest::new(query).with_shared_instrumentations(shared);
+            req.instrumentations.push(owned_hook.clone());
+
+            match mode {
+                "execute" => {
+                    let resp = execute(&schema, req).await;
+                    assert!(resp.errors.is_empty(), "{mode}: {:?}", resp.errors);
+                }
+                "execute_document" => {
+                    let doc = super::parse(query);
+                    let resp = execute_document(&schema, &doc, &req).await;
+                    assert!(resp.errors.is_empty(), "{mode}: {:?}", resp.errors);
+                }
+                "subscribe" => {
+                    let mut stream = subscribe(&schema, req)
+                        .await
+                        .expect("subscribe should succeed");
+                    let first = stream.next().await.expect("one event");
+                    assert!(first.errors.is_empty(), "{mode}: {:?}", first.errors);
+                    assert!(stream.next().await.is_none());
+                }
+                "incremental" => {
+                    let mut stream = execute_incremental(&schema, req)
+                        .await
+                        .expect("incremental should succeed");
+                    let mut count = 0;
+                    while let Some(payload) = stream.next().await {
+                        assert!(payload.errors.is_empty(), "{mode}: {:?}", payload.errors);
+                        count += 1;
+                    }
+                    assert!(count >= 1);
+                }
+                _ => unreachable!(),
+            }
+
+            assert_eq!(
+                shared_hook.validate_starts.load(Ordering::SeqCst),
+                1,
+                "{mode}: shared VALIDATE hook must run once"
+            );
+            assert_eq!(
+                shared_hook.unexpected_request_starts.load(Ordering::SeqCst),
+                0,
+                "{mode}: shared VALIDATE-only hook must NOT receive on_request_start (shifted mask)"
+            );
+            assert_eq!(
+                shared_hook.unexpected_request_ends.load(Ordering::SeqCst),
+                0,
+                "{mode}: shared VALIDATE-only hook must NOT receive on_request_end (shifted mask)"
+            );
+            assert_eq!(
+                shared_hook.unexpected_execute_starts.load(Ordering::SeqCst),
+                0,
+                "{mode}: shared VALIDATE-only hook must NOT receive on_execute_start (shifted mask)"
+            );
+            assert_eq!(
+                shared_hook.unexpected_execute_ends.load(Ordering::SeqCst),
+                0,
+                "{mode}: shared VALIDATE-only hook must NOT receive on_execute_end (shifted mask)"
+            );
+            assert_eq!(
+                owned_hook.request_starts.load(Ordering::SeqCst),
+                1,
+                "{mode}: owned REQUEST hook must run on_request_start once"
+            );
+            assert_eq!(
+                owned_hook.request_ends.load(Ordering::SeqCst),
+                1,
+                "{mode}: owned REQUEST hook must run on_request_end once"
+            );
+            assert!(
+                owned_hook.execute_starts.load(Ordering::SeqCst) >= 1,
+                "{mode}: owned EXECUTE hook must run on_execute_start"
+            );
+            assert_eq!(
+                owned_hook.execute_starts.load(Ordering::SeqCst),
+                owned_hook.execute_ends.load(Ordering::SeqCst),
+                "{mode}: owned EXECUTE start/end must balance"
+            );
+            assert_eq!(
+                owned_hook.saw_own_state_in_execute.load(Ordering::SeqCst),
+                owned_hook.execute_starts.load(Ordering::SeqCst),
+                "{mode}: owned hook must see its own RequestStates slot in execute"
+            );
+            assert_eq!(
+                owned_hook
+                    .saw_own_state_in_request_end
+                    .load(Ordering::SeqCst),
+                1,
+                "{mode}: owned hook must see its own RequestStates slot in on_request_end"
+            );
+        }
+    }
+
+    /// Bug 2 (non-REQUEST variant): even without `REQUEST`, `subscribe` and
+    /// `execute_incremental` call `take_owned_instrumentations()` when building
+    /// `SubInstrumentation` / `OwnedRequestHooks`, which shifted `EXECUTE` masks.
+    #[tokio::test]
+    async fn split_storage_without_request_phase_does_not_shift_stream_masks() {
+        let schema = test_schema();
+        for mode in ["subscribe", "incremental"] {
+            let shared_hook = Arc::new(SharedValidateOnly::new("S", None));
+            let owned_hook = Arc::new(OwnedReqExecHook::new(InstrumentationPhases::EXECUTE));
+            let shared: Arc<[Arc<dyn Instrumentation>]> =
+                Arc::from([shared_hook.clone() as Arc<dyn Instrumentation>]);
+
+            let query = if mode == "subscribe" {
+                "subscription { ticks }"
+            } else {
+                "{ a ... @defer { nested { leaf } } }"
+            };
+            let mut req = ExecutionRequest::new(query).with_shared_instrumentations(shared);
+            req.instrumentations.push(owned_hook.clone());
+
+            let mut stream = if mode == "subscribe" {
+                subscribe(&schema, req).await.unwrap()
+            } else {
+                execute_incremental(&schema, req).await.unwrap()
+            };
+            while let Some(resp) = stream.next().await {
+                assert!(resp.errors.is_empty(), "{mode}: {:?}", resp.errors);
+            }
+
+            assert_eq!(
+                shared_hook.validate_starts.load(Ordering::SeqCst),
+                1,
+                "{mode}"
+            );
+            assert_eq!(
+                shared_hook.unexpected_execute_starts.load(Ordering::SeqCst),
+                0,
+                "{mode}: shared VALIDATE-only hook must NOT receive on_execute_start"
+            );
+            assert!(
+                owned_hook.execute_starts.load(Ordering::SeqCst) >= 1,
+                "{mode}: owned EXECUTE hook must run"
+            );
+            assert_eq!(
+                owned_hook.execute_starts.load(Ordering::SeqCst),
+                owned_hook.execute_ends.load(Ordering::SeqCst),
+                "{mode}"
+            );
+        }
+    }
+
+    /// Bug 2b: calling `with_instrumentation` or `with_shared_instrumentations`
+    /// after a split (`with_shared_instrumentations` + `req.instrumentations.push`)
+    /// must preserve canonical `[shared..., owned..., added...]` registration order.
+    #[tokio::test]
+    async fn builder_after_split_preserves_canonical_onion_order() {
+        let schema = test_schema();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let s: Arc<dyn Instrumentation> = Arc::new(SharedValidateOnly::new("S", Some(log.clone())));
+        let o: Arc<dyn Instrumentation> = Arc::new(SharedValidateOnly::new("O", Some(log.clone())));
+        let x: Arc<dyn Instrumentation> = Arc::new(SharedValidateOnly::new("X", Some(log.clone())));
+
+        let mut req = ExecutionRequest::new("{ a }").with_shared_instrumentations(Arc::from([s]));
+        req.instrumentations.push(o);
+        let req = req.with_instrumentation(x);
+
+        let resp = execute(&schema, req).await;
+        assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+        assert_eq!(*log.lock().unwrap(), vec!["S", "O", "X"]);
+
+        // Same check for `with_shared_instrumentations` called after a split.
+        let log2 = Arc::new(Mutex::new(Vec::new()));
+        let s2: Arc<dyn Instrumentation> =
+            Arc::new(SharedValidateOnly::new("S", Some(log2.clone())));
+        let o2: Arc<dyn Instrumentation> =
+            Arc::new(SharedValidateOnly::new("O", Some(log2.clone())));
+        let x2: Arc<dyn Instrumentation> =
+            Arc::new(SharedValidateOnly::new("X", Some(log2.clone())));
+
+        let mut req2 = ExecutionRequest::new("{ a }").with_shared_instrumentations(Arc::from([s2]));
+        req2.instrumentations.push(o2);
+        let req2 = req2.with_shared_instrumentations(Arc::from([x2]));
+
+        let resp2 = execute(&schema, req2).await;
+        assert!(resp2.errors.is_empty(), "{:?}", resp2.errors);
+        assert_eq!(*log2.lock().unwrap(), vec!["S", "O", "X"]);
+    }
+
+    /// Bug 3 (`subscription.rs:1706`): an incremental query routed via
+    /// `subscribe` whose `REQUEST` hook returns `Skip` (leaving
+    /// `!has_active_request`) must pass `started = 0` to `response_stream` and
+    /// never invoke `on_request_end` or `on_request_cancelled` (including with
+    /// >64 hooks where `slot_has_phase` uses the slice fallback).
+    #[tokio::test]
+    async fn subscribe_incremental_skipped_request_hook_does_not_close_hooks() {
+        struct SkipRequest {
+            starts: AtomicUsize,
+            ends: AtomicUsize,
+            cancels: AtomicUsize,
+        }
+
+        impl Instrumentation for SkipRequest {
+            fn phases(&self) -> InstrumentationPhases {
+                InstrumentationPhases::REQUEST
+            }
+
+            fn on_request_start(&self, _ctx: &mut RequestContext<'_>) -> RequestAction {
+                self.starts.fetch_add(1, Ordering::SeqCst);
+                RequestAction::Skip
+            }
+
+            fn on_request_end(
+                &self,
+                _ctx: &RequestEndContext<'_>,
+                _response: Option<&mut ExecutionResponse>,
+            ) {
+                self.ends.fetch_add(1, Ordering::SeqCst);
+            }
+
+            fn on_request_cancelled(&self, _ctx: &RequestEndContext<'_>) {
+                self.cancels.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let schema = test_schema();
+        for extra_count in [0usize, 65] {
+            let skip = Arc::new(SkipRequest {
+                starts: AtomicUsize::new(0),
+                ends: AtomicUsize::new(0),
+                cancels: AtomicUsize::new(0),
+            });
+            let mut req = ExecutionRequest::new("{ a ... @defer { nested { leaf } } }")
+                .with_instrumentation(skip.clone());
+            for _ in 0..extra_count {
+                req.instrumentations
+                    .push(Arc::new(SharedValidateOnly::new("E", None)));
+            }
+            let mut stream = subscribe(&schema, req)
+                .await
+                .expect("subscribe incremental should succeed");
+            let mut payloads = 0;
+            while let Some(resp) = stream.next().await {
+                assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+                payloads += 1;
+            }
+            assert!(payloads >= 1);
+            assert_eq!(skip.starts.load(Ordering::SeqCst), 1);
+            assert_eq!(skip.ends.load(Ordering::SeqCst), 0);
+            assert_eq!(skip.cancels.load(Ordering::SeqCst), 0);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Implicit state machine #3: Parse-chain `validated` / `validated_by` state
+// (`ParseResult::validated` + `NextParse::validated_by`, spec/ParseValidation.tla)
+// ---------------------------------------------------------------------------
+
+mod parse_validation {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use artemis_core::{
+        ExecutionRequest, GraphQLError, Instrumentation, InstrumentationPhases, NextParse,
+        NextValidate, ParseContext, ParseResult, Schema, SchemaBuilder, ValidateContext,
+        ValidateResult, ValidationCacheability, Value, execute, execute_incremental, subscribe,
+    };
+
+    fn parse_doc(src: &str) -> Arc<artemis_parser::Document> {
+        let out = artemis_parser::parse(src);
+        assert!(out.is_ok(), "{:?}", out.errors);
+        Arc::new(out.document)
+    }
+
+    fn test_schema() -> Schema {
+        SchemaBuilder::new()
+            .add_sdl(
+                r"
+                type Query {
+                    a: String!
+                    b: String!
+                    o: O
+                }
+                type O {
+                    x: String!
+                    kid: O
+                }
+                ",
+            )
+            .sync_resolver("Query", "a", |_| Ok(Value::from("ok-a")))
+            .sync_resolver("Query", "b", |_| Ok(Value::from("ok-b")))
+            .sync_resolver("Query", "o", |_| Ok(Value::Null))
+            .build()
+            .expect("valid schema")
+    }
+
+    /// Trace (`ParseValidationAsIs.tla`, `UnvalidatedRunsBuiltInValidation`):
+    /// Hook 0 delegates to hook 1 which returns `ParseResult::validated(doc_a)`
+    /// (latching `validated_by = Some(1)`), and hook 0 then downgrades or
+    /// replaces it with `ParseResult::parsed(invalid_doc)` (`validated: false`).
+    /// Built-in validation must still run and reject `invalid_doc`.
+    #[tokio::test]
+    async fn outer_downgrade_to_parsed_runs_builtin_validation() {
+        struct InnerValidated(Arc<artemis_parser::Document>);
+        impl Instrumentation for InnerValidated {
+            fn phases(&self) -> InstrumentationPhases {
+                InstrumentationPhases::PARSE
+            }
+            fn wrap_parse<'a>(
+                &'a self,
+                _ctx: ParseContext<'a>,
+                _next: NextParse<'a>,
+            ) -> ParseResult {
+                ParseResult::validated(Arc::clone(&self.0))
+            }
+        }
+
+        struct OuterDowngrade {
+            replacement: Option<Arc<artemis_parser::Document>>,
+        }
+        impl Instrumentation for OuterDowngrade {
+            fn phases(&self) -> InstrumentationPhases {
+                InstrumentationPhases::PARSE
+            }
+            fn wrap_parse<'a>(&'a self, ctx: ParseContext<'a>, next: NextParse<'a>) -> ParseResult {
+                let mut res = next.run(ctx);
+                if let Some(doc) = &self.replacement {
+                    ParseResult::parsed(Arc::clone(doc))
+                } else {
+                    res.validated = false;
+                    res
+                }
+            }
+        }
+
+        let schema = test_schema();
+        let valid_doc = parse_doc("{ a }");
+        let invalid_doc = parse_doc("{ doesNotExist }");
+
+        // Case 1: outer replaces inner's validated doc with an unvalidated invalid doc.
+        let req = ExecutionRequest::new("{ a }")
+            .with_instrumentation(Arc::new(OuterDowngrade {
+                replacement: Some(Arc::clone(&invalid_doc)),
+            }))
+            .with_instrumentation(Arc::new(InnerValidated(Arc::clone(&valid_doc))));
+        let resp = execute(&schema, req).await;
+        assert!(
+            !resp.errors.is_empty() && resp.data.is_none(),
+            "downgraded replacement doc must fail built-in validation, got {resp:?}"
+        );
+
+        // Case 2: outer mutates `res.validated = false` on the same Arc returned by inner.
+        let req_same = ExecutionRequest::new("{ doesNotExist }")
+            .with_instrumentation(Arc::new(OuterDowngrade { replacement: None }))
+            .with_instrumentation(Arc::new(InnerValidated(Arc::clone(&invalid_doc))));
+        let resp_same = execute(&schema, req_same).await;
+        assert!(
+            !resp_same.errors.is_empty() && resp_same.data.is_none(),
+            "same-doc downgrade (`res.validated = false`) must run built-in validation, got {resp_same:?}"
+        );
+
+        // Also check `execute_incremental` and `subscribe` entry points.
+        let req_inc = ExecutionRequest::new("{ a }")
+            .with_instrumentation(Arc::new(OuterDowngrade {
+                replacement: Some(Arc::clone(&invalid_doc)),
+            }))
+            .with_instrumentation(Arc::new(InnerValidated(Arc::clone(&valid_doc))));
+        let inc_res = execute_incremental(&schema, req_inc).await;
+        assert!(
+            inc_res.is_err(),
+            "execute_incremental must reject downgraded invalid doc"
+        );
+
+        let req_sub = ExecutionRequest::new("{ a }")
+            .with_instrumentation(Arc::new(OuterDowngrade {
+                replacement: Some(Arc::clone(&invalid_doc)),
+            }))
+            .with_instrumentation(Arc::new(InnerValidated(Arc::clone(&valid_doc))));
+        let sub_res = subscribe(&schema, req_sub).await;
+        assert!(
+            sub_res.is_err(),
+            "subscribe must reject downgraded invalid doc"
+        );
+    }
+
+    /// Trace (`ParseValidationAsIs.tla`, `UnvalidatedRunsCycleGuard`):
+    /// Under `request.validate(false)`, an outer hook downgrades inner's
+    /// `ParseResult::validated(valid_doc)` to `ParseResult::parsed(cyclic_doc)`.
+    /// `fragment_cycles::cycle_through_field` must NOT be skipped.
+    #[tokio::test]
+    async fn outer_downgrade_to_parsed_runs_fragment_cycle_guard_when_unvalidated() {
+        struct InnerValidated(Arc<artemis_parser::Document>);
+        impl Instrumentation for InnerValidated {
+            fn phases(&self) -> InstrumentationPhases {
+                InstrumentationPhases::PARSE
+            }
+            fn wrap_parse<'a>(
+                &'a self,
+                _ctx: ParseContext<'a>,
+                _next: NextParse<'a>,
+            ) -> ParseResult {
+                ParseResult::validated(Arc::clone(&self.0))
+            }
+        }
+
+        struct OuterDowngrade(Arc<artemis_parser::Document>);
+        impl Instrumentation for OuterDowngrade {
+            fn phases(&self) -> InstrumentationPhases {
+                InstrumentationPhases::PARSE
+            }
+            fn wrap_parse<'a>(&'a self, ctx: ParseContext<'a>, next: NextParse<'a>) -> ParseResult {
+                let _ = next.run(ctx);
+                ParseResult::parsed(Arc::clone(&self.0))
+            }
+        }
+
+        let schema = test_schema();
+        let valid_doc = parse_doc("{ a }");
+        let cyclic_doc = parse_doc("query { o { ...F } } fragment F on O { x kid { ...F } }");
+
+        let req = ExecutionRequest::new("{ a }")
+            .validate(false)
+            .with_instrumentation(Arc::new(OuterDowngrade(cyclic_doc)))
+            .with_instrumentation(Arc::new(InnerValidated(valid_doc)));
+        let resp = execute(&schema, req).await;
+        assert!(
+            !resp.errors.is_empty() && resp.data.is_none(),
+            "downgraded cyclic fragment under validate(false) must be rejected by cycle guard, got {resp:?}"
+        );
+    }
+
+    /// Trace (`ParseValidationAsIs.tla`, `AttributedValidatorExact` /
+    /// `ValidationHookDispatchExact`):
+    /// Hook 0 delegates to hook 1 (`PerRequest` validate), which returns
+    /// `ParseResult::validated(doc_a)`. Hook 0 then swaps it for
+    /// `ParseResult::validated(doc_b)`. Attribution must update to hook 0 so
+    /// hook 0 skips its own `wrap_validate` and hook 1's `PerRequest`
+    /// `wrap_validate` runs on `doc_b`.
+    #[tokio::test]
+    async fn outer_swap_validated_doc_reattributes_validator_and_runs_inner_per_request_validate() {
+        struct OuterSwap {
+            doc_b: Arc<artemis_parser::Document>,
+            validate_calls: AtomicUsize,
+        }
+        impl Instrumentation for OuterSwap {
+            fn phases(&self) -> InstrumentationPhases {
+                InstrumentationPhases::PARSE.union(InstrumentationPhases::VALIDATE)
+            }
+            fn wrap_parse<'a>(&'a self, ctx: ParseContext<'a>, next: NextParse<'a>) -> ParseResult {
+                let _inner = next.run(ctx);
+                ParseResult::validated(Arc::clone(&self.doc_b))
+            }
+            fn wrap_validate<'a>(
+                &'a self,
+                ctx: ValidateContext<'a>,
+                next: NextValidate<'a>,
+            ) -> ValidateResult {
+                self.validate_calls.fetch_add(1, Ordering::SeqCst);
+                next.run(ctx)
+            }
+        }
+
+        struct InnerPerReq {
+            doc_a: Arc<artemis_parser::Document>,
+            validate_calls: AtomicUsize,
+        }
+        impl Instrumentation for InnerPerReq {
+            fn phases(&self) -> InstrumentationPhases {
+                InstrumentationPhases::PARSE.union(InstrumentationPhases::VALIDATE)
+            }
+            fn validation_cacheability(&self) -> ValidationCacheability {
+                ValidationCacheability::PerRequest
+            }
+            fn wrap_parse<'a>(
+                &'a self,
+                _ctx: ParseContext<'a>,
+                _next: NextParse<'a>,
+            ) -> ParseResult {
+                ParseResult::validated(Arc::clone(&self.doc_a))
+            }
+            fn wrap_validate<'a>(
+                &'a self,
+                ctx: ValidateContext<'a>,
+                next: NextValidate<'a>,
+            ) -> ValidateResult {
+                self.validate_calls.fetch_add(1, Ordering::SeqCst);
+                next.run(ctx)
+            }
+        }
+
+        let schema = test_schema();
+        let outer = Arc::new(OuterSwap {
+            doc_b: parse_doc("{ b }"),
+            validate_calls: AtomicUsize::new(0),
+        });
+        let inner = Arc::new(InnerPerReq {
+            doc_a: parse_doc("{ a }"),
+            validate_calls: AtomicUsize::new(0),
+        });
+
+        let req = ExecutionRequest::new("{ a }")
+            .with_instrumentation(outer.clone())
+            .with_instrumentation(inner.clone());
+        let resp = execute(&schema, req).await;
+        assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+        assert_eq!(
+            outer.validate_calls.load(Ordering::SeqCst),
+            0,
+            "outer supplied doc_b and must be skipped on its own hit"
+        );
+        assert_eq!(
+            inner.validate_calls.load(Ordering::SeqCst),
+            1,
+            "inner is PerRequest and did NOT supply doc_b, so its wrap_validate must run"
+        );
+    }
+
+    /// Trace (`ParseValidationAsIs.tla`, `AttributedValidatorExact`):
+    /// Three-layer chain: hook 2 returns `validated(doc_a)`, hook 1 downgrades
+    /// to `parsed(doc_a)`, hook 0 upgrades back to `validated(doc_a)`.
+    /// Attribution must be hook 0, not hook 2.
+    #[tokio::test]
+    async fn three_layer_downgrade_then_upgrade_attributes_outer_validator() {
+        struct OuterUpgrade {
+            validate_calls: AtomicUsize,
+        }
+        impl Instrumentation for OuterUpgrade {
+            fn phases(&self) -> InstrumentationPhases {
+                InstrumentationPhases::PARSE.union(InstrumentationPhases::VALIDATE)
+            }
+            fn wrap_parse<'a>(&'a self, ctx: ParseContext<'a>, next: NextParse<'a>) -> ParseResult {
+                let mut res = next.run(ctx);
+                res.validated = true;
+                res
+            }
+            fn wrap_validate<'a>(
+                &'a self,
+                ctx: ValidateContext<'a>,
+                next: NextValidate<'a>,
+            ) -> ValidateResult {
+                self.validate_calls.fetch_add(1, Ordering::SeqCst);
+                next.run(ctx)
+            }
+        }
+
+        struct MiddleDowngrade;
+        impl Instrumentation for MiddleDowngrade {
+            fn phases(&self) -> InstrumentationPhases {
+                InstrumentationPhases::PARSE
+            }
+            fn wrap_parse<'a>(&'a self, ctx: ParseContext<'a>, next: NextParse<'a>) -> ParseResult {
+                let mut res = next.run(ctx);
+                res.validated = false;
+                res
+            }
+        }
+
+        struct InnerPerReq {
+            doc_a: Arc<artemis_parser::Document>,
+            validate_calls: AtomicUsize,
+        }
+        impl Instrumentation for InnerPerReq {
+            fn phases(&self) -> InstrumentationPhases {
+                InstrumentationPhases::PARSE.union(InstrumentationPhases::VALIDATE)
+            }
+            fn validation_cacheability(&self) -> ValidationCacheability {
+                ValidationCacheability::PerRequest
+            }
+            fn wrap_parse<'a>(
+                &'a self,
+                _ctx: ParseContext<'a>,
+                _next: NextParse<'a>,
+            ) -> ParseResult {
+                ParseResult::validated(Arc::clone(&self.doc_a))
+            }
+            fn wrap_validate<'a>(
+                &'a self,
+                ctx: ValidateContext<'a>,
+                next: NextValidate<'a>,
+            ) -> ValidateResult {
+                self.validate_calls.fetch_add(1, Ordering::SeqCst);
+                next.run(ctx)
+            }
+        }
+
+        let schema = test_schema();
+        let outer = Arc::new(OuterUpgrade {
+            validate_calls: AtomicUsize::new(0),
+        });
+        let inner = Arc::new(InnerPerReq {
+            doc_a: parse_doc("{ a }"),
+            validate_calls: AtomicUsize::new(0),
+        });
+
+        let req = ExecutionRequest::new("{ a }")
+            .with_instrumentation(outer.clone())
+            .with_instrumentation(Arc::new(MiddleDowngrade))
+            .with_instrumentation(inner.clone());
+        let resp = execute(&schema, req).await;
+        assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+        assert_eq!(
+            outer.validate_calls.load(Ordering::SeqCst),
+            0,
+            "outer re-validated after middle downgrade; must skip its own wrap_validate"
+        );
+        assert_eq!(
+            inner.validate_calls.load(Ordering::SeqCst),
+            1,
+            "inner's earlier attribution was cleared by middle downgrade; its PerRequest validate must run"
+        );
+    }
+
+    struct OuterRecover {
+        doc: Arc<artemis_parser::Document>,
+        mark_validated: bool,
+        validate_calls: AtomicUsize,
+    }
+    impl Instrumentation for OuterRecover {
+        fn phases(&self) -> InstrumentationPhases {
+            InstrumentationPhases::PARSE.union(InstrumentationPhases::VALIDATE)
+        }
+        fn wrap_parse<'a>(&'a self, ctx: ParseContext<'a>, next: NextParse<'a>) -> ParseResult {
+            let res = next.run(ctx);
+            assert!(res.result.is_err());
+            if self.mark_validated {
+                ParseResult::validated(Arc::clone(&self.doc))
+            } else {
+                ParseResult::parsed(Arc::clone(&self.doc))
+            }
+        }
+        fn wrap_validate<'a>(
+            &'a self,
+            ctx: ValidateContext<'a>,
+            next: NextValidate<'a>,
+        ) -> ValidateResult {
+            self.validate_calls.fetch_add(1, Ordering::SeqCst);
+            next.run(ctx)
+        }
+    }
+
+    struct InnerPerReq {
+        doc: Arc<artemis_parser::Document>,
+        validate_calls: AtomicUsize,
+    }
+    impl Instrumentation for InnerPerReq {
+        fn phases(&self) -> InstrumentationPhases {
+            InstrumentationPhases::PARSE.union(InstrumentationPhases::VALIDATE)
+        }
+        fn validation_cacheability(&self) -> ValidationCacheability {
+            ValidationCacheability::PerRequest
+        }
+        fn wrap_parse<'a>(&'a self, _ctx: ParseContext<'a>, _next: NextParse<'a>) -> ParseResult {
+            ParseResult::validated(Arc::clone(&self.doc))
+        }
+        fn wrap_validate<'a>(
+            &'a self,
+            ctx: ValidateContext<'a>,
+            next: NextValidate<'a>,
+        ) -> ValidateResult {
+            self.validate_calls.fetch_add(1, Ordering::SeqCst);
+            next.run(ctx)
+        }
+    }
+
+    /// Trace (`ParseValidationAsIs.tla`, `ErrorNeverLatchesValidated`):
+    /// Inner returns `ParseResult { result: Err(...), validated: true }` (public
+    /// fields allow constructing this), and outer recovers by returning
+    /// `ParseResult::parsed(invalid_doc)` (or `ParseResult::validated(valid_doc)`).
+    /// The `Err` must NEVER latch `validated_by`.
+    #[tokio::test]
+    async fn error_with_validated_true_does_not_latch_validation_for_outer_fallback() {
+        struct InnerErrValidated {
+            validate_calls: AtomicUsize,
+        }
+        impl Instrumentation for InnerErrValidated {
+            fn phases(&self) -> InstrumentationPhases {
+                InstrumentationPhases::PARSE.union(InstrumentationPhases::VALIDATE)
+            }
+            fn validation_cacheability(&self) -> ValidationCacheability {
+                ValidationCacheability::PerRequest
+            }
+            fn wrap_parse<'a>(
+                &'a self,
+                _ctx: ParseContext<'a>,
+                _next: NextParse<'a>,
+            ) -> ParseResult {
+                ParseResult {
+                    result: Err(vec![GraphQLError::new("boom")]),
+                    validated: true,
+                }
+            }
+            fn wrap_validate<'a>(
+                &'a self,
+                ctx: ValidateContext<'a>,
+                next: NextValidate<'a>,
+            ) -> ValidateResult {
+                self.validate_calls.fetch_add(1, Ordering::SeqCst);
+                next.run(ctx)
+            }
+        }
+
+        let schema = test_schema();
+
+        // Case 1: outer recovers with unvalidated invalid doc -> built-in validation must reject it.
+        let inner1 = Arc::new(InnerErrValidated {
+            validate_calls: AtomicUsize::new(0),
+        });
+        let outer1 = Arc::new(OuterRecover {
+            doc: parse_doc("{ doesNotExist }"),
+            mark_validated: false,
+            validate_calls: AtomicUsize::new(0),
+        });
+        let resp1 = execute(
+            &schema,
+            ExecutionRequest::new("{ a }")
+                .with_instrumentation(outer1.clone())
+                .with_instrumentation(inner1.clone()),
+        )
+        .await;
+        assert!(
+            !resp1.errors.is_empty() && resp1.data.is_none(),
+            "fallback parsed doc after Err(validated: true) must fail built-in validation, got {resp1:?}"
+        );
+
+        // Case 2: outer recovers with validated valid doc -> attribution must be outer (0), not inner (1).
+        let inner2 = Arc::new(InnerErrValidated {
+            validate_calls: AtomicUsize::new(0),
+        });
+        let outer2 = Arc::new(OuterRecover {
+            doc: parse_doc("{ a }"),
+            mark_validated: true,
+            validate_calls: AtomicUsize::new(0),
+        });
+        let resp2 = execute(
+            &schema,
+            ExecutionRequest::new("{ a }")
+                .with_instrumentation(outer2.clone())
+                .with_instrumentation(inner2.clone()),
+        )
+        .await;
+        assert!(resp2.errors.is_empty(), "{:?}", resp2.errors);
+        assert_eq!(
+            outer2.validate_calls.load(Ordering::SeqCst),
+            0,
+            "outer supplied the validated fallback doc and must skip its own wrap_validate"
+        );
+        assert_eq!(
+            inner2.validate_calls.load(Ordering::SeqCst),
+            1,
+            "inner returned Err and must NOT be treated as validated_by; its PerRequest validate must run"
+        );
+    }
+
+    /// Pass-through invariant (`PersistedApq.tla`): an outer pass-through parse
+    /// hook returning inner's `ParseResult::validated(doc)` unchanged MUST
+    /// preserve `validated_by = Some(inner_idx)` so any `DocumentOnly` validator
+    /// between outer and inner still runs.
+    #[tokio::test]
+    async fn pass_through_preserves_inner_validator_attribution() {
+        struct PassThroughParse;
+        impl Instrumentation for PassThroughParse {
+            fn phases(&self) -> InstrumentationPhases {
+                InstrumentationPhases::PARSE
+            }
+            fn wrap_parse<'a>(&'a self, ctx: ParseContext<'a>, next: NextParse<'a>) -> ParseResult {
+                next.run(ctx)
+            }
+        }
+
+        struct MiddleDocOnlyValidator {
+            calls: AtomicUsize,
+        }
+        impl Instrumentation for MiddleDocOnlyValidator {
+            fn phases(&self) -> InstrumentationPhases {
+                InstrumentationPhases::VALIDATE
+            }
+            fn validation_cacheability(&self) -> ValidationCacheability {
+                ValidationCacheability::DocumentOnly
+            }
+            fn wrap_validate<'a>(
+                &'a self,
+                ctx: ValidateContext<'a>,
+                next: NextValidate<'a>,
+            ) -> ValidateResult {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                next.run(ctx)
+            }
+        }
+
+        struct InnerValidated(Arc<artemis_parser::Document>);
+        impl Instrumentation for InnerValidated {
+            fn phases(&self) -> InstrumentationPhases {
+                InstrumentationPhases::PARSE
+            }
+            fn wrap_parse<'a>(
+                &'a self,
+                _ctx: ParseContext<'a>,
+                _next: NextParse<'a>,
+            ) -> ParseResult {
+                ParseResult::validated(Arc::clone(&self.0))
+            }
+        }
+
+        let schema = test_schema();
+        let middle = Arc::new(MiddleDocOnlyValidator {
+            calls: AtomicUsize::new(0),
+        });
+        let req = ExecutionRequest::new("{ a }")
+            .with_instrumentation(Arc::new(PassThroughParse))
+            .with_instrumentation(middle.clone())
+            .with_instrumentation(Arc::new(InnerValidated(parse_doc("{ a }"))));
+        let resp = execute(&schema, req).await;
+        assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+        assert_eq!(
+            middle.calls.load(Ordering::SeqCst),
+            1,
+            "DocumentOnly validator outer to InnerValidated (index 1 < 2) must still run on pass-through"
+        );
+    }
+
+    /// Three-layer chain: hook 2 returns `validated(doc_a)`, hook 1 converts
+    /// it into `ParseResult::errors(...)`, and hook 0 recovers with either
+    /// `ParseResult::parsed(invalid_doc)` or `ParseResult::validated(doc_a)`.
+    /// Hook 1's `Err` must clear hook 2's attribution even when hook 0 recovers
+    /// with the exact same `Arc<Document>`.
+    #[tokio::test]
+    async fn three_layer_error_then_recover_clears_inner_attribution() {
+        struct MiddleErr;
+        impl Instrumentation for MiddleErr {
+            fn phases(&self) -> InstrumentationPhases {
+                InstrumentationPhases::PARSE
+            }
+            fn wrap_parse<'a>(&'a self, ctx: ParseContext<'a>, next: NextParse<'a>) -> ParseResult {
+                let _ = next.run(ctx);
+                ParseResult::errors(vec![GraphQLError::new("middle failed")])
+            }
+        }
+
+        let schema = test_schema();
+        let doc_a = parse_doc("{ a }");
+
+        // Case 1: outer recovers with unvalidated invalid doc -> built-in validation must reject it.
+        let inner1 = Arc::new(InnerPerReq {
+            doc: Arc::clone(&doc_a),
+            validate_calls: AtomicUsize::new(0),
+        });
+        let outer1 = Arc::new(OuterRecover {
+            doc: parse_doc("{ doesNotExist }"),
+            mark_validated: false,
+            validate_calls: AtomicUsize::new(0),
+        });
+        let resp1 = execute(
+            &schema,
+            ExecutionRequest::new("{ a }")
+                .with_instrumentation(outer1.clone())
+                .with_instrumentation(Arc::new(MiddleErr))
+                .with_instrumentation(inner1.clone()),
+        )
+        .await;
+        assert!(
+            !resp1.errors.is_empty() && resp1.data.is_none(),
+            "recovery to parsed invalid doc after middle Err must fail validation, got {resp1:?}"
+        );
+
+        // Case 2: outer recovers with validated `Arc::clone(&doc_a)` -> must attribute to outer (0), not inner (2).
+        let inner2 = Arc::new(InnerPerReq {
+            doc: Arc::clone(&doc_a),
+            validate_calls: AtomicUsize::new(0),
+        });
+        let outer2 = Arc::new(OuterRecover {
+            doc: Arc::clone(&doc_a),
+            mark_validated: true,
+            validate_calls: AtomicUsize::new(0),
+        });
+        let resp2 = execute(
+            &schema,
+            ExecutionRequest::new("{ a }")
+                .with_instrumentation(outer2.clone())
+                .with_instrumentation(Arc::new(MiddleErr))
+                .with_instrumentation(inner2.clone()),
+        )
+        .await;
+        assert!(resp2.errors.is_empty(), "{:?}", resp2.errors);
+        assert_eq!(outer2.validate_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(inner2.validate_calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// Even if an inner hook returned a unique `Arc<Document>` (`strong_count == 1`)
+    /// and an outer hook mutates it via `Arc::make_mut` while keeping
+    /// `validated: true`, `ParseValidationState`'s `Weak` anchor forces a new
+    /// `Arc` allocation and re-attributes `validated_by` to the outer hook.
+    #[tokio::test]
+    async fn outer_arc_make_mut_on_unique_validated_doc_reattributes_to_outer() {
+        struct OuterMutate {
+            validate_calls: AtomicUsize,
+        }
+        impl Instrumentation for OuterMutate {
+            fn phases(&self) -> InstrumentationPhases {
+                InstrumentationPhases::PARSE.union(InstrumentationPhases::VALIDATE)
+            }
+            fn wrap_parse<'a>(&'a self, ctx: ParseContext<'a>, next: NextParse<'a>) -> ParseResult {
+                let mut res = next.run(ctx);
+                if let Ok(doc_arc) = &mut res.result {
+                    let doc = Arc::make_mut(doc_arc);
+                    *doc = artemis_parser::parse("{ b }").document;
+                }
+                res
+            }
+            fn wrap_validate<'a>(
+                &'a self,
+                ctx: ValidateContext<'a>,
+                next: NextValidate<'a>,
+            ) -> ValidateResult {
+                self.validate_calls.fetch_add(1, Ordering::SeqCst);
+                next.run(ctx)
+            }
+        }
+
+        struct InnerUniquePerReq {
+            validate_calls: AtomicUsize,
+        }
+        impl Instrumentation for InnerUniquePerReq {
+            fn phases(&self) -> InstrumentationPhases {
+                InstrumentationPhases::PARSE.union(InstrumentationPhases::VALIDATE)
+            }
+            fn validation_cacheability(&self) -> ValidationCacheability {
+                ValidationCacheability::PerRequest
+            }
+            fn wrap_parse<'a>(
+                &'a self,
+                _ctx: ParseContext<'a>,
+                _next: NextParse<'a>,
+            ) -> ParseResult {
+                ParseResult::validated(Arc::new(artemis_parser::parse("{ a }").document))
+            }
+            fn wrap_validate<'a>(
+                &'a self,
+                ctx: ValidateContext<'a>,
+                next: NextValidate<'a>,
+            ) -> ValidateResult {
+                self.validate_calls.fetch_add(1, Ordering::SeqCst);
+                next.run(ctx)
+            }
+        }
+
+        let schema = test_schema();
+        let outer = Arc::new(OuterMutate {
+            validate_calls: AtomicUsize::new(0),
+        });
+        let inner = Arc::new(InnerUniquePerReq {
+            validate_calls: AtomicUsize::new(0),
+        });
+        let resp = execute(
+            &schema,
+            ExecutionRequest::new("{ a }")
+                .with_instrumentation(outer.clone())
+                .with_instrumentation(inner.clone()),
+        )
+        .await;
+        assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+        assert_eq!(outer.validate_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(inner.validate_calls.load(Ordering::SeqCst), 1);
+    }
+}
+
+/// Regression tests for `ResolverRegistry` dual-map sync (`fields` vs
+/// `list_streams`) and per-request resolver override precedence under
+/// `@stream` (`spec/asis/ResolverRegistryAsIs.tla`,
+/// `spec/ResolverRegistry.tla`).
+mod resolver_registry {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use artemis_core::incremental::{IncrementalResult, item_stream};
+    use artemis_core::{
+        ExecutionRequest, ExecutionResponse, FieldError, FieldWrapContext, FieldWrapper,
+        Instrumentation, InstrumentationPhases, NextField, ResolveFuture, ResolverRegistry,
+        SchemaBuilder, Value, execute, execute_incremental, subscription,
+    };
+
+    async fn collect_incremental(
+        schema: &artemis_core::Schema,
+        request: ExecutionRequest,
+    ) -> Vec<ExecutionResponse> {
+        match execute_incremental(schema, request).await {
+            Err(resp) => vec![resp],
+            Ok(mut stream) => {
+                let mut payloads = Vec::new();
+                while let Some(p) = stream.next().await {
+                    payloads.push(p);
+                }
+                payloads
+            }
+        }
+    }
+
+    fn collect_streamed_strings(payloads: &[ExecutionResponse], field: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for p in payloads {
+            assert!(p.errors.is_empty(), "payload errors: {:?}", p.errors);
+            if let Some(Value::Object(obj)) = &p.data
+                && let Some(Value::List(items)) = obj.get(field)
+            {
+                for item in items {
+                    out.push(item.as_str().expect("string item").to_owned());
+                }
+            }
+            if let Some(parts) = &p.incremental {
+                for inc in &parts.incremental {
+                    if let IncrementalResult::Stream { items, errors, .. } = inc {
+                        assert!(errors.is_empty(), "stream errors: {errors:?}");
+                        for item in items {
+                            out.push(item.as_str().expect("string item").to_owned());
+                        }
+                    }
+                }
+                for comp in &parts.completed {
+                    assert!(
+                        comp.errors.is_empty(),
+                        "completed errors: {:?}",
+                        comp.errors
+                    );
+                }
+            }
+        }
+        out
+    }
+
+    /// Bug 1 (`MapsInSync` + `SameRegistryOverrideEffective`): registering a
+    /// `ListStreamResolver` on `(T, f)` and then overwriting it with
+    /// `register_field` on the same `ResolverRegistry` used to leave the stale
+    /// `ListStreamResolver` in `list_streams`, so plain `{ items }` ran the
+    /// new field resolver while `{ items @stream(initialCount: 1) }` ran the
+    /// stale stream resolver.
+    #[tokio::test]
+    async fn same_registry_field_override_clears_stale_list_stream() {
+        let stream_calls = Arc::new(AtomicUsize::new(0));
+        let field_calls = Arc::new(AtomicUsize::new(0));
+
+        let sc = Arc::clone(&stream_calls);
+        let fc = Arc::clone(&field_calls);
+        let mut reg = ResolverRegistry::new();
+        reg.register_list_stream_sync("Query", "items", move |_| {
+            sc.fetch_add(1, Ordering::SeqCst);
+            Ok(item_stream(subscription::iter(vec![
+                Ok(Value::from("stale_stream_1")),
+                Ok(Value::from("stale_stream_2")),
+            ])))
+        })
+        .register_sync("Query", "items", move |_| {
+            fc.fetch_add(1, Ordering::SeqCst);
+            Ok(Value::List(vec![
+                Value::from("new_field_1"),
+                Value::from("new_field_2"),
+            ]))
+        });
+
+        assert!(
+            reg.get_list_stream("Query", "items").is_none(),
+            "overwriting a list_stream with register_field must clear get_list_stream"
+        );
+        assert_eq!(
+            reg.list_stream_fields().count(),
+            0,
+            "overwriting a list_stream with register_field must remove it from list_stream_fields"
+        );
+
+        let schema = SchemaBuilder::new()
+            .add_sdl("type Query { items: [String!]! }")
+            .incremental_delivery(true)
+            .resolvers(reg)
+            .build()
+            .unwrap();
+
+        let plain = execute(&schema, ExecutionRequest::new("{ items }")).await;
+        assert!(plain.errors.is_empty(), "{:?}", plain.errors);
+        assert_eq!(
+            plain.data,
+            Some(Value::object([(
+                "items",
+                Value::List(vec![Value::from("new_field_1"), Value::from("new_field_2")])
+            )]))
+        );
+
+        let payloads = collect_incremental(
+            &schema,
+            ExecutionRequest::new("{ items @stream(initialCount: 1) }"),
+        )
+        .await;
+        assert_eq!(
+            collect_streamed_strings(&payloads, "items"),
+            vec!["new_field_1".to_owned(), "new_field_2".to_owned()],
+            "@stream must execute the overriding field resolver, not the stale list stream"
+        );
+        assert_eq!(stream_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(field_calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// Bug 2 (`RequestOverridePrecedence`): when a schema registers a
+    /// `ListStreamResolver` for `(T, f)` and a per-request `with_resolvers`
+    /// overrides `(T, f)` with a plain `FieldResolver`, `@stream` used to fall
+    /// through `req.get_list_stream().or_else(|| schema.get_list_stream())` to
+    /// the schema's stream resolver, silently ignoring the per-request
+    /// override (and skipping `FieldWrapper` hooks).
+    #[tokio::test]
+    async fn per_request_field_override_takes_precedence_under_stream() {
+        struct CountingWrapper(Arc<AtomicUsize>);
+        impl FieldWrapper for CountingWrapper {
+            fn wrap_field<'a>(
+                &'a self,
+                ctx: FieldWrapContext<'a>,
+                next: NextField<'a>,
+            ) -> ResolveFuture<'a> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                next.resolve(ctx)
+            }
+        }
+        struct CountingInst(CountingWrapper);
+        impl Instrumentation for CountingInst {
+            fn phases(&self) -> InstrumentationPhases {
+                InstrumentationPhases::FIELD
+            }
+            fn field_wrapper(&self) -> Option<&dyn FieldWrapper> {
+                Some(&self.0)
+            }
+        }
+
+        let schema_stream_calls = Arc::new(AtomicUsize::new(0));
+        let req_field_calls = Arc::new(AtomicUsize::new(0));
+        let wrap_calls = Arc::new(AtomicUsize::new(0));
+
+        let sc = Arc::clone(&schema_stream_calls);
+        let schema = SchemaBuilder::new()
+            .add_sdl("type Query { items: [String!]! other: String }")
+            .incremental_delivery(true)
+            .sync_list_stream("Query", "items", move |_| {
+                sc.fetch_add(1, Ordering::SeqCst);
+                Ok(item_stream(subscription::iter(vec![
+                    Ok(Value::from("schema_stream_1")),
+                    Ok(Value::from("schema_stream_2")),
+                ])))
+            })
+            .build()
+            .unwrap();
+
+        let rc = Arc::clone(&req_field_calls);
+        let mut req_reg = ResolverRegistry::new();
+        req_reg.register_sync("Query", "items", move |_| {
+            rc.fetch_add(1, Ordering::SeqCst);
+            Ok(Value::List(vec![
+                Value::from("req_field_1"),
+                Value::from("req_field_2"),
+            ]))
+        });
+
+        let inst = Arc::new(CountingInst(CountingWrapper(Arc::clone(&wrap_calls))));
+        let payloads = collect_incremental(
+            &schema,
+            ExecutionRequest::new("{ items @stream(initialCount: 1) }")
+                .with_resolvers(Arc::new(req_reg))
+                .with_instrumentation(inst),
+        )
+        .await;
+
+        assert_eq!(
+            collect_streamed_strings(&payloads, "items"),
+            vec!["req_field_1".to_owned(), "req_field_2".to_owned()],
+            "per-request field resolver must take precedence over schema list stream under @stream"
+        );
+        assert_eq!(schema_stream_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(req_field_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            wrap_calls.load(Ordering::SeqCst),
+            1,
+            "field wrapper must run when the winning entry is a FieldResolver"
+        );
+
+        // Overriding an unrelated field leaves the schema's list stream active.
+        let mut unrelated_reg = ResolverRegistry::new();
+        unrelated_reg.register_sync("Query", "other", |_| Ok(Value::from("override")));
+        let payloads2 = collect_incremental(
+            &schema,
+            ExecutionRequest::new("{ items @stream(initialCount: 1) }")
+                .with_resolvers(Arc::new(unrelated_reg)),
+        )
+        .await;
+        assert_eq!(
+            collect_streamed_strings(&payloads2, "items"),
+            vec!["schema_stream_1".to_owned(), "schema_stream_2".to_owned()],
+        );
+        assert_eq!(schema_stream_calls.load(Ordering::SeqCst), 1);
+
+        // Per-request ListStream override wins over schema ListStream.
+        let mut stream_override_reg = ResolverRegistry::new();
+        stream_override_reg.register_list_stream_sync(
+            "Query",
+            "items",
+            |_| -> Result<_, FieldError> {
+                Ok(item_stream(subscription::iter(vec![
+                    Ok(Value::from("req_stream_1")),
+                    Ok(Value::from("req_stream_2")),
+                ])))
+            },
+        );
+        let payloads3 = collect_incremental(
+            &schema,
+            ExecutionRequest::new("{ items @stream(initialCount: 1) }")
+                .with_resolvers(Arc::new(stream_override_reg)),
+        )
+        .await;
+        assert_eq!(
+            collect_streamed_strings(&payloads3, "items"),
+            vec!["req_stream_1".to_owned(), "req_stream_2".to_owned()],
+        );
+        assert_eq!(schema_stream_calls.load(Ordering::SeqCst), 1);
+    }
+}

@@ -37,7 +37,7 @@ struct Book {
     title: String,
     genre: Genre,
     /// Hidden from the GraphQL schema, kept on the parent value for computed fields.
-    #[graphql(internal)]
+    #[graphql(skip)]
     author_name: String,
 }
 
@@ -78,23 +78,36 @@ Tester::new(server)
     .assert_data(r#"{"books":[{"id":"1","title":"Dune","byline":"Dune by Frank Herbert"}]}"#);
 ```
 
-- **`SimpleObject`** derives `TypedObject`, `IntoValue`, `AsFieldValue`,
-  `GraphQLType`, and `OutputType`. The executor carries the struct directly as
-  `Value::Typed` (no `Value::Object` round-trip), so `#[graphql(internal)]`
-  and `#[graphql(skip)]` fields can be arbitrary `Send + Sync + 'static` Rust
-  types and never appear in GraphQL responses. Add `#[graphql(complex)]`
-  and an `#[object(complex)] impl Type` block for computed fields and
-  federation `#[entity]` resolvers.
+- **`SimpleObject`, `InputObject`, `Enum`, and `Scalar`** are the single
+  unified derives exported by `artemis-schema-first` and re-exported here.
+  Each emits both `artemis-server` value conversions and
+  `artemis_server::schema` metadata (`GraphQLType`, `OutputType`, `InputType`),
+  so a domain struct derived once in a schema-first or shared models crate can
+  be registered directly in a `CodeFirstSchema` with no wrapper types or `From`
+  conversions.
+  - **`SimpleObject`** derives `TypedObject`, `IntoValue`, `AsFieldValue`,
+    `GraphQLType`, and `OutputType`. The executor carries the struct directly
+    as `Value::Typed` (no `Value::Object` round-trip), so `#[graphql(skip)]`
+    fields can be arbitrary `Send + Sync + 'static` Rust types and never appear
+    in GraphQL responses. Add `#[graphql(complex)]` with a same-crate
+    `#[object(complex)] impl Type` block (or `#[object(extends, name = "Type")]`
+    from another crate) for computed fields and federation `#[entity]`
+    resolvers.
+  - **`Scalar`** registers its coercer automatically when any field or argument
+    uses it in a `CodeFirstSchema`, and also generates `register_scalar` for
+    schema-first `ServerBuilder::register`.
 - **`#[object]`** turns an inherent `impl` block into a GraphQL object type
-  (`Query`, `Mutation`, or any object). Use `#[object(subscription)]` for a
-  `Subscription` root, `#[graphql(stream)]` for `@stream` async lists, and
-  `#[graphql(default = ...)]` for default argument values. Return
+  (`Query`, `Mutation`, or any object). Parameter role attributes (`#[arg]`,
+  `#[key]`, `#[data]`, `#[local]`, `#[loader]`, `#[parent]`, `#[ctx]`) and
+  `#[entity]` / `#[entity_key]` syntax match `artemis-schema-first`'s
+  `#[resolvers]`. Use `#[object(subscription)]` for a `Subscription` root,
+  `#[graphql(stream)]` for `@stream` async lists, `#[graphql(skip)]` for helper
+  methods, and `#[graphql(default = ...)]` for default argument values. Return
   `WithLocal<T>` (or `Option<WithLocal<T>>` / `Vec<WithLocal<T>>`) to pass
   subtree-scoped `LocalContext` down to descendant resolvers and read it with
   `#[local]` without affecting the generated SDL.
-- **`InputObject`**, **`Enum`**, **`Union`**, **`Interface`** and **`Scalar`**
-  derive the corresponding GraphQL types; `#[derive(Scalar)]` registers its
-  coercer automatically when any field or argument uses it.
+- **`Union` and `Interface`** derive GraphQL abstract types from enums of
+  single-field tuple variants.
 - **Built-in scalars**: `artemis_code_first::Id` re-exports
   `artemis_server::Id` (emitting GraphQL `ID`, while `String` emits `String`),
   and `i32`, `i64`, `u32`, `u64`, and `usize` all map to GraphQL `Int`. See
@@ -118,14 +131,16 @@ tested for equivalence with `examples/subgraph`.
 
 A single `ServerBuilder` can load `.graphql` SDL files with
 `artemis-schema-first` resolvers alongside `artemis-code-first` types and
-extensions (`#[object(extends, name = "...")]`, plus `define_external_type!`
-to reference SDL-defined types from code-first fields):
+extensions (`#[object(extends, name = "...")]`), sharing the exact same
+`#[derive(SimpleObject)]` structs across both sides. Mark SDL-defined structs
+with `CodeFirstSchemaBuilder::external_type::<T>()` so code-first fields can
+reference them by type without emitting a duplicate definition (or use
+`define_external_type!` + `External<T>` for untyped `Value`s):
 
 ```rust
-use artemis_code_first::{
-    CodeFirstSchema, External, Id, SimpleObject, define_external_type, object,
-};
-use artemis_server::{Server, Value};
+use artemis_code_first::{CodeFirstSchema, Id, SimpleObject, object};
+use artemis_schema_first::resolvers;
+use artemis_server::Server;
 use artemis_test::Tester;
 
 const LEGACY_SDL: &str = r#"
@@ -133,42 +148,46 @@ const LEGACY_SDL: &str = r#"
     type User { id: ID! name: String! }
 "#;
 
-struct LegacyResolvers;
-
-#[artemis_schema_first::resolvers]
-impl LegacyResolvers {
-    #[query]
-    fn user(id: String) -> Value {
-        Value::object([("id", Value::from(id)), ("name", Value::from("Ada"))])
-    }
+#[derive(SimpleObject, Clone)]
+struct User {
+    id: Id,
+    name: String,
 }
 
-define_external_type!(User);
+struct LegacyResolvers;
+
+#[resolvers]
+impl LegacyResolvers {
+    #[query]
+    fn user(id: Id) -> User {
+        User { id, name: "Ada".into() }
+    }
+}
 
 #[derive(SimpleObject)]
 struct Badge {
     id: Id,
     label: String,
-    owner: External<User>,
+    owner: User,
 }
 
 struct UserExt;
 
 #[object(extends, name = "User")]
 impl UserExt {
-    fn badges(#[parent("id")] user_id: String) -> Vec<Badge> {
+    fn badges(#[parent] user: &User) -> Vec<Badge> {
         vec![Badge {
             id: Id::from("b1"),
             label: "Pioneer".into(),
-            owner: External::new(Value::object([
-                ("id", Value::from(user_id)),
-                ("name", Value::from("Ada")),
-            ])),
+            owner: user.clone(),
         }]
     }
 }
 
-let ext = CodeFirstSchema::builder().extend_object(UserExt).build();
+let ext = CodeFirstSchema::builder()
+    .external_type::<User>()
+    .extend_object(UserExt)
+    .build();
 let server = Server::builder()
     .sdl(LEGACY_SDL)
     .register(LegacyResolvers)

@@ -24,12 +24,13 @@
 \* dropping the body: before the first part, between parts, after the
 \* close delimiter.
 \*
-\* `Fixes = FALSE` (asis/MultipartBodyAsIs.cfg) is PR #39's body, which did
-\* not watch the server's Shutdown (T-1): `ShutdownEnds` fails, so
-\* `axum::serve`'s graceful shutdown waited for a multipart response whose
-\* deferred or streamed work never finished. `Fixes = TRUE`
-\* (MultipartBody.cfg) checks the shutdown signal before the response
-\* stream, like the SSE body (SseResponse.tla).
+\* `Fixes = FALSE` (asis/MultipartBodyAsIs.cfg) is PR #39's body — and also
+\* the crate compiled without the `sse` feature before `Shutdown` was made
+\* unconditional — which did not watch the server's Shutdown (T-1):
+\* `ShutdownEnds` fails, so `axum::serve`'s graceful shutdown waited for a
+\* multipart response whose deferred or streamed work never finished.
+\* `Fixes = TRUE` (MultipartBody.cfg) checks the shutdown signal before the
+\* response stream unconditionally, like the SSE body (SseResponse.tla).
 \*
 \* Checked:
 \*   CloseIsLast       the close delimiter is written at most once, and

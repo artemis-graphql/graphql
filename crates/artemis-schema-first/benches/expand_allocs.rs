@@ -149,13 +149,13 @@ fn main() {
         || artemis_macros_impl::code_first::object(empty.clone(), cf_obj.clone()),
     );
     measure_item("code_first/simple_object", &mut rows, &mut sizes, || {
-        artemis_macros_impl::code_first::derive_simple_object(cf_simple.clone())
+        artemis_macros_impl::derive_simple_object(cf_simple.clone())
     });
     measure_item("code_first/input_object", &mut rows, &mut sizes, || {
-        artemis_macros_impl::code_first::derive_input_object(cf_input.clone())
+        artemis_macros_impl::derive_input_object(cf_input.clone())
     });
     measure_item("code_first/enum", &mut rows, &mut sizes, || {
-        artemis_macros_impl::code_first::derive_enum(cf_enum.clone())
+        artemis_macros_impl::derive_enum(cf_enum.clone())
     });
     measure_item("code_first/union", &mut rows, &mut sizes, || {
         artemis_macros_impl::code_first::derive_union(cf_union.clone())

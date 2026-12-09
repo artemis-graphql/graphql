@@ -360,7 +360,6 @@ mod http_readers {
         );
         let mut s = http.post("subscription { a }").sse().await;
         assert!(s.next_response().await.is_some());
-        assert!(s.next_response().await.is_none());
         let r = tokio::spawn(async move { s.next_response().await.is_none() }).await;
         let message = r
             .expect_err("accepted an event after `complete`")
@@ -370,6 +369,87 @@ mod http_readers {
             .cloned()
             .unwrap_or_default();
         assert!(message.contains("after `complete`"), "{message}");
+    }
+
+    /// E-6 (Bug 1): `SseStream::next_response` returned `None` immediately on
+    /// `complete` without draining the body to EOF, so a standard
+    /// `while let Some(_) = s.next_response().await {}` loop silently accepted
+    /// trailing events, trailing comments, and truncated trailing frames.
+    #[tokio::test]
+    async fn e6_next_response_drains_after_complete_and_catches_trailing_output() {
+        for (label, raw, expected) in [
+            (
+                "trailing event",
+                "event: next\ndata: {\"data\":{\"a\":1}}\n\nevent: complete\ndata:\n\nevent: next\ndata: {\"data\":{\"a\":2}}\n\n",
+                "after `complete`",
+            ),
+            (
+                "trailing comment",
+                "event: next\ndata: {\"data\":{\"a\":1}}\n\nevent: complete\ndata:\n\n: keep-alive\n\n",
+                "after `complete`",
+            ),
+            (
+                "trailing partial frame",
+                "event: next\ndata: {\"data\":{\"a\":1}}\n\nevent: complete\ndata:\n\nevent: next\ndata: {\"cut",
+                "ends inside an event",
+            ),
+        ] {
+            let http = body(200, "text/event-stream", raw);
+            let mut s = http.post("subscription { a }").sse().await;
+            let r = tokio::spawn(async move {
+                let mut count = 0usize;
+                while s.next_response().await.is_some() {
+                    count += 1;
+                }
+                count
+            })
+            .await;
+            let message = r
+                .expect_err(&format!("silently accepted {label} after complete"))
+                .into_panic();
+            let message = message
+                .downcast_ref::<String>()
+                .cloned()
+                .unwrap_or_default();
+            assert!(message.contains(expected), "{label}: {message}");
+        }
+    }
+
+    /// E-7 (Bug 2): polling `SseStream::next_response` again after a valid
+    /// stream ended panicked (`"the body already ended"`) instead of being fused.
+    #[tokio::test]
+    async fn e7_next_response_is_fused_after_end() {
+        let http = body(
+            200,
+            "text/event-stream",
+            "event: next\ndata: {\"data\":{\"a\":1}}\n\nevent: complete\ndata:\n\n",
+        );
+        let mut s = http.post("subscription { a }").sse().await;
+        s.next_response().await.unwrap().assert_data(r#"{"a":1}"#);
+        assert!(s.next_response().await.is_none());
+        assert!(s.next_response().await.is_none());
+        assert!(s.next_response().await.is_none());
+    }
+
+    /// E-8 (Bug 3): `next_event()` advanced `body` and `decoder` without
+    /// updating `state`, so mixing `next_event()` and `next_response()` on a
+    /// valid GraphQL-over-SSE stream falsely panicked (`"without `complete`"`).
+    #[tokio::test]
+    async fn e8_mixing_next_event_and_next_response_keeps_state_in_sync() {
+        let http = body(
+            200,
+            "text/event-stream",
+            "event: next\ndata: {\"data\":{\"a\":1}}\n\nevent: complete\ndata:\n\n",
+        );
+        let mut s = http.post("subscription { a }").sse().await;
+        let first = s.next_event().await.unwrap();
+        assert_eq!(first.event.as_deref(), Some("next"));
+        let complete = s.next_event().await.unwrap();
+        assert_eq!(complete.event.as_deref(), Some("complete"));
+        // Body ends cleanly right after `complete`: `next_response` must see
+        // that `complete` was already read and drain cleanly to `None`.
+        assert!(s.next_response().await.is_none());
+        assert!(s.next_response().await.is_none());
     }
 
     /// P-1: `multipart()` documents that it panics unless the response is
@@ -458,6 +538,104 @@ mod ws_client {
             reply,
             Some(WsMessage::Close(Some((1000, "bye".to_owned()))))
         );
+        assert_eq!(client.recv().await, None);
+    }
+
+    /// W-16 (Bug 4a): `send_message` mutated `subscribed` before checking
+    /// `client_gone`, so `subscribe` after `hang_up` bypassed W-12.
+    #[tokio::test]
+    async fn w16_subscribe_after_hang_up_does_not_mark_subscribed() {
+        let mut client = WsClient::connect(&ws());
+        assert_eq!(client.init(None).await, r#"{"type":"connection_ack"}"#);
+        client.hang_up();
+        client.subscribe("after-hangup", "{ ok }");
+        let r = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::spawn(async move { client.next_for("after-hangup").await.is_ok() }),
+        )
+        .await
+        .expect("next_for waited for ever");
+        let message = r.expect_err("expected W-12 panic").into_panic();
+        let message = message
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default();
+        assert!(message.contains("never subscribed"), "{message}");
+    }
+
+    /// W-17 (Bug 4b): `subscribed` was never cleaned up on op completion or
+    /// client cancellation, so `next_for` on a finished or cancelled id
+    /// bypassed W-12 and hung for ever.
+    #[tokio::test]
+    async fn w17_next_for_finished_or_cancelled_op_is_reported() {
+        // Case 1: operation already completed.
+        let mut client = WsClient::connect(&ws());
+        assert_eq!(client.init(None).await, r#"{"type":"connection_ack"}"#);
+        client.subscribe("1", "{ ok }");
+        let responses = client.operation("1").await.unwrap();
+        assert_eq!(responses.len(), 1);
+        let r = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::spawn(async move { client.next_for("1").await.is_ok() }),
+        )
+        .await
+        .expect("next_for on a completed op waited for ever");
+        let message = r.expect_err("expected panic on completed op").into_panic();
+        let message = message
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            message.contains("never subscribed") || message.contains("not active"),
+            "{message}"
+        );
+
+        // Case 2: operation cancelled by client `complete`.
+        let ws_never = GraphQLWs::new(
+            Server::builder()
+                .sdl("type Query { ok: Boolean } type Subscription { never: Int! }")
+                .query("ok", |_| Ok(true))
+                .subscription("never", |_| Ok(super::Never))
+                .build()
+                .unwrap(),
+        );
+        let mut client = WsClient::connect(&ws_never);
+        assert_eq!(client.init(None).await, r#"{"type":"connection_ack"}"#);
+        client.subscribe("2", "subscription { never }");
+        client.complete("2");
+        let r = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::spawn(async move { client.next_for("2").await.is_ok() }),
+        )
+        .await
+        .expect("next_for on a cancelled op waited for ever");
+        let message = r.expect_err("expected panic on cancelled op").into_panic();
+        let message = message
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            message.contains("never subscribed") || message.contains("not active"),
+            "{message}"
+        );
+    }
+
+    /// W-19 (Bug 5b): `next_for_subscribed` consumed `WsMessage::Close`
+    /// without stashing it, so a subsequent `recv()` missed the close frame.
+    #[tokio::test]
+    async fn w19_next_for_preserves_close_frame_for_subsequent_recv() {
+        let mut client = WsClient::connect(&ws());
+        // Subscribing before `connection_init` causes the server to close with 4401.
+        client.subscribe("a", "{ ok }");
+        let expected_close = WsMessage::Close(Some((4401, "Unauthorized".to_owned())));
+        match client.next_for("a").await {
+            Err(artemis_test::ws::OperationError::Closed(Some(close))) => {
+                assert_eq!(close, expected_close);
+            }
+            other => panic!("expected Closed(Some(4401)), got {other:?}"),
+        }
+        // A subsequent `recv()` must still observe the close frame, then `None`.
+        assert_eq!(client.recv().await, Some(expected_close));
         assert_eq!(client.recv().await, None);
     }
 

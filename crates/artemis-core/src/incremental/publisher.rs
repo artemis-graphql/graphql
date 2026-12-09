@@ -856,14 +856,26 @@ async fn drive<F: Future + Unpin>(
     }
 }
 
-/// Produce every payload of an incremental response into `out`.
+/// The terminal payload returned by [`publish`], handed over synchronously
+/// after `OwnedRequestHooks::finish(None)` completes so the stream reaches
+/// [`PublisherPhase::Completed`] on the same poll that yields it.
+pub(crate) enum FinalPayload {
+    /// The initial result with nothing pending (`is_last() == true`).
+    InitialComplete(ExecutionResponse),
+    /// The final subsequent payload (`hasNext: false`).
+    LastPayload(ExecutionResponse),
+}
+
+/// Produce every non-terminal payload of an incremental response into `out`
+/// and return the terminal payload so the caller can close request hooks
+/// before handing it over synchronously via [`Emitter::finish_with`].
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn publish<'a>(
     op: &'a OpCtx<'a>,
     root_value: &'a Value,
     dispatcher: Option<Arc<dyn BatchDispatcher>>,
     out: &Emitter,
-) {
+) -> FinalPayload {
     let cancellation = op.data.get::<Cancellation>();
     let initial = drive(
         std::pin::pin!(run_initial(op, root_value)),
@@ -874,10 +886,7 @@ pub(crate) async fn publish<'a>(
     let mut graph = Graph::default();
     graph.add_records(initial.records, Owner::Delivered);
     if !graph.has_next() {
-        out.emit_with(PublisherEvent::InitialComplete, initial.response)
-            .await;
-        out.transition(PublisherEvent::Taken);
-        return;
+        return FinalPayload::InitialComplete(initial.response);
     }
     let payload = std::mem::take(&mut graph.payload).initial(initial.response, true);
     out.emit_with(PublisherEvent::InitialWithPending, payload)
@@ -945,20 +954,11 @@ pub(crate) async fn publish<'a>(
         }
         let has_next = graph.has_next();
         if graph.payload.has_entries() || !has_next {
-            let event = if has_next {
-                PublisherEvent::Payload
-            } else {
-                PublisherEvent::LastPayload
-            };
-            out.emit_with(
-                event,
-                std::mem::take(&mut graph.payload).subsequent(has_next),
-            )
-            .await;
+            let payload = std::mem::take(&mut graph.payload).subsequent(has_next);
             if !has_next {
-                out.transition(PublisherEvent::Taken);
-                return;
+                return FinalPayload::LastPayload(payload);
             }
+            out.emit_with(PublisherEvent::Payload, payload).await;
             continue;
         }
         if !graph.resume.is_empty() {
@@ -1016,32 +1016,46 @@ impl Emitter {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn transition(&self, event: PublisherEvent) {
-        let mut shared = self.lock();
-        shared.phase = publisher_transition(shared.phase, event).unwrap_or_else(|| {
-            panic!(
-                "invalid publisher transition {:?} on {event:?}",
-                shared.phase
-            )
-        });
-    }
-
-    /// Transition the publisher phase and hand `payload` to the consumer in a
-    /// single lock acquisition; resolves once the consumer has taken it and
-    /// polled again.
+    /// Transition the publisher phase and hand a non-terminal (`hasNext: true`)
+    /// `payload` to the consumer in a single lock acquisition; resolves once
+    /// the consumer has taken it and polled again.
     async fn emit_with(&self, event: PublisherEvent, payload: ExecutionResponse) {
         {
             let mut shared = self.lock();
-            shared.phase = publisher_transition(shared.phase, event).unwrap_or_else(|| {
+            let next = publisher_transition(shared.phase, event).unwrap_or_else(|| {
                 panic!(
                     "invalid publisher transition {:?} on {event:?}",
                     shared.phase
                 )
             });
+            debug_assert_eq!(next, PublisherPhase::Outstanding);
+            shared.phase = next;
             let previous = shared.payload.replace(payload);
             debug_assert!(previous.is_none(), "one payload at a time");
         }
         YieldOnce(false).await;
+    }
+
+    /// Transition the publisher phase to [`PublisherPhase::Completed`] and
+    /// store the terminal payload in a single lock acquisition without
+    /// suspending, so [`IncrementalStream::poll_next`] finishes the publisher
+    /// future and delivers the payload in the same poll.
+    pub(crate) fn finish_with(&self, final_payload: FinalPayload) {
+        let (event, payload) = match final_payload {
+            FinalPayload::InitialComplete(p) => (PublisherEvent::InitialComplete, p),
+            FinalPayload::LastPayload(p) => (PublisherEvent::LastPayload, p),
+        };
+        let mut shared = self.lock();
+        let next = publisher_transition(shared.phase, event).unwrap_or_else(|| {
+            panic!(
+                "invalid publisher transition {:?} on {event:?}",
+                shared.phase
+            )
+        });
+        debug_assert_eq!(next, PublisherPhase::Completed);
+        shared.phase = next;
+        let previous = shared.payload.replace(payload);
+        debug_assert!(previous.is_none(), "one payload at a time");
     }
 }
 
@@ -1100,12 +1114,14 @@ impl<'s> IncrementalStream<'s> {
         } else {
             false
         };
-        self.publisher = None;
-        let mut shared = self.emitter.lock();
-        if let Some(next) = publisher_transition(shared.phase, PublisherEvent::Cancel) {
-            shared.phase = next;
+        {
+            let mut shared = self.emitter.lock();
+            if let Some(next) = publisher_transition(shared.phase, PublisherEvent::Cancel) {
+                shared.phase = next;
+            }
+            shared.payload = None;
         }
-        shared.payload = None;
+        self.publisher = None;
         let resp = if emitted_any {
             incremental_timeout_response()
         } else {
@@ -1192,18 +1208,28 @@ impl Drop for IncrementalStream<'_> {
         // Trigger cooperative cancellation before dropping the publisher so
         // any spawned tasks or Drop impls immediately observe cancellation.
         drop(self.timeout.take());
-        // Dropping the publisher drops every running unit (their
-        // `on_execute_cancelled` hooks run), every pending record and every
-        // async item stream.
+        // Record the terminal transition before dropping `self.publisher` so
+        // `shared.phase` is updated even if an `on_request_cancelled` hook
+        // panics, and no mutex guard is held across user hooks.
         let event = if std::thread::panicking() {
             PublisherEvent::Panic
         } else {
             PublisherEvent::Cancel
         };
-        self.publisher = None;
-        let mut shared = self.emitter.lock();
-        if let Some(next) = publisher_transition(shared.phase, event) {
-            shared.phase = next;
+        {
+            let mut shared = self.emitter.lock();
+            shared.phase = publisher_transition(shared.phase, event).unwrap_or_else(|| {
+                panic!(
+                    "invalid publisher transition {:?} on {event:?}",
+                    shared.phase
+                )
+            });
+            shared.payload = None;
         }
+        // Dropping the publisher drops every running unit (their
+        // `on_execute_cancelled` hooks run), every pending record, every
+        // async item stream, and (if not already finished) `OwnedRequestHooks`
+        // (`on_request_cancelled`).
+        self.publisher = None;
     }
 }

@@ -37,7 +37,7 @@ Loads == {"ok", "unreadable", "broken"}
 Markers == {"none", "link", "renamedLink", "key"}
 Modes == {"Auto", "Enabled", "Disabled"}
 Entities == {"none", "fn", "namedOk", "namedWrongType"}
-Wirings == {"none", "builtin", "declared", "undeclared"}
+Wirings == {"none", "builtin", "incrementalOn", "incrementalOff", "declared", "undeclared"}
 AllSubCases == {"ok", "missing", "resolverOnRoot", "eventOnly", "outside"}
 
 \* The inputs a run explores (Build.cfg: every entity and wiring case, the
@@ -187,7 +187,7 @@ Wire ==
     /\ phase = "wire"
     /\ LET k == DirectivesOf(stage)
            declared == (wiring = "declared" /\ s2 = "ok")
-                       \/ (wiring = "builtin" /\ k \in {"Schema", "Declared"})
+                       \/ (wiring \in {"builtin", "incrementalOn"} /\ k \in {"Schema", "Declared"})
        IN diags' = diags \cup (IF k /= "Unknown" /\ wiring /= "none" /\ ~declared
                                  THEN {"UnknownDirective"} ELSE {})
     /\ phase' = "done"
@@ -213,14 +213,15 @@ DoneIsTerminal == Done => stage \in Terminal
 OkMeansBuilt == Ok => stage \in {"BuiltPlain", "BuiltSubgraph"}
 NoNoiseOnIncompleteSdl == (Done /\ ~AllParsed) => diags \subseteq SchemaIndependent
 FederationDisabledIsTrue == "FederationDisabled" \in diags => ~TrulyFederated
-UnknownDirectiveIsTrue == "UnknownDirective" \in diags => wiring = "undeclared"
+WiringIsUndeclared == wiring \in {"undeclared", "incrementalOff"}
+UnknownDirectiveIsTrue == "UnknownDirective" \in diags => WiringIsUndeclared
 ServesWhatTheSdlIs == Ok => ((stage = "BuiltSubgraph") <=> TrulyFederated)
 EntityLoaderVerified == Ok => entity /= "namedWrongType"
 \* A complete SDL still gets every check. An undeclared wiring is only left
 \* unreported when a subgraph failed to build (its linked directives are
 \* unknown; the build fails anyway).
 UndeclaredWiringReported ==
-    (Done /\ AllParsed /\ wiring = "undeclared" /\ stage /= "RejectedSubgraph" /\ stage /= "Unlinked")
+    (Done /\ AllParsed /\ WiringIsUndeclared /\ stage /= "RejectedSubgraph" /\ stage /= "Unlinked")
         => "UnknownDirective" \in diags
 SchemaErrorsReported ==
     (Done /\ AllParsed /\ invalid /\ stage /= "Unlinked") => "InvalidSchema" \in diags
@@ -250,4 +251,6 @@ ProbeWrongLoaderCaught == ~(Done /\ "MissingLoader" \in diags)
 ProbeSubscriptionCheckedOnRejected == ~(Done /\ stage = "RejectedPlain" /\ "SubscriptionFieldResolver" \in diags)
 ProbeSubscriptionQuietOnIncomplete == ~(Done /\ ~AllParsed /\ sub = "resolverOnRoot")
 ProbeBuiltinWiringOnRejected == ~(Done /\ stage = "RejectedPlain" /\ wiring = "builtin")
+ProbeIncrementalWiringOnRejected == ~(Done /\ stage = "RejectedPlain" /\ wiring = "incrementalOn")
+ProbeIncrementalOffRejected == ~(Done /\ stage = "RejectedPlain" /\ wiring = "incrementalOff" /\ "UnknownDirective" \in diags)
 =============================================================================

@@ -22,7 +22,8 @@ TLA+ specifications for the state machines in `artemis-server`.
   federation transform, and one registration of each schema-dependent kind:
   a resolver on a type of the second source, an entity resolver (`entity_fn`,
   or `entity_loader_named` whose named loader has the right or other types),
-  a directive wiring (built-in, declared, undeclared), and the registration
+  a directive wiring (built-in, incremental built-in with `incremental_delivery`
+  on or off, declared, undeclared), and the registration
   of a root subscription field declared in the second source (a subscribe
   resolver; none; a field resolver instead; an event resolver alone; or a
   subscribe resolver plus `subscription_impl` on a query field), which
@@ -43,7 +44,8 @@ TLA+ specifications for the state machines in `artemis-server`.
   (9 rows), `lifecycle::tests::transition_agrees_with_the_model_on_every_pair`
   (all 12 × 9 `(Stage, BuildEvent)` pairs) and
   `lifecycle::tests::stage_queries_agree_with_the_model` (12 stages), plus
-  `builtin_directives_match_core`.
+  `lifecycle::tests::builtin_directives_match_core` (both `incremental_delivery`
+  modes).
 - [`Pipeline.tla`](Pipeline.tla) models a built server's instrumentation
   pipeline (`src/pipeline.rs`) and the route a request takes through it
   (`Server::execute`, `execution_request`, `src/server.rs`), with the
@@ -262,7 +264,7 @@ npx --yes tla@0.0.11 -continue \
 ```
 
 Invariants named `Probe*` are reachability probes and are *supposed* to be
-listed: each proves the model reaches that situation (all 11 probes in
+listed: each proves the model reaches that situation (all 13 probes in
 `Build.cfg`, all 11 in `BuildSubscriptions.cfg`, all 10 in `RequestScope.cfg`, all 16 in
 `Pipeline.cfg` and all 8 in `SubscriptionScope.cfg` must appear; the as-is configuration of `SubscriptionScope` stops at its
 temporal violation, so it lists fewer). Any other name in
@@ -272,10 +274,11 @@ shortest counterexample trace. A temporal violation prints `Temporal property
 `NoNoiseOnIncompleteSdl`, `FederationDisabledIsTrue`, `UnknownDirectiveIsTrue`,
 `ServesWhatTheSdlIs` and `EntityLoaderVerified`; `asis/PipelineAsIs.cfg`
 and `asis/PipelineRequestHooksAsIs.cfg` list `QuerylessNotMisanswered` and
-`HandlesPersistedIsTrue`. `Build.tla` and
-`asis/BuildAsIs.tla` take one to three minutes each (82,944 distinct states:
-every combination of inputs times six build steps, with the subscription
-registered correctly). `BuildSubscriptions.cfg` holds the entity and wiring
+`HandlesPersistedIsTrue`. `Build.tla` takes two to four minutes (124,416
+distinct states: every combination of inputs including incremental-delivery
+built-in directive wirings times six build steps, with the subscription
+registered correctly); `asis/BuildAsIs.tla` takes one to three minutes (82,944
+distinct states). `BuildSubscriptions.cfg` holds the entity and wiring
 inputs to two and one cases and varies the subscription registration over
 all five cases (51,840 distinct states, under a minute); every input at once
 does not finish in 30 minutes. `RequestScope.tla` takes seconds (35,344
@@ -298,8 +301,9 @@ distinct states), `Pipeline.tla` seconds (5,366) and
   step, or a check starts or stops depending on the stage; federation
   detection (`SchemaIndex`, `is_federation_link`, `has_key` in `src/sdl.rs`)
   changes; a registration kind gains a schema-dependent check; or
-  `artemis-core` declares a new built-in directive (`BUILTIN_DIRECTIVES`,
-  pinned by `builtin_directives_match_core`).
+  `artemis-core` declares a new built-in directive (`builtin_directives` /
+  `BUILTIN_DIRECTIVES` / `BUILTIN_DIRECTIVES_INCREMENTAL`, pinned by
+  `lifecycle::tests::builtin_directives_match_core`).
 - `Build.tla` also: a subscription diagnostic is added, or its gating on the
   stage changes.
 - `SubscriptionScope.tla`: `Server::subscribe`, `execution_request`,

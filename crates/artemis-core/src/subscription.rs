@@ -1469,7 +1469,7 @@ where
 #[allow(clippy::result_large_err, clippy::too_many_lines)]
 async fn subscribe_inner<'s, S>(
     schema: S,
-    request: ExecutionRequest,
+    mut request: ExecutionRequest,
     stream_timeout: Option<(TimeoutBudget, Option<Arc<dyn Timer>>)>,
     event_timeout: Option<Duration>,
     timer: Option<Arc<dyn Timer>>,
@@ -1479,7 +1479,7 @@ where
     S: Deref<Target = Schema> + Send + Sync + 's,
 {
     let masks = if request.has_instrumentations() {
-        PhaseMasks::from_slice(request.effective_instrumentations())
+        PhaseMasks::from_slice(request.normalize_instrumentations())
     } else {
         PhaseMasks::EMPTY
     };
@@ -1905,7 +1905,7 @@ where
                 analysis,
                 states,
                 effective_masks,
-                started,
+                if has_active_request { started } else { 0 },
                 timeout,
             ))
         }

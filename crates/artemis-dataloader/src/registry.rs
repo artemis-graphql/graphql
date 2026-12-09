@@ -293,7 +293,7 @@ impl LoaderRegistry {
         } else if inline_count == 1 {
             inline[0].take().expect("one pending future").await
         } else if inline_count > 1 {
-            JoinAllSum::inline(inline, inline_count).await
+            JoinAllSum::inline(inline).await
         } else {
             0
         }

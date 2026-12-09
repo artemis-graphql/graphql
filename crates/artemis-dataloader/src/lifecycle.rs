@@ -9,11 +9,14 @@
 //!   when its unresolved slots must be aborted so no waiter hangs.
 //! - [`waiter_transition`]: one future's registration in a batch's waiter list
 //!   ([`WaiterPhase`]), and when it must remove its entry.
+//! - [`chunk_dispatch_transition`]: a chunked `dispatch()` call's storage mode
+//!   ([`ChunkDispatchPhase`]), governing the one-way `Unified -> Chunked`
+//!   switch and prefix flush.
 //!
-//! The last two are model-checked together in `spec/BatchWaiters.tla`, with
-//! every interleaving of dispatches, publications, polls, drops and the
-//! loader going away. `cargo test -p artemis-dataloader lifecycle` checks
-//! that each function agrees with its table in the spec on every pair.
+//! The batch and waiter machines are model-checked together in
+//! `spec/BatchWaiters.tla`, and chunked dispatch coordination is model-checked
+//! in `spec/ChunkedDispatch.tla`. `cargo test -p artemis-dataloader lifecycle`
+//! checks that the transition table agrees with its spec on every pair.
 
 /// Where a key is in its lifecycle, as far as the cache can tell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,5 +192,131 @@ pub(crate) const fn waiter_transition(
         (_, Park) => (Registered, Register),
         (Unregistered, Finish | Drop) | (RegisteredOnPublished, Finish) => (Unregistered, Nothing),
         (Registered, Finish | Drop) | (RegisteredOnPublished, Drop) => (Unregistered, Unregister),
+    }
+}
+
+/// Storage mode of an in-flight chunked dispatch (`dispatch_chunked()`).
+///
+/// A chunked dispatch starts in [`Unified`](Self::Unified), buffering
+/// synchronously ready `Ok` chunks in a flat buffer so an all-synchronous
+/// batch resolves via a single `Batch::resolve_all_ok` with zero per-chunk
+/// `OnceLock` allocation. On the first chunk that returns `Err` or `Pending`,
+/// it switches once to [`Chunked`](Self::Chunked), initializing
+/// `Batch::chunked` and flushing every already-completed prefix chunk before
+/// publishing any chunk from the current group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChunkDispatchPhase {
+    /// No per-chunk storage exists yet; completed prefix groups are buffered in
+    /// `unified` and completed earlier slots in the current group are buffered
+    /// in `maps`.
+    Unified,
+    /// `Batch::chunked` has been initialized exactly once and every prior
+    /// prefix chunk has been flushed; all chunks publish directly to
+    /// `Batch::chunked`.
+    Chunked,
+    /// All chunks have been published or aborted.
+    Settled,
+}
+
+/// An event observed by `dispatch_chunked()` / `poll_group_slots()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChunkDispatchEvent {
+    /// A chunk future returned `Poll::Ready(Ok(_))`.
+    ChunkOk,
+    /// A chunk future returned `Poll::Ready(Err(_))`.
+    ChunkErr,
+    /// A chunk future returned `Poll::Pending`.
+    ChunkPending,
+    /// Every chunk group finished with no remaining pending futures.
+    AllGroupsDone,
+}
+
+/// Side effect owed by `dispatch_chunked()` / `poll_group_slots()` for a
+/// [`ChunkDispatchEvent`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChunkDispatchEffect {
+    /// Keep buffering the `Ok` map in the current group's `maps` array.
+    BufferUnified,
+    /// Publish this chunk directly to `Batch::chunked`.
+    PublishChunk,
+    /// Switch `Unified -> Chunked`: call `Batch::init_chunks` once, flush
+    /// `unified` (`0..group_start_chunk`), flush `maps[..offset]`, then publish
+    /// the triggering `Err` chunk to `Batch::chunked`.
+    InitFlushAndPublishChunk,
+    /// Switch `Unified -> Chunked`: call `Batch::init_chunks` once, flush
+    /// `unified` (`0..group_start_chunk`), and flush `maps[..offset]`.
+    InitAndFlush,
+    /// All groups finished in `Unified` mode: publish via `Batch::resolve_all_ok`.
+    PublishAllUnified,
+    /// No storage action required.
+    Nothing,
+}
+
+/// The chunked dispatch storage transition table, for every `(phase, event)` pair.
+///
+/// Cancellation and panics are handled independently by `DispatchGuard::drop`
+/// via [`batch_transition`]. Matches `ChunkDispatchNext` / `ChunkDispatchFx` in
+/// `spec/ChunkedDispatch.tla`.
+#[inline]
+pub(crate) const fn chunk_dispatch_transition(
+    phase: ChunkDispatchPhase,
+    event: ChunkDispatchEvent,
+) -> (ChunkDispatchPhase, ChunkDispatchEffect) {
+    use ChunkDispatchEffect::{
+        BufferUnified, InitAndFlush, InitFlushAndPublishChunk, Nothing, PublishAllUnified,
+        PublishChunk,
+    };
+    use ChunkDispatchEvent::{AllGroupsDone, ChunkErr, ChunkOk, ChunkPending};
+    use ChunkDispatchPhase::{Chunked, Settled, Unified};
+    match (phase, event) {
+        (Unified, ChunkOk) => (Unified, BufferUnified),
+        (Unified, ChunkErr) => (Chunked, InitFlushAndPublishChunk),
+        (Unified, ChunkPending) => (Chunked, InitAndFlush),
+        (Unified, AllGroupsDone) => (Settled, PublishAllUnified),
+        (Chunked, ChunkOk | ChunkErr) => (Chunked, PublishChunk),
+        (Chunked, ChunkPending) => (Chunked, Nothing),
+        (Chunked, AllGroupsDone) | (Settled, _) => (Settled, Nothing),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Pins [`chunk_dispatch_transition`] against `ChunkDispatchNext` and
+    /// `ChunkDispatchFx` in `spec/ChunkedDispatch.tla` on every `(phase, event)`
+    /// pair.
+    #[test]
+    fn chunk_dispatch_transition_agrees_with_the_model_on_every_pair() {
+        use ChunkDispatchEffect::{
+            BufferUnified, InitAndFlush, InitFlushAndPublishChunk, Nothing, PublishAllUnified,
+            PublishChunk,
+        };
+        use ChunkDispatchEvent::{AllGroupsDone, ChunkErr, ChunkOk, ChunkPending};
+        use ChunkDispatchPhase::{Chunked, Settled, Unified};
+
+        let table = [
+            (Unified, ChunkOk, Unified, BufferUnified),
+            (Unified, ChunkErr, Chunked, InitFlushAndPublishChunk),
+            (Unified, ChunkPending, Chunked, InitAndFlush),
+            (Unified, AllGroupsDone, Settled, PublishAllUnified),
+            (Chunked, ChunkOk, Chunked, PublishChunk),
+            (Chunked, ChunkErr, Chunked, PublishChunk),
+            (Chunked, ChunkPending, Chunked, Nothing),
+            (Chunked, AllGroupsDone, Settled, Nothing),
+            (Settled, ChunkOk, Settled, Nothing),
+            (Settled, ChunkErr, Settled, Nothing),
+            (Settled, ChunkPending, Settled, Nothing),
+            (Settled, AllGroupsDone, Settled, Nothing),
+        ];
+
+        assert_eq!(table.len(), 3 * 4);
+        for (phase, event, expected_next, expected_effect) in table {
+            assert_eq!(
+                chunk_dispatch_transition(phase, event),
+                (expected_next, expected_effect),
+                "mismatch for ({phase:?}, {event:?})"
+            );
+        }
     }
 }

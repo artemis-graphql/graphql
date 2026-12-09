@@ -4,17 +4,21 @@
 \* children are its intrusive child list, which `TraceTree::push_child`
 \* appends to, so siblings are in ascending arena order.
 \*
-\* Pass 1 scans the arena in reverse and sums each node's children's
-\* `encoded_len`. It is only right if every child has a larger arena index
-\* than its parent: `Ordered` (push_child always appends a child after its
-\* parent exists, so the code has it; nothing in the types does). With
-\* `Ordered = FALSE` (TraceEncoderUnordered.cfg) the checker shows the scan
-\* reading a child's length before computing it.
+\* Pass 1 scans the arena in reverse (N down to 2) and accumulates each node's
+\* encoded length bottom-up into `nodes[parent].encoded_len` (proto.rs:770-784),
+\* then computes `root_len` and resets `nodes[0].encoded_len = 0`. It is only
+\* right if every child has a larger arena index than its parent: `Ordered`
+\* (`push_child` always appends a child after its parent exists, so the code
+\* has it; nothing in the types does). With `Ordered = FALSE`
+\* (TraceEncoderUnordered.cfg) the checker shows Pass 1 accumulating into a
+\* parent that was already finalized (`NoStaleRead`, `LengthsRight`).
 \*
 \* Pass 2 emits nodes in pre-order with a stack of pending siblings split into
 \* an inline array of `Inline` slots (64 in the code) and an overflow Vec
-\* used once the array is full; pops take the overflow first. The model uses
-\* Inline = 1 so trees of depth 3 already overflow.
+\* used once the array is full; pops take the overflow first. As each node is
+\* emitted, Pass 2 takes and resets `node.encoded_len = 0` (`std::mem::take`),
+\* leaving the arena clean (`CleanAfterEncode`) so `encode_trace` is re-entrant
+\* (the as-is one-shot bug is in asis/TraceEncoderAsIs.tla).
 EXTENDS Naturals, Sequences
 
 CONSTANTS N, Inline, Ordered
@@ -22,9 +26,9 @@ CONSTANTS N, Inline, Ordered
 Nodes == 1..N
 NONE == 0
 
-VARIABLES parentOf, pass, k, len, done, next, inl, ovf, out
+VARIABLES parentOf, pass, k, len, rootLen, done, next, inl, ovf, out
 
-vars == <<parentOf, pass, k, len, done, next, inl, ovf, out>>
+vars == <<parentOf, pass, k, len, rootLen, done, next, inl, ovf, out>>
 
 RECURSIVE Reaches(_, _)
 Reaches(n, d) == IF n = 1 THEN TRUE ELSE IF d = 0 THEN FALSE ELSE Reaches(parentOf[n], d - 1)
@@ -52,45 +56,54 @@ ParentChoices(b) == IF Ordered THEN 1..(b - 1) ELSE Nodes \ {b}
 Init ==
     /\ parentOf = [i \in 2..N |-> 1]
     /\ pass = 0 /\ k = 2
-    /\ len = [n \in Nodes |-> 0] /\ done = [n \in Nodes |-> FALSE]
+    /\ len = [n \in Nodes |-> 0] /\ rootLen = 0 /\ done = [n \in Nodes |-> FALSE]
     /\ next = NONE /\ inl = <<>> /\ ovf = <<>> /\ out = <<>>
 
-\* proto.rs pass 1: `for idx in (0..nodes.len()).rev()`, summing the
-\* children's `encoded_len` (whatever it is at that point).
 Build ==
     /\ pass = 0 /\ k <= N
     /\ \E p \in ParentChoices(k) : parentOf' = [parentOf EXCEPT ![k] = p]
     /\ k' = k + 1
-    /\ UNCHANGED <<pass, len, done, next, inl, ovf, out>>
+    /\ UNCHANGED <<pass, len, rootLen, done, next, inl, ovf, out>>
 
 \* Every node reaches the root (no cycle): start encoding. A cyclic parent
 \* function is not a tree and is dropped (Rejected).
 Built ==
     /\ pass = 0 /\ k > N /\ \A i \in 2..N : Reaches(i, N)
     /\ pass' = 1 /\ k' = N
-    /\ UNCHANGED <<parentOf, len, done, next, inl, ovf, out>>
+    /\ UNCHANGED <<parentOf, len, rootLen, done, next, inl, ovf, out>>
 Rejected == pass = 0 /\ k > N /\ ~\A i \in 2..N : Reaches(i, N)
 
-ReadKids(n, i) == IF i > N THEN 0 ELSE (IF parentOf[i] = n THEN len[i] ELSE 0)
-RECURSIVE SumKids(_, _)
-SumKids(n, i) == IF i > N THEN 0 ELSE ReadKids(n, i) + SumKids(n, i + 1)
-\* A child whose length is read before it was computed.
-StaleRead(n) == \E c \in 2..N : parentOf[c] = n /\ ~done[c]
+\* A child accumulating into a parent whose own length was already finalized.
+LateParentWrite(n) == n > 1 /\ done[parentOf[n]]
 
+\* proto.rs Pass 1 (proto.rs:770-785): reverse scan accumulating bottom-up into
+\* each node's parent, then finalizing root and resetting root's `encoded_len`.
 Pass1 ==
     /\ pass = 1 /\ k >= 1
-    /\ len' = [len EXCEPT ![k] = 1 + SumKids(k, 2)]
-    /\ done' = [done EXCEPT ![k] = TRUE]
-    /\ IF k = 1 THEN pass' = 2 /\ next' = FirstChild(1) ELSE UNCHANGED <<pass, next>>
-    /\ k' = k - 1
+    /\ LET nodeLen == len[k] + 1 IN
+       IF k > 1 THEN
+         LET p == parentOf[k] IN
+         /\ len' = [len EXCEPT ![k] = nodeLen, ![p] = @ + nodeLen]
+         /\ done' = [done EXCEPT ![k] = TRUE]
+         /\ k' = k - 1
+         /\ UNCHANGED <<pass, rootLen, next>>
+       ELSE
+         /\ rootLen' = nodeLen
+         /\ len' = [len EXCEPT ![1] = 0]
+         /\ done' = [done EXCEPT ![1] = TRUE]
+         /\ k' = 0
+         /\ pass' = 2
+         /\ next' = FirstChild(1)
     /\ UNCHANGED <<parentOf, inl, ovf, out>>
 
-\* proto.rs pass 2, one loop iteration.
+\* proto.rs Pass 2 (proto.rs:814-844): pre-order emission taking and zeroing
+\* `node.encoded_len`.
 Push(s) == IF Len(inl) < Inline THEN inl' = Append(inl, s) /\ UNCHANGED ovf
            ELSE ovf' = Append(ovf, s) /\ UNCHANGED inl
 Pass2 ==
     /\ pass = 2 /\ next /= NONE
     /\ out' = Append(out, next)
+    /\ len' = [len EXCEPT ![next] = 0]
     /\ LET sib == NextSibling(next)
            fc == FirstChild(next) IN
        IF fc /= NONE
@@ -103,7 +116,7 @@ Pass2 ==
        ELSE IF inl /= <<>>
        THEN next' = inl[Len(inl)] /\ inl' = SubSeq(inl, 1, Len(inl) - 1) /\ UNCHANGED ovf
        ELSE next' = NONE /\ UNCHANGED <<inl, ovf>>
-    /\ UNCHANGED <<parentOf, pass, k, len, done>>
+    /\ UNCHANGED <<parentOf, pass, k, rootLen, done>>
 
 Finished == pass = 2 /\ next = NONE
 Terminated == (Finished \/ Rejected) /\ UNCHANGED vars
@@ -114,12 +127,19 @@ Spec == Init /\ [][Next]_vars /\ WF_vars(Build) /\ WF_vars(Built)
 
 TypeOK ==
     /\ pass \in 0..2 /\ k \in 0..(N + 1) /\ next \in 0..N
-    /\ len \in [Nodes -> Nat] /\ done \in [Nodes -> BOOLEAN]
+    /\ len \in [Nodes -> Nat] /\ rootLen \in Nat /\ done \in [Nodes -> BOOLEAN]
 
-\* Pass 1 never reads a child's length before computing it, and ends with
-\* every node's true length.
-NoStaleRead == pass = 1 /\ k >= 1 => ~StaleRead(k)
-LengthsRight == pass = 2 => \A n \in Nodes : len[n] = Size(n)
+Emitted(n) == \E i \in 1..Len(out) : out[i] = n
+
+\* Pass 1 never accumulates into a parent that was already finalized, and enters
+\* Pass 2 with every not-yet-emitted node holding its true encoded length.
+NoStaleRead == pass = 1 /\ k >= 1 => ~LateParentWrite(k)
+LengthsRight ==
+    pass = 2 =>
+        /\ rootLen = Size(1)
+        /\ \A n \in 2..N : ~Emitted(n) => len[n] = Size(n)
+\* Pass 2 resets every node's `encoded_len` back to 0 so `encode_trace` is re-entrant.
+CleanAfterEncode == Finished => \A n \in Nodes : len[n] = 0
 \* Pass 2 writes exactly the pre-order (root's own fields are written first,
 \* outside the loop).
 EmitsPreOrder == Finished => <<1>> \o out = Pre(1)

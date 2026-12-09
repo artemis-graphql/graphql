@@ -342,14 +342,65 @@ streaming transports. "§" is the
   `MaxParts = 3` (62 before the buffer), all 9 probes reached. The framing
   is checked against the RFC text (see the module docs of
   `src/multipart.rs`, which quote it).
+- [`ExtractorResponse.tla`](ExtractorResponse.tla) (`ExtractorResponse.cfg`,
+  `Fixed = TRUE`) models `GraphQLRequest` (`src/extract.rs`) and
+  `GraphQLResponse` (`src/response.rs`) across handler mutations
+  (`request_mut`, `into_parts`, mutating `pub GraphQLResponse.response` /
+  `.format`, and re-wrapping via `GraphQLResponse::new`), complementing
+  `HttpRequest.tla`:
+  - `GraphQLRequest` carries an explicit `ExtractStage` (`Post`,
+    `SafeDecoded`, `SafePendingCheck`) instead of `get_check_pending: bool`,
+    so `execute` and `into_parts` both re-apply `MethodKind::Safe.restrict`
+    even after `request_mut()` replaces or widens the request (matching
+    `GraphQL::respond` after the context hook in `src/service.rs`). Pinned
+    by `extract::tests::extract_stage_from_decoded_is_pinned` and
+    `extract::tests::extract_stage_execute_step_is_pinned`.
+  - `GraphQLResponse` has no private `refused: Option<Failure>` shadow field;
+    early decode-time refusals in `GraphQLRequest::execute` construct the
+    `Response` with `OPERATION_NOT_ALLOWED_CODE` (`mutation_over_get_response`),
+    so `reply()`, `status()`, `content_format()`, and `IntoResponse` always
+    derive from the single source of truth `(&self.response, self.format)`.
+    Pinned by `response::tests::response_reply_table_matches_model`.
+  - Checked (3,900 distinct states, depth 6, all 11 probes reached):
+    `NoMutationOverSafeMethod`, `SafePartsRestricted`,
+    `StatusMatchesResponse`, `TwoTrackParity`, `RewrapPreservesStatus`,
+    `DataIs2xx`, `RequestErrorIs400`, `AllowIff405`,
+    `RefusedBodyMatchesStatus`, `NoStaleRefusedField`.
+- [`asis/ExtractorResponseAsIs.cfg`](asis/ExtractorResponseAsIs.cfg)
+  (`Fixed = FALSE`, 5,216 distinct states, depth 6) models the code before
+  those two machines were made explicit. It reports:
+  - `StatusMatchesResponse` and `RefusedBodyMatchesStatus` (R-1): mutating
+    `pub GraphQLResponse.response` on an early GET persisted-mutation refusal
+    left the private `refused: Some(Failure::MutationOverGet)` field stale,
+    emitting HTTP `405` + `Allow: POST` while serializing the mutated
+    `{"data":...}` or plain error body. Reproduced by
+    `tests/implicit_states.rs`
+    `extractor_response::r1_mutating_refused_response_updates_status_and_headers`.
+  - `TwoTrackParity` and `RewrapPreservesStatus` (R-2): early refusal in
+    `GraphQLRequest::execute` omitted `OPERATION_NOT_ALLOWED_CODE` while late
+    server refusal carried it, so `GraphQLResponse::new(resp.response, resp.format)`
+    silently downgraded an early `405` refusal to `400` without `Allow: POST`.
+    Reproduced by `tests/implicit_states.rs`
+    `extractor_response::r2_rewrapping_early_and_late_refusals_preserves_405_and_matches`.
+  - `NoMutationOverSafeMethod` and `SafePartsRestricted` (E-1, E-2, E-3):
+    `get_check_pending: bool` collapsed `Post` and inline-checked `Safe` GET
+    into `false` and discarded `MethodKind::Safe`, so replacing `*req.request_mut() = Request::new(...)`
+    before `execute()` (on an inline GET or a persisted GET with an opaque
+    resolver) or `into_parts()` let a GET execute a mutation (`200 OK`).
+    Reproduced by `tests/get_mutation_guard.rs`
+    `request_mut_replacement_keeps_the_get_mutation_restriction`.
 - [`asis/MultipartBodyAsIs.cfg`](asis/MultipartBodyAsIs.cfg)
-  (`Fixes = FALSE`): the body as PR #39 wrote it, which did not
-  watch the server's `Shutdown`. `ShutdownEnds` fails (T-1): a multipart
-  response whose deferred or streamed work never finishes kept
-  `axum::serve`'s graceful shutdown waiting, as SSE did before PR #37.
-  Reproduced by `tests/incremental.rs`
-  `multipart::shutdown_closes_an_open_multipart_response`. Fixed: the body
-  checks the `Shutdown` before the response stream (`PartEvent::Shutdown`,
+  (`Fixes = FALSE`): the body as PR #39 wrote it — and also the crate when
+  compiled with `--no-default-features` or `--no-default-features --features ws`
+  while `Shutdown`, `GraphQL::shutdown`, and `MultipartBody.shutdown` were
+  gated on `#[cfg(feature = "sse")]` (feature-gate drift). `ShutdownEnds`
+  fails (T-1): a multipart response whose deferred or streamed work never
+  finishes kept `axum::serve`'s graceful shutdown waiting, as SSE did before
+  PR #37. Reproduced by `tests/incremental.rs`
+  `multipart::shutdown_closes_an_open_multipart_response` (now unconditional,
+  running under `--no-default-features` and `--features ws` too). Fixed:
+  `Shutdown`, `GraphQL::shutdown`, and `MultipartBody`'s shutdown polling
+  are unconditional across all feature combinations (`PartEvent::Shutdown`,
   `Streaming --Shutdown--> Done` writing the close delimiter).
 - The `Accept` decision for incremental delivery was re-derived from the
   code for this pass, independently of `Negotiation.tla`'s table: only an
@@ -376,12 +427,12 @@ streaming transports. "§" is the
   "Complete": once the server handled the client's `complete`, no frame of
   that operation is written), `NoFrameAfterLast`, `OpsOnlyWhenReady`
   (4401), `ClosingReleasesAll`, `NextOnlyAfterAck`, `CancelledStaysDead`
-  and `CloseCodeMatches`; 13 probes reach every close code, cancelling a
-  streaming operation, answering a peer close frame (`PeerCloseFrame`,
-  `ProbeAnswering`), and id reuse after complete. Pinned by
-  `ws::lifecycle::tests` (15 × 20 connection pairs, 199 defined; 4 × 5
-  operation pairs, 10 defined); `tests/ws.rs` and `tests/ws_loopback.rs`
-  run the protocol.
+  and `CloseCodeMatches`; 14 probes reach every close code (including `4406`
+  via `Event::SubprotocolNotAcceptable`), cancelling a streaming operation,
+  answering a peer close frame (`PeerCloseFrame`, `ProbeAnswering`), and id
+  reuse after complete. Pinned by `ws::lifecycle::tests` (15 × 21 connection
+  pairs, 200 defined; 4 × 5 operation pairs, 10 defined); `tests/ws.rs` and
+  `tests/ws_loopback.rs` run the protocol.
 - [`WsDriver.tla`](WsDriver.tla) is an independent model of the same
   connection one level down, written from `connection.rs` rather than from
   the tables: the state `WsConnection.tla` abstracts to "the socket takes a
@@ -396,7 +447,11 @@ streaming transports. "§" is the
   operation polled directly when the sink is ready. It checks `CloseOnce`
   (one close frame of ours, nothing after it), `ControlBounded` (the
   control queue never exceeds `CONTROL_LIMIT` + the ack + one keep-alive
-  `ping`, whatever the client does), `PeerCloseAnswered` (RFC 6455 §5.5.1:
+  `ping`, whatever the client does), `StateConsistent` (the unified
+  `ConnState` / `CloseFrameState` invariant: close frames exist only in
+  `Closing`, hooks in `Initialising`, init timers in `AwaitingInit`,
+  keep-alive / `ping_unsent` / active operations in `Ready`),
+  `PeerCloseAnswered` (RFC 6455 §5.5.1:
   "If an endpoint receives a Close frame and did not previously send a
   Close frame, the endpoint MUST send a Close frame in response"), and two
   temporal properties under fairness for timers and the socket (and strong
@@ -422,6 +477,64 @@ streaming transports. "§" is the
     grew the queue by one `ping` per interval, without bound (100 queued
     after 100 one-second intervals). Reproduced by `tests/ws.rs`
     `keep_alive_queues_one_ping_for_a_client_that_does_not_read`.
+- [`WsDriverPoll.tla`](WsDriverPoll.tla) (`WsDriverPoll.cfg`, `Fixed = TRUE`)
+  models `Connection::poll_conn`, `poll_signals`, `poll_write`, and
+  `should_self_wake` (`src/ws/connection.rs`) one level below `WsDriver.tla`:
+  the per-poll `BUDGET` loop (`Budget = 2` in the model for `BUDGET`'s 64),
+  Tokio's waker/timer registration (each `Sleep`, `Interval`, and async
+  `HookFuture` can fire only after `poll_signals` has polled it at least
+  once), task scheduling (`taskWoken`, `readWait`, `writeWait`), the
+  unified `ConnState` / `CloseFrameState` (`StateConsistent`), and a peer
+  that may stop reading permanently (deliberately no `WF(StartReading)`).
+  It checks `CloseOnce`, `ControlBounded`, `StateConsistent`,
+  `ParkedInitTimerArmed`, `ParkedHookArmed`, `ParkedKeepAliveArmed`,
+  `ParkedCloseTimerArmed`, and the temporal properties `ClosingEnds`,
+  `HookStarts`, and `KeepAliveArmed`; all 5 probes (`ProbeAnswered`,
+  `ProbeCloseOut`, `ProbeClosedByTimeout`, `ProbeReadySync`,
+  `ProbeReadyAsync`) are reached (81,840 distinct states, depth 41).
+  `should_self_wake` is pinned on all `Phase × control_len × readable ×
+  needs_flush` combinations by
+  `ws::connection::tests::should_self_wake_matches_driver_model`.
+- [`asis/WsDriverBudgetAsIs.cfg`](asis/WsDriverBudgetAsIs.cfg)
+  (`Fixed = FALSE`): `WsDriverPoll.tla` for the driver before `ConnState`
+  was unified and before `poll_signals` ran in DAG order / after the budget
+  loop. It reports `ParkedCloseTimerArmed`, `ParkedHookArmed`,
+  `ParkedKeepAliveArmed`, and the temporal `ClosingEnds` (37,465 distinct
+  states, depth 21):
+  - W-3 (`ClosingEnds` / `ParkedCloseTimerArmed`): when `budget` hits 0 on
+    entering `Answering` (e.g. 63 benign frames + `Message::Close`) or
+    entering/writing in `Closing` (e.g. 62 benign frames + invalid message ->
+    close frame written at budget 1 -> 0, or 63 benign frames + invalid with
+    prior `needs_flush == true`) while `poll_flush` returns `Poll::Pending`,
+    `CloseState.timer` was never polled (never registered in Tokio's timer
+    wheel) and `!needs_flush || read_pending` skipped self-waking — the
+    connection hung forever instead of timing out after `CLOSE_TIMEOUT` (5 s).
+    Reproduced by `tests/ws.rs`
+    `budget_and_signals::answering_close_timeout_fires_at_budget_zero_with_pending_flush`
+    and
+    `budget_and_signals::closing_close_timeout_fires_at_budget_zero_with_pending_flush`.
+  - W-4 (`ParkedHookArmed` / `HookStarts`): when `budget` hits 0 after
+    reading `connection_init` with an async init hook while `needs_flush == true`
+    and `read_pending == false` (either `wake.readable == false` after
+    draining the read buffer or `control.len() >= CONTROL_LIMIT`), the async
+    `HookFuture` was never polled while flush remained backpressured; and
+    even if polled once, a mutually-exclusive `match` in `poll_signals`
+    left a rejecting hook's new `Closing` timer unpolled. Reproduced by
+    `tests/ws.rs`
+    `budget_and_signals::async_init_hook_runs_at_budget_zero_with_pending_flush`.
+  - W-5 (`ParkedKeepAliveArmed` / `KeepAliveArmed`): when `budget` hits 0
+    after sync `connection_init` + writing `connection_ack` while
+    `needs_flush == true` and `read_pending == false`, the newly created
+    `keep_alive` `Interval` was never polled/armed. Reproduced by
+    `tests/ws.rs`
+    `budget_and_signals::keep_alive_is_armed_at_budget_zero_with_pending_flush`.
+  Fixed by unifying `phase`, `phase_state`, `CloseState`, `parts`, `data`,
+  `ops`, `keep_alive`, and `ping_unsent` into `ConnState` (`phase()` derived,
+  `CloseFrameState::Queued | Flushing`, non-optional per-phase timers/hooks,
+  `Event::SubprotocolNotAcceptable` in `lifecycle::transition`), polling
+  signals in strict phase-DAG order in `poll_signals`, and calling
+  `poll_signals(cx)` once after exiting `while budget > 0` before checking
+  `Phase::Closed` and `should_self_wake`.
 
 - [`WsOpTable.tla`](WsOpTable.tla) is an independent model of how PR #38's
   connection task finds and polls its operations, written from
@@ -511,6 +624,8 @@ npx --yes tla@0.0.11 -continue Negotiation.tla | grep "is violated" | sort | uni
 npx --yes tla@0.0.11 -continue SseResponse.tla | grep "is violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue WsConnection.tla | grep "is violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue WsDriver.tla | grep "violated" | sort | uniq -c
+npx --yes tla@0.0.11 -continue WsDriverPoll.tla | grep "violated" | sort | uniq -c
+npx --yes tla@0.0.11 -continue -config "$PWD/asis/WsDriverBudgetAsIs.cfg" WsDriverPoll.tla | grep "violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue asis/WsDriverAsIs.tla | grep "violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue asis/SseResponseAsIs.tla | grep "violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue asis/HttpRequestAsIs.tla | grep "is violated" | sort | uniq -c
@@ -519,6 +634,9 @@ npx --yes tla@0.0.11 -continue MultipartBody.tla | grep "violated" | sort | uniq
 npx --yes tla@0.0.11 -continue -config "$PWD/asis/MultipartBodyAsIs.cfg" MultipartBody.tla \
   | grep "violated" | sort | uniq -c
 npx --yes tla@0.0.11 -config "$PWD/MultipartBodyNoRefCheck.cfg" MultipartBody.tla | grep "is violated"
+npx --yes tla@0.0.11 -continue ExtractorResponse.tla | grep "is violated" | sort | uniq -c
+npx --yes tla@0.0.11 -continue -config "$PWD/asis/ExtractorResponseAsIs.cfg" ExtractorResponse.tla \
+  | grep "is violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue ShutdownWait.tla | grep "violated" | sort | uniq -c
 # WsOpTable: rules (no violation), liveness (none), as-is (PanicIsolated),
 # shared-waker socket (ReadNoticed), then each probe (each "is violated").
@@ -537,8 +655,7 @@ Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that outcome (all 29 in
 `HttpRequestProbes.cfg`, one run each, all 10 in `Negotiation.cfg`, all 4 in `SseResponse.cfg`,
 all 13 in `WsConnection.cfg`, all 7 in `WsDriver.cfg`, all 9 in
-`MultipartBody.cfg`; `ProbeKeptAfterClose` comes after the stage probes,
-so check it alone with a `.cfg` listing only it). `MultipartBodyNoRefCheck.cfg`
+`MultipartBody.cfg`, all 11 in `ExtractorResponse.cfg`). `MultipartBodyNoRefCheck.cfg`
 is expected to list `FramesIntact`. The checker reports
 only the first invariant a state violates, in `.cfg` order, so rules come
 before probes there. Any other name is a bug in
@@ -587,7 +704,11 @@ probe. The others take seconds.
   stream and the keep-alive).
 - `MultipartBody.tla`: `part_transition` or `MultipartBody::poll_frame`
   change (including the order in which it checks shutdown and the response
-  stream), or the part framing changes.
+  stream), feature gates on `Shutdown` / `GraphQL::shutdown` / `MultipartBody`,
+  or the part framing changes.
+- `ExtractorResponse.tla`: `ExtractStage`, `GraphQLRequest::from_request` /
+  `request_mut` / `into_parts` / `execute`, `mutation_over_get_response`, or
+  `GraphQLResponse`'s fields / `reply` / `IntoResponse` change.
 - `WsConnection.tla`: `ws::lifecycle` tables, the order of work in
   `connection.rs`'s poll loop, or when operations are polled (only once
   the socket is ready) change.
@@ -600,11 +721,12 @@ probe. The others take seconds.
 - `ShutdownWait.tla`: `Shutdown::trigger` or `ShutdownWait::poll` change,
   or tokio's `Notify` changes how `notify_waiters` treats a `Notified`
   created before it (the counter snapshot).
-- `WsDriver.tla`: anything in `connection.rs`'s `poll`, `poll_signals`,
-  `poll_write` or `on_message` that changes when it reads (the control
+- `WsDriver.tla` / `WsDriverPoll.tla`: anything in `connection.rs`'s
+  `ConnState`, `CloseFrameState`, `poll_conn`, `poll_signals`, `poll_write`,
+  `should_self_wake` or `on_message` that changes when it reads (the control
   limit), what it queues (`control`, keep-alive), how it closes, flushes or
-  answers a close frame, or which timers run in which phase; a new socket
-  type whose close handshake differs from axum's.
+  answers a close frame, how `BUDGET` yields/parks, or which timers/hooks run
+  in which phase; a new socket type whose close handshake differs from axum's.
 
 ## Decisions recorded here
 

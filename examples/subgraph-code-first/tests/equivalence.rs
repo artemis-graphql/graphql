@@ -231,7 +231,9 @@ async fn spot_checks_and_service_sdl() {
     );
     assert_eq!(products, 1);
 
-    // Exported SDL parses and carries the federation link + @key + all types.
+    // Exported SDL parses and carries the federation link + @key + all types,
+    // descriptions from the shared domain structs, and `Product.warehouse`
+    // merged directly into `type Product`.
     let sdl = artemis_example_subgraph_code_first::schema().to_sdl();
     assert!(
         sdl.contains(
@@ -240,6 +242,13 @@ async fn spot_checks_and_service_sdl() {
         "{sdl}"
     );
     assert!(sdl.contains("type Product @key(fields: \"sku\")"), "{sdl}");
+    assert!(!sdl.contains("extend type Product"), "{sdl}");
+    assert!(sdl.contains("warehouse: Warehouse!"), "{sdl}");
+    assert!(
+        sdl.contains("A product stocked by this subgraph; other subgraphs extend it by SKU."),
+        "{sdl}"
+    );
+    assert!(sdl.contains("A warehouse holding inventory."), "{sdl}");
     assert!(sdl.contains("scalar DateTime"), "{sdl}");
     assert!(sdl.contains("first: Int = 10"), "{sdl}");
     side.tester.assert_subgraph_sdl(&[&sdl]).await;

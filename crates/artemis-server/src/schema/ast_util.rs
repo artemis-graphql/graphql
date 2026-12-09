@@ -1,10 +1,10 @@
 //! GraphQL type references, directive metadata, federation versions, and
 //! helpers for building [`artemis_parser::ast`] nodes.
 
+use crate::Value;
 use artemis_parser::{
     self as ast, Argument, Directive, Name, Span, StringValue, Value as AstValue, ValueKind,
 };
-use artemis_server::Value;
 
 /// A GraphQL type reference (`T`, `T!`, `[T]`, `[T!]!`, ...).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -321,7 +321,7 @@ pub fn parse_const_value(sdl: &str) -> AstValue {
         .unwrap_or_else(|errs| panic!("invalid GraphQL constant value `{sdl}`: {errs:?}"))
 }
 
-/// Convert a runtime [`artemis_server::Value`] into a constant [`AstValue`]
+/// Convert a runtime [`Value`] into a constant [`AstValue`]
 /// (used for default argument and input-field values).
 pub fn value_to_ast(value: &Value) -> AstValue {
     let span = Span::default();

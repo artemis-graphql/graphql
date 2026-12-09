@@ -108,7 +108,8 @@ pub(crate) enum DirectiveKnowledge {
     /// The built schema's directives (and the index's definitions).
     Schema,
     /// The schema did not build, but it is a plain schema whose directives
-    /// are the index's definitions plus the built-in ones.
+    /// are the index's definitions plus the built-in ones (including
+    /// `@defer` and `@stream` when `incremental_delivery` is enabled).
     Declared,
     /// Unknown (incomplete SDL, or a subgraph that did not build, whose
     /// federation and linked directives are not known): not checked.
@@ -170,3 +171,208 @@ impl Stage {
 /// The directives every `artemis-core` schema declares.
 pub(crate) const BUILTIN_DIRECTIVES: [&str; 5] =
     ["include", "skip", "deprecated", "specifiedBy", "oneOf"];
+
+/// Directives declared by `artemis-core` when `incremental_delivery(true)` is
+/// enabled: the five standard built-ins plus `@defer` and `@stream`.
+pub(crate) const BUILTIN_DIRECTIVES_INCREMENTAL: [&str; 7] = [
+    "include",
+    "skip",
+    "deprecated",
+    "specifiedBy",
+    "oneOf",
+    "defer",
+    "stream",
+];
+
+/// All built-in directives declared by `artemis-core` for the given
+/// `incremental_delivery` setting.
+pub(crate) const fn builtin_directives(incremental_delivery: bool) -> &'static [&'static str] {
+    if incremental_delivery {
+        &BUILTIN_DIRECTIVES_INCREMENTAL
+    } else {
+        &BUILTIN_DIRECTIVES
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use artemis_core::SchemaBuilder;
+
+    use super::*;
+
+    /// Pins `decide_federation` to `spec/Build.tla::Decide` on all 3 x 3 pairs.
+    #[test]
+    fn decide_federation_agrees_with_the_model() {
+        use Detection as D;
+        use Federation as F;
+        use FederationMode as M;
+
+        let table = [
+            (M::Enabled, D::Detected, F::On),
+            (M::Enabled, D::NotDetected, F::On),
+            (M::Enabled, D::Unknown, F::On),
+            (M::Disabled, D::Detected, F::Off),
+            (M::Disabled, D::NotDetected, F::Off),
+            (M::Disabled, D::Unknown, F::Off),
+            (M::Auto, D::Detected, F::On),
+            (M::Auto, D::NotDetected, F::Off),
+            (M::Auto, D::Unknown, F::Unknown),
+        ];
+        for (mode, det, expected) in table {
+            assert_eq!(decide_federation(mode, det), expected);
+        }
+    }
+
+    /// Pins `transition` to `spec/Build.tla::Transition` on all 12 x 9 pairs.
+    #[test]
+    fn transition_agrees_with_the_model_on_every_pair() {
+        use BuildEvent as E;
+        use Federation as F;
+        use Stage as S;
+
+        let stages = [
+            S::Loading,
+            S::Incomplete(F::On),
+            S::Incomplete(F::Off),
+            S::Incomplete(F::Unknown),
+            S::Plain,
+            S::Subgraph,
+            S::Linked,
+            S::Unlinked,
+            S::Built { federated: false },
+            S::Rejected { federated: false },
+            S::Built { federated: true },
+            S::Rejected { federated: true },
+        ];
+        let events = [
+            E::SourcesParsed { federated: false },
+            E::SourcesParsed { federated: true },
+            E::SourcesIncomplete(F::On),
+            E::SourcesIncomplete(F::Off),
+            E::SourcesIncomplete(F::Unknown),
+            E::TransformSucceeded,
+            E::TransformFailed,
+            E::SchemaBuilt,
+            E::SchemaRejected,
+        ];
+
+        for stage in stages {
+            for event in events {
+                let expected = match (stage, event) {
+                    (S::Loading, E::SourcesParsed { federated: false }) => Some(S::Plain),
+                    (S::Loading, E::SourcesParsed { federated: true }) => Some(S::Subgraph),
+                    (S::Loading, E::SourcesIncomplete(f)) => Some(S::Incomplete(f)),
+                    (S::Subgraph, E::TransformSucceeded) => Some(S::Linked),
+                    (S::Subgraph, E::TransformFailed) => Some(S::Unlinked),
+                    (S::Plain, E::SchemaBuilt) => Some(S::Built { federated: false }),
+                    (S::Plain, E::SchemaRejected) => Some(S::Rejected { federated: false }),
+                    (S::Linked, E::SchemaBuilt) => Some(S::Built { federated: true }),
+                    (S::Linked, E::SchemaRejected) => Some(S::Rejected { federated: true }),
+                    _ => None,
+                };
+                assert_eq!(
+                    transition(stage, event),
+                    expected,
+                    "mismatch for ({stage:?}, {event:?})"
+                );
+            }
+        }
+    }
+
+    /// Pins all `Stage` queries to `spec/Build.tla` (`FederationOf`,
+    /// `IndexComplete`, `EntitiesKnown`, `BuildsSchema`, `DirectivesOf`) on
+    /// all 12 stages.
+    #[test]
+    fn stage_queries_agree_with_the_model() {
+        use DirectiveKnowledge as K;
+        use Federation as F;
+        use Stage as S;
+
+        let table = [
+            (S::Loading, F::Unknown, false, false, false, K::Unknown),
+            (S::Incomplete(F::On), F::On, false, false, false, K::Unknown),
+            (
+                S::Incomplete(F::Off),
+                F::Off,
+                false,
+                false,
+                false,
+                K::Unknown,
+            ),
+            (
+                S::Incomplete(F::Unknown),
+                F::Unknown,
+                false,
+                false,
+                false,
+                K::Unknown,
+            ),
+            (S::Plain, F::Off, true, false, true, K::Declared),
+            (S::Subgraph, F::On, true, false, false, K::Unknown),
+            (S::Linked, F::On, true, true, true, K::Unknown),
+            (S::Unlinked, F::On, true, false, false, K::Unknown),
+            (
+                S::Built { federated: false },
+                F::Off,
+                true,
+                false,
+                false,
+                K::Schema,
+            ),
+            (
+                S::Rejected { federated: false },
+                F::Off,
+                true,
+                false,
+                false,
+                K::Declared,
+            ),
+            (
+                S::Built { federated: true },
+                F::On,
+                true,
+                true,
+                false,
+                K::Schema,
+            ),
+            (
+                S::Rejected { federated: true },
+                F::On,
+                true,
+                true,
+                false,
+                K::Unknown,
+            ),
+        ];
+        for (stage, fed, idx, ent, builds, dir) in table {
+            assert_eq!(stage.federation(), fed, "{stage:?}.federation");
+            assert_eq!(stage.index_complete(), idx, "{stage:?}.index_complete");
+            assert_eq!(stage.entities_known(), ent, "{stage:?}.entities_known");
+            assert_eq!(stage.builds_schema(), builds, "{stage:?}.builds_schema");
+            assert_eq!(stage.directives(), dir, "{stage:?}.directives");
+        }
+    }
+
+    /// Pins `builtin_directives(false)` and `builtin_directives(true)` against
+    /// the real built-in directives declared by `artemis-core`.
+    #[test]
+    fn builtin_directives_match_core() {
+        for incremental in [false, true] {
+            let schema = SchemaBuilder::new()
+                .add_sdl("type Query { ok: Boolean }")
+                .incremental_delivery(incremental)
+                .build()
+                .expect("minimal schema builds");
+            let from_core: BTreeSet<&str> =
+                schema.directives().keys().map(String::as_str).collect();
+            let from_server: BTreeSet<&str> =
+                builtin_directives(incremental).iter().copied().collect();
+            assert_eq!(
+                from_server, from_core,
+                "builtin_directives({incremental}) drifted from artemis-core"
+            );
+        }
+    }
+}

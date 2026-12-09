@@ -61,7 +61,7 @@ pub struct Product {
     pub id: String,
     pub name: String,
     pub price: i64,
-    #[graphql(internal)]
+    #[graphql(skip)]
     pub author_id: String,
 }
 

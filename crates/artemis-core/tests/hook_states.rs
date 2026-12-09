@@ -299,6 +299,38 @@ fn a_panicking_on_request_end_at_incremental_end_still_closes_outer_hooks() {
     assert_eq!(closes(&log, "A", "req"), ["cancelled"]);
 }
 
+/// `OwnedRequestHooks::finish` runs on the same poll that produces the
+/// terminal payload (`InitialComplete` or `LastPayload`), so even without an
+/// extra poll for `None`, a panicking `on_request_end` still closes outer
+/// hooks with `on_request_cancelled` and never double-closes.
+#[test]
+fn a_panicking_on_request_end_on_initial_complete_closes_outer_hooks_once() {
+    let schema = SchemaBuilder::new()
+        .add_sdl("type Child { name: String } type Query { child: Child }")
+        .incremental_delivery(true)
+        .sync_resolver("Query", "child", |_| Ok(Value::Null))
+        .build()
+        .unwrap();
+    let log = Log::default();
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        rt().block_on(async {
+            let mut stream = execute_incremental(
+                &schema,
+                ExecutionRequest::new("{ child { ... @defer { name } } }")
+                    .with_instrumentation(Hook::arc("A", &log, Fault::None))
+                    .with_instrumentation(Hook::arc("P", &log, Fault::RequestEnd)),
+            )
+            .await
+            .expect("incremental");
+            // First poll hits `InitialComplete` -> `owned_hooks.finish(None)` -> panics.
+            let _ = stream.next().await;
+        });
+    }));
+    assert!(res.is_err());
+    assert_eq!(closes(&log, "P", "req"), ["end"]);
+    assert_eq!(closes(&log, "A", "req"), ["cancelled"]);
+}
+
 /// Trace (asis, ExactlyOneClose): Cancel (future dropped), P's
 /// `on_request_cancelled` panics out of `Drop::drop`: A is never closed.
 #[test]

@@ -1,15 +1,30 @@
-//! `#[derive(SimpleObject)]`, `#[derive(InputObject)]`, `#[derive(Enum)]`
-//! and `#[derive(Scalar)]`: value conversions written with `artemis-server`'s
-//! public helpers, checked against the SDL when the schema is known.
+//! Unified derives: `#[derive(SimpleObject)]`, `#[derive(InputObject)]`,
+//! `#[derive(Enum)]`, and `#[derive(Scalar)]`.
+//!
+//! Each derive emits:
+//! - value conversions (`TypedObject`, `IntoValue`, `FromValue`,
+//!   `AsFieldValue`, `TakeFieldValue`) against `artemis-server`;
+//! - schema metadata (`artemis_server::schema::GraphQLType`, `OutputType`,
+//!   `InputType`) so a type derived once works in schema-first, codegen,
+//!   code-first, and hybrid subgraphs without depending on `artemis-code-first`;
+//! - compile-time SDL checks when `#[graphql(schema = "...")]` or
+//!   `[package.metadata.artemis] schema` is configured.
 
 use proc_macro2::{Delimiter, Literal, Spacing, Span, TokenStream};
 use quote::{ToTokens, TokenStreamExt, quote};
-use syn::{Expr, Fields, Item, ItemEnum, ItemStruct, LitStr};
+use syn::ext::IdentExt;
+use syn::meta::ParseNestedMeta;
+use syn::parse::ParseStream;
+use syn::spanned::Spanned;
+use syn::{Expr, Fields, Item, ItemEnum, ItemStruct, LitStr, Token, Type, bracketed};
 
-use crate::args::{Args, Value as ArgValue};
 use crate::check;
 use crate::diag::Errors;
 use crate::emit::{self, CratePath, lazy};
+use crate::meta::{
+    DirectiveMask, Directives, MetaPath, emit_default_expr_to_ast, emit_implements_calls,
+    emit_opt_desc, emit_type_fn, extract_doc_comment, ident_name, parse_rename_rule, push_syn_err,
+};
 use crate::names::{RenameRule, did_you_mean, strip_raw_owned};
 use crate::sdl::{Kind, Loaded, Schema, SchemaSource, TypeInfo};
 use crate::types::Shape;
@@ -21,8 +36,7 @@ pub(crate) struct OutputFieldRef<'a> {
 }
 
 /// Emit `TypedObject`, `IntoValue` (for `T` and `Box<T>`), and `AsFieldValue`
-/// for a named-field output struct. Shared by both schema-first and code-first
-/// `#[derive(SimpleObject)]`.
+/// for a named-field output struct.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn emit_typed_object_impls(
     ident: &syn::Ident,
@@ -41,7 +55,6 @@ pub(crate) fn emit_typed_object_impls(
         }
     } else {
         let arms = lazy(|out| {
-            let cs = Span::call_site();
             for f in visible_fields {
                 let f_ident = f.ident;
                 let f_name = f.gql_name;
@@ -51,7 +64,6 @@ pub(crate) fn emit_typed_object_impls(
                     ),
                 }
                 .to_tokens(out);
-                let _ = cs;
             }
         });
         quote! {
@@ -189,119 +201,250 @@ pub(crate) fn emit_typed_object_impls(
     }
 }
 
-/// Container settings from `#[graphql(...)]`.
-struct Container {
-    args: Args,
-    name: String,
-    name_span: Span,
-    rename_all: Option<RenameRule>,
-}
+// ---------------------------------------------------------------------------
+// Shared `#[graphql(...)]` parsing helpers for the unified derives
+// ---------------------------------------------------------------------------
 
-impl Container {
-    fn krate(&self) -> CratePath<'_> {
-        CratePath::from_args(&self.args)
-    }
-}
-
-fn graphql_args(attrs: &[syn::Attribute], errors: &mut Errors) -> Args {
-    let mut merged = Args::default();
-    for attr in attrs.iter().filter(|a| a.path().is_ident("graphql")) {
-        if let Some(a) = errors.take(Args::from_attr(attr)) {
-            merged.positional.extend(a.positional);
-            merged.named.extend(a.named);
+/// Consume any remaining value (`= ...`) or parenthesized list (`(...)`) on an
+/// unrecognized meta item so `parse_nested_meta` can keep scanning subsequent
+/// items without emitting a cascading syntax error.
+fn skip_meta_rest(meta: &ParseNestedMeta<'_>) {
+    if meta.input.peek(Token![=]) {
+        if let Ok(val) = meta.value() {
+            let _: Result<TokenStream, _> = parse_until_comma(val);
         }
+    } else if meta.input.peek(syn::token::Paren) {
+        let _ = meta.parse_nested_meta(|_| Ok(()));
     }
-    merged
 }
 
-fn container(
-    what: &str,
-    ident: &syn::Ident,
-    attrs: &[syn::Attribute],
-    allowed: &[&str],
-    errors: &mut Errors,
-) -> Container {
-    let args = graphql_args(attrs, errors);
-    errors.take(args.check(what, allowed, 0));
-    let (name, name_span) = match errors.take(args.str_ref("name")).flatten() {
-        Some(n) => (n.value(), n.span()),
-        None => (strip_raw_owned(ident.to_string()), ident.span()),
+fn parse_until_comma(input: ParseStream<'_>) -> syn::Result<TokenStream> {
+    let mut out = TokenStream::new();
+    while !input.is_empty() && !input.peek(Token![,]) {
+        let tt: proc_macro2::TokenTree = input.parse()?;
+        out.append(tt);
+    }
+    Ok(out)
+}
+
+fn parse_str_or_str_list(input: ParseStream<'_>) -> syn::Result<(Vec<LitStr>, Span, bool)> {
+    if input.peek(LitStr) {
+        let s: LitStr = input.parse()?;
+        let span = s.span();
+        Ok((vec![s], span, false))
+    } else if input.peek(syn::token::Bracket) {
+        let content;
+        let bracket = bracketed!(content in input);
+        let items = content.parse_terminated(<LitStr as syn::parse::Parse>::parse, Token![,])?;
+        Ok((items.into_iter().collect(), bracket.span.join(), true))
+    } else {
+        Err(input.error("expected a string literal or a list of string literals"))
+    }
+}
+
+fn parse_schema_attr(meta: &ParseNestedMeta<'_>, errors: &mut Errors) -> Option<SchemaSource> {
+    let val = match meta.value() {
+        Ok(v) => v,
+        Err(e) => {
+            push_syn_err(errors, e);
+            return None;
+        }
     };
-    let rename_all = match errors.take(args.str_ref("rename_all")).flatten() {
-        Some(r) => RenameRule::parse(&r.value()).or_else(|| {
+    if let Ok((items, span, is_list)) = parse_str_or_str_list(val) {
+        if items.is_empty() {
             errors.at(
-                r.span(),
-                format!(
-                    "unknown rename rule; expected one of: {}",
-                    RenameRule::ALL
-                        .iter()
-                        .map(|(n, _)| format!("\"{n}\""))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
+                span,
+                "`schema` takes a path or a list of paths (files or directories, \
+                 relative to the crate's Cargo.toml), e.g. schema = \"schema/app.graphql\"",
             );
             None
-        }),
-        None => match errors.take(args.str_ref("rename_fields")).flatten() {
-            Some(r) => RenameRule::parse(&r.value()).or_else(|| {
-                errors.at(
-                    r.span(),
-                    format!(
-                        "unknown rename rule; expected one of: {}",
-                        RenameRule::ALL
-                            .iter()
-                            .map(|(n, _)| format!("\"{n}\""))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ),
-                );
-                None
-            }),
-            None => None,
-        },
-    };
-    Container {
-        args,
-        name,
-        name_span,
-        rename_all,
+        } else if !is_list && items.len() == 1 {
+            Some(SchemaSource::ExplicitOne(items[0].value(), span))
+        } else {
+            Some(SchemaSource::Explicit(
+                items.into_iter().map(|s| s.value()).collect(),
+                span,
+            ))
+        }
+    } else {
+        let span = val.span();
+        let _ = parse_until_comma(val);
+        errors.at(
+            span,
+            "`schema` takes a path or a list of paths (files or directories, \
+             relative to the crate's Cargo.toml), e.g. schema = \"schema/app.graphql\"",
+        );
+        None
     }
 }
 
-fn schema(c: &Container, errors: &mut Errors) -> Loaded {
-    errors
-        .take(SchemaSource::from_args(&c.args, c.name_span).and_then(|s| s.load()))
-        .unwrap_or_default()
+fn parse_resolvers_attr(
+    meta: &ParseNestedMeta<'_>,
+    out: &mut Vec<(String, Span)>,
+    errors: &mut Errors,
+) {
+    let val = match meta.value() {
+        Ok(v) => v,
+        Err(e) => {
+            push_syn_err(errors, e);
+            return;
+        }
+    };
+    if let Ok((items, span, _)) = parse_str_or_str_list(val) {
+        if items.is_empty() {
+            errors.at(
+                span,
+                "`resolvers` must name at least one field, e.g. `resolvers = \"warehouse\"` \
+                 or `resolvers = [\"warehouse\", \"reviews\"]`",
+            );
+            return;
+        }
+        for lit in items {
+            let name = lit.value();
+            if name.is_empty() {
+                errors.at(lit.span(), "`resolvers` field name cannot be empty");
+                continue;
+            }
+            if out.iter().any(|(prev, _)| *prev == name) {
+                errors.at(
+                    lit.span(),
+                    format!("duplicate field `{name}` in `resolvers`"),
+                );
+                continue;
+            }
+            out.push((name, lit.span()));
+        }
+    } else {
+        let span = val.span();
+        let _ = parse_until_comma(val);
+        errors.at(
+            span,
+            "`resolvers` takes a field name (`resolvers = \"warehouse\"`) or a list of field \
+             names (`resolvers = [\"warehouse\", \"reviews\"]`)",
+        );
+    }
+}
+
+fn report_unknown_attr(
+    meta: &ParseNestedMeta<'_>,
+    what: &str,
+    allowed: &[&str],
+    errors: &mut Errors,
+) {
+    skip_meta_rest(meta);
+    let Some(id) = meta.path.get_ident() else {
+        errors.spanned(&meta.path, format!("unknown argument for {what}"));
+        return;
+    };
+    let key = id.unraw().to_string();
+    let span = id.span();
+    match key.as_str() {
+        "internal" => {
+            errors.at(span, "use `skip` instead of `internal`");
+            return;
+        }
+        "rename_fields" | "rename_items" => {
+            errors.at(span, format!("use `rename_all` instead of `{key}`"));
+            return;
+        }
+        "server_crate" => {
+            errors.at(span, "use `crate` instead of `server_crate`");
+            return;
+        }
+        _ => {}
+    }
+    let expected = if allowed.is_empty() {
+        String::from("it takes no arguments")
+    } else {
+        format!(
+            "expected one of: {}",
+            allowed
+                .iter()
+                .map(|a| format!("`{a}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    errors.at(
+        span,
+        format!(
+            "unknown argument `{key}` for {what}{}; {expected}",
+            did_you_mean(&key, allowed.iter().copied())
+        ),
+    );
+}
+
+fn for_each_graphql_attr(
+    attrs: &[syn::Attribute],
+    errors: &mut Errors,
+    mut f: impl FnMut(&ParseNestedMeta<'_>, &mut Errors) -> syn::Result<()>,
+) {
+    for attr in attrs.iter().filter(|a| a.path().is_ident("graphql")) {
+        match &attr.meta {
+            syn::Meta::Path(_) => {}
+            syn::Meta::List(_) => {
+                if let Err(e) = attr.parse_nested_meta(|meta| f(&meta, errors)) {
+                    push_syn_err(errors, e);
+                }
+            }
+            syn::Meta::NameValue(nv) => {
+                errors.spanned(nv, "use `#[graphql(...)]` instead of `=`");
+            }
+        }
+    }
+}
+
+fn extract_crate_override(attrs: &[syn::Attribute]) -> Option<Type> {
+    let mut found = None;
+    for attr in attrs.iter().filter(|a| a.path().is_ident("graphql")) {
+        let _ = attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("crate") {
+                found = Some(meta.value()?.parse()?);
+            } else {
+                skip_meta_rest(&meta);
+            }
+            Ok(())
+        });
+    }
+    found
+}
+
+fn load_schema_source(
+    schema_source: Option<SchemaSource>,
+    default_span: Span,
+    errors: &mut Errors,
+) -> Loaded {
+    let source = schema_source.unwrap_or(SchemaSource::Crate(default_span));
+    errors.take(source.load()).unwrap_or_default()
 }
 
 /// The SDL type a derive targets, if the schema is known and it exists
 /// with the right kind.
 fn sdl_type<'a>(
     schema: &'a Schema,
-    c: &Container,
+    name: &str,
+    name_span: Span,
     kind: Kind,
     derive: &str,
     errors: &mut Errors,
 ) -> Option<&'a TypeInfo> {
     let index = &schema.index;
-    match index.get(&c.name) {
+    match index.get(name) {
         None => {
             errors.at(
-                c.name_span,
+                name_span,
                 format!(
-                    "the schema has no type `{}`{}; name the GraphQL type with #[graphql(name = \"...\")]",
-                    c.name,
-                    did_you_mean(&c.name, index.type_names())
+                    "the schema has no type `{name}`{}; name the GraphQL type with #[graphql(name = \"...\")]",
+                    did_you_mean(name, index.type_names())
                 ),
             );
             None
         }
         Some(info) if info.kind != kind => {
             errors.at(
-                c.name_span,
+                name_span,
                 format!(
-                    "`{}` is {} in the schema, not {} (`{derive}`)",
-                    c.name,
+                    "`{name}` is {} in the schema, not {} (`{derive}`)",
                     info.kind.describe(),
                     kind.describe()
                 ),
@@ -321,13 +464,17 @@ fn reject_generics(generics: &syn::Generics, derive: &str, errors: &mut Errors) 
     }
 }
 
-/// A trait a derive implements.
+/// A trait a derive implements (used for error-recovery fallback impls).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Trait {
     FromValue,
     IntoValue,
     TypedObject,
     AsFieldValue,
+    TakeFieldValue,
+    GraphQLType,
+    InputType,
+    OutputType,
 }
 
 /// Placeholder impls emitted next to the errors, so that the type still
@@ -379,6 +526,29 @@ fn fallback(
                     }
                 }
             },
+            Trait::TakeFieldValue => quote! {
+                #[automatically_derived]
+                impl #impl_generics #krate::TakeFieldValue for #ident #ty_generics #where_clause {
+                    fn take_field_value(&mut self) -> #krate::Value {
+                        ::core::unreachable!()
+                    }
+                }
+            },
+            Trait::GraphQLType => quote! {
+                #[automatically_derived]
+                impl #impl_generics #krate::schema::GraphQLType for #ident #ty_generics #where_clause {
+                    fn type_name() -> ::std::borrow::Cow<'static, str> { ::core::unreachable!() }
+                    fn register(_: &mut #krate::schema::TypeRegistry) { ::core::unreachable!() }
+                }
+            },
+            Trait::InputType => quote! {
+                #[automatically_derived]
+                impl #impl_generics #krate::schema::InputType for #ident #ty_generics #where_clause {}
+            },
+            Trait::OutputType => quote! {
+                #[automatically_derived]
+                impl #impl_generics #krate::schema::OutputType for #ident #ty_generics #where_clause {}
+            },
         })
         .collect()
 }
@@ -389,74 +559,91 @@ fn finish_errors(errors: &Errors, mut fallback: TokenStream) -> TokenStream {
     fallback
 }
 
+fn item_keyword(item: &Item) -> TokenStream {
+    match item {
+        Item::Enum(e) => e.enum_token.to_token_stream(),
+        Item::Struct(s) => s.struct_token.to_token_stream(),
+        Item::Union(u) => u.union_token.to_token_stream(),
+        other => other.to_token_stream(),
+    }
+}
+
 /// The derive's errors for an item of the wrong kind, with the fallback.
 fn wrong_item(item: &Item, message: &str, traits: &[Trait]) -> TokenStream {
     let err = syn::Error::new_spanned(item_keyword(item), message).to_compile_error();
-    let mut ignored = Errors::default();
     let fallback = match item {
         Item::Struct(s) => {
-            let args = graphql_args(&s.attrs, &mut ignored);
-            fallback(CratePath::from_args(&args), &s.ident, &s.generics, traits)
+            let k = extract_crate_override(&s.attrs);
+            let krate = k.as_ref().map_or(CratePath::Default, CratePath::Custom);
+            fallback(krate, &s.ident, &s.generics, traits)
         }
         Item::Enum(e) => {
-            let args = graphql_args(&e.attrs, &mut ignored);
-            fallback(CratePath::from_args(&args), &e.ident, &e.generics, traits)
+            let k = extract_crate_override(&e.attrs);
+            let krate = k.as_ref().map_or(CratePath::Default, CratePath::Custom);
+            fallback(krate, &e.ident, &e.generics, traits)
         }
         Item::Union(u) => {
-            let args = graphql_args(&u.attrs, &mut ignored);
-            fallback(CratePath::from_args(&args), &u.ident, &u.generics, traits)
+            let k = extract_crate_override(&u.attrs);
+            let krate = k.as_ref().map_or(CratePath::Default, CratePath::Custom);
+            fallback(krate, &u.ident, &u.generics, traits)
         }
         _ => TokenStream::new(),
     };
     quote!(#fallback #err)
 }
 
-/// Parse `resolvers = "field"` or `resolvers = ["a", "b"]` on a schema-first `SimpleObject`.
-fn parse_resolvers_list(args: &Args, errors: &mut Errors) -> Vec<(String, Span)> {
-    let Some(named) = args.get("resolvers") else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    let mut push = |lit: &LitStr, errors: &mut Errors| {
-        let val = lit.value();
-        if val.is_empty() {
-            errors.at(lit.span(), "`resolvers` field name cannot be empty");
-            return;
-        }
-        if out.iter().any(|(prev, _): &(String, Span)| *prev == val) {
-            errors.at(
-                lit.span(),
-                format!("duplicate field `{val}` in `resolvers`"),
-            );
-            return;
-        }
-        out.push((val, lit.span()));
-    };
-    match &named.value {
-        ArgValue::Str(s) => push(s, errors),
-        ArgValue::StrList(items, span) => {
-            if items.is_empty() {
-                errors.at(
-                    *span,
-                    "`resolvers` must name at least one field, e.g. `resolvers = \"warehouse\"` or `resolvers = [\"warehouse\", \"reviews\"]`",
-                );
-            }
-            for item in items {
-                push(item, errors);
-            }
-        }
-        other => errors.at(
-            other.span(),
-            "`resolvers` takes a field name (`resolvers = \"warehouse\"`) or a list of field names (`resolvers = [\"warehouse\", \"reviews\"]`)",
-        ),
+fn check_dup(set: bool, span: Span, key: &str, errors: &mut Errors) -> bool {
+    if set {
+        errors.at(span, format!("`{key}` is given twice"));
+        true
+    } else {
+        false
     }
-    out
 }
 
-/// `#[derive(SimpleObject)]` (schema-first).
+// ---------------------------------------------------------------------------
+// SimpleObject
+// ---------------------------------------------------------------------------
+
+/// `#[derive(SimpleObject)]`.
 #[allow(clippy::too_many_lines, clippy::items_after_statements)]
 pub(crate) fn simple_object(item: TokenStream) -> TokenStream {
-    const FALLBACK_TRAITS: &[Trait] = &[Trait::TypedObject, Trait::IntoValue, Trait::AsFieldValue];
+    const FALLBACK_TRAITS: &[Trait] = &[
+        Trait::TypedObject,
+        Trait::IntoValue,
+        Trait::AsFieldValue,
+        Trait::GraphQLType,
+        Trait::OutputType,
+    ];
+    const CONTAINER_ALLOWED: &[&str] = &[
+        "name",
+        "rename_all",
+        "schema",
+        "crate",
+        "resolvers",
+        "complex",
+        "implements",
+        "key",
+        "shareable",
+        "inaccessible",
+        "tag",
+        "interface_object",
+        "directive",
+    ];
+    const FIELD_ALLOWED: &[&str] = &[
+        "name",
+        "skip",
+        "deprecation",
+        "shareable",
+        "external",
+        "requires",
+        "provides",
+        "override_from",
+        "inaccessible",
+        "tag",
+        "directive",
+    ];
+
     let mut errors = Errors::default();
     let s: ItemStruct = match syn::parse2::<Item>(item) {
         Ok(Item::Struct(s)) => s,
@@ -470,29 +657,72 @@ pub(crate) fn simple_object(item: TokenStream) -> TokenStream {
         Err(e) => return e.to_compile_error(),
     };
     reject_generics(&s.generics, "SimpleObject", &mut errors);
-    let c = container(
-        "#[graphql] on an output object",
-        &s.ident,
-        &s.attrs,
-        &[
-            "name",
-            "schema",
-            "rename_all",
-            "rename_fields",
-            "resolvers",
-            "crate",
-        ],
-        &mut errors,
-    );
-    if c.args.get("rename_all").is_some()
-        && let Some(rf) = c.args.get("rename_fields")
-    {
-        errors.at(
-            rf.key.span(),
-            "`rename_all` and `rename_fields` are synonyms; keep one",
-        );
-    }
-    let resolved_fields = parse_resolvers_list(&c.args, &mut errors);
+
+    let mut name_override: Option<(String, Span)> = None;
+    let mut rename_all: Option<RenameRule> = None;
+    let mut schema_source: Option<SchemaSource> = None;
+    let mut crate_override: Option<Type> = None;
+    let mut resolved_fields: Vec<(String, Span)> = Vec::new();
+    let mut saw_resolvers = false;
+    let mut complex = false;
+    let mut implements: Vec<LitStr> = Vec::new();
+    let mut directives = Directives::default();
+
+    for_each_graphql_attr(&s.attrs, &mut errors, |meta, errors| {
+        if meta.path.is_ident("name") {
+            let s: LitStr = meta.value()?.parse()?;
+            if !check_dup(name_override.is_some(), meta.path.span(), "name", errors) {
+                name_override = Some((s.value(), s.span()));
+            }
+        } else if meta.path.is_ident("rename_all") {
+            let s: LitStr = meta.value()?.parse()?;
+            if !check_dup(rename_all.is_some(), meta.path.span(), "rename_all", errors) {
+                rename_all = parse_rename_rule(&s, errors);
+            }
+        } else if meta.path.is_ident("schema") {
+            let parsed = parse_schema_attr(meta, errors);
+            if !check_dup(schema_source.is_some(), meta.path.span(), "schema", errors) {
+                schema_source = parsed;
+            }
+        } else if meta.path.is_ident("crate") {
+            let ty: Type = meta.value()?.parse()?;
+            if !check_dup(crate_override.is_some(), meta.path.span(), "crate", errors) {
+                crate_override = Some(ty);
+            }
+        } else if meta.path.is_ident("resolvers") {
+            if check_dup(saw_resolvers, meta.path.span(), "resolvers", errors) {
+                skip_meta_rest(meta);
+            } else {
+                saw_resolvers = true;
+                parse_resolvers_attr(meta, &mut resolved_fields, errors);
+            }
+        } else if meta.path.is_ident("complex") {
+            if !check_dup(complex, meta.path.span(), "complex", errors) {
+                complex = true;
+            }
+        } else if meta.path.is_ident("implements") {
+            let s: LitStr = meta.value()?.parse()?;
+            implements.push(s);
+        } else if directives.try_parse_meta_masked(meta, DirectiveMask::OBJECT)? {
+            // handled
+        } else {
+            report_unknown_attr(
+                meta,
+                "#[graphql] on an output object",
+                CONTAINER_ALLOWED,
+                errors,
+            );
+        }
+        Ok(())
+    });
+
+    let krate = crate_override
+        .as_ref()
+        .map_or(CratePath::Default, CratePath::Custom);
+    let (type_name, name_span) =
+        name_override.unwrap_or_else(|| (ident_name(&s.ident), s.ident.span()));
+    let container_desc = extract_doc_comment(&s.attrs);
+
     let Fields::Named(named) = &s.fields else {
         errors.spanned(
             &s.fields,
@@ -500,70 +730,74 @@ pub(crate) fn simple_object(item: TokenStream) -> TokenStream {
         );
         return finish_errors(
             &errors,
-            fallback(c.krate(), &s.ident, &s.generics, FALLBACK_TRAITS),
+            fallback(krate, &s.ident, &s.generics, FALLBACK_TRAITS),
         );
     };
-    let rule = c.rename_all.unwrap_or(RenameRule::CamelCase);
-    let krate = c.krate();
-    let type_name = &c.name;
+
+    let rule = rename_all.unwrap_or(RenameRule::CamelCase);
 
     struct F<'a> {
         ident: &'a syn::Ident,
-        ty: &'a syn::Type,
+        ty: &'a Type,
         name: String,
         span: Span,
-        internal: bool,
+        desc: Option<String>,
         skip: bool,
+        directives: Directives,
     }
+
     let mut fields = Vec::with_capacity(named.named.len());
     for field in &named.named {
         let ident = field.ident.as_ref().expect("named field");
-        let args = graphql_args(&field.attrs, &mut errors);
-        errors.take(args.check("#[graphql] on an output field", &["name"], 2));
-        for (i, p) in args.positional.iter().enumerate() {
-            match p.as_ident() {
-                Some(id) if id == "internal" || id == "skip" => {
-                    if args.positional[..i]
-                        .iter()
-                        .any(|q| q.as_ident().is_some_and(|q| q == id))
-                    {
-                        errors.at(p.span(), format!("`{id}` is given twice"));
-                    }
+        let mut f_name: Option<(String, Span, Span)> = None;
+        let mut skip = false;
+        let mut f_dirs = Directives::default();
+
+        for_each_graphql_attr(&field.attrs, &mut errors, |meta, errors| {
+            if meta.path.is_ident("name") {
+                let lit: LitStr = meta.value()?.parse()?;
+                if !check_dup(f_name.is_some(), meta.path.span(), "name", errors) {
+                    f_name = Some((lit.value(), lit.span(), meta.path.span()));
                 }
-                _ => errors.at(p.span(), "expected `internal`, `skip` or `name = \"...\"`"),
+            } else if meta.path.is_ident("skip") {
+                if !check_dup(skip, meta.path.span(), "skip", errors) {
+                    skip = true;
+                }
+            } else if !f_dirs.try_parse_meta_masked(meta, DirectiveMask::FIELD)? {
+                report_unknown_attr(meta, "#[graphql] on an output field", FIELD_ALLOWED, errors);
             }
+            Ok(())
+        });
+
+        if skip {
+            if let Some((_, _, key_span)) = f_name {
+                errors.at(
+                    key_span,
+                    "`skip` fields are hidden from GraphQL; remove `name`",
+                );
+            }
+            if !f_dirs.items.is_empty() {
+                errors.at(
+                    ident.span(),
+                    "`skip` fields are hidden from GraphQL; remove field directives",
+                );
+            }
+        } else {
+            f_dirs.add_rust_deprecated(&field.attrs);
         }
-        let internal = args.flag("internal").is_some();
-        let skip = args.flag("skip").is_some();
-        if internal && skip {
-            errors.at(
-                args.flag("skip").expect("set"),
-                "choose either `internal` or `skip`, not both",
-            );
-        }
-        let (name, span) = match errors.take(args.str_ref("name")).flatten() {
-            Some(n) => (n.value(), n.span()),
+
+        let (name, span) = match f_name {
+            Some((n, s, _)) => (n, s),
             None => (
                 rule.apply_owned(strip_raw_owned(ident.to_string())),
                 ident.span(),
             ),
         };
-        if (internal || skip)
-            && let Some(n) = args.get("name")
-        {
-            errors.at(
-                n.key.span(),
-                format!(
-                    "`{}` fields are hidden from GraphQL; remove `name`",
-                    if internal { "internal" } else { "skip" }
-                ),
-            );
-        }
-        if !internal
-            && !skip
+
+        if !skip
             && let Some(prev) = fields
                 .iter()
-                .find(|prev: &&F<'_>| !prev.internal && !prev.skip && prev.name == name)
+                .find(|prev: &&F<'_>| !prev.skip && prev.name == name)
         {
             errors.at(
                 span,
@@ -573,35 +807,41 @@ pub(crate) fn simple_object(item: TokenStream) -> TokenStream {
                 ),
             );
         }
+
         fields.push(F {
             ident,
             ty: &field.ty,
             name,
             span,
-            internal,
+            desc: extract_doc_comment(&field.attrs),
             skip,
+            directives: f_dirs,
         });
     }
 
     // Check `resolvers` against visible struct fields (independent of SDL).
     for (rname, rspan) in &resolved_fields {
-        if let Some(f) = fields
-            .iter()
-            .find(|f| !f.internal && !f.skip && f.name == *rname)
-        {
+        if let Some(f) = fields.iter().find(|f| !f.skip && f.name == *rname) {
             errors.at(
                 *rspan,
                 format!(
-                    "field `{rname}` is both a visible field on the struct (`{}`) and listed in `resolvers`; mark the struct field `#[graphql(internal)]` or remove `{rname}` from `resolvers`",
+                    "field `{rname}` is both a visible field on the struct (`{}`) and listed in `resolvers`; mark the struct field `#[graphql(skip)]` or remove `{rname}` from `resolvers`",
                     f.ident
                 ),
             );
         }
     }
 
-    let loaded = schema(&c, &mut errors);
+    let loaded = load_schema_source(schema_source, name_span, &mut errors);
     if let Some(schema) = &loaded.schema
-        && let Some(info) = sdl_type(schema, &c, Kind::Object, "SimpleObject", &mut errors)
+        && let Some(info) = sdl_type(
+            schema,
+            &type_name,
+            name_span,
+            Kind::Object,
+            "SimpleObject",
+            &mut errors,
+        )
     {
         for (rname, rspan) in &resolved_fields {
             if info.field(rname).is_none() {
@@ -614,12 +854,12 @@ pub(crate) fn simple_object(item: TokenStream) -> TokenStream {
                 );
             }
         }
-        for f in fields.iter().filter(|f| !f.internal && !f.skip) {
+        for f in fields.iter().filter(|f| !f.skip) {
             match info.field(&f.name) {
                 None => errors.at(
                     f.span,
                     format!(
-                        "object type `{type_name}` has no field `{}`{}; mark Rust-only fields with `#[graphql(internal)]` or `#[graphql(skip)]`",
+                        "object type `{type_name}` has no field `{}`{}; mark Rust-only fields with `#[graphql(skip)]`",
                         f.name,
                         did_you_mean(&f.name, info.fields.iter().map(|s| s.name.as_str()))
                     ),
@@ -629,17 +869,14 @@ pub(crate) fn simple_object(item: TokenStream) -> TokenStream {
                         errors.at(
                             f.span,
                             format!(
-                                "field `{type_name}.{}` takes arguments in the schema, so a struct field cannot serve it; mark it `#[graphql(internal)]` and register a field resolver",
+                                "field `{type_name}.{}` takes arguments in the schema, so a struct field cannot serve it; mark it `#[graphql(skip)]` and register a field resolver",
                                 f.name
                             ),
                         );
                     } else if let Err(e) =
                         check::output(&schema.index, &sdl_field.ty, &Shape::of(f.ty))
                     {
-                        errors.spanned(
-                            f.ty,
-                            format!("field `{type_name}.{}`: {e}", f.name),
-                        );
+                        errors.spanned(f.ty, format!("field `{type_name}.{}`: {e}", f.name));
                     }
                 }
             }
@@ -649,9 +886,7 @@ pub(crate) fn simple_object(item: TokenStream) -> TokenStream {
             .iter()
             .filter(|f| f.args.is_empty() && !f.is_external)
         {
-            let on_struct = fields
-                .iter()
-                .any(|f| !f.internal && !f.skip && f.name == sdl_field.name);
+            let on_struct = fields.iter().any(|f| !f.skip && f.name == sdl_field.name);
             let declared_resolved = resolved_fields.iter().any(|(n, _)| *n == sdl_field.name);
             if !on_struct && !declared_resolved {
                 errors.at(
@@ -675,23 +910,125 @@ pub(crate) fn simple_object(item: TokenStream) -> TokenStream {
 
     let visible: Vec<OutputFieldRef<'_>> = fields
         .iter()
-        .filter(|f| !f.internal && !f.skip)
+        .filter(|f| !f.skip)
         .map(|f| OutputFieldRef {
             ident: f.ident,
             gql_name: f.name.as_str(),
         })
         .collect();
-    let impls = emit_typed_object_impls(ident, &s.generics, type_name, krate, &visible);
+    let typed_impls = emit_typed_object_impls(ident, &s.generics, &type_name, krate, &visible);
+
+    let meta = MetaPath::ServerSchema(krate);
+    let register_field_types = lazy(|out| {
+        for f in fields.iter().filter(|f| !f.skip) {
+            emit_type_fn(meta, "register_output", f.ty, Some("__registry"), true, out);
+        }
+    });
+    let field_meta_exprs = lazy(|out| {
+        let cs = Span::call_site();
+        for f in fields.iter().filter(|f| !f.skip) {
+            emit::punct(out, '.', Spacing::Alone, cs);
+            emit::ident(out, "field", cs);
+            emit::group(out, Delimiter::Parenthesis, cs, |a| {
+                meta.emit(a, cs);
+                emit::colon2(a, cs);
+                emit::ident(a, "FieldMeta", cs);
+                emit::colon2(a, cs);
+                emit::ident(a, "new", cs);
+                emit::group(a, Delimiter::Parenthesis, cs, |n| {
+                    emit::str_lit(n, &f.name, cs);
+                    emit::punct(n, ',', Spacing::Alone, cs);
+                    emit_type_fn(meta, "output_type_ref", f.ty, None, false, n);
+                });
+                emit_opt_desc(f.desc.as_deref(), a);
+                f.directives.emit_calls(meta, a);
+            });
+        }
+    });
+    let container_desc_call = lazy(|out| emit_opt_desc(container_desc.as_deref(), out));
+    let container_dir_calls = lazy(|out| directives.emit_calls(meta, out));
+    let implements_calls = lazy(|out| emit_implements_calls(&implements, out));
+    let complex_call = lazy(|out| {
+        if complex {
+            let cs = Span::call_site();
+            emit::punct(out, '<', Spacing::Alone, cs);
+            emit::ident(out, "Self", cs);
+            emit::ident(out, "as", cs);
+            meta.emit(out, cs);
+            emit::colon2(out, cs);
+            emit::ident(out, "ComplexObject", cs);
+            emit::punct(out, '>', Spacing::Alone, cs);
+            emit::colon2(out, cs);
+            emit::ident(out, "register_complex", cs);
+            emit::group(out, Delimiter::Parenthesis, cs, |a| {
+                emit::ident(a, "__registry", cs);
+            });
+            emit::punct(out, ';', Spacing::Alone, cs);
+        }
+    });
     let tracking = lazy(|out| loaded.emit_tracking(out));
+
     quote! {
-        #impls
+        #typed_impls
+
+        #[automatically_derived]
+        impl #meta::GraphQLType for #ident {
+            fn type_name() -> ::std::borrow::Cow<'static, str> {
+                ::std::borrow::Cow::Borrowed(#type_name)
+            }
+
+            fn register(__registry: &mut #meta::TypeRegistry) {
+                if !__registry.begin_type(#type_name) {
+                    return;
+                }
+                #register_field_types
+                __registry.register_object(
+                    #meta::ObjectMeta::new(#type_name)
+                        #container_desc_call
+                        #implements_calls
+                        #container_dir_calls
+                        #field_meta_exprs
+                );
+                #complex_call
+            }
+        }
+
+        #[automatically_derived]
+        impl #meta::OutputType for #ident {}
+
         #tracking
     }
 }
 
+// ---------------------------------------------------------------------------
+// InputObject
+// ---------------------------------------------------------------------------
+
 /// `#[derive(InputObject)]`.
 #[allow(clippy::too_many_lines, clippy::items_after_statements)]
 pub(crate) fn input_object(item: TokenStream) -> TokenStream {
+    const FALLBACK_TRAITS: &[Trait] = &[Trait::FromValue, Trait::GraphQLType, Trait::InputType];
+    const CONTAINER_ALLOWED: &[&str] = &[
+        "name",
+        "rename_all",
+        "schema",
+        "crate",
+        "one_of",
+        "inaccessible",
+        "tag",
+        "directive",
+    ];
+    const FIELD_ALLOWED: &[&str] = &[
+        "name",
+        "default",
+        "default_sdl",
+        "skip",
+        "deprecation",
+        "inaccessible",
+        "tag",
+        "directive",
+    ];
+
     let mut errors = Errors::default();
     let s: ItemStruct = match syn::parse2::<Item>(item) {
         Ok(Item::Struct(s)) => s,
@@ -699,29 +1036,73 @@ pub(crate) fn input_object(item: TokenStream) -> TokenStream {
             return wrong_item(
                 &other,
                 "`InputObject` can only be derived for structs with named fields",
-                &[Trait::FromValue],
+                FALLBACK_TRAITS,
             );
         }
         Err(e) => return e.to_compile_error(),
     };
     reject_generics(&s.generics, "InputObject", &mut errors);
-    let c = container(
-        "#[graphql] on an input object",
-        &s.ident,
-        &s.attrs,
-        &["name", "schema", "rename_all", "crate"],
-        &mut errors,
-    );
+
+    let mut name_override: Option<(String, Span)> = None;
+    let mut rename_all: Option<RenameRule> = None;
+    let mut schema_source: Option<SchemaSource> = None;
+    let mut crate_override: Option<Type> = None;
+    let mut directives = Directives::default();
+
+    for_each_graphql_attr(&s.attrs, &mut errors, |meta, errors| {
+        if meta.path.is_ident("name") {
+            let s: LitStr = meta.value()?.parse()?;
+            if !check_dup(name_override.is_some(), meta.path.span(), "name", errors) {
+                name_override = Some((s.value(), s.span()));
+            }
+        } else if meta.path.is_ident("rename_all") {
+            let s: LitStr = meta.value()?.parse()?;
+            if !check_dup(rename_all.is_some(), meta.path.span(), "rename_all", errors) {
+                rename_all = parse_rename_rule(&s, errors);
+            }
+        } else if meta.path.is_ident("schema") {
+            let parsed = parse_schema_attr(meta, errors);
+            if !check_dup(schema_source.is_some(), meta.path.span(), "schema", errors) {
+                schema_source = parsed;
+            }
+        } else if meta.path.is_ident("crate") {
+            let ty: Type = meta.value()?.parse()?;
+            if !check_dup(crate_override.is_some(), meta.path.span(), "crate", errors) {
+                crate_override = Some(ty);
+            }
+        } else if directives.try_parse_meta_masked(meta, DirectiveMask::INPUT_OBJECT)? {
+            // handled
+        } else {
+            report_unknown_attr(
+                meta,
+                "#[graphql] on an input object",
+                CONTAINER_ALLOWED,
+                errors,
+            );
+        }
+        Ok(())
+    });
+
+    let krate = crate_override
+        .as_ref()
+        .map_or(CratePath::Default, CratePath::Custom);
+    let (type_name, name_span) =
+        name_override.unwrap_or_else(|| (ident_name(&s.ident), s.ident.span()));
+    let container_desc = extract_doc_comment(&s.attrs);
+
     let Fields::Named(named) = &s.fields else {
-        errors.spanned(&s.fields, "`InputObject` needs named fields: each one is an input field of the same name (camelCased)");
+        errors.spanned(
+            &s.fields,
+            "`InputObject` needs named fields: each one is an input field of the same name (camelCased)",
+        );
         return finish_errors(
             &errors,
-            fallback(c.krate(), &s.ident, &s.generics, &[Trait::FromValue]),
+            fallback(krate, &s.ident, &s.generics, FALLBACK_TRAITS),
         );
     };
-    let rule = c.rename_all.unwrap_or(RenameRule::CamelCase);
-    let krate = c.krate();
-    let type_name = &c.name;
+
+    let rule = rename_all.unwrap_or(RenameRule::CamelCase);
+
     enum DefaultKind {
         None,
         Trait,
@@ -729,75 +1110,143 @@ pub(crate) fn input_object(item: TokenStream) -> TokenStream {
     }
     struct F<'a> {
         ident: &'a syn::Ident,
-        ty: &'a syn::Type,
+        ty: &'a Type,
         name: String,
         span: Span,
+        desc: Option<String>,
         default: DefaultKind,
+        default_sdl: Option<LitStr>,
         skip: bool,
+        directives: Directives,
     }
+
     let mut fields = Vec::with_capacity(named.named.len());
     for field in &named.named {
         let ident = field.ident.as_ref().expect("named field");
-        let args = graphql_args(&field.attrs, &mut errors);
-        errors.take(args.check("#[graphql] on an input field", &["name", "default"], 2));
-        for (i, p) in args.positional.iter().enumerate() {
-            match p.as_ident() {
-                Some(id) if id == "default" || id == "skip" => {
-                    if args.positional[..i]
-                        .iter()
-                        .any(|q| q.as_ident().is_some_and(|q| q == id))
-                    {
-                        errors.at(p.span(), format!("`{id}` is given twice"));
-                    }
+        let mut f_name: Option<(String, Span, Span)> = None;
+        let mut default = DefaultKind::None;
+        let mut default_sdl: Option<(LitStr, Span)> = None;
+        let mut skip = false;
+        let mut f_dirs = Directives::default();
+
+        for_each_graphql_attr(&field.attrs, &mut errors, |meta, errors| {
+            if meta.path.is_ident("name") {
+                let lit: LitStr = meta.value()?.parse()?;
+                if !check_dup(f_name.is_some(), meta.path.span(), "name", errors) {
+                    f_name = Some((lit.value(), lit.span(), meta.path.span()));
                 }
-                _ => errors.at(
-                    p.span(),
-                    "expected `default`, `default = <expr>`, `skip` or `name = \"...\"`",
-                ),
+            } else if meta.path.is_ident("default") {
+                let was_set = !matches!(default, DefaultKind::None);
+                if meta.input.peek(Token![=]) {
+                    let expr: Expr = meta.value()?.parse()?;
+                    if was_set {
+                        errors.at(
+                            meta.path.span(),
+                            "`default` is given twice: keep `default` (for `Default::default()`) or `default = <expr>`",
+                        );
+                    } else {
+                        default = DefaultKind::Expr(Box::new(expr));
+                    }
+                } else if was_set {
+                    errors.at(
+                        meta.path.span(),
+                        "`default` is given twice: keep `default` (for `Default::default()`) or `default = <expr>`",
+                    );
+                } else {
+                    default = DefaultKind::Trait;
+                }
+            } else if meta.path.is_ident("default_sdl") {
+                let lit: LitStr = meta.value()?.parse()?;
+                if !check_dup(
+                    default_sdl.is_some(),
+                    meta.path.span(),
+                    "default_sdl",
+                    errors,
+                ) {
+                    default_sdl = Some((lit, meta.path.span()));
+                }
+            } else if meta.path.is_ident("skip") {
+                if !check_dup(skip, meta.path.span(), "skip", errors) {
+                    skip = true;
+                }
+            } else if !f_dirs.try_parse_meta_masked(meta, DirectiveMask::INPUT_VALUE)? {
+                report_unknown_attr(meta, "#[graphql] on an input field", FIELD_ALLOWED, errors);
+            }
+            Ok(())
+        });
+
+        let name_key_span = f_name.as_ref().map(|(_, _, k)| *k);
+        let (name, span) = match f_name {
+            Some((n, s, _)) => (n, s),
+            None => (
+                rule.apply_owned(strip_raw_owned(ident.to_string())),
+                ident.span(),
+            ),
+        };
+        if skip {
+            if !matches!(default, DefaultKind::None) {
+                errors.at(
+                    span,
+                    "`skip` fields always use `Default::default()`; remove `default`",
+                );
+            }
+            if let Some((_, key_span)) = &default_sdl {
+                errors.at(
+                    *key_span,
+                    "`skip` fields are not read from the input; remove `default_sdl`",
+                );
+            }
+            if let Some(key_span) = name_key_span {
+                errors.at(
+                    key_span,
+                    "`skip` fields are not read from the input; remove `name`",
+                );
+            }
+            if !f_dirs.items.is_empty() {
+                errors.at(
+                    ident.span(),
+                    "`skip` fields are hidden from GraphQL; remove field directives",
+                );
+            }
+        } else {
+            f_dirs.add_rust_deprecated(&field.attrs);
+            if let Some(prev) = fields
+                .iter()
+                .find(|prev: &&F<'_>| !prev.skip && prev.name == name)
+            {
+                errors.at(
+                    span,
+                    format!(
+                        "`{name}` is already the GraphQL name of field `{}`",
+                        prev.ident
+                    ),
+                );
             }
         }
-        if let (Some(flag), Some(_)) = (args.flag("default"), args.expr("default")) {
-            errors.at(
-                flag,
-                "`default` is given twice: keep `default` (for `Default::default()`) or `default = <expr>`",
-            );
-        }
-        let (name, span) = match errors.take(args.str_ref("name")).flatten() {
-            Some(n) => (n.value(), n.span()),
-            None => (rule.apply_owned(ident.to_string()), ident.span()),
-        };
-        let default = if let Some(expr) = args.expr("default") {
-            DefaultKind::Expr(Box::new(expr.clone()))
-        } else if args.flag("default").is_some() {
-            DefaultKind::Trait
-        } else {
-            DefaultKind::None
-        };
-        let skip = args.flag("skip").is_some();
-        if skip && !matches!(default, DefaultKind::None) {
-            errors.at(
-                span,
-                "`skip` fields always use `Default::default()`; remove `default`",
-            );
-        }
-        if skip && let Some(n) = args.get("name") {
-            errors.at(
-                n.key.span(),
-                "`skip` fields are not read from the input; remove `name`",
-            );
-        }
+
         fields.push(F {
             ident,
             ty: &field.ty,
             name,
             span,
+            desc: extract_doc_comment(&field.attrs),
             default,
+            default_sdl: default_sdl.map(|(lit, _)| lit),
             skip,
+            directives: f_dirs,
         });
     }
-    let loaded = schema(&c, &mut errors);
+
+    let loaded = load_schema_source(schema_source, name_span, &mut errors);
     if let Some(schema) = &loaded.schema
-        && let Some(info) = sdl_type(schema, &c, Kind::InputObject, "InputObject", &mut errors)
+        && let Some(info) = sdl_type(
+            schema,
+            &type_name,
+            name_span,
+            Kind::InputObject,
+            "InputObject",
+            &mut errors,
+        )
     {
         for f in fields.iter().filter(|f| !f.skip) {
             match info.input_field(&f.name) {
@@ -833,13 +1282,15 @@ pub(crate) fn input_object(item: TokenStream) -> TokenStream {
             }
         }
     }
+
     let ident = &s.ident;
     if !errors.is_empty() {
         return finish_errors(
             &errors,
-            fallback(krate, ident, &s.generics, &[Trait::FromValue]),
+            fallback(krate, ident, &s.generics, FALLBACK_TRAITS),
         );
     }
+
     let empty = TokenStream::new();
     let inits = lazy(|out| {
         let cs = Span::call_site();
@@ -865,7 +1316,7 @@ pub(crate) fn input_object(item: TokenStream) -> TokenStream {
                 emit::group(out, Delimiter::Parenthesis, cs, |a| {
                     emit::ident(a, "__artemis_object", cs);
                     emit::punct(a, ',', Spacing::Alone, cs);
-                    emit::str_lit(a, type_name, cs);
+                    emit::str_lit(a, &type_name, cs);
                     emit::punct(a, ',', Spacing::Alone, cs);
                     emit::str_lit(a, &f.name, cs);
                     match &f.default {
@@ -890,31 +1341,126 @@ pub(crate) fn input_object(item: TokenStream) -> TokenStream {
             emit::punct(out, ',', Spacing::Alone, cs);
         }
     });
+
+    let meta = MetaPath::ServerSchema(krate);
+    let register_field_types = lazy(|out| {
+        for f in fields.iter().filter(|f| !f.skip) {
+            emit_type_fn(meta, "register_input", f.ty, Some("__registry"), true, out);
+        }
+    });
+    let field_meta_exprs = lazy(|out| {
+        let cs = Span::call_site();
+        for f in fields.iter().filter(|f| !f.skip) {
+            emit::punct(out, '.', Spacing::Alone, cs);
+            emit::ident(out, "field", cs);
+            emit::group(out, Delimiter::Parenthesis, cs, |a| {
+                meta.emit(a, cs);
+                emit::colon2(a, cs);
+                emit::ident(a, "InputValueMeta", cs);
+                emit::colon2(a, cs);
+                emit::ident(a, "new", cs);
+                emit::group(a, Delimiter::Parenthesis, cs, |n| {
+                    emit::str_lit(n, &f.name, cs);
+                    emit::punct(n, ',', Spacing::Alone, cs);
+                    emit_type_fn(meta, "input_type_ref", f.ty, None, false, n);
+                });
+                emit_opt_desc(f.desc.as_deref(), a);
+                if let Some(sdl) = &f.default_sdl {
+                    emit::punct(a, '.', Spacing::Alone, cs);
+                    emit::ident(a, "default_value", cs);
+                    emit::group(a, Delimiter::Parenthesis, cs, |d| {
+                        meta.emit(d, cs);
+                        emit::colon2(d, cs);
+                        emit::ident(d, "parse_const_value", cs);
+                        emit::group(d, Delimiter::Parenthesis, cs, |s| sdl.to_tokens(s));
+                    });
+                } else if let DefaultKind::Expr(expr) = &f.default {
+                    emit::punct(a, '.', Spacing::Alone, cs);
+                    emit::ident(a, "default_value", cs);
+                    emit::group(a, Delimiter::Parenthesis, cs, |d| {
+                        emit_default_expr_to_ast(expr, meta, krate, d);
+                    });
+                }
+                f.directives.emit_calls(meta, a);
+            });
+        }
+    });
+    let container_desc_call = lazy(|out| emit_opt_desc(container_desc.as_deref(), out));
+    let container_dir_calls = lazy(|out| directives.emit_calls(meta, out));
     let tracking = lazy(|out| loaded.emit_tracking(out));
+
     quote! {
         #[automatically_derived]
+        #[allow(deprecated)]
         impl #krate::FromValue for #ident {
             fn from_value(__artemis_value: &#krate::Value) -> ::core::result::Result<Self, #krate::Error> {
                 let __artemis_object = #krate::input_object(__artemis_value, #type_name)?;
                 ::core::result::Result::Ok(Self { #inits })
             }
         }
+
+        #[automatically_derived]
+        impl #krate::FromValue for ::std::boxed::Box<#ident> {
+            #[inline]
+            fn from_value(__artemis_value: &#krate::Value) -> ::core::result::Result<Self, #krate::Error> {
+                <#ident as #krate::FromValue>::from_value(__artemis_value)
+                    .map(::std::boxed::Box::new)
+            }
+        }
+
+        #[automatically_derived]
+        impl #meta::GraphQLType for #ident {
+            fn type_name() -> ::std::borrow::Cow<'static, str> {
+                ::std::borrow::Cow::Borrowed(#type_name)
+            }
+
+            fn register(__registry: &mut #meta::TypeRegistry) {
+                if !__registry.begin_type(#type_name) {
+                    return;
+                }
+                #register_field_types
+                __registry.register_input_object(
+                    #meta::InputObjectMeta::new(#type_name)
+                        #container_desc_call
+                        #container_dir_calls
+                        #field_meta_exprs
+                );
+            }
+        }
+
+        #[automatically_derived]
+        impl #meta::InputType for #ident {}
+
         #tracking
     }
 }
 
-fn item_keyword(item: &Item) -> TokenStream {
-    match item {
-        Item::Enum(e) => e.enum_token.to_token_stream(),
-        Item::Struct(s) => s.struct_token.to_token_stream(),
-        Item::Union(u) => u.union_token.to_token_stream(),
-        other => other.to_token_stream(),
-    }
-}
+// ---------------------------------------------------------------------------
+// Enum
+// ---------------------------------------------------------------------------
 
 /// `#[derive(Enum)]`.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::items_after_statements)]
 pub(crate) fn enumeration(item: TokenStream) -> TokenStream {
+    const FALLBACK_TRAITS: &[Trait] = &[
+        Trait::FromValue,
+        Trait::IntoValue,
+        Trait::AsFieldValue,
+        Trait::GraphQLType,
+        Trait::InputType,
+        Trait::OutputType,
+    ];
+    const CONTAINER_ALLOWED: &[&str] = &[
+        "name",
+        "rename_all",
+        "schema",
+        "crate",
+        "inaccessible",
+        "tag",
+        "directive",
+    ];
+    const VARIANT_ALLOWED: &[&str] = &["name", "deprecation", "inaccessible", "tag", "directive"];
+
     let mut errors = Errors::default();
     let e: ItemEnum = match syn::parse2::<Item>(item) {
         Ok(Item::Enum(e)) => e,
@@ -922,20 +1468,64 @@ pub(crate) fn enumeration(item: TokenStream) -> TokenStream {
             return wrong_item(
                 &other,
                 "`Enum` can only be derived for enums with unit variants",
-                &[Trait::FromValue, Trait::IntoValue],
+                FALLBACK_TRAITS,
             );
         }
         Err(e) => return e.to_compile_error(),
     };
     reject_generics(&e.generics, "Enum", &mut errors);
-    let c = container(
-        "#[graphql] on an enum",
-        &e.ident,
-        &e.attrs,
-        &["name", "schema", "rename_all", "crate"],
-        &mut errors,
-    );
-    let rule = c.rename_all.unwrap_or(RenameRule::ScreamingSnakeCase);
+
+    let mut name_override: Option<(String, Span)> = None;
+    let mut rename_all: Option<RenameRule> = None;
+    let mut schema_source: Option<SchemaSource> = None;
+    let mut crate_override: Option<Type> = None;
+    let mut directives = Directives::default();
+
+    for_each_graphql_attr(&e.attrs, &mut errors, |meta, errors| {
+        if meta.path.is_ident("name") {
+            let s: LitStr = meta.value()?.parse()?;
+            if !check_dup(name_override.is_some(), meta.path.span(), "name", errors) {
+                name_override = Some((s.value(), s.span()));
+            }
+        } else if meta.path.is_ident("rename_all") {
+            let s: LitStr = meta.value()?.parse()?;
+            if !check_dup(rename_all.is_some(), meta.path.span(), "rename_all", errors) {
+                rename_all = parse_rename_rule(&s, errors);
+            }
+        } else if meta.path.is_ident("schema") {
+            let parsed = parse_schema_attr(meta, errors);
+            if !check_dup(schema_source.is_some(), meta.path.span(), "schema", errors) {
+                schema_source = parsed;
+            }
+        } else if meta.path.is_ident("crate") {
+            let ty: Type = meta.value()?.parse()?;
+            if !check_dup(crate_override.is_some(), meta.path.span(), "crate", errors) {
+                crate_override = Some(ty);
+            }
+        } else if directives.try_parse_meta_masked(meta, DirectiveMask::ENUM)? {
+            // handled
+        } else {
+            report_unknown_attr(meta, "#[graphql] on an enum", CONTAINER_ALLOWED, errors);
+        }
+        Ok(())
+    });
+
+    let krate = crate_override
+        .as_ref()
+        .map_or(CratePath::Default, CratePath::Custom);
+    let (type_name, name_span) =
+        name_override.unwrap_or_else(|| (ident_name(&e.ident), e.ident.span()));
+    let container_desc = extract_doc_comment(&e.attrs);
+    let rule = rename_all.unwrap_or(RenameRule::ScreamingSnakeCase);
+
+    struct V<'a> {
+        ident: &'a syn::Ident,
+        name: String,
+        span: Span,
+        desc: Option<String>,
+        directives: Directives,
+    }
+
     let mut variants = Vec::with_capacity(e.variants.len());
     for v in &e.variants {
         if !matches!(v.fields, Fields::Unit) {
@@ -944,38 +1534,74 @@ pub(crate) fn enumeration(item: TokenStream) -> TokenStream {
                 "GraphQL enum values carry no data: `Enum` variants cannot have fields",
             );
         }
-        let args = graphql_args(&v.attrs, &mut errors);
-        errors.take(args.check("#[graphql] on an enum variant", &["name"], 0));
-        let (name, span) = match errors.take(args.str_ref("name")).flatten() {
-            Some(n) => (n.value(), n.span()),
-            None => (rule.apply_owned(v.ident.to_string()), v.ident.span()),
-        };
-        // Two variants with one GraphQL name: the second could never be
-        // parsed, and both would serialize the same.
-        if let Some((other, _, _)) = variants.iter().find(|(_, n, _)| *n == name) {
+        let mut v_name: Option<(String, Span)> = None;
+        let mut v_dirs = Directives::default();
+
+        for_each_graphql_attr(&v.attrs, &mut errors, |meta, errors| {
+            if meta.path.is_ident("name") {
+                let s: LitStr = meta.value()?.parse()?;
+                if !check_dup(v_name.is_some(), meta.path.span(), "name", errors) {
+                    v_name = Some((s.value(), s.span()));
+                }
+            } else if !v_dirs.try_parse_meta_masked(meta, DirectiveMask::ENUM_VALUE)? {
+                report_unknown_attr(
+                    meta,
+                    "#[graphql] on an enum variant",
+                    VARIANT_ALLOWED,
+                    errors,
+                );
+            }
+            Ok(())
+        });
+
+        v_dirs.add_rust_deprecated(&v.attrs);
+        let (name, span) = v_name.unwrap_or_else(|| {
+            (
+                rule.apply_owned(strip_raw_owned(v.ident.to_string())),
+                v.ident.span(),
+            )
+        });
+        if let Some(other) = variants.iter().find(|other: &&V<'_>| other.name == name) {
             errors.at(
                 span,
-                format!("`{name}` is already the GraphQL name of variant `{other}`"),
+                format!(
+                    "`{name}` is already the GraphQL name of variant `{}`",
+                    other.ident
+                ),
             );
         }
-        variants.push((&v.ident, name, span));
+        variants.push(V {
+            ident: &v.ident,
+            name,
+            span,
+            desc: extract_doc_comment(&v.attrs),
+            directives: v_dirs,
+        });
     }
     if variants.is_empty() {
         errors.spanned(&e.ident, "a GraphQL enum needs at least one value");
     }
-    let loaded = schema(&c, &mut errors);
+
+    let loaded = load_schema_source(schema_source, name_span, &mut errors);
     if let Some(schema) = &loaded.schema
-        && let Some(info) = sdl_type(schema, &c, Kind::Enum, "Enum", &mut errors)
+        && let Some(info) = sdl_type(
+            schema,
+            &type_name,
+            name_span,
+            Kind::Enum,
+            "Enum",
+            &mut errors,
+        )
     {
-        for (_, name, span) in &variants {
-            if !info.values.iter().any(|v| v == name) {
+        for v in &variants {
+            if !info.values.iter().any(|iv| iv == &v.name) {
                 errors.at(
-                    *span,
+                    v.span,
                     format!(
-                        "enum `{}` has no value `{name}`{}",
-                        c.name,
+                        "enum `{type_name}` has no value `{}`{}",
+                        v.name,
                         did_you_mean(
-                            name,
+                            &v.name,
                             info.values.iter().map(artemis_parser::CompactStr::as_str)
                         )
                     ),
@@ -985,64 +1611,83 @@ pub(crate) fn enumeration(item: TokenStream) -> TokenStream {
         let missing: Vec<&str> = info
             .values
             .iter()
-            .filter(|v| !variants.iter().any(|(_, n, _)| n == *v))
+            .filter(|iv| !variants.iter().any(|v| v.name == iv.as_str()))
             .map(artemis_parser::CompactStr::as_str)
             .collect();
         if !missing.is_empty() {
             errors.spanned(
                 &e.ident,
                 format!(
-                    "enum `{}` has values with no variant: {}; add them (clients can send any value of the schema)",
-                    c.name,
+                    "enum `{type_name}` has values with no variant: {}; add them (clients can send any value of the schema)",
                     missing.join(", ")
                 ),
             );
         }
     }
-    let krate = c.krate();
+
     let ident = &e.ident;
-    let type_name = &c.name;
     if !errors.is_empty() {
         return finish_errors(
             &errors,
-            fallback(
-                krate,
-                ident,
-                &e.generics,
-                &[Trait::FromValue, Trait::IntoValue],
-            ),
+            fallback(krate, ident, &e.generics, FALLBACK_TRAITS),
         );
     }
+
     let from = lazy(|out| {
         let cs = Span::call_site();
-        for (v, n, _) in &variants {
-            emit::str_lit(out, n, cs);
+        for v in &variants {
+            emit::str_lit(out, &v.name, cs);
             emit::punct(out, '=', Spacing::Joint, cs);
             emit::punct(out, '>', Spacing::Alone, cs);
             emit::path(out, &["core", "result", "Result", "Ok"], cs);
             emit::group(out, Delimiter::Parenthesis, cs, |a| {
                 emit::ident(a, "Self", cs);
                 emit::colon2(a, cs);
-                v.to_tokens(a);
+                v.ident.to_tokens(a);
             });
             emit::punct(out, ',', Spacing::Alone, cs);
         }
     });
     let into = lazy(|out| {
         let cs = Span::call_site();
-        for (v, n, _) in &variants {
+        for v in &variants {
             emit::ident(out, "Self", cs);
             emit::colon2(out, cs);
-            v.to_tokens(out);
+            v.ident.to_tokens(out);
             emit::punct(out, '=', Spacing::Joint, cs);
             emit::punct(out, '>', Spacing::Alone, cs);
-            emit::str_lit(out, n, cs);
+            emit::str_lit(out, &v.name, cs);
             emit::punct(out, ',', Spacing::Alone, cs);
         }
     });
+
+    let meta = MetaPath::ServerSchema(krate);
+    let value_meta_exprs = lazy(|out| {
+        let cs = Span::call_site();
+        for v in &variants {
+            emit::punct(out, '.', Spacing::Alone, cs);
+            emit::ident(out, "value", cs);
+            emit::group(out, Delimiter::Parenthesis, cs, |a| {
+                meta.emit(a, cs);
+                emit::colon2(a, cs);
+                emit::ident(a, "EnumValueMeta", cs);
+                emit::colon2(a, cs);
+                emit::ident(a, "new", cs);
+                emit::group(a, Delimiter::Parenthesis, cs, |n| {
+                    emit::str_lit(n, &v.name, cs);
+                });
+                emit_opt_desc(v.desc.as_deref(), a);
+                v.directives.emit_calls(meta, a);
+            });
+        }
+    });
+    let container_desc_call = lazy(|out| emit_opt_desc(container_desc.as_deref(), out));
+    let container_dir_calls = lazy(|out| directives.emit_calls(meta, out));
     let tracking = lazy(|out| loaded.emit_tracking(out));
+
     quote! {
         #[automatically_derived]
+        #[allow(deprecated)]
         impl #krate::FromValue for #ident {
             fn from_value(__artemis_value: &#krate::Value) -> ::core::result::Result<Self, #krate::Error> {
                 match #krate::enum_value(__artemis_value, #type_name)? {
@@ -1052,25 +1697,75 @@ pub(crate) fn enumeration(item: TokenStream) -> TokenStream {
             }
         }
         #[automatically_derived]
+        #[allow(deprecated)]
         impl #krate::IntoValue for #ident {
+            #[inline]
             fn into_value(self) -> #krate::Value {
                 #krate::Value::Enum(::std::string::String::from(match self { #into }))
             }
         }
         #[automatically_derived]
+        #[allow(deprecated)]
         impl #krate::AsFieldValue for #ident {
             #[inline]
             fn as_field_value(&self) -> #krate::ObjectField<'_> {
                 #krate::ObjectField::Enum(match self { #into })
             }
         }
+        #[automatically_derived]
+        impl #meta::GraphQLType for #ident {
+            fn type_name() -> ::std::borrow::Cow<'static, str> {
+                ::std::borrow::Cow::Borrowed(#type_name)
+            }
+
+            fn register(__registry: &mut #meta::TypeRegistry) {
+                if !__registry.begin_type(#type_name) {
+                    return;
+                }
+                __registry.register_enum(
+                    #meta::EnumMeta::new(#type_name)
+                        #container_desc_call
+                        #container_dir_calls
+                        #value_meta_exprs
+                );
+            }
+        }
+        #[automatically_derived]
+        impl #meta::InputType for #ident {}
+        #[automatically_derived]
+        impl #meta::OutputType for #ident {}
         #tracking
     }
 }
 
+// ---------------------------------------------------------------------------
+// Scalar
+// ---------------------------------------------------------------------------
+
 /// `#[derive(Scalar)]`.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn scalar(item: TokenStream) -> TokenStream {
+    const FALLBACK_TRAITS: &[Trait] = &[
+        Trait::FromValue,
+        Trait::IntoValue,
+        Trait::AsFieldValue,
+        Trait::TakeFieldValue,
+        Trait::GraphQLType,
+        Trait::InputType,
+        Trait::OutputType,
+    ];
+    const CONTAINER_ALLOWED: &[&str] = &[
+        "name",
+        "schema",
+        "crate",
+        "serialize",
+        "parse",
+        "specified_by",
+        "inaccessible",
+        "tag",
+        "directive",
+    ];
+
     let mut errors = Errors::default();
     let s: ItemStruct = match syn::parse2::<Item>(item) {
         Ok(Item::Struct(s)) => s,
@@ -1078,19 +1773,62 @@ pub(crate) fn scalar(item: TokenStream) -> TokenStream {
             return wrong_item(
                 &other,
                 "`Scalar` can only be derived for newtype structs: `struct Sku(String);`",
-                &[Trait::FromValue, Trait::IntoValue],
+                FALLBACK_TRAITS,
             );
         }
         Err(e) => return e.to_compile_error(),
     };
     reject_generics(&s.generics, "Scalar", &mut errors);
-    let c = container(
-        "#[graphql] on a scalar",
-        &s.ident,
-        &s.attrs,
-        &["name", "schema", "crate", "serialize", "parse"],
-        &mut errors,
-    );
+
+    let mut name_override: Option<(String, Span)> = None;
+    let mut schema_source: Option<SchemaSource> = None;
+    let mut crate_override: Option<Type> = None;
+    let mut serialize: Option<(Expr, Span)> = None;
+    let mut parse: Option<(Expr, Span)> = None;
+    let mut directives = Directives::default();
+
+    for_each_graphql_attr(&s.attrs, &mut errors, |meta, errors| {
+        if meta.path.is_ident("name") {
+            let s: LitStr = meta.value()?.parse()?;
+            if !check_dup(name_override.is_some(), meta.path.span(), "name", errors) {
+                name_override = Some((s.value(), s.span()));
+            }
+        } else if meta.path.is_ident("schema") {
+            let parsed = parse_schema_attr(meta, errors);
+            if !check_dup(schema_source.is_some(), meta.path.span(), "schema", errors) {
+                schema_source = parsed;
+            }
+        } else if meta.path.is_ident("crate") {
+            let ty: Type = meta.value()?.parse()?;
+            if !check_dup(crate_override.is_some(), meta.path.span(), "crate", errors) {
+                crate_override = Some(ty);
+            }
+        } else if meta.path.is_ident("serialize") {
+            let expr: Expr = meta.value()?.parse()?;
+            if !check_dup(serialize.is_some(), meta.path.span(), "serialize", errors) {
+                serialize = Some((expr, meta.path.span()));
+            }
+        } else if meta.path.is_ident("parse") {
+            let expr: Expr = meta.value()?.parse()?;
+            if !check_dup(parse.is_some(), meta.path.span(), "parse", errors) {
+                parse = Some((expr, meta.path.span()));
+            }
+        } else if directives.try_parse_meta_masked(meta, DirectiveMask::SCALAR)? {
+            // handled
+        } else {
+            report_unknown_attr(meta, "#[graphql] on a scalar", CONTAINER_ALLOWED, errors);
+        }
+        Ok(())
+    });
+
+    let krate = crate_override
+        .as_ref()
+        .map_or(CratePath::Default, CratePath::Custom);
+    let (type_name, name_span) =
+        name_override.unwrap_or_else(|| (ident_name(&s.ident), s.ident.span()));
+    let container_desc = extract_doc_comment(&s.attrs);
+    let has_coercer_attr = serialize.is_some() || parse.is_some();
+
     let (inner_ty, construct) = match &s.fields {
         Fields::Unnamed(f) if f.unnamed.len() == 1 => (&f.unnamed[0].ty, None),
         Fields::Named(f) if f.named.len() == 1 => {
@@ -1106,40 +1844,44 @@ pub(crate) fn scalar(item: TokenStream) -> TokenStream {
                 },
                 "`Scalar` wraps exactly one value: `struct Sku(String);` converts through `String`",
             );
-            return finish_errors(&errors, scalar_fallback(&c, &s));
+            return finish_errors(&errors, scalar_fallback(krate, &s, has_coercer_attr));
         }
     };
-    let ser = c.args.expr("serialize");
-    let par = c.args.expr("parse");
-    match (ser, par) {
-        (Some(_), None) => errors.at(
-            c.args.get("serialize").expect("set").key.span(),
-            "`serialize` needs `parse` too (both or neither)",
-        ),
-        (None, Some(_)) => errors.at(
-            c.args.get("parse").expect("set").key.span(),
-            "`parse` needs `serialize` too (both or neither)",
-        ),
+
+    match (&serialize, &parse) {
+        (Some((_, span)), None) => {
+            errors.at(*span, "`serialize` needs `parse` too (both or neither)");
+        }
+        (None, Some((_, span))) => {
+            errors.at(*span, "`parse` needs `serialize` too (both or neither)");
+        }
         _ => {}
     }
-    let loaded = schema(&c, &mut errors);
+
+    let loaded = load_schema_source(schema_source, name_span, &mut errors);
     if let Some(schema) = &loaded.schema
-        && let Some(_) = sdl_type(schema, &c, Kind::Scalar, "Scalar", &mut errors)
-        && crate::sdl::SchemaIndex::is_builtin_scalar(&c.name)
-        && ser.is_some()
+        && sdl_type(
+            schema,
+            &type_name,
+            name_span,
+            Kind::Scalar,
+            "Scalar",
+            &mut errors,
+        )
+        .is_some()
+        && crate::sdl::SchemaIndex::is_builtin_scalar(&type_name)
+        && serialize.is_some()
     {
         errors.at(
-            c.name_span,
-            format!(
-                "`{}` is a built-in scalar; its coercion cannot be replaced",
-                c.name
-            ),
+            name_span,
+            format!("`{type_name}` is a built-in scalar; its coercion cannot be replaced"),
         );
     }
+
     if !errors.is_empty() {
-        return finish_errors(&errors, scalar_fallback(&c, &s));
+        return finish_errors(&errors, scalar_fallback(krate, &s, has_coercer_attr));
     }
-    let krate = c.krate();
+
     let ident = &s.ident;
     let access = lazy(|out| match construct {
         None => out.append(Literal::usize_unsuffixed(0)),
@@ -1163,12 +1905,11 @@ pub(crate) fn scalar(item: TokenStream) -> TokenStream {
         }
     });
     let register = lazy(|out| {
-        if let (Some(ser), Some(par)) = (ser, par) {
+        if let (Some((ser, _)), Some((par, _))) = (&serialize, &parse) {
             let vis = &s.vis;
-            let name = LitStr::new(&c.name, Span::call_site());
+            let name = LitStr::new(&type_name, Span::call_site());
             let doc = format!(
-                "Registers the `{}` scalar's coercion (`serialize` / `parse`) on a `ServerBuilder`: pass it to `ServerBuilder::register`.",
-                c.name
+                "Registers the `{type_name}` scalar's coercion (`serialize` / `parse`) on a `ServerBuilder`: pass it to `ServerBuilder::register`.",
             );
             out.extend(quote! {
                 #[automatically_derived]
@@ -1181,7 +1922,29 @@ pub(crate) fn scalar(item: TokenStream) -> TokenStream {
             });
         }
     });
+
+    let meta = MetaPath::ServerSchema(krate);
+    let register_coercer = if let (Some((ser, _)), Some((par, _))) = (&serialize, &parse) {
+        quote! {
+            __registry.add_registration(|__builder: #krate::ServerBuilder| {
+                __builder.scalar(#type_name, #ser, #par)
+            });
+        }
+    } else {
+        quote! {
+            __registry.add_registration(|__builder: #krate::ServerBuilder| {
+                __builder.scalar(
+                    #type_name,
+                    |__v: &#krate::Value| ::core::result::Result::<_, #krate::Error>::Ok(__v.clone()),
+                    |__v: &#krate::Value| ::core::result::Result::<_, #krate::Error>::Ok(__v.clone()),
+                )
+            });
+        }
+    };
+    let container_desc_call = lazy(|out| emit_opt_desc(container_desc.as_deref(), out));
+    let container_dir_calls = lazy(|out| directives.emit_calls(meta, out));
     let tracking = lazy(|out| loaded.emit_tracking(out));
+
     quote! {
         #[automatically_derived]
         impl #krate::FromValue for #ident {
@@ -1218,23 +1981,48 @@ pub(crate) fn scalar(item: TokenStream) -> TokenStream {
                 #krate::__private::Take1::new(&mut self.#access).__artemis_take()
             }
         }
+        #[automatically_derived]
+        impl #meta::GraphQLType for #ident {
+            fn type_name() -> ::std::borrow::Cow<'static, str> {
+                ::std::borrow::Cow::Borrowed(#type_name)
+            }
+
+            fn register(__registry: &mut #meta::TypeRegistry) {
+                if !__registry.begin_type(#type_name) {
+                    return;
+                }
+                __registry.register_scalar(
+                    #meta::ScalarMeta::new(#type_name)
+                        #container_desc_call
+                        #container_dir_calls
+                );
+                #register_coercer
+            }
+        }
+        #[automatically_derived]
+        impl #meta::InputType for #ident {}
+        #[automatically_derived]
+        impl #meta::OutputType for #ident {}
         #register
         #tracking
     }
 }
 
-/// The fallback of `#[derive(Scalar)]`: the two conversions, plus
+/// The fallback of `#[derive(Scalar)]`: the conversion & metadata traits, plus
 /// `register_scalar` when `serialize` or `parse` was given.
-fn scalar_fallback(c: &Container, s: &ItemStruct) -> TokenStream {
-    let krate = c.krate();
+fn scalar_fallback(krate: CratePath<'_>, s: &ItemStruct, has_coercer: bool) -> TokenStream {
+    const FALLBACK_TRAITS: &[Trait] = &[
+        Trait::FromValue,
+        Trait::IntoValue,
+        Trait::AsFieldValue,
+        Trait::TakeFieldValue,
+        Trait::GraphQLType,
+        Trait::InputType,
+        Trait::OutputType,
+    ];
     let ident = &s.ident;
-    let impls = fallback(
-        krate,
-        ident,
-        &s.generics,
-        &[Trait::FromValue, Trait::IntoValue],
-    );
-    if c.args.get("serialize").is_none() && c.args.get("parse").is_none() {
+    let impls = fallback(krate, ident, &s.generics, FALLBACK_TRAITS);
+    if !has_coercer {
         return impls;
     }
     let vis = &s.vis;
