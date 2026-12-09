@@ -9,22 +9,22 @@
 //! ```text
 //! Initial ──InitialWithPending──▶ Outstanding ──Payload──▶ Outstanding
 //!    │                                │
-//!    └──InitialComplete──▶ Draining ◀─┘ LastPayload
-//!                             │
-//!                             └──Taken──▶ Completed
+//!    └──InitialComplete──▶ Completed ◀┘ LastPayload
 //! any non-terminal ──Cancel──▶ Cancelled      any non-terminal ──Panic──▶ Failed
 //! ```
 //!
 //! - `Initial`: the initial result is executing; nothing was sent.
 //! - `Outstanding`: the initial payload was produced and deferred fragments
 //!   or streams are pending; their work executes while the consumer polls.
-//! - `Draining`: no work is left; the last payload (`hasNext: false`, or
-//!   the single complete result) is being handed over.
-//! - `Completed`: the last payload was taken; the stream ends. Terminal.
-//! - `Cancelled`: dropped or closed before completing; all pending work and
-//!   async item streams were dropped. Terminal.
-//! - `Failed`: a resolver or item stream panicked; the unwind dropped
-//!   everything and the stream is finished. Terminal.
+//! - `Completed`: no work is left, request lifecycle hooks ended
+//!   (`on_request_end`), and the final payload (`hasNext: false`, or the
+//!   single complete result) was handed over in the same poll; the stream
+//!   ends. Terminal.
+//! - `Cancelled`: dropped or closed before completing; all pending work,
+//!   async item streams and request hooks (`on_request_cancelled`) were
+//!   dropped. Terminal.
+//! - `Failed`: a resolver, item stream or `on_request_end` hook panicked;
+//!   the unwind dropped everything and the stream is finished. Terminal.
 //!
 //! **Each deferred fragment, deferred grouped field set and stream**
 //! ([`RecordPhase`]):
@@ -65,7 +65,6 @@
 pub(crate) enum PublisherPhase {
     Initial,
     Outstanding,
-    Draining,
     Completed,
     Cancelled,
     Failed,
@@ -76,18 +75,18 @@ pub(crate) enum PublisherPhase {
 pub(crate) enum PublisherEvent {
     /// The initial result is ready and announces pending work.
     InitialWithPending,
-    /// The initial result is ready and nothing is pending: it is the single,
-    /// complete result.
+    /// The initial result is ready and nothing is pending: request hooks ended
+    /// and the single, complete result is handed over synchronously.
     InitialComplete,
     /// A subsequent payload with `hasNext: true` is ready.
     Payload,
-    /// The last payload (`hasNext: false`) is ready.
+    /// The last payload (`hasNext: false`) is ready: request hooks ended and
+    /// the final payload is handed over synchronously.
     LastPayload,
-    /// The consumer took the last payload.
-    Taken,
     /// The consumer dropped or closed the stream.
     Cancel,
-    /// A resolver or item stream panicked while the stream was polled.
+    /// A resolver, item stream, or `on_request_end` hook panicked while the
+    /// stream was polled (or the stream was dropped during an unwind).
     Panic,
 }
 
@@ -100,11 +99,10 @@ pub(crate) const fn publisher_transition(
     use PublisherPhase as P;
     Some(match (phase, event) {
         (P::Initial, E::InitialWithPending) | (P::Outstanding, E::Payload) => P::Outstanding,
-        (P::Initial, E::InitialComplete) | (P::Outstanding, E::LastPayload) => P::Draining,
-        (P::Draining, E::Taken) => P::Completed,
-        (P::Initial | P::Outstanding | P::Draining, E::Cancel) => P::Cancelled,
-        (P::Initial | P::Outstanding | P::Draining, E::Panic) => P::Failed,
-        (P::Completed | P::Cancelled | P::Failed, E::Cancel) => phase,
+        (P::Initial, E::InitialComplete) | (P::Outstanding, E::LastPayload) => P::Completed,
+        (P::Initial | P::Outstanding, E::Cancel) => P::Cancelled,
+        (P::Initial | P::Outstanding, E::Panic) => P::Failed,
+        (P::Completed | P::Cancelled | P::Failed, E::Cancel | E::Panic) => phase,
         _ => return None,
     })
 }
@@ -167,5 +165,109 @@ impl RecordPhase {
     /// or it failed and still has to be announced and completed.
     pub(crate) const fn owes_output(self) -> bool {
         self.is_live() || matches!(self, Self::Failed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Pins every `(PublisherPhase, PublisherEvent)` cell of
+    /// `publisher_transition` against `PT(p, e)` in `spec/Publisher.tla`.
+    #[test]
+    fn publisher_table_is_pinned() {
+        use PublisherEvent as E;
+        use PublisherPhase as P;
+
+        let phases = [
+            P::Initial,
+            P::Outstanding,
+            P::Completed,
+            P::Cancelled,
+            P::Failed,
+        ];
+        let events = [
+            E::InitialWithPending,
+            E::InitialComplete,
+            E::Payload,
+            E::LastPayload,
+            E::Cancel,
+            E::Panic,
+        ];
+
+        let expected = |p: P, e: E| -> Option<P> {
+            match (p, e) {
+                (P::Initial, E::InitialWithPending) | (P::Outstanding, E::Payload) => {
+                    Some(P::Outstanding)
+                }
+                (P::Initial, E::InitialComplete) | (P::Outstanding, E::LastPayload) => {
+                    Some(P::Completed)
+                }
+                (P::Initial | P::Outstanding, E::Cancel) => Some(P::Cancelled),
+                (P::Initial | P::Outstanding, E::Panic) => Some(P::Failed),
+                (P::Completed | P::Cancelled | P::Failed, E::Cancel | E::Panic) => Some(p),
+                _ => None,
+            }
+        };
+
+        let mut checked = 0usize;
+        for &p in &phases {
+            for &e in &events {
+                assert_eq!(
+                    publisher_transition(p, e),
+                    expected(p, e),
+                    "mismatch for ({p:?}, {e:?})"
+                );
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 30);
+    }
+
+    /// Pins every `(RecordPhase, RecordEvent)` cell of `record_transition`
+    /// against `RT(p, e)` (`Fixes = TRUE`) in `spec/Publisher.tla`.
+    #[test]
+    fn record_table_is_pinned() {
+        use RecordEvent as E;
+        use RecordPhase as P;
+
+        let phases = [
+            P::Pending,
+            P::Executing,
+            P::Settled,
+            P::Delivered,
+            P::Errored,
+            P::Cancelled,
+            P::Failed,
+        ];
+        let events = [E::Release, E::Settle, E::Deliver, E::Fail, E::Cancel];
+
+        let expected = |p: P, e: E| -> Option<P> {
+            match (p, e) {
+                (P::Pending, E::Release) => Some(P::Executing),
+                (P::Executing, E::Settle) => Some(P::Settled),
+                (P::Executing | P::Settled, E::Deliver) => Some(P::Delivered),
+                (P::Executing, E::Fail) | (P::Failed, E::Release) => Some(P::Errored),
+                (P::Pending, E::Fail) => Some(P::Failed),
+                (P::Pending | P::Executing | P::Settled | P::Failed, E::Cancel) => {
+                    Some(P::Cancelled)
+                }
+                (P::Delivered | P::Errored | P::Cancelled, E::Cancel) => Some(p),
+                _ => None,
+            }
+        };
+
+        let mut checked = 0usize;
+        for &p in &phases {
+            for &e in &events {
+                assert_eq!(
+                    record_transition(p, e),
+                    expected(p, e),
+                    "mismatch for ({p:?}, {e:?})"
+                );
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 35);
     }
 }

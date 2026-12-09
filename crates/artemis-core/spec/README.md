@@ -119,20 +119,56 @@ This directory holds TLA+ specifications for the explicit state machines in
   the running units' completions first, then the started ones in order,
   and an inline unit never enters `running`. That is the model's
   `StartAndPoll` (`ProbeFinishedWhenStarted` shows it happens).
-  `Emitter::emit_with` changes the publisher phase and hands the payload
-  over under one lock: the model now carries the phase, `PT(p, e)` is
-  `publisher_transition`, pinned row by row by
-  `lifecycle::tests::publisher_table_is_pinned`, and `PhaseAgrees` checks
-  it against the loop (Draining once the last payload is out, Completed
-  once taken, Cancelled once dropped). The dense fragment table
+  `Emitter::emit_with` changes the publisher phase and hands non-terminal
+  (`hasNext: true`) payloads over under one lock (suspending on `YieldOnce`),
+  while terminal payloads (`InitialComplete`, `LastPayload`) return from
+  `publish`, close `OwnedRequestHooks` (`on_request_end`), and transition
+  directly to `Completed` via `Emitter::finish_with` without `YieldOnce`
+  (removing the `Draining` phase and `Taken` event): `IncrementalStream::poll_next`
+  completes the publisher future and yields the terminal payload in the same
+  poll, so dropping the stream right after `hasNext: false` (or an
+  `InitialComplete` single payload) never fires `on_request_cancelled` or
+  transitions to `Cancelled`. `PT(p, e)` is `publisher_transition`, pinned
+  row by row across all 30 `(PublisherPhase, PublisherEvent)` pairs by
+  `incremental::lifecycle::tests::publisher_table_is_pinned` (alongside
+  `record_table_is_pinned` across all 35 `(RecordPhase, RecordEvent)` pairs);
+  `PhaseAgrees`, `HookAgrees`, and `NoCancelAfterLastPayload` check the phase
+  and `OwnedRequestHooks` against the loop (including a 7th `"single"`
+  scenario for `InitialComplete` and `DropAfterDone` for dropping without
+  polling `None`). The dense fragment table
   (`Vec<Option<Fragment>>` by discovery key, filled out of key order when
   a unit that recorded a fragment finishes after a later one) is keyed by
   name in the model and pinned by `tests/incremental_equivalence.rs`
-  `fragments_recorded_out_of_key_order`. 89,694 distinct states with
-  `MaxBatches = 2` (items per stream; 59,769 before the phase and the
-  inline flag), all 12 probes reached.
-  [`asis/PublisherAsIs.cfg`](asis/PublisherAsIs.cfg) runs the same module
-  with `Fixes = FALSE` (PR #39's code); 89,366 states (59,554 before PR #43 added the phase). It violates:
+  `fragments_recorded_out_of_key_order`. 77,092 distinct states (depth 55)
+  with `MaxBatches = 2` (items per stream; 89,694 before `Draining` was
+  removed), all 15 probes reached.
+  [`asis/PublisherHooksAsIs.tla`](asis/PublisherHooksAsIs.tla) (44 distinct
+  states, depth 7) models the old `Draining` + `YieldOnce` handoff coupled
+  with `OwnedRequestHooks` and panics, kept as evidence. It violates:
+  - `NoCancelAfterLastPayload`, `HooksEndedWhenLastReceived`, and
+    `CompletedPhaseAfterLastPayload` (PH-1): both `InitialComplete` and
+    `LastPayload` transitioned `phase` to `Draining` and suspended on
+    `YieldOnce(false)` before `out.transition(Taken)` and
+    `owned_hooks.finish(None)`. A consumer stopping on `hasNext: false` /
+    `payload.is_last()` and dropping `ResponseStream` without polling again
+    for `None` dropped the live `publisher` future, firing
+    `on_request_cancelled` instead of `on_request_end` and transitioning
+    `Draining --Cancel--> Cancelled`. Reproduced by
+    `tests/incremental_states.rs::dropping_stream_after_initial_complete_runs_on_request_end`,
+    `dropping_stream_after_last_payload_runs_on_request_end`, and
+    `early_drop_cancels_and_extra_poll_after_last_payload_is_none`.
+  - `PanicEndsFailed` (PH-2): `out.transition(Taken)` moved `phase` to
+    `Completed` before `owned_hooks.finish(None)`, so a panic inside
+    `on_request_end` left `phase = Completed` instead of `Failed` (masking
+    `ProbePanicInRequestEnd`).
+  Fixed: `publish` returns `FinalPayload::{InitialComplete, LastPayload}`,
+  `response_stream` closes `owned_hooks.finish(None)` before calling
+  `out.finish_with(final_payload)` (which transitions directly to `Completed`
+  without `YieldOnce`), and `IncrementalStream::drop` updates `shared.phase`
+  (with `Completed | Cancelled | Failed` absorbing both `Cancel` and `Panic`)
+  before dropping `self.publisher`.
+  [`asis/PublisherAsIs.cfg`](asis/PublisherAsIs.cfg) runs `Publisher.tla`
+  with `Fixes = FALSE` (PR #39's graph logic). It violates:
   - `NoPanic` (I-1): a fragment failing in the poll that released it
     cancelled one of its grouped field sets after the loop had queued it to
     start; `task_future` panicked on the missing record. Reproduced by
@@ -616,12 +652,13 @@ done
 ```
 
 or, with `npx` alone, `npx --yes tla@0.0.11 -config "$PWD/crates/artemis-core/spec/Publisher.cfg" crates/artemis-core/spec/Publisher.tla`
-(stops at the first violation). Expected: `Publisher.cfg` and
-`IncrementalDispatch.cfg` pass with every probe reached;
-`PublisherAsIs.cfg` violates `NoPanic`, `EveryAnnouncedCompletes`,
+(stops at the first violation). Expected: `Publisher.cfg` and `IncrementalDispatch.cfg` pass with every probe
+reached; `PublisherAsIs.cfg` violates `NoPanic`, `EveryAnnouncedCompletes`,
 `NoDataAfterCompleted`, `ParentFirst` and `FailureReported` (and leaves
 `ProbeNestedAnnouncedLater` unreached); `IncrementalDispatchAsIs.cfg`
-violates `DeferredLoadResolves`.
+violates `DeferredLoadResolves`; `asis/PublisherHooksAsIs.tla` violates
+`HooksEndedWhenLastReceived`, `NoCancelAfterLastPayload`, and
+`PanicEndsFailed` (masking `ProbePanicInRequestEnd`).
 
 The models added for PRs #50 to #59 run the same way:
 
@@ -760,10 +797,14 @@ Any other name in the list is a bug in the code or in the model; drop the
   event is added, the source starts being polled while an event executes,
   the compiled plan stops completing an event within one poll, or
   `DispatchDriver` changes (rerun `DispatchDriver.tla` too).
-- anything in `src/incremental/publisher.rs` or `record_transition` /
+- anything in `src/incremental/publisher.rs`, `src/incremental/mod.rs`
+  (`response_stream` / `OwnedRequestHooks` close order), or
+  `publisher_transition` / `PublisherPhase` / `record_transition` /
   `RecordPhase` in `src/incremental/lifecycle.rs` changes (rerun
-  `Publisher.tla`), the executor starts recording fragments, groups or
-  streams in a different order (`Disc` in the model), or the loop's
+  `Publisher.tla`, `HookClose.tla`,
+  `incremental::lifecycle::tests::publisher_table_is_pinned`, and
+  `tests/incremental_states.rs`), the executor starts recording fragments,
+  groups or streams in a different order (`Disc` in the model), or the loop's
   dispatch (`drive`, the top-of-loop wave) changes (rerun
   `IncrementalDispatch.tla`);
 - `close_transition`, `close_hooks`, `close_request_hooks` or any hook
@@ -854,8 +895,11 @@ Any other name in the list is a bug in the code or in the model; drop the
 - `Publisher.tla` abstracts execution: a unit finishes, fails (null
   bubbling to its fragments' roots) or is cancelled, without modelling the
   fields inside it; each stream item is one batch (`MaxBatches = 2`, also
-  checked with 3); the six query shapes are chosen to exercise nested,
-  shared, streamed and orphaned records, not every document. Dataloader
+  checked with 3); the seven query shapes are chosen to exercise single-payload
+  `InitialComplete`, nested, shared, streamed and orphaned records, not every
+  document. Panics in resolvers or `on_request_end` are modelled in
+  `HookClose.tla` and `asis/PublisherHooksAsIs.tla` (and covered by
+  `tests/incremental_states.rs` and `tests/hook_states.rs`). Dataloader
   waves are `IncrementalDispatch.tla`'s, which models one deferred unit
   and one stream (one load each).
 - `HookClose.tla` closes one guard with three hooks; nesting (request
