@@ -5,7 +5,7 @@ use std::fmt;
 
 use artemis_parser as ast;
 
-use crate::error::{ErrorLocation, FieldError, GraphQLError};
+use crate::error::{FieldError, GraphQLError, SourceLocation};
 use crate::map::OrderedMap;
 use crate::types::{InputValueDef, ScalarType, Schema, TypeDef, TypeRef, is_builtin_scalar};
 use crate::value::Value;
@@ -22,7 +22,7 @@ pub fn coerce_variable_values(
     let mut errors = Vec::new();
 
     for var_def in &operation.variable_definitions {
-        let var_name = var_def.variable.as_str();
+        let var_name = var_def.name.as_str();
         let var_type = TypeRef::from_ast(&var_def.ty);
 
         if !schema.is_input_type(&var_type) {
@@ -132,7 +132,7 @@ pub fn coerce_argument_values(
 
     for (arg_name, arg_def) in arg_defs {
         let arg_node = arg_nodes.iter().find(|a| a.name.as_str() == arg_name);
-        let location = |span: ast::Span| source.map(|s| ErrorLocation::from_span(s, span));
+        let location = |span: ast::Span| source.map(|s| SourceLocation::from_span(s, span));
 
         match arg_node {
             None => {

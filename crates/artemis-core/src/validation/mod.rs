@@ -23,7 +23,7 @@ pub fn validate(schema: &Schema, document: &ast::Document) -> Vec<GraphQLError> 
 }
 
 /// Validate an executable GraphQL [`ast::Document`] against a [`Schema`],
-/// attaching 1-based line/column [`crate::ErrorLocation`]s computed from `source`.
+/// attaching 1-based line/column [`crate::SourceLocation`]s computed from `source`.
 pub fn validate_with_source(
     schema: &Schema,
     document: &ast::Document,
@@ -629,7 +629,7 @@ fn walk_selection_set_fused<'a>(
                     );
                     *saw_incremental |= has_incremental_directive(&spread.directives);
                 }
-                let sname = spread.fragment_name.as_str();
+                let sname = spread.name.as_str();
                 if let Some((frag_idx, entry)) = fragments.get_full(sname) {
                     spreads.push((frag_idx, spread));
                     if let (Some(p), Some(frag_ty)) = (spread_parent, entry.composite_type)
@@ -645,10 +645,7 @@ fn walk_selection_set_fused<'a>(
                         ));
                     }
                 } else {
-                    errors.push((
-                        format!("Unknown fragment \"{sname}\"."),
-                        spread.fragment_name.span,
-                    ));
+                    errors.push((format!("Unknown fragment \"{sname}\"."), spread.name.span));
                 }
             }
         }

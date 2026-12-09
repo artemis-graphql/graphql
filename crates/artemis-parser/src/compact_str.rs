@@ -30,15 +30,6 @@ pub struct CompactStr(Repr);
 const _: () = assert!(std::mem::size_of::<CompactStr>() == std::mem::size_of::<String>());
 
 impl CompactStr {
-    /// Create an empty [`CompactStr`] with zero heap allocation.
-    #[inline]
-    pub const fn empty() -> Self {
-        Self(Repr::Inline {
-            len: 0,
-            buf: [0u8; INLINE_CAP],
-        })
-    }
-
     /// Create a [`CompactStr`] from a `&str`, storing strings up to 22 bytes
     /// inline without heap allocation.
     #[inline]
@@ -191,7 +182,10 @@ fn copy_short(dst: &mut [u8; INLINE_CAP], src: &[u8]) {
 impl Default for CompactStr {
     #[inline]
     fn default() -> Self {
-        Self::empty()
+        Self(Repr::Inline {
+            len: 0,
+            buf: [0u8; INLINE_CAP],
+        })
     }
 }
 

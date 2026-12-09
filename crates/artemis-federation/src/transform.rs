@@ -243,7 +243,7 @@ pub fn transform(docs: Vec<ast::Document>) -> Result<TransformedSubgraph, Federa
                 }) => {
                     for root in root_operation_types {
                         if root.operation_type == ast::OperationType::Query {
-                            query_type = Some(root.named_type.as_str());
+                            query_type = Some(root.type_name.as_str());
                         }
                     }
                 }
@@ -430,7 +430,7 @@ fn push_subgraph_definitions_ast(
         ast::ObjectTypeDefinition {
             description: None,
             name: name("_Service"),
-            implements: Vec::new(),
+            interfaces: Vec::new(),
             directives: Vec::new(),
             fields: vec![ast::FieldDefinition {
                 description: None,
@@ -476,7 +476,7 @@ fn push_subgraph_definitions_ast(
         out.push(ast::Definition::TypeExtension(ast::TypeExtension::Object(
             ast::ObjectTypeExtension {
                 name: name(&metadata.query_type),
-                implements: Vec::new(),
+                interfaces: Vec::new(),
                 directives: Vec::new(),
                 fields: query_fields,
                 span: SPAN,
@@ -487,7 +487,7 @@ fn push_subgraph_definitions_ast(
             ast::ObjectTypeDefinition {
                 description: None,
                 name: name(&metadata.query_type),
-                implements: Vec::new(),
+                interfaces: Vec::new(),
                 directives: Vec::new(),
                 fields: query_fields,
                 span: SPAN,
@@ -572,7 +572,7 @@ fn promote_extension(ext: ast::TypeExtension) -> ast::TypeDefinition {
         ast::TypeExtension::Object(e) => ast::TypeDefinition::Object(ast::ObjectTypeDefinition {
             description: None,
             name: e.name,
-            implements: e.implements,
+            interfaces: e.interfaces,
             directives: e.directives,
             fields: e.fields,
             span: e.span,
@@ -581,7 +581,7 @@ fn promote_extension(ext: ast::TypeExtension) -> ast::TypeDefinition {
             ast::TypeDefinition::Interface(ast::InterfaceTypeDefinition {
                 description: None,
                 name: e.name,
-                implements: e.implements,
+                interfaces: e.interfaces,
                 directives: e.directives,
                 fields: e.fields,
                 span: e.span,

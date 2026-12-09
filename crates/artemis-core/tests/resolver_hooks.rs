@@ -4,8 +4,8 @@
 //! [`SchemaBuilder::add_ast_owned`].
 
 use artemis_core::{
-    ErrorLocation, ErrorSink, ExecutionRequest, FieldError, FieldResolver, GraphQLError,
-    PathSegment, ResolveContext, ResolveFuture, SchemaBuilder, Value, execute,
+    ErrorSink, ExecutionRequest, FieldError, FieldResolver, GraphQLError, PathSegment,
+    ResolveContext, ResolveFuture, SchemaBuilder, SourceLocation, Value, execute,
 };
 
 fn block_on<F: std::future::Future>(fut: F) -> F::Output {
@@ -52,7 +52,7 @@ fn add_error_at_reports_item_errors_with_path_and_location() {
             PathSegment::Index(1)
         ]
     );
-    assert_eq!(err.locations, vec![ErrorLocation { line: 2, column: 3 }]);
+    assert_eq!(err.locations, vec![SourceLocation { line: 2, column: 3 }]);
     assert_eq!(err.extensions.get("code"), Some(&Value::from("BOOM")));
 }
 
@@ -94,7 +94,7 @@ fn error_sink_collects_in_order() {
     assert_eq!(errors[1].message, "second");
     assert_eq!(
         errors[1].locations,
-        vec![ErrorLocation { line: 1, column: 3 }]
+        vec![SourceLocation { line: 1, column: 3 }]
     );
 }
 

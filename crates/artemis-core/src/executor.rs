@@ -16,7 +16,7 @@ use crate::coerce::{
     serialize_leaf_value_owned,
 };
 use crate::dispatch::{BatchDispatcher, DispatchDriver, JoinAll};
-use crate::error::{ErrorLocation, ErrorSink, GraphQLError, PathSegment};
+use crate::error::{ErrorSink, GraphQLError, PathSegment, SourceLocation};
 use crate::incremental::{IncrementalParts, ListStreamResolver};
 use crate::instrumentation::{
     DeferredFieldEnds, DynExecuteBase, DynFieldBase, ExecuteContext, ExecuteControl,
@@ -2085,8 +2085,8 @@ impl<'a> ExecCtx<'a> {
         self.errors.push(err);
     }
 
-    pub(crate) fn location(&self, span: ast::Span) -> Option<ErrorLocation> {
-        self.source.map(|s| ErrorLocation::from_span(s, span))
+    pub(crate) fn location(&self, span: ast::Span) -> Option<SourceLocation> {
+        self.source.map(|s| SourceLocation::from_span(s, span))
     }
 
     #[inline]
@@ -3616,7 +3616,7 @@ fn collect_fields_inner<'a, S: std::hash::BuildHasher>(
                     if !should_include_directives(schema, variables, source, &spread.directives) {
                         continue;
                     }
-                    let fname = spread.fragment_name.as_str();
+                    let fname = spread.name.as_str();
                     if !visited_frags.insert(fname) {
                         continue;
                     }
@@ -3963,7 +3963,7 @@ fn collect_compiled_fields_inner<'a>(
                     ) {
                         continue;
                     }
-                    let fname = spread.fragment_name.as_str();
+                    let fname = spread.name.as_str();
                     if !visited_frags.insert(fname) {
                         continue;
                     }
@@ -4421,7 +4421,7 @@ fn execute_selection_set_step<'a>(
         if ss.selections.len() == 1
             && let ast::Selection::FragmentSpread(spread) = &ss.selections[0]
             && spread.directives.is_empty()
-            && let Some(&frag) = ctx.fragments.get(spread.fragment_name.as_str())
+            && let Some(&frag) = ctx.fragments.get(spread.name.as_str())
             && does_fragment_type_apply(ctx.schema, object_type, frag.type_condition.as_str())
         {
             ss = &frag.selection_set;
@@ -7193,7 +7193,7 @@ impl<'b, 'a: 'b> DynFieldBase<'b> for WrappedFieldBase<'a> {
 /// borrows) so they can run as soon as the field's resolver completes.
 struct PendingFieldEnd<'a> {
     ends: DeferredFieldEnds,
-    location: Option<ErrorLocation>,
+    location: Option<SourceLocation>,
     field_def: &'a FieldDef,
     response_name: &'a str,
     has_custom_resolver: bool,
@@ -7207,7 +7207,7 @@ struct WrappedFieldEntry<'a> {
     named_return_type: Option<&'a TypeDef>,
     leaf_kind: LeafKind<'a>,
     child_selection: Option<Arc<CompiledSelection<'a>>>,
-    location: Option<ErrorLocation>,
+    location: Option<SourceLocation>,
     base: WrappedFieldBase<'a>,
 }
 
@@ -7609,7 +7609,7 @@ struct WrappedFieldTemplate<'a> {
     named_return_type: Option<&'a TypeDef>,
     leaf_kind: LeafKind<'a>,
     child_selection: Option<Arc<CompiledSelection<'a>>>,
-    location: Option<ErrorLocation>,
+    location: Option<SourceLocation>,
     is_introspection: bool,
     resolver: Option<&'a Arc<dyn FieldResolver>>,
 }
@@ -8133,7 +8133,7 @@ fn complete_wrapped_field_result<'a>(
     named_return_type: Option<&'a TypeDef>,
     leaf_kind: LeafKind<'a>,
     precompiled_children: Option<&CompiledSelection<'a>>,
-    location: Option<ErrorLocation>,
+    location: Option<SourceLocation>,
     path: &mut ExecPath<'_, '_, 'a>,
     local: &LocalContext,
     resolved: Result<ResolvedValue, crate::error::FieldError>,
@@ -11042,7 +11042,7 @@ impl<'a> CompiledItemPlan<'a> {
                     ))
                     .with_path(make_path(abs_idx));
                     if let Some(src) = source {
-                        err = err.with_location(crate::error::ErrorLocation::from_span(src, span));
+                        err = err.with_location(crate::error::SourceLocation::from_span(src, span));
                     }
                     errors.push(err);
                     first_failed.get_or_insert(i);
@@ -11052,7 +11052,7 @@ impl<'a> CompiledItemPlan<'a> {
             match serialize_leaf_value_owned(type_def, item) {
                 Ok(val) => *slot = val,
                 Err(err) => {
-                    let loc = source.map(|src| crate::error::ErrorLocation::from_span(src, span));
+                    let loc = source.map(|src| crate::error::SourceLocation::from_span(src, span));
                     errors.push(err.into_graphql_error(loc, make_path(abs_idx)));
                     if *item_non_null {
                         first_failed.get_or_insert(i);

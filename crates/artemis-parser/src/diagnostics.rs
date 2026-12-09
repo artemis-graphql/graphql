@@ -10,7 +10,7 @@
 //! | Collecting | keep; Collecting, or Saturated if it fills it |
 //! | Saturated  | drop; Saturated                               |
 //!
-//! An error is *built* (message plus [`crate::Location`], which scans the
+//! An error is *built* (message plus [`crate::SourceLocation`], which scans the
 //! source up to the error) only when the table keeps it, so a document full of
 //! errors costs the same as one with `max_errors` errors. The cap is at least
 //! one: the first error is always kept, so a failed parse (including a token-

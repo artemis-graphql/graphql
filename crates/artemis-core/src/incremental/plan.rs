@@ -361,7 +361,7 @@ fn analyse_iter<'d, S: std::hash::BuildHasher>(
                 }
                 ast::Selection::FragmentSpread(spread) => {
                     top.any |= active_defer(&spread.directives, variables).is_some();
-                    let name = spread.fragment_name.as_str();
+                    let name = spread.name.as_str();
                     if let Some(&known) = memo.get(name) {
                         top.any |= known;
                     } else if let Some(&frag) = fragments.get(name) {
@@ -613,7 +613,7 @@ impl<'a> Collector<'a> {
                         ) {
                             continue;
                         }
-                        let name = spread.fragment_name.as_str();
+                        let name = spread.name.as_str();
                         let Some(&frag) = env.fragments.get(name) else {
                             continue;
                         };

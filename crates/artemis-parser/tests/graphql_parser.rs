@@ -7,10 +7,11 @@
 //! - `src/__testUtils__/kitchenSinkSDL.ts`
 
 use artemis_parser::{
-    Definition, DirectiveLocationKind, ErrorKind, Location, OperationType, ParseOptions,
-    SchemaCoordinate, Selection, Span, Type, TypeDefinition, TypeExtension, ValueKind, parse,
-    parse_const_value, parse_schema_coordinate, parse_type, parse_value, parse_value_with_options,
-    parse_with_options, print_document, print_document_compact, print_schema_coordinate,
+    Definition, DirectiveLocationKind, OperationType, ParseErrorKind, ParseOptions,
+    SchemaCoordinate, Selection, SourceLocation, Span, Type, TypeDefinition, TypeExtension,
+    ValueKind, parse, parse_const_value, parse_schema_coordinate, parse_type, parse_value,
+    parse_value_with_options, parse_with_options, print_document, print_document_compact,
+    print_schema_coordinate,
 };
 
 /// Verbatim `kitchenSinkQuery` from `graphql/graphql-js`.
@@ -267,13 +268,13 @@ extend schema @onSchema {
 
 #[test]
 #[allow(clippy::too_many_lines)]
-fn graphql_js_parser_limits_source_tokens_and_comments() {
+fn parser_limits_source_tokens_and_comments() {
     let source = "{ foo }";
     assert!(
         parse_with_options(
             source,
             ParseOptions {
-                max_source_length: Some(source.len()),
+                max_source_bytes: Some(source.len()),
                 ..ParseOptions::default()
             }
         )
@@ -283,28 +284,31 @@ fn graphql_js_parser_limits_source_tokens_and_comments() {
     let too_long = parse_with_options(
         "{ foo } ",
         ParseOptions {
-            max_source_length: Some(source.len()),
+            max_source_bytes: Some(source.len()),
             ..ParseOptions::default()
         },
     );
-    assert_eq!(too_long.errors[0].kind, ErrorKind::DocumentTooLarge);
-    assert_eq!(too_long.errors[0].location, Location::new(1, 8));
+    assert_eq!(too_long.errors[0].kind, ParseErrorKind::SourceLimitExceeded);
+    assert_eq!(too_long.errors[0].location, SourceLocation::new(1, 8));
 
     let zero_limit = parse_with_options(
         "~",
         ParseOptions {
-            max_source_length: Some(0),
+            max_source_bytes: Some(0),
             ..ParseOptions::default()
         },
     );
-    assert_eq!(zero_limit.errors[0].kind, ErrorKind::DocumentTooLarge);
+    assert_eq!(
+        zero_limit.errors[0].kind,
+        ParseErrorKind::SourceLimitExceeded
+    );
 
     let unicode_val = "\"\u{1F600}\"";
     assert!(
         parse_value_with_options(
             unicode_val,
             ParseOptions {
-                max_source_length: Some(unicode_val.len()),
+                max_source_bytes: Some(unicode_val.len()),
                 ..ParseOptions::default()
             }
         )
@@ -314,7 +318,7 @@ fn graphql_js_parser_limits_source_tokens_and_comments() {
         parse_value_with_options(
             unicode_val,
             ParseOptions {
-                max_source_length: Some(unicode_val.len() - 1),
+                max_source_bytes: Some(unicode_val.len() - 1),
                 ..ParseOptions::default()
             }
         )
@@ -347,7 +351,7 @@ fn graphql_js_parser_limits_source_tokens_and_comments() {
         over_tokens
             .errors
             .iter()
-            .any(|e| e.kind == ErrorKind::TokenLimitExceeded)
+            .any(|e| e.kind == ParseErrorKind::TokenLimitExceeded)
     );
 
     assert!(
@@ -370,7 +374,7 @@ fn graphql_js_parser_limits_source_tokens_and_comments() {
         )
         .errors
         .iter()
-        .any(|e| e.kind == ErrorKind::TokenLimitExceeded)
+        .any(|e| e.kind == ParseErrorKind::TokenLimitExceeded)
     );
 
     // Comment limits (including lookahead and trailing comments).
@@ -395,7 +399,7 @@ fn graphql_js_parser_limits_source_tokens_and_comments() {
         )
         .errors
         .iter()
-        .any(|e| e.kind == ErrorKind::CommentLimitExceeded)
+        .any(|e| e.kind == ParseErrorKind::CommentLimitExceeded)
     );
 
     assert!(
@@ -430,7 +434,7 @@ fn graphql_js_parser_limits_source_tokens_and_comments() {
         )
         .errors
         .iter()
-        .any(|e| e.kind == ErrorKind::CommentLimitExceeded)
+        .any(|e| e.kind == ParseErrorKind::CommentLimitExceeded)
     );
 
     let lookahead_comments = "\"description\" # before\ntype Query { foo: Int } # after";
@@ -454,32 +458,32 @@ fn graphql_js_parser_limits_source_tokens_and_comments() {
         )
         .errors
         .iter()
-        .any(|e| e.kind == ErrorKind::CommentLimitExceeded)
+        .any(|e| e.kind == ParseErrorKind::CommentLimitExceeded)
     );
 }
 
 #[test]
-fn graphql_js_parser_useful_errors_and_locations() {
+fn parser_useful_errors_and_locations() {
     let cases = [
-        ("{", Location::new(1, 2)),
+        ("{", SourceLocation::new(1, 2)),
         (
             "\n      { ...MissingOn }\n      fragment MissingOn Type\n    ",
-            Location::new(3, 26),
+            SourceLocation::new(3, 26),
         ),
-        ("{ field: {} }", Location::new(1, 10)),
-        ("notAnOperation Foo { field }", Location::new(1, 1)),
-        ("...", Location::new(1, 1)),
-        ("{ \"\"", Location::new(1, 3)),
-        ("query", Location::new(1, 6)),
+        ("{ field: {} }", SourceLocation::new(1, 10)),
+        ("notAnOperation Foo { field }", SourceLocation::new(1, 1)),
+        ("...", SourceLocation::new(1, 1)),
+        ("{ \"\"", SourceLocation::new(1, 3)),
+        ("query", SourceLocation::new(1, 6)),
         (
             "query Foo($x: Complex = { a: { b: [ $var ] } }) { field }",
-            Location::new(1, 37),
+            SourceLocation::new(1, 37),
         ),
-        ("fragment on on on { on }", Location::new(1, 10)),
-        ("{ ...on }", Location::new(1, 9)),
-        ("enum Test { VALID, true }", Location::new(1, 20)),
-        ("enum Test { VALID, false }", Location::new(1, 20)),
-        ("enum Test { VALID, null }", Location::new(1, 20)),
+        ("fragment on on on { on }", SourceLocation::new(1, 10)),
+        ("{ ...on }", SourceLocation::new(1, 9)),
+        ("enum Test { VALID, true }", SourceLocation::new(1, 20)),
+        ("enum Test { VALID, false }", SourceLocation::new(1, 20)),
+        ("enum Test { VALID, null }", SourceLocation::new(1, 20)),
     ];
 
     for (src, expected_loc) in cases {
@@ -494,7 +498,7 @@ fn graphql_js_parser_useful_errors_and_locations() {
 }
 
 #[test]
-fn graphql_js_parser_values_keywords_multibyte_and_operations() {
+fn parser_values_keywords_multibyte_and_operations() {
     assert!(parse("{ field(complex: { a: { b: [ $var ] } }) }").is_ok());
     assert!(parse("query Foo($x: Boolean = false @bar) { field }").is_ok());
 
@@ -541,7 +545,7 @@ fn graphql_js_parser_values_keywords_multibyte_and_operations() {
 }
 
 #[test]
-fn graphql_js_parser_empty_selection_sets_and_descriptions() {
+fn parser_empty_selection_sets_and_descriptions() {
     // Empty selection sets allowed by default (current draft / graphql-js v17+).
     let doc = parse("{ node { } }")
         .into_result()
@@ -577,7 +581,7 @@ fn graphql_js_parser_empty_selection_sets_and_descriptions() {
         },
     );
     assert!(strict.has_errors());
-    assert_eq!(strict.errors[0].location, Location::new(1, 10));
+    assert_eq!(strict.errors[0].location, SourceLocation::new(1, 10));
 
     // Operation, variable, and fragment descriptions.
     let described_src = "\"Operation description\"\nquery myQuery(\n  \"Variable a description\"\n  $a: Int,\n  \"\"\"Variable b\nmultiline description\"\"\"\n  $b: String\n) {\n  field(a: $a, b: $b)\n}";
@@ -629,7 +633,7 @@ fn graphql_js_parser_empty_selection_sets_and_descriptions() {
     // Shorthand query with description MUST fail!
     let bad_shorthand = parse("\"\"\"Invalid\"\"\"\n  { __typename }");
     assert!(bad_shorthand.has_errors());
-    assert_eq!(bad_shorthand.errors[0].kind, ErrorKind::InvalidSyntax);
+    assert_eq!(bad_shorthand.errors[0].kind, ParseErrorKind::InvalidSyntax);
 
     // Variable definition with description, default value, and directives.
     let var_full = parse("query (\n  \"desc\"\n  $foo: Int = 42 @dir\n) {\n  field(foo: $foo)\n}")
@@ -640,7 +644,7 @@ fn graphql_js_parser_empty_selection_sets_and_descriptions() {
     };
     let vd = &op.variable_definitions[0];
     assert_eq!(vd.description.as_ref().unwrap().value, "desc");
-    assert_eq!(vd.default_value.as_ref().unwrap().as_i32(), Some(42));
+    assert_eq!(vd.default_value.as_ref().unwrap().to_i32(), Some(42));
     assert_eq!(vd.directives[0].name.as_str(), "dir");
 
     // Fragment with description.
@@ -657,7 +661,7 @@ fn graphql_js_parser_empty_selection_sets_and_descriptions() {
 }
 
 #[test]
-fn graphql_js_parse_value_const_value_type_and_schema_coordinate() {
+fn parse_value_const_value_type_and_schema_coordinate() {
     assert_eq!(parse_value("null").unwrap().kind, ValueKind::Null);
     assert_eq!(parse_value("[123 \"abc\"]").unwrap().span, Span::new(0, 11));
     let block_list = parse_value("[ \"\"\"long\"\"\" \"short\" ]").unwrap();
@@ -671,21 +675,21 @@ fn graphql_js_parse_value_const_value_type_and_schema_coordinate() {
     assert!(parse_value("{ field: $var }").is_ok());
     assert_eq!(
         parse_value("$").unwrap_err()[0].location,
-        Location::new(1, 2)
+        SourceLocation::new(1, 2)
     );
     assert_eq!(
         parse_value(":").unwrap_err()[0].location,
-        Location::new(1, 1)
+        SourceLocation::new(1, 1)
     );
 
     assert!(parse_const_value("[123 \"abc\"]").is_ok());
     assert_eq!(
         parse_const_value("{ field: $var }").unwrap_err()[0].location,
-        Location::new(1, 10)
+        SourceLocation::new(1, 10)
     );
     assert_eq!(
         parse_const_value("$").unwrap_err()[0].location,
-        Location::new(1, 1)
+        SourceLocation::new(1, 1)
     );
 
     // parse_type
@@ -725,12 +729,12 @@ fn graphql_js_parse_value_const_value_type_and_schema_coordinate() {
     ));
 
     let invalid_coords = [
-        ("MyType.field.deep", Location::new(1, 13)),
-        ("MyType.field(arg: value)", Location::new(1, 18)),
-        ("@myDirective.field", Location::new(1, 13)),
-        ("# foo\nName", Location::new(1, 1)),
-        ("\nName", Location::new(1, 1)),
-        ("Name .field", Location::new(1, 5)),
+        ("MyType.field.deep", SourceLocation::new(1, 13)),
+        ("MyType.field(arg: value)", SourceLocation::new(1, 18)),
+        ("@myDirective.field", SourceLocation::new(1, 13)),
+        ("# foo\nName", SourceLocation::new(1, 1)),
+        ("\nName", SourceLocation::new(1, 1)),
+        ("Name .field", SourceLocation::new(1, 5)),
     ];
     for (s, expected_loc) in invalid_coords {
         let err = parse_schema_coordinate(s).expect_err(&format!("expected error for {s:?}"));
@@ -743,7 +747,7 @@ fn graphql_js_parse_value_const_value_type_and_schema_coordinate() {
 // =============================================================================
 
 #[test]
-fn graphql_js_schema_parser_definitions_and_extensions() {
+fn schema_parser_definitions_and_extensions() {
     // Simple type + exact byte spans
     let simple = "type Hello {\n  world: String\n}";
     let doc = parse(simple).into_result().unwrap();
@@ -769,7 +773,7 @@ fn graphql_js_schema_parser_definitions_and_extensions() {
     // Description followed by non-definition throws at Int "1"
     let bad_desc = parse("\"Description\" 1");
     assert!(bad_desc.has_errors());
-    assert_eq!(bad_desc.errors[0].location, Location::new(1, 15));
+    assert_eq!(bad_desc.errors[0].location, SourceLocation::new(1, 15));
 
     // Consecutive extensions without fields
     let consec_obj = "\n      extend type Hello implements Greeting\n\n      extend type Hello implements SecondGreeting\n    ";
@@ -813,7 +817,10 @@ fn graphql_js_schema_parser_definitions_and_extensions() {
     // Schema extension with invalid op type
     let bad_schema_ext = parse("extend schema { unknown: SomeType }");
     assert!(bad_schema_ext.has_errors());
-    assert_eq!(bad_schema_ext.errors[0].location, Location::new(1, 17));
+    assert_eq!(
+        bad_schema_ext.errors[0].location,
+        SourceLocation::new(1, 17)
+    );
 
     // Union pipe error cases
     for (src, col) in [
@@ -824,19 +831,23 @@ fn graphql_js_schema_parser_definitions_and_extensions() {
     ] {
         let out = parse(src);
         assert!(out.has_errors(), "expected error for {src:?}");
-        assert_eq!(out.errors[0].location, Location::new(1, col), "for {src:?}");
+        assert_eq!(
+            out.errors[0].location,
+            SourceLocation::new(1, col),
+            "for {src:?}"
+        );
     }
 
     // Input object with args must fail at '('
     let bad_input = "\n      input Hello {\n        world(foo: Int): String\n      }\n    ";
     let out = parse(bad_input);
     assert!(out.has_errors());
-    assert_eq!(out.errors[0].location, Location::new(3, 14));
+    assert_eq!(out.errors[0].location, SourceLocation::new(3, 14));
 
     // Directive with incorrect location
     let bad_dir = parse("directive @foo on FIELD | INCORRECT_LOCATION");
     assert!(bad_dir.has_errors());
-    assert_eq!(bad_dir.errors[0].location, Location::new(1, 27));
+    assert_eq!(bad_dir.errors[0].location, SourceLocation::new(1, 27));
 
     // Directive extension (`extend directive @foo @bar`)
     let dir_ext_doc = parse("extend directive @foo @bar").into_result().unwrap();
@@ -855,7 +866,7 @@ fn graphql_js_schema_parser_definitions_and_extensions() {
 // =============================================================================
 
 #[test]
-fn graphql_js_kitchen_sink_query_parses_and_roundtrips() {
+fn kitchen_sink_query_parses_and_roundtrips() {
     let doc = parse(GRAPHQL_JS_KITCHEN_SINK_QUERY)
         .into_result()
         .expect("official graphql-js kitchenSinkQuery must parse with zero errors");
@@ -902,7 +913,7 @@ fn graphql_js_kitchen_sink_query_parses_and_roundtrips() {
 }
 
 #[test]
-fn graphql_js_kitchen_sink_sdl_parses_and_roundtrips() {
+fn kitchen_sink_sdl_parses_and_roundtrips() {
     let doc = parse(GRAPHQL_JS_KITCHEN_SINK_SDL)
         .into_result()
         .expect("official graphql-js kitchenSinkSDL must parse with zero errors");
@@ -962,7 +973,7 @@ fn graphql_js_kitchen_sink_sdl_parses_and_roundtrips() {
 }
 
 #[test]
-fn graphql_js_printer_empty_selection_sets() {
+fn printer_empty_selection_sets() {
     let ast = parse("{ foo { } bar { ... on Baz { } } }")
         .into_result()
         .unwrap();

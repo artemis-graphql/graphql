@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use artemis_parser as ast;
 
-use crate::error::{ErrorLocation, GraphQLError, PathSegment};
+use crate::error::{GraphQLError, PathSegment, SourceLocation};
 use crate::executor::{ExecutionRequest, ExecutionResponse};
 use crate::local_context::{LocalContext, ResolvedValue};
 use crate::map::OrderedMap;
@@ -1896,7 +1896,7 @@ pub struct NextField<'a> {
     index: usize,
     field_mask: u64,
     field_cb_mask: u64,
-    location: Option<ErrorLocation>,
+    location: Option<SourceLocation>,
     base: &'a mut dyn DynFieldBase<'a>,
 }
 
@@ -2741,7 +2741,7 @@ impl DeferredFieldEnds {
         instrumentations: &[Arc<dyn Instrumentation>],
         states: &'a RequestStates,
         field_cb_mask: u64,
-        location: Option<ErrorLocation>,
+        location: Option<SourceLocation>,
         execution_id: ExecutionId,
         parent_type: &'a ObjectType,
         field_def: &'a FieldDef,
@@ -2798,7 +2798,7 @@ fn run_field_layer_split<'a>(
     start_index: usize,
     field_mask: u64,
     field_cb_mask: u64,
-    location: Option<ErrorLocation>,
+    location: Option<SourceLocation>,
     mut ctx: FieldWrapContext<'a>,
     base: &'a mut dyn DynFieldBase<'a>,
 ) -> (ResolveFuture<'a>, Option<DeferredFieldEnds>) {
@@ -2928,7 +2928,7 @@ pub(crate) fn run_field_layer_root<'a>(
     states: &'a RequestStates,
     field_mask: u64,
     field_cb_mask: u64,
-    location: Option<ErrorLocation>,
+    location: Option<SourceLocation>,
     ctx: FieldWrapContext<'a>,
     base: &'a mut dyn DynFieldBase<'a>,
 ) -> (ResolveFuture<'a>, Option<DeferredFieldEnds>) {
@@ -2953,7 +2953,7 @@ pub(crate) fn run_field_layer<'a>(
     index: usize,
     field_mask: u64,
     field_cb_mask: u64,
-    location: Option<ErrorLocation>,
+    location: Option<SourceLocation>,
     ctx: FieldWrapContext<'a>,
     base: &'a mut dyn DynFieldBase<'a>,
 ) -> ResolveFuture<'a> {
@@ -3753,7 +3753,7 @@ impl MaxComplexityInstrumentation {
                                 if cur_mult == 0 {
                                     continue;
                                 }
-                                let Some(frag) = frags.get(spread.fragment_name.as_str()) else {
+                                let Some(frag) = frags.get(spread.name.as_str()) else {
                                     continue;
                                 };
                                 let ptr = std::ptr::from_ref(frag).addr();
@@ -3834,7 +3834,7 @@ impl MaxComplexityInstrumentation {
                     }
                     ast::Selection::FragmentSpread(spread) => {
                         if cur_mult > 0
-                            && let Some(&target) = frag_ids.get(spread.fragment_name.as_str())
+                            && let Some(&target) = frag_ids.get(spread.name.as_str())
                         {
                             edges.push((target, cur_mult));
                         }

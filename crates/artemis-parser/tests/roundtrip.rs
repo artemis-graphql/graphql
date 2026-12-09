@@ -74,7 +74,7 @@ fn normalize_operation(op: &mut OperationDefinition, ignore_block: bool) {
 fn normalize_var_def(v: &mut VariableDefinition, ignore_block: bool) {
     v.span = ZERO_SPAN;
     normalize_opt_string(&mut v.description, ignore_block);
-    normalize_name(&mut v.variable);
+    normalize_name(&mut v.name);
     normalize_type(&mut v.ty);
     if let Some(val) = &mut v.default_value {
         normalize_value(val, ignore_block);
@@ -116,7 +116,7 @@ fn normalize_arg(arg: &mut Argument, ignore_block: bool) {
 
 fn normalize_spread(s: &mut FragmentSpread, ignore_block: bool) {
     s.span = ZERO_SPAN;
-    normalize_name(&mut s.fragment_name);
+    normalize_name(&mut s.name);
     normalize_directives(&mut s.directives, ignore_block);
 }
 
@@ -184,11 +184,11 @@ fn normalize_schema(s: &mut SchemaDefinition, ignore_block: bool) {
     normalize_opt_string(&mut s.description, ignore_block);
     normalize_directives(&mut s.directives, ignore_block);
     for RootOperationTypeDefinition {
-        named_type, span, ..
+        type_name, span, ..
     } in &mut s.root_operation_types
     {
         *span = ZERO_SPAN;
-        normalize_name(named_type);
+        normalize_name(type_name);
     }
 }
 
@@ -208,7 +208,7 @@ fn normalize_type_def(t: &mut TypeDefinition, ignore_block: bool) {
         TypeDefinition::Object(ObjectTypeDefinition {
             description,
             name,
-            implements,
+            interfaces,
             directives,
             fields,
             span,
@@ -216,7 +216,7 @@ fn normalize_type_def(t: &mut TypeDefinition, ignore_block: bool) {
         | TypeDefinition::Interface(InterfaceTypeDefinition {
             description,
             name,
-            implements,
+            interfaces,
             directives,
             fields,
             span,
@@ -224,7 +224,7 @@ fn normalize_type_def(t: &mut TypeDefinition, ignore_block: bool) {
             *span = ZERO_SPAN;
             normalize_opt_string(description, ignore_block);
             normalize_name(name);
-            for i in implements {
+            for i in interfaces {
                 normalize_name(i);
             }
             normalize_directives(directives, ignore_block);
@@ -326,11 +326,11 @@ fn normalize_schema_ext(e: &mut SchemaExtension, ignore_block: bool) {
     e.span = ZERO_SPAN;
     normalize_directives(&mut e.directives, ignore_block);
     for RootOperationTypeDefinition {
-        named_type, span, ..
+        type_name, span, ..
     } in &mut e.root_operation_types
     {
         *span = ZERO_SPAN;
-        normalize_name(named_type);
+        normalize_name(type_name);
     }
 }
 
@@ -347,21 +347,21 @@ fn normalize_type_ext(e: &mut TypeExtension, ignore_block: bool) {
         }
         TypeExtension::Object(ObjectTypeExtension {
             name,
-            implements,
+            interfaces,
             directives,
             fields,
             span,
         })
         | TypeExtension::Interface(InterfaceTypeExtension {
             name,
-            implements,
+            interfaces,
             directives,
             fields,
             span,
         }) => {
             *span = ZERO_SPAN;
             normalize_name(name);
-            for i in implements {
+            for i in interfaces {
                 normalize_name(i);
             }
             normalize_directives(directives, ignore_block);

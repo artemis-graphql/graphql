@@ -197,7 +197,7 @@ fn collect_subscription_root_fields<'a>(
                 }
                 ast::Selection::FragmentSpread(spread) => {
                     note_conditional(&spread.directives, &mut out.conditional);
-                    let fname = spread.fragment_name.as_str();
+                    let fname = spread.name.as_str();
                     if out.visited_frags.insert(fname)
                         && let Some(entry) = ctx.fragments.get(fname)
                         && ctx
@@ -305,10 +305,7 @@ fn detect_fragment_cycle<'a>(
                     let via = if cycle_path.is_empty() {
                         String::new()
                     } else {
-                        let names: Vec<&str> = cycle_path
-                            .iter()
-                            .map(|s| s.fragment_name.as_str())
-                            .collect();
+                        let names: Vec<&str> = cycle_path.iter().map(|s| s.name.as_str()).collect();
                         format!(" via {}", names.join(", "))
                     };
                     errors.push((

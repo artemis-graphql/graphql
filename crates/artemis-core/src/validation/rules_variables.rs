@@ -51,20 +51,20 @@ pub(crate) fn check_operation_var_defs(
     let mut dummy_usages = Vec::new();
 
     for (i, vd) in vds.iter().enumerate() {
-        let vname = vd.variable.as_str();
+        let vname = vd.name.as_str();
         // 5.8.1 UniqueVariableNames
         if let Some(set) = &mut seen_large {
             if !set.insert(vname) {
                 errors.push((
                     format!("There can be only one variable named \"${vname}\"."),
-                    vd.variable.span,
+                    vd.name.span,
                 ));
             }
         } else {
             if seen_small[..i].contains(&vname) {
                 errors.push((
                     format!("There can be only one variable named \"${vname}\"."),
-                    vd.variable.span,
+                    vd.name.span,
                 ));
             }
             seen_small[i] = vname;
@@ -122,7 +122,7 @@ pub(crate) fn check_operation_var_usages(
     let mut var_defs: OrderedMap<&str, (&ast::VariableDefinition, bool)> =
         OrderedMap::with_capacity(vds.len());
     for vd in vds {
-        let name = vd.variable.as_str();
+        let name = vd.name.as_str();
         if !var_defs.contains_key(name) {
             var_defs.push_unique(name, (vd, false));
         }
@@ -175,7 +175,7 @@ pub(crate) fn check_operation_var_usages(
 
     // 5.8.4 NoUnusedVariables
     for vd in vds {
-        let vname = vd.variable.as_str();
+        let vname = vd.name.as_str();
         let is_used = var_defs.get(vname).is_some_and(|&(_, used)| used);
         if !is_used {
             let op_suffix = op

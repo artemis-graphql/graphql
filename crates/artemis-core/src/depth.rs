@@ -533,7 +533,7 @@ fn collect_depth_indexed(
                     stack.push((&inline_frag.selection_set, depth));
                 }
                 ast::Selection::FragmentSpread(spread) => {
-                    if let Some(&target) = frag_ids.get(spread.fragment_name.as_str()) {
+                    if let Some(&target) = frag_ids.get(spread.name.as_str()) {
                         edges.push((target, depth));
                     }
                 }
@@ -612,7 +612,7 @@ where
                             ));
                         }
                         ast::Selection::FragmentSpread(spread) => {
-                            let Some(frag) = lookup(spread.fragment_name.as_str()) else {
+                            let Some(frag) = lookup(spread.name.as_str()) else {
                                 continue;
                             };
                             let ptr = std::ptr::from_ref(frag).addr();
@@ -851,7 +851,7 @@ fn measure_operation_depth_cyclic<'d, S: BuildHasher>(
                     walk_stack.push((&inline_frag.selection_set, depth));
                 }
                 ast::Selection::FragmentSpread(spread) => {
-                    let target_name = spread.fragment_name.as_str();
+                    let target_name = spread.name.as_str();
                     if let Some(target_id) = intern(target_name, &mut by_name, &mut defs) {
                         op_edges.push((target_id, depth));
                     }
@@ -884,7 +884,7 @@ fn measure_operation_depth_cyclic<'d, S: BuildHasher>(
                         walk_stack.push((&inline_frag.selection_set, depth));
                     }
                     ast::Selection::FragmentSpread(spread) => {
-                        let target_name = spread.fragment_name.as_str();
+                        let target_name = spread.name.as_str();
                         if let Some(target_id) = intern(target_name, &mut by_name, &mut defs) {
                             edges.push((target_id, depth));
                         }
