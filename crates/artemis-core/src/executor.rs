@@ -53,6 +53,41 @@ const NULL_VALUE: Value = Value::Null;
 /// Shared empty argument map for [`FieldResolver::resolve_taking_args`].
 const EMPTY_ARGS: OrderedMap<String, Value> = OrderedMap::new();
 
+/// Default maximum request document source length in bytes (`1 MiB`) enforced
+/// by [`DEFAULT_PARSE_OPTIONS`].
+pub const DEFAULT_MAX_SOURCE_LENGTH: usize = 1024 * 1024;
+
+/// Default maximum lexical token count (`15,000`, excluding comments and EOF)
+/// enforced by [`DEFAULT_PARSE_OPTIONS`].
+pub const DEFAULT_MAX_TOKENS: usize = 15_000;
+
+/// Default maximum `#` comment count (`1,000`) enforced by
+/// [`DEFAULT_PARSE_OPTIONS`].
+pub const DEFAULT_MAX_COMMENTS: usize = 1_000;
+
+/// Default [`ast::ParseOptions`] used by [`ExecutionRequest::new`] when parsing
+/// GraphQL request documents.
+///
+/// Unlike [`ast::ParseOptions::default`] (which leaves source length, token
+/// count, and comment count unbounded for general SDL / tooling use), request
+/// execution bounds every parser dimension by default:
+/// - `max_source_length`: `Some(DEFAULT_MAX_SOURCE_LENGTH)` (`1 MiB`)
+/// - `max_tokens`: `Some(DEFAULT_MAX_TOKENS)` (`15,000`)
+/// - `max_comments`: `Some(DEFAULT_MAX_COMMENTS)` (`1,000`)
+/// - `max_depth`: `256`
+/// - `max_errors`: `100`
+/// - `allow_empty_selection_sets`: `true`
+///
+/// Override per request via [`ExecutionRequest::parse_options`].
+pub const DEFAULT_PARSE_OPTIONS: ast::ParseOptions = ast::ParseOptions {
+    max_depth: 256,
+    max_errors: 100,
+    allow_empty_selection_sets: true,
+    max_tokens: Some(DEFAULT_MAX_TOKENS),
+    max_comments: Some(DEFAULT_MAX_COMMENTS),
+    max_source_length: Some(DEFAULT_MAX_SOURCE_LENGTH),
+};
+
 /// Request parameters for executing a GraphQL document against a [`Schema`].
 pub struct ExecutionRequest {
     /// GraphQL document source text (ignored when calling [`execute_document`] directly).
@@ -90,6 +125,16 @@ pub struct ExecutionRequest {
     shared_instrumentations: Option<Arc<[Arc<dyn Instrumentation>]>>,
     /// Whether to validate the document before execution (default `true`).
     pub validate: bool,
+    /// Parser limits and grammar options used when parsing [`query`](Self::query)
+    /// (default [`DEFAULT_PARSE_OPTIONS`]).
+    ///
+    /// Enforced whenever `artemis-core` parses `query` itself — both on the
+    /// uninstrumented path and at the end of the [`Instrumentation::wrap_parse`]
+    /// chain on a cache miss (for example behind [`DocumentCache`](crate::DocumentCache)).
+    /// Cache hits return the cached AST without re-parsing, adding no work on
+    /// the cache-hit path. Exceeding any limit returns a normal GraphQL request
+    /// error.
+    pub parse_options: ast::ParseOptions,
     /// Maximum allowed selection-set nesting depth (default
     /// `Some(DEFAULT_MAX_DEPTH)`).
     ///
@@ -424,6 +469,7 @@ impl ExecutionRequest {
             instrumentations: Vec::new(),
             shared_instrumentations: None,
             validate: true,
+            parse_options: DEFAULT_PARSE_OPTIONS,
             max_depth: Some(crate::depth::DEFAULT_MAX_DEPTH),
             allowed_operations: OperationTypes::ALL,
             event_scope: None,
@@ -764,6 +810,17 @@ impl ExecutionRequest {
     /// custom guards (e.g. from a persisted-query cache).
     pub fn validate(mut self, validate: bool) -> Self {
         self.validate = validate;
+        self
+    }
+
+    /// Configure the parser limits and grammar options used when parsing
+    /// [`ExecutionRequest::query`] (default [`DEFAULT_PARSE_OPTIONS`]).
+    ///
+    /// Exceeding any configured limit (`max_source_length`, `max_tokens`,
+    /// `max_comments`, `max_depth`) aborts parsing and returns a normal GraphQL
+    /// request error before validation or execution.
+    pub fn parse_options(mut self, options: ast::ParseOptions) -> Self {
+        self.parse_options = options;
         self
     }
 
@@ -2383,8 +2440,11 @@ async fn execute_instrumented(
 }
 
 #[allow(clippy::result_large_err)]
-pub(crate) fn parse_query_uninstrumented(query: &str) -> Result<ast::Document, ExecutionResponse> {
-    match ast::parse(query).into_result() {
+pub(crate) fn parse_query_uninstrumented(
+    query: &str,
+    options: ast::ParseOptions,
+) -> Result<ast::Document, ExecutionResponse> {
+    match ast::parse_with_options(query, options).into_result() {
         Ok(doc) => Ok(doc),
         Err(parse_errs) => {
             let errors: Vec<GraphQLError> = parse_errs
@@ -2410,7 +2470,8 @@ pub(crate) fn parse_request(
     masks: PhaseMasks,
 ) -> Result<(ParsedDoc, Option<usize>), ExecutionResponse> {
     if !masks.active.contains(InstrumentationPhases::PARSE) {
-        return parse_query_uninstrumented(&request.query).map(|doc| (ParsedDoc::Owned(doc), None));
+        return parse_query_uninstrumented(&request.query, request.parse_options)
+            .map(|doc| (ParsedDoc::Owned(doc), None));
     }
 
     let (parsed, validated_by) = run_parse_chain(schema, request, states, masks.parse);
@@ -2526,6 +2587,7 @@ pub async fn execute_document(
             instrumentations: request.instrumentations.clone(),
             shared_instrumentations: request.shared_instrumentations.clone(),
             validate: request.validate,
+            parse_options: request.parse_options,
             max_depth: request.max_depth,
             allowed_operations: request.allowed_operations,
             event_scope: request.event_scope.clone(),

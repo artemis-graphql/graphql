@@ -9,8 +9,9 @@
 use artemis_parser::{
     Definition, DirectiveLocationKind, ErrorKind, Location, OperationType, ParseOptions,
     SchemaCoordinate, Selection, Span, Type, TypeDefinition, TypeExtension, ValueKind, parse,
-    parse_const_value, parse_schema_coordinate, parse_type, parse_value, parse_value_with_options,
-    parse_with_options, print_document, print_document_compact, print_schema_coordinate,
+    parse_const_value, parse_schema_coordinate, parse_type, parse_type_with_options, parse_value,
+    parse_value_with_options, parse_with_options, print_document, print_document_compact,
+    print_schema_coordinate,
 };
 
 /// Verbatim `kitchenSinkQuery` from `graphql/graphql-js`.
@@ -973,4 +974,128 @@ fn graphql_js_printer_empty_selection_sets() {
 
     let empty_op = parse("{ }").into_result().unwrap();
     assert_eq!(print_document(&empty_op), "{}\n");
+}
+
+#[test]
+fn parse_type_with_options_enforces_source_token_and_comment_limits() {
+    let source = "[User!]!";
+    assert!(
+        parse_type_with_options(
+            source,
+            ParseOptions {
+                max_source_length: Some(source.len()),
+                ..ParseOptions::default()
+            }
+        )
+        .is_ok()
+    );
+
+    let too_long = parse_type_with_options(
+        "[User!]! ",
+        ParseOptions {
+            max_source_length: Some(source.len()),
+            ..ParseOptions::default()
+        },
+    )
+    .expect_err("source exceeding max_source_length must fail");
+    assert_eq!(too_long.len(), 1);
+    assert_eq!(too_long[0].kind, ErrorKind::DocumentTooLarge);
+    assert_eq!(too_long[0].location, Location::new(1, 9));
+
+    let zero_limit = parse_type_with_options(
+        "User",
+        ParseOptions {
+            max_source_length: Some(0),
+            ..ParseOptions::default()
+        },
+    )
+    .expect_err("max_source_length = 0 must reject non-empty type");
+    assert_eq!(zero_limit.len(), 1);
+    assert_eq!(zero_limit[0].kind, ErrorKind::DocumentTooLarge);
+
+    // Token limit: `[` `User` `!` `]` `!` = 5 tokens.
+    assert!(
+        parse_type_with_options(
+            source,
+            ParseOptions {
+                max_tokens: Some(5),
+                ..ParseOptions::default()
+            }
+        )
+        .is_ok()
+    );
+    let too_many_tokens = parse_type_with_options(
+        source,
+        ParseOptions {
+            max_tokens: Some(4),
+            ..ParseOptions::default()
+        },
+    )
+    .expect_err("type exceeding max_tokens must fail");
+    assert!(
+        too_many_tokens
+            .iter()
+            .any(|e| e.kind == ErrorKind::TokenLimitExceeded),
+        "expected TokenLimitExceeded, got {too_many_tokens:?}"
+    );
+
+    // Comment limit.
+    let commented = "# one\n# two\nUser";
+    assert!(
+        parse_type_with_options(
+            commented,
+            ParseOptions {
+                max_comments: Some(2),
+                ..ParseOptions::default()
+            }
+        )
+        .is_ok()
+    );
+    let too_many_comments = parse_type_with_options(
+        commented,
+        ParseOptions {
+            max_comments: Some(1),
+            ..ParseOptions::default()
+        },
+    )
+    .expect_err("type exceeding max_comments must fail");
+    assert!(
+        too_many_comments
+            .iter()
+            .any(|e| e.kind == ErrorKind::CommentLimitExceeded),
+        "expected CommentLimitExceeded, got {too_many_comments:?}"
+    );
+}
+
+#[test]
+fn parse_type_enforces_default_and_custom_depth_limits() {
+    // Default nesting depth limit (256) applies through `parse_type`.
+    let at_default_depth = format!("{}User{}", "[".repeat(256), "]".repeat(256));
+    assert!(parse_type(&at_default_depth).is_ok());
+    let over_default_depth = format!("{}User{}", "[".repeat(257), "]".repeat(257));
+    let depth_errs =
+        parse_type(&over_default_depth).expect_err("type exceeding default max_depth must fail");
+    assert!(
+        depth_errs
+            .iter()
+            .any(|e| e.kind == ErrorKind::RecursionLimitExceeded),
+        "expected RecursionLimitExceeded, got {depth_errs:?}"
+    );
+
+    // Custom depth limit and max_errors = 0 still report aborts as errors.
+    let custom_depth_errs = parse_type_with_options(
+        "[[User]]",
+        ParseOptions {
+            max_depth: 1,
+            max_errors: 0,
+            ..ParseOptions::default()
+        },
+    )
+    .expect_err("type exceeding custom max_depth must fail");
+    assert!(
+        custom_depth_errs
+            .iter()
+            .any(|e| e.kind == ErrorKind::RecursionLimitExceeded),
+        "expected RecursionLimitExceeded, got {custom_depth_errs:?}"
+    );
 }
