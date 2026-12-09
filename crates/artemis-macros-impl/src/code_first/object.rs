@@ -22,10 +22,10 @@ use crate::forms::{
     EntityFlags, EntityFnError, EntityFnKind, EntityItemError, EntityItemKind, EntityKeyError,
     EntitySym, decide_entity_fn, decide_entity_item, decide_entity_key,
 };
-use crate::func::{self, Func, Gen, Output, Role, Site, StrippedHelper};
+use crate::func::{self, Func, Gen, Output, ReceiverMode, Role, Site, StrippedHelper};
 use crate::item::{RawImplFn, RawImplItem, RawItemImpl};
 use crate::meta::{
-    Directives, emit_default_expr_to_ast, emit_opt_desc, extract_doc_comment, parse_rename_rule,
+    ArgDefault, DirectiveMask, Directives, emit_opt_desc, extract_doc_comment, parse_rename_rule,
     push_syn_err,
 };
 use crate::names::{RenameRule, strip_raw_owned};
@@ -33,20 +33,143 @@ use crate::types::{last_path_segment, unwrap_first_arg, unwrap_named};
 
 use super::{CfCrate, parse_crate_type};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ObjectMode {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ObjectMode {
     Object,
     Complex,
     Extends,
     Subscription,
 }
 
+/// Abstract inputs to the `#[object]` container validation table
+/// (`spec/ObjectAttrs.tla`).
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct ContainerSummary {
+    pub(crate) mode: ObjectMode,
+    pub(crate) mode_count: usize,
+    pub(crate) has_desc: bool,
+    pub(crate) has_implements: bool,
+    pub(crate) has_item_entity: bool,
+    pub(crate) has_sub_disallowed_directive: bool,
+}
+
+/// Validation errors decided for an `#[object]` container (`spec/ObjectAttrs.tla`).
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) struct ContainerErrors {
+    pub(crate) multiple_modes: bool,
+    pub(crate) desc_on_augment: bool,
+    pub(crate) implements_on_subscription: bool,
+    pub(crate) entity_on_subscription: bool,
+    pub(crate) directive_on_subscription: bool,
+}
+
+/// Pure decision function for `#[object]` container rules (`spec/ObjectAttrs.tla`).
+pub(crate) const fn decide_container(s: ContainerSummary) -> ContainerErrors {
+    let is_sub = matches!(s.mode, ObjectMode::Subscription);
+    let is_augment = matches!(s.mode, ObjectMode::Complex | ObjectMode::Extends);
+    ContainerErrors {
+        multiple_modes: s.mode_count > 1,
+        desc_on_augment: s.has_desc && is_augment,
+        implements_on_subscription: s.has_implements && is_sub,
+        entity_on_subscription: s.has_item_entity && is_sub,
+        directive_on_subscription: s.has_sub_disallowed_directive && is_sub,
+    }
+}
+
+/// Abstract inputs to the `#[object]` method classification table
+/// (`spec/ObjectAttrs.tla`).
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct MethodSummary {
+    pub(crate) object_mode: ObjectMode,
+    pub(crate) entity_count: usize,
+    pub(crate) has_subscription_attr: bool,
+    pub(crate) has_skip: bool,
+    pub(crate) has_stream: bool,
+    pub(crate) has_other_graphql_opts: bool,
+}
+
+/// Explicit classification of a method inside `#[object]` (`spec/ObjectAttrs.tla`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum MethodKind {
+    Skip,
+    Entity,
+    Field(Site),
+}
+
+/// Result of classifying one method's attributes (`spec/ObjectAttrs.tla`).
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct MethodClassification {
+    pub(crate) kind: MethodKind,
+    pub(crate) skip_with_entity: bool,
+    pub(crate) skip_with_graphql_opts: bool,
+    pub(crate) entity_on_subscription: bool,
+    pub(crate) multiple_entities: bool,
+    pub(crate) entity_with_subscription_attr: bool,
+    pub(crate) entity_with_graphql_opts: bool,
+    pub(crate) subscription_attr_on_method: bool,
+    pub(crate) stream_on_subscription: bool,
+}
+
+/// Pure decision function for `#[object]` method classification
+/// (`spec/ObjectAttrs.tla`).
+pub(crate) const fn decide_method(s: MethodSummary) -> MethodClassification {
+    let is_sub_mode = matches!(s.object_mode, ObjectMode::Subscription);
+    if s.has_skip {
+        return MethodClassification {
+            kind: MethodKind::Skip,
+            skip_with_entity: s.entity_count > 0,
+            skip_with_graphql_opts: s.has_stream || s.has_other_graphql_opts,
+            entity_on_subscription: false,
+            multiple_entities: false,
+            entity_with_subscription_attr: false,
+            entity_with_graphql_opts: false,
+            subscription_attr_on_method: s.has_subscription_attr,
+            stream_on_subscription: false,
+        };
+    }
+    if s.entity_count > 0 {
+        return MethodClassification {
+            kind: MethodKind::Entity,
+            skip_with_entity: false,
+            skip_with_graphql_opts: false,
+            entity_on_subscription: is_sub_mode,
+            multiple_entities: s.entity_count > 1,
+            entity_with_subscription_attr: s.has_subscription_attr,
+            entity_with_graphql_opts: s.has_stream || s.has_other_graphql_opts,
+            subscription_attr_on_method: false,
+            stream_on_subscription: false,
+        };
+    }
+    let is_sub = is_sub_mode || s.has_subscription_attr;
+    let site = if is_sub {
+        Site::Subscription
+    } else if s.has_stream {
+        Site::ListStream
+    } else {
+        Site::Resolver
+    };
+    MethodClassification {
+        kind: MethodKind::Field(site),
+        skip_with_entity: false,
+        skip_with_graphql_opts: false,
+        entity_on_subscription: false,
+        multiple_entities: false,
+        entity_with_subscription_attr: false,
+        entity_with_graphql_opts: false,
+        subscription_attr_on_method: s.has_subscription_attr,
+        stream_on_subscription: is_sub && s.has_stream,
+    }
+}
+
 #[derive(Default)]
 struct ParamMeta {
     attr_span: Option<Span>,
     desc: Option<String>,
-    default: Option<Expr>,
-    default_sdl: Option<LitStr>,
+    default: Option<ArgDefault>,
     directives: Directives,
 }
 
@@ -121,27 +244,48 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
     let mut name_override: Option<String> = None;
     let mut mode = ObjectMode::Object;
     let mut mode_count = 0usize;
-    let mut rename_fields = RenameRule::CamelCase;
+    let mut rename_fields: Option<RenameRule> = None;
     let mut cf = CfCrate::default_path();
+    let mut has_crate = false;
     let mut server_override: Option<Type> = None;
     let mut directives = Directives::default();
+    let mut sub_disallowed_dir_span: Option<Span> = None;
     let mut implements: Vec<LitStr> = Vec::new();
-    let mut desc_override: Option<String> = None;
+    let mut desc_override: Option<(String, Span)> = None;
 
     if !attr.is_empty() {
         let parser = syn::meta::parser(|meta| {
             if meta.path.is_ident("name") {
                 let s: LitStr = meta.value()?.parse()?;
-                name_override = Some(s.value());
+                if name_override.is_some() {
+                    errors.at(
+                        meta.path.span(),
+                        "`name` cannot be specified more than once",
+                    );
+                } else {
+                    name_override = Some(s.value());
+                }
                 Ok(())
             } else if meta.path.is_ident("desc") {
                 let s: LitStr = meta.value()?.parse()?;
-                desc_override = Some(s.value());
+                if desc_override.is_some() {
+                    errors.at(
+                        meta.path.span(),
+                        "`desc` cannot be specified more than once",
+                    );
+                } else {
+                    desc_override = Some((s.value(), meta.path.span()));
+                }
                 Ok(())
             } else if meta.path.is_ident("rename_all") {
                 let s: LitStr = meta.value()?.parse()?;
-                if let Some(r) = parse_rename_rule(&s, &mut errors) {
-                    rename_fields = r;
+                if rename_fields.is_some() {
+                    errors.at(
+                        meta.path.span(),
+                        "`rename_all` cannot be specified more than once",
+                    );
+                } else if let Some(r) = parse_rename_rule(&s, &mut errors) {
+                    rename_fields = Some(r);
                 }
                 Ok(())
             } else if meta.path.is_ident("rename_fields") || meta.path.is_ident("rename_items") {
@@ -167,12 +311,34 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
                 implements.push(s);
                 Ok(())
             } else if meta.path.is_ident("crate") {
-                cf.set(parse_crate_type(&meta)?);
+                let ty = parse_crate_type(&meta)?;
+                if has_crate {
+                    errors.at(
+                        meta.path.span(),
+                        "`crate` cannot be specified more than once",
+                    );
+                } else {
+                    has_crate = true;
+                    cf.set(ty);
+                }
                 Ok(())
             } else if meta.path.is_ident("server_crate") {
-                server_override = Some(parse_crate_type(&meta)?);
+                let ty = parse_crate_type(&meta)?;
+                if server_override.is_some() {
+                    errors.at(
+                        meta.path.span(),
+                        "`server_crate` cannot be specified more than once",
+                    );
+                } else {
+                    server_override = Some(ty);
+                }
                 Ok(())
-            } else if directives.try_parse_meta(&meta)? {
+            } else if directives.try_parse_meta_masked(&meta, DirectiveMask::OBJECT)? {
+                if let Some(last) = directives.items.last()
+                    && !DirectiveMask::SUBSCRIPTION.allows(last)
+                {
+                    sub_disallowed_dir_span.get_or_insert_with(|| meta.path.span());
+                }
                 Ok(())
             } else {
                 Err(meta.error("unknown attribute on `#[object]`"))
@@ -182,6 +348,8 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
             push_syn_err(&mut errors, e);
         }
     }
+
+    let rename_fields = rename_fields.unwrap_or(RenameRule::CamelCase);
 
     let gql_name = if let Some(seg) = last_path_segment(&item.self_ty) {
         name_override.unwrap_or_else(|| strip_raw_owned(seg.ident.to_string()))
@@ -193,24 +361,19 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
         name_override.unwrap_or_default()
     };
 
-    if mode_count > 1 {
-        errors.at(
-            Span::call_site(),
-            "`#[object]` accepts at most one of `complex`, `extends`, or `subscription`",
-        );
-    }
-
-    let container_desc = desc_override.or_else(|| extract_doc_comment(&item.attrs));
-
     // Collect and strip impl-level `#[entity(...)]` attributes (e.g.
     // `#[entity(key = "sku", loader = ProductLoader)]` or `#[entity(from_representation)]`).
     let mut item_entities: Vec<ItemEntityMode> = Vec::new();
+    let mut first_item_entity_span: Option<Span> = None;
     if !item.attrs.is_empty() {
         let mut i = 0;
         while i < item.attrs.len() {
             if item.attrs[i].path().is_ident("entity") {
                 let entity_attr = item.attrs.remove(i);
-                if let Some(ent) = parse_item_entity_attr(&entity_attr, &gql_name, &mut errors) {
+                first_item_entity_span.get_or_insert_with(|| entity_attr.span());
+                if mode != ObjectMode::Subscription
+                    && let Some(ent) = parse_item_entity_attr(&entity_attr, &gql_name, &mut errors)
+                {
                     if item_entities.is_empty() {
                         item_entities.push(ent);
                     } else {
@@ -222,17 +385,78 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
                 }
             } else if item.attrs[i].path().is_ident("entity_key") {
                 let attr = item.attrs.remove(i);
-                errors.spanned(
-                    &attr,
-                    "`#[entity_key]` goes on a method that computes a loader key; for a direct \
-                     key field with no method, put `#[entity(key = \"...\", loader = L)]` on \
-                     the `#[object]` impl block",
-                );
+                first_item_entity_span.get_or_insert_with(|| attr.span());
+                if mode != ObjectMode::Subscription {
+                    errors.spanned(
+                        &attr,
+                        "`#[entity_key]` goes on a method that computes a loader key; for a direct \
+                         key field with no method, put `#[entity(key = \"...\", loader = L)]` on \
+                         the `#[object]` impl block",
+                    );
+                }
             } else {
                 i += 1;
             }
         }
     }
+
+    let container_errs = decide_container(ContainerSummary {
+        mode,
+        mode_count,
+        has_desc: desc_override.is_some(),
+        has_implements: !implements.is_empty(),
+        has_item_entity: first_item_entity_span.is_some(),
+        has_sub_disallowed_directive: sub_disallowed_dir_span.is_some(),
+    });
+    if container_errs.multiple_modes {
+        errors.at(
+            Span::call_site(),
+            "`#[object]` accepts at most one of `complex`, `extends`, or `subscription`",
+        );
+    }
+    if container_errs.desc_on_augment
+        && let Some((_, span)) = &desc_override
+    {
+        errors.at(
+            *span,
+            "`desc` is only supported on `#[object]` and `#[object(subscription)]`; \
+             `#[object(complex)]` and `#[object(extends)]` augment an existing type",
+        );
+    }
+    if container_errs.implements_on_subscription
+        && let Some(first) = implements.first()
+    {
+        errors.spanned(
+            first,
+            "`implements` is not supported on `#[object(subscription)]`",
+        );
+    }
+    if container_errs.entity_on_subscription
+        && let Some(span) = first_item_entity_span
+    {
+        errors.at(
+            span,
+            "`#[entity]` / `#[entity_key]` is not supported on `#[object(subscription)]`",
+        );
+    }
+    if container_errs.directive_on_subscription
+        && let Some(span) = sub_disallowed_dir_span
+    {
+        errors.at(
+            span,
+            "this federation directive is not supported on `#[object(subscription)]`",
+        );
+    }
+
+    let container_desc = desc_override
+        .map(|(s, _)| s)
+        .or_else(|| extract_doc_comment(&item.attrs));
+
+    let receiver_mode = if mode == ObjectMode::Complex {
+        ReceiverMode::Parent
+    } else {
+        ReceiverMode::SelfArc
+    };
 
     let mut prepared = Vec::with_capacity(item.items.len());
 
@@ -240,40 +464,20 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
         let RawImplItem::Fn(method) = impl_item else {
             continue;
         };
-
-        // Check for `#[entity]` / `#[entity(...)]` or `#[entity_key(...)]`.
-        if let Some(entity_idx) = method
-            .attrs
-            .iter()
-            .position(|a| a.path().is_ident("entity") || a.path().is_ident("entity_key"))
-        {
-            if has_graphql_skip(&method.attrs) {
-                strip_attr_in_place(&mut method.attrs, "graphql");
-                continue;
-            }
-            let entity_attr = method.attrs.remove(entity_idx);
-            let is_entity_key = entity_attr.path().is_ident("entity_key");
-            if let Some(prep) = prepare_entity_method(
-                item_idx,
-                &entity_attr,
-                is_entity_key,
-                &gql_name,
-                method,
-                &mut errors,
-            ) {
-                prepared.push(prep);
-            }
-            continue;
-        }
-
-        // Regular field, list stream, or subscription field (single pass also handles `skip`).
-        if let Some(prep) = prepare_field_method(item_idx, method, mode, rename_fields, &mut errors)
-        {
+        if let Some(prep) = prepare_method(
+            item_idx,
+            method,
+            mode,
+            rename_fields,
+            &gql_name,
+            receiver_mode,
+            &mut errors,
+        ) {
             prepared.push(prep);
         }
     }
 
-    let mut fields = Vec::with_capacity(prepared.len());
+    let mut fields: Vec<FieldEntry<'_>> = Vec::with_capacity(prepared.len());
     let mut entities = Vec::new();
     for prep in prepared {
         match prep {
@@ -292,7 +496,7 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
                         format!("entity `{gql_name}` is already registered on this impl block"),
                     );
                 }
-                let parsed = func::parse(&method.sig, &helpers, site, &mut errors);
+                let parsed = func::parse(&method.sig, &helpers, site, receiver_mode, &mut errors);
                 let ret_span = match &method.sig.output {
                     syn::ReturnType::Default => method.sig.ident.span(),
                     syn::ReturnType::Type(_, t) => t.span(),
@@ -343,7 +547,7 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
             }
             PreparedMethod::Field {
                 item_idx,
-                gql_name,
+                gql_name: field_gql_name,
                 desc,
                 directives,
                 site,
@@ -354,11 +558,13 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
                 let RawImplItem::Fn(method) = &item.items[item_idx] else {
                     unreachable!("prepared index points to a method");
                 };
-                let mut parsed = func::parse(&method.sig, &helpers, site, &mut errors);
-                if mode == ObjectMode::Complex && parsed.receiver {
-                    parsed.receiver = false;
-                    parsed.parent_receiver = true;
+                if fields.iter().any(|prev| prev.gql_name == field_gql_name) {
+                    errors.at(
+                        method.sig.ident.span(),
+                        format!("field `{field_gql_name}` is already defined on `{gql_name}`"),
+                    );
                 }
+                let parsed = func::parse(&method.sig, &helpers, site, receiver_mode, &mut errors);
                 let ret_span = match &method.sig.output {
                     syn::ReturnType::Default => method.sig.ident.span(),
                     syn::ReturnType::Type(_, t) => t.span(),
@@ -402,7 +608,7 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
                     }
                 }
                 fields.push(FieldEntry {
-                    gql_name,
+                    gql_name: field_gql_name,
                     desc,
                     directives,
                     site,
@@ -427,8 +633,9 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
     let server = cf.server(server_override.as_ref());
     let empty = TokenStream::new();
 
-    let needs_arc_this = mode != ObjectMode::Complex
-        && (fields.iter().any(|f| f.func.receiver) || entities.iter().any(|e| e.func.receiver));
+    let needs_arc_this = fields.iter().any(|f| f.func.is_self_arc())
+        || entities.iter().any(|e| e.func.is_self_arc());
+    debug_assert!(!(mode == ObjectMode::Complex && needs_arc_this));
 
     let register_type_stmts = lazy(|out| {
         for f in &fields {
@@ -639,23 +846,6 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
     }
 }
 
-fn has_graphql_skip(attrs: &[syn::Attribute]) -> bool {
-    let mut skip = false;
-    for a in attrs.iter().filter(|a| a.path().is_ident("graphql")) {
-        let _ = a.parse_nested_meta(|meta| {
-            if meta.path.is_ident("skip") {
-                skip = true;
-            } else if meta.input.peek(syn::Token![=]) {
-                let _: Expr = meta.value()?.parse()?;
-            } else if meta.input.peek(syn::token::Paren) {
-                let _ = meta.parse_nested_meta(|_| Ok(()));
-            }
-            Ok(())
-        });
-    }
-    skip
-}
-
 fn strip_attr_in_place(attrs: &mut Vec<syn::Attribute>, name: &str) {
     let mut i = 0;
     while i < attrs.len() {
@@ -665,6 +855,24 @@ fn strip_attr_in_place(attrs: &mut Vec<syn::Attribute>, name: &str) {
             i += 1;
         }
     }
+}
+
+/// Strip all `#[graphql]` attributes from `method.sig.inputs`, returning their
+/// first span if any were present.
+fn strip_param_graphql_attrs(sig: &mut syn::Signature) -> Option<Span> {
+    let mut first_span = None;
+    for input in &mut sig.inputs {
+        let FnArg::Typed(pt) = input else {
+            continue;
+        };
+        for attr in &pt.attrs {
+            if attr.path().is_ident("graphql") {
+                first_span.get_or_insert_with(|| attr.span());
+            }
+        }
+        strip_attr_in_place(&mut pt.attrs, "graphql");
+    }
+    first_span
 }
 
 fn parse_item_entity_attr(
@@ -770,14 +978,12 @@ fn parse_item_entity_attr(
 }
 
 #[allow(clippy::too_many_lines)]
-fn prepare_entity_method(
-    item_idx: usize,
+fn parse_entity_method_attr(
     entity_attr: &syn::Attribute,
     is_entity_key: bool,
     gql_name: &str,
-    method: &mut RawImplFn,
     errors: &mut Errors,
-) -> Option<PreparedMethod> {
+) -> Option<(EntityMode, Site)> {
     let args = match Args::from_attr(entity_attr) {
         Ok(a) => a,
         Err(e) => {
@@ -906,188 +1112,315 @@ fn prepare_entity_method(
         EntityMode::Batch => Site::EntityBatch,
         EntityMode::LoaderKey { .. } => Site::EntityLoader,
     };
-
-    // Strip any stray `#[graphql(...)]` attrs on entity methods.
-    strip_attr_in_place(&mut method.attrs, "graphql");
-    method.add_allow_lint = true;
-
-    let helpers = func::strip_helpers(&mut method.sig, errors);
-    Some(PreparedMethod::Entity {
-        item_idx,
-        mode,
-        site,
-        helpers,
-    })
+    Some((mode, site))
 }
 
+/// Strip all macro-owned attributes from `method`, classify it via
+/// [`decide_method`], and prepare either an entity, field, or skipped entry.
+///
+/// Guarantees that every `#[entity]`, `#[entity_key]`, `#[subscription]`,
+/// `#[graphql]`, and parameter helper attribute is stripped on every path
+/// (including error paths), satisfying `spec/Expansion.tla::HelpersStripped`.
 #[allow(clippy::too_many_lines)]
-fn prepare_field_method(
+fn prepare_method(
     item_idx: usize,
     method: &mut RawImplFn,
     mode: ObjectMode,
     rename_fields: RenameRule,
+    gql_type_name: &str,
+    receiver_mode: ReceiverMode,
     errors: &mut Errors,
 ) -> Option<PreparedMethod> {
-    let mut name_override: Option<String> = None;
-    let mut is_skip = false;
-    let mut is_stream = false;
-    let mut is_subscription = mode == ObjectMode::Subscription;
-    let mut desc_override: Option<String> = None;
-    let mut ty_override: Option<Box<Type>> = None;
-    let mut directives = Directives::default();
-    let mut has_explicit_deprecation = false;
-    let mut local_errors = Errors::default();
-
-    for attr in &method.attrs {
-        if attr.path().is_ident("subscription") {
-            local_errors.spanned(
-                attr,
-                "use `#[object(subscription)]` on the impl block instead of `#[subscription]` on a method",
-            );
-            // Treat as subscription so we do not emit a secondary `misplaced_stream` error.
-            is_subscription = true;
-            continue;
-        }
-        if !attr.path().is_ident("graphql") {
-            continue;
-        }
-        if let Err(e) = attr.parse_nested_meta(|meta| {
-            if meta.path.is_ident("skip") {
-                is_skip = true;
-                Ok(())
-            } else if meta.path.is_ident("name") {
-                let s: LitStr = meta.value()?.parse()?;
-                name_override = Some(s.value());
-                Ok(())
-            } else if meta.path.is_ident("desc") {
-                let s: LitStr = meta.value()?.parse()?;
-                desc_override = Some(s.value());
-                Ok(())
-            } else if meta.path.is_ident("stream") {
-                is_stream = true;
-                Ok(())
-            } else if meta.path.is_ident("ty") {
-                let s: LitStr = meta.value()?.parse()?;
-                ty_override = Some(Box::new(s.parse()?));
-                Ok(())
-            } else {
-                if meta.path.is_ident("deprecation") {
-                    has_explicit_deprecation = true;
-                }
-                if directives.try_parse_meta(&meta)? {
-                    Ok(())
-                } else {
-                    Err(meta.error("unknown attribute on `#[object]` method"))
-                }
-            }
-        }) {
-            push_syn_err(&mut local_errors, e);
-        }
-    }
-
-    if is_skip {
-        strip_attr_in_place(&mut method.attrs, "graphql");
-        return None;
-    }
-
-    if let Err(e) = local_errors.finish() {
-        errors.push(e);
-    }
-
-    let gql_name = name_override.unwrap_or_else(|| {
-        rename_fields.apply_owned(strip_raw_owned(method.sig.ident.to_string()))
-    });
-
-    if !has_explicit_deprecation {
-        directives.add_rust_deprecated(&method.attrs);
-    }
-
-    let desc = desc_override.or_else(|| extract_doc_comment(&method.attrs));
-
-    // Strip our helper attributes from the method before rustc sees them.
+    // 1. Drain all macro-owned method attributes up front so none can ever
+    //    leak to rustc on an error or early return.
+    let mut entity_attrs: Vec<(syn::Attribute, bool)> = Vec::new();
+    let mut sub_attrs: Vec<syn::Attribute> = Vec::new();
+    let mut graphql_attrs: Vec<syn::Attribute> = Vec::new();
     let mut i = 0;
     while i < method.attrs.len() {
-        let p = method.attrs[i].path();
-        if p.is_ident("graphql") || p.is_ident("subscription") {
-            method.attrs.remove(i);
+        let path = method.attrs[i].path();
+        if path.is_ident("entity") {
+            entity_attrs.push((method.attrs.remove(i), false));
+        } else if path.is_ident("entity_key") {
+            entity_attrs.push((method.attrs.remove(i), true));
+        } else if path.is_ident("subscription") {
+            sub_attrs.push(method.attrs.remove(i));
+        } else if path.is_ident("graphql") {
+            graphql_attrs.push(method.attrs.remove(i));
         } else {
             i += 1;
         }
     }
-    method.add_allow_lint = true;
 
-    // Extract and strip `#[graphql(...)]` from method parameters before `func::parse`.
-    let mut param_metas = Vec::with_capacity(method.sig.inputs.len());
-    for input in &mut method.sig.inputs {
-        let FnArg::Typed(pt) = input else {
-            continue;
-        };
-        let mut pm = ParamMeta::default();
-        if !pt.attrs.is_empty() {
-            let mut has_param_dep = false;
+    // 2. Parse all `#[graphql(...)]` options, collecting every error (never
+    //    dropped even if `skip` is present).
+    let mut name_override: Option<String> = None;
+    let mut is_skip = false;
+    let mut skip_span: Option<Span> = None;
+    let mut is_stream = false;
+    let mut stream_span: Option<Span> = None;
+    let mut desc_override: Option<String> = None;
+    let mut ty_override: Option<Box<Type>> = None;
+    let mut directives = Directives::default();
+    let mut other_opt_span: Option<Span> = None;
 
-            for attr in &pt.attrs {
-                if !attr.path().is_ident("graphql") {
-                    continue;
+    for attr in &graphql_attrs {
+        if let Err(e) = attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("skip") {
+                if is_skip {
+                    errors.at(
+                        meta.path.span(),
+                        "`skip` cannot be specified more than once",
+                    );
+                } else {
+                    is_skip = true;
+                    skip_span = Some(meta.path.span());
                 }
-                pm.attr_span.get_or_insert_with(|| attr.span());
-                if let Err(e) = attr.parse_nested_meta(|meta| {
-                    if meta.path.is_ident("name") {
-                        Err(meta.error(
-                            "use `#[arg(\"...\")]` instead of `#[graphql(name = \"...\")]` to rename a parameter",
-                        ))
-                    } else if meta.path.is_ident("desc") {
-                        let s: LitStr = meta.value()?.parse()?;
-                        pm.desc = Some(s.value());
-                        Ok(())
-                    } else if meta.path.is_ident("default") {
-                        pm.default = Some(meta.value()?.parse()?);
-                        Ok(())
-                    } else if meta.path.is_ident("default_sdl") {
-                        pm.default_sdl = Some(meta.value()?.parse()?);
-                        Ok(())
-                    } else {
-                        if meta.path.is_ident("deprecation") {
-                            has_param_dep = true;
-                        }
-                        if pm.directives.try_parse_meta(&meta)? {
-                            Ok(())
-                        } else {
-                            Err(meta.error("unknown attribute on parameter `#[graphql(...)]`"))
-                        }
-                    }
-                }) {
-                    push_syn_err(errors, e);
+                Ok(())
+            } else if meta.path.is_ident("name") {
+                let s: LitStr = meta.value()?.parse()?;
+                other_opt_span.get_or_insert_with(|| meta.path.span());
+                if name_override.is_some() {
+                    errors.at(
+                        meta.path.span(),
+                        "`name` cannot be specified more than once",
+                    );
+                } else {
+                    name_override = Some(s.value());
                 }
+                Ok(())
+            } else if meta.path.is_ident("desc") {
+                let s: LitStr = meta.value()?.parse()?;
+                other_opt_span.get_or_insert_with(|| meta.path.span());
+                if desc_override.is_some() {
+                    errors.at(
+                        meta.path.span(),
+                        "`desc` cannot be specified more than once",
+                    );
+                } else {
+                    desc_override = Some(s.value());
+                }
+                Ok(())
+            } else if meta.path.is_ident("stream") {
+                if is_stream {
+                    errors.at(
+                        meta.path.span(),
+                        "`stream` cannot be specified more than once",
+                    );
+                } else {
+                    is_stream = true;
+                    stream_span = Some(meta.path.span());
+                }
+                Ok(())
+            } else if meta.path.is_ident("ty") {
+                let s: LitStr = meta.value()?.parse()?;
+                other_opt_span.get_or_insert_with(|| meta.path.span());
+                if ty_override.is_some() {
+                    errors.at(meta.path.span(), "`ty` cannot be specified more than once");
+                } else {
+                    ty_override = Some(Box::new(s.parse()?));
+                }
+                Ok(())
+            } else if directives.try_parse_meta_masked(&meta, DirectiveMask::FIELD)? {
+                other_opt_span.get_or_insert_with(|| meta.path.span());
+                Ok(())
+            } else {
+                Err(meta.error("unknown attribute on `#[object]` method"))
             }
-            if !has_param_dep {
-                pm.directives.add_rust_deprecated(&pt.attrs);
-            }
-            strip_attr_in_place(&mut pt.attrs, "graphql");
+        }) {
+            push_syn_err(errors, e);
         }
-        param_metas.push(pm);
     }
 
-    let site = if is_subscription {
-        Site::Subscription
-    } else if is_stream {
-        Site::ListStream
-    } else {
-        Site::Resolver
-    };
+    // 3. Classify the method through the single explicit decision function.
+    let has_other_graphql_opts = name_override.is_some()
+        || desc_override.is_some()
+        || ty_override.is_some()
+        || !directives.items.is_empty();
+    let cls = decide_method(MethodSummary {
+        object_mode: mode,
+        entity_count: entity_attrs.len(),
+        has_subscription_attr: !sub_attrs.is_empty(),
+        has_skip: is_skip,
+        has_stream: is_stream,
+        has_other_graphql_opts,
+    });
 
-    let helpers = func::strip_helpers(&mut method.sig, errors);
+    if cls.skip_with_entity {
+        let span = skip_span.unwrap_or_else(|| entity_attrs[0].0.span());
+        errors.at(
+            span,
+            "`#[graphql(skip)]` cannot be combined with `#[entity]` / `#[entity_key]`",
+        );
+    }
+    if cls.skip_with_graphql_opts {
+        let span = stream_span
+            .or(other_opt_span)
+            .or(skip_span)
+            .unwrap_or_else(|| method.sig.ident.span());
+        errors.at(
+            span,
+            "`#[graphql(skip)]` hides this method from GraphQL; remove other `#[graphql(...)]` options",
+        );
+    }
+    if cls.entity_on_subscription {
+        errors.spanned(
+            &entity_attrs[0].0,
+            "`#[entity]` / `#[entity_key]` is not supported on `#[object(subscription)]`",
+        );
+    }
+    if cls.multiple_entities {
+        for (extra, _) in &entity_attrs[1..] {
+            errors.spanned(
+                extra,
+                "a method takes at most one `#[entity]` or `#[entity_key]` attribute",
+            );
+        }
+    }
+    if cls.entity_with_subscription_attr {
+        for sub in &sub_attrs {
+            errors.spanned(
+                sub,
+                "`#[subscription]` cannot be combined with `#[entity]` / `#[entity_key]`",
+            );
+        }
+    }
+    if cls.entity_with_graphql_opts {
+        let span = stream_span
+            .or(other_opt_span)
+            .unwrap_or_else(|| method.sig.ident.span());
+        errors.at(
+            span,
+            "`#[graphql(...)]` field options do not apply to `#[entity]` / `#[entity_key]` methods",
+        );
+    }
+    if cls.subscription_attr_on_method {
+        for sub in &sub_attrs {
+            errors.spanned(
+                sub,
+                "use `#[object(subscription)]` on the impl block instead of `#[subscription]` on a method",
+            );
+        }
+    }
+    if cls.stream_on_subscription {
+        let span = stream_span.unwrap_or_else(|| method.sig.ident.span());
+        errors.at(
+            span,
+            "`#[graphql(stream)]` is for async-list fields on `#[object]`, not `#[object(subscription)]` methods",
+        );
+    }
 
-    Some(PreparedMethod::Field {
-        item_idx,
-        gql_name,
-        desc,
-        directives,
-        site,
-        param_metas,
-        ty_override,
-        helpers,
-    })
+    match cls.kind {
+        MethodKind::Skip => {
+            // Strip any stray parameter helper / `#[graphql]` attributes so
+            // rustc never adds cascading "cannot find attribute" errors.
+            let _ = strip_param_graphql_attrs(&mut method.sig);
+            let _ = func::strip_helpers(&mut method.sig, errors);
+            None
+        }
+        MethodKind::Entity => {
+            method.add_allow_lint = true;
+            if let Some(span) = strip_param_graphql_attrs(&mut method.sig) {
+                errors.at(
+                    span,
+                    "`#[graphql(...)]` on a parameter only applies to GraphQL field arguments",
+                );
+            }
+            let helpers = func::strip_helpers(&mut method.sig, errors);
+            let (entity_attr, is_entity_key) = &entity_attrs[0];
+            if let Some((ent_mode, site)) =
+                parse_entity_method_attr(entity_attr, *is_entity_key, gql_type_name, errors)
+            {
+                Some(PreparedMethod::Entity {
+                    item_idx,
+                    mode: ent_mode,
+                    site,
+                    helpers,
+                })
+            } else {
+                // Still parse parameters with a fallback site so parameter errors
+                // are reported in the same build (`spec/Expansion.tla`).
+                let fallback = if *is_entity_key {
+                    Site::EntityLoader
+                } else {
+                    Site::EntitySingle
+                };
+                let _ = func::parse(&method.sig, &helpers, fallback, receiver_mode, errors);
+                None
+            }
+        }
+        MethodKind::Field(site) => {
+            let gql_name = name_override.unwrap_or_else(|| {
+                rename_fields.apply_owned(strip_raw_owned(method.sig.ident.to_string()))
+            });
+
+            directives.add_rust_deprecated(&method.attrs);
+            let desc = desc_override.or_else(|| extract_doc_comment(&method.attrs));
+            method.add_allow_lint = true;
+
+            // Extract and strip `#[graphql(...)]` from method parameters before `func::parse`.
+            let mut param_metas = Vec::with_capacity(method.sig.inputs.len());
+            for input in &mut method.sig.inputs {
+                let FnArg::Typed(pt) = input else {
+                    continue;
+                };
+                let mut pm = ParamMeta::default();
+                if !pt.attrs.is_empty() {
+                    for attr in &pt.attrs {
+                        if !attr.path().is_ident("graphql") {
+                            continue;
+                        }
+                        pm.attr_span.get_or_insert_with(|| attr.span());
+                        if let Err(e) = attr.parse_nested_meta(|meta| {
+                            if meta.path.is_ident("name") {
+                                Err(meta.error(
+                                    "use `#[arg(\"...\")]` instead of `#[graphql(name = \"...\")]` to rename a parameter",
+                                ))
+                            } else if meta.path.is_ident("desc") {
+                                let s: LitStr = meta.value()?.parse()?;
+                                if pm.desc.is_some() {
+                                    return Err(meta.error("`desc` cannot be specified more than once"));
+                                }
+                                pm.desc = Some(s.value());
+                                Ok(())
+                            } else if meta.path.is_ident("default") {
+                                let expr: Expr = meta.value()?.parse()?;
+                                ArgDefault::set_expr(&mut pm.default, expr, meta.path.span())
+                            } else if meta.path.is_ident("default_sdl") {
+                                let lit: LitStr = meta.value()?.parse()?;
+                                ArgDefault::set_sdl(&mut pm.default, lit, meta.path.span())
+                            } else if pm
+                                .directives
+                                .try_parse_meta_masked(&meta, DirectiveMask::INPUT_VALUE)?
+                            {
+                                Ok(())
+                            } else {
+                                Err(meta.error("unknown attribute on parameter `#[graphql(...)]`"))
+                            }
+                        }) {
+                            push_syn_err(errors, e);
+                        }
+                    }
+                    pm.directives.add_rust_deprecated(&pt.attrs);
+                    strip_attr_in_place(&mut pt.attrs, "graphql");
+                }
+                param_metas.push(pm);
+            }
+
+            let helpers = func::strip_helpers(&mut method.sig, errors);
+
+            Some(PreparedMethod::Field {
+                item_idx,
+                gql_name,
+                desc,
+                directives,
+                site,
+                param_metas,
+                ty_override,
+                helpers,
+            })
+        }
+    }
 }
 
 fn emit_register_input(cf: &CfCrate, ty: &Type, out: &mut TokenStream) {
@@ -1302,21 +1635,8 @@ fn emit_field_meta(f: &FieldEntry<'_>, cf: &CfCrate, server: CratePath<'_>, out:
             });
             if let Some(m) = p_meta {
                 emit_opt_desc(m.desc.as_deref(), a);
-                if let Some(sdl) = &m.default_sdl {
-                    emit::punct(a, '.', Spacing::Alone, cs);
-                    emit::ident(a, "default_value", cs);
-                    emit::group(a, Delimiter::Parenthesis, cs, |d| {
-                        cf.emit(d, cs);
-                        emit::colon2(d, cs);
-                        emit::ident(d, "parse_const_value", cs);
-                        emit::group(d, Delimiter::Parenthesis, cs, |s| sdl.to_tokens(s));
-                    });
-                } else if let Some(expr) = &m.default {
-                    emit::punct(a, '.', Spacing::Alone, cs);
-                    emit::ident(a, "default_value", cs);
-                    emit::group(a, Delimiter::Parenthesis, cs, |d| {
-                        emit_default_expr_to_ast(expr, meta, server, d);
-                    });
+                if let Some(def) = &m.default {
+                    def.emit_call(meta, server, a);
                 }
                 m.directives.emit_calls(meta, a);
             }
@@ -1364,7 +1684,9 @@ fn emit_field_registration_chain(
             emit::group(out, Delimiter::Parenthesis, cs, |args| {
                 emit::str_lit(args, field_name, cs);
                 emit::punct(args, ',', Spacing::Alone, cs);
-                emit_closure_arg(f.receiver, args, |a| func::emit_resolver_closure(g, f, a));
+                emit_closure_arg(f.is_self_arc(), args, |a| {
+                    func::emit_resolver_closure(g, f, a);
+                });
             });
         }
         Site::ListStream | Site::Resolver => {
@@ -1374,7 +1696,9 @@ fn emit_field_registration_chain(
                 emit::punct(args, ',', Spacing::Alone, cs);
                 emit::str_lit(args, field_name, cs);
                 emit::punct(args, ',', Spacing::Alone, cs);
-                emit_closure_arg(f.receiver, args, |a| func::emit_resolver_closure(g, f, a));
+                emit_closure_arg(f.is_self_arc(), args, |a| {
+                    func::emit_resolver_closure(g, f, a);
+                });
             });
         }
         Site::EntitySingle | Site::EntityBatch | Site::EntityLoader => {
@@ -1447,7 +1771,7 @@ fn emit_entity_registration_chain(
             emit::group(out, Delimiter::Parenthesis, cs, |args| {
                 emit::str_lit(args, type_name, cs);
                 emit::punct(args, ',', Spacing::Alone, cs);
-                emit_closure_arg(f.receiver, args, |a| {
+                emit_closure_arg(f.is_self_arc(), args, |a| {
                     func::emit_entity_single_closure(g, f, a);
                 });
             });
@@ -1461,7 +1785,7 @@ fn emit_entity_registration_chain(
             emit::group(out, Delimiter::Parenthesis, cs, |args| {
                 emit::str_lit(args, type_name, cs);
                 emit::punct(args, ',', Spacing::Alone, cs);
-                emit_closure_arg(f.receiver, args, |a| {
+                emit_closure_arg(f.is_self_arc(), args, |a| {
                     func::emit_entity_batch_closure(g, f, shape, a);
                 });
             });
@@ -1491,10 +1815,137 @@ fn emit_entity_registration_chain(
                     loader_name.to_tokens(args);
                     emit::punct(args, ',', Spacing::Alone, cs);
                 }
-                emit_closure_arg(f.receiver, args, |a| {
+                emit_closure_arg(f.is_self_arc(), args, |a| {
                     func::emit_entity_loader_closure(g, f, returns_option, a);
                 });
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MODES: [ObjectMode; 4] = [
+        ObjectMode::Object,
+        ObjectMode::Complex,
+        ObjectMode::Extends,
+        ObjectMode::Subscription,
+    ];
+
+    /// Exhaustively pins `decide_container` against `spec/ObjectAttrs.tla`
+    /// (`ContainerErr`).
+    #[test]
+    fn container_decision_table_agrees_with_model() {
+        let mut rows = 0usize;
+        for mode in MODES {
+            for mode_count in 0..=2 {
+                for has_desc in [false, true] {
+                    for has_implements in [false, true] {
+                        for has_item_entity in [false, true] {
+                            for has_sub_disallowed_directive in [false, true] {
+                                let got = decide_container(ContainerSummary {
+                                    mode,
+                                    mode_count,
+                                    has_desc,
+                                    has_implements,
+                                    has_item_entity,
+                                    has_sub_disallowed_directive,
+                                });
+                                let is_sub = mode == ObjectMode::Subscription;
+                                let is_aug =
+                                    matches!(mode, ObjectMode::Complex | ObjectMode::Extends);
+                                assert_eq!(got.multiple_modes, mode_count > 1);
+                                assert_eq!(got.desc_on_augment, has_desc && is_aug);
+                                assert_eq!(
+                                    got.implements_on_subscription,
+                                    has_implements && is_sub
+                                );
+                                assert_eq!(got.entity_on_subscription, has_item_entity && is_sub);
+                                assert_eq!(
+                                    got.directive_on_subscription,
+                                    has_sub_disallowed_directive && is_sub
+                                );
+                                rows += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(rows, 4 * 3 * 16);
+    }
+
+    /// Exhaustively pins `decide_method` against `spec/ObjectAttrs.tla`
+    /// (`MethodOut`).
+    #[test]
+    fn method_decision_table_agrees_with_model() {
+        let mut rows = 0usize;
+        for object_mode in MODES {
+            for entity_count in 0..=2 {
+                for has_subscription_attr in [false, true] {
+                    for has_skip in [false, true] {
+                        for has_stream in [false, true] {
+                            for has_other_graphql_opts in [false, true] {
+                                let got = decide_method(MethodSummary {
+                                    object_mode,
+                                    entity_count,
+                                    has_subscription_attr,
+                                    has_skip,
+                                    has_stream,
+                                    has_other_graphql_opts,
+                                });
+                                let is_sub_mode = object_mode == ObjectMode::Subscription;
+                                let has_opts = has_stream || has_other_graphql_opts;
+                                if has_skip {
+                                    assert_eq!(got.kind, MethodKind::Skip);
+                                    assert_eq!(got.skip_with_entity, entity_count > 0);
+                                    assert_eq!(got.skip_with_graphql_opts, has_opts);
+                                    assert_eq!(
+                                        got.subscription_attr_on_method,
+                                        has_subscription_attr
+                                    );
+                                    assert!(!got.stream_on_subscription);
+                                } else if entity_count > 0 {
+                                    assert_eq!(got.kind, MethodKind::Entity);
+                                    assert_eq!(got.entity_on_subscription, is_sub_mode);
+                                    assert_eq!(got.multiple_entities, entity_count > 1);
+                                    assert_eq!(
+                                        got.entity_with_subscription_attr,
+                                        has_subscription_attr
+                                    );
+                                    assert_eq!(got.entity_with_graphql_opts, has_opts);
+                                    assert!(!got.stream_on_subscription);
+                                } else {
+                                    let is_sub = is_sub_mode || has_subscription_attr;
+                                    let want_site = if is_sub {
+                                        Site::Subscription
+                                    } else if has_stream {
+                                        Site::ListStream
+                                    } else {
+                                        Site::Resolver
+                                    };
+                                    assert_eq!(got.kind, MethodKind::Field(want_site));
+                                    assert_eq!(
+                                        got.subscription_attr_on_method,
+                                        has_subscription_attr
+                                    );
+                                    assert_eq!(got.stream_on_subscription, is_sub && has_stream);
+                                    // StreamNotSilentlyDropped: if accepted with stream, site is ListStream.
+                                    let any_err = got.subscription_attr_on_method
+                                        || got.stream_on_subscription;
+                                    if has_stream && !any_err {
+                                        assert_eq!(got.kind, MethodKind::Field(Site::ListStream));
+                                    }
+                                }
+                                rows += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(rows, 4 * 3 * 16);
     }
 }

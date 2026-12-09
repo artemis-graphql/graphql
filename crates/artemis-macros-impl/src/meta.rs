@@ -181,21 +181,141 @@ impl DirectiveMask {
         raw: true,
     };
 
-    pub(crate) const ALL: Self = Self {
-        deprecation: true,
-        key: true,
-        shareable: true,
-        external: true,
-        requires: true,
-        provides: true,
-        override_from: true,
+    pub(crate) const SUBSCRIPTION: Self = Self {
+        deprecation: false,
+        key: false,
+        shareable: false,
+        external: false,
+        requires: false,
+        provides: false,
+        override_from: false,
         inaccessible: true,
         tag: true,
-        interface_object: true,
-        one_of: true,
-        specified_by: true,
+        interface_object: false,
+        one_of: false,
+        specified_by: false,
         raw: true,
     };
+
+    pub(crate) const UNION: Self = Self {
+        deprecation: false,
+        key: false,
+        shareable: false,
+        external: false,
+        requires: false,
+        provides: false,
+        override_from: false,
+        inaccessible: true,
+        tag: true,
+        interface_object: false,
+        one_of: false,
+        specified_by: false,
+        raw: true,
+    };
+
+    pub(crate) const INTERFACE: Self = Self {
+        deprecation: false,
+        key: true,
+        shareable: false,
+        external: false,
+        requires: false,
+        provides: false,
+        override_from: false,
+        inaccessible: true,
+        tag: true,
+        interface_object: false,
+        one_of: false,
+        specified_by: false,
+        raw: true,
+    };
+
+    /// Whether this mask permits a parsed [`Directive`].
+    pub(crate) const fn allows(&self, d: &Directive) -> bool {
+        match d {
+            Directive::Deprecated(_) => self.deprecation,
+            Directive::Key { .. } => self.key,
+            Directive::Shareable => self.shareable,
+            Directive::External => self.external,
+            Directive::Requires(_) => self.requires,
+            Directive::Provides(_) => self.provides,
+            Directive::OverrideFrom { .. } => self.override_from,
+            Directive::Inaccessible => self.inaccessible,
+            Directive::Tag(_) => self.tag,
+            Directive::InterfaceObject => self.interface_object,
+            Directive::OneOf => self.one_of,
+            Directive::SpecifiedBy(_) => self.specified_by,
+            Directive::Raw(_) => self.raw,
+        }
+    }
+}
+
+/// An explicit SDL default value for a GraphQL argument (`default = <expr>` or
+/// `default_sdl = "..."`). The two forms are mutually exclusive.
+#[derive(Clone)]
+pub(crate) enum ArgDefault {
+    Expr(Box<Expr>),
+    Sdl(LitStr),
+}
+
+impl ArgDefault {
+    /// Set `default = <expr>`, rejecting duplicates or combination with `default_sdl`.
+    pub(crate) fn set_expr(slot: &mut Option<Self>, expr: Expr, span: Span) -> syn::Result<()> {
+        match slot {
+            None => {
+                *slot = Some(Self::Expr(Box::new(expr)));
+                Ok(())
+            }
+            Some(Self::Expr(_)) => Err(syn::Error::new(
+                span,
+                "`default` cannot be specified more than once",
+            )),
+            Some(Self::Sdl(_)) => Err(syn::Error::new(
+                span,
+                "`default` and `default_sdl` cannot be combined; keep one",
+            )),
+        }
+    }
+
+    /// Set `default_sdl = "..."`, rejecting duplicates or combination with `default`.
+    pub(crate) fn set_sdl(slot: &mut Option<Self>, lit: LitStr, span: Span) -> syn::Result<()> {
+        match slot {
+            None => {
+                *slot = Some(Self::Sdl(lit));
+                Ok(())
+            }
+            Some(Self::Sdl(_)) => Err(syn::Error::new(
+                span,
+                "`default_sdl` cannot be specified more than once",
+            )),
+            Some(Self::Expr(_)) => Err(syn::Error::new(
+                span,
+                "`default` and `default_sdl` cannot be combined; keep one",
+            )),
+        }
+    }
+
+    /// Emit `.default_value(...)` directly into `out`.
+    pub(crate) fn emit_call(
+        &self,
+        meta: MetaPath<'_>,
+        server: CratePath<'_>,
+        out: &mut TokenStream,
+    ) {
+        let cs = Span::call_site();
+        emit::punct(out, '.', Spacing::Alone, cs);
+        emit::ident(out, "default_value", cs);
+        emit::group(out, Delimiter::Parenthesis, cs, |d| match self {
+            Self::Sdl(sdl) => {
+                meta.emit(d, cs);
+                emit::colon2(d, cs);
+                emit::ident(d, "parse_const_value", cs);
+                emit::group(d, Delimiter::Parenthesis, cs, |s| sdl.to_tokens(s));
+            }
+            Self::Expr(expr) => {
+                emit_default_expr_to_ast(expr, meta, server, d);
+            }
+        });
+    }
 }
 
 /// A parsed federation or standard directive attached to a GraphQL item.
@@ -355,6 +475,9 @@ impl Directives {
             } else {
                 None
             };
+            if self.has_deprecation() {
+                return Err(meta.error("`deprecation` cannot be specified more than once"));
+            }
             self.items.push(Directive::Deprecated(reason));
             Ok(true)
         } else if mask.key && id == "key" {
@@ -444,13 +567,19 @@ impl Directives {
         }
     }
 
-    pub(crate) fn try_parse_meta(&mut self, meta: &ParseNestedMeta<'_>) -> syn::Result<bool> {
-        self.try_parse_meta_masked(meta, DirectiveMask::ALL)
+    /// Whether an explicit or Rust-derived `@deprecated` directive is already present.
+    pub(crate) fn has_deprecation(&self) -> bool {
+        self.items
+            .iter()
+            .any(|d| matches!(d, Directive::Deprecated(_)))
     }
 
     /// Add `@deprecated` if a standard Rust `#[deprecated]` attribute is present
     /// and no explicit `deprecation` was already added.
     pub(crate) fn add_rust_deprecated(&mut self, attrs: &[Attribute]) {
+        if self.has_deprecation() {
+            return;
+        }
         match extract_rust_deprecated(attrs) {
             RustDeprecation::None => {}
             RustDeprecation::Bare => self.items.push(Directive::Deprecated(None)),
@@ -697,4 +826,62 @@ pub(crate) fn parse_rename_rule(lit: &LitStr, errors: &mut Errors) -> Option<Ren
 /// Helper to extract a raw-prefix-stripped identifier name without extra clones.
 pub(crate) fn ident_name(ident: &syn::Ident) -> String {
     crate::names::strip_raw_owned(ident.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use syn::parse_quote;
+
+    #[test]
+    fn add_rust_deprecated_is_noop_when_explicit_deprecation_exists() {
+        let mut dirs = Directives::default();
+        dirs.items
+            .push(Directive::Deprecated(Some("use newField".to_owned())));
+        let item: syn::ItemFn = parse_quote! {
+            #[deprecated(note = "rust note")]
+            fn old() {}
+        };
+        dirs.add_rust_deprecated(&item.attrs);
+        let dep_count = dirs
+            .items
+            .iter()
+            .filter(|d| matches!(d, Directive::Deprecated(_)))
+            .count();
+        assert_eq!(dep_count, 1, "add_rust_deprecated must not add a duplicate");
+    }
+
+    #[test]
+    fn arg_default_transitions_reject_duplicates_and_combinations() {
+        let span = Span::call_site();
+        let expr: Expr = parse_quote!(1);
+        let lit: LitStr = parse_quote!("1");
+
+        // Setting expr then expr -> error; expr then sdl -> error.
+        let mut slot = None;
+        assert!(ArgDefault::set_expr(&mut slot, expr.clone(), span).is_ok());
+        assert!(matches!(slot, Some(ArgDefault::Expr(_))));
+        assert!(ArgDefault::set_expr(&mut slot, expr.clone(), span).is_err());
+        assert!(ArgDefault::set_sdl(&mut slot, lit.clone(), span).is_err());
+
+        // Setting sdl then sdl -> error; sdl then expr -> error.
+        let mut slot = None;
+        assert!(ArgDefault::set_sdl(&mut slot, lit.clone(), span).is_ok());
+        assert!(matches!(slot, Some(ArgDefault::Sdl(_))));
+        assert!(ArgDefault::set_sdl(&mut slot, lit, span).is_err());
+        assert!(ArgDefault::set_expr(&mut slot, expr, span).is_err());
+    }
+
+    #[test]
+    fn duplicate_deprecation_directive_is_rejected() {
+        let attr: Attribute = parse_quote!(#[graphql(deprecation = "a", deprecation = "b")]);
+        let mut dirs = Directives::default();
+        let res = attr.parse_nested_meta(|meta| {
+            assert!(dirs.try_parse_meta_masked(&meta, DirectiveMask::FIELD)?);
+            Ok(())
+        });
+        assert!(res.is_err(), "duplicate deprecation must be rejected");
+        assert!(dirs.has_deprecation());
+        assert_eq!(dirs.items.len(), 1);
+    }
 }

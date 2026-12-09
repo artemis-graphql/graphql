@@ -17,7 +17,7 @@ use crate::forms::{
     EntitySym, EntityType, MarkerSym, NameRule, Naming, NamingError, Pos1, StreamError,
     decide_entity_fn, decide_entity_item, decide_entity_key, decide_naming, decide_stream,
 };
-use crate::func::{self, Func, Gen, Role, Site, StrippedHelper};
+use crate::func::{self, Func, Gen, ReceiverMode, Role, Site, StrippedHelper};
 use crate::names::{did_you_mean, to_camel_case_owned};
 use crate::sdl::{DisplayAstType, FieldInfo, Kind, Loaded, Root, Schema, SchemaSource, TypeInfo};
 use crate::types::{Shape, unwrap_named};
@@ -1218,7 +1218,7 @@ fn plan_registration(
 }
 
 /// Emit `.method(...)` chained onto the builder expression directly into `out`.
-/// When `f.receiver` is true, the closure argument is wrapped in
+/// When `f.is_self_arc()` is true, the closure argument is wrapped in
 /// `{ let __artemis_this = Arc::clone(&__artemis_this); <closure> }` so every
 /// registration chains cleanly without per-method `let __artemis_builder` bindings.
 #[allow(clippy::too_many_lines)]
@@ -1244,7 +1244,7 @@ fn emit_registration_chain(
         empty,
     };
     let emit_closure = |args: &mut TokenStream, emit_inner: &dyn Fn(&mut TokenStream)| {
-        if f.receiver {
+        if f.is_self_arc() {
             emit::group(args, Delimiter::Brace, cs, |blk| {
                 emit::ident(blk, "let", cs);
                 emit::ident(blk, "__artemis_this", cs);
@@ -2005,13 +2005,20 @@ pub(crate) fn resolvers(attr: TokenStream, item: TokenStream) -> TokenStream {
                 &method.sig,
                 &m.helpers,
                 m.marker.fallback_site(),
+                ReceiverMode::SelfArc,
                 &mut errors,
             );
             continue;
         };
         let before = errors.is_empty();
         let mut local = m.helper_errors;
-        let f = func::parse(&method.sig, &m.helpers, target.site(), &mut local);
+        let f = func::parse(
+            &method.sig,
+            &m.helpers,
+            target.site(),
+            ReceiverMode::SelfArc,
+            &mut local,
+        );
         if let Some(schema) = &cx.schema {
             check_sdl(&target, &f, schema, &method.sig.ident, &mut local);
         }
@@ -2024,7 +2031,7 @@ pub(crate) fn resolvers(attr: TokenStream, item: TokenStream) -> TokenStream {
             cx.schema.as_ref(),
         ) {
             Ok(idx) => {
-                uses_self |= f.receiver;
+                uses_self |= f.is_self_arc();
                 let plan =
                     plan_registration(&seen.entries[idx].0, &f, &mut local, ret_span(&method.sig));
                 (Some(idx), plan)
@@ -2035,7 +2042,7 @@ pub(crate) fn resolvers(attr: TokenStream, item: TokenStream) -> TokenStream {
                     method.sig.ident.span(),
                     format!("`{coord}` is already registered by {prev}"),
                 );
-                uses_self |= f.receiver;
+                uses_self |= f.is_self_arc();
                 let plan = plan_registration(&dup_target, &f, &mut local, ret_span(&method.sig));
                 (None, plan)
             }
@@ -2260,13 +2267,13 @@ pub(crate) fn function(marker: Marker, attr: TokenStream, item: TokenStream) -> 
     let ret = ret_span(&item_fn.sig);
     let mut registered: Option<(Target, Func<'_>, RegistrationPlan)> = None;
     if let Some(target) = target {
-        let f = func::parse(&item_fn.sig, &helpers, target.site(), &mut errors);
-        if f.receiver {
-            errors.at(
-                item_fn.sig.ident.span(),
-                "functions taking `self` must be in a #[resolvers] impl block",
-            );
-        }
+        let f = func::parse(
+            &item_fn.sig,
+            &helpers,
+            target.site(),
+            ReceiverMode::FreeFn,
+            &mut errors,
+        );
         if let Some(schema) = &cx.schema {
             check_sdl(&target, &f, schema, &item_fn.sig.ident, &mut errors);
         }
@@ -2280,7 +2287,13 @@ pub(crate) fn function(marker: Marker, attr: TokenStream, item: TokenStream) -> 
         // Still check the parameters, so every problem is reported at once
         // and the function itself compiles. A returned stream is not reported:
         // whether `stream` was meant is in the arguments (`NoSpuriousTargetError`).
-        func::parse(&item_fn.sig, &helpers, marker.fallback_site(), &mut errors);
+        func::parse(
+            &item_fn.sig,
+            &helpers,
+            marker.fallback_site(),
+            ReceiverMode::FreeFn,
+            &mut errors,
+        );
     }
     let krate = cx.krate;
     let vis = &item_fn.vis;

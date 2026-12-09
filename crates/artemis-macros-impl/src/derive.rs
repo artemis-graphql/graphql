@@ -752,7 +752,6 @@ pub(crate) fn simple_object(item: TokenStream) -> TokenStream {
         let mut f_name: Option<(String, Span, Span)> = None;
         let mut skip = false;
         let mut f_dirs = Directives::default();
-        let mut has_explicit_deprecation = false;
 
         for_each_graphql_attr(&field.attrs, &mut errors, |meta, errors| {
             if meta.path.is_ident("name") {
@@ -764,18 +763,8 @@ pub(crate) fn simple_object(item: TokenStream) -> TokenStream {
                 if !check_dup(skip, meta.path.span(), "skip", errors) {
                     skip = true;
                 }
-            } else {
-                if meta.path.is_ident("deprecation") {
-                    has_explicit_deprecation = true;
-                }
-                if !f_dirs.try_parse_meta_masked(meta, DirectiveMask::FIELD)? {
-                    report_unknown_attr(
-                        meta,
-                        "#[graphql] on an output field",
-                        FIELD_ALLOWED,
-                        errors,
-                    );
-                }
+            } else if !f_dirs.try_parse_meta_masked(meta, DirectiveMask::FIELD)? {
+                report_unknown_attr(meta, "#[graphql] on an output field", FIELD_ALLOWED, errors);
             }
             Ok(())
         });
@@ -793,7 +782,7 @@ pub(crate) fn simple_object(item: TokenStream) -> TokenStream {
                     "`skip` fields are hidden from GraphQL; remove field directives",
                 );
             }
-        } else if !has_explicit_deprecation {
+        } else {
             f_dirs.add_rust_deprecated(&field.attrs);
         }
 
@@ -1139,7 +1128,6 @@ pub(crate) fn input_object(item: TokenStream) -> TokenStream {
         let mut default_sdl: Option<(LitStr, Span)> = None;
         let mut skip = false;
         let mut f_dirs = Directives::default();
-        let mut has_explicit_deprecation = false;
 
         for_each_graphql_attr(&field.attrs, &mut errors, |meta, errors| {
             if meta.path.is_ident("name") {
@@ -1181,18 +1169,8 @@ pub(crate) fn input_object(item: TokenStream) -> TokenStream {
                 if !check_dup(skip, meta.path.span(), "skip", errors) {
                     skip = true;
                 }
-            } else {
-                if meta.path.is_ident("deprecation") {
-                    has_explicit_deprecation = true;
-                }
-                if !f_dirs.try_parse_meta_masked(meta, DirectiveMask::INPUT_VALUE)? {
-                    report_unknown_attr(
-                        meta,
-                        "#[graphql] on an input field",
-                        FIELD_ALLOWED,
-                        errors,
-                    );
-                }
+            } else if !f_dirs.try_parse_meta_masked(meta, DirectiveMask::INPUT_VALUE)? {
+                report_unknown_attr(meta, "#[graphql] on an input field", FIELD_ALLOWED, errors);
             }
             Ok(())
         });
@@ -1231,9 +1209,7 @@ pub(crate) fn input_object(item: TokenStream) -> TokenStream {
                 );
             }
         } else {
-            if !has_explicit_deprecation {
-                f_dirs.add_rust_deprecated(&field.attrs);
-            }
+            f_dirs.add_rust_deprecated(&field.attrs);
             if let Some(prev) = fields
                 .iter()
                 .find(|prev: &&F<'_>| !prev.skip && prev.name == name)
@@ -1560,7 +1536,6 @@ pub(crate) fn enumeration(item: TokenStream) -> TokenStream {
         }
         let mut v_name: Option<(String, Span)> = None;
         let mut v_dirs = Directives::default();
-        let mut has_explicit_deprecation = false;
 
         for_each_graphql_attr(&v.attrs, &mut errors, |meta, errors| {
             if meta.path.is_ident("name") {
@@ -1568,25 +1543,18 @@ pub(crate) fn enumeration(item: TokenStream) -> TokenStream {
                 if !check_dup(v_name.is_some(), meta.path.span(), "name", errors) {
                     v_name = Some((s.value(), s.span()));
                 }
-            } else {
-                if meta.path.is_ident("deprecation") {
-                    has_explicit_deprecation = true;
-                }
-                if !v_dirs.try_parse_meta_masked(meta, DirectiveMask::ENUM_VALUE)? {
-                    report_unknown_attr(
-                        meta,
-                        "#[graphql] on an enum variant",
-                        VARIANT_ALLOWED,
-                        errors,
-                    );
-                }
+            } else if !v_dirs.try_parse_meta_masked(meta, DirectiveMask::ENUM_VALUE)? {
+                report_unknown_attr(
+                    meta,
+                    "#[graphql] on an enum variant",
+                    VARIANT_ALLOWED,
+                    errors,
+                );
             }
             Ok(())
         });
 
-        if !has_explicit_deprecation {
-            v_dirs.add_rust_deprecated(&v.attrs);
-        }
+        v_dirs.add_rust_deprecated(&v.attrs);
         let (name, span) = v_name.unwrap_or_else(|| {
             (
                 rule.apply_owned(strip_raw_owned(v.ident.to_string())),

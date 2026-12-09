@@ -263,21 +263,98 @@ impl<'a> Output<'a> {
     }
 }
 
+/// How a parsed function receives `&self`, if at all.
+///
+/// Replaces the previous dual booleans (`receiver`, `parent_receiver`) so an
+/// impossible `(true, true)` combination cannot be represented and every codegen
+/// branch matches exhaustively (`spec/Params.tla`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum Receiver {
+    /// Free function or associated function without `self`.
+    #[default]
+    None,
+    /// `&self` on a stateful container moved into `Arc<Self>` at registration
+    /// (`#[resolvers]`, `#[object]`, `#[object(extends)]`, `#[object(subscription)]`).
+    SelfArc,
+    /// `&self` extracted from the GraphQL parent object (`ctx.parent::<Self>()` /
+    /// `ctx.parent_arc::<Self>()`) on `#[object(complex)]` field resolvers.
+    Parent,
+}
+
+/// How the enclosing container supplies `&self` to a function (`spec/Params.tla`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ReceiverMode {
+    /// Free function outside any `impl` block (no `self` available).
+    FreeFn,
+    /// Stateful `impl` block moved into `Arc<Self>` at registration.
+    SelfArc,
+    /// `#[object(complex)]` `impl` block where `&self` is the parent object
+    /// (available on field/stream resolvers, never on entity resolvers).
+    Parent,
+}
+
+/// Why a `self` receiver on a function is rejected (`spec/Params.tla`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ReceiverError {
+    /// Receiver is not `&self` (`self`, `mut self`, `&mut self`).
+    NotSharedRef,
+    /// `#[entity_key]` only projects key fields to a loader key and cannot take `self`.
+    EntityLoader,
+    /// Free function outside `#[resolvers]` cannot take `self`.
+    FreeFn,
+    /// `#[object(complex)]` entity resolver constructs `Self` and has no `self` instance.
+    ComplexNoSelf,
+}
+
+/// Pure decision table for receiver classification (`spec/Params.tla` `DecideReceiver`).
+pub(crate) const fn decide_receiver(
+    site: Site,
+    mode: ReceiverMode,
+    has_receiver: bool,
+    is_shared_ref: bool,
+) -> Result<Receiver, ReceiverError> {
+    if !has_receiver {
+        return Ok(Receiver::None);
+    }
+    if !is_shared_ref {
+        return Err(ReceiverError::NotSharedRef);
+    }
+    if matches!(site, Site::EntityLoader) {
+        return Err(ReceiverError::EntityLoader);
+    }
+    match mode {
+        ReceiverMode::FreeFn => Err(ReceiverError::FreeFn),
+        ReceiverMode::SelfArc => Ok(Receiver::SelfArc),
+        ReceiverMode::Parent => match site {
+            Site::Resolver | Site::ListStream => Ok(Receiver::Parent),
+            Site::Subscription | Site::EntitySingle | Site::EntityBatch | Site::EntityLoader => {
+                Err(ReceiverError::ComplexNoSelf)
+            }
+        },
+    }
+}
+
 /// A parsed function borrowing its identifier and types from its `Signature`.
 #[derive(Clone)]
 pub(crate) struct Func<'a> {
     pub(crate) ident: &'a Ident,
     pub(crate) is_async: bool,
-    pub(crate) receiver: bool,
-    /// When `true`, `&self` is borrowed (sync) or `Arc`-cloned (async) from
-    /// `ctx.parent::<Self>()` / `ctx.parent_arc::<Self>()` (used by
-    /// `artemis-code-first`'s `#[object(complex)]` on `SimpleObject`s).
-    pub(crate) parent_receiver: bool,
+    pub(crate) receiver: Receiver,
     pub(crate) params: Vec<Param<'a>>,
     pub(crate) output: Output<'a>,
 }
 
 impl<'a> Func<'a> {
+    /// Whether the function receives `&self` via a registered `Arc<Self>`.
+    pub(crate) const fn is_self_arc(&self) -> bool {
+        matches!(self.receiver, Receiver::SelfArc)
+    }
+
+    /// Whether the function receives `&self` from `ctx.parent::<Self>()` / `parent_arc`.
+    pub(crate) const fn is_parent_receiver(&self) -> bool {
+        matches!(self.receiver, Receiver::Parent)
+    }
+
     /// Whether any parameter moves `Ctx` or `Representation` by value (in
     /// which case extractions must bind locals before the call so borrows of
     /// `ctx`/`rep` finish before the move).
@@ -287,9 +364,9 @@ impl<'a> Func<'a> {
             .any(|p| matches!(Use::of(&p.role), Use::MoveCtx | Use::MoveRep))
     }
 
-    /// Number of fallible extractions (including `parent_receiver`).
+    /// Number of fallible extractions (including `Receiver::Parent`).
     fn fallible_count(&self) -> usize {
-        usize::from(self.parent_receiver)
+        usize::from(self.is_parent_receiver())
             + self
                 .params
                 .iter()
@@ -395,13 +472,14 @@ pub(crate) fn strip_helpers(sig: &mut Signature, errors: &mut Errors) -> Vec<Str
     helpers
 }
 
-/// Analyse `sig` for `site` using helper attributes previously stripped by
-/// [`strip_helpers`], borrowing identifiers and types directly from `sig`
-/// without cloning AST nodes.
+/// Analyse `sig` for `site` and `receiver_mode` using helper attributes
+/// previously stripped by [`strip_helpers`], borrowing identifiers and types
+/// directly from `sig` without cloning AST nodes.
 pub(crate) fn parse<'a>(
     sig: &'a Signature,
     helpers: &[StrippedHelper],
     site: Site,
+    receiver_mode: ReceiverMode,
     errors: &mut Errors,
 ) -> Func<'a> {
     if let Some(param) = sig
@@ -418,28 +496,44 @@ pub(crate) fn parse<'a>(
             ),
         );
     }
-    let mut receiver = false;
+    let mut receiver = Receiver::None;
     let mut params = Vec::with_capacity(sig.inputs.len());
     let mut uses = Uses::default();
     let mut h_pos = 0usize;
     for (input_idx, input) in sig.inputs.iter().enumerate() {
         match input {
             FnArg::Receiver(r) => {
-                if r.reference.is_none() || r.mutability.is_some() {
-                    errors.spanned(
-                        r,
-                        "take `&self`: the value is shared by every request (registration \
-                         moves it into an `Arc`)",
-                    );
+                let is_shared_ref = r.reference.is_some() && r.mutability.is_none();
+                match decide_receiver(site, receiver_mode, true, is_shared_ref) {
+                    Ok(rec) => receiver = rec,
+                    Err(ReceiverError::NotSharedRef) => {
+                        errors.spanned(
+                            r,
+                            "take `&self`: the value is shared by every request (registration \
+                             moves it into an `Arc`)",
+                        );
+                    }
+                    Err(ReceiverError::EntityLoader) => {
+                        errors.spanned(
+                            r,
+                            "an #[entity_key] function only maps key fields to a loader key; it \
+                             cannot take `self`",
+                        );
+                    }
+                    Err(ReceiverError::FreeFn) => {
+                        errors.at(
+                            sig.ident.span(),
+                            "functions taking `self` must be in a #[resolvers] impl block",
+                        );
+                    }
+                    Err(ReceiverError::ComplexNoSelf) => {
+                        errors.spanned(
+                            r,
+                            "an #[entity] method on #[object(complex)] constructs the object from \
+                             a representation and cannot take `self`",
+                        );
+                    }
                 }
-                if site == Site::EntityLoader {
-                    errors.spanned(
-                        r,
-                        "an #[entity_key] function only maps key fields to a loader key; it \
-                         cannot take `self`",
-                    );
-                }
-                receiver = true;
             }
             FnArg::Typed(pt) => {
                 let helper = if helpers.get(h_pos).is_some_and(|h| h.input_idx == input_idx) {
@@ -482,7 +576,6 @@ pub(crate) fn parse<'a>(
         ident: &sig.ident,
         is_async: sig.asyncness.is_some(),
         receiver,
-        parent_receiver: false,
         params,
         output,
     }
@@ -1389,7 +1482,7 @@ fn emit_pre(
     out: &mut TokenStream,
 ) {
     let cs = Span::call_site();
-    if f.parent_receiver {
+    if f.is_parent_receiver() {
         emit::ident(out, "let", cs);
         emit::ident(out, "__artemis_this", cs);
         emit::punct(out, '=', Spacing::Alone, cs);
@@ -1423,7 +1516,7 @@ fn emit_pre(
 
 fn emit_post(f: &Func<'_>, out: &mut TokenStream) {
     let cs = Span::call_site();
-    if f.parent_receiver {
+    if f.is_parent_receiver() {
         emit::ident(out, "let", cs);
         emit::ident(out, "__artemis_this", cs);
         emit::punct(out, '=', Spacing::Alone, cs);
@@ -1455,13 +1548,20 @@ fn emit_call(
     g.callee.to_tokens(out);
     emit::group(out, Delimiter::Parenthesis, cs, |args| {
         let mut first = true;
-        if f.receiver || (f.parent_receiver && f.is_async) {
-            emit::punct(args, '&', Spacing::Alone, cs);
-            emit::ident(args, "__artemis_this", cs);
-            first = false;
-        } else if f.parent_receiver {
-            emit::ident(args, "__artemis_this", cs);
-            first = false;
+        match f.receiver {
+            Receiver::None => {}
+            Receiver::SelfArc => {
+                emit::punct(args, '&', Spacing::Alone, cs);
+                emit::ident(args, "__artemis_this", cs);
+                first = false;
+            }
+            Receiver::Parent => {
+                if f.is_async {
+                    emit::punct(args, '&', Spacing::Alone, cs);
+                }
+                emit::ident(args, "__artemis_this", cs);
+                first = false;
+            }
         }
         for (i, p) in f.params.iter().enumerate() {
             if !first {
@@ -1499,7 +1599,7 @@ fn emit_call(
 }
 
 fn emit_this_clone(f: &Func<'_>, out: &mut TokenStream) {
-    if f.receiver {
+    if f.is_self_arc() {
         let cs = Span::call_site();
         emit::ident(out, "let", cs);
         emit::ident(out, "__artemis_this", cs);
@@ -1586,7 +1686,7 @@ fn emit_pre_collapsed(g: &Gen<'_>, f: &Func<'_>, ctx: &str, rep: &str, out: &mut
             emit::path(blk, &["core", "result", "Result", "Ok"], cs);
             emit::group(blk, Delimiter::Parenthesis, cs, |ok| {
                 emit::group(ok, Delimiter::Parenthesis, cs, |tup| {
-                    if f.parent_receiver {
+                    if f.is_parent_receiver() {
                         emit::ident(tup, ctx, cs);
                         emit::punct(tup, '.', Spacing::Alone, cs);
                         emit::ident(tup, if f.is_async { "parent_arc" } else { "parent" }, cs);
@@ -1617,7 +1717,7 @@ fn emit_post_collapsed(f: &Func<'_>, out: &mut TokenStream) {
     let cs = Span::call_site();
     emit::ident(out, "let", cs);
     emit::group(out, Delimiter::Parenthesis, cs, |tup| {
-        if f.parent_receiver {
+        if f.is_parent_receiver() {
             emit::ident(tup, "__artemis_this", cs);
             emit::punct(tup, ',', Spacing::Alone, cs);
         }
@@ -1639,8 +1739,8 @@ fn emit_closure_body(g: &Gen<'_>, f: &Func<'_>, ctx: &str, rep: &str, body: &mut
     let cs = Span::call_site();
     let has_async_parent_ref =
         f.is_async && f.params.iter().any(|p| is_typed_parent_ref(p).is_some());
-    let direct_async = f.is_async && !f.receiver && !f.parent_receiver && !has_async_parent_ref;
-    let inline = (!f.is_async || direct_async) && !f.moves_ctx_or_rep() && !f.parent_receiver;
+    let direct_async = f.is_async && matches!(f.receiver, Receiver::None) && !has_async_parent_ref;
+    let inline = (!f.is_async || direct_async) && !f.moves_ctx_or_rep() && !f.is_parent_receiver();
     if !inline {
         emit_pre(g, f, ctx, rep, false, body);
     }
@@ -2081,7 +2181,7 @@ mod tests {
     fn err(site: Site, mut f: syn::ItemFn) -> String {
         let mut errors = Errors::default();
         let helpers = strip_helpers(&mut f.sig, &mut errors);
-        let _ = parse(&f.sig, &helpers, site, &mut errors);
+        let _ = parse(&f.sig, &helpers, site, ReceiverMode::SelfArc, &mut errors);
         errors
             .finish()
             .expect_err("expected parameter error")
@@ -2190,7 +2290,13 @@ mod tests {
         {
             let mut errors = Errors::default();
             let helpers = strip_helpers(&mut f.sig, &mut errors);
-            let _ = parse(&f.sig, &helpers, Site::Resolver, &mut errors);
+            let _ = parse(
+                &f.sig,
+                &helpers,
+                Site::Resolver,
+                ReceiverMode::SelfArc,
+                &mut errors,
+            );
             let msg = errors.finish().unwrap_err().to_string();
             assert!(msg.contains("one role attribute"), "{msg}");
             assert!(f.sig.inputs.iter().all(|i| match i {
@@ -2227,7 +2333,13 @@ mod tests {
         };
         let mut errors = Errors::default();
         let helpers = strip_helpers(&mut f.sig, &mut errors);
-        let func = parse(&f.sig, &helpers, Site::Subscription, &mut errors);
+        let func = parse(
+            &f.sig,
+            &helpers,
+            Site::Subscription,
+            ReceiverMode::SelfArc,
+            &mut errors,
+        );
         assert!(errors.is_empty());
         assert_eq!(func.params.len(), 2);
         assert!(matches!(func.params[0].role, Role::Local(_)));
@@ -2489,7 +2601,7 @@ mod tests {
                         sig.inputs.push(build_fn_arg(1, h, t));
                         let mut errors = Errors::default();
                         let helpers = strip_helpers(&mut sig, &mut errors);
-                        let func = parse(&sig, &helpers, site, &mut errors);
+                        let func = parse(&sig, &helpers, site, ReceiverMode::SelfArc, &mut errors);
                         let got = func.params.first().map_or("err", abstract_role);
                         let want =
                             model_admit(site_name, model_classify(site_name, is_async, h, t));
@@ -2505,6 +2617,68 @@ mod tests {
             }
         }
         assert_eq!(rows, 6 * 2 * 8 * 15);
+    }
+
+    /// Exhaustively pins `decide_receiver` and `parse` against `spec/Params.tla`
+    /// (`DecideReceiver` / `EveryReceiverSupplied`).
+    #[test]
+    fn receiver_decision_table_agrees_with_the_model() {
+        let modes = [
+            ("free_fn", ReceiverMode::FreeFn),
+            ("self_arc", ReceiverMode::SelfArc),
+            ("parent", ReceiverMode::Parent),
+        ];
+        let mut rows = 0usize;
+        for (site_name, site) in SITES {
+            for (mode_name, mode) in modes {
+                for has_recv in [false, true] {
+                    for is_shared_ref in [false, true] {
+                        let got = decide_receiver(site, mode, has_recv, is_shared_ref);
+                        let want = if !has_recv {
+                            Ok(Receiver::None)
+                        } else if !is_shared_ref {
+                            Err(ReceiverError::NotSharedRef)
+                        } else if site == Site::EntityLoader {
+                            Err(ReceiverError::EntityLoader)
+                        } else {
+                            match mode {
+                                ReceiverMode::FreeFn => Err(ReceiverError::FreeFn),
+                                ReceiverMode::SelfArc => Ok(Receiver::SelfArc),
+                                ReceiverMode::Parent => match site {
+                                    Site::Resolver | Site::ListStream => Ok(Receiver::Parent),
+                                    _ => Err(ReceiverError::ComplexNoSelf),
+                                },
+                            }
+                        };
+                        assert_eq!(
+                            got, want,
+                            "{site_name} {mode_name} has_recv={has_recv} shared={is_shared_ref}"
+                        );
+
+                        // Also verify through real `func::parse`.
+                        let mut sig: Signature = if !has_recv {
+                            parse_quote!(fn f())
+                        } else if is_shared_ref {
+                            parse_quote!(fn f(&self))
+                        } else {
+                            parse_quote!(fn f(&mut self))
+                        };
+                        let mut errors = Errors::default();
+                        let helpers = strip_helpers(&mut sig, &mut errors);
+                        let parsed = parse(&sig, &helpers, site, mode, &mut errors);
+                        if let Ok(rec) = want {
+                            assert!(errors.is_empty(), "{site_name} {mode_name}");
+                            assert_eq!(parsed.receiver, rec);
+                        } else {
+                            assert!(!errors.is_empty(), "{site_name} {mode_name}");
+                            assert_eq!(parsed.receiver, Receiver::None);
+                        }
+                        rows += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(rows, 6 * 3 * 2 * 2);
     }
 
     #[test]
@@ -2567,7 +2741,7 @@ mod tests {
                         sig.inputs.push(a2.clone());
                         let mut errors = Errors::default();
                         let helpers = strip_helpers(&mut sig, &mut errors);
-                        let func = parse(&sig, &helpers, site, &mut errors);
+                        let func = parse(&sig, &helpers, site, ReceiverMode::SelfArc, &mut errors);
                         let got: Vec<&str> = func.params.iter().map(abstract_role).collect();
                         let r2 = model_classify(site_name, is_async, h2, t2);
                         let (k1, k2) = model_keep(site_name, r1, r2);
