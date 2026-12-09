@@ -1,7 +1,8 @@
 //! End-to-end HTTP tests for Apollo federated tracing (`ftv1`) through
-//! `artemis-axum`: automatic header translation in [`GraphQL`] when
-//! `.federated_tracing(true)` is enabled, and the [`federated_trace_request`]
-//! helper for custom [`GraphQLRequest`] handlers.
+//! `artemis-axum`: automatic header translation in [`GraphQL`] and
+//! [`GraphQLRequest::execute`] when `.federated_tracing(true)` is enabled,
+//! [`GraphQLRequest::federated_trace`] for [`GraphQLRequest::into_parts`], and
+//! the [`federated_trace_request`] helper for custom handlers.
 
 use artemis_axum::{GraphQL, GraphQLRequest, GraphQLResponse, federated_trace_request};
 use artemis_core::{Value, json};
@@ -201,16 +202,153 @@ async fn graphql_service_forwards_ftv1_header_end_to_end() {
 }
 
 #[tokio::test]
+async fn graphql_request_extractor_forwards_ftv1_header_automatically() {
+    async fn handler(State(server): State<Server>, req: GraphQLRequest) -> GraphQLResponse {
+        req.execute(&server).await
+    }
+
+    let app = Router::new()
+        .route("/graphql", post(handler).get(handler))
+        .with_state(federated_server());
+
+    // 1. POST with `apollo-federation-include-trace: ftv1` -> automatic trace, no HeaderMap.
+    let req = Request::post("/graphql")
+        .header("content-type", "application/json")
+        .header("apollo-federation-include-trace", "ftv1")
+        .body(Body::from(r#"{"query":"{ ping }"}"#))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let trace = decode_response_ftv1(&bytes).expect("extensions.ftv1 via GraphQLRequest POST");
+    assert!(
+        trace
+            .root
+            .unwrap()
+            .child
+            .iter()
+            .any(|n| matches!(&n.id, Some(ProtoNodeId::ResponseName(s)) if s == "ping"))
+    );
+
+    // 2. GET with `apollo-federation-include-trace: ftv1` -> automatic trace as well.
+    let get_req = Request::get("/graphql?query=%7B%20ping%20%7D")
+        .header("apollo-federation-include-trace", "ftv1")
+        .body(Body::empty())
+        .unwrap();
+    let get_resp = app.clone().oneshot(get_req).await.unwrap();
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    let get_bytes = get_resp.into_body().collect().await.unwrap().to_bytes();
+    let get_trace =
+        decode_response_ftv1(&get_bytes).expect("extensions.ftv1 via GraphQLRequest GET");
+    assert!(
+        get_trace
+            .root
+            .unwrap()
+            .child
+            .iter()
+            .any(|n| matches!(&n.id, Some(ProtoNodeId::ResponseName(s)) if s == "ping"))
+    );
+
+    // 3. Without the header (or unsupported value) -> no extensions.ftv1.
+    let plain_req = Request::post("/graphql")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"query":"{ ping }"}"#))
+        .unwrap();
+    let plain_resp = app.clone().oneshot(plain_req).await.unwrap();
+    assert_eq!(plain_resp.status(), StatusCode::OK);
+    let plain_bytes = plain_resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(decode_response_ftv1(&plain_bytes).is_none());
+
+    let wrong_req = Request::post("/graphql")
+        .header("content-type", "application/json")
+        .header("apollo-federation-include-trace", "ftv2")
+        .body(Body::from(r#"{"query":"{ ping }"}"#))
+        .unwrap();
+    let wrong_resp = app.oneshot(wrong_req).await.unwrap();
+    assert_eq!(wrong_resp.status(), StatusCode::OK);
+    let wrong_bytes = wrong_resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(decode_response_ftv1(&wrong_bytes).is_none());
+
+    // 4. Server without federated tracing enabled does not attach FederatedTraceRequest.
+    let untraced_server = Server::builder()
+        .sdl("type Query { hasTrace: Boolean! }")
+        .query("hasTrace", |ctx| {
+            Ok(ctx
+                .data_opt::<artemis_server::FederatedTraceRequest>()
+                .is_some())
+        })
+        .build()
+        .expect("valid server");
+    let untraced_app = Router::new()
+        .route("/graphql", post(handler))
+        .with_state(untraced_server);
+    let untraced_req = Request::post("/graphql")
+        .header("content-type", "application/json")
+        .header("apollo-federation-include-trace", "ftv1")
+        .body(Body::from(r#"{"query":"{ hasTrace }"}"#))
+        .unwrap();
+    let untraced_resp = untraced_app.oneshot(untraced_req).await.unwrap();
+    assert_eq!(untraced_resp.status(), StatusCode::OK);
+    let untraced_bytes = untraced_resp
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
+    assert_eq!(
+        std::str::from_utf8(&untraced_bytes).unwrap(),
+        r#"{"data":{"hasTrace":false}}"#
+    );
+}
+
+#[tokio::test]
+async fn graphql_request_into_parts_exposes_federated_trace() {
+    async fn handler(State(server): State<Server>, req: GraphQLRequest) -> GraphQLResponse {
+        let trace = req.federated_trace();
+        let (mut request, format) = req.into_parts();
+        if server.has_federated_tracing()
+            && let Some(trace) = trace
+        {
+            request = request.data(trace);
+        }
+        GraphQLResponse::new(server.execute(request).await, format)
+    }
+
+    let app = Router::new()
+        .route("/graphql", post(handler))
+        .with_state(federated_server());
+
+    let req = Request::post("/graphql")
+        .header("content-type", "application/json")
+        .header("apollo-federation-include-trace", "ftv1")
+        .body(Body::from(r#"{"query":"{ ping }"}"#))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let trace = decode_response_ftv1(&bytes).expect("extensions.ftv1 via into_parts");
+    assert!(
+        trace
+            .root
+            .unwrap()
+            .child
+            .iter()
+            .any(|n| matches!(&n.id, Some(ProtoNodeId::ResponseName(s)) if s == "ping"))
+    );
+}
+
+#[tokio::test]
 async fn graphql_request_extractor_with_helper_produces_ftv1_trace() {
     async fn handler(
         State(server): State<Server>,
         headers: HeaderMap,
-        mut req: GraphQLRequest,
+        req: GraphQLRequest,
     ) -> GraphQLResponse {
+        let (mut request, format) = req.into_parts();
         if let Some(trace) = federated_trace_request(&headers) {
-            req = req.data(trace);
+            request = request.data(trace);
         }
-        req.execute(&server).await
+        GraphQLResponse::new(server.execute(request).await, format)
     }
 
     let app = Router::new()

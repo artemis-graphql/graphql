@@ -20,11 +20,11 @@ static FEDERATED_TRACING_HEADER: http::header::HeaderName =
 /// Parse the `apollo-federation-include-trace` HTTP header into a typed
 /// [`artemis_server::FederatedTraceRequest`] context value.
 ///
-/// [`crate::GraphQL`] attaches this to every request automatically when
-/// federated tracing is enabled on the server
+/// Both [`crate::GraphQL`] and [`GraphQLRequest::execute`] attach this to
+/// every request automatically when federated tracing is enabled on the server
 /// ([`artemis_server::ServerBuilder::federated_tracing`]). Use this helper in
-/// custom handlers built on [`GraphQLRequest`] (or when registering
-/// `FederatedTracingInstrumentation` manually via
+/// custom handlers that do not go through [`GraphQLRequest::execute`] (or when
+/// registering `FederatedTracingInstrumentation` manually via
 /// [`artemis_server::ServerBuilder::instrumentation`]).
 #[inline]
 pub fn federated_trace_request(headers: &HeaderMap) -> Option<FederatedTraceRequest> {
@@ -265,6 +265,7 @@ pub struct GraphQLRequest {
     request: Request,
     format: ResponseFormat,
     stage: ExtractStage,
+    federated_trace: Option<FederatedTraceRequest>,
 }
 
 impl GraphQLRequest {
@@ -281,6 +282,19 @@ impl GraphQLRequest {
     /// The negotiated response media type.
     pub const fn format(&self) -> ResponseFormat {
         self.format
+    }
+
+    /// The parsed `apollo-federation-include-trace` header, if present and
+    /// recognized.
+    ///
+    /// [`GraphQLRequest::execute`] attaches this to the request automatically
+    /// when federated tracing is enabled on the server
+    /// ([`artemis_server::ServerBuilder::federated_tracing`]). Callers that
+    /// execute manually via [`into_parts`](Self::into_parts) can read it here
+    /// before consuming the extractor and attach it with
+    /// [`Request::data`](artemis_server::Request::data).
+    pub const fn federated_trace(&self) -> Option<FederatedTraceRequest> {
+        self.federated_trace
     }
 
     /// Attach a request-scoped value (see [`artemis_server::Request::data`]).
@@ -303,6 +317,11 @@ impl GraphQLRequest {
     /// refusal as [`GraphQLRequest::execute`] does (`405`, `Allow: POST`).
     /// Keep the restriction: widening `allowed_operations` lets a GET run a
     /// mutation.
+    ///
+    /// Because the extractor has no [`Server`] yet, the parsed
+    /// `apollo-federation-include-trace` header is not attached to `request`;
+    /// read [`federated_trace`](Self::federated_trace) beforehand if you
+    /// execute manually on a server with federated tracing enabled.
     pub fn into_parts(mut self) -> (Request, ResponseFormat) {
         // Re-apply the GET/HEAD restriction in case the caller replaced or
         // widened `request` via `request_mut()`.
@@ -312,6 +331,11 @@ impl GraphQLRequest {
 
     /// Execute on `server` and pair the response with the negotiated media
     /// type.
+    ///
+    /// When federated tracing is enabled on `server`
+    /// ([`artemis_server::ServerBuilder::federated_tracing`]), a recognized
+    /// `apollo-federation-include-trace` header parsed during extraction is
+    /// attached as [`FederatedTraceRequest`], matching [`crate::GraphQL`].
     ///
     /// A GET (or HEAD) naming a persisted mutation is refused here, with
     /// `405` and `Allow: POST`, as [`crate::GraphQL`] refuses it (GET
@@ -366,6 +390,11 @@ impl GraphQLRequest {
                 let response = if params::unsupported_persisted(&self.request, server) {
                     persisted_query_not_supported_response()
                 } else {
+                    if server.has_federated_tracing()
+                        && let Some(trace) = self.federated_trace
+                    {
+                        self.request.data.insert(trace);
+                    }
                     server.execute(self.request).await
                 };
                 GraphQLResponse::new(response, format)
@@ -392,18 +421,20 @@ impl<S: Send + Sync> FromRequest<S> for GraphQLRequest {
             false,
             false,
         )));
-        let (stage, decoded) = match stage {
+        let (stage, decoded, federated_trace) = match stage {
             Stage::DecodingQuery(_) => {
+                let federated_trace = federated_trace_request(req.headers());
                 let decoded = decode_get(req.uri().query(), None);
                 let stage = query_event(&decoded).map_or(stage, |event| stage.on(event));
-                (stage, decoded)
+                (stage, decoded, federated_trace)
             }
             Stage::CheckingContentType(_) => {
                 let checked = params::check_content_type(req.headers());
                 let stage = stage.on(Event::ContentType(checked.is_ok()));
                 if let Err(rejection) = checked {
-                    (stage, Err(rejection))
+                    (stage, Err(rejection), None)
                 } else {
+                    let federated_trace = federated_trace_request(req.headers());
                     let decoded = match Bytes::from_request(req, app_state).await {
                         Ok(body) => params::from_json_body(&body),
                         Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => Err(
@@ -417,6 +448,7 @@ impl<S: Send + Sync> FromRequest<S> for GraphQLRequest {
                     (
                         stage.on(body_event(&decoded)),
                         decoded.map(GetParams::Checked),
+                        federated_trace,
                     )
                 }
             }
@@ -446,6 +478,7 @@ impl<S: Send + Sync> FromRequest<S> for GraphQLRequest {
             request,
             format,
             stage: extract_stage,
+            federated_trace,
         })
     }
 }

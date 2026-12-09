@@ -11,7 +11,7 @@ categories = ["web-programming::http-server", "web-programming::websocket"]
 # The benches need the unpublished `artemis-bench` crate.
 exclude = ["benches/"]
 
-# Document the optional modules (`ws`, `graphiql`, `http`, the macros).
+# Document the optional features and modules (`sse`, `ws`, `graphiql`).
 [package.metadata.docs.rs]
 all-features = true
 

@@ -177,7 +177,8 @@ pub(crate) enum Selection {
 
 /// What an executed request's response is, for the status code and
 /// headers it is sent with: the one classification of its errors
-/// ([`Outcome::of`]).
+/// ([`Event::of_response`], or [`Outcome::from_has_data`] from `has_data`
+/// alone).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Outcome {
     /// The result has `data`.
