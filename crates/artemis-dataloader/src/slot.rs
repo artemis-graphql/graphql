@@ -53,6 +53,14 @@ enum FastOutcome<V, E> {
     Aborted,
 }
 
+/// Non-panicking outcome returned by internal slot/batch reads so futures can
+/// transition to `Completed` and settle waiters before calling [`aborted`].
+enum Outcome<T, E> {
+    Ok(T),
+    Err(E),
+    Aborted,
+}
+
 struct BatchInner {
     /// Waiters registered before their slot resolved: `(waiter_id, slot_idx, waker)`.
     waiters: Vec<(NonZeroU32, u32, Waker)>,
@@ -90,6 +98,20 @@ impl<V, E> Batch<V, E> {
         V: Clone,
         E: Clone,
     {
+        self.try_read_outcome(slot_idx).map(|out| match out {
+            Outcome::Ok(val) => Ok(val),
+            Outcome::Err(err) => Err(err),
+            Outcome::Aborted => aborted(),
+        })
+    }
+
+    /// Non-panicking lock-free read of a single-chunk or chunked batch outcome.
+    #[inline]
+    fn try_read_outcome(&self, slot_idx: u32) -> Option<Outcome<Option<V>, E>>
+    where
+        V: Clone,
+        E: Clone,
+    {
         if let Some(outcome) = self.fast_outcome.get() {
             return Some(read_fast_outcome(outcome, slot_idx));
         }
@@ -105,7 +127,7 @@ impl<V, E> Batch<V, E> {
 fn read_chunked_outcome<V: Clone, E: Clone>(
     chunked: &ChunkedOutcome<V, E>,
     slot_idx: u32,
-) -> Option<Result<Option<V>, E>> {
+) -> Option<Outcome<Option<V>, E>> {
     let (chunk_idx, offset) = chunked.split_index(slot_idx as usize);
     let outcome = chunked.chunks[chunk_idx].get()?;
     Some(read_fast_outcome(
@@ -177,12 +199,16 @@ impl<V, E> Batch<V, E> {
         } else {
             u8::MAX
         };
-        let _ = self.chunked.set(Box::new(ChunkedOutcome {
-            chunk_size,
-            chunk_shift,
-            chunk_mask: chunk_size - 1,
-            chunks: chunks.into_boxed_slice(),
-        }));
+        let was_unset = self
+            .chunked
+            .set(Box::new(ChunkedOutcome {
+                chunk_size,
+                chunk_shift,
+                chunk_mask: chunk_size - 1,
+                chunks: chunks.into_boxed_slice(),
+            }))
+            .is_ok();
+        debug_assert!(was_unset, "Batch::init_chunks called more than once");
     }
 
     /// Resolve a contiguous chunk `[start..start + values.len()]` in a multi-chunk batch
@@ -302,11 +328,11 @@ fn aborted() -> ! {
 fn read_fast_outcome<V: Clone, E: Clone>(
     outcome: &FastOutcome<V, E>,
     slot_idx: u32,
-) -> Result<Option<V>, E> {
+) -> Outcome<Option<V>, E> {
     match outcome {
-        FastOutcome::Resolved(values) => Ok(values[slot_idx as usize].clone()),
-        FastOutcome::Failed(err) => Err(err.clone()),
-        FastOutcome::Aborted => aborted(),
+        FastOutcome::Resolved(values) => Outcome::Ok(values[slot_idx as usize].clone()),
+        FastOutcome::Failed(err) => Outcome::Err(err.clone()),
+        FastOutcome::Aborted => Outcome::Aborted,
     }
 }
 
@@ -361,12 +387,26 @@ fn polled_after_completion() -> ! {
 
 #[cold]
 #[inline(never)]
+#[track_caller]
+fn polled_many_after_completion() -> ! {
+    panic!("LoadManyFuture polled after completion")
+}
+
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn polled_ordered_after_completion() -> ! {
+    panic!("LoadManyOrderedFuture polled after completion")
+}
+
+#[cold]
+#[inline(never)]
 fn poll_pending_slow<V: Clone, E: Clone>(
     batch: &Batch<V, E>,
     slot_idx: u32,
     waiter: &mut Waiter,
     cx: &mut Context<'_>,
-) -> Option<Result<Option<V>, E>> {
+) -> Option<Outcome<Option<V>, E>> {
     let mut guard = batch
         .state
         .lock()
@@ -375,7 +415,7 @@ fn poll_pending_slow<V: Clone, E: Clone>(
     // Publish that a waiter is entering before re-checking outcomes.
     batch.mark_has_waiters();
 
-    if let Some(out) = batch.try_read_fast(slot_idx) {
+    if let Some(out) = batch.try_read_outcome(slot_idx) {
         drop(guard);
         waiter.settle(batch, slot_idx, WaiterEvent::Finish);
         return Some(out);
@@ -383,6 +423,49 @@ fn poll_pending_slow<V: Clone, E: Clone>(
 
     waiter.park(&mut guard, slot_idx, cx.waker());
     None
+}
+
+impl<V, E> LoadFuture<V, E>
+where
+    V: Clone,
+    E: Clone,
+{
+    #[inline]
+    fn poll_outcome(&mut self, cx: &mut Context<'_>) -> Poll<Outcome<Option<V>, E>> {
+        match &mut self.inner {
+            LoadFutureInner::Ready(_) => {
+                let LoadFutureInner::Ready(res) =
+                    std::mem::replace(&mut self.inner, LoadFutureInner::Completed)
+                else {
+                    unreachable!("matched Ready above");
+                };
+                match res {
+                    Ok(v) => Poll::Ready(Outcome::Ok(v)),
+                    Err(e) => Poll::Ready(Outcome::Err(e)),
+                }
+            }
+            LoadFutureInner::Pending {
+                batch,
+                slot_idx,
+                waiter,
+            } => {
+                // Lock-free fast path for resolved single-chunk or chunked batches.
+                if let Some(out) = batch.try_read_outcome(*slot_idx) {
+                    waiter.settle(batch, *slot_idx, WaiterEvent::Finish);
+                    self.inner = LoadFutureInner::Completed;
+                    return Poll::Ready(out);
+                }
+
+                if let Some(out) = poll_pending_slow(batch, *slot_idx, waiter, cx) {
+                    self.inner = LoadFutureInner::Completed;
+                    return Poll::Ready(out);
+                }
+
+                Poll::Pending
+            }
+            LoadFutureInner::Completed => polled_after_completion(),
+        }
+    }
 }
 
 impl<V, E> Future for LoadFuture<V, E>
@@ -394,36 +477,11 @@ where
 
     #[inline]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        match &mut this.inner {
-            LoadFutureInner::Ready(_) => {
-                let LoadFutureInner::Ready(res) =
-                    std::mem::replace(&mut this.inner, LoadFutureInner::Completed)
-                else {
-                    unreachable!("matched Ready above");
-                };
-                Poll::Ready(res)
-            }
-            LoadFutureInner::Pending {
-                batch,
-                slot_idx,
-                waiter,
-            } => {
-                // Lock-free fast path for resolved single-chunk or chunked batches.
-                if let Some(out) = batch.try_read_fast(*slot_idx) {
-                    waiter.settle(batch, *slot_idx, WaiterEvent::Finish);
-                    this.inner = LoadFutureInner::Completed;
-                    return Poll::Ready(out);
-                }
-
-                if let Some(out) = poll_pending_slow(batch, *slot_idx, waiter, cx) {
-                    this.inner = LoadFutureInner::Completed;
-                    return Poll::Ready(out);
-                }
-
-                Poll::Pending
-            }
-            LoadFutureInner::Completed => polled_after_completion(),
+        match self.get_mut().poll_outcome(cx) {
+            Poll::Ready(Outcome::Ok(val)) => Poll::Ready(Ok(val)),
+            Poll::Ready(Outcome::Err(err)) => Poll::Ready(Err(err)),
+            Poll::Ready(Outcome::Aborted) => aborted(),
+            Poll::Pending => Poll::Pending,
         }
     }
 }
@@ -585,100 +643,32 @@ impl<V, E> Drop for LoadFuture<V, E> {
     }
 }
 
-pub(crate) enum LoadManyPending<K, V, E> {
-    Empty,
+pub(crate) enum LoadManyState<K, V, E> {
+    /// Already resolved during construction (all cache hits, empty input, or a cached error).
+    Ready(Result<HashMap<K, V>, E>),
     /// All pending keys are contiguous slots `[start_slot .. start_slot + keys.len()]`
-    /// in a single [`Batch`].
+    /// in a single [`Batch`], with no pre-populated cache hits.
     SingleContiguous {
         batch: Arc<Batch<V, E>>,
         start_slot: u32,
         keys: Vec<K>,
         waiter: SlotWaiter,
     },
-    /// All pending keys belong to a single [`Batch`] at arbitrary `slot_idx` offsets.
+    /// All pending keys belong to a single [`Batch`] at arbitrary `slot_idx` offsets,
+    /// possibly alongside already-resolved cache hits in `results`.
     SingleIndexed {
         batch: Arc<Batch<V, E>>,
         entries: Vec<(K, u32)>,
         waiter: SlotWaiter,
+        results: HashMap<K, V>,
     },
     /// Fallback when pending keys span multiple distinct batches.
-    Multi(Vec<(K, LoadFuture<V, E>)>),
-}
-
-impl<K, V, E> LoadManyPending<K, V, E> {
-    pub(crate) fn push_batch_slot(
-        &mut self,
-        key: K,
-        batch: &Arc<Batch<V, E>>,
-        slot_idx: u32,
-        hint: usize,
-    ) {
-        match self {
-            Self::Empty => {
-                let mut entries = Vec::with_capacity(hint);
-                entries.push((key, slot_idx));
-                *self = Self::SingleIndexed {
-                    batch: Arc::clone(batch),
-                    entries,
-                    waiter: SlotWaiter::UNREGISTERED,
-                };
-            }
-            Self::SingleIndexed {
-                batch: existing_batch,
-                entries,
-                ..
-            } => {
-                if Arc::ptr_eq(existing_batch, batch) {
-                    entries.push((key, slot_idx));
-                } else {
-                    let old_batch = Arc::clone(existing_batch);
-                    let old_entries = std::mem::take(entries);
-                    let mut multi = Vec::with_capacity(old_entries.len() + 1);
-                    for (k, s) in old_entries {
-                        multi.push((k, LoadFuture::pending(Arc::clone(&old_batch), s)));
-                    }
-                    multi.push((key, LoadFuture::pending(Arc::clone(batch), slot_idx)));
-                    *self = Self::Multi(multi);
-                }
-            }
-            Self::SingleContiguous {
-                batch: existing_batch,
-                start_slot,
-                keys,
-                ..
-            } => {
-                if Arc::ptr_eq(existing_batch, batch) {
-                    let base = *start_slot;
-                    let old_keys = std::mem::take(keys);
-                    let mut entries = Vec::with_capacity(old_keys.len() + 1);
-                    for (offset, k) in old_keys.into_iter().enumerate() {
-                        let s = base + u32::try_from(offset).expect("batch exceeds u32::MAX");
-                        entries.push((k, s));
-                    }
-                    entries.push((key, slot_idx));
-                    *self = Self::SingleIndexed {
-                        batch: Arc::clone(existing_batch),
-                        entries,
-                        waiter: SlotWaiter::UNREGISTERED,
-                    };
-                } else {
-                    let old_batch = Arc::clone(existing_batch);
-                    let base = *start_slot;
-                    let old_keys = std::mem::take(keys);
-                    let mut multi = Vec::with_capacity(old_keys.len() + 1);
-                    for (offset, k) in old_keys.into_iter().enumerate() {
-                        let s = base + u32::try_from(offset).expect("batch exceeds u32::MAX");
-                        multi.push((k, LoadFuture::pending(Arc::clone(&old_batch), s)));
-                    }
-                    multi.push((key, LoadFuture::pending(Arc::clone(batch), slot_idx)));
-                    *self = Self::Multi(multi);
-                }
-            }
-            Self::Multi(multi) => {
-                multi.push((key, LoadFuture::pending(Arc::clone(batch), slot_idx)));
-            }
-        }
-    }
+    Multi {
+        pending: Vec<(K, LoadFuture<V, E>)>,
+        results: HashMap<K, V>,
+    },
+    /// Terminal state after returning `Poll::Ready` or aborting.
+    Completed,
 }
 
 /// Future returned by [`DataLoader::load_many`](crate::DataLoader::load_many).
@@ -686,36 +676,24 @@ impl<K, V, E> LoadManyPending<K, V, E> {
 /// Resolves to a `HashMap<K, V>` containing all keys for which a value was found
 /// (missing keys are omitted), or the first error encountered.
 pub struct LoadManyFuture<K, V, E> {
-    results: HashMap<K, V>,
-    pending: LoadManyPending<K, V, E>,
-    immediate_error: Option<E>,
-    completed: bool,
+    state: LoadManyState<K, V, E>,
 }
 
 impl<K, V, E> LoadManyFuture<K, V, E> {
-    pub(crate) fn new(
-        results: HashMap<K, V>,
-        pending: LoadManyPending<K, V, E>,
-        immediate_error: Option<E>,
-    ) -> Self {
-        Self {
-            results,
-            pending,
-            immediate_error,
-            completed: false,
-        }
+    pub(crate) fn new(state: LoadManyState<K, V, E>) -> Self {
+        Self { state }
     }
 }
 
 impl<K, V, E> Drop for LoadManyFuture<K, V, E> {
     #[inline]
     fn drop(&mut self) {
-        match &mut self.pending {
-            LoadManyPending::SingleContiguous { batch, waiter, .. }
-            | LoadManyPending::SingleIndexed { batch, waiter, .. } => {
+        match &mut self.state {
+            LoadManyState::SingleContiguous { batch, waiter, .. }
+            | LoadManyState::SingleIndexed { batch, waiter, .. } => {
                 waiter.settle(batch, WaiterEvent::Drop);
             }
-            LoadManyPending::Empty | LoadManyPending::Multi(_) => {}
+            LoadManyState::Ready(_) | LoadManyState::Multi { .. } | LoadManyState::Completed => {}
         }
     }
 }
@@ -727,8 +705,7 @@ fn resolve_contiguous_fast<K, V, E>(
     outcome: &FastOutcome<V, E>,
     start_slot: u32,
     keys: &mut Vec<K>,
-    results: &mut HashMap<K, V>,
-) -> Result<(), E>
+) -> Outcome<HashMap<K, V>, E>
 where
     K: Eq + Hash,
     V: Clone,
@@ -738,18 +715,16 @@ where
         FastOutcome::Resolved(values) => {
             let start = start_slot as usize;
             let slice = &values[start..start + keys.len()];
-            if results.capacity() == 0 && !keys.is_empty() {
-                results.reserve(keys.len());
-            }
+            let mut results = HashMap::with_capacity(keys.len());
             for (key, maybe_val) in keys.drain(..).zip(slice.iter()) {
                 if let Some(val) = maybe_val {
                     results.insert(key, val.clone());
                 }
             }
-            Ok(())
+            Outcome::Ok(results)
         }
-        FastOutcome::Failed(err) => Err(err.clone()),
-        FastOutcome::Aborted => aborted(),
+        FastOutcome::Failed(err) => Outcome::Err(err.clone()),
+        FastOutcome::Aborted => Outcome::Aborted,
     }
 }
 
@@ -758,7 +733,7 @@ fn resolve_indexed_fast<K, V, E>(
     outcome: &FastOutcome<V, E>,
     entries: &mut Vec<(K, u32)>,
     results: &mut HashMap<K, V>,
-) -> Result<(), E>
+) -> Outcome<(), E>
 where
     K: Eq + Hash,
     V: Clone,
@@ -774,10 +749,10 @@ where
                     results.insert(key, val.clone());
                 }
             }
-            Ok(())
+            Outcome::Ok(())
         }
-        FastOutcome::Failed(err) => Err(err.clone()),
-        FastOutcome::Aborted => aborted(),
+        FastOutcome::Failed(err) => Outcome::Err(err.clone()),
+        FastOutcome::Aborted => Outcome::Aborted,
     }
 }
 
@@ -787,33 +762,30 @@ fn poll_many_contiguous_slow<K, V, E>(
     start_slot: u32,
     keys: &mut Vec<K>,
     waiter: &mut SlotWaiter,
-    results: &mut HashMap<K, V>,
     cx: &mut Context<'_>,
-) -> Poll<Result<(), E>>
+) -> Poll<Outcome<HashMap<K, V>, E>>
 where
     K: Eq + Hash,
     V: Clone,
     E: Clone,
 {
-    let try_chunked = |keys: &mut Vec<K>, results: &mut HashMap<K, V>| -> Result<Option<u32>, E> {
+    let try_chunked = |keys: &mut Vec<K>| -> Outcome<Result<HashMap<K, V>, u32>, E> {
         if let Some(chunked) = batch.chunked.get() {
             let start = start_slot as usize;
             for offset in 0..keys.len() {
                 let (chunk_idx, _) = chunked.split_index(start + offset);
                 match chunked.chunks[chunk_idx].get() {
                     Some(FastOutcome::Resolved(_)) => {}
-                    Some(FastOutcome::Failed(err)) => return Err(err.clone()),
-                    Some(FastOutcome::Aborted) => aborted(),
+                    Some(FastOutcome::Failed(err)) => return Outcome::Err(err.clone()),
+                    Some(FastOutcome::Aborted) => return Outcome::Aborted,
                     None => {
-                        return Ok(Some(
-                            start_slot + u32::try_from(offset).expect("batch exceeds u32::MAX"),
+                        return Outcome::Ok(Err(
+                            start_slot + u32::try_from(offset).expect("batch exceeds u32::MAX")
                         ));
                     }
                 }
             }
-            if results.capacity() == 0 && !keys.is_empty() {
-                results.reserve(keys.len());
-            }
+            let mut results = HashMap::with_capacity(keys.len());
             for (offset, key) in keys.drain(..).enumerate() {
                 let (chunk_idx, in_chunk) = chunked.split_index(start + offset);
                 if let Some(FastOutcome::Resolved(vals)) = chunked.chunks[chunk_idx].get()
@@ -822,16 +794,17 @@ where
                     results.insert(key, val.clone());
                 }
             }
-            return Ok(None);
+            return Outcome::Ok(Ok(results));
         }
-        Ok(Some(start_slot))
+        Outcome::Ok(Err(start_slot))
     };
 
     if batch.chunked.get().is_some() {
-        match try_chunked(keys, results) {
-            Ok(None) => return Poll::Ready(Ok(())),
-            Err(err) => return Poll::Ready(Err(err)),
-            Ok(Some(_)) => {}
+        match try_chunked(keys) {
+            Outcome::Ok(Ok(results)) => return Poll::Ready(Outcome::Ok(results)),
+            Outcome::Err(err) => return Poll::Ready(Outcome::Err(err)),
+            Outcome::Aborted => return Poll::Ready(Outcome::Aborted),
+            Outcome::Ok(Err(_)) => {}
         }
     }
 
@@ -842,21 +815,25 @@ where
     batch.mark_has_waiters();
 
     if let Some(outcome) = batch.fast_outcome.get() {
-        let res = resolve_contiguous_fast(outcome, start_slot, keys, results);
+        let res = resolve_contiguous_fast(outcome, start_slot, keys);
         drop(guard);
         return Poll::Ready(res);
     }
 
-    let wait_slot = match try_chunked(keys, results) {
-        Ok(None) => {
+    let wait_slot = match try_chunked(keys) {
+        Outcome::Ok(Ok(results)) => {
             drop(guard);
-            return Poll::Ready(Ok(()));
+            return Poll::Ready(Outcome::Ok(results));
         }
-        Err(err) => {
+        Outcome::Err(err) => {
             drop(guard);
-            return Poll::Ready(Err(err));
+            return Poll::Ready(Outcome::Err(err));
         }
-        Ok(Some(slot)) => slot,
+        Outcome::Aborted => {
+            drop(guard);
+            return Poll::Ready(Outcome::Aborted);
+        }
+        Outcome::Ok(Err(slot)) => slot,
     };
 
     waiter.park(batch, &mut guard, wait_slot, cx.waker());
@@ -870,42 +847,44 @@ fn poll_many_indexed_slow<K, V, E>(
     waiter: &mut SlotWaiter,
     results: &mut HashMap<K, V>,
     cx: &mut Context<'_>,
-) -> Poll<Result<(), E>>
+) -> Poll<Outcome<(), E>>
 where
     K: Eq + Hash,
     V: Clone,
     E: Clone,
 {
     let drain_ready =
-        |entries: &mut Vec<(K, u32)>, results: &mut HashMap<K, V>| -> Result<bool, E> {
+        |entries: &mut Vec<(K, u32)>, results: &mut HashMap<K, V>| -> Outcome<bool, E> {
             let mut i = 0;
             while i < entries.len() {
-                if let Some(res) = batch.try_read_fast(entries[i].1) {
+                if let Some(res) = batch.try_read_outcome(entries[i].1) {
                     match res {
-                        Ok(Some(val)) => {
+                        Outcome::Ok(Some(val)) => {
                             if results.capacity() == 0 {
                                 results.reserve(entries.len());
                             }
                             let (key, _) = entries.swap_remove(i);
                             results.insert(key, val);
                         }
-                        Ok(None) => {
+                        Outcome::Ok(None) => {
                             entries.swap_remove(i);
                         }
-                        Err(err) => return Err(err),
+                        Outcome::Err(err) => return Outcome::Err(err),
+                        Outcome::Aborted => return Outcome::Aborted,
                     }
                 } else {
                     i += 1;
                 }
             }
-            Ok(entries.is_empty())
+            Outcome::Ok(entries.is_empty())
         };
 
     if batch.chunked.get().is_some() {
         match drain_ready(entries, results) {
-            Ok(true) => return Poll::Ready(Ok(())),
-            Err(err) => return Poll::Ready(Err(err)),
-            Ok(false) => {}
+            Outcome::Ok(true) => return Poll::Ready(Outcome::Ok(())),
+            Outcome::Err(err) => return Poll::Ready(Outcome::Err(err)),
+            Outcome::Aborted => return Poll::Ready(Outcome::Aborted),
+            Outcome::Ok(false) => {}
         }
     }
 
@@ -923,15 +902,19 @@ where
 
     if batch.chunked.get().is_some() {
         match drain_ready(entries, results) {
-            Ok(true) => {
+            Outcome::Ok(true) => {
                 drop(guard);
-                return Poll::Ready(Ok(()));
+                return Poll::Ready(Outcome::Ok(()));
             }
-            Err(err) => {
+            Outcome::Err(err) => {
                 drop(guard);
-                return Poll::Ready(Err(err));
+                return Poll::Ready(Outcome::Err(err));
             }
-            Ok(false) => {}
+            Outcome::Aborted => {
+                drop(guard);
+                return Poll::Ready(Outcome::Aborted);
+            }
+            Outcome::Ok(false) => {}
         }
     }
 
@@ -945,7 +928,7 @@ fn poll_many_multi<K, V, E>(
     pending: &mut Vec<(K, LoadFuture<V, E>)>,
     results: &mut HashMap<K, V>,
     cx: &mut Context<'_>,
-) -> Poll<Result<(), E>>
+) -> Poll<Outcome<(), E>>
 where
     K: Eq + Hash,
     V: Clone,
@@ -953,19 +936,22 @@ where
 {
     let mut i = 0;
     while i < pending.len() {
-        match Pin::new(&mut pending[i].1).poll(cx) {
-            Poll::Ready(Ok(Some(val))) => {
+        match pending[i].1.poll_outcome(cx) {
+            Poll::Ready(Outcome::Ok(Some(val))) => {
                 if results.capacity() == 0 {
                     results.reserve(pending.len());
                 }
                 let (key, _) = pending.swap_remove(i);
                 results.insert(key, val);
             }
-            Poll::Ready(Ok(None)) => {
+            Poll::Ready(Outcome::Ok(None)) => {
                 pending.swap_remove(i);
             }
-            Poll::Ready(Err(err)) => {
-                return Poll::Ready(Err(err));
+            Poll::Ready(Outcome::Err(err)) => {
+                return Poll::Ready(Outcome::Err(err));
+            }
+            Poll::Ready(Outcome::Aborted) => {
+                return Poll::Ready(Outcome::Aborted);
             }
             Poll::Pending => {
                 i += 1;
@@ -974,7 +960,7 @@ where
     }
 
     if pending.is_empty() {
-        Poll::Ready(Ok(()))
+        Poll::Ready(Outcome::Ok(()))
     } else {
         Poll::Pending
     }
@@ -990,76 +976,87 @@ where
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        assert!(!this.completed, "LoadManyFuture polled after completion");
-
-        if let Some(err) = this.immediate_error.take() {
-            this.pending = LoadManyPending::Empty;
-            this.results.clear();
-            this.completed = true;
-            return Poll::Ready(Err(err));
-        }
-
-        let outcome_poll = match &mut this.pending {
-            LoadManyPending::Empty => Poll::Ready(Ok(())),
-            LoadManyPending::SingleContiguous {
+        match &mut this.state {
+            LoadManyState::Ready(_) => {
+                let LoadManyState::Ready(res) =
+                    std::mem::replace(&mut this.state, LoadManyState::Completed)
+                else {
+                    unreachable!("matched Ready above");
+                };
+                Poll::Ready(res)
+            }
+            LoadManyState::SingleContiguous {
                 batch,
                 start_slot,
                 keys,
                 waiter,
             } => {
-                let p = if let Some(outcome) = batch.fast_outcome.get() {
-                    Poll::Ready(resolve_contiguous_fast(
-                        outcome,
-                        *start_slot,
-                        keys,
-                        &mut this.results,
-                    ))
+                let outcome_poll = if let Some(outcome) = batch.fast_outcome.get() {
+                    Poll::Ready(resolve_contiguous_fast(outcome, *start_slot, keys))
                 } else {
-                    poll_many_contiguous_slow(
-                        batch,
-                        *start_slot,
-                        keys,
-                        waiter,
-                        &mut this.results,
-                        cx,
-                    )
+                    poll_many_contiguous_slow(batch, *start_slot, keys, waiter, cx)
                 };
-                if p.is_ready() {
-                    waiter.settle(batch, WaiterEvent::Finish);
+                match outcome_poll {
+                    Poll::Ready(outcome) => {
+                        waiter.settle(batch, WaiterEvent::Finish);
+                        this.state = LoadManyState::Completed;
+                        match outcome {
+                            Outcome::Ok(map) => Poll::Ready(Ok(map)),
+                            Outcome::Err(err) => Poll::Ready(Err(err)),
+                            Outcome::Aborted => aborted(),
+                        }
+                    }
+                    Poll::Pending => Poll::Pending,
                 }
-                p
             }
-            LoadManyPending::SingleIndexed {
+            LoadManyState::SingleIndexed {
                 batch,
                 entries,
                 waiter,
+                results,
             } => {
-                let p = if let Some(outcome) = batch.fast_outcome.get() {
-                    Poll::Ready(resolve_indexed_fast(outcome, entries, &mut this.results))
+                let outcome_poll = if let Some(outcome) = batch.fast_outcome.get() {
+                    Poll::Ready(resolve_indexed_fast(outcome, entries, results))
                 } else {
-                    poll_many_indexed_slow(batch, entries, waiter, &mut this.results, cx)
+                    poll_many_indexed_slow(batch, entries, waiter, results, cx)
                 };
-                if p.is_ready() {
-                    waiter.settle(batch, WaiterEvent::Finish);
+                match outcome_poll {
+                    Poll::Ready(outcome) => {
+                        waiter.settle(batch, WaiterEvent::Finish);
+                        let map = if matches!(outcome, Outcome::Ok(())) {
+                            std::mem::take(results)
+                        } else {
+                            HashMap::new()
+                        };
+                        this.state = LoadManyState::Completed;
+                        match outcome {
+                            Outcome::Ok(()) => Poll::Ready(Ok(map)),
+                            Outcome::Err(err) => Poll::Ready(Err(err)),
+                            Outcome::Aborted => aborted(),
+                        }
+                    }
+                    Poll::Pending => Poll::Pending,
                 }
-                p
             }
-            LoadManyPending::Multi(pending) => poll_many_multi(pending, &mut this.results, cx),
-        };
-
-        match outcome_poll {
-            Poll::Ready(Ok(())) => {
-                this.pending = LoadManyPending::Empty;
-                this.completed = true;
-                Poll::Ready(Ok(std::mem::take(&mut this.results)))
+            LoadManyState::Multi { pending, results } => {
+                match poll_many_multi(pending, results, cx) {
+                    Poll::Ready(outcome) => {
+                        let map = if matches!(outcome, Outcome::Ok(())) {
+                            std::mem::take(results)
+                        } else {
+                            HashMap::new()
+                        };
+                        this.state = LoadManyState::Completed;
+                        match outcome {
+                            Outcome::Ok(()) => Poll::Ready(Ok(map)),
+                            Outcome::Err(err) => Poll::Ready(Err(err)),
+                            Outcome::Aborted => aborted(),
+                        }
+                    }
+                    Poll::Pending => Poll::Pending,
+                }
             }
-            Poll::Ready(Err(err)) => {
-                this.pending = LoadManyPending::Empty;
-                this.results.clear();
-                this.completed = true;
-                Poll::Ready(Err(err))
-            }
-            Poll::Pending => Poll::Pending,
+            LoadManyState::Completed => polled_many_after_completion(),
         }
     }
 }
@@ -1075,7 +1072,8 @@ pub(crate) enum OrderedEntry<V, E> {
 }
 
 pub(crate) enum LoadManyOrderedState<V, E> {
-    Ready(Vec<Option<V>>),
+    /// Already resolved during construction (all cache hits, empty input, or a cached error).
+    Ready(Result<Vec<Option<V>>, E>),
     /// All entries are contiguous misses `[start_slot .. start_slot + len]` in a single [`Batch`].
     SingleContiguous {
         batch: Arc<Batch<V, E>>,
@@ -1094,6 +1092,7 @@ pub(crate) enum LoadManyOrderedState<V, E> {
         entries: Vec<OrderedEntry<V, E>>,
         remaining: usize,
     },
+    /// Terminal state after returning `Poll::Ready` or aborting.
     Completed,
 }
 
@@ -1103,15 +1102,11 @@ pub(crate) enum LoadManyOrderedState<V, E> {
 /// or the first error encountered.
 pub struct LoadManyOrderedFuture<V, E> {
     state: LoadManyOrderedState<V, E>,
-    immediate_error: Option<E>,
 }
 
 impl<V, E> LoadManyOrderedFuture<V, E> {
-    pub(crate) fn new(state: LoadManyOrderedState<V, E>, immediate_error: Option<E>) -> Self {
-        Self {
-            state,
-            immediate_error,
-        }
+    pub(crate) fn new(state: LoadManyOrderedState<V, E>) -> Self {
+        Self { state }
     }
 }
 
@@ -1137,14 +1132,14 @@ fn resolve_ordered_contiguous_fast<V: Clone, E: Clone>(
     outcome: &FastOutcome<V, E>,
     start_slot: u32,
     len: u32,
-) -> Result<Vec<Option<V>>, E> {
+) -> Outcome<Vec<Option<V>>, E> {
     match outcome {
         FastOutcome::Resolved(values) => {
             let start = start_slot as usize;
-            Ok(values[start..start + len as usize].to_vec())
+            Outcome::Ok(values[start..start + len as usize].to_vec())
         }
-        FastOutcome::Failed(err) => Err(err.clone()),
-        FastOutcome::Aborted => aborted(),
+        FastOutcome::Failed(err) => Outcome::Err(err.clone()),
+        FastOutcome::Aborted => Outcome::Aborted,
     }
 }
 
@@ -1152,7 +1147,7 @@ fn resolve_ordered_contiguous_fast<V: Clone, E: Clone>(
 fn resolve_ordered_indexed_fast<V: Clone, E: Clone>(
     outcome: &FastOutcome<V, E>,
     entries: &mut Vec<OrderedSlot<V>>,
-) -> Result<Vec<Option<V>>, E> {
+) -> Outcome<Vec<Option<V>>, E> {
     match outcome {
         FastOutcome::Resolved(values) => {
             let out = entries
@@ -1162,10 +1157,10 @@ fn resolve_ordered_indexed_fast<V: Clone, E: Clone>(
                     OrderedSlot::Slot(idx) => values[idx as usize].clone(),
                 })
                 .collect();
-            Ok(out)
+            Outcome::Ok(out)
         }
-        FastOutcome::Failed(err) => Err(err.clone()),
-        FastOutcome::Aborted => aborted(),
+        FastOutcome::Failed(err) => Outcome::Err(err.clone()),
+        FastOutcome::Aborted => Outcome::Aborted,
     }
 }
 
@@ -1176,8 +1171,8 @@ fn poll_ordered_contiguous_slow<V: Clone, E: Clone>(
     len: u32,
     waiter: &mut SlotWaiter,
     cx: &mut Context<'_>,
-) -> Poll<Result<Vec<Option<V>>, E>> {
-    let try_chunked = || -> Result<Result<Vec<Option<V>>, u32>, E> {
+) -> Poll<Outcome<Vec<Option<V>>, E>> {
+    let try_chunked = || -> Outcome<Result<Vec<Option<V>>, u32>, E> {
         if let Some(chunked) = batch.chunked.get() {
             let start = start_slot as usize;
             let count = len as usize;
@@ -1185,10 +1180,10 @@ fn poll_ordered_contiguous_slow<V: Clone, E: Clone>(
                 let (chunk_idx, _) = chunked.split_index(start + offset);
                 match chunked.chunks[chunk_idx].get() {
                     Some(FastOutcome::Resolved(_)) => {}
-                    Some(FastOutcome::Failed(err)) => return Err(err.clone()),
-                    Some(FastOutcome::Aborted) => aborted(),
+                    Some(FastOutcome::Failed(err)) => return Outcome::Err(err.clone()),
+                    Some(FastOutcome::Aborted) => return Outcome::Aborted,
                     None => {
-                        return Ok(Err(
+                        return Outcome::Ok(Err(
                             start_slot + u32::try_from(offset).expect("batch exceeds u32::MAX")
                         ));
                     }
@@ -1201,16 +1196,17 @@ fn poll_ordered_contiguous_slow<V: Clone, E: Clone>(
                     out.push(vals[in_chunk].clone());
                 }
             }
-            return Ok(Ok(out));
+            return Outcome::Ok(Ok(out));
         }
-        Ok(Err(start_slot))
+        Outcome::Ok(Err(start_slot))
     };
 
     if batch.chunked.get().is_some() {
         match try_chunked() {
-            Ok(Ok(out)) => return Poll::Ready(Ok(out)),
-            Err(err) => return Poll::Ready(Err(err)),
-            Ok(Err(_)) => {}
+            Outcome::Ok(Ok(out)) => return Poll::Ready(Outcome::Ok(out)),
+            Outcome::Err(err) => return Poll::Ready(Outcome::Err(err)),
+            Outcome::Aborted => return Poll::Ready(Outcome::Aborted),
+            Outcome::Ok(Err(_)) => {}
         }
     }
 
@@ -1227,15 +1223,19 @@ fn poll_ordered_contiguous_slow<V: Clone, E: Clone>(
     }
 
     let wait_slot = match try_chunked() {
-        Ok(Ok(out)) => {
+        Outcome::Ok(Ok(out)) => {
             drop(guard);
-            return Poll::Ready(Ok(out));
+            return Poll::Ready(Outcome::Ok(out));
         }
-        Err(err) => {
+        Outcome::Err(err) => {
             drop(guard);
-            return Poll::Ready(Err(err));
+            return Poll::Ready(Outcome::Err(err));
         }
-        Ok(Err(slot)) => slot,
+        Outcome::Aborted => {
+            drop(guard);
+            return Poll::Ready(Outcome::Aborted);
+        }
+        Outcome::Ok(Err(slot)) => slot,
     };
 
     waiter.park(batch, &mut guard, wait_slot, cx.waker());
@@ -1248,24 +1248,28 @@ fn poll_ordered_indexed_slow<V: Clone, E: Clone>(
     entries: &mut Vec<OrderedSlot<V>>,
     waiter: &mut SlotWaiter,
     cx: &mut Context<'_>,
-) -> Poll<Result<Vec<Option<V>>, E>> {
-    let try_resolve = |entries: &mut Vec<OrderedSlot<V>>| -> Result<Option<u32>, E> {
+) -> Poll<Outcome<Vec<Option<V>>, E>> {
+    let try_resolve = |entries: &mut Vec<OrderedSlot<V>>| -> Outcome<Option<u32>, E> {
         let mut wait_slot = None;
         for entry in entries.iter_mut() {
             if let OrderedSlot::Slot(slot_idx) = *entry {
-                if let Some(res) = batch.try_read_fast(slot_idx) {
-                    *entry = OrderedSlot::Ready(res?);
+                if let Some(res) = batch.try_read_outcome(slot_idx) {
+                    match res {
+                        Outcome::Ok(v) => *entry = OrderedSlot::Ready(v),
+                        Outcome::Err(err) => return Outcome::Err(err),
+                        Outcome::Aborted => return Outcome::Aborted,
+                    }
                 } else if wait_slot.is_none() {
                     wait_slot = Some(slot_idx);
                 }
             }
         }
-        Ok(wait_slot)
+        Outcome::Ok(wait_slot)
     };
 
     if batch.chunked.get().is_some() {
         match try_resolve(entries) {
-            Ok(None) => {
+            Outcome::Ok(None) => {
                 let out = entries
                     .drain(..)
                     .map(|entry| match entry {
@@ -1273,10 +1277,11 @@ fn poll_ordered_indexed_slow<V: Clone, E: Clone>(
                         OrderedSlot::Slot(_) => unreachable!("no pending slots remain"),
                     })
                     .collect();
-                return Poll::Ready(Ok(out));
+                return Poll::Ready(Outcome::Ok(out));
             }
-            Err(err) => return Poll::Ready(Err(err)),
-            Ok(Some(_)) => {}
+            Outcome::Err(err) => return Poll::Ready(Outcome::Err(err)),
+            Outcome::Aborted => return Poll::Ready(Outcome::Aborted),
+            Outcome::Ok(Some(_)) => {}
         }
     }
 
@@ -1294,7 +1299,7 @@ fn poll_ordered_indexed_slow<V: Clone, E: Clone>(
 
     let wait_slot = if batch.chunked.get().is_some() {
         match try_resolve(entries) {
-            Ok(None) => {
+            Outcome::Ok(None) => {
                 let out = entries
                     .drain(..)
                     .map(|entry| match entry {
@@ -1303,13 +1308,17 @@ fn poll_ordered_indexed_slow<V: Clone, E: Clone>(
                     })
                     .collect();
                 drop(guard);
-                return Poll::Ready(Ok(out));
+                return Poll::Ready(Outcome::Ok(out));
             }
-            Err(err) => {
+            Outcome::Err(err) => {
                 drop(guard);
-                return Poll::Ready(Err(err));
+                return Poll::Ready(Outcome::Err(err));
             }
-            Ok(Some(slot)) => slot,
+            Outcome::Aborted => {
+                drop(guard);
+                return Poll::Ready(Outcome::Aborted);
+            }
+            Outcome::Ok(Some(slot)) => slot,
         }
     } else {
         entries
@@ -1334,21 +1343,14 @@ where
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        assert!(
-            !matches!(this.state, LoadManyOrderedState::Completed),
-            "LoadManyOrderedFuture polled after completion"
-        );
-
-        if let Some(err) = this.immediate_error.take() {
-            this.state = LoadManyOrderedState::Completed;
-            return Poll::Ready(Err(err));
-        }
-
         match &mut this.state {
-            LoadManyOrderedState::Ready(values) => {
-                let out = std::mem::take(values);
-                this.state = LoadManyOrderedState::Completed;
-                Poll::Ready(Ok(out))
+            LoadManyOrderedState::Ready(_) => {
+                let LoadManyOrderedState::Ready(res) =
+                    std::mem::replace(&mut this.state, LoadManyOrderedState::Completed)
+                else {
+                    unreachable!("matched Ready above");
+                };
+                Poll::Ready(res)
             }
             LoadManyOrderedState::SingleContiguous {
                 batch,
@@ -1362,10 +1364,14 @@ where
                     poll_ordered_contiguous_slow(batch, *start_slot, *len, waiter, cx)
                 };
                 match outcome_poll {
-                    Poll::Ready(res) => {
+                    Poll::Ready(outcome) => {
                         waiter.settle(batch, WaiterEvent::Finish);
                         this.state = LoadManyOrderedState::Completed;
-                        Poll::Ready(res)
+                        match outcome {
+                            Outcome::Ok(v) => Poll::Ready(Ok(v)),
+                            Outcome::Err(err) => Poll::Ready(Err(err)),
+                            Outcome::Aborted => aborted(),
+                        }
                     }
                     Poll::Pending => Poll::Pending,
                 }
@@ -1381,10 +1387,14 @@ where
                     poll_ordered_indexed_slow(batch, entries, waiter, cx)
                 };
                 match outcome_poll {
-                    Poll::Ready(res) => {
+                    Poll::Ready(outcome) => {
                         waiter.settle(batch, WaiterEvent::Finish);
                         this.state = LoadManyOrderedState::Completed;
-                        Poll::Ready(res)
+                        match outcome {
+                            Outcome::Ok(v) => Poll::Ready(Ok(v)),
+                            Outcome::Err(err) => Poll::Ready(Err(err)),
+                            Outcome::Aborted => aborted(),
+                        }
                     }
                     Poll::Pending => Poll::Pending,
                 }
@@ -1392,14 +1402,18 @@ where
             LoadManyOrderedState::Multi { entries, remaining } => {
                 for entry in entries.iter_mut() {
                     if let OrderedEntry::Pending(fut) = entry {
-                        match Pin::new(fut).poll(cx) {
-                            Poll::Ready(Ok(val)) => {
+                        match fut.poll_outcome(cx) {
+                            Poll::Ready(Outcome::Ok(val)) => {
                                 *entry = OrderedEntry::Ready(val);
                                 *remaining -= 1;
                             }
-                            Poll::Ready(Err(err)) => {
+                            Poll::Ready(Outcome::Err(err)) => {
                                 this.state = LoadManyOrderedState::Completed;
                                 return Poll::Ready(Err(err));
+                            }
+                            Poll::Ready(Outcome::Aborted) => {
+                                this.state = LoadManyOrderedState::Completed;
+                                aborted();
                             }
                             Poll::Pending => {}
                         }
@@ -1420,9 +1434,7 @@ where
                     Poll::Pending
                 }
             }
-            LoadManyOrderedState::Completed => {
-                unreachable!("asserted non-completed above")
-            }
+            LoadManyOrderedState::Completed => polled_ordered_after_completion(),
         }
     }
 }

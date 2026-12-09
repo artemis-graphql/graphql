@@ -8,8 +8,10 @@ both together.
 
 | Spec | Machine(s) | Rust table | Pinned by |
 | --- | --- | --- | --- |
-| `KeyCache.tla` | a key's cache entry, the pending queue, dispatches in flight | `transition` (`NextPhase`, `EvictionEffects`) | `transition_agrees_with_the_model_on_every_pair` |
-| `BatchWaiters.tla` | a batch from queued to settled; each future's entry in the batch's waiter list | `batch_transition` (`BatchNext`, `BatchFx`), `waiter_transition` (`WaiterNext`, `WaiterFx`) | `batch_transition_agrees_with_the_model_on_every_pair`, `waiter_transition_agrees_with_the_model_on_every_pair` |
+| `KeyCache.tla` | a key's cache entry, the pending queue, dispatches in flight | `transition` (`NextPhase`, `EvictionEffects`) | `transition` in `src/lifecycle.rs` |
+| `BatchWaiters.tla` | a batch from queued to settled; each future's entry in the batch's waiter list | `batch_transition` (`BatchNext`, `BatchFx`), `waiter_transition` (`WaiterNext`, `WaiterFx`) | `batch_transition`, `waiter_transition` in `src/lifecycle.rs` |
+| `ChunkedDispatch.tla` | chunked `dispatch_chunked()` storage mode (`Unified` vs `Chunked` vs `Settled`) and prefix flush across chunk groups | `chunk_dispatch_transition` (`ChunkDispatchNext`, `ChunkDispatchFx`) | `chunk_dispatch_transition_agrees_with_the_model_on_every_pair` |
+| `LoadManyFuture.tla` | single-enum lifecycle of `LoadManyFuture` (`LoadManyState`) and `LoadManyOrderedFuture` (`LoadManyOrderedState`), including cached errors and `aborted()` unwinds | single-enum state (`Ready`, pending variants, `Completed`) in `src/slot.rs` | regression tests in `tests/implicit_states.rs` |
 
 `KeyCache.tla` covers callers doing `load`, `prime`, `prime_overwrite`,
 `clear` and `clear_all` in any order (`caching = true`) while up to two
@@ -39,23 +41,62 @@ machines were made explicit, kept as evidence. It violates:
 
 Both are reproduced by `tests/implicit_states.rs`.
 
+`ChunkedDispatch.tla` covers `dispatch_chunked()`, `run_chunk_group()`, and
+`poll_group_slots()` across two chunk groups (5 chunks: Group 0 = chunks 1..2,
+Group 1 = chunks 3..5) with every combination of `Ok`, `Err`, `Pending`,
+`Panic`, and cancellation. `asis/ChunkedDispatchAsIs.tla` is the model before
+`chunk_dispatch_transition` and `ChunkDispatchStorage` were introduced; it
+violates:
+
+- `InitChunksAtMostOnce` (CD-1): passing `chunks_initialized: bool` by value
+  into `run_chunk_group` caused `dispatch_chunked` to call `Batch::init_chunks`
+  a second time after `poll_group_slots` already initialized per-chunk storage.
+- `PrefixFlushedBeforeLaterChunkPublished` (CD-2): when Group 0 completed
+  synchronously (`AllOk` in `unified`) and Group 1 hit `Err` or `Pending`,
+  `poll_group_slots` published Group 1's earlier chunks to `Batch::chunked`
+  while Group 0 remained unflushed in `unified`.
+- `NoSucceededPrefixAbortedAfterLaterChunkPublished` (CD-3): if a subsequent
+  chunk in Group 1 panicked inside `poll_group_slots`, `DispatchGuard::drop`
+  aborted the unflushed Group 0 chunks even though Group 0 had succeeded and a
+  later Group 1 chunk was already published.
+
+`LoadManyFuture.tla` covers constructing and polling `LoadManyFuture` and
+`LoadManyOrderedFuture` across cached hits, misses, cached errors, and
+`FastOutcome::Aborted` unwinds. `asis/LoadManyFutureAsIs.tla` violates:
+
+- `ImmediateErrorExclusive` (LM-1): storing `immediate_error: Option<E>`
+  separately from `results`/`pending`/`state` retained cached values and
+  `Arc<Batch>` references alongside an immediate cached error.
+- `AbortedUnwindMarksCompleted` (LM-2): panicking via `aborted()` before
+  transitioning to `Completed` left cached values and sibling pending wakers
+  alive on caught unwinds and did not mark the future completed.
+
+All five are reproduced by `tests/implicit_states.rs`.
+
 ## Run them
 
 Needs Node only; the checker (`tla`, a TLC reimplementation) is fetched by `npx`.
 
 ```bash
-npx --yes tla@0.0.11 -continue crates/artemis-dataloader/spec/KeyCache.tla \
+npx --yes tla@0.0.15 -continue crates/artemis-dataloader/spec/KeyCache.tla \
   | grep "is violated" | sort | uniq -c
 
-npx --yes tla@0.0.11 -continue crates/artemis-dataloader/spec/BatchWaiters.tla \
+npx --yes tla@0.0.15 -continue crates/artemis-dataloader/spec/BatchWaiters.tla \
+  | grep "is violated" | sort | uniq -c
+
+npx --yes tla@0.0.15 -continue crates/artemis-dataloader/spec/ChunkedDispatch.tla \
+  | grep "is violated" | sort | uniq -c
+
+npx --yes tla@0.0.15 -continue crates/artemis-dataloader/spec/LoadManyFuture.tla \
   | grep "is violated" | sort | uniq -c
 ```
 
 Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that situation (all nine in
-`KeyCache.cfg` and all ten in `BatchWaiters.cfg` must appear). Any other name
-in the list is a bug in the code or in the model; drop the `grep` to see its
-trace. `BatchWaiters.tla` also checks the temporal property
+`KeyCache.cfg`, all ten in `BatchWaiters.cfg`, all seven in
+`ChunkedDispatch.cfg`, and all four in `LoadManyFuture.cfg` must appear). Any
+other name in the list is a bug in the code or in the model; drop the `grep` to
+see its trace. `BatchWaiters.tla` also checks the temporal property
 `EveryFutureFinishes`; a violation prints `Temporal properties were violated`.
 
 ## Rerun when
@@ -79,6 +120,19 @@ trace. `BatchWaiters.tla` also checks the temporal property
   batch out of `pending_batch` (anything that owns a batch must apply
   `batch_transition`).
 
+`ChunkedDispatch.tla`:
+
+- `chunk_dispatch_transition` in `src/lifecycle.rs` changes, or a phase, event,
+  or effect is added;
+- `dispatch_chunked`, `run_chunk_group`, `poll_group_slots`,
+  `transition_to_chunked`, `flush_unified_prefix`, or `Batch::init_chunks`
+  change.
+
+`LoadManyFuture.tla`:
+
+- `LoadManyState`, `LoadManyOrderedState`, `LoadFuture::poll_outcome`,
+  `load_many_cached_warm`, or `load_many_ordered_cached` change.
+
 ## What they do not cover
 
 - `KeyCache.tla`: `caching = false`, `max_batch_size` chunking, and panics
@@ -90,3 +144,10 @@ trace. `BatchWaiters.tla` also checks the temporal property
   the fences, the `Multi` (several batches) future variants (they are built
   from `LoadFuture`s), or more than one waiter per future. Polls of a finished
   future panic and are not modeled.
+- `ChunkedDispatch.tla`: 2 chunk groups (5 chunks: 2 in Group 0, 3 in Group 1;
+  1,211 distinct states, depth 13), abstracting `CHUNK_GROUP_SIZE = 4`. It does
+  not model panics inside user `Hash`/`Eq`/`Clone` during `scatter_chunk_group_into`
+  or `extract_batch_values`.
+- `LoadManyFuture.tla`: 2 keys (19 distinct states, depth 4), abstracting the
+  specific single-batch vs multi-batch storage variants into a single `Pending`
+  state; waiter registration details are covered by `BatchWaiters.tla`.

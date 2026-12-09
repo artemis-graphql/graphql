@@ -11,11 +11,13 @@ use std::task::Poll;
 
 use crate::hash::{FastBuildHasher, FastHashMap};
 use crate::lifecycle::{
-    BatchEffect, BatchEvent, BatchPhase, Eviction, KeyPhase, batch_transition, transition,
+    BatchEffect, BatchEvent, BatchPhase, ChunkDispatchEffect, ChunkDispatchEvent,
+    ChunkDispatchPhase, Eviction, KeyPhase, batch_transition, chunk_dispatch_transition,
+    transition,
 };
 use crate::slot::{
-    Batch, LoadFuture, LoadManyFuture, LoadManyOrderedFuture, LoadManyOrderedState,
-    LoadManyPending, OrderedEntry, OrderedSlot, SlotWaiter,
+    Batch, LoadFuture, LoadManyFuture, LoadManyOrderedFuture, LoadManyOrderedState, LoadManyState,
+    OrderedEntry, OrderedSlot, SlotWaiter,
 };
 
 /// Trait implemented by backend data sources to load a batch of keys at once.
@@ -474,8 +476,6 @@ where
     {
         let iter = keys.into_iter();
         let (lower, _) = iter.size_hint();
-        let mut results = HashMap::new();
-        let mut immediate_error = None;
 
         let mut state_guard = self
             .inner
@@ -484,21 +484,11 @@ where
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = &mut *state_guard;
 
-        let pending = if self.inner.config.caching {
+        let many_state = if self.inner.config.caching {
             if state.cache.is_empty() && state.primed.is_empty() {
                 load_many_cached_cold(state, &self.inner.has_pending, iter, lower)
             } else {
-                let mut pending = LoadManyPending::Empty;
-                load_many_cached_warm(
-                    state,
-                    &self.inner.has_pending,
-                    iter,
-                    lower,
-                    &mut results,
-                    &mut pending,
-                    &mut immediate_error,
-                );
-                pending
+                load_many_cached_warm(state, &self.inner.has_pending, iter, lower)
             }
         } else {
             load_many_uncached(
@@ -510,7 +500,7 @@ where
             )
         };
 
-        LoadManyFuture::new(results, pending, immediate_error)
+        LoadManyFuture::new(many_state)
     }
 
     /// Enqueue multiple keys under a single lock acquisition, returning a future
@@ -521,7 +511,6 @@ where
     {
         let iter = keys.into_iter();
         let (lower, _) = iter.size_hint();
-        let mut immediate_error = None;
 
         let mut state_guard = self
             .inner
@@ -531,13 +520,7 @@ where
         let state = &mut *state_guard;
 
         let ordered_state = if self.inner.config.caching {
-            load_many_ordered_cached(
-                state,
-                &self.inner.has_pending,
-                iter,
-                lower,
-                &mut immediate_error,
-            )
+            load_many_ordered_cached(state, &self.inner.has_pending, iter, lower)
         } else {
             load_many_ordered_uncached(
                 state,
@@ -548,7 +531,7 @@ where
             )
         };
 
-        LoadManyOrderedFuture::new(ordered_state, immediate_error)
+        LoadManyOrderedFuture::new(ordered_state)
     }
 
     #[inline]
@@ -947,13 +930,70 @@ fn grow_uncached_dedup_4x<K: Eq + Hash, V, E>(state: &mut LoaderState<K, V, E>, 
     }
 }
 
+enum LoadManyAcc<K, V, E> {
+    Empty,
+    SingleIndexed {
+        batch: Arc<Batch<V, E>>,
+        entries: Vec<(K, u32)>,
+    },
+    Multi(Vec<(K, LoadFuture<V, E>)>),
+}
+
+impl<K, V, E> LoadManyAcc<K, V, E> {
+    fn push_batch_slot(&mut self, key: K, batch: &Arc<Batch<V, E>>, slot_idx: u32, hint: usize) {
+        match self {
+            Self::Empty => {
+                let mut entries = Vec::with_capacity(hint);
+                entries.push((key, slot_idx));
+                *self = Self::SingleIndexed {
+                    batch: Arc::clone(batch),
+                    entries,
+                };
+            }
+            Self::SingleIndexed {
+                batch: existing_batch,
+                entries,
+            } => {
+                if Arc::ptr_eq(existing_batch, batch) {
+                    entries.push((key, slot_idx));
+                } else {
+                    let old_batch = Arc::clone(existing_batch);
+                    let old_entries = std::mem::take(entries);
+                    let mut multi = Vec::with_capacity(old_entries.len() + 1);
+                    for (k, s) in old_entries {
+                        multi.push((k, LoadFuture::pending(Arc::clone(&old_batch), s)));
+                    }
+                    multi.push((key, LoadFuture::pending(Arc::clone(batch), slot_idx)));
+                    *self = Self::Multi(multi);
+                }
+            }
+            Self::Multi(multi) => {
+                multi.push((key, LoadFuture::pending(Arc::clone(batch), slot_idx)));
+            }
+        }
+    }
+
+    fn into_state(self, results: HashMap<K, V>) -> LoadManyState<K, V, E> {
+        match self {
+            Self::Empty => LoadManyState::Ready(Ok(results)),
+            Self::SingleIndexed { batch, entries } => LoadManyState::SingleIndexed {
+                batch,
+                entries,
+                waiter: SlotWaiter::UNREGISTERED,
+                results,
+            },
+            Self::Multi(pending) => LoadManyState::Multi { pending, results },
+        }
+    }
+}
+
 #[inline]
 fn load_many_cached_cold<K, V, E, I>(
     state: &mut LoaderState<K, V, E>,
     has_pending: &AtomicBool,
     iter: I,
     lower: usize,
-) -> LoadManyPending<K, V, E>
+) -> LoadManyState<K, V, E>
 where
     K: Eq + Hash + Clone,
     I: Iterator<Item = K>,
@@ -999,13 +1039,13 @@ where
         }
     }
     match batch {
-        Some((_, batch)) => LoadManyPending::SingleContiguous {
+        Some((_, batch)) => LoadManyState::SingleContiguous {
             batch,
             start_slot,
             keys: keys_vec,
             waiter: SlotWaiter::UNREGISTERED,
         },
-        None => LoadManyPending::Empty,
+        None => LoadManyState::Ready(Ok(HashMap::new())),
     }
 }
 
@@ -1022,7 +1062,7 @@ fn load_many_cached_warm_miss<K, V, E>(
     key: K,
     lower: usize,
     reserved_miss: &mut bool,
-    pending: &mut LoadManyPending<K, V, E>,
+    pending: &mut LoadManyAcc<K, V, E>,
 ) where
     K: Eq + Hash + Clone,
 {
@@ -1046,15 +1086,15 @@ fn load_many_cached_warm<K, V, E, I>(
     has_pending: &AtomicBool,
     iter: I,
     lower: usize,
-    results: &mut HashMap<K, V>,
-    pending: &mut LoadManyPending<K, V, E>,
-    immediate_error: &mut Option<E>,
-) where
+) -> LoadManyState<K, V, E>
+where
     K: Eq + Hash + Clone,
     V: Clone,
     E: Clone,
     I: Iterator<Item = K>,
 {
+    let mut results = HashMap::new();
+    let mut pending = LoadManyAcc::Empty;
     let mut results_reserved = false;
     let mut reserved_miss = false;
     let has_primed = !state.primed.is_empty();
@@ -1085,7 +1125,7 @@ fn load_many_cached_warm<K, V, E, I>(
                 key,
                 lower,
                 &mut reserved_miss,
-                pending,
+                &mut pending,
             );
             break;
         }
@@ -1120,8 +1160,7 @@ fn load_many_cached_warm<K, V, E, I>(
                         }
                         Ok(None) => {}
                         Err(err) => {
-                            *immediate_error = Some(err);
-                            break;
+                            return LoadManyState::Ready(Err(err));
                         }
                     }
                 } else {
@@ -1141,9 +1180,11 @@ fn load_many_cached_warm<K, V, E, I>(
             key,
             lower,
             &mut reserved_miss,
-            pending,
+            &mut pending,
         );
     }
+
+    pending.into_state(results)
 }
 
 #[inline]
@@ -1153,7 +1194,7 @@ fn load_many_uncached<K, V, E, I>(
     iter: I,
     lower: usize,
     deduplicate: bool,
-) -> LoadManyPending<K, V, E>
+) -> LoadManyState<K, V, E>
 where
     K: Eq + Hash + Clone,
     I: Iterator<Item = K>,
@@ -1187,13 +1228,13 @@ where
                 }
             }
             return match batch {
-                Some(batch) => LoadManyPending::SingleContiguous {
+                Some(batch) => LoadManyState::SingleContiguous {
                     batch,
                     start_slot,
                     keys: keys_vec,
                     waiter: SlotWaiter::UNREGISTERED,
                 },
-                None => LoadManyPending::Empty,
+                None => LoadManyState::Ready(Ok(HashMap::new())),
             };
         }
 
@@ -1214,12 +1255,13 @@ where
             entries.push((key, slot_idx));
         }
         match batch {
-            Some(batch) => LoadManyPending::SingleIndexed {
+            Some(batch) => LoadManyState::SingleIndexed {
                 batch,
                 entries,
                 waiter: SlotWaiter::UNREGISTERED,
+                results: HashMap::new(),
             },
-            None => LoadManyPending::Empty,
+            None => LoadManyState::Ready(Ok(HashMap::new())),
         }
     } else {
         if lower > 0 {
@@ -1233,10 +1275,10 @@ where
             keys_vec.push(key);
         }
         if keys_vec.is_empty() {
-            LoadManyPending::Empty
+            LoadManyState::Ready(Ok(HashMap::new()))
         } else {
             let (_, batch_ref) = state.current_batch(false, has_pending);
-            LoadManyPending::SingleContiguous {
+            LoadManyState::SingleContiguous {
                 batch: Arc::clone(batch_ref),
                 start_slot,
                 keys: keys_vec,
@@ -1401,7 +1443,7 @@ impl<V, E> OrderedAcc<V, E> {
 
     fn into_state(self) -> LoadManyOrderedState<V, E> {
         match self {
-            Self::Ready(values) => LoadManyOrderedState::Ready(values),
+            Self::Ready(values) => LoadManyOrderedState::Ready(Ok(values)),
             Self::SingleContiguous {
                 batch,
                 start_slot,
@@ -1430,7 +1472,6 @@ fn load_many_ordered_cached<K, V, E, I>(
     has_pending: &AtomicBool,
     iter: I,
     lower: usize,
-    immediate_error: &mut Option<E>,
 ) -> LoadManyOrderedState<V, E>
 where
     K: Eq + Hash + Clone,
@@ -1442,9 +1483,6 @@ where
     let mut reserved_miss = false;
     let has_primed = !state.primed.is_empty();
     for key in iter {
-        if immediate_error.is_some() {
-            break;
-        }
         if has_primed && let Some(val) = state.primed.get(&key) {
             acc.push_ready(val.clone(), lower);
             continue;
@@ -1461,7 +1499,7 @@ where
                     if let Some(res) = batch.try_read_fast(entry.slot_idx) {
                         match res {
                             Ok(val) => acc.push_ready(val, lower),
-                            Err(err) => *immediate_error = Some(err),
+                            Err(err) => return LoadManyOrderedState::Ready(Err(err)),
                         }
                     } else {
                         acc.push_pending(batch, entry.slot_idx, lower);
@@ -1535,7 +1573,7 @@ where
             count += 1;
         }
         if count == 0 {
-            LoadManyOrderedState::Ready(Vec::new())
+            LoadManyOrderedState::Ready(Ok(Vec::new()))
         } else {
             let (_, batch_ref) = state.current_batch(false, has_pending);
             LoadManyOrderedState::SingleContiguous {
@@ -1704,18 +1742,82 @@ fn resolve_single_batch<L>(
 
 const CHUNK_GROUP_SIZE: usize = 4;
 
-enum GroupOutcome<K, V> {
+/// Explicit storage state for an in-flight chunked dispatch, matching
+/// [`ChunkDispatchPhase`] (`Unified` vs `Chunked`).
+///
+/// Ownership of the `Unified` prefix buffer moves into each `run_chunk_group`
+/// call while in `Unified` mode and is returned intact on `GroupOutcome::AllOk`.
+/// On the first `Err` or `Pending` chunk, [`transition_to_chunked`] atomically
+/// initializes `Batch::chunked` once and flushes `unified` (`0..group_start_chunk`)
+/// plus the current group's `maps[..offset]` before publishing any chunk of the
+/// current group.
+enum ChunkDispatchStorage<V> {
+    Unified { unified: Option<Vec<Option<V>>> },
+    Chunked,
+}
+
+impl<V> ChunkDispatchStorage<V> {
+    #[inline]
+    const fn phase(&self) -> ChunkDispatchPhase {
+        match self {
+            Self::Unified { .. } => ChunkDispatchPhase::Unified,
+            Self::Chunked => ChunkDispatchPhase::Chunked,
+        }
+    }
+}
+
+enum GroupOutcome<V> {
     /// Every chunk in the group returned `Poll::Ready(Ok(map))` on its first poll
-    /// while the batch was still in unified (non-chunked) mode.
-    AllOk {
-        maps: [Option<HashMap<K, V>>; CHUNK_GROUP_SIZE],
-        count: usize,
-    },
-    /// Every chunk in the group was published directly to per-chunk storage.
+    /// while the batch was still in [`ChunkDispatchPhase::Unified`]; its values
+    /// have been scattered into the flat prefix buffer.
+    AllOk(Vec<Option<V>>),
+    /// Every chunk in the group was published directly to per-chunk storage
+    /// ([`ChunkDispatchPhase::Chunked`]).
     ChunkedDone,
 }
 
+#[cold]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
+fn transition_to_chunked<L>(
+    storage: &mut ChunkDispatchStorage<L::Value>,
+    inner: &LoaderInner<L>,
+    keys: &[L::Key],
+    batch_id: u32,
+    batch_epoch: u64,
+    batch: &Arc<Batch<L::Value, L::Error>>,
+    pending_index: Option<&FastHashMap<L::Key, u32>>,
+    group_start_chunk: usize,
+    chunk_size: usize,
+    num_chunks: usize,
+    may_have_dups: bool,
+    maps: &mut [Option<HashMap<L::Key, L::Value>>],
+) where
+    L: BatchLoader,
+{
+    let prev = std::mem::replace(storage, ChunkDispatchStorage::Chunked);
+    batch.init_chunks(num_chunks, chunk_size);
+    if let ChunkDispatchStorage::Unified {
+        unified: Some(resolved),
+    } = prev
+    {
+        flush_unified_prefix(batch, resolved, chunk_size, group_start_chunk);
+    }
+    flush_group_maps(
+        inner,
+        keys,
+        batch_id,
+        batch_epoch,
+        batch,
+        pending_index,
+        group_start_chunk,
+        chunk_size,
+        may_have_dups,
+        maps,
+    );
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn poll_group_slots<L, F>(
     inner: &LoaderInner<L>,
     keys: &[L::Key],
@@ -1727,10 +1829,10 @@ fn poll_group_slots<L, F>(
     chunk_size: usize,
     num_chunks: usize,
     may_have_dups: bool,
-    direct_to_chunks: &mut bool,
+    storage: &mut ChunkDispatchStorage<L::Value>,
     slots: &mut [Option<Pin<&mut F>>],
     cx: &mut std::task::Context<'_>,
-) -> Poll<GroupOutcome<L::Key, L::Value>>
+) -> Poll<GroupOutcome<L::Value>>
 where
     L: BatchLoader,
     F: Future<Output = Result<HashMap<L::Key, L::Value>, L::Error>>,
@@ -1748,46 +1850,58 @@ where
         let start = chunk_idx * chunk_size;
         let end = (start + chunk_size).min(keys.len());
         match fut.as_mut().poll(cx) {
-            Poll::Ready(Ok(map)) if !*direct_to_chunks => {
-                *slot = None;
-                maps[offset] = Some(map);
-            }
             Poll::Ready(result) => {
                 *slot = None;
-                if !*direct_to_chunks {
-                    *direct_to_chunks = true;
-                    batch.init_chunks(num_chunks, chunk_size);
-                    flush_group_maps(
-                        inner,
-                        keys,
-                        batch_id,
-                        batch_epoch,
-                        batch,
-                        pending_index,
-                        group_start_chunk,
-                        chunk_size,
-                        may_have_dups,
-                        &mut maps[..offset],
-                    );
+                let event = if result.is_ok() {
+                    ChunkDispatchEvent::ChunkOk
+                } else {
+                    ChunkDispatchEvent::ChunkErr
+                };
+                let (_, effect) = chunk_dispatch_transition(storage.phase(), event);
+                match effect {
+                    ChunkDispatchEffect::BufferUnified => {
+                        maps[offset] = result.ok();
+                    }
+                    ChunkDispatchEffect::InitFlushAndPublishChunk
+                    | ChunkDispatchEffect::PublishChunk => {
+                        if effect == ChunkDispatchEffect::InitFlushAndPublishChunk {
+                            transition_to_chunked(
+                                storage,
+                                inner,
+                                keys,
+                                batch_id,
+                                batch_epoch,
+                                batch,
+                                pending_index,
+                                group_start_chunk,
+                                chunk_size,
+                                num_chunks,
+                                may_have_dups,
+                                &mut maps[..offset],
+                            );
+                        }
+                        resolve_chunk(
+                            inner,
+                            &keys[start..end],
+                            batch_id,
+                            batch_epoch,
+                            batch,
+                            pending_index,
+                            chunk_idx,
+                            start,
+                            result,
+                            may_have_dups,
+                        );
+                    }
+                    _ => unreachable!("ChunkOk/ChunkErr only buffers, transitions, or publishes"),
                 }
-                resolve_chunk(
-                    inner,
-                    &keys[start..end],
-                    batch_id,
-                    batch_epoch,
-                    batch,
-                    pending_index,
-                    chunk_idx,
-                    start,
-                    result,
-                    may_have_dups,
-                );
             }
             Poll::Pending => {
-                if !*direct_to_chunks {
-                    *direct_to_chunks = true;
-                    batch.init_chunks(num_chunks, chunk_size);
-                    flush_group_maps(
+                let (_, effect) =
+                    chunk_dispatch_transition(storage.phase(), ChunkDispatchEvent::ChunkPending);
+                if effect == ChunkDispatchEffect::InitAndFlush {
+                    transition_to_chunked(
+                        storage,
                         inner,
                         keys,
                         batch_id,
@@ -1796,6 +1910,7 @@ where
                         pending_index,
                         group_start_chunk,
                         chunk_size,
+                        num_chunks,
                         may_have_dups,
                         &mut maps[..offset],
                     );
@@ -1807,10 +1922,26 @@ where
 
     if remaining > 0 {
         Poll::Pending
-    } else if !*direct_to_chunks {
-        Poll::Ready(GroupOutcome::AllOk { maps, count })
     } else {
-        Poll::Ready(GroupOutcome::ChunkedDone)
+        match storage {
+            ChunkDispatchStorage::Unified { unified } => {
+                let mut resolved = unified.take().unwrap_or_else(|| vec![None; keys.len()]);
+                scatter_chunk_group_into(
+                    inner,
+                    keys,
+                    batch_id,
+                    batch_epoch,
+                    group_start_chunk,
+                    chunk_size,
+                    pending_index,
+                    &mut maps[..count],
+                    may_have_dups,
+                    &mut resolved,
+                );
+                Poll::Ready(GroupOutcome::AllOk(resolved))
+            }
+            ChunkDispatchStorage::Chunked => Poll::Ready(GroupOutcome::ChunkedDone),
+        }
     }
 }
 
@@ -1865,8 +1996,8 @@ async fn run_chunk_group<L>(
     chunk_size: usize,
     num_chunks: usize,
     may_have_dups: bool,
-    mut direct_to_chunks: bool,
-) -> GroupOutcome<L::Key, L::Value>
+    mut storage: ChunkDispatchStorage<L::Value>,
+) -> GroupOutcome<L::Value>
 where
     L: BatchLoader,
 {
@@ -1892,7 +2023,7 @@ where
                     chunk_size,
                     num_chunks,
                     may_have_dups,
-                    &mut direct_to_chunks,
+                    &mut storage,
                     &mut slots,
                     cx,
                 )
@@ -1908,6 +2039,12 @@ where
         4 => run_n!(f0: 0, f1: 1, f2: 2, f3: 3),
         _ => unreachable!("chunk group count must be in 1..=CHUNK_GROUP_SIZE"),
     }
+}
+
+enum MultiGroupState<F> {
+    Init,
+    Polling(Vec<Pin<Box<F>>>),
+    Done,
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -1928,7 +2065,7 @@ async fn dispatch_chunked<L>(
     // Fast path for 2..=CHUNK_GROUP_SIZE chunks: pin all chunk futures directly
     // inside this single `dispatch_chunked` frame with zero per-chunk Box allocs.
     if num_chunks <= CHUNK_GROUP_SIZE {
-        if let GroupOutcome::AllOk { mut maps, count } = run_chunk_group(
+        if let GroupOutcome::AllOk(resolved) = run_chunk_group(
             inner,
             keys,
             batch_id,
@@ -1940,41 +2077,32 @@ async fn dispatch_chunked<L>(
             chunk_size,
             num_chunks,
             may_have_dups,
-            false,
+            ChunkDispatchStorage::Unified { unified: None },
         )
         .await
         {
-            let mut resolved = vec![None; keys.len()];
-            scatter_chunk_group_into(
-                inner,
-                keys,
-                batch_id,
-                batch_epoch,
-                0,
-                chunk_size,
-                pending_index,
-                &mut maps[..count],
-                may_have_dups,
-                &mut resolved,
+            let (_, effect) = chunk_dispatch_transition(
+                ChunkDispatchPhase::Unified,
+                ChunkDispatchEvent::AllGroupsDone,
             );
+            debug_assert_eq!(effect, ChunkDispatchEffect::PublishAllUnified);
             batch.resolve_all_ok(resolved);
         }
         return;
     }
 
     let num_groups = num_chunks.div_ceil(CHUNK_GROUP_SIZE);
-    let mut started = false;
-    let mut pending_groups: Vec<Pin<Box<_>>> = Vec::new();
+    let mut state = MultiGroupState::Init;
 
-    std::future::poll_fn(|cx| {
-        if !started {
-            started = true;
-            let mut chunks_initialized = false;
-            let mut unified: Option<Vec<Option<L::Value>>> = None;
+    std::future::poll_fn(|cx| match &mut state {
+        MultiGroupState::Init => {
+            let mut storage = ChunkDispatchStorage::Unified { unified: None };
+            let mut pending_groups = Vec::new();
 
             for group_idx in 0..num_groups {
                 let group_start_chunk = group_idx * CHUNK_GROUP_SIZE;
                 let count = CHUNK_GROUP_SIZE.min(num_chunks - group_start_chunk);
+                let group_storage = std::mem::replace(&mut storage, ChunkDispatchStorage::Chunked);
                 let mut grp = Box::pin(run_chunk_group(
                     inner,
                     keys,
@@ -1987,52 +2115,20 @@ async fn dispatch_chunked<L>(
                     chunk_size,
                     num_chunks,
                     may_have_dups,
-                    chunks_initialized,
+                    group_storage,
                 ));
                 match grp.as_mut().poll(cx) {
-                    Poll::Ready(GroupOutcome::AllOk { mut maps, count }) if !chunks_initialized => {
+                    Poll::Ready(GroupOutcome::AllOk(resolved)) => {
                         drop(grp);
-                        let resolved = unified.get_or_insert_with(|| vec![None; keys.len()]);
-                        scatter_chunk_group_into(
-                            inner,
-                            keys,
-                            batch_id,
-                            batch_epoch,
-                            group_start_chunk,
-                            chunk_size,
-                            pending_index,
-                            &mut maps[..count],
-                            may_have_dups,
-                            resolved,
-                        );
+                        storage = ChunkDispatchStorage::Unified {
+                            unified: Some(resolved),
+                        };
                     }
-                    Poll::Ready(_) => {
+                    Poll::Ready(GroupOutcome::ChunkedDone) => {
                         drop(grp);
-                        if !chunks_initialized {
-                            batch.init_chunks(num_chunks, chunk_size);
-                            chunks_initialized = true;
-                            if let Some(resolved) = unified.take() {
-                                flush_unified_prefix(
-                                    batch,
-                                    resolved,
-                                    chunk_size,
-                                    group_start_chunk,
-                                );
-                            }
-                        }
                     }
                     Poll::Pending => {
-                        if !chunks_initialized {
-                            batch.init_chunks(num_chunks, chunk_size);
-                            chunks_initialized = true;
-                            if let Some(resolved) = unified.take() {
-                                flush_unified_prefix(
-                                    batch,
-                                    resolved,
-                                    chunk_size,
-                                    group_start_chunk,
-                                );
-                            }
+                        if pending_groups.is_empty() {
                             pending_groups.reserve(num_groups - group_idx);
                         }
                         pending_groups.push(grp);
@@ -2040,33 +2136,48 @@ async fn dispatch_chunked<L>(
                 }
             }
 
-            if !chunks_initialized {
-                let resolved = unified.unwrap_or_else(|| vec![None; keys.len()]);
-                batch.resolve_all_ok(resolved);
-                return Poll::Ready(());
+            let (_, effect) =
+                chunk_dispatch_transition(storage.phase(), ChunkDispatchEvent::AllGroupsDone);
+            match effect {
+                ChunkDispatchEffect::PublishAllUnified => {
+                    let ChunkDispatchStorage::Unified { unified } = storage else {
+                        unreachable!("PublishAllUnified only occurs in Unified phase");
+                    };
+                    let resolved = unified.unwrap_or_else(|| vec![None; keys.len()]);
+                    batch.resolve_all_ok(resolved);
+                    state = MultiGroupState::Done;
+                    Poll::Ready(())
+                }
+                ChunkDispatchEffect::Nothing => {
+                    if pending_groups.is_empty() {
+                        state = MultiGroupState::Done;
+                        Poll::Ready(())
+                    } else {
+                        state = MultiGroupState::Polling(pending_groups);
+                        Poll::Pending
+                    }
+                }
+                _ => unreachable!("AllGroupsDone only publishes unified or does nothing"),
+            }
+        }
+        MultiGroupState::Polling(pending_groups) => {
+            let mut i = 0;
+            while i < pending_groups.len() {
+                if pending_groups[i].as_mut().poll(cx).is_ready() {
+                    drop(pending_groups.swap_remove(i));
+                } else {
+                    i += 1;
+                }
             }
 
-            return if pending_groups.is_empty() {
+            if pending_groups.is_empty() {
+                state = MultiGroupState::Done;
                 Poll::Ready(())
             } else {
                 Poll::Pending
-            };
-        }
-
-        let mut i = 0;
-        while i < pending_groups.len() {
-            if pending_groups[i].as_mut().poll(cx).is_ready() {
-                drop(pending_groups.swap_remove(i));
-            } else {
-                i += 1;
             }
         }
-
-        if pending_groups.is_empty() {
-            Poll::Ready(())
-        } else {
-            Poll::Pending
-        }
+        MultiGroupState::Done => Poll::Ready(()),
     })
     .await;
 }

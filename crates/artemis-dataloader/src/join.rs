@@ -17,25 +17,18 @@ pub(crate) const INLINE_JOIN_CAP: usize = 4;
 pub(crate) enum JoinAllSum<'a> {
     Inline {
         pending: [Option<BoxedDispatchFuture<'a>>; INLINE_JOIN_CAP],
-        remaining: usize,
         total: usize,
     },
     Spilled {
         pending: Vec<BoxedDispatchFuture<'a>>,
         total: usize,
     },
+    Completed,
 }
 
 impl<'a> JoinAllSum<'a> {
-    pub(crate) fn inline(
-        pending: [Option<BoxedDispatchFuture<'a>>; INLINE_JOIN_CAP],
-        count: usize,
-    ) -> Self {
-        Self::Inline {
-            pending,
-            remaining: count,
-            total: 0,
-        }
+    pub(crate) fn inline(pending: [Option<BoxedDispatchFuture<'a>>; INLINE_JOIN_CAP]) -> Self {
+        Self::Inline { pending, total: 0 }
     }
 
     pub(crate) fn spilled(pending: Vec<BoxedDispatchFuture<'a>>) -> Self {
@@ -47,25 +40,26 @@ impl Future for JoinAllSum<'_> {
     type Output = usize;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        match self.get_mut() {
-            Self::Inline {
-                pending,
-                remaining,
-                total,
-            } => {
+        let this = self.get_mut();
+        match this {
+            Self::Inline { pending, total } => {
+                let mut any_pending = false;
                 for slot in pending.iter_mut() {
-                    if let Some(fut) = slot
-                        && let Poll::Ready(n) = fut.as_mut().poll(cx)
-                    {
-                        *total += n;
-                        *slot = None;
-                        *remaining -= 1;
+                    if let Some(fut) = slot {
+                        if let Poll::Ready(n) = fut.as_mut().poll(cx) {
+                            *total += n;
+                            *slot = None;
+                        } else {
+                            any_pending = true;
+                        }
                     }
                 }
-                if *remaining == 0 {
-                    Poll::Ready(*total)
-                } else {
+                if any_pending {
                     Poll::Pending
+                } else {
+                    let out = *total;
+                    *this = Self::Completed;
+                    Poll::Ready(out)
                 }
             }
             Self::Spilled { pending, total } => {
@@ -80,11 +74,14 @@ impl Future for JoinAllSum<'_> {
                 }
 
                 if pending.is_empty() {
-                    Poll::Ready(*total)
+                    let out = *total;
+                    *this = Self::Completed;
+                    Poll::Ready(out)
                 } else {
                     Poll::Pending
                 }
             }
+            Self::Completed => panic!("JoinAllSum polled after completion"),
         }
     }
 }
