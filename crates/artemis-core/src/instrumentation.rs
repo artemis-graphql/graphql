@@ -697,21 +697,29 @@ pub struct RequestContext<'a> {
 }
 
 impl<'a> RequestContext<'a> {
-    pub(crate) fn from_mut(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_mut_fields(
         schema: &'a Schema,
-        request: &'a mut ExecutionRequest,
+        query: &'a mut String,
+        document_id: &'a mut Option<String>,
+        operation_name: &'a mut Option<String>,
+        variables: &'a mut OrderedMap<String, Value>,
+        extensions: &'a mut OrderedMap<String, Value>,
+        data: &'a mut RequestData,
+        local_context: &'a mut LocalContext,
+        validate: &'a mut bool,
         total: usize,
     ) -> Self {
         Self {
             schema,
-            query: MutOrCow::Mut(&mut request.query),
-            document_id: MutOrCow::Mut(&mut request.document_id),
-            operation_name: MutOrCow::Mut(&mut request.operation_name),
-            variables: MutOrCow::Mut(&mut request.variables),
-            extensions: MutOrCow::Mut(&mut request.extensions),
-            data: MutOrCow::Mut(&mut request.data),
-            local_context: MutOrCow::Mut(&mut request.local_context),
-            validate: MutOrCow::Mut(&mut request.validate),
+            query: MutOrCow::Mut(query),
+            document_id: MutOrCow::Mut(document_id),
+            operation_name: MutOrCow::Mut(operation_name),
+            variables: MutOrCow::Mut(variables),
+            extensions: MutOrCow::Mut(extensions),
+            data: MutOrCow::Mut(data),
+            local_context: MutOrCow::Mut(local_context),
+            validate: MutOrCow::Mut(validate),
             states: RequestStates::new_for(total),
             index: 0,
             total,
@@ -2152,87 +2160,77 @@ pub(crate) fn start_request_mut(
     states: &mut RequestStates,
     request_mask: u64,
 ) -> Result<usize, ExecutionResponse> {
-    // Temporarily move the instrumentation storage out so `RequestContext` can
-    // borrow the rest of `request` mutably without aliasing it.
-    let owned = request.take_owned_instrumentations();
-    let instrumentations = owned.as_slice();
+    // Borrow `request`'s instrumentation slice immutably alongside disjoint
+    // mutable borrows of the remaining request fields so instrumentations stay
+    // in place on `request` even if a hook panics and unwinds.
+    let (instrumentations, ctx) = request.split_for_request_start(schema);
     let total = instrumentations.len();
-    let result = {
-        let mut guard = RequestStartGuard {
-            ctx: Some(RequestContext::from_mut(schema, request, total)),
-            instrumentations,
-            request_mask,
-            started: 0,
-        };
-        let mut short_circuit: Option<ExecutionResponse> = None;
-        for i in 0..total {
-            if !slot_has_phase(
-                instrumentations,
-                &RequestStates::EMPTY,
-                request_mask,
-                i,
-                InstrumentationPhases::REQUEST,
-            ) {
-                guard
-                    .ctx
-                    .as_mut()
-                    .expect("ctx present")
-                    .states
-                    .mark_active(i);
-                guard.started = i + 1;
-                continue;
-            }
-            let ctx = guard.ctx.as_mut().expect("ctx present");
-            ctx.index = i;
-            match instrumentations[i].on_request_start(ctx) {
-                RequestAction::Continue => {
-                    ctx.states.mark_active(i);
-                    guard.started = i + 1;
-                }
-                RequestAction::Skip => {
-                    guard.started = i + 1;
-                }
-                RequestAction::Respond(mut resp) => {
-                    let entered = guard.started;
-                    // Disarm before closing so a panic inside `on_request_end`
-                    // doesn't double-close with `on_request_cancelled`.
-                    guard.started = 0;
-                    let ctx = guard.ctx.as_ref().expect("ctx present");
-                    close_started(
-                        ctx,
-                        instrumentations,
-                        request_mask,
-                        entered,
-                        CloseEvent::Finish,
-                        Some(&mut resp),
-                    );
-                    short_circuit = Some(resp);
-                    break;
-                }
-            }
-        }
-        if let Some(resp) = short_circuit {
-            Err(resp)
-        } else {
-            let entered = guard.started;
-            guard.started = 0;
-            *states = guard.ctx.take().expect("ctx present").states;
-            Ok(entered)
-        }
+    let mut guard = RequestStartGuard {
+        ctx: Some(ctx),
+        instrumentations,
+        request_mask,
+        started: 0,
     };
-    request.restore_owned_instrumentations(owned);
-    result
+    for i in 0..total {
+        if !slot_has_phase(
+            instrumentations,
+            &RequestStates::EMPTY,
+            request_mask,
+            i,
+            InstrumentationPhases::REQUEST,
+        ) {
+            guard
+                .ctx
+                .as_mut()
+                .expect("ctx present")
+                .states
+                .mark_active(i);
+            guard.started = i + 1;
+            continue;
+        }
+        let ctx = guard.ctx.as_mut().expect("ctx present");
+        ctx.index = i;
+        match instrumentations[i].on_request_start(ctx) {
+            RequestAction::Continue => {
+                ctx.states.mark_active(i);
+                guard.started = i + 1;
+            }
+            RequestAction::Skip => {
+                guard.started = i + 1;
+            }
+            RequestAction::Respond(mut resp) => {
+                let entered = guard.started;
+                // Disarm before closing so a panic inside `on_request_end`
+                // doesn't double-close with `on_request_cancelled`.
+                guard.started = 0;
+                let ctx = guard.ctx.as_ref().expect("ctx present");
+                close_started(
+                    ctx,
+                    instrumentations,
+                    request_mask,
+                    entered,
+                    CloseEvent::Finish,
+                    Some(&mut resp),
+                );
+                return Err(resp);
+            }
+        }
+    }
+    let entered = guard.started;
+    guard.started = 0;
+    *states = guard.ctx.take().expect("ctx present").states;
+    Ok(entered)
 }
 
-/// Run `on_request_start` across `request`'s effective instrumentations for a
-/// borrowed [`ExecutionRequest`] (used by [`crate::execute_document`]).
+/// Run `on_request_start` across `instrumentations` for a borrowed
+/// [`ExecutionRequest`] (used by [`crate::execute_document`]).
 #[allow(clippy::result_large_err)]
 pub(crate) fn start_request_ref<'a>(
     schema: &'a Schema,
     request: &'a ExecutionRequest,
+    instrumentations: &'a [Arc<dyn Instrumentation>],
     request_mask: u64,
 ) -> Result<(usize, RequestStates, RequestRefOverrides), ExecutionResponse> {
-    let instrumentations = request.effective_instrumentations();
     let total = instrumentations.len();
     let mut guard = RequestStartGuard {
         ctx: Some(RequestContext::from_ref(schema, request, total)),

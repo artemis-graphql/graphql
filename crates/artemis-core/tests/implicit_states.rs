@@ -783,3 +783,501 @@ async fn instrumented_and_uninstrumented_execution_agree() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// ExecutionRequest dual instrumentation storage + PhaseMasks bit-index alignment
+// ---------------------------------------------------------------------------
+
+mod request_instrumentations {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use artemis_core::{
+        ExecuteContext, ExecuteControl, ExecutionInfo, ExecutionRequest, ExecutionResponse,
+        Instrumentation, InstrumentationPhases, MaxDepthInstrumentation, NextExecute,
+        RequestAction, RequestContext, RequestEndContext, Schema, SchemaBuilder, Value, execute,
+        execute_document, execute_incremental, subscribe, subscription,
+    };
+
+    fn test_schema() -> Schema {
+        SchemaBuilder::new()
+            .add_sdl(
+                r"
+                type Query {
+                    a: String
+                    nested: Nested
+                }
+                type Nested {
+                    leaf: String
+                }
+                type Subscription {
+                    ticks: String
+                }
+                ",
+            )
+            .incremental_delivery(true)
+            .sync_resolver("Query", "a", |_| Ok(Value::from("ok")))
+            .sync_resolver("Query", "nested", |_| {
+                Ok(Value::object([("leaf", Value::from("deep"))]))
+            })
+            .sync_subscription("Subscription", "ticks", |_| {
+                Ok(subscription::event_stream(subscription::iter([Ok(
+                    Value::from("t1"),
+                )])))
+            })
+            .sync_resolver("Subscription", "ticks", |ctx| Ok(ctx.parent.clone()))
+            .build()
+            .unwrap()
+    }
+
+    /// Hook declaring ONLY `VALIDATE`, recording every phase invocation to catch
+    /// both silent bypasses and shifted-bitmask invocations of undeclared phases.
+    struct SharedValidateOnly {
+        validate_starts: AtomicUsize,
+        unexpected_request_starts: AtomicUsize,
+        unexpected_request_ends: AtomicUsize,
+        unexpected_execute_starts: AtomicUsize,
+        unexpected_execute_ends: AtomicUsize,
+        order_log: Option<Arc<Mutex<Vec<&'static str>>>>,
+        label: &'static str,
+    }
+
+    impl SharedValidateOnly {
+        fn new(label: &'static str, order_log: Option<Arc<Mutex<Vec<&'static str>>>>) -> Self {
+            Self {
+                validate_starts: AtomicUsize::new(0),
+                unexpected_request_starts: AtomicUsize::new(0),
+                unexpected_request_ends: AtomicUsize::new(0),
+                unexpected_execute_starts: AtomicUsize::new(0),
+                unexpected_execute_ends: AtomicUsize::new(0),
+                order_log,
+                label,
+            }
+        }
+    }
+
+    impl Instrumentation for SharedValidateOnly {
+        fn phases(&self) -> InstrumentationPhases {
+            InstrumentationPhases::VALIDATE
+        }
+
+        fn on_request_start(&self, _ctx: &mut RequestContext<'_>) -> RequestAction {
+            self.unexpected_request_starts
+                .fetch_add(1, Ordering::SeqCst);
+            RequestAction::Continue
+        }
+
+        fn on_request_end(
+            &self,
+            _ctx: &RequestEndContext<'_>,
+            _response: Option<&mut ExecutionResponse>,
+        ) {
+            self.unexpected_request_ends.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn on_validate_start(&self, _schema: &Schema, _document: &artemis_parser::Document) {
+            self.validate_starts.fetch_add(1, Ordering::SeqCst);
+            if let Some(log) = &self.order_log {
+                log.lock().unwrap().push(self.label);
+            }
+        }
+
+        fn on_execute_start(&self, _info: &ExecutionInfo<'_>) {
+            self.unexpected_execute_starts
+                .fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn on_execute_end(&self, _info: &ExecutionInfo<'_>, _response: &mut ExecutionResponse) {
+            self.unexpected_execute_ends.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Hook declaring `REQUEST | EXECUTE` (or `EXECUTE` only) that verifies its
+    /// own `RequestStates` slot and phase callbacks run properly.
+    struct OwnedReqExecHook {
+        phases: InstrumentationPhases,
+        request_starts: AtomicUsize,
+        request_ends: AtomicUsize,
+        execute_starts: AtomicUsize,
+        execute_ends: AtomicUsize,
+        saw_own_state_in_execute: AtomicUsize,
+        saw_own_state_in_request_end: AtomicUsize,
+    }
+
+    impl OwnedReqExecHook {
+        fn new(phases: InstrumentationPhases) -> Self {
+            Self {
+                phases,
+                request_starts: AtomicUsize::new(0),
+                request_ends: AtomicUsize::new(0),
+                execute_starts: AtomicUsize::new(0),
+                execute_ends: AtomicUsize::new(0),
+                saw_own_state_in_execute: AtomicUsize::new(0),
+                saw_own_state_in_request_end: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct OwnedMarker(u32);
+
+    impl Instrumentation for OwnedReqExecHook {
+        fn phases(&self) -> InstrumentationPhases {
+            self.phases
+        }
+
+        fn on_request_start(&self, ctx: &mut RequestContext<'_>) -> RequestAction {
+            self.request_starts.fetch_add(1, Ordering::SeqCst);
+            ctx.set_state(OwnedMarker(42));
+            RequestAction::Continue
+        }
+
+        fn on_request_end(
+            &self,
+            ctx: &RequestEndContext<'_>,
+            _response: Option<&mut ExecutionResponse>,
+        ) {
+            self.request_ends.fetch_add(1, Ordering::SeqCst);
+            if ctx.state::<OwnedMarker>() == Some(&OwnedMarker(42)) {
+                self.saw_own_state_in_request_end
+                    .fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        fn on_execute_start(&self, _info: &ExecutionInfo<'_>) {
+            self.execute_starts.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn wrap_execute<'a>(
+            &'a self,
+            ctx: ExecuteContext<'a>,
+            next: NextExecute<'a>,
+        ) -> ExecuteControl<'a> {
+            if ctx.state::<OwnedMarker>() == Some(&OwnedMarker(42)) {
+                self.saw_own_state_in_execute.fetch_add(1, Ordering::SeqCst);
+            }
+            ExecuteControl::future(next.run(ctx))
+        }
+
+        fn on_execute_end(&self, _info: &ExecutionInfo<'_>, _response: &mut ExecutionResponse) {
+            self.execute_ends.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Bug 1: pushing directly to `req.instrumentations` after
+    /// `with_shared_instrumentations` must NEVER drop the shared hooks
+    /// (e.g. `MaxDepthInstrumentation`) on any entry point.
+    #[tokio::test]
+    async fn shared_security_hook_is_not_dropped_after_direct_push_on_all_entries() {
+        let schema = test_schema();
+        let depth_guard: Arc<dyn Instrumentation> = Arc::new(MaxDepthInstrumentation::new(1));
+        let shared: Arc<[Arc<dyn Instrumentation>]> = Arc::from([depth_guard]);
+        let noop_owned: Arc<dyn Instrumentation> = Arc::new(SharedValidateOnly::new("O", None));
+
+        let make_req = |query: &str| {
+            let mut req =
+                ExecutionRequest::new(query).with_shared_instrumentations(Arc::clone(&shared));
+            req.instrumentations.push(Arc::clone(&noop_owned));
+            req
+        };
+
+        // 1. execute
+        let resp = execute(&schema, make_req("{ nested { leaf } }")).await;
+        assert!(
+            !resp.errors.is_empty(),
+            "execute must not bypass shared MaxDepthInstrumentation when req.instrumentations is pushed"
+        );
+
+        // 2. execute_document (borrows &ExecutionRequest)
+        let doc = super::parse("{ nested { leaf } }");
+        let req_doc = make_req("{ nested { leaf } }");
+        let resp_doc = execute_document(&schema, &doc, &req_doc).await;
+        assert!(
+            !resp_doc.errors.is_empty(),
+            "execute_document must not bypass shared MaxDepthInstrumentation when req.instrumentations is pushed"
+        );
+
+        // 3. subscribe
+        let sub_res = subscribe(&schema, make_req("{ nested { leaf } }")).await;
+        assert!(
+            sub_res.is_err(),
+            "subscribe must not bypass shared MaxDepthInstrumentation when req.instrumentations is pushed"
+        );
+
+        // 4. execute_incremental
+        let inc_res =
+            execute_incremental(&schema, make_req("{ ... @defer { nested { leaf } } }")).await;
+        assert!(
+            inc_res.is_err(),
+            "execute_incremental must not bypass shared MaxDepthInstrumentation when req.instrumentations is pushed"
+        );
+    }
+
+    /// Bug 2: pushing a `REQUEST | EXECUTE` hook onto `req.instrumentations`
+    /// after `with_shared_instrumentations` must NOT shift `PhaseMasks` bit
+    /// indices onto the shared hook or corrupt `RequestStates`.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn split_storage_does_not_shift_phase_masks_or_corrupt_request_states() {
+        let schema = test_schema();
+
+        // Test across execute, execute_document, subscribe, and execute_incremental.
+        for mode in ["execute", "execute_document", "subscribe", "incremental"] {
+            let shared_hook = Arc::new(SharedValidateOnly::new("S", None));
+            let owned_hook = Arc::new(OwnedReqExecHook::new(
+                InstrumentationPhases::REQUEST.union(InstrumentationPhases::EXECUTE),
+            ));
+            let shared: Arc<[Arc<dyn Instrumentation>]> =
+                Arc::from([shared_hook.clone() as Arc<dyn Instrumentation>]);
+
+            let query = match mode {
+                "subscribe" => "subscription { ticks }",
+                "incremental" => "{ a ... @defer { nested { leaf } } }",
+                _ => "{ a }",
+            };
+            let mut req = ExecutionRequest::new(query).with_shared_instrumentations(shared);
+            req.instrumentations.push(owned_hook.clone());
+
+            match mode {
+                "execute" => {
+                    let resp = execute(&schema, req).await;
+                    assert!(resp.errors.is_empty(), "{mode}: {:?}", resp.errors);
+                }
+                "execute_document" => {
+                    let doc = super::parse(query);
+                    let resp = execute_document(&schema, &doc, &req).await;
+                    assert!(resp.errors.is_empty(), "{mode}: {:?}", resp.errors);
+                }
+                "subscribe" => {
+                    let mut stream = subscribe(&schema, req)
+                        .await
+                        .expect("subscribe should succeed");
+                    let first = stream.next().await.expect("one event");
+                    assert!(first.errors.is_empty(), "{mode}: {:?}", first.errors);
+                    assert!(stream.next().await.is_none());
+                }
+                "incremental" => {
+                    let mut stream = execute_incremental(&schema, req)
+                        .await
+                        .expect("incremental should succeed");
+                    let mut count = 0;
+                    while let Some(payload) = stream.next().await {
+                        assert!(payload.errors.is_empty(), "{mode}: {:?}", payload.errors);
+                        count += 1;
+                    }
+                    assert!(count >= 1);
+                }
+                _ => unreachable!(),
+            }
+
+            assert_eq!(
+                shared_hook.validate_starts.load(Ordering::SeqCst),
+                1,
+                "{mode}: shared VALIDATE hook must run once"
+            );
+            assert_eq!(
+                shared_hook.unexpected_request_starts.load(Ordering::SeqCst),
+                0,
+                "{mode}: shared VALIDATE-only hook must NOT receive on_request_start (shifted mask)"
+            );
+            assert_eq!(
+                shared_hook.unexpected_request_ends.load(Ordering::SeqCst),
+                0,
+                "{mode}: shared VALIDATE-only hook must NOT receive on_request_end (shifted mask)"
+            );
+            assert_eq!(
+                shared_hook.unexpected_execute_starts.load(Ordering::SeqCst),
+                0,
+                "{mode}: shared VALIDATE-only hook must NOT receive on_execute_start (shifted mask)"
+            );
+            assert_eq!(
+                shared_hook.unexpected_execute_ends.load(Ordering::SeqCst),
+                0,
+                "{mode}: shared VALIDATE-only hook must NOT receive on_execute_end (shifted mask)"
+            );
+            assert_eq!(
+                owned_hook.request_starts.load(Ordering::SeqCst),
+                1,
+                "{mode}: owned REQUEST hook must run on_request_start once"
+            );
+            assert_eq!(
+                owned_hook.request_ends.load(Ordering::SeqCst),
+                1,
+                "{mode}: owned REQUEST hook must run on_request_end once"
+            );
+            assert!(
+                owned_hook.execute_starts.load(Ordering::SeqCst) >= 1,
+                "{mode}: owned EXECUTE hook must run on_execute_start"
+            );
+            assert_eq!(
+                owned_hook.execute_starts.load(Ordering::SeqCst),
+                owned_hook.execute_ends.load(Ordering::SeqCst),
+                "{mode}: owned EXECUTE start/end must balance"
+            );
+            assert_eq!(
+                owned_hook.saw_own_state_in_execute.load(Ordering::SeqCst),
+                owned_hook.execute_starts.load(Ordering::SeqCst),
+                "{mode}: owned hook must see its own RequestStates slot in execute"
+            );
+            assert_eq!(
+                owned_hook
+                    .saw_own_state_in_request_end
+                    .load(Ordering::SeqCst),
+                1,
+                "{mode}: owned hook must see its own RequestStates slot in on_request_end"
+            );
+        }
+    }
+
+    /// Bug 2 (non-REQUEST variant): even without `REQUEST`, `subscribe` and
+    /// `execute_incremental` call `take_owned_instrumentations()` when building
+    /// `SubInstrumentation` / `OwnedRequestHooks`, which shifted `EXECUTE` masks.
+    #[tokio::test]
+    async fn split_storage_without_request_phase_does_not_shift_stream_masks() {
+        let schema = test_schema();
+        for mode in ["subscribe", "incremental"] {
+            let shared_hook = Arc::new(SharedValidateOnly::new("S", None));
+            let owned_hook = Arc::new(OwnedReqExecHook::new(InstrumentationPhases::EXECUTE));
+            let shared: Arc<[Arc<dyn Instrumentation>]> =
+                Arc::from([shared_hook.clone() as Arc<dyn Instrumentation>]);
+
+            let query = if mode == "subscribe" {
+                "subscription { ticks }"
+            } else {
+                "{ a ... @defer { nested { leaf } } }"
+            };
+            let mut req = ExecutionRequest::new(query).with_shared_instrumentations(shared);
+            req.instrumentations.push(owned_hook.clone());
+
+            let mut stream = if mode == "subscribe" {
+                subscribe(&schema, req).await.unwrap()
+            } else {
+                execute_incremental(&schema, req).await.unwrap()
+            };
+            while let Some(resp) = stream.next().await {
+                assert!(resp.errors.is_empty(), "{mode}: {:?}", resp.errors);
+            }
+
+            assert_eq!(
+                shared_hook.validate_starts.load(Ordering::SeqCst),
+                1,
+                "{mode}"
+            );
+            assert_eq!(
+                shared_hook.unexpected_execute_starts.load(Ordering::SeqCst),
+                0,
+                "{mode}: shared VALIDATE-only hook must NOT receive on_execute_start"
+            );
+            assert!(
+                owned_hook.execute_starts.load(Ordering::SeqCst) >= 1,
+                "{mode}: owned EXECUTE hook must run"
+            );
+            assert_eq!(
+                owned_hook.execute_starts.load(Ordering::SeqCst),
+                owned_hook.execute_ends.load(Ordering::SeqCst),
+                "{mode}"
+            );
+        }
+    }
+
+    /// Bug 2b: calling `with_instrumentation` or `with_shared_instrumentations`
+    /// after a split (`with_shared_instrumentations` + `req.instrumentations.push`)
+    /// must preserve canonical `[shared..., owned..., added...]` registration order.
+    #[tokio::test]
+    async fn builder_after_split_preserves_canonical_onion_order() {
+        let schema = test_schema();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let s: Arc<dyn Instrumentation> = Arc::new(SharedValidateOnly::new("S", Some(log.clone())));
+        let o: Arc<dyn Instrumentation> = Arc::new(SharedValidateOnly::new("O", Some(log.clone())));
+        let x: Arc<dyn Instrumentation> = Arc::new(SharedValidateOnly::new("X", Some(log.clone())));
+
+        let mut req = ExecutionRequest::new("{ a }").with_shared_instrumentations(Arc::from([s]));
+        req.instrumentations.push(o);
+        let req = req.with_instrumentation(x);
+
+        let resp = execute(&schema, req).await;
+        assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+        assert_eq!(*log.lock().unwrap(), vec!["S", "O", "X"]);
+
+        // Same check for `with_shared_instrumentations` called after a split.
+        let log2 = Arc::new(Mutex::new(Vec::new()));
+        let s2: Arc<dyn Instrumentation> =
+            Arc::new(SharedValidateOnly::new("S", Some(log2.clone())));
+        let o2: Arc<dyn Instrumentation> =
+            Arc::new(SharedValidateOnly::new("O", Some(log2.clone())));
+        let x2: Arc<dyn Instrumentation> =
+            Arc::new(SharedValidateOnly::new("X", Some(log2.clone())));
+
+        let mut req2 = ExecutionRequest::new("{ a }").with_shared_instrumentations(Arc::from([s2]));
+        req2.instrumentations.push(o2);
+        let req2 = req2.with_shared_instrumentations(Arc::from([x2]));
+
+        let resp2 = execute(&schema, req2).await;
+        assert!(resp2.errors.is_empty(), "{:?}", resp2.errors);
+        assert_eq!(*log2.lock().unwrap(), vec!["S", "O", "X"]);
+    }
+
+    /// Bug 3 (`subscription.rs:1706`): an incremental query routed via
+    /// `subscribe` whose `REQUEST` hook returns `Skip` (leaving
+    /// `!has_active_request`) must pass `started = 0` to `response_stream` and
+    /// never invoke `on_request_end` or `on_request_cancelled` (including with
+    /// >64 hooks where `slot_has_phase` uses the slice fallback).
+    #[tokio::test]
+    async fn subscribe_incremental_skipped_request_hook_does_not_close_hooks() {
+        struct SkipRequest {
+            starts: AtomicUsize,
+            ends: AtomicUsize,
+            cancels: AtomicUsize,
+        }
+
+        impl Instrumentation for SkipRequest {
+            fn phases(&self) -> InstrumentationPhases {
+                InstrumentationPhases::REQUEST
+            }
+
+            fn on_request_start(&self, _ctx: &mut RequestContext<'_>) -> RequestAction {
+                self.starts.fetch_add(1, Ordering::SeqCst);
+                RequestAction::Skip
+            }
+
+            fn on_request_end(
+                &self,
+                _ctx: &RequestEndContext<'_>,
+                _response: Option<&mut ExecutionResponse>,
+            ) {
+                self.ends.fetch_add(1, Ordering::SeqCst);
+            }
+
+            fn on_request_cancelled(&self, _ctx: &RequestEndContext<'_>) {
+                self.cancels.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let schema = test_schema();
+        for extra_count in [0usize, 65] {
+            let skip = Arc::new(SkipRequest {
+                starts: AtomicUsize::new(0),
+                ends: AtomicUsize::new(0),
+                cancels: AtomicUsize::new(0),
+            });
+            let mut req = ExecutionRequest::new("{ a ... @defer { nested { leaf } } }")
+                .with_instrumentation(skip.clone());
+            for _ in 0..extra_count {
+                req.instrumentations
+                    .push(Arc::new(SharedValidateOnly::new("E", None)));
+            }
+            let mut stream = subscribe(&schema, req)
+                .await
+                .expect("subscribe incremental should succeed");
+            let mut payloads = 0;
+            while let Some(resp) = stream.next().await {
+                assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+                payloads += 1;
+            }
+            assert!(payloads >= 1);
+            assert_eq!(skip.starts.load(Ordering::SeqCst), 1);
+            assert_eq!(skip.ends.load(Ordering::SeqCst), 0);
+            assert_eq!(skip.cancels.load(Ordering::SeqCst), 0);
+        }
+    }
+}

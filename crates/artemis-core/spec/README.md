@@ -241,6 +241,48 @@ This directory holds TLA+ specifications for the explicit state machines in
   extensions, data set before a `Skip`). Reproduced by
   `tests/hook_states.rs::request_edits_before_skip_apply_on_execute_document*`.
   Fixed: both branches carry the overrides into `execute_document`.
+- [`RequestInstrumentations.tla`](RequestInstrumentations.tla) models
+  `ExecutionRequest`'s dual instrumentation storage (`pub instrumentations` and
+  private `shared_instrumentations` in `src/executor.rs`) together with
+  `PhaseMasks` bit-index alignment across every entry path (`execute`,
+  `execute_document`, `subscribe` for both subscription and incremental
+  operations, and `execute_incremental`) and `start_request_mut` /
+  `start_request_ref` (`src/instrumentation.rs`). `StorageTransition(p, ev)` is
+  the exact transition table of `storage_transition`, pinned across all 24
+  `(InstrumentationStoragePhase, InstrumentationStorageEvent)` pairs by
+  `executor::tests::storage_transition_agrees_with_spec_on_every_pair`. It
+  checks that no attached hook is ever dropped (`NoDroppedHooks`), no hook is
+  ever invoked for an undeclared phase (`NoWrongSlotInvocation`), builder
+  merges preserve canonical `[shared..., owned...]` order
+  (`CanonicalOrderPreserved`), `subscribe`'s incremental path never passes
+  non-zero `started` when `!has_active_request`
+  (`NoStaleStartedWhenInactive`), panicking inside `start_request_mut` leaves
+  `request`'s instrumentations intact (`StoragePreservedOnUnwind`), owned
+  entries are never `Split` after entry (`NormalizedNeverSplit`), and the
+  resolved slice locked in at entry equals registration order
+  (`ResolvedEqualsExpected`). 2,028 distinct states, depth 7, all 12 probes
+  reached. [`asis/RequestInstrumentationsAsIs.tla`](asis/RequestInstrumentationsAsIs.tla)
+  (2,046 distinct states) is the model of the old code, kept as evidence; it
+  violates `NoDroppedHooks` (direct push to `req.instrumentations` after
+  `with_shared_instrumentations` caused `effective_instrumentations()` to drop
+  all shared hooks on all four entries), `NoWrongSlotInvocation` (`start_request_mut`,
+  `subscribe`, and `execute_incremental` merged `[shared..., owned...]` via
+  `take_owned_instrumentations()` after `PhaseMasks` had been computed against
+  `owned` only, shifting bit indices onto the wrong hook slots),
+  `CanonicalOrderPreserved` (`with_instrumentation` and
+  `with_shared_instrumentations` appended `shared` after existing `owned`),
+  `NoStaleStartedWhenInactive` (`subscription.rs` passed raw `started` to
+  `incremental::response_stream` when all `REQUEST` hooks returned `Skip`), and
+  `StoragePreservedOnUnwind` (`start_request_mut` moved instrumentations out and
+  skipped `restore_owned_instrumentations` on panic unwind). Reproduced by
+  `tests/implicit_states.rs::request_instrumentations::*` and
+  `executor::tests::start_request_mut_preserves_instrumentations_on_unwind`.
+  Fixed: owned entries call `normalize_instrumentations()` before
+  `PhaseMasks::from_slice`, `execute_document` calls `resolve_instrumentations()`
+  once (zero allocation unless `Split`), builders merge `[shared..., owned...]`,
+  `start_request_mut` borrows disjoint fields in place via
+  `split_for_request_start` (removing `restore_owned_instrumentations`), and
+  `subscribe_instrumented` gates `started` on `has_active_request`.
 - [`PersistedApq.tla`](PersistedApq.tla) models automatic persisted
   queries across requests: the APQ registry for one document, a
   `DocumentCache`, a caller's `DocumentOnly` validator, any instrumentation
@@ -568,6 +610,21 @@ Expected: `SubscriptionEventLocal.tla` passes with all 11 probes reached;
 `NoForeignRootFieldLeak`, and `RootWrapperOuterScopeConsistent` (masking
 `ProbeDirectScopedList` and `ProbeCustomScopedList`).
 
+The `RequestInstrumentations` models run the same way:
+
+```bash
+node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-core/spec/RequestInstrumentations.tla"
+
+node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-core/spec/asis/RequestInstrumentationsAsIs.tla"
+```
+
+Expected: `RequestInstrumentations.tla` passes with all 12 probes reached;
+`asis/RequestInstrumentationsAsIs.tla` violates `CanonicalOrderPreserved`,
+`StoragePreservedOnUnwind` (masking `ProbeUnwound`), `NoWrongSlotInvocation`,
+`NoStaleStartedWhenInactive`, and `NoDroppedHooks`.
+
 Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that situation (all 5 probes in
 `DispatchDriver.cfg`, all 4 probes in `DefaultCoercion.cfg`, all 4 probes
@@ -607,6 +664,15 @@ Any other name in the list is a bug in the code or in the model; drop the
 - `entry_branch`, `StartExecute*` or `RequestRefOverrides` in
   `src/executor.rs` change, or a new entry path or phase is added (rerun
   `RequestEntry.tla`);
+- `InstrumentationStoragePhase`, `InstrumentationStorageEvent`,
+  `InstrumentationStorageAction`, `storage_transition`,
+  `normalize_instrumentations`, `resolve_instrumentations`,
+  `split_for_request_start`, `take_owned_instrumentations`, or any entry point's
+  `PhaseMasks` setup in `src/executor.rs`, `src/instrumentation.rs`,
+  `src/subscription.rs`, or `src/incremental/mod.rs` changes (rerun
+  `RequestInstrumentations.tla`,
+  `executor::tests::storage_transition_agrees_with_spec_on_every_pair`, and
+  `tests/implicit_states.rs::request_instrumentations`);
 - `PersistedOperations`' hooks, `validation_cacheability`,
   `needs_cached_validate` or `validated_by` change, or the server's
   instrumentation order changes (rerun `PersistedApq.tla`);
@@ -673,6 +739,11 @@ Any other name in the list is a bug in the code or in the model; drop the
   thread already unwinds as an abort, as Rust does.
 - `RequestEntry.tla` abstracts the six phases to three and two hooks; the
   pinning test covers all 64 real phase sets.
+- `RequestInstrumentations.tla` bounds the hook set to three hooks (`"S"`, `"O"`,
+  `"X"`), three abstracted phases (`"R"`, `"V"`, `"E"`), and `Continue` / `Skip`
+  outcomes on `"O"`; `> 64`-hook bitmask fallback (`slot_has_phase`) and
+  `RequestAction::Respond` hook closing are covered by `HookClose.tla`,
+  `tests/wrapping_hooks.rs`, and `tests/implicit_states.rs`.
 - `PersistedApq.tla` models one document, one validator and three hook
   positions, not trusted-document manifests (covered by
   `tests/persisted_states.rs`) or concurrent registrations (each is one

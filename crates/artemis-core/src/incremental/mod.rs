@@ -143,12 +143,15 @@ pub const INCREMENTAL_NOT_FOR_SUBSCRIPTIONS: &str = "The operation is a subscrip
 /// `schema` is `&Schema` (the stream borrows it) or a shared handle such as
 /// `Arc<Schema>` (the stream is `'static`).
 #[allow(clippy::result_large_err, clippy::too_many_lines)]
-pub async fn execute_incremental<'s, S>(schema: S, request: ExecutionRequest) -> SubscribeResult<'s>
+pub async fn execute_incremental<'s, S>(
+    schema: S,
+    mut request: ExecutionRequest,
+) -> SubscribeResult<'s>
 where
     S: Deref<Target = Schema> + Send + Sync + 's,
 {
     let masks = if request.has_instrumentations() {
-        PhaseMasks::from_slice(request.effective_instrumentations())
+        PhaseMasks::from_slice(request.normalize_instrumentations())
     } else {
         PhaseMasks::EMPTY
     };
