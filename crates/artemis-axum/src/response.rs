@@ -1,10 +1,12 @@
 //! [`GraphQLResponse`]: an executed GraphQL response encoded for HTTP.
 
+use std::cell::RefCell;
+
 use axum::body::Body;
 use axum::response::{IntoResponse, Response};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
+use http::HeaderValue;
 use http::header::{ALLOW, CACHE_CONTROL, CONTENT_TYPE};
-use http::{HeaderMap, HeaderValue};
 use http_body_util::Full;
 
 use crate::format::ResponseFormat;
@@ -81,24 +83,142 @@ impl IntoResponse for GraphQLResponse {
     }
 }
 
+/// Thread-local slab size for single-response JSON encoding (matches
+/// `ws/message.rs`'s `LARGE_FRAME_SLAB_MAX`).
+const RESPONSE_SLAB_CAP: usize = 64 * 1024;
+
+/// Maximum slab capacity retained in thread-local storage after a response is
+/// split off.
+const RESPONSE_SLAB_MAX_RETAIN: usize = 64 * 1024;
+
+/// Reclaim threshold before encoding a response into the thread-local slab.
+const RESPONSE_SLAB_RECLAIM_AT: usize = 4096;
+
+/// `artemis-core`'s `JsonSink` flushes in 2 KiB chunks, so a first chunk
+/// shorter than this is almost always the entire response.
+const SINGLE_CHUNK_LIMIT: usize = 2048;
+
+thread_local! {
+    static RESPONSE_BUF: RefCell<Option<BytesMut>> = const { RefCell::new(None) };
+}
+
+fn encode_response_owned(response: &artemis_server::Response) -> Bytes {
+    let mut buf = Vec::with_capacity(response.json_size_hint());
+    response.write_json_bytes(|chunk| buf.extend_from_slice(chunk));
+    Bytes::from(buf.into_boxed_slice())
+}
+
+/// Encode `response` into immutable [`Bytes`] using a per-thread reusable
+/// `BytesMut` slab: small and medium responses avoid both `json_size_hint()`
+/// (for <= 2 KiB) and per-request heap allocation / `realloc`, while oversized
+/// responses (> 64 KiB) use a dedicated buffer so thread-local storage never
+/// retains large allocations.
+fn encode_response_bytes(response: &artemis_server::Response) -> Bytes {
+    RESPONSE_BUF.with(|cell| {
+        let Ok(mut guard) = cell.try_borrow_mut() else {
+            return encode_response_owned(response);
+        };
+        let buf = guard.get_or_insert_with(BytesMut::new);
+        if buf.capacity() < RESPONSE_SLAB_RECLAIM_AT {
+            let _ = buf.try_reclaim(RESPONSE_SLAB_CAP);
+        }
+        let mut chunk_idx = 0u32;
+        let mut overflow: Option<Vec<u8>> = None;
+        response.write_json_bytes(|chunk| {
+            if let Some(vec) = &mut overflow {
+                vec.extend_from_slice(chunk);
+                return;
+            }
+            if chunk_idx == 0 {
+                chunk_idx = 1;
+                if chunk.len() < SINGLE_CHUNK_LIMIT {
+                    if buf.capacity() < chunk.len() && !buf.try_reclaim(RESPONSE_SLAB_CAP) {
+                        *buf = BytesMut::with_capacity(RESPONSE_SLAB_CAP.max(chunk.len()));
+                    }
+                    buf.extend_from_slice(chunk);
+                    return;
+                }
+                let est = response.json_size_hint().max(chunk.len());
+                if est > RESPONSE_SLAB_MAX_RETAIN {
+                    let mut vec = Vec::with_capacity(est);
+                    vec.extend_from_slice(chunk);
+                    overflow = Some(vec);
+                    return;
+                }
+                if buf.capacity() < est && !buf.try_reclaim(RESPONSE_SLAB_CAP.max(est)) {
+                    *buf = BytesMut::with_capacity(RESPONSE_SLAB_CAP.max(est));
+                }
+                buf.extend_from_slice(chunk);
+            } else {
+                chunk_idx = chunk_idx.saturating_add(1);
+                if chunk_idx == 2 {
+                    let est = response.json_size_hint();
+                    let needed = est.max(buf.len() + chunk.len());
+                    if needed > RESPONSE_SLAB_MAX_RETAIN {
+                        let mut vec = Vec::with_capacity(needed);
+                        vec.extend_from_slice(buf);
+                        buf.clear();
+                        vec.extend_from_slice(chunk);
+                        overflow = Some(vec);
+                        return;
+                    }
+                    if buf.capacity() < needed {
+                        buf.reserve(needed - buf.len());
+                    }
+                }
+                buf.extend_from_slice(chunk);
+            }
+        });
+        if let Some(vec) = overflow {
+            return Bytes::from(vec.into_boxed_slice());
+        }
+        let out = buf.split().freeze();
+        if buf.capacity() > RESPONSE_SLAB_MAX_RETAIN {
+            *buf = BytesMut::new();
+        }
+        out
+    })
+}
+
+/// Maximum incoming `HeaderMap` capacity to reuse for the response; larger maps
+/// are dropped instead of carried across execution.
+const MAX_RECYCLED_HEADER_CAP: usize = 32;
+
+/// Clear and return an incoming request's `HeaderMap` so the response can reuse
+/// its backing allocation instead of freeing it and allocating a new map.
+#[inline]
+pub(crate) fn reclaim_headers(mut headers: http::HeaderMap) -> http::HeaderMap {
+    let cap = headers.capacity();
+    if cap > 0 && cap <= MAX_RECYCLED_HEADER_CAP {
+        headers.clear();
+        headers
+    } else {
+        http::HeaderMap::new()
+    }
+}
+
 /// Encode `response` as `reply` says: status, media type, `Allow` and
 /// `Cache-Control` all come from the reply table, the one route from an
 /// executed (or refused) request to its HTTP response.
 pub(crate) fn reply_response(reply: Reply, response: &artemis_server::Response) -> Response {
+    reply_response_with_headers(reply, response, http::HeaderMap::new())
+}
+
+/// Like [`reply_response`], reusing an already-cleared `HeaderMap` when one is
+/// available from the incoming request.
+pub(crate) fn reply_response_with_headers(
+    reply: Reply,
+    response: &artemis_server::Response,
+    headers: http::HeaderMap,
+) -> Response {
     let (Some(status), Some(format)) = (reply.status(), reply.format()) else {
         unreachable!("not a GraphQL body: {reply:?}")
     };
-    let mut buf = Vec::with_capacity(response.json_size_hint());
-    response.write_json_bytes(|chunk| buf.extend_from_slice(chunk));
+    let body = encode_response_bytes(response);
     let allow = reply.allow();
     let cache = reply.cache_control();
     let header_cap = 1 + usize::from(allow.is_some()) + usize::from(cache.is_some());
-    let mut resp = json_response_bytes(
-        status,
-        format,
-        Bytes::from(buf.into_boxed_slice()),
-        header_cap,
-    );
+    let mut resp = json_response_bytes_with_headers(status, format, body, header_cap, headers);
     if let Some(allow) = allow {
         resp.headers_mut()
             .insert(ALLOW, HeaderValue::from_static(allow));
@@ -114,16 +234,20 @@ pub(crate) fn reply_response(reply: Reply, response: &artemis_server::Response) 
 /// JSON is handed to the body without a copy, and the only header set is
 /// `Content-Type` (HTTP servers derive `Content-Length` from the body's
 /// exact size).
-pub(crate) fn json_response_bytes(
+#[inline]
+pub(crate) fn json_response_bytes_with_headers(
     status: http::StatusCode,
     format: ResponseFormat,
     body: Bytes,
     header_cap: usize,
+    mut headers: http::HeaderMap,
 ) -> Response {
+    if headers.capacity() < header_cap {
+        headers.reserve(header_cap);
+    }
+    headers.insert(CONTENT_TYPE, format.header_value());
     let mut response = Response::new(Body::new(Full::new(body)));
     *response.status_mut() = status;
-    let mut headers = HeaderMap::with_capacity(header_cap);
-    headers.insert(CONTENT_TYPE, format.header_value());
     *response.headers_mut() = headers;
     response
 }

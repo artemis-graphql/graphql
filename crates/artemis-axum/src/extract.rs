@@ -186,6 +186,7 @@ pub(crate) fn query_event(decoded: &Result<GetParams, GraphQLRejection>) -> Opti
 }
 
 /// The [`Event::BodyDecoded`] for a read-and-decoded POST body.
+#[inline]
 pub(crate) fn body_event(decoded: &Result<Params, GraphQLRejection>) -> Event {
     Event::BodyDecoded(match decoded {
         Ok(_) => Ok(()),
@@ -208,6 +209,7 @@ pub(crate) fn early_rejection(reply: Reply, method: &Method) -> GraphQLRejection
 
 /// After decoding: the parameters, or the rejection the machine finished
 /// with.
+#[inline]
 pub(crate) fn finish_decoding(
     stage: Stage,
     decoded: Result<GetParams, GraphQLRejection>,
