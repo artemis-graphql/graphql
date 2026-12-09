@@ -220,6 +220,66 @@ blank line; a body that ends inside a frame is an error) and
   cut short, a partial last frame and a body without `complete` were all
   accepted (E-1, E-2).
 
+### `SseStream.tla`: `SseStream` dual-API and early-return lifecycle (src/http.rs)
+
+Models `SseStream`'s full caller-visible lifecycle across both `next_event()`
+/ `rest()` and `next_response()` against any server body up to `MaxItems`
+events (clean EOF or truncated partial frame). The explicit machine is
+`http::SseStreamState` (`Open`, `Completed`, `ProtocolError`, `Ended`,
+`EndedInvalid`, `FramingError`) moved only by `http::sse_stream_transition`
+on `SseStreamEvent::{Input, FramingError}`; pinned by
+`http::tests::sse_stream_transition_agrees_with_the_model_on_every_pair`.
+`next_response()` drains through `Completed` to `Ended` on `complete` (catching
+trailing events, trailing comments, and partial frames immediately) and is
+fused once `Ended`; `next_event()` advances the same state without panicking on
+non-GraphQL items.
+
+- Checked: `TypeOK`, `AcceptedMeansValid` (returning `None` from
+  `next_response()` guarantees the entire body was valid GraphQL-over-SSE),
+  `FusedAfterEnd` (repeated polls after `Ended` never panic),
+  `ValidBodyNoFalsePanic` (mixing `next_event()` and `next_response()` on a
+  valid body never causes a false panic), `RawNeverProtocolPanics`.
+- Probes: `ProbeFusedRepoll`, `ProbeValidMixed`, `ProbeEnded`,
+  `ProbeCompleted`, `ProbeProtocolError`, `ProbeEndedInvalid`,
+  `ProbeFramingError`.
+- Bounds: `MaxItems = 3`.
+- Fixed: 2,575 distinct states (depth 10), every probe reached, no property
+  violated.
+- As-is (`asis/SseStreamAsIs.tla`, 2,209 distinct states): `AcceptedMeansValid`
+  (E-6: `next_response` returned `None` on `complete` without draining to EOF),
+  `FusedAfterEnd` (E-7: polling `next_response` again after `Ended` panicked),
+  and `ValidBodyNoFalsePanic` (E-8: `next_event` left `state` stale so mixing
+  APIs falsely panicked `"without complete"`) all violated.
+
+### `WsSocket.tla`: `WsClient` + `Shared` socket, violation, subscription, and stash lifecycle (src/ws/mod.rs)
+
+Models the in-memory socket endpoints, deferred server protocol violation,
+client-side active subscription tracking, close-frame preservation, and
+stashing across `send_message`, `hang_up`, `ServerEnd`, `recv`, `next_for`,
+and `close` / `Drop`. The explicit machines are `ws::SocketEndpoints` (`Open`,
+`ClientGone`, `ServerGone`, `Closed`, moved only by `ws::endpoints_transition`)
+and `ws::ViolationState` (`None`, `Pending`, `Reported`, pinned by
+`ws::tests::violation_transition_agrees_with_the_model_on_every_pair`),
+alongside `ws::WsStash` encapsulating the arrival-order buffer and per-id
+index.
+
+- Checked: `TypeOK`, `SentEqualsReceivedPlusQueued`, `NoNextForHang`
+  (W-16/W-17: `next_for` never bypasses W-12 on an unsubscribed, hung-up,
+  finished, or cancelled id), `ViolationReportedAtMostOnce` (W-18: consuming
+  `Pending -> Reported` prevents double-panics across `poll_socket` and
+  `close`/`Drop`), `ViolationNotLostOnClose`, `CloseNotLostToRecv` (W-19:
+  `next_for` stashes `WsMessage::Close` so a subsequent `recv()` observes it).
+- Probes: `ProbeViolationReportedAtClose`, `ProbeViolationReportedAtRecv`,
+  `ProbeCloseSeenByBoth`, `ProbeOpCompleted`, `ProbeStashed`,
+  `ProbeViolationPending`, `ProbeEndpointsClientGone`,
+  `ProbeEndpointsServerGone`, `ProbeEndpointsClosed`.
+- Bounds: `Ids = {"a", "b"}`, `MaxClientMsgs = 2`, `MaxServerMsgs = 2`.
+- Fixed: 6,270 distinct states (depth 10), every probe reached, no property
+  violated.
+- As-is (`asis/WsSocketAsIs.tla`, 8,507 distinct states): `NoNextForHang`
+  (W-16, W-17), `ViolationReportedAtMostOnce` (W-18), and `CloseNotLostToRecv`
+  (W-19) all violated.
+
 ## Bugs found
 
 | Id | Helper | Bug | Test |
@@ -232,7 +292,14 @@ blank line; a body that ends inside a frame is an error) and
 | W-12 | `WsClient::next_for` | waited for ever on an id never subscribed | `w12_*` |
 | W-13 | `WsClient` socket | never answered the client's close frame | `w13_*` |
 | W-14 | the new WS checker | false alarm on a refusal owed to a cancelled subscribe | `ws::tests::w14`, `w15` |
+| W-16 | `WsClient::send_message` | mutated `subscribed` before checking `client_gone`, bypassing W-12 after `hang_up` | `w16_*` |
+| W-17 | `WsClient::next_for` | never removed completed or cancelled ids from `subscribed`, bypassing W-12 and hanging | `w17_*` |
+| W-18 | `WsClient::poll_socket` / `close` | panicked on a cloned violation without consuming it, panicking a second time in `close()` | `ws::tests::w18_*` |
+| W-19 | `WsClient::next_for` | consumed `WsMessage::Close` without stashing it, so a subsequent `recv()` missed it | `w19_*` |
 | E-1..E-5 | SSE readers | dropped a truncated last event, accepted a body without `complete`, panicked on a UTF-8 character split across frames, `next_response` returned `None` at an end without `complete`, accepted events after `complete` | `e1_*`..`e5_*` |
+| E-6 | `SseStream::next_response` | returned `None` immediately on `complete` without draining to EOF, silently accepting trailing events, comments, and partial frames | `e6_*` |
+| E-7 | `SseStream::next_response` | not fused after `Ended`: extra poll panicked `"the body already ended"` | `e7_*` |
+| E-8 | `SseStream::next_event` / `next_response` | `next_event` advanced body/decoder without updating `state`, causing false panics when mixing APIs | `e8_*` |
 | P-1 | `HttpResponse::multipart` | ignored the status | `p1_*` |
 
 ## Not modelled
@@ -265,6 +332,10 @@ npx --yes tla@0.0.11 -continue -deadlock WsClient.tla | grep violated | sort | u
 npx --yes tla@0.0.11 -deadlock -config asis/WsClientAsIs.cfg WsClient.tla | grep violated
 npx --yes tla@0.0.11 -continue -deadlock SseReader.tla | grep violated | sort | uniq -c
 npx --yes tla@0.0.11 -deadlock -config asis/SseReaderAsIs.cfg SseReader.tla | grep violated
+npx --yes tla@0.0.15 -continue -deadlock SseStream.tla | grep violated | sort | uniq -c
+npx --yes tla@0.0.15 -continue -deadlock asis/SseStreamAsIs.tla | grep violated | sort | uniq -c
+npx --yes tla@0.0.15 -continue -deadlock WsSocket.tla | grep violated | sort | uniq -c
+npx --yes tla@0.0.15 -continue -deadlock asis/WsSocketAsIs.tla | grep violated | sort | uniq -c
 # Each plant: the check passes, then its probe is reached.
 for f in WsClientPlant*.cfg; do
   npx --yes tla@0.0.11 -deadlock -config $f WsClient.tla | grep -E "violated|No error"
@@ -294,3 +365,7 @@ done
   `CONTROL_LIMIT`, refusals) (WsClient).
 - `SseDecoder`, `sse_transition`, or the server's SSE body
   (`crates/artemis-axum/spec/SseResponse.tla`) changes (SseReader).
+- `SseStreamState`, `sse_stream_transition`, `SseStream::next_event`, or
+  `SseStream::next_response` changes (SseStream).
+- `SocketEndpoints`, `ViolationState`, `WsStash`, `WsClient::send_message`,
+  `poll_socket`, `next_for`, `recv`, `close`, or `Drop` changes (WsSocket).

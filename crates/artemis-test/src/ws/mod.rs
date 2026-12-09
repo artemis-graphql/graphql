@@ -51,12 +51,150 @@ use crate::response::TestResponse;
 
 mod check;
 
+/// Endpoint liveness of the in-memory WebSocket (spec/WsSocket.tla).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum SocketEndpoints {
+    #[default]
+    Open,
+    ClientGone,
+    ServerGone,
+    Closed,
+}
+
+/// Endpoint close event for [`endpoints_transition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EndpointEvent {
+    ClientHangUp,
+    ServerDrop,
+}
+
+/// The only place [`SocketEndpoints`] changes.
+#[allow(clippy::match_same_arms)] // one row per transition rule
+pub(crate) fn endpoints_transition(
+    state: SocketEndpoints,
+    event: EndpointEvent,
+) -> SocketEndpoints {
+    match (state, event) {
+        (SocketEndpoints::Open, EndpointEvent::ClientHangUp) => SocketEndpoints::ClientGone,
+        (SocketEndpoints::Open, EndpointEvent::ServerDrop) => SocketEndpoints::ServerGone,
+        (SocketEndpoints::ClientGone, EndpointEvent::ClientHangUp) => SocketEndpoints::ClientGone,
+        (SocketEndpoints::ClientGone, EndpointEvent::ServerDrop) => SocketEndpoints::Closed,
+        (SocketEndpoints::ServerGone, EndpointEvent::ClientHangUp) => SocketEndpoints::Closed,
+        (SocketEndpoints::ServerGone, EndpointEvent::ServerDrop) => SocketEndpoints::ServerGone,
+        (SocketEndpoints::Closed, EndpointEvent::ClientHangUp | EndpointEvent::ServerDrop) => {
+            SocketEndpoints::Closed
+        }
+    }
+}
+
+impl SocketEndpoints {
+    const fn client_gone(self) -> bool {
+        matches!(self, Self::ClientGone | Self::Closed)
+    }
+
+    const fn server_gone(self) -> bool {
+        matches!(self, Self::ServerGone | Self::Closed)
+    }
+}
+
+/// Deferred server protocol violation lifecycle (spec/WsSocket.tla).
+///
+/// The checker runs synchronously on the server task's `start_send`, while the
+/// panic is raised on the client task when that message is received (or when
+/// the client closes / drops cleanly). Separating `Pending` from `Reported`
+/// guarantees the first violation is reported at most once and never overwritten.
+#[derive(Debug, Default)]
+pub(crate) enum ViolationState {
+    #[default]
+    None,
+    Pending {
+        at: usize,
+        message: String,
+    },
+    Reported,
+}
+
+/// Abstract tag of [`ViolationState`] for pure transition table verification.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ViolationTag {
+    None,
+    Pending,
+    Reported,
+}
+
+/// Event on [`ViolationTag`] for pure transition table verification.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ViolationEvent {
+    Record,
+    ReceiveMatch,
+    ReceiveOther,
+    DrainUnreported,
+}
+
+/// Pure transition table for [`ViolationState`]: returns `(next_state, reported)`.
+#[cfg(test)]
+pub(crate) fn violation_tag_transition(
+    state: ViolationTag,
+    event: ViolationEvent,
+) -> (ViolationTag, bool) {
+    match (state, event) {
+        (ViolationTag::None, ViolationEvent::Record) => (ViolationTag::Pending, false),
+        (ViolationTag::Pending, ViolationEvent::ReceiveMatch | ViolationEvent::DrainUnreported) => {
+            (ViolationTag::Reported, true)
+        }
+        (state, _) => (state, false),
+    }
+}
+
+impl ViolationState {
+    #[cfg(test)]
+    const fn tag(&self) -> ViolationTag {
+        match self {
+            Self::None => ViolationTag::None,
+            Self::Pending { .. } => ViolationTag::Pending,
+            Self::Reported => ViolationTag::Reported,
+        }
+    }
+
+    fn record(&mut self, at: usize, message: impl FnOnce() -> String) {
+        if matches!(self, Self::None) {
+            *self = Self::Pending {
+                at,
+                message: message(),
+            };
+        }
+    }
+
+    fn take_at(&mut self, index: usize) -> Option<String> {
+        if matches!(self, Self::Pending { at, .. } if *at == index) {
+            let Self::Pending { message, .. } = std::mem::replace(self, Self::Reported) else {
+                unreachable!();
+            };
+            Some(message)
+        } else {
+            None
+        }
+    }
+
+    fn take_unreported(&mut self) -> Option<String> {
+        if matches!(self, Self::Pending { .. }) {
+            let Self::Pending { message, .. } = std::mem::replace(self, Self::Reported) else {
+                unreachable!();
+            };
+            Some(message)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Default)]
 struct Shared {
     to_server: VecDeque<Message>,
     to_client: VecDeque<Message>,
-    client_gone: bool,
-    server_gone: bool,
+    endpoints: SocketEndpoints,
     server_reader: Option<Waker>,
     client_reader: Option<Waker>,
     /// The protocol checker (spec/WsClient.tla): sees every read and write
@@ -64,11 +202,12 @@ struct Shared {
     checker: check::Checker,
     /// Messages pushed to the client so far.
     sent: usize,
-    /// The first violation: the index of the message it was found at, and
-    /// the description with the transcript.
-    violation: Option<(usize, String)>,
-    /// Operation ids the client sent `subscribe` for.
-    subscribed: std::collections::HashSet<String>,
+    /// The first violation: deferred until the client reads message `at` or
+    /// closes / drops cleanly.
+    violation: ViolationState,
+    /// Active (not yet completed, errored, or cancelled) subscription count
+    /// per operation id.
+    subscribed: HashMap<String, usize>,
 }
 
 impl Shared {
@@ -77,6 +216,16 @@ impl Shared {
         self.sent += 1;
         if let Some(w) = self.client_reader.take() {
             w.wake();
+        }
+    }
+
+    fn finish_op(&mut self, id: &str) {
+        if let Some(count) = self.subscribed.get_mut(id) {
+            if *count <= 1 {
+                self.subscribed.remove(id);
+            } else {
+                *count -= 1;
+            }
         }
     }
 }
@@ -113,7 +262,7 @@ impl Stream for ServerEnd {
             }
             return Poll::Ready(Some(Ok(m)));
         }
-        if s.client_gone {
+        if s.endpoints.client_gone() {
             return Poll::Ready(None);
         }
         s.server_reader = Some(cx.waker().clone());
@@ -125,7 +274,7 @@ impl Sink<Message> for ServerEnd {
     type Error = Gone;
 
     fn poll_ready(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Gone>> {
-        if lock(&self.0).client_gone {
+        if lock(&self.0).endpoints.client_gone() {
             Poll::Ready(Err(Gone))
         } else {
             Poll::Ready(Ok(()))
@@ -133,19 +282,20 @@ impl Sink<Message> for ServerEnd {
     }
 
     fn start_send(self: Pin<&mut Self>, item: Message) -> Result<(), Gone> {
-        let mut s = lock(&self.0);
-        if s.client_gone {
+        let mut guard = lock(&self.0);
+        let s = &mut *guard;
+        if s.endpoints.client_gone() {
             return Err(Gone);
         }
-        if let Err(e) = s.checker.write(&item)
-            && s.violation.is_none()
-        {
+        if let Err(e) = s.checker.write(&item) {
             let at = s.sent;
-            let message = format!(
-                "graphql-transport-ws violation by the server: {e}\n{}",
-                s.checker.transcript()
-            );
-            s.violation = Some((at, message));
+            let checker = &s.checker;
+            s.violation.record(at, || {
+                format!(
+                    "graphql-transport-ws violation by the server: {e}\n{}",
+                    checker.transcript()
+                )
+            });
         }
         s.push_to_client(item);
         Ok(())
@@ -163,7 +313,7 @@ impl Sink<Message> for ServerEnd {
 impl Drop for ServerEnd {
     fn drop(&mut self) {
         let mut s = lock(&self.0);
-        s.server_gone = true;
+        s.endpoints = endpoints_transition(s.endpoints, EndpointEvent::ServerDrop);
         if let Some(w) = s.client_reader.take() {
             w.wake();
         }
@@ -254,25 +404,113 @@ fn parse_op_message(text: &str) -> Option<(Option<String>, ParsedOpMsg)> {
 
 struct Stashed {
     message: WsMessage,
+    /// Operation id of `message`, if it is a per-operation message.
+    id: Option<String>,
     /// Already-parsed operation message (so `next_for` never parses a
     /// stashed message twice).
     parsed: Option<ParsedOpMsg>,
+}
+
+/// Arrival-order buffer of stashed messages with per-operation-id index.
+///
+/// Invariants maintained across every operation:
+/// - `slots.front()` is never `Some(None)` (leading tombstones are always trimmed).
+/// - `count` equals the number of `Some` entries in `slots`.
+/// - `count == 0` implies both `slots` and `by_id` are empty.
+#[derive(Default)]
+struct WsStash {
+    slots: VecDeque<Option<Stashed>>,
+    /// Sequence number of `slots[0]`.
+    head: usize,
+    /// Live (`Some`) entries currently in `slots`.
+    count: usize,
+    /// Per-operation-id queue of sequence numbers into `slots`.
+    by_id: HashMap<String, VecDeque<usize>>,
+}
+
+impl WsStash {
+    const fn len(&self) -> usize {
+        self.count
+    }
+
+    fn push(&mut self, message: WsMessage, id: Option<String>, parsed: Option<ParsedOpMsg>) {
+        let seq = self.head + self.slots.len();
+        if let Some(id_str) = id.as_deref() {
+            if let Some(queue) = self.by_id.get_mut(id_str) {
+                queue.push_back(seq);
+            } else {
+                let mut queue = VecDeque::new();
+                queue.push_back(seq);
+                self.by_id.insert(id_str.to_owned(), queue);
+            }
+        }
+        self.slots.push_back(Some(Stashed {
+            message,
+            id,
+            parsed,
+        }));
+        self.count += 1;
+    }
+
+    fn pop_front(&mut self) -> Option<Stashed> {
+        while let Some(slot) = self.slots.pop_front() {
+            self.head += 1;
+            if let Some(stashed) = slot {
+                self.count -= 1;
+                if self.count == 0 {
+                    self.slots.clear();
+                    self.by_id.clear();
+                } else {
+                    self.trim_front();
+                }
+                return Some(stashed);
+            }
+        }
+        None
+    }
+
+    fn pop_for(&mut self, id: &str) -> Option<Stashed> {
+        let queue = self.by_id.get_mut(id)?;
+        let mut found = None;
+        while let Some(seq) = queue.pop_front() {
+            if seq < self.head {
+                continue;
+            }
+            let idx = seq - self.head;
+            if let Some(stashed) = self.slots.get_mut(idx).and_then(Option::take) {
+                self.count -= 1;
+                found = Some(stashed);
+                break;
+            }
+        }
+        if queue.is_empty() {
+            self.by_id.remove(id);
+        }
+        if self.count == 0 {
+            self.slots.clear();
+            self.by_id.clear();
+        } else {
+            self.trim_front();
+        }
+        found
+    }
+
+    fn trim_front(&mut self) {
+        while matches!(self.slots.front(), Some(None)) {
+            self.slots.pop_front();
+            self.head += 1;
+        }
+    }
 }
 
 /// A `graphql-transport-ws` client connected to a [`GraphQLWs`] over an
 /// in-memory socket. Dropping it hangs up.
 pub struct WsClient {
     socket: Socket,
-    /// Messages received for other operations while waiting for one, in
-    /// arrival order. Slots claimed out of order by `next_for` become `None`
-    /// tombstones and are trimmed from the front.
-    stash: VecDeque<Option<Stashed>>,
-    /// Sequence number of `stash[0]`.
-    stash_head: usize,
-    /// Live (`Some`) entries currently in `stash`.
-    stashed_count: usize,
-    /// Per-operation-id queue of sequence numbers into `stash`.
-    stash_by_id: HashMap<String, VecDeque<usize>>,
+    stash: WsStash,
+    /// Server close frame observed during `next_for`, retained so subsequent
+    /// `next_for` calls on other operations also report `Closed(Some(...))`.
+    close_frame: Option<WsMessage>,
     task: Option<tokio::task::JoinHandle<()>>,
     /// Messages taken off the socket so far.
     received: usize,
@@ -281,7 +519,7 @@ pub struct WsClient {
 impl fmt::Debug for WsClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WsClient")
-            .field("stashed", &self.stashed_count)
+            .field("stashed", &self.stash.len())
             .finish_non_exhaustive()
     }
 }
@@ -289,6 +527,12 @@ impl fmt::Debug for WsClient {
 impl Drop for WsClient {
     fn drop(&mut self) {
         self.hang_up();
+        if !std::thread::panicking() {
+            let violation = lock(&self.socket).violation.take_unreported();
+            if let Some(violation) = violation {
+                panic!("{violation}");
+            }
+        }
     }
 }
 
@@ -317,10 +561,8 @@ impl WsClient {
         let task = tokio::spawn(async move { ws.serve(parts, server_end).await });
         Self {
             socket,
-            stash: VecDeque::new(),
-            stash_head: 0,
-            stashed_count: 0,
-            stash_by_id: HashMap::new(),
+            stash: WsStash::default(),
+            close_frame: None,
             task: Some(task),
             received: 0,
         }
@@ -334,13 +576,21 @@ impl WsClient {
     /// Send any WebSocket message.
     pub fn send_message(&self, message: Message) {
         let mut s = lock(&self.socket);
-        if let check::ClientMsg::Subscribe(id) = check::classify_client(&message)
-            && !s.subscribed.contains(id.as_ref())
-        {
-            s.subscribed.insert(id.into_owned());
-        }
-        if s.client_gone {
+        if s.endpoints.client_gone() {
             return;
+        }
+        match check::classify_client(&message) {
+            check::ClientMsg::Subscribe(id) => {
+                if let Some(count) = s.subscribed.get_mut(id.as_ref()) {
+                    *count = count.saturating_add(1);
+                } else {
+                    s.subscribed.insert(id.into_owned(), 1);
+                }
+            }
+            check::ClientMsg::Complete(id) => {
+                s.subscribed.remove(id.as_ref());
+            }
+            _ => {}
         }
         s.to_server.push_back(message);
         if let Some(w) = s.server_reader.take() {
@@ -351,9 +601,29 @@ impl WsClient {
     /// Stop sending: the server sees the socket's stream end.
     pub fn hang_up(&mut self) {
         let mut s = lock(&self.socket);
-        s.client_gone = true;
+        s.endpoints = endpoints_transition(s.endpoints, EndpointEvent::ClientHangUp);
         if let Some(w) = s.server_reader.take() {
             w.wake();
+        }
+    }
+
+    fn observe_received(&self, msg: &WsMessage, parsed: Option<(&str, &ParsedOpMsg)>) {
+        if let Some((id, parsed)) = parsed {
+            if matches!(parsed, ParsedOpMsg::Complete | ParsedOpMsg::Error(_)) {
+                lock(&self.socket).finish_op(id);
+            }
+            return;
+        }
+        let WsMessage::Text(text) = msg else {
+            return;
+        };
+        if lock(&self.socket).subscribed.is_empty() {
+            return;
+        }
+        if let Some((Some(id), parsed)) = parse_op_message(text)
+            && matches!(parsed, ParsedOpMsg::Complete | ParsedOpMsg::Error(_))
+        {
+            lock(&self.socket).finish_op(&id);
         }
     }
 
@@ -365,10 +635,16 @@ impl WsClient {
     /// On a message the server may not send at that point of the
     /// protocol (see [`WsClient`]); the message shows the transcript.
     pub async fn recv(&mut self) -> Option<WsMessage> {
-        if let Some(m) = self.pop_stashed() {
-            return Some(m);
+        if let Some(stashed) = self.stash.pop_front() {
+            self.observe_received(
+                &stashed.message,
+                stashed.id.as_deref().zip(stashed.parsed.as_ref()),
+            );
+            return Some(stashed.message);
         }
-        std::future::poll_fn(|cx| self.poll_socket(cx)).await
+        let msg = std::future::poll_fn(|cx| self.poll_socket(cx)).await?;
+        self.observe_received(&msg, None);
+        Some(msg)
     }
 
     /// Take the next message off the socket, checking it.
@@ -377,16 +653,13 @@ impl WsClient {
         if let Some(m) = s.to_client.pop_front() {
             let index = self.received;
             self.received += 1;
-            if let Some((at, violation)) = &s.violation
-                && *at == index
-            {
-                let violation = violation.clone();
+            if let Some(violation) = s.violation.take_at(index) {
                 drop(s);
                 panic!("{violation}");
             }
             return Poll::Ready(Some(convert(m)));
         }
-        if s.server_gone {
+        if s.endpoints.server_gone() {
             return Poll::Ready(None);
         }
         s.client_reader = Some(cx.waker().clone());
@@ -399,12 +672,19 @@ impl WsClient {
     ///
     /// As [`recv`](Self::recv).
     pub fn try_recv(&mut self) -> Option<WsMessage> {
-        if let Some(m) = self.pop_stashed() {
-            return Some(m);
+        if let Some(stashed) = self.stash.pop_front() {
+            self.observe_received(
+                &stashed.message,
+                stashed.id.as_deref().zip(stashed.parsed.as_ref()),
+            );
+            return Some(stashed.message);
         }
         match self.poll_socket(&mut Context::from_waker(Waker::noop())) {
-            Poll::Ready(m) => m,
-            Poll::Pending => None,
+            Poll::Ready(Some(m)) => {
+                self.observe_received(&m, None);
+                Some(m)
+            }
+            Poll::Ready(None) | Poll::Pending => None,
         }
     }
 
@@ -461,8 +741,10 @@ impl WsClient {
     /// The `next` payloads of operation `id` until its `complete`. Messages
     /// for other operations are kept for later [`recv`](Self::recv)s.
     pub async fn operation(&mut self, id: &str) -> Result<Vec<TestResponse>, OperationError> {
-        if !lock(&self.socket).subscribed.contains(id) {
-            panic!("next_for({id:?}): this client never subscribed operation {id:?}");
+        if !lock(&self.socket).subscribed.contains_key(id) {
+            panic!(
+                "next_for({id:?}): operation {id:?} has no active subscription (never subscribed, already finished, or cancelled)"
+            );
         }
         let mut out = Vec::new();
         loop {
@@ -479,16 +761,19 @@ impl WsClient {
     ///
     /// # Panics
     ///
-    /// If this client never sent `subscribe` for `id` (nothing could
-    /// arrive: it would wait for ever); on a message for `id` that is not a
-    /// well-formed `next`, `error` or `complete`; as [`recv`](Self::recv).
+    /// If this client has no active subscription for `id` (never subscribed,
+    /// already finished, or cancelled: nothing could arrive and it would wait
+    /// for ever); on a message for `id` that is not a well-formed `next`,
+    /// `error` or `complete`; as [`recv`](Self::recv).
     #[track_caller]
     pub fn next_for(
         &mut self,
         id: &str,
     ) -> impl Future<Output = Result<Option<TestResponse>, OperationError>> + '_ {
-        if !lock(&self.socket).subscribed.contains(id) {
-            panic!("next_for({id:?}): this client never subscribed operation {id:?}");
+        if !lock(&self.socket).subscribed.contains_key(id) {
+            panic!(
+                "next_for({id:?}): operation {id:?} has no active subscription (never subscribed, already finished, or cancelled)"
+            );
         }
         let id = id.to_owned();
         async move { self.next_for_subscribed(&id).await }
@@ -499,16 +784,21 @@ impl WsClient {
         id: &str,
     ) -> Result<Option<TestResponse>, OperationError> {
         loop {
-            let (message, parsed) = if let Some(stashed) = self.pop_stashed_for(id) {
+            let (message, parsed) = if let Some(stashed) = self.stash.pop_for(id) {
                 (stashed.message, stashed.parsed)
             } else {
                 let Some(message) = std::future::poll_fn(|cx| self.poll_socket(cx)).await else {
-                    return Err(OperationError::Closed(None));
+                    return Err(OperationError::Closed(self.close_frame.clone()));
                 };
                 (message, None)
             };
             let WsMessage::Text(text) = &message else {
                 if matches!(message, WsMessage::Close(_)) {
+                    // Keep the close frame in the stash so a subsequent `recv()`
+                    // still observes it in arrival order, and remember it for
+                    // other operations awaiting `Closed(...)`.
+                    self.close_frame = Some(message.clone());
+                    self.stash.push(message.clone(), None, None);
                     return Err(OperationError::Closed(Some(message)));
                 }
                 continue;
@@ -520,7 +810,7 @@ impl WsClient {
                     panic!("not a JSON message: {text}");
                 };
                 if msg_id.as_deref() != Some(id) {
-                    self.push_stash(message, msg_id, Some(parsed));
+                    self.stash.push(message, msg_id, Some(parsed));
                     continue;
                 }
                 parsed
@@ -530,8 +820,12 @@ impl WsClient {
                     Ok(r) => return Ok(Some(TestResponse::new(r))),
                     Err(e) => panic!("`next` payload is not a GraphQL response ({e}): {text}"),
                 },
-                ParsedOpMsg::Complete => return Ok(None),
+                ParsedOpMsg::Complete => {
+                    lock(&self.socket).finish_op(id);
+                    return Ok(None);
+                }
                 ParsedOpMsg::Error(payload) => {
+                    lock(&self.socket).finish_op(id);
                     let errors = match payload {
                         Value::List(errors) => errors
                             .into_iter()
@@ -549,54 +843,6 @@ impl WsClient {
         }
     }
 
-    fn push_stash(&mut self, message: WsMessage, id: Option<String>, parsed: Option<ParsedOpMsg>) {
-        let seq = self.stash_head + self.stash.len();
-        self.stash.push_back(Some(Stashed { message, parsed }));
-        self.stashed_count += 1;
-        if let Some(id) = id {
-            self.stash_by_id.entry(id).or_default().push_back(seq);
-        }
-    }
-
-    fn pop_stashed(&mut self) -> Option<WsMessage> {
-        while let Some(slot) = self.stash.pop_front() {
-            self.stash_head += 1;
-            if let Some(stashed) = slot {
-                self.stashed_count -= 1;
-                if self.stashed_count == 0 {
-                    self.stash.clear();
-                    self.stash_by_id.clear();
-                }
-                return Some(stashed.message);
-            }
-        }
-        None
-    }
-
-    fn pop_stashed_for(&mut self, id: &str) -> Option<Stashed> {
-        let queue = self.stash_by_id.get_mut(id)?;
-        let mut found = None;
-        while let Some(seq) = queue.pop_front() {
-            if seq < self.stash_head {
-                continue;
-            }
-            let idx = seq - self.stash_head;
-            if let Some(stashed) = self.stash.get_mut(idx).and_then(Option::take) {
-                self.stashed_count -= 1;
-                found = Some(stashed);
-                break;
-            }
-        }
-        if queue.is_empty() {
-            self.stash_by_id.remove(id);
-        }
-        while matches!(self.stash.front(), Some(None)) {
-            self.stash.pop_front();
-            self.stash_head += 1;
-        }
-        found
-    }
-
     /// Hang up and wait until the server's connection task has ended.
     ///
     /// # Panics
@@ -609,8 +855,8 @@ impl WsClient {
         if let Some(task) = self.task.take() {
             task.await.expect("the connection task");
         }
-        let violation = lock(&self.socket).violation.take();
-        if let Some((_, violation)) = violation {
+        let violation = lock(&self.socket).violation.take_unreported();
+        if let Some(violation) = violation {
             panic!("{violation}");
         }
     }
@@ -637,5 +883,235 @@ fn convert(m: Message) -> WsMessage {
             frame.map(|CloseFrame { code, reason }| (code, reason.as_str().to_owned())),
         ),
         other => WsMessage::Other(format!("{other:?}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    fn sink_send(server: &mut ServerEnd, msg: Message) {
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            Pin::new(&mut *server).poll_ready(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        Pin::new(&mut *server).start_send(msg).unwrap();
+    }
+
+    /// W-18 (Bug 5a): `poll_socket` panicked on a cloned `violation` without
+    /// consuming it, so calling `close()` after catching that panic panicked a
+    /// second time on the same violation.
+    #[tokio::test]
+    async fn w18_violation_reported_at_poll_socket_is_not_reported_again_on_close() {
+        let socket: Socket = Arc::default();
+        let mut server = ServerEnd(Arc::clone(&socket));
+        // Server writes `next` before `connection_ack`: protocol violation at index 0.
+        sink_send(
+            &mut server,
+            Message::Text(r#"{"id":"1","type":"next","payload":{"data":{}}}"#.into()),
+        );
+        drop(server);
+
+        let mut client = WsClient {
+            socket,
+            stash: WsStash::default(),
+            close_frame: None,
+            task: None,
+            received: 0,
+        };
+
+        // First report: `try_recv()` hits `poll_socket` at index 0 and panics.
+        let first = catch_unwind(AssertUnwindSafe(|| client.try_recv()));
+        let err = first.expect_err("expected violation panic on try_recv");
+        let msg = err.downcast_ref::<String>().cloned().unwrap_or_default();
+        assert!(msg.contains("graphql-transport-ws violation"), "{msg}");
+
+        // Second call: `close()` must NOT panic again on the already-reported violation.
+        client.close().await;
+    }
+
+    /// Table-driven conformance test pinning `endpoints_transition` to
+    /// `spec/WsSocket.tla` (`EndpointsStep`) across every `(SocketEndpoints, EndpointEvent)`
+    /// pair (4 x 2 = 8).
+    #[test]
+    fn endpoints_transition_agrees_with_the_model_on_every_pair() {
+        use EndpointEvent::{ClientHangUp, ServerDrop};
+        use SocketEndpoints::{ClientGone, Closed, Open, ServerGone};
+
+        let cases = [
+            (Open, ClientHangUp, ClientGone),
+            (Open, ServerDrop, ServerGone),
+            (ClientGone, ClientHangUp, ClientGone),
+            (ClientGone, ServerDrop, Closed),
+            (ServerGone, ClientHangUp, Closed),
+            (ServerGone, ServerDrop, ServerGone),
+            (Closed, ClientHangUp, Closed),
+            (Closed, ServerDrop, Closed),
+        ];
+
+        assert_eq!(cases.len(), 8);
+        for (state, event, expected) in cases {
+            assert_eq!(
+                endpoints_transition(state, event),
+                expected,
+                "endpoints_transition({state:?}, {event:?})"
+            );
+        }
+    }
+
+    /// Table-driven conformance test pinning `violation_tag_transition` and
+    /// `ViolationState` methods to `spec/WsSocket.tla` (`ViolationNext` / `ViolationReports`)
+    /// across every `(ViolationTag, ViolationEvent)` pair (3 x 4 = 12).
+    #[test]
+    fn violation_transition_agrees_with_the_model_on_every_pair() {
+        use ViolationEvent::{DrainUnreported, ReceiveMatch, ReceiveOther, Record};
+        use ViolationTag::{None as VNone, Pending, Reported};
+
+        let cases = [
+            (VNone, Record, (Pending, false)),
+            (VNone, ReceiveMatch, (VNone, false)),
+            (VNone, ReceiveOther, (VNone, false)),
+            (VNone, DrainUnreported, (VNone, false)),
+            (Pending, Record, (Pending, false)),
+            (Pending, ReceiveMatch, (Reported, true)),
+            (Pending, ReceiveOther, (Pending, false)),
+            (Pending, DrainUnreported, (Reported, true)),
+            (Reported, Record, (Reported, false)),
+            (Reported, ReceiveMatch, (Reported, false)),
+            (Reported, ReceiveOther, (Reported, false)),
+            (Reported, DrainUnreported, (Reported, false)),
+        ];
+
+        assert_eq!(cases.len(), 12);
+        for (tag, event, expected) in cases {
+            assert_eq!(
+                violation_tag_transition(tag, event),
+                expected,
+                "violation_tag_transition({tag:?}, {event:?})"
+            );
+
+            // Also verify concrete `ViolationState` methods agree with the table.
+            let mut concrete = match tag {
+                VNone => ViolationState::None,
+                Pending => ViolationState::Pending {
+                    at: 1,
+                    message: "boom".to_owned(),
+                },
+                Reported => ViolationState::Reported,
+            };
+            let reported = match event {
+                Record => {
+                    concrete.record(1, || "boom".to_owned());
+                    false
+                }
+                ReceiveMatch => concrete.take_at(1).is_some(),
+                ReceiveOther => concrete.take_at(0).is_some(),
+                DrainUnreported => concrete.take_unreported().is_some(),
+            };
+            assert_eq!(
+                (concrete.tag(), reported),
+                expected,
+                "concrete ViolationState({tag:?}, {event:?})"
+            );
+        }
+    }
+
+    /// Verify `WsStash` maintains its structural invariants (no leading tombstones,
+    /// `count == live`, and `count == 0 => slots.is_empty() && by_id.is_empty()`).
+    #[test]
+    fn ws_stash_invariants() {
+        let mut stash = WsStash::default();
+        let assert_invariants = |s: &WsStash| {
+            assert!(
+                !matches!(s.slots.front(), Some(None)),
+                "leading tombstone left in stash"
+            );
+            let live = s.slots.iter().filter(|slot| slot.is_some()).count();
+            assert_eq!(s.count, live);
+            if s.count == 0 {
+                assert!(s.slots.is_empty());
+                assert!(s.by_id.is_empty(), "stale by_id keys leaked: {:?}", s.by_id);
+            }
+        };
+
+        stash.push(WsMessage::Text("a1".into()), Some("a".into()), None);
+        stash.push(WsMessage::Text("b1".into()), Some("b".into()), None);
+        stash.push(WsMessage::Text("c1".into()), Some("c".into()), None);
+        assert_invariants(&stash);
+
+        // Pop front leaves a stale seq for "a" in `by_id` while "b"/"c" remain.
+        assert_eq!(
+            stash.pop_front().unwrap().message,
+            WsMessage::Text("a1".into())
+        );
+        assert_invariants(&stash);
+
+        // Out-of-order pop of "c" leaves a trailing tombstone; popping "b" drains
+        // the stash to 0 and must clear `by_id` (including stale "a").
+        assert_eq!(
+            stash.pop_for("c").unwrap().message,
+            WsMessage::Text("c1".into())
+        );
+        assert_invariants(&stash);
+        assert_eq!(
+            stash.pop_for("b").unwrap().message,
+            WsMessage::Text("b1".into())
+        );
+        assert_invariants(&stash);
+        assert!(stash.pop_front().is_none());
+        assert!(stash.pop_for("a").is_none());
+    }
+
+    /// Verify `Drop for WsClient` reports an unreported violation when dropped
+    /// cleanly without `close()`, and does NOT double-panic when already unwinding.
+    #[test]
+    fn drop_reports_unreported_violation_only_when_not_unwinding() {
+        // Case 1: clean drop reports the pending violation once.
+        let socket: Socket = Arc::default();
+        let mut server = ServerEnd(Arc::clone(&socket));
+        sink_send(
+            &mut server,
+            Message::Text(r#"{"id":"1","type":"next","payload":{"data":{}}}"#.into()),
+        );
+        drop(server);
+
+        let clean_drop = catch_unwind(AssertUnwindSafe(|| {
+            let _client = WsClient {
+                socket: Arc::clone(&socket),
+                stash: WsStash::default(),
+                close_frame: None,
+                task: None,
+                received: 0,
+            };
+        }));
+        let err = clean_drop.expect_err("clean drop should report unreported violation");
+        let msg = err.downcast_ref::<String>().cloned().unwrap_or_default();
+        assert!(msg.contains("graphql-transport-ws violation"), "{msg}");
+        assert_eq!(lock(&socket).violation.tag(), ViolationTag::Reported);
+
+        // Case 2: dropping while already panicking does NOT double-panic (no abort).
+        let socket2: Socket = Arc::default();
+        let mut server2 = ServerEnd(Arc::clone(&socket2));
+        sink_send(
+            &mut server2,
+            Message::Text(r#"{"id":"1","type":"next","payload":{"data":{}}}"#.into()),
+        );
+        drop(server2);
+
+        let unwind_drop = catch_unwind(AssertUnwindSafe(|| {
+            let _client = WsClient {
+                socket: Arc::clone(&socket2),
+                stash: WsStash::default(),
+                close_frame: None,
+                task: None,
+                received: 0,
+            };
+            panic!("test assertion failed first");
+        }));
+        let err = unwind_drop.expect_err("expected original test panic");
+        let msg = err.downcast_ref::<&str>().copied().unwrap_or_default();
+        assert_eq!(msg, "test assertion failed first");
     }
 }
