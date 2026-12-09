@@ -298,6 +298,11 @@ ClientClose ==
                    closeSeenByNextFor, closeSeenByRecv, hungInNextFor,
                    subAfterHangUpTracked, clientMsgs, reportedAtRecv, completedCount>>
 
+\* Intended terminal state: once closed (via `close()` or `Drop`), the client is done.
+Terminated ==
+    /\ closed
+    /\ UNCHANGED vars
+
 Next ==
     \/ \E id \in Ids : ClientSubscribe(id) \/ ClientCancel(id) \/ ClientNextFor(id)
     \/ ClientHangUp
@@ -307,6 +312,7 @@ Next ==
     \/ ServerDrop
     \/ ClientRecv
     \/ ClientClose
+    \/ Terminated
 
 Spec == Init /\ [][Next]_vars
 

@@ -160,11 +160,17 @@ NextResponse ==
                           /\ UNCHANGED <<written, bodyEnded, partial, rd, rawProtocolPanicked,
                                          fusedRepolled, usedRaw>>
 
+\* Intended terminal state: once a panic occurred, the stream stops.
+Terminated ==
+    /\ panicked
+    /\ UNCHANGED vars
+
 Next ==
     \/ \E item \in Items : ServerWrite(item)
     \/ ServerEnd
     \/ NextEvent
     \/ NextResponse
+    \/ Terminated
 
 Spec == Init /\ [][Next]_vars
 
