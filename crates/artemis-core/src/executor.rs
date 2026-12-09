@@ -16,7 +16,7 @@ use crate::coerce::{
 };
 use crate::dispatch::{BatchDispatcher, DispatchDriver, JoinAll};
 use crate::error::{ErrorLocation, ErrorSink, GraphQLError, PathSegment};
-use crate::incremental::IncrementalParts;
+use crate::incremental::{IncrementalParts, ListStreamResolver};
 use crate::instrumentation::{
     DeferredFieldEnds, DynExecuteBase, DynFieldBase, ExecuteContext, ExecuteControl,
     ExecuteHooksRange, ExecutionId, ExecutionInfo, FieldInstrumentationContext, FieldWrapContext,
@@ -31,8 +31,9 @@ use crate::introspection::{
 use crate::local_context::{LocalContext, LocalContextTree, ResolvedValue};
 use crate::map::OrderedMap;
 use crate::resolver::{
-    BorrowedPathSeg, BoxFuture, FieldResolver, OwnedFieldNodes, OwnedResolveContext, RequestData,
-    ResolveContext, ResolveFuture, ResolverRegistry, SavedPath, default_type_resolver,
+    BorrowedPathSeg, BoxFuture, FieldEntry, FieldEntryKind, FieldResolver, OwnedFieldNodes,
+    OwnedResolveContext, RequestData, ResolveContext, ResolveFuture, ResolvedLookup,
+    ResolverRegistry, SavedPath, default_type_resolver, resolve_stream_lookup,
 };
 use crate::subscription::EventScope;
 use crate::types::{
@@ -1749,8 +1750,8 @@ struct CollectedField<'a> {
     child_selection: Option<Arc<CompiledSelection<'a>>>,
 }
 
-/// Per-type field resolver map reference.
-type TypeFieldResolvers<'a> = &'a OrderedMap<String, Arc<dyn FieldResolver>>;
+/// Per-type field entry map reference.
+type TypeFieldResolvers<'a> = &'a OrderedMap<String, FieldEntry>;
 
 /// Pair of `(request_override, schema_default)` resolver maps for a single GraphQL type.
 #[derive(Clone, Copy)]
@@ -1759,12 +1760,67 @@ pub(crate) struct TypeResolvers<'a> {
     schema: Option<TypeFieldResolvers<'a>>,
 }
 
+/// Resolved field / async-list stream pair selected by
+/// [`TypeResolvers::resolve_for_stream`].
+#[derive(Clone, Copy)]
+pub(crate) struct StreamFieldResolvers<'a> {
+    pub(crate) field: Option<&'a Arc<dyn FieldResolver>>,
+    pub(crate) list_stream: Option<&'a Arc<dyn ListStreamResolver>>,
+}
+
 impl<'a> TypeResolvers<'a> {
+    #[cfg(test)]
+    pub(crate) fn from_parts(
+        request: Option<TypeFieldResolvers<'a>>,
+        schema: Option<TypeFieldResolvers<'a>>,
+    ) -> Self {
+        Self { request, schema }
+    }
+
     #[inline]
-    pub(crate) fn get(self, field_name: &str) -> Option<&'a Arc<dyn FieldResolver>> {
+    pub(crate) fn get_entry(self, field_name: &str) -> Option<&'a FieldEntry> {
         self.request
             .and_then(|m| m.get(field_name))
             .or_else(|| self.schema.and_then(|m| m.get(field_name)))
+    }
+
+    #[inline]
+    pub(crate) fn get(self, field_name: &str) -> Option<&'a Arc<dyn FieldResolver>> {
+        self.get_entry(field_name).map(FieldEntry::field_resolver)
+    }
+
+    /// Resolve both the field resolver and (when `stream_active` is `true`) the
+    /// async-list stream resolver for `field_name` through the single
+    /// [`resolve_stream_lookup`] precedence table (`spec/ResolverRegistry.tla`).
+    #[inline]
+    pub(crate) fn resolve_for_stream(
+        self,
+        field_name: &str,
+        stream_active: bool,
+    ) -> StreamFieldResolvers<'a> {
+        let req_entry = self.request.and_then(|m| m.get(field_name));
+        let schema_entry = if req_entry.is_some() {
+            None
+        } else {
+            self.schema.and_then(|m| m.get(field_name))
+        };
+        let req_kind = req_entry.map_or(FieldEntryKind::Empty, FieldEntry::kind);
+        let schema_kind = schema_entry.map_or(FieldEntryKind::Empty, FieldEntry::kind);
+        let (field, list_stream) = match resolve_stream_lookup(req_kind, schema_kind, stream_active)
+        {
+            ResolvedLookup::Default => (None, None),
+            ResolvedLookup::RequestField => (req_entry.map(FieldEntry::field_resolver), None),
+            ResolvedLookup::RequestListStream => (
+                req_entry.map(FieldEntry::field_resolver),
+                req_entry.and_then(FieldEntry::list_stream),
+            ),
+            ResolvedLookup::SchemaField => (schema_entry.map(FieldEntry::field_resolver), None),
+            ResolvedLookup::SchemaListStream => (
+                schema_entry.map(FieldEntry::field_resolver),
+                schema_entry.and_then(FieldEntry::list_stream),
+            ),
+        };
+        StreamFieldResolvers { field, list_stream }
     }
 }
 

@@ -37,7 +37,7 @@ use crate::handler::{
     IntoSubscriptionResolver, ResolveOutput, StreamOutput, marker,
 };
 use crate::lifecycle::{
-    BUILTIN_DIRECTIVES, BuildEvent, Detection, DirectiveKnowledge, Federation, Stage,
+    BuildEvent, Detection, DirectiveKnowledge, Federation, Stage, builtin_directives,
     decide_federation, transition,
 };
 use crate::loaders::{LoaderFactory, LoaderKey, LoaderLookup, LoaderType};
@@ -1361,7 +1361,12 @@ impl ServerBuilder {
     /// that context value whenever federated tracing is enabled here. Requests
     /// without it skip tracing with zero allocation and zero per-field work.
     pub fn federated_tracing(mut self, enabled: bool) -> Self {
-        self.federated_tracing = enabled.then(FederatedTracingOptions::default);
+        if enabled {
+            self.federated_tracing
+                .get_or_insert_with(FederatedTracingOptions::default);
+        } else {
+            self.federated_tracing = None;
+        }
         self
     }
 
@@ -1960,7 +1965,9 @@ impl ServerBuilder {
                         );
                     }
                     (DirectiveKnowledge::Declared, _) => {
-                        known_directives.extend(BUILTIN_DIRECTIVES);
+                        for &name in builtin_directives(self.incremental_delivery) {
+                            known_directives.insert(name);
+                        }
                     }
                     _ => {}
                 }
@@ -2269,6 +2276,10 @@ fn apply_wirings(
         }
     }
     let registry = schema.resolvers_mut();
+    // `register_field` atomically replaces any `FieldEntry::ListStream` entry
+    // with the directive-wrapped `FieldEntry::Field` (which wraps the prior
+    // `CollectListStream` fallback), so `@stream` runs the directive rather
+    // than bypassing it.
     for (t, f, r) in updates {
         registry.register_field(t, f, r);
     }

@@ -2491,17 +2491,11 @@ async fn spine_field<'x, 'a: 'x>(
         }
     };
 
-    let list_stream = stream.as_ref().and_then(|_| {
-        u.op.resolvers
-            .and_then(|r| r.get_list_stream(&parent_type.name, field_name))
-            .or_else(|| {
-                ctx.schema
-                    .resolvers()
-                    .get_list_stream(&parent_type.name, field_name)
-            })
-    });
-
-    let custom_resolver = ctx.get_type_resolvers(&parent_type.name).get(field_name);
+    let resolved_resolvers = ctx
+        .get_type_resolvers(&parent_type.name)
+        .resolve_for_stream(field_name, stream.is_some());
+    let custom_resolver = resolved_resolvers.field;
+    let list_stream = resolved_resolvers.list_stream;
     let has_custom_resolver = custom_resolver.is_some();
     let use_wrappers = ctx.has_field_wrappers
         && list_stream.is_none()

@@ -615,6 +615,47 @@ This directory holds TLA+ specifications for the explicit state machines in
     `List`, or `Scoped` with all-`None` `items`) were not canonicalized before
     routing. Fixed: `RoutedEventLocal::route` canonicalizes via
     `LocalContextTree::canonicalize` before dispatching on `event_local_plan`.
+- [`ResolverRegistry.tla`](ResolverRegistry.tla) models `ResolverRegistry`
+  field registration (`FieldEntry`, `FieldEntryKind`, `ResolverEntryEvent`,
+  `resolver_entry_transition` in `src/resolver.rs`), per-request override
+  precedence under `@stream` (`ResolvedLookup`, `resolve_stream_lookup` in
+  `src/resolver.rs`, `TypeResolvers::resolve_for_stream` in `src/executor.rs`,
+  and `incremental/exec.rs`), and `ServerBuilder::apply_wirings` wrapping a
+  `ListStream` field (`crates/artemis-server/src/builder.rs`). Previously,
+  `ResolverRegistry` stored `fields` and `list_streams` as two separate maps,
+  and `incremental/exec.rs` looked up `list_stream` with
+  `req.get_list_stream().or_else(|| schema.get_list_stream())` independently
+  of `req.get_field()`. Both are now unified into a single
+  `OrderedMap<String, OrderedMap<String, FieldEntry>>` map written exclusively
+  through `insert_field_entry` (`EntryTransition`), with lookup routed through
+  `resolve_stream_lookup` (`ResolveLookup`). Pinned to the code by
+  `resolver::resolver_registry_state_tests::resolver_entry_transition_agrees_with_spec_on_every_pair`
+  (all 3 × 2 pairs + live `ResolverRegistry` checks) and
+  `resolve_stream_lookup_agrees_with_spec_on_every_triple` (all 3 × 3 × 2 = 18
+  triples + live `TypeResolvers::resolve_for_stream` checks). 279 distinct
+  states (`MaxSchemaSteps = 2`, `MaxReqSteps = 2`; 559 at bound 3), all 9
+  probes reached.
+  [`asis/ResolverRegistryAsIs.tla`](asis/ResolverRegistryAsIs.tla) models the
+  dual-map code before this pass (481 distinct states, all 5 probes reached)
+  and reports:
+  - `MapsInSync` and `SameRegistryOverrideEffective` (RR-1): calling
+    `register_list_stream` then `register_field` on the same registry updated
+    `fields` while leaving the stale `ListStreamResolver` in `list_streams`, so
+    plain queries ran the new field resolver while `@stream` ran the stale
+    stream resolver. Reproduced by
+    `tests/implicit_states.rs::resolver_registry::same_registry_field_override_clears_stale_list_stream`.
+  - `RequestOverridePrecedence` (RR-2): overriding a schema `ListStream` field
+    via per-request `ExecutionRequest::with_resolvers` + `register_field` left
+    `req.get_list_stream()` as `None`, causing `@stream` to fall through to the
+    schema's `ListStreamResolver` (silently ignoring the per-request override
+    and skipping `FieldWrapper` hooks). Reproduced by
+    `tests/implicit_states.rs::resolver_registry::per_request_field_override_takes_precedence_under_stream`.
+  - `DirectiveWiringNotBypassed` (RR-3): `ServerBuilder::apply_wirings`
+    wrapped the field's `CollectListStream` via `registry.register_field(...)`,
+    which left the unwrapped `ListStreamResolver` in `list_streams`, allowing
+    `@stream` queries to bypass directive wirings (including authorization
+    guards and result transforms). Reproduced by
+    `crates/artemis-server/tests/implicit_states.rs::directive_wiring_on_list_stream_is_not_bypassed_under_stream`.
 
 ## Run them
 
@@ -771,6 +812,21 @@ Expected: `ParseValidation.tla` passes with all 9 probes reached;
 `ValidationHookDispatchExact`), and `UnvalidatedRunsBuiltInValidation` with
 all 5 probes reached.
 
+The `ResolverRegistry` models run the same way:
+
+```bash
+node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-core/spec/ResolverRegistry.tla"
+
+node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-core/spec/asis/ResolverRegistryAsIs.tla"
+```
+
+Expected: `ResolverRegistry.tla` passes with all 9 probes reached;
+`asis/ResolverRegistryAsIs.tla` violates `MapsInSync`,
+`SameRegistryOverrideEffective`, `RequestOverridePrecedence`, and
+`DirectiveWiringNotBypassed` with all 5 probes reached.
+
 Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that situation (all 5 probes in
 `DispatchDriver.cfg`, all 4 probes in `DefaultCoercion.cfg`, all 4 probes
@@ -867,6 +923,15 @@ Any other name in the list is a bug in the code or in the model; drop the
   `SubscriptionEventLocal.tla`,
   `subscription::tests::event_local_plan_agrees_with_spec_on_every_pair`, and
   `tests/local_context_subscription.rs`).
+- `FieldEntry`, `FieldEntryKind`, `ResolverEntryEvent`,
+  `resolver_entry_transition`, `ResolvedLookup`, `resolve_stream_lookup`, or
+  `ResolverRegistry::insert_field_entry` in `src/resolver.rs`,
+  `TypeResolvers::resolve_for_stream` in `src/executor.rs`, `@stream` resolver
+  lookup in `src/incremental/exec.rs`, or `apply_wirings` in
+  `crates/artemis-server/src/builder.rs` change (rerun `ResolverRegistry.tla`,
+  `resolver::resolver_registry_state_tests`,
+  `tests/implicit_states.rs::resolver_registry`, and
+  `crates/artemis-server/tests/implicit_states.rs`).
 
 ## What they do not cover
 
@@ -963,3 +1028,9 @@ Any other name in the list is a bug in the code or in the model; drop the
   under `validate(false)` with several root fields every sibling also sees
   it, as `ScopedOnly` events already did before routing was made explicit.
   Spec-valid subscriptions select exactly one root field.
+- `ResolverRegistry.tla` models a single `(TypeName, FieldName)` coordinate
+  (coordinates in `OrderedMap` are independent), two schema resolver ids per
+  kind, `MaxSchemaSteps = 2`, and `MaxReqSteps = 2` (also checked at bound 3,
+  559 states). It abstracts directive wiring to a single wrap step;
+  multi-directive wrap order is covered by
+  `crates/artemis-server/tests/scalars_directives.rs`.

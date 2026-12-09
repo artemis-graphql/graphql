@@ -35,7 +35,7 @@ use crate::coerce::{serialize_leaf_value, serialize_leaf_value_owned};
 use crate::error::{ErrorLocation, GraphQLError, PathSegment};
 use crate::executor::{ExecutionResponse, collect_fields};
 use crate::map::OrderedMap;
-use crate::resolver::{RequestData, ResolverRegistry};
+use crate::resolver::{FieldEntry, RequestData, ResolverRegistry};
 use crate::subscription::EventScope;
 use crate::types::{FieldDef, ObjectType, Schema, TypeDef, TypeRef, is_introspection_type};
 use crate::value::{ObjectField, Value};
@@ -577,8 +577,8 @@ fn compile_field_entry<'d>(
     fragments: &HashMap<String, &'d ast::FragmentDefinition>,
     variables: &OrderedMap<String, Value>,
     obj: &ObjectType,
-    req_type_resolvers: Option<&OrderedMap<String, std::sync::Arc<dyn crate::FieldResolver>>>,
-    schema_type_resolvers: Option<&OrderedMap<String, std::sync::Arc<dyn crate::FieldResolver>>>,
+    req_type_resolvers: Option<&OrderedMap<String, FieldEntry>>,
+    schema_type_resolvers: Option<&OrderedMap<String, FieldEntry>>,
     response_name: &str,
     nodes: &[&'d ast::Field],
     existing: &[SubPlanField],
