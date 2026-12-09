@@ -478,3 +478,116 @@ async fn federation_directives_and_entities() {
             r#"{"_entities":[{"id":"1","name":"Rocket"},{"code":"SAVE10","percent":10},null]}"#,
         );
 }
+
+// ---------------------------------------------------------------------------
+// 4. Expansion-time validated SDL strings, repeatable directives, and `ty`
+// ---------------------------------------------------------------------------
+
+#[derive(InputObject, Debug, Clone)]
+struct FilterInput {
+    #[graphql(default_sdl = "\"all\"")]
+    scope: Option<String>,
+}
+
+#[derive(SimpleObject, Debug, Clone)]
+#[graphql(
+    complex,
+    key = "id",
+    key(fields = "slug", resolvable = false),
+    tag = "v1",
+    tag = "public",
+    directive = "@cacheControl(maxAge: 60)",
+    directive = "audit(level: HIGH)"
+)]
+struct Article {
+    id: Id,
+    slug: String,
+}
+
+#[object(complex)]
+#[entity(from_representation)]
+impl Article {
+    fn summary(&self, #[graphql(default_sdl = "\"short\"")] format: Option<String>) -> String {
+        format!("{}:{}", self.slug, format.as_deref().unwrap_or("short"))
+    }
+}
+
+#[derive(Interface, Debug, Clone)]
+#[graphql(field(
+    name = "summary",
+    ty = "String",
+    arg(name = "format", ty = "Option<String>", default_sdl = "\"short\"")
+))]
+enum Tagged {
+    Article(Article),
+}
+
+struct ExtraQuery;
+
+#[object]
+impl ExtraQuery {
+    fn article(
+        #[arg("articleId")]
+        #[graphql(desc = "Article identifier")]
+        id: Id,
+        #[graphql(default_sdl = "10")] limit: Option<i64>,
+        filter: Option<FilterInput>,
+    ) -> Article {
+        let scope = filter
+            .and_then(|f| f.scope)
+            .unwrap_or_else(|| "all".to_owned());
+        Article {
+            id,
+            slug: format!("{scope}-{}", limit.unwrap_or(10)),
+        }
+    }
+
+    fn tagged() -> Vec<Tagged> {
+        vec![Tagged::Article(Article {
+            id: Id::from("t1"),
+            slug: "tagged".into(),
+        })]
+    }
+
+    #[graphql(ty = "Option<bool>")]
+    fn noop_with_explicit_ty() {}
+}
+
+#[test]
+fn valid_default_sdl_directives_and_unit_with_ty_override() {
+    let schema = CodeFirstSchema::builder().query(ExtraQuery).build();
+    let sdl = schema.to_sdl();
+
+    assert!(sdl.contains(r#"scope: String = "all""#), "{sdl}");
+    assert!(sdl.contains(r#"format: String = "short""#), "{sdl}");
+    assert!(sdl.contains("limit: Int = 10"), "{sdl}");
+    assert!(sdl.contains("articleId: ID!"), "{sdl}");
+    assert!(sdl.contains(r#"@key(fields: "id")"#), "{sdl}");
+    assert!(
+        sdl.contains(r#"@key(fields: "slug", resolvable: false)"#),
+        "{sdl}"
+    );
+    assert!(sdl.contains(r#"@tag(name: "v1")"#), "{sdl}");
+    assert!(sdl.contains(r#"@tag(name: "public")"#), "{sdl}");
+    assert!(sdl.contains("@cacheControl(maxAge: 60)"), "{sdl}");
+    assert!(sdl.contains("@audit(level: HIGH)"), "{sdl}");
+    assert!(sdl.contains("noopWithExplicitTy: Boolean"), "{sdl}");
+
+    let server = Server::builder()
+        .sdl(
+            "directive @cacheControl(maxAge: Int!) on OBJECT\n\
+             directive @audit(level: AuditLevel!) on OBJECT\n\
+             enum AuditLevel { HIGH LOW }",
+        )
+        .register(schema)
+        .build()
+        .expect("valid server");
+    Tester::new(server)
+        .execute_blocking(
+            r#"{ article(articleId: "1") { id slug summary } tagged { summary } noopWithExplicitTy }"#,
+        )
+        .assert_ok()
+        .assert_data(
+            r#"{"article":{"id":"1","slug":"all-10","summary":"all-10:short"},"tagged":[{"summary":"tagged:short"}],"noopWithExplicitTy":null}"#,
+        );
+}
